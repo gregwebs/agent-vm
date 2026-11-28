@@ -246,8 +246,8 @@ jobs:
   #
   # The 20 minutes below bound a wedged build: a cold cache builds the workspace
   # for ~8 minutes before either Rust test runs (7m17s and 8m37s observed), which
-  # is what #710/#711 raised this to. Nothing here bounds or reports a starved
-  # queue; `build-and-test` does, by naming this job.
+  # is what #710/#711 raised this to. Nothing here bounds a starved queue;
+  # `build-and-test` names it, and ci-retry.yml may ask for the runner again.
   macos:
     runs-on: macos-latest
     timeout-minutes: 20

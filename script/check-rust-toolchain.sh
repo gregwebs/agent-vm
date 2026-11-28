@@ -9,8 +9,9 @@
 # rust-toolchain.toml directly:
 #   - Cargo.toml rust-version (workspace.package): Cargo's declared MSRV,
 #     kept in exact lockstep with the channel by policy (see its comment).
-#   - .github/workflows/ci.yml: dtolnay/rust-toolchain's `toolchain:` input,
-#     pinned explicitly rather than auto-read for CI-install auditability. The
+#   - .github/workflows/ci.yml and .github/workflows/ci-retry.yml:
+#     dtolnay/rust-toolchain's `toolchain:` input, pinned explicitly rather
+#     than auto-read for CI-install auditability. The
 #     workflow's jobs each install the toolchain, so the literal repeats once
 #     per job: every copy must agree with the channel.
 #   - .github/workflows/verus.yml: the verification job's own
@@ -113,7 +114,7 @@ check_cargo_toml() {
 }
 
 check_ci_yml() {
-    local file=.github/workflows/ci.yml values found count=0 total
+    local file="$1" values found count=0 total
     values="$(sed -n 's/^[[:space:]]*toolchain: "\(.*\)"$/\1/p' "$file")"
     if [[ -z "$values" ]]; then
         fail_missing_anchor "$file" 'toolchain: "..." (dtolnay/rust-toolchain input)'
@@ -302,7 +303,8 @@ main() {
     printf 'rust-toolchain: canonical channel %s (owner: %s [toolchain].channel)\n' "$channel" "$toolchain_toml"
 
     check_cargo_toml
-    check_ci_yml
+    check_ci_yml .github/workflows/ci.yml
+    check_ci_yml .github/workflows/ci-retry.yml
     check_verus_yml
     check_release_npm
     check_macos_rust_toolchain_var

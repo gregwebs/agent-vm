@@ -1,0 +1,17 @@
+{
+  "id": 45837294000,
+  "run_number": 1065,
+  "run_attempt": 1,
+  "status": "completed",
+  "conclusion": "failure",
+  "event": "push",
+  "path": ".github/workflows/ci.yml",
+  "workflow_id": 335704163,
+  "head_branch": "main",
+  "head_sha": "04002e12532dbcb53bc46e2be3298283c0a4fa60",
+  "created_at": "2026-11-26T14:16:13Z",
+  "updated_at": "2026-11-26T14:37:07Z",
+  "head_repository": {
+    "full_name": "gregwebs/agent-vm"
+  }
+}

@@ -43,6 +43,38 @@ fn harness(arguments: impl IntoIterator<Item = String>) -> Output {
 }
 
 #[test]
+fn the_binary_judges_captured_ci_retry_fixture() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ci-retry/captured");
+    let file = |name: &str| data.join(name).to_string_lossy().into_owned();
+    let output = harness([
+        "ci-retry".to_owned(),
+        "judge".to_owned(),
+        "--repository".to_owned(),
+        "gregwebs/agent-vm".to_owned(),
+        "--run-id".to_owned(),
+        "45821272486".to_owned(),
+        "--attempt".to_owned(),
+        "1".to_owned(),
+        "--run".to_owned(),
+        file("run-45821272486-attempt-1.json"),
+        "--attempt-run".to_owned(),
+        file("run-45821272486-attempt-1.json"),
+        "--jobs".to_owned(),
+        file("jobs-45821272486-attempt-1.json"),
+        "--branch-runs".to_owned(),
+        file("branch-runs-45821272486.json"),
+    ]);
+    assert!(
+        output.status.success(),
+        "ci-retry failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let verdict: Value = serde_json::from_slice(&output.stdout).expect("ci-retry emits JSON");
+    assert_eq!(verdict["action"], "rerun-failed-jobs");
+    assert_eq!(verdict["targets"][0]["id"], 139913835944_u64);
+}
+
+#[test]
 fn the_binary_prints_its_version() {
     let output = Command::new(env!("CARGO_BIN_EXE_harness"))
         .arg("--version")

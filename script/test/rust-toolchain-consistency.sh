@@ -33,6 +33,7 @@ make_tree() {
     cp "$REPO_ROOT/rust-toolchain.toml" "$dir/rust-toolchain.toml"
     cp "$REPO_ROOT/Cargo.toml" "$dir/Cargo.toml"
     cp "$REPO_ROOT/.github/workflows/ci.yml" "$dir/.github/workflows/ci.yml"
+    cp "$REPO_ROOT/.github/workflows/ci-retry.yml" "$dir/.github/workflows/ci-retry.yml"
     cp "$REPO_ROOT/.github/workflows/verus.yml" "$dir/.github/workflows/verus.yml"
     cp "$REPO_ROOT/.github/workflows/release-npm.yml" "$dir/.github/workflows/release-npm.yml"
     cp "$REPO_ROOT/script/build/macos.sh" "$dir/script/build/macos.sh"
@@ -113,6 +114,14 @@ sed -i.bak "s/toolchain: \"$current_channel\"/toolchain: \"$other_channel\"/" "$
 rm -f "$tree/.github/workflows/ci.yml.bak"
 output="$(expect_fail "$tree" 1)"
 assert_contains "$output" "ci.yml"
+assert_contains "$output" "$other_channel"
+
+# Case 3c: ci-retry.yml is an independently enforced CI toolchain consumer.
+tree="$(make_tree case3c-ci-retry)"
+replace_first_occurrence "$tree/.github/workflows/ci-retry.yml" \
+    "toolchain: \"$current_channel\"" "toolchain: \"$other_channel\""
+output="$(expect_fail "$tree" 1)"
+assert_contains "$output" "ci-retry.yml"
 assert_contains "$output" "$other_channel"
 
 # Case 3b: exactly one of ci.yml's copies drifts (proves per-copy checking; the

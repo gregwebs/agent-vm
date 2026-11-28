@@ -1,0 +1,855 @@
+{
+  "total_count": 232,
+  "workflow_runs": [
+    {
+      "id": 45837294000,
+      "run_number": 1065,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "04002e12532dbcb53bc46e2be3298283c0a4fa60",
+      "created_at": "2026-11-26T14:16:13Z",
+      "updated_at": "2026-11-26T14:37:07Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45694622662,
+      "run_number": 1060,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "283a379612c67a46bebaad530c27c0232a00b3ce",
+      "created_at": "2026-11-25T20:24:13Z",
+      "updated_at": "2026-11-25T20:46:49Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45666053444,
+      "run_number": 1059,
+      "run_attempt": 2,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/736-content-pinning",
+      "head_sha": "5691c117e94de16fe213f1880d66baee66b4c643",
+      "created_at": "2026-11-25T17:33:41Z",
+      "updated_at": "2026-11-25T18:28:58Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45452431411,
+      "run_number": 1056,
+      "run_attempt": 3,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/748-sources-tables",
+      "head_sha": "5ebaf2d71366e40acf3e583fb4e25b28a128a389",
+      "created_at": "2026-11-24T17:47:28Z",
+      "updated_at": "2026-11-24T19:00:26Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45175226337,
+      "run_number": 1054,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "4c1ed489e271a5530cde47a4060b6de06b0811f8",
+      "created_at": "2026-11-23T12:32:09Z",
+      "updated_at": "2026-11-23T12:55:07Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45137270321,
+      "run_number": 1050,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/735-allow-tools",
+      "head_sha": "fe24298387c7109bb6b9b47533c46446c9b1b5da",
+      "created_at": "2026-11-23T08:16:21Z",
+      "updated_at": "2026-11-23T08:37:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45111034565,
+      "run_number": 1048,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "cb426e8fda286ba2e44aaf8f75b75aa08a8b0872",
+      "created_at": "2026-11-23T04:18:18Z",
+      "updated_at": "2026-11-23T04:38:15Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45110970471,
+      "run_number": 1047,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/macos-notify-helper",
+      "head_sha": "5d8ccbec0387083f6983b88354f5ff0a1258de9c",
+      "created_at": "2026-11-23T04:17:43Z",
+      "updated_at": "2026-11-23T04:39:35Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44992083525,
+      "run_number": 1039,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/access-viewer",
+      "head_sha": "b15a8b4651f9b6bff8cd0e050aa6262a87937b2a",
+      "created_at": "2026-11-22T06:04:15Z",
+      "updated_at": "2026-11-22T06:15:31Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44931766905,
+      "run_number": 1036,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "9f01e33aaa5444dd91509c1e97d6a13c3b2cf828",
+      "created_at": "2026-11-21T17:45:21Z",
+      "updated_at": "2026-11-21T18:07:01Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44885649842,
+      "run_number": 1028,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/699-direct-terminal",
+      "head_sha": "a99e5744bd78e699837ae93e047303261ad8ca67",
+      "created_at": "2026-11-21T08:36:08Z",
+      "updated_at": "2026-11-21T08:47:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44874773827,
+      "run_number": 1020,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/699-direct-terminal",
+      "head_sha": "eed056809e4861b62cb3e29322d9ab635bcc5a1c",
+      "created_at": "2026-11-21T06:16:39Z",
+      "updated_at": "2026-11-21T06:27:51Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44873337137,
+      "run_number": 1019,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/egress-probe-portable-timeout",
+      "head_sha": "00d23e6713d5b8c2938ef9504a0ac60cccb061cd",
+      "created_at": "2026-11-21T05:58:39Z",
+      "updated_at": "2026-11-21T06:19:14Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44869485081,
+      "run_number": 1016,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/egress-probe-portable-timeout",
+      "head_sha": "a729fb297e3c216bfb17a679caa83de8ed31e308",
+      "created_at": "2026-11-21T05:08:55Z",
+      "updated_at": "2026-11-21T05:28:38Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44868534358,
+      "run_number": 1015,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "501-prompt-enter",
+      "head_sha": "3527bd7f86138d4d0ee9c1994a0ecfdc2c10a1dd",
+      "created_at": "2026-11-21T04:57:05Z",
+      "updated_at": "2026-11-21T05:17:14Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44866349710,
+      "run_number": 1014,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/egress-probe-portable-timeout",
+      "head_sha": "2ffaffb0e21ab6a7662b151346ebba5fb7216b04",
+      "created_at": "2026-11-21T04:29:22Z",
+      "updated_at": "2026-11-21T04:49:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44861511329,
+      "run_number": 1013,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/697-config-mounts",
+      "head_sha": "40feb46969ff1dee09807401d5780f0327f8759d",
+      "created_at": "2026-11-21T03:30:54Z",
+      "updated_at": "2026-11-21T03:49:59Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44848493577,
+      "run_number": 1012,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/696-persisted-network",
+      "head_sha": "172cfaa43c02e782725891e0eaa5820f4ad62e5a",
+      "created_at": "2026-11-21T01:10:00Z",
+      "updated_at": "2026-11-21T01:29:15Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44836572144,
+      "run_number": 1011,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/695-egress-mutations",
+      "head_sha": "18328e9c2645eac6dc92ca1964f8aca92938eb95",
+      "created_at": "2026-11-20T23:24:31Z",
+      "updated_at": "2026-11-20T23:42:59Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44827935507,
+      "run_number": 1010,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/egress-probe-portable-timeout",
+      "head_sha": "f8d8fa6270cf1b102d6553ad3e3330778f87851d",
+      "created_at": "2026-11-20T22:19:03Z",
+      "updated_at": "2026-11-20T22:37:51Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44816957247,
+      "run_number": 997,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/694-egress-supervisor",
+      "head_sha": "a7f1554c999d8d6e6f26bf75f11a89272a82c1ac",
+      "created_at": "2026-11-20T21:03:58Z",
+      "updated_at": "2026-11-20T21:27:01Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44816563743,
+      "run_number": 996,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/693-egress-checks",
+      "head_sha": "3ff46874e21193f92255434487372f61c142338b",
+      "created_at": "2026-11-20T21:01:20Z",
+      "updated_at": "2026-11-20T21:12:30Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44815824280,
+      "run_number": 994,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/698-pty-detach",
+      "head_sha": "fd2d52033f1e19cee842a5073d5a92e8d9234d82",
+      "created_at": "2026-11-20T20:56:19Z",
+      "updated_at": "2026-11-20T21:11:38Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44815461100,
+      "run_number": 993,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/691-released-image-launch",
+      "head_sha": "d99c292ee66d44f9ba15b5d60df5ccc495a489ad",
+      "created_at": "2026-11-20T20:53:52Z",
+      "updated_at": "2026-11-20T21:13:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44811828321,
+      "run_number": 987,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/693-egress-checks",
+      "head_sha": "af7ea3cab6ee39dc91ad3b8381e2277906933295",
+      "created_at": "2026-11-20T20:29:31Z",
+      "updated_at": "2026-11-20T20:43:01Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44790364293,
+      "run_number": 986,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/693-egress-checks",
+      "head_sha": "7670be21fb776d447d0089d94b09b9903a10fec4",
+      "created_at": "2026-11-20T18:11:11Z",
+      "updated_at": "2026-11-20T18:28:48Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44784956805,
+      "run_number": 985,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "a33e487d3b8872bf4348e8fb32ae7ec27e44045e",
+      "created_at": "2026-11-20T17:36:47Z",
+      "updated_at": "2026-11-20T17:57:15Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44782165573,
+      "run_number": 984,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/689-config-dir-guard",
+      "head_sha": "b5b456688085ea10365f404cbdf87a766176972e",
+      "created_at": "2026-11-20T17:19:23Z",
+      "updated_at": "2026-11-20T17:40:10Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44780478519,
+      "run_number": 983,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/692-egress-fixtures",
+      "head_sha": "2654e6b6f2db62d624ae406321562046079d8998",
+      "created_at": "2026-11-20T17:09:07Z",
+      "updated_at": "2026-11-20T17:24:14Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44778181435,
+      "run_number": 981,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "9d17659f50b53fb0a95d2ff9e1360d51588bbda6",
+      "created_at": "2026-11-20T16:55:23Z",
+      "updated_at": "2026-11-20T17:33:33Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44777935962,
+      "run_number": 980,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "4d8de7f53a812ff5394f51d856c27aa268bcd272",
+      "created_at": "2026-11-20T16:53:55Z",
+      "updated_at": "2026-11-20T17:12:34Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44759876784,
+      "run_number": 979,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/698-pty-detach",
+      "head_sha": "74afcaa462352ee0b44c58747d76c2cd5120799b",
+      "created_at": "2026-11-20T15:06:04Z",
+      "updated_at": "2026-11-20T15:21:13Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44735927099,
+      "run_number": 977,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/691-released-image-launch",
+      "head_sha": "56153b842fe480886e70e2fb3840ec790d8fcffb",
+      "created_at": "2026-11-20T12:27:27Z",
+      "updated_at": "2026-11-20T12:46:45Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44678890288,
+      "run_number": 967,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "no-python/684-runtime-provenance",
+      "head_sha": "f70e25a12b996f167fc06834a934e2c9b68344e3",
+      "created_at": "2026-11-20T05:07:20Z",
+      "updated_at": "2026-11-20T05:18:32Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44674906094,
+      "run_number": 964,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "16a2b387893c584bd2417d64202268d17f419bbc",
+      "created_at": "2026-11-20T04:30:51Z",
+      "updated_at": "2026-11-20T04:55:47Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44674809507,
+      "run_number": 963,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/370-directional-mutants",
+      "head_sha": "ff47ea3bb38166f4e1428ef1f47169aea6265c6a",
+      "created_at": "2026-11-20T04:30:04Z",
+      "updated_at": "2026-11-20T04:49:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44674532113,
+      "run_number": 962,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "6297fb80edba91a22d9732b5d0582937c0d57282",
+      "created_at": "2026-11-20T04:27:34Z",
+      "updated_at": "2026-11-20T04:46:28Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44569264843,
+      "run_number": 953,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "8b4f0b9ec1254aeca418acc61e0d6bcc4cdadf39",
+      "created_at": "2026-11-19T16:43:15Z",
+      "updated_at": "2026-11-19T17:02:38Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44559938274,
+      "run_number": 952,
+      "run_attempt": 3,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/353-claim-aware-withholding",
+      "head_sha": "4ec9b2ba5bfeb4d4adc8cd81d5e5d9810dfbfb00",
+      "created_at": "2026-11-19T15:53:46Z",
+      "updated_at": "2026-11-19T16:49:47Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44541553449,
+      "run_number": 950,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "26115ffded0d4d3992e82cd00efc42ff69e1a1cf",
+      "created_at": "2026-11-19T14:14:13Z",
+      "updated_at": "2026-11-19T14:41:00Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44541472357,
+      "run_number": 949,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/353-doctor-claimed-env-values",
+      "head_sha": "909a6755d861dd372a84daaa73310f5472fddcc0",
+      "created_at": "2026-11-19T14:13:48Z",
+      "updated_at": "2026-11-19T14:42:06Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44541255092,
+      "run_number": 947,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/448-canonical-bind-expectation",
+      "head_sha": "c21c8c33871caeabd1502cfc0420f7d2efa0aadd",
+      "created_at": "2026-11-19T14:12:33Z",
+      "updated_at": "2026-11-19T14:37:52Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44541067399,
+      "run_number": 945,
+      "run_attempt": 2,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/623-single-failed-verb",
+      "head_sha": "614796dc8394a597d402abec8ec4d46220b6bd8c",
+      "created_at": "2026-11-19T14:11:30Z",
+      "updated_at": "2026-11-19T15:12:19Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44537898820,
+      "run_number": 943,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/655-env-value-free-refusal",
+      "head_sha": "9b156b4f221e9c6e51705fb2b73c4707e23ad612",
+      "created_at": "2026-11-19T13:53:04Z",
+      "updated_at": "2026-11-19T14:23:47Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44537581644,
+      "run_number": 941,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/333-hard-link-remedy",
+      "head_sha": "1a18c5da00083ae50572254feff0e7210e6075ed",
+      "created_at": "2026-11-19T13:51:10Z",
+      "updated_at": "2026-11-19T14:17:20Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44537259845,
+      "run_number": 939,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "push",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "main",
+      "head_sha": "10134ccfa9cd3eb858b5cfcb66599bca7f9fbbab",
+      "created_at": "2026-11-19T13:49:16Z",
+      "updated_at": "2026-11-19T14:15:36Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44530851522,
+      "run_number": 937,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/353-doctor-claimed-env-values",
+      "head_sha": "d920570a12ecb1ee43d08dba0569eff67dd267a6",
+      "created_at": "2026-11-19T13:10:34Z",
+      "updated_at": "2026-11-19T13:28:59Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44519050918,
+      "run_number": 934,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/448-canonical-bind-expectation",
+      "head_sha": "09ee3f1e644e24cf819f4a45d2f044fcb7c5bd40",
+      "created_at": "2026-11-19T11:54:58Z",
+      "updated_at": "2026-11-19T12:12:59Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44517526872,
+      "run_number": 932,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/623-single-failed-verb",
+      "head_sha": "9c1671154767b26544d8e6407440ff7e96a1eae0",
+      "created_at": "2026-11-19T11:44:39Z",
+      "updated_at": "2026-11-19T12:02:56Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 44511276526,
+      "run_number": 929,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "fix/623-single-failed-verb",
+      "head_sha": "ffed70deab5cb4e419937412483f5ca7d71bcd05",
+      "created_at": "2026-11-19T11:03:15Z",
+      "updated_at": "2026-11-19T11:22:55Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    }
+  ]
+}

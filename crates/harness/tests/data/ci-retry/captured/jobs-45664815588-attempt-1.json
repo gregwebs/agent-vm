@@ -1,0 +1,443 @@
+{
+  "total_count": 8,
+  "jobs": [
+    {
+      "id": 139383991588,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "macos-build-script",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "started_at": "2026-11-25T17:26:40Z",
+      "completed_at": "2026-11-25T17:33:41Z",
+      "runner_id": 0,
+      "steps": []
+    },
+    {
+      "id": 139383991804,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "test (2)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-25T17:26:42Z",
+      "completed_at": "2026-11-25T17:31:21Z",
+      "runner_id": 1000019578,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 3,
+          "name": "Install Rust Toolchain",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 4,
+          "name": "Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 5,
+          "name": "Install build dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 6,
+          "name": "Test (shard 2/3)",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 7,
+          "name": "Prove the non-UTF-8 HOME rows execute",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 13,
+          "name": "Post Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 14,
+          "name": "Post Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 15,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 139383991934,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "contracts",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "started_at": "2026-11-25T17:26:42Z",
+      "completed_at": "2026-11-25T17:33:56Z",
+      "runner_id": 1000019580,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 3,
+          "name": "Install Rust Toolchain",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 4,
+          "name": "Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 5,
+          "name": "Install build dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 6,
+          "name": "Check runtime and launcher distribution contracts",
+          "status": "completed",
+          "conclusion": "cancelled"
+        },
+        {
+          "number": 7,
+          "name": "actionlint",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 13,
+          "name": "Post Cache cargo",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 14,
+          "name": "Post Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 15,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 139383991947,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "macos-keychain-contract",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "started_at": "2026-11-25T17:26:40Z",
+      "completed_at": "2026-11-25T17:33:41Z",
+      "runner_id": 0,
+      "steps": []
+    },
+    {
+      "id": 139383992002,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "lint",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-11-25T17:26:42Z",
+      "completed_at": "2026-11-25T17:29:04Z",
+      "runner_id": 1000019579,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 3,
+          "name": "Install Rust Toolchain",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 4,
+          "name": "Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 5,
+          "name": "Install build dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 6,
+          "name": "Format check",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 7,
+          "name": "Clippy",
+          "status": "completed",
+          "conclusion": "failure"
+        },
+        {
+          "number": 8,
+          "name": "Single-binary contract",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 9,
+          "name": "Build (release)",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 10,
+          "name": "Check release tests",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 19,
+          "name": "Post Cache cargo",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 20,
+          "name": "Post Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 21,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 139383992229,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "test (1)",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "started_at": "2026-11-25T17:26:42Z",
+      "completed_at": "2026-11-25T17:33:56Z",
+      "runner_id": 1000019582,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 3,
+          "name": "Install Rust Toolchain",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 4,
+          "name": "Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 5,
+          "name": "Install build dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 6,
+          "name": "Test (shard 1/3)",
+          "status": "completed",
+          "conclusion": "cancelled"
+        },
+        {
+          "number": 7,
+          "name": "Prove the non-UTF-8 HOME rows execute",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 13,
+          "name": "Post Cache cargo",
+          "status": "completed",
+          "conclusion": "skipped"
+        },
+        {
+          "number": 14,
+          "name": "Post Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 15,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 139383992360,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "test (0)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-25T17:26:42Z",
+      "completed_at": "2026-11-25T17:32:58Z",
+      "runner_id": 1000019581,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 3,
+          "name": "Install Rust Toolchain",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 4,
+          "name": "Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 5,
+          "name": "Install build dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 6,
+          "name": "Test (shard 0/3)",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 7,
+          "name": "Prove the non-UTF-8 HOME rows execute",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 13,
+          "name": "Post Cache cargo",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 14,
+          "name": "Post Checkout",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 15,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 139388535601,
+      "run_id": 45664815588,
+      "run_attempt": 1,
+      "name": "build-and-test",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-11-25T17:33:59Z",
+      "completed_at": "2026-11-25T17:34:03Z",
+      "runner_id": 1000019590,
+      "steps": [
+        {
+          "number": 1,
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "number": 2,
+          "name": "Fail when a leg did not pass",
+          "status": "completed",
+          "conclusion": "failure"
+        },
+        {
+          "number": 3,
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    }
+  ]
+}
