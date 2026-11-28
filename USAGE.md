@@ -1796,6 +1796,15 @@ first usable tick):
   than the reserve inside one reaction chain (roughly `2 GiB` per `0.8 s`) can
   still outrun the monitor, and the guest's own OOM killer is what decides then.
 
+**Address space is not memory.** The guest kernel allows virtual-memory
+overcommit (`vm.overcommit_memory=1`), so a program may map more address space
+than the guest currently has: `oxlint`, for example, maps about 6 GiB per worker
+thread. Only the pages it touches use memory, and those drive the commitment
+above. A program that touches more than the guest can get may therefore meet the
+guest's OOM killer (`Killed`, typically exit 137) instead of an allocation
+error; raising `--memory` may help. See
+[ADR-0080](docs/adr/0080-guest-allows-virtual-memory-overcommit.md).
+
 Transitions are silent by default: they emit `debug` events under the
 `agent_vm::resources` target, which the launcher's default `warn` filter hides, and
 they never print a notice or fail the session. They are also the only way to see

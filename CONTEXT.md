@@ -1316,7 +1316,10 @@ canonical [ADR-0070](docs/adr/0070-dynamic-resource-commitment.md) for the exact
 policy.
 
 _Avoid_: "reservation" (which in `microsandbox` means the host virtual-address
-aperture `max_memory_mib`), and treating the reserve as a margin on use.
+aperture `max_memory_mib`), and treating the reserve as a margin on use — and
+reading Linux's commit accounting (`Committed_AS`, `vm.overcommit_memory`) as
+this commitment: it counts address space, which the guest overcommits
+([ADR-0080](docs/adr/0080-guest-allows-virtual-memory-overcommit.md)).
 
 **CPU commitment**: the vCPU half of a **resource commitment**, which is live. The
 same 200 ms monitor grows it by one vCPU on the 10th consecutive **distinct**
