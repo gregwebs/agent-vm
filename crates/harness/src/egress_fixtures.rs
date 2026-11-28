@@ -71,7 +71,7 @@ pub const HOSTNAME_PORTS: [(u16, hostname::ListenerKind); 4] = [
     (18091, hostname::ListenerKind::Banner),
 ];
 
-/// How long `serve` gives its ten listeners to bind before it refuses.
+/// How long `serve` gives its ten listeners to bind and answer before it refuses.
 const READINESS_BOUND: Duration = Duration::from_secs(5);
 /// How long a `serve` waits between checks for its teardown signal.
 const STOP_SLICE: Duration = Duration::from_millis(200);
@@ -569,10 +569,19 @@ impl Fixtures {
     /// `ready`.
     ///
     /// The order matters: `ready` is the promise that everything in
-    /// `ports.json` answers, so it is written last. Its content is the start
-    /// time in whole seconds, which is what the Python wrote and what a case log
-    /// cites.
+    /// `ports.json` answers, so it is written only after the same probe as
+    /// `health` succeeds. Its content is the start time in whole seconds, which
+    /// is what the Python wrote and what a case log cites.
     pub fn start(self) -> io::Result<RunningFixtures> {
+        self.start_when_ready(|directory, ports| {
+            fixture_health(directory, &ports.tcp, &ports.udp, ports.proxy[0]) == 0
+        })
+    }
+
+    fn start_when_ready(
+        self,
+        mut is_ready: impl FnMut(&Path, &FixturePorts) -> bool,
+    ) -> io::Result<RunningFixtures> {
         let ports = self.ports()?;
         std::fs::create_dir_all(&self.directory)?;
         std::fs::write(self.directory.join(PORTS_NAME), ports.json())?;
@@ -612,12 +621,44 @@ impl Fixtures {
                 let _ = hostname::run(listener, kind, record, stop);
             }));
         }
+        let running = RunningFixtures { stop, threads };
+        if !wait_for_readiness(|| is_ready(&self.directory, &ports)) {
+            return Err(stop_after_start_failure(
+                running,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fixture listeners did not become ready",
+                ),
+            ));
+        }
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_secs())
             .unwrap_or_default();
-        std::fs::write(self.directory.join(READY_NAME), started.to_string())?;
-        Ok(RunningFixtures { stop, threads })
+        if let Err(error) = std::fs::write(self.directory.join(READY_NAME), started.to_string()) {
+            return Err(stop_after_start_failure(running, error));
+        }
+        Ok(running)
+    }
+}
+
+fn wait_for_readiness(mut is_ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + READINESS_BOUND;
+    loop {
+        if is_ready() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn stop_after_start_failure(running: RunningFixtures, error: io::Error) -> io::Error {
+    match running.stop() {
+        Ok(()) => error,
+        Err(stop_error) => io::Error::other(format!("{error}; {stop_error}")),
     }
 }
 
@@ -757,21 +798,25 @@ pub fn health(directory: &Path) -> i32 {
     let Some(lists) = parse_ports(&ports) else {
         return 1;
     };
+    fixture_health(directory, &lists.tcp, &lists.udp, lists.proxy)
+}
+
+fn fixture_health(directory: &Path, tcp: &[u16], udp: &[u16], proxy: u16) -> i32 {
     let ident = format!("health-{}", monotonic_nanos());
-    for port in &lists.tcp {
+    for port in tcp {
         if probe_http(*port, &format!("{ident}-{port}"), PROBE_BOUND) != 0 {
             return 1;
         }
     }
-    for port in &lists.udp {
+    for port in udp {
         if probe_udp(*port, &format!("{ident}-{port}")) != 0 {
             return 1;
         }
     }
-    if probe_proxy(&lists) != 0 {
+    if probe_proxy(proxy, tcp[0]) != 0 {
         return 1;
     }
-    if wait_for_receipt(directory, &format!("{ident}-{}", lists.tcp[0]), PROBE_BOUND) == 0 {
+    if wait_for_receipt(directory, &format!("{ident}-{}", tcp[0]), PROBE_BOUND) == 0 {
         0
     } else {
         1
@@ -859,14 +904,14 @@ fn probe_udp(port: u16, id: &str) -> i32 {
 }
 
 /// Ask the proxy for one tunnel to the first receipt port and require the 200.
-fn probe_proxy(lists: &HealthPorts) -> i32 {
-    let Ok(mut stream) = connect(lists.proxy) else {
+fn probe_proxy(proxy: u16, receipt: u16) -> i32 {
+    let Ok(mut stream) = connect(proxy) else {
         return 1;
     };
     let _ = stream.set_write_timeout(Some(PROBE_BOUND));
     let request = format!(
         "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        lists.tcp[0]
+        receipt
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return 1;
@@ -1610,6 +1655,27 @@ mod tests {
             1
         );
         assert!(started.elapsed() >= Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn readiness_is_published_only_after_a_retrying_probe_succeeds() {
+        let directory = scratch("ready");
+        let fixtures = Fixtures::bind(&directory, true).expect("ephemeral binds");
+        let mut probes = 0;
+        let running = fixtures
+            .start_when_ready(|directory, _ports| {
+                probes += 1;
+                assert!(
+                    !directory.join(READY_NAME).is_file(),
+                    "readiness is not published before its probe succeeds"
+                );
+                probes > 1
+            })
+            .expect("the listeners retry their readiness probe");
+        assert_eq!(probes, 2, "the first probe is retried");
+        assert!(directory.join(READY_NAME).is_file());
+        running.stop().expect("the listeners stop");
         let _ = std::fs::remove_dir_all(&directory);
     }
 
