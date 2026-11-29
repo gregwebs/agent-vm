@@ -31,7 +31,13 @@ use super::{DEFAULT_TOOLS_TOML, RawTool, builtin_raw_config, quoted_str};
 /// must land under a file that already has its own top-level header, so repeating
 /// `default_tools` there would make the document invalid TOML.
 pub(crate) fn builtin_tools_toml(names: &[String]) -> Result<String> {
-    let raw = builtin_raw_config(DEFAULT_TOOLS_TOML)?;
+    printed_from(DEFAULT_TOOLS_TOML, names)
+}
+
+/// [`builtin_tools_toml`] over an arbitrary document, so a test can prove the
+/// printer refuses a declaration its own runtime path never decodes (#750).
+pub(crate) fn printed_from(text: &str, names: &[String]) -> Result<String> {
+    let raw = builtin_raw_config(text)?;
     let selected = select(&raw.tools, names)?;
     let defaults = names.is_empty().then(|| default_tool_names(&raw.tools));
     Ok(render(&selected, defaults.as_deref()))
@@ -253,9 +259,8 @@ fn basic_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        ConfigPaths, PaneAgentHint, RawConfig, Tool, default_launch_catalog, default_tools, load,
-    };
+    use crate::config::{ConfigPaths, PaneAgentHint, RawConfig, Tool, default_tools, load};
+    use crate::credential_provider::CredentialProvider;
     use proptest::prelude::*;
 
     /// The printed block pasted into a **user** config — the tier a paste lands in,
@@ -296,18 +301,20 @@ mod tests {
         }
     }
 
-    /// The whole contract: the no-argument output pasted as a user file *is* the
-    /// shipped catalog, down to the per-entry provisioning a launch folds. The
-    /// `shell` entry is the trap — its omitted `tools` is `[]` like every other
-    /// tool's, so the paste round-trips only because omission and `[]` agree.
+    /// The whole contract: the no-argument output pasted as a user file declares
+    /// exactly the shipped definitions, down to the per-entry provisioning a
+    /// launch folds, and its `default_tools` header reaches the bare `shell`
+    /// affordance. The `shell` entry is the trap — its omitted `tools` is `[]`
+    /// like every other tool's, so the paste round-trips only because omission
+    /// and `[]` agree.
     #[test]
     fn printed_catalog_round_trips_as_a_user_config() {
         let printed = builtin_tools_toml(&[]).unwrap();
         let shipped = default_tools().unwrap();
         let report = load_as_user(&printed);
         assert!(
-            !report.uses_defaults(),
-            "a paste must declare the catalog, not fall back to the shipped one"
+            !report.declares_no_tools(),
+            "a paste must declare tools, not leave only the fallback"
         );
         assert!(report.conflicts().is_empty());
 
@@ -340,59 +347,63 @@ mod tests {
         let pasted_launch = report
             .into_launch_catalog()
             .expect("the pasted catalog resolves");
-        let shipped_launch = default_launch_catalog().unwrap();
         // #749 E3: a *user*-pasted `shell` stays qualified as `home:shell`, so the
-        // bare verb is the shipped fallback appended after the declarations. The
-        // pasted catalog therefore has one entry more, and the affordance that
-        // receives the starter's `default_tools` header is that fallback.
+        // bare verb is the synthesized fallback appended after the declarations.
+        // The paste therefore offers one entry more than it declares, and the
+        // affordance that receives the starter's `default_tools` header is that
+        // fallback.
         assert!(pasted_launch.has_shell_fallback());
-        assert!(!shipped_launch.has_shell_fallback());
-        assert_eq!(
-            pasted_launch.as_slice().len(),
-            shipped_launch.as_slice().len() + 1
-        );
-        let declarations = pasted_launch.as_slice().len() - 1;
-        // The agent declarations, pairwise. `shell` is last in both and is
-        // compared below, because the affordance is a different entry on each side.
-        let agents = declarations - 1;
+        assert_eq!(pasted_launch.as_slice().len(), shipped.len() + 1);
+        assert_eq!(pasted_launch.declarations().len(), shipped.len());
         for (pasted, shipped) in pasted_launch
             .as_slice()
             .iter()
-            .take(agents)
-            .zip(shipped_launch.as_slice())
+            .take(shipped.len())
+            .zip(&shipped)
         {
-            assert_eq!(pasted.tool().name(), shipped.tool().name());
-            assert_eq!(
-                pasted.provisioned(),
-                shipped.provisioned(),
-                "{}",
-                shipped.tool().name()
-            );
-            assert_eq!(
-                pasted.requested_names(),
-                shipped.requested_names(),
-                "{}",
-                shipped.tool().name()
-            );
-            assert_eq!(
-                pasted.persist(),
-                shipped.persist(),
-                "{}",
-                shipped.tool().name()
+            assert_eq!(pasted.tool().name(), shipped.name());
+            // A declaration is authority, so unlike the pre-#750 catalog its own
+            // requests are granted egress rather than reported as unmet.
+            assert!(
+                pasted.is_authorized_egress(),
+                "{} is a declaration",
+                shipped.name()
             );
         }
-        // The qualified declaration keeps its own facets; the fallback is the
-        // affordance and so carries the starter's `default_tools` grant exactly as
-        // the shipped catalog's own shell entry does.
-        let pasted_shell = &pasted_launch.as_slice()[agents];
+        // The qualified declaration keeps its own facets.
+        let pasted_shell = &pasted_launch.as_slice()[shipped.len() - 1];
         assert_eq!(pasted_shell.label(), "home:shell");
         assert!(pasted_shell.persist().is_empty());
-        let fallback = &pasted_launch.as_slice()[declarations];
-        let shipped_shell = &shipped_launch.as_slice()[agents];
-        assert_eq!(fallback.tool().name(), shipped_shell.tool().name());
-        assert_eq!(fallback.persist(), shipped_shell.persist());
-        assert_eq!(fallback.provisioned(), shipped_shell.provisioned());
-        assert_eq!(fallback.requested_names(), shipped_shell.requested_names());
+        // The fallback carries the starter's `default_tools` grant: the union over
+        // the six names the printed header declares, spelled out rather than read
+        // back from the printer under test.
+        let fallback = &pasted_launch.as_slice()[shipped.len()];
+        assert_eq!(fallback.tool().name(), "shell");
+        assert_eq!(
+            fallback.provisioned().iter().collect::<Vec<_>>(),
+            [
+                CredentialProvider::Anthropic,
+                CredentialProvider::OpenAi,
+                CredentialProvider::OpencodeStatic,
+                CredentialProvider::Copilot,
+                CredentialProvider::Antigravity,
+            ],
+            "the starter's grant provisions five providers without requiring one"
+        );
+        assert_eq!(
+            fallback
+                .persist()
+                .iter()
+                .map(|path| path.as_path().display().to_string())
+                .collect::<Vec<_>>(),
+            [".dsh"],
+            "`dsh` is the one starter tool that declares persist"
+        );
+        assert_eq!(
+            fallback.guest_env().keys().collect::<Vec<_>>(),
+            ["CODEX_HOME"],
+            "`codex` is the one starter tool that declares env"
+        );
     }
 
     #[test]

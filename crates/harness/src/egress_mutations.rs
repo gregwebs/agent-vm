@@ -3921,23 +3921,6 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        Row {
-            // The shipped list is the shell's own compatibility grant until #750.
-            // Dropping it leaves `agent-vm shell` with no providers and no `.dsh`,
-            // while a direct command stays empty and no built-in egress is granted.
-            name: r#"builtin-default-tools-dropped"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"        let defaults = tools
-            .iter()
-            .enumerate()
-            .filter(|(_, tool)| tool.name() != SHELL_TOOL_NAME)
-            .map(|(position, _)| DefinitionId(position))
-            .collect();"#,
-            new: r#"        let defaults: Vec<DefinitionId> = Vec::new();"#,
-            run: Run::AgentBin(r#"the_shipped_list_is_the_shells_alone"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
         // ---- #749 fix round 1: the fold, the verdict, the route, the grants --
         //
         // One row per guard the first review round's defects added. Each names
@@ -3966,16 +3949,17 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // `network_requests` is folded as authority for a declared member and
-            // as report metadata for a built-in one. Dropping the union loses the
-            // shipped tools' own report and a declared closure's granted egress.
+            // `network_requests` is folded as authority for a declared member.
+            // Dropping the union loses a declared launch's granted egress — the
+            // shipped templates under the printed starter, where `pi` reaches
+            // `codex`'s destinations through its `tools` edge.
             name: r#"closure-requests-fold-dropped"#,
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"        if declared || requests == RequestMembers::Every {"#,
             new: r#"        if false && (declared || requests == RequestMembers::Every) {"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
-                r#"shipped_default_network_requests_default_deny"#,
+                r#"starter_tool_network_requests_are_granted"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4065,24 +4049,36 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // E2 (revised): the shipped definitions are a shell fallback, not a
-            // second catalog behind the declarations. Appending them restores a
-            // shipped agent as a bare verb beside the declared one.
-            name: r#"shipped-catalog-behind-declarations"#,
+            // #750 Finding 3, the **nonempty** half: a declaration list may not
+            // gain an undeclared agent. Appending the templates beside it restores
+            // a shipped agent as a bare verb, which is what the retained
+            // `#749 E2 (revised)` test forbids.
+            name: r#"shipped-agents-added-behind-declarations"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"    let definitions = if defaults_apply {
-        default_tools()?
-    } else {
-        decls
-    };"#,
-            new: r#"    let definitions = if defaults_apply {
-        default_tools()?
-    } else {
-        let mut decls = decls;
-        decls.extend(default_tools()?);
-        decls
-    };"#,
+            old: r#"    let (mut entries, defaults, direct) = resolve_provisioning(tools, work)?;
+    let declared_len = entries.len();"#,
+            new: r#"    let (mut shipped, _, _) =
+        resolve_provisioning(ResolvedTools::from_defaults(default_tools()?), work)?;
+    let (mut entries, defaults, direct) = resolve_provisioning(tools, work)?;
+    entries.extend(shipped);
+    let declared_len = entries.len();"#,
             run: Run::AgentBin(r#"shipped_definitions_are_only_a_shell_fallback"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #750 Finding 3, the **empty** half: no readable declaration means no
+            // agent verb. Restoring the templates when nothing is declared puts
+            // the whole compiled-in catalog back on the no-config path.
+            name: r#"shipped-catalog-restored-when-nothing-is-declared"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"    let definitions = decls;"#,
+            new: r#"    let definitions = if decls.is_empty() {
+        tools_from_builtin_text(DEFAULT_TOOLS_TOML)?
+    } else {
+        decls
+    };"#,
+            run: Run::AgentBin(r#"no_declaration_leaves_only_the_shell_fallback"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

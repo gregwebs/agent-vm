@@ -4656,6 +4656,11 @@ fn a_bare_refresh_refuses_an_unreadable_config_but_a_proven_target_works() {
 /// cannot be parsed, and readable TOML whose catalog cannot be built (a `tools`
 /// entry naming an undeclared tool). The second still carries readable image
 /// tiers, so `setup` selects exactly as before — only establishment is withheld.
+///
+/// Since #750 a broken configuration also fails the run (#750 Finding 5): the
+/// boot image is still established, but `setup` reports the config failure in its
+/// own words and exits nonzero instead of claiming success for a configuration it
+/// never read.
 #[test]
 fn an_unreadable_config_never_establishes_a_project_default() {
     let fixtures = [
@@ -4681,11 +4686,28 @@ fn an_unreadable_config_never_establishes_a_project_default() {
             command.args(["setup", "--no-verify"]);
             bounded(command)
         };
-        assert!(setup.status.success(), "{shape}: {}", stderr(&setup));
+        // The image work still happened, and the config failure still fails it:
+        // "booted and verified nothing" is not success for a broken config.
+        assert!(
+            !setup.status.success(),
+            "{shape}: a broken config must not exit 0: {}",
+            stdout_of(&setup)
+        );
         assert!(
             stdout_of(&setup).contains("could not be read"),
             "{shape}: setup still warns and falls through: {}",
             stdout_of(&setup)
+        );
+        assert!(
+            stdout_of(&setup)
+                .contains("Skipping tool verification: no tool configuration was read"),
+            "{shape}: it probes nothing: {}",
+            stdout_of(&setup)
+        );
+        assert!(
+            stderr(&setup).contains("config:"),
+            "{shape}: the config failure is reported in its own words: {}",
+            stderr(&setup)
         );
         assert_eq!(
             h.host_record().unwrap()["image"],
@@ -4740,7 +4762,11 @@ fn an_unreadable_config_never_establishes_a_project_default() {
             .env("AGENT_VM_TEST_DEFAULT_IMAGE", &child)
             .args(["setup", "--no-verify"]);
         let setup = bounded(command);
-        assert!(setup.status.success(), "{shape}: {}", stderr(&setup));
+        assert!(
+            !setup.status.success(),
+            "{shape}: a broken config must not exit 0: {}",
+            stdout_of(&setup)
+        );
         assert_eq!(
             h.host_record().unwrap()["image"],
             child,

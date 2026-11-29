@@ -30,11 +30,11 @@
 //! # What "verify" means
 //!
 //! Verification probes exactly the tools the configuration *declares*
-//! ([`LaunchCatalog::declarations`], [`Catalog::Ready`]'s two-tier merge: the
-//! shipped defaults only when both tiers declare zero tools, otherwise the
-//! tools the tiers declare). The synthesized `shell` fallback is a launch
-//! affordance, not a declaration, so it is not verified; a command the
-//! configuration does not name is never checked.
+//! ([`LaunchCatalog::declarations`]). The synthesized `shell` fallback is a
+//! launch affordance, not a declaration, so it is not verified; a command the
+//! configuration does not name is never checked, and neither is anything when
+//! the configuration cannot be built — that run boots the image, warns, and then
+//! fails with the config error rather than reporting success.
 //!
 //! Every declared tool is required, identically on the default boot image and
 //! on any image the user selected (`--image`, `AGENT_VM_IMAGE_TAG`, or a config
@@ -153,10 +153,8 @@ pub async fn run(
 
     // Resolve the verification targets *before* pulling, so a broken config
     // still pulls and boots the image — setup's recovery path must not be
-    // blocked by a config typo. A broken config falls back to the compiled-in
-    // default tools (which cannot themselves be broken: a missing default entry
-    // is already a hard error) and reports that the configured image could not
-    // be read, using `--image`/env or the default boot image (D7).
+    // blocked by a config typo. A catalog that could not be built leaves nothing
+    // to verify: no tool was read, so no command is probed (#750).
     // A configuration that could not be *loaded* leaves the configured tiers
     // unknown, so the default-tier selection below is provisional and
     // establishes nothing (R3). A catalog that could not be built still carries
@@ -171,19 +169,27 @@ pub async fn run(
     } else {
         boot_image::ConfiguredTiers::Unreadable
     };
-    let verify_catalog = match catalog {
-        Catalog::Ready(catalog) => catalog,
+    // The two failures are different and are reported as such: an unreadable
+    // *image* setting falls back to `--image`/the default image and stays
+    // provisional, while a catalog that could not be built read its image
+    // settings fine and owes the user its own error — and a failing status. A
+    // config typo must not stop the boot, but `setup` must not report success
+    // for a configuration it could not build either.
+    if !images_read {
+        println!(
+            "==> Falling back to --image/AGENT_VM_IMAGE_TAG or the default boot image: \
+             the configured image settings could not be read"
+        );
+    }
+    let (targets, config_failure) = match catalog {
+        Catalog::Ready(catalog) => (verification_targets(&catalog), None),
         Catalog::Broken(error) => {
             println!(
                 "==> WARNING: tool configuration could not be read: {error:#}; \
                  run `agent-vm doctor`"
             );
-            println!("==> Falling back to the shipped default tools for verification");
-            println!(
-                "==> Falling back to --image/AGENT_VM_IMAGE_TAG or the default boot image: \
-                 the configured image settings could not be read"
-            );
-            config::default_launch_catalog().context("resolving the shipped default tools")?
+            println!("==> Skipping tool verification: no tool configuration was read");
+            (Vec::new(), Some(error))
         }
     };
 
@@ -197,13 +203,6 @@ pub async fn run(
     // adoption. Setup may already have created runtime state by now; only
     // `image pull` promises pre-prologue rejection.
     OciTarget::parse(&image).map_err(target_error)?;
-
-    // The verification scope is the resolved configuration's *declarations*,
-    // the same on the default boot image and on any image the user selected:
-    // the synthesized `shell` fallback is not a target, an undeclared shipped
-    // command is not probed, and every declared tool is fatal if it is missing
-    // or broken.
-    let targets = verification_targets(&verify_catalog);
 
     println!(
         "==> Acquiring {} into the microsandbox image cache",
@@ -224,6 +223,13 @@ pub async fn run(
         drop(prepared);
     }
 
+    // The boot image is established either way; the configuration that could not
+    // be built is the one thing left to report, in its own words — and `ready` is
+    // a claim about the whole run, so it is not made. `setup` must not exit 0 for
+    // a config it never read.
+    if let Some(error) = config_failure {
+        return Err(error);
+    }
     println!("==> {} ready", label.text());
     Ok(())
 }
@@ -280,7 +286,18 @@ async fn verify_image(
 
     // Per-tool `--version` checks, run independently so the error names which
     // one fails instead of a generic && short-circuit.
-    println!("==> Checking in-VM agent versions");
+    let target_count = targets.len();
+    // Only the declared tools are checked. A config that declares none — or that
+    // could not be built — leaves nothing to probe, so the boot is still made
+    // (setup's job is the image) and the user is told how to get tools to check.
+    if target_count == 0 {
+        println!(
+            "==> No declared tools to check; write them with \
+             `agent-vm tools print > ~/.config/agent-vm/config.toml`"
+        );
+    } else {
+        println!("==> Checking in-VM agent versions");
+    }
     for target in targets {
         // A direct argv exec (never a shell string), so a present-but-broken
         // binary fails rather than passing an exists-check.

@@ -202,6 +202,28 @@ fn command_rows(help: &str) -> Vec<(String, String)> {
     rows
 }
 
+/// The catalog verbs `-h` offers, in order: the `Commands:` rows minus the fixed
+/// built-ins, which no config file can add or remove.
+fn catalog_verbs(help: &str) -> Vec<String> {
+    const BUILTINS: [&str; 10] = [
+        "setup",
+        "msb",
+        "clipboard",
+        "doctor",
+        "secret",
+        "image",
+        "tools",
+        "access",
+        "run",
+        "help",
+    ];
+    command_rows(help)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .filter(|verb| !BUILTINS.contains(&verb.as_str()))
+        .collect()
+}
+
 fn declared_names(config: &toml::Table) -> Vec<String> {
     config["tools"]
         .as_array()
@@ -316,8 +338,10 @@ fn named_tools_print_in_the_requested_order() {
     assert_eq!(printed_names(&stdout_of(&out)), ["shell", "codex"]);
 }
 
-/// A1 from the user's side: the paste is not merely valid TOML, it produces the
-/// same verb list a launch would have offered without any config file.
+/// A1 from the user's side: the paste is not merely valid TOML, it is what turns
+/// the six agents into launch verbs. With no config file the only catalog verb is
+/// the `shell` fallback (#750); the paste adds the six agents, the declared
+/// `home:shell`, and keeps the bare `shell` affordance.
 #[test]
 fn pasted_output_is_the_same_verb_list() {
     let pasted_harness = Harness::new();
@@ -331,19 +355,22 @@ fn pasted_output_is_the_same_verb_list() {
     let defaults_harness = Harness::new();
     let with_defaults = defaults_harness.run(&["-h"]);
     assert_success(&with_defaults);
-    // #749 E3: the pasted `shell` declaration is qualified, so the paste adds
-    // exactly that one verb beside the shipped fallback the no-config catalog
-    // offers. Every other verb and description is identical.
-    let pasted = command_rows(&stdout_of(&with_paste));
-    assert!(
-        pasted.iter().any(|(verb, _)| verb == "home:shell"),
-        "the paste keeps the declaration as its qualified spelling: {pasted:?}"
+    // #749 E3: the pasted `shell` declaration is qualified, so the bare `shell`
+    // is still the fallback beside it.
+    assert_eq!(
+        catalog_verbs(&stdout_of(&with_paste)),
+        [
+            "dsh",
+            "pi",
+            "codex",
+            "opencode",
+            "claude",
+            "copilot",
+            "home:shell",
+            "shell"
+        ]
     );
-    let declarative: Vec<(String, String)> = pasted
-        .into_iter()
-        .filter(|(verb, _)| verb != "home:shell")
-        .collect();
-    assert_eq!(declarative, command_rows(&stdout_of(&with_defaults)));
+    assert_eq!(catalog_verbs(&stdout_of(&with_defaults)), ["shell"]);
 }
 
 /// The state USAGE warns about, edited the way it says to edit it: a file that
@@ -384,15 +411,20 @@ fn the_documented_edit_keeps_a_config_that_already_says_tools_empty() {
 
     let merged = harness.run(&["-h"]);
     assert_success(&merged);
-    let defaults_harness = Harness::new();
-    let with_defaults = defaults_harness.run(&["-h"]);
-    assert_success(&with_defaults);
-    // #749 E3: the same single qualified `home:shell` verb the paste adds.
-    let merged_rows: Vec<(String, String)> = command_rows(&stdout_of(&merged))
-        .into_iter()
-        .filter(|(verb, _)| verb != "home:shell")
-        .collect();
-    assert_eq!(merged_rows, command_rows(&stdout_of(&with_defaults)));
+    assert_eq!(
+        catalog_verbs(&stdout_of(&merged)),
+        [
+            "dsh",
+            "pi",
+            "codex",
+            "opencode",
+            "claude",
+            "copilot",
+            "home:shell",
+            "shell"
+        ],
+        "the documented edit produces the starter's verb list"
+    );
 
     // `-h` equality proves the catalog loads; it cannot tell the documented edit
     // from an overwrite that drops everything else, so pin the rest of the file.

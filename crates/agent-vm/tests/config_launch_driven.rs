@@ -1544,7 +1544,7 @@ fn intercept_rule_hosts(config: &serde_json::Value) -> Vec<&str> {
 /// *credential* facets and leaves its *configuration and persistence* alone.
 #[test]
 fn a_same_named_authorization_replaces_the_built_in_but_not_its_configuration() {
-    let harness = Harness::warm(); // seeds ~/.claude/.credentials.json
+    let harness = Harness::starter(); // seeds ~/.claude/.credentials.json
     write_credentials(&harness.home_root, YAML_ANTHROPIC);
     let out = harness.launch_with_env(
         "claude",
@@ -1826,7 +1826,7 @@ fn the_override_does_not_bypass_a_tool_env_conflict() {
 /// contract rather than an unstated omission.
 #[test]
 fn the_override_does_not_bypass_a_built_in_missing_credential() {
-    let harness = Harness::new();
+    let harness = Harness::cold_starter();
     std::fs::remove_file(harness.home_root.join(".claude/.credentials.json")).unwrap();
     assert_the_override_does_not_bypass(
         &harness,
@@ -1898,7 +1898,7 @@ fn the_override_warns_and_proceeds_for_an_unavailable_required_credential() {
 /// launch proceeds instead of bailing.
 #[test]
 fn a_replaced_provider_does_not_inherit_the_built_in_requirement() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     std::fs::remove_file(harness.home_root.join(".claude/.credentials.json")).unwrap();
     write_credentials(&harness.home_root, YAML_ANTHROPIC);
     let out = harness.launch_with_env(
@@ -1917,7 +1917,7 @@ fn a_replaced_provider_does_not_inherit_the_built_in_requirement() {
 /// A renamed replacement never publishes the host's raw key (#163).
 #[test]
 fn a_renamed_replacement_does_not_forward_the_hosts_raw_key() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     write_credentials(
         &harness.home_root,
         "credentials:\n  - service: anthropic\n    apiKey:\n      name: MY_KEY\n      sentinelEnv: true\n      inject: [{domain: api.anthropic.example, header: x-api-key, format: \"%s\"}]\n",
@@ -1946,7 +1946,7 @@ fn a_renamed_replacement_does_not_forward_the_hosts_raw_key() {
 /// host's own variable name, nothing is forwarded and no notice fires.
 #[test]
 fn a_same_named_replacement_does_not_warn_about_raw_forwarding() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     write_credentials(&harness.home_root, YAML_ANTHROPIC);
     let out = harness.launch_with_env(
         "claude",
@@ -2032,7 +2032,7 @@ fn a_sentinel_opencode_replacement_publishes_the_key_but_retires_the_model_pin()
 /// absence below is the replacement's doing, not a missing host credential.
 #[test]
 fn a_replaced_copilot_still_gets_its_trust_configuration_and_no_token() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     write_credentials(
         &harness.home_root,
         "credentials:\n  - service: copilot\n    apiKey:\n      name: COPILOT_TOKEN\n      sentinelEnv: true\n      inject: [{domain: api.githubcopilot.com, scheme: bearer}]\n",
@@ -2431,7 +2431,7 @@ fn launcher_herdr_vars_are_not_in_assembled_guest_env() {
 /// `std::process::id()`, so the dump carries the spawned PID.
 #[test]
 fn a_hinted_launch_reexecs_once_with_the_label_and_keeps_its_pid() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let (out, pid) = harness.launch_with_env_and_pid("pi", &[], &[("HERDR_ENV", "1")]);
     let stderr = stderr_of(&out);
     assert_eq!(
@@ -3517,10 +3517,10 @@ fn help_with_no_argument_still_prints_help_and_exits_zero() {
 // ---------------------------------------------------------------------------
 
 /// The acceptance criterion "`agent-vm shell` works with an empty `tools`
-/// list". A config that exists but declares no tools falls back to the
-/// compiled-in defaults — `shell` among them — and the launch reaches the
-/// debug dumps as usual. T4c/T4d pin the resolved catalog; this pins the
-/// whole CLI/launch path.
+/// list". A config that exists but declares no tools leaves only the fallback
+/// (#750): `--help` lists `shell` and no agent, and the launch still reaches the
+/// debug dumps. T4c/T4d pin the resolved catalog; this pins the whole
+/// CLI/launch path.
 #[test]
 fn an_empty_tools_list_still_registers_and_launches_shell() {
     let harness = Harness::warm();
@@ -3533,10 +3533,11 @@ fn an_empty_tools_list_still_registers_and_launches_shell() {
         stderr_of(&help)
     );
     let help_text = stdout_of(&help);
-    for tool in DEFAULT_TOOLS {
+    assert_eq!(help_tool_order(&help_text), ["shell"], "{help_text}");
+    for agent in &DEFAULT_TOOLS[..DEFAULT_TOOLS.len() - 1] {
         assert!(
-            help_text.contains(tool),
-            "`{tool}` must be registered from the built-in defaults: {help_text}"
+            !help_text.contains(&format!("\n  {agent} ")),
+            "`{agent}` must not be a verb without a declaration: {help_text}"
         );
     }
 
@@ -5554,12 +5555,12 @@ fn help_tool_order(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn image_only_config_keeps_all_shipped_runtime_tools() {
+fn image_only_config_offers_only_the_shell_fallback() {
     // Normalized SDK dumps tokenize the acquired digest, not the selected tag.
-    // Baseline: the shipped defaults, booting a named image via `--image`.
+    // Baseline: no declaration at all, booting a named image via `--image`.
     let baseline_harness = Harness::warm();
     let baseline_out = baseline_harness.launch_argv(
-        "claude",
+        "shell",
         &["--image", PROJECT_REF],
         &[("AGENT_VM_TEST_DEFAULT_IMAGE", default_ref())],
     );
@@ -5569,7 +5570,9 @@ fn image_only_config_keeps_all_shipped_runtime_tools() {
         "localhost:1/project@$FIXTURE_DIGEST"
     );
 
-    // Every image-only shape keeps the shipped tools and changes only the image.
+    // Every image-only shape selects its image and changes nothing else: a
+    // config key that is not a tool declaration still declares no tool, so the
+    // catalog stays the `shell` fallback (#750).
     let variants: [(&str, Option<&str>, Option<&str>, bool); 4] = [
         ("user only", Some(PROJECT_REF), None, false),
         ("project only", None, Some(PROJECT_REF), false),
@@ -5593,7 +5596,7 @@ fn image_only_config_keeps_all_shipped_runtime_tools() {
         }
 
         let out = harness.launch_argv(
-            "claude",
+            "shell",
             &[],
             &[("AGENT_VM_TEST_DEFAULT_IMAGE", default_ref())],
         );
@@ -5605,23 +5608,37 @@ fn image_only_config_keeps_all_shipped_runtime_tools() {
         );
         assert_eq!(config, baseline, "{name}: only the image field may change");
 
-        // Help and doctor still list all seven shipped verbs, in order.
+        // Help and doctor offer the one fallback verb, and no agent.
         let help = harness.builtin(&["--help"], &[]);
         assert_eq!(
             help_tool_order(&stdout_of(&help)),
-            DEFAULT_TOOLS,
-            "{name}: help verb order"
+            ["shell"],
+            "{name}: help verb list"
         );
         let doctor = harness.builtin(&["doctor"], &[]);
         assert_eq!(
             doctor_tool_order(&stdout_of(&doctor)),
-            DEFAULT_TOOLS,
-            "{name}: doctor verb order"
+            ["shell"],
+            "{name}: doctor verb list"
+        );
+        let claude = harness.launch_argv(
+            "claude",
+            &[],
+            &[("AGENT_VM_TEST_DEFAULT_IMAGE", default_ref())],
+        );
+        assert!(
+            !claude.status.success(),
+            "{name}: an undeclared agent must not launch"
+        );
+        assert!(
+            !stderr_of(&claude).contains(CONFIG_MARKER),
+            "{name}: an undeclared agent must not boot: {}",
+            stderr_of(&claude)
         );
     }
 
-    // A user image-only tier plus project custom tools: the project tools still
-    // replace the shipped tools (ADR-0015), and the project image wins (ADR-0074).
+    // A user image-only tier plus project custom tools: the project tools are
+    // the catalog (ADR-0015), and the project image wins (ADR-0074).
     let harness = Harness::warm();
     harness.write_user(&format!("image = \"{USER_REF}\"\n"));
     harness.write_project(&format!(
@@ -5644,8 +5661,9 @@ fn image_only_config_keeps_all_shipped_runtime_tools() {
         &[("AGENT_VM_TEST_DEFAULT_IMAGE", default_ref())],
     );
     assert!(
-        stderr_of(&claude).contains("unrecognized subcommand"),
-        "project tools replace the shipped tools"
+        !claude.status.success() && !stderr_of(&claude).contains(CONFIG_MARKER),
+        "a project declaration list without `claude` must refuse it before any boot: {}",
+        stderr_of(&claude)
     );
 }
 
@@ -7360,7 +7378,7 @@ fn rejected_allowance_is_refused_before_launch_state_is_created() {
     std::fs::write(mount_source.path().join("sentinel"), "seed").unwrap();
 
     // Rejected: the hostname allowance stops the launch at parse time.
-    let rejected = Harness::new();
+    let rejected = Harness::cold_starter();
     let mount = format!("{}:/forked:fork", mount_source.path().display());
     let out = rejected.launch(
         "claude",
@@ -7408,7 +7426,7 @@ fn rejected_allowance_is_refused_before_launch_state_is_created() {
     // Positive control: the same launch with a TLS hostname allowance reaches the
     // (expected) bogus-image failure, having created the state the rejection
     // must avoid.
-    let control = Harness::warm();
+    let control = Harness::starter();
     let mount = format!("{}:/forked:fork", mount_source.path().display());
     let out = control.launch(
         "claude",
@@ -7627,7 +7645,7 @@ fn a_nondefault_ceiling_reaches_the_builder_and_cli_beats_env() {
 /// number, and the booted shape is still one vCPU.
 #[test]
 fn a_single_vcpu_ceiling_boots_one_vcpu_and_collapses_its_axis() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_argv(
         "claude",
         &[
@@ -7765,7 +7783,13 @@ fn user_network_refusal_is_rendered_in_doctor_tool_configuration() {
 /// default-deny list.
 #[test]
 fn credential_provisioning_adds_no_egress() {
+    // The narrowest credential-bearing declaration: `claude`'s provider, no
+    // `network_requests`. The starter cannot serve here — its templates declare
+    // destinations, which a declared launch now grants (#750, G6).
     let harness = Harness::warm();
+    harness.write_user(
+        "[[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
+    );
     let out = harness.launch_default("claude");
     let config = normalized_config(&harness, &out);
     assert_eq!(config["network"]["policy"]["default_egress"], "deny");
@@ -7907,9 +7931,6 @@ fn hostname_allowance_survives_the_credential_overlay() {
 }
 
 // #307 — tool network requests
-const REQUEST_SCOPE: &str =
-    "public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply)";
-const REQUEST_HINT: &str = "==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names";
 const FETCHER: &str = "[[tools]]\nname = \"fetcher\"\ncommand = \"/bin/echo\"\ntools = []\n";
 const FETCH_REQUESTS: &str =
     "network_requests = [\"api.example.com\",\"tcp://git.corp.example:8443\"]\n";
@@ -7920,75 +7941,11 @@ fn request_block(stderr: &str) -> Vec<&str> {
         .take_while(|l| l.starts_with("==> Tool network requests") || l.starts_with("==>   "))
         .collect()
 }
-#[test]
-fn requests_unmet_launch_continues_and_proxy_order() {
-    // The ADR-0039 unmet report now belongs to the compiled-in defaults alone
-    // (#735): an authorized tool's requests are granted, so only a shipped tool
-    // can leave declarations unmatched. `claude`'s three shipped requests are
-    // the fixture; the launch still continues.
-    const UNMET: [&str; 3] = [
-        "api.anthropic.com",
-        "mcp-proxy.anthropic.com",
-        "platform.claude.com",
-    ];
-    for proxy in [false, true] {
-        let h = Harness::warm();
-        let out = h.launch_with_env(
-            "claude",
-            &[],
-            if proxy {
-                &[("HTTPS_PROXY", "http://127.0.0.1:9")]
-            } else {
-                &[]
-            },
-        );
-        let stderr = stderr_of(&out);
-        assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
-        let mut expected = vec![format!(
-            "==> Tool network requests (built-in defaults): 3 of 3 not covered by this launch's {REQUEST_SCOPE}; requests never grant access and the launch continues"
-        )];
-        expected.extend(UNMET.map(|name| format!("==>   unmet: {name}")));
-        expected.push(REQUEST_HINT.into());
-        assert_eq!(request_block(&stderr), expected);
-        let start = stderr.find("==> Egress policy:").unwrap();
-        let lines: Vec<_> = stderr[start..]
-            .lines()
-            .take(if proxy { 3 + 5 } else { 2 + 5 })
-            .collect();
-        assert_eq!(
-            lines[0],
-            "==> Egress policy: all guest egress denied (opt in with --allow-internet-egress, --allow-egress, --allow-lan or --allow-host)"
-        );
-        assert_eq!(
-            lines[1],
-            "==> Egress DNS: queries denied (NXDOMAIN when forwarder is available; use IP or hostname allowances)"
-        );
-        if proxy {
-            assert!(lines[2].starts_with("==> Guest egress proxy:"));
-        }
-        assert_eq!(&lines[if proxy { 3 } else { 2 }..], expected);
-        // V10: the compiled-in defaults keep ADR-0036 default-deny. Their
-        // requests are reported, never granted, so the policy carries no rule.
-        let network = debug_config_json(&stderr)["network"].clone();
-        assert_eq!(
-            network["policy"],
-            default_deny_policy(),
-            "requests must never grant authority to a compiled-in default"
-        );
-        assert_eq!(
-            stderr
-                .lines()
-                .filter(|l| l.contains("Tool network requests"))
-                .count(),
-            1
-        );
-        assert_eq!(stderr.lines().filter(|l| l.contains("unmet:")).count(), 3);
-    }
-}
+
 /// #735: an **authorized** user tool's own requests are granted by that
 /// authorization, so the ADR-0039 report is not printed at all — whatever the
-/// flags add. The unmet polarity is pinned against the shipped defaults in
-/// `requests_unmet_launch_continues_and_proxy_order`.
+/// flags add. No launch can print one since #750 (see
+/// `requests_report_never_prints_for_a_declared_launch`).
 #[test]
 fn requests_of_an_authorized_tool_are_granted_and_unreported() {
     let h = Harness::warm();
@@ -8085,34 +8042,13 @@ fn requests_rejected_before_state_both_tiers() {
     }
 }
 #[test]
-fn requests_report_cap_network_refusal_and_own_tool_only() {
-    // The cap applies to the unmet list, and after #735 only the shipped
-    // defaults can leave requests unmet. `pi` reports eleven — its own ten plus
-    // `codex`'s `api.openai.com` through the `tools` edge (#749 AC2/AC3) — so
-    // the eighth is the last shown and the remainder is one counted line.
-    let h = Harness::warm();
-    let stderr = stderr_of(&h.launch("pi", &[]));
-    assert!(stderr.contains(CONFIG_MARKER));
-    let mut expected = vec![format!(
-        "==> Tool network requests (built-in defaults): 11 of 11 not covered by this launch's {REQUEST_SCOPE}; requests never grant access and the launch continues"
-    )];
-    expected.extend(
-        [
-            "api.anthropic.com",
-            "api.openai.com",
-            "auth.openai.com",
-            "chatgpt.com",
-            "cloudcode-pa.googleapis.com",
-            "daily-cloudcode-pa.googleapis.com",
-            "daily-cloudcode-pa.sandbox.googleapis.com",
-            "mcp-proxy.anthropic.com",
-        ]
-        .map(|name| format!("==>   unmet: {name}")),
-    );
-    expected.push("==>   … and 3 more not shown".into());
-    expected.push(REQUEST_HINT.into());
-    assert_eq!(request_block(&stderr), expected);
-    assert_eq!(stderr.matches("unmet:").count(), 8);
+fn requests_report_never_prints_for_a_declared_launch() {
+    // Since #750 no launch can fall back to a compiled-in catalog, so no launch
+    // can leave a request unmet: a declared tool's requests are granted, and the
+    // ADR-0039 report is unreachable from here (its renderer is unit-tested
+    // only). What is still reachable is the *absence* of the report — including
+    // when the config is broken, where the launch never gets far enough to print
+    // one.
     let h = Harness::warm();
     // A project load error keeps the deferred-error clause alive: a broken config
     // produces no request report at all. #738 P3 made a project `[mount_sets]`
@@ -8357,45 +8293,6 @@ fn requests_runtime_input_noninterference() {
         }
     }
 }
-#[test]
-fn requests_numeric_lan_host_grants_never_cover_a_name() {
-    // Documented false-unmet case: IP/CIDR, `--allow-lan` and `--allow-host`
-    // are never matched to names, so the report still calls every request unmet;
-    // the hint line says so explicitly. Only the shipped defaults can show it
-    // now (#735).
-    //
-    // The companion port-scope half — a bare grant does not cover an explicit
-    // `tcp://HOST:PORT` request and the explicit grant does not cover the bare
-    // one — is now unit-level, at
-    // `egress_policy::tests::hostname_tests::network_request_coverage_matches_policy_rules`,
-    // because a shipped tool declares no ported request to reach it from here.
-    let h = Harness::warm();
-    let stderr = stderr_of(&h.launch(
-        "claude",
-        &[
-            "--allow-lan",
-            "--allow-host",
-            "--allow-egress",
-            "10.0.0.0/8",
-        ],
-    ));
-    assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
-    let mut expected = vec![format!(
-        "==> Tool network requests (built-in defaults): 3 of 3 not covered by this launch's {REQUEST_SCOPE}; requests never grant access and the launch continues"
-    )];
-    expected.extend(
-        [
-            "api.anthropic.com",
-            "mcp-proxy.anthropic.com",
-            "platform.claude.com",
-        ]
-        .map(|name| format!("==>   unmet: {name}")),
-    );
-    expected.push(REQUEST_HINT.into());
-    assert_eq!(request_block(&stderr), expected);
-    assert_eq!(stderr.matches("unmet:").count(), 3);
-}
-
 const PN_ORACLES: &str =
     include_str!("../../../script/test/fixtures/persisted-network/expected-stderr.tsv");
 
@@ -9050,208 +8947,176 @@ const SHIPPED_REQUESTS: [(&str, &[&str]); 7] = [
     ("shell", &[]),
 ];
 
-fn shipped_request_block(tier: &str, total: usize, unmet: &[&str]) -> Vec<String> {
-    if total == 0 {
-        return vec![];
-    }
-    if unmet.is_empty() {
-        return vec![format!(
-            "==> Tool network requests ({tier}): all {total} covered by this launch's {REQUEST_SCOPE}; requests never grant access"
-        )];
-    }
-    let mut lines = vec![format!(
-        "==> Tool network requests ({tier}): {} of {total} not covered by this launch's {REQUEST_SCOPE}; requests never grant access and the launch continues",
-        unmet.len()
-    )];
-    // The report shows at most eight names, then a count (`network_requests`'s
-    // `reported`), so the oracle models the cap rather than assuming it.
-    let shown = unmet.len().min(8);
-    lines.extend(
-        unmet[..shown]
-            .iter()
-            .map(|name| format!("==>   unmet: {name}")),
-    );
-    if unmet.len() > shown {
-        lines.push(format!(
-            "==>   … and {} more not shown",
-            unmet.len() - shown
-        ));
-    }
-    lines.push(REQUEST_HINT.into());
-    lines
+/// The independent oracle for a starter verb's granted rules: one egress allow
+/// per folded hostname, TCP/443, sorted the way the launcher emits them. The
+/// whole rule is written out — action, protocol and port included — so a grant
+/// that widened a destination's authority would fail here, not only a dropped
+/// name.
+fn expected_hostname_rules(names: &[&str]) -> serde_json::Value {
+    let mut names: Vec<&str> = names.to_vec();
+    names.sort_unstable();
+    serde_json::json!(
+        names
+            .into_iter()
+            .map(|name| serde_json::json!({
+                "direction": "egress",
+                "destination": {"domain": name},
+                "protocols": ["tcp"],
+                "ports": [{"start": 443, "end": 443}],
+                "action": "allow",
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
+/// The shell fallback's granted set under the starter: every template's folded
+/// destinations plus `opencode`'s `models.opencode.ai`, hand-transcribed.
+const SHELL_FALLBACK_REQUESTS: [&str; 12] = [
+    "api.anthropic.com",
+    "api.openai.com",
+    "auth.openai.com",
+    "chatgpt.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "mcp-proxy.anthropic.com",
+    "models.opencode.ai",
+    "oauth2.googleapis.com",
+    "pi.dev",
+    "platform.claude.com",
+];
+
+/// **AC1/AC5, the egress half.** Under the printed starter each verb's policy
+/// carries exactly its declared destinations as TCP/443 hostname allows, and no
+/// launch prints the ADR-0039 report — the starter's templates are authority now.
+/// This is the control of mutation row `closure-requests-fold-dropped`.
 #[test]
-fn shipped_default_network_requests_default_deny() {
+fn starter_tool_network_requests_are_granted() {
+    let h = Harness::starter();
     for (tool, names) in SHIPPED_REQUESTS {
-        let h = Harness::warm();
         let out = h.launch_default(tool);
         let text = stderr_of(&out);
+        assert!(text.contains(CONFIG_MARKER), "{tool}: {text}");
         assert!(
-            text.contains(CONFIG_MARKER) && text.contains("guest command"),
-            "{tool}: {text}"
+            !text.contains("==> Tool network requests"),
+            "{tool}: a declared launch reports nothing: {text}"
         );
+        let config = normalized_config(&h, &out);
         assert_eq!(
-            request_block(&text),
-            shipped_request_block("built-in defaults", names.len(), names),
+            config["network"]["policy"]["rules"],
+            expected_hostname_rules(if tool == "shell" {
+                &SHELL_FALLBACK_REQUESTS
+            } else {
+                names
+            }),
             "{tool}"
         );
-        if !names.is_empty() {
-            let report = text.find("==> Tool network requests").unwrap();
-            for notice in ["==> Egress policy:", "==> Egress DNS:"] {
-                assert!(text.find(notice).unwrap() < report, "{text}");
-            }
-            if let Some(pos) = text.find("==> Guest egress proxy:") {
-                assert!(pos < report, "{text}");
-            }
-            assert!(report < text.find(CONFIG_MARKER).unwrap());
-        }
-    }
-    let h = Harness::warm();
-    let text =
-        stderr_of(&h.launch_with_env("claude", &[], &[("HTTPS_PROXY", "http://127.0.0.1:9")]));
-    assert!(text.contains(CONFIG_MARKER));
-    assert_eq!(
-        request_block(&text),
-        shipped_request_block("built-in defaults", 3, SHIPPED_REQUESTS[4].1)
-    );
-    assert!(
-        text.find("==> Guest egress proxy:").unwrap()
-            < text.find("==> Tool network requests").unwrap()
-    );
-}
-
-#[test]
-fn shipped_default_network_requests_partial_and_public_coverage() {
-    let names = SHIPPED_REQUESTS[4].1;
-    for (flags, unmet) in [
-        (vec![], names),
-        (vec!["--allow-egress", "api.anthropic.com:443"], &names[1..]),
-        (vec!["--allow-egress", "api.anthropic.com:8443"], names),
-        (vec!["--allow-internet-egress"], &[][..]),
-    ] {
-        let h = Harness::warm();
-        let text = stderr_of(&h.launch("claude", &flags));
-        assert!(text.contains(CONFIG_MARKER), "{text}");
+        // The grant narrows nothing else: what is not declared is still denied.
         assert_eq!(
-            request_block(&text),
-            shipped_request_block("built-in defaults", 3, unmet)
-        );
-        assert_eq!(text.matches("Tool network requests (").count(), 1);
-    }
-    for (tool, names) in SHIPPED_REQUESTS
-        .into_iter()
-        .filter(|(_, names)| !names.is_empty())
-    {
-        let h = Harness::warm();
-        let text = stderr_of(&h.launch(tool, &["--allow-internet-egress"]));
-        assert!(text.contains(CONFIG_MARKER));
-        assert_eq!(
-            request_block(&text),
-            shipped_request_block("built-in defaults", names.len(), &[])
+            config["network"]["policy"]["default_egress"], "deny",
+            "{tool}"
         );
     }
-    let h = Harness::warm();
-    h.write_user("[[tools]]\nname = \"claude\"\ncommand = \"claude\"\n");
-    h.write_project(
-        "[[tools]]\nname = \"other\"\ncommand = \"echo\"\nnetwork_requests = [\"other.example\"]\n",
-    );
-    for tool in ["claude", "shell"] {
-        let text = stderr_of(&h.launch_default(tool));
-        assert!(text.contains(CONFIG_MARKER));
-        assert!(request_block(&text).is_empty());
-    }
-    // A **project** tool is authorizable (#735), so `other`'s request is now
-    // granted rather than reported unmet — the shipped defaults keep the unmet
-    // report, and everything else grants.
-    let out = h.launch_default("other");
-    let text = stderr_of(&out);
-    assert!(text.contains(CONFIG_MARKER));
-    assert!(request_block(&text).is_empty(), "{text}");
+    // The declared `shell` is the user's own entry and declares nothing, while
+    // the bare `shell` above is the affordance that folds the header's six names.
+    let out = h.launch_default("home:shell");
+    assert!(stderr_of(&out).contains(CONFIG_MARKER));
     assert_eq!(
         domain_rules_of(&normalized_config(&h, &out)),
-        [("other.example".to_owned(), vec![443])]
+        [],
+        "a declaration is granted only what it declares"
     );
 }
 
+/// The other half of the same fact, and Finding 2's control: with **no** config
+/// nothing is granted. Bare `shell` and the direct route boot at default-deny,
+/// and an agent name — which is not a verb at all — never reaches a boot.
 #[test]
-fn shipped_default_network_requests_noninterference() {
-    let mut stripped: toml::Value =
-        toml::from_str(include_str!("../src/default-tools.toml")).unwrap();
-    for tool in stripped["tools"].as_array_mut().unwrap() {
-        tool.as_table_mut().unwrap().remove("network_requests");
-    }
-    // toml's production dependency is parse-only. These shipped field values
-    // use strings, booleans, arrays and inline env tables; no serializer feature needed.
-    fn field(value: &toml::Value) -> String {
-        match value {
-            toml::Value::Table(table) => format!(
-                "{{ {} }}",
-                table
-                    .iter()
-                    .map(|(key, value)| format!("{key} = {}", field(value)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            _ => serde_json::to_string(value).unwrap(),
-        }
-    }
-    // #749: the shipped list is what makes the built-in `shell` provision its six
-    // agents, so the pasted equivalent has to carry the same grant.
-    let stripped: String =
-        "default_tools = [\"dsh\", \"pi\", \"codex\", \"opencode\", \"claude\", \"copilot\"]\n"
-            .to_string()
-            + &stripped["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| {
-                    format!(
-                        "[[tools]]\n{}\n",
-                        tool.as_table()
-                            .unwrap()
-                            .iter()
-                            .map(|(key, value)| format!("{key} = {}", field(value)))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    )
-                })
-                .collect::<String>();
-    for (tool, _) in SHIPPED_REQUESTS {
-        let mut captures = Vec::new();
-        for project in [false, true] {
-            let h = Harness::warm();
-            if project {
-                h.write_project(&stripped);
-            }
-            let out = h.launch_default(tool);
-            let text = stderr_of(&out);
-            assert!(text.contains(CONFIG_MARKER));
-            let config = normalized_config(&h, &out);
-            let state = snapshot(&h.state_root.join(project_hash(&h.project_root)));
-            let notices: Vec<_> = text
-                .lines()
-                .filter(|line| {
-                    line.starts_with("==> Egress policy:") || line.starts_with("==> Egress DNS:")
-                })
-                .map(str::to_owned)
-                .collect();
-            captures.push((config, state, notices));
-        }
-        // Fixed-list snapshot includes credential bytes: never print values on failure.
-        assert!(
-            captures[0].0 == captures[1].0,
-            "{tool}: normalized SandboxConfig changed"
-        );
-        assert!(
-            captures[0].1 == captures[1].1,
-            "{tool}: fixed-list state or HOME symlinks changed"
-        );
+fn no_config_launches_grant_no_destination() {
+    let h = Harness::warm();
+    let out = h.launch_default("shell");
+    assert!(stderr_of(&out).contains(CONFIG_MARKER));
+    assert_eq!(
+        normalized_config(&h, &out)["network"]["policy"],
+        default_deny_policy()
+    );
+    assert!(
+        !stderr_of(&out).contains("==> Tool network requests"),
+        "{}",
+        stderr_of(&out)
+    );
+    for form in DIRECT_FORMS {
+        let out = h.direct(DirectInvocation {
+            form,
+            options: &["--image", BOGUS_IMAGE, "--no-git"],
+            vector: &["probe"],
+            envs: &[],
+        });
+        assert_eq!(out.status.code(), Some(125), "{form:?}");
         assert_eq!(
-            captures[0].2, captures[1].2,
-            "{tool}: authority notices changed"
+            debug_config_json(&stderr_of(&out))["network"]["policy"],
+            default_deny_policy(),
+            "{form:?}: the direct route grants nothing"
         );
     }
+    for tool in [
+        "dsh",
+        "pi",
+        "codex",
+        "opencode",
+        "claude",
+        "copilot",
+        "home:shell",
+    ] {
+        let out = h.launch_default(tool);
+        assert!(!out.status.success(), "{tool} must not launch");
+        assert!(
+            !stderr_of(&out).contains(CONFIG_MARKER),
+            "{tool} must not boot: {}",
+            stderr_of(&out)
+        );
+    }
+}
+
+/// A starter launch grants hostnames, so a host proxy it cannot honour refuses
+/// it before the boot; the same launch without a proxy boots with exactly those
+/// grants (Finding 2's pair).
+#[test]
+fn starter_launch_with_a_host_proxy_is_refused_and_its_twin_boots() {
+    let h = Harness::starter();
+    let refused = h.launch_with_env("claude", &[], &[("HTTPS_PROXY", "http://127.0.0.1:9")]);
+    let stderr = stderr_of(&refused);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("hostname allowances cannot be enforced through the host HTTP proxy"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("authorized tool \"claude\" grants its network_requests for this launch"),
+        "the refusal names the declaration to remove: {stderr}"
+    );
+    assert!(!stderr.contains(CONFIG_MARKER), "{stderr}");
+    assert!(
+        !h.home_root
+            .join(".config/agent-vm/image-pins.json")
+            .exists(),
+        "a refused launch approves nothing"
+    );
+
+    let booted = h.launch("claude", &[]);
+    assert!(
+        stderr_of(&booted).contains(CONFIG_MARKER),
+        "{}",
+        stderr_of(&booted)
+    );
+    assert_eq!(
+        domain_rules_of(&normalized_config(&h, &booted)),
+        [
+            ("api.anthropic.com".to_owned(), vec![443]),
+            ("mcp-proxy.anthropic.com".to_owned(), vec![443]),
+            ("platform.claude.com".to_owned(), vec![443]),
+        ]
+    );
 }
 
 const IMAGE_METADATA_REFUSAL: &str = "the boot image's environment could not be read, so agent-vm cannot verify that a `sentinelEnv: false` variable is unset in the guest";
@@ -9574,7 +9439,7 @@ fn an_unset_env_source_does_not_fall_back_to_a_stored_value() {
 }
 #[test]
 fn host_api_key_variables_are_never_forwarded() {
-    let h = Harness::warm();
+    let h = Harness::starter();
     let out = h.launch_with_env(
         "claude",
         &[],
@@ -11271,7 +11136,7 @@ fn both_direct_spellings_share_one_observation() {
 /// keeps anyhow's status 1 for a catalog tool, in the same harness.
 #[test]
 fn only_the_direct_route_maps_a_failed_runtime_to_125() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let direct = harness.direct(DirectInvocation {
         form: Form::Separator,
         options: &["--image", BOGUS_IMAGE, "--no-git"],
@@ -11485,7 +11350,7 @@ fn catalog_launches_refuse_a_prefix_terminal_control_before_boot() {
         (vec!["--no-tty"], "claude"),
         (vec!["-T"], "shell"),
     ] {
-        let mut harness = Harness::warm();
+        let mut harness = Harness::starter();
         harness.use_launch_runtime();
         let runtime_log_before = harness.msb_log();
         let mut cmd = harness.base_command();

@@ -19,14 +19,16 @@
 //! project-side file may add whole tool definitions the user did not write; a name
 //! the user did write is authoritative and the entire user definition wins (never a
 //! field-by-field merge). Resolved order is user declarations first, then
-//! project-side declarations in source order. Only when **every** list is empty do
-//! the seven compiled-in defaults (embedded from `default-tools.toml`) apply.
+//! project-side declarations in source order. No readable declaration means no
+//! agent verb: the catalog then holds the synthesized `shell` fallback and
+//! nothing else. `default-tools.toml` is the printer's inventory of templates,
+//! and its `shell` block is the one definition the runtime still reads.
 //!
 //! ```text
 //! :trust source -----> parse + validate --+--> retained definitions --> launch
 //! project config ----> parse + validate --+    every tier, hidden       verbs
 //! each other source -> parse + validate --+    same-name losers too
-//! all empty? -> embedded defaults --------+
+//! nothing declared? -> the `shell` fallback alone
 //! ```
 //!
 //! Every tier is parsed and validated *before* merging, so an invalid
@@ -220,9 +222,12 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     "help",
 ];
 
-/// The compiled-in fallback catalog (see the file's own header for the order
-/// and the empty-argv rationale). Parsed through the same raw-to-validated
-/// path as user input, so a typo here is a test-detected programming error.
+/// The shipped tool templates (see the file's own header for the order and the
+/// empty-argv rationale). A **printer's inventory**: `agent-vm tools print`
+/// emits every block, and the runtime reads exactly one of them — the `shell`
+/// block, isolated by [`builtin_shell_text`] before any typed decode (#750).
+/// Parsed through the same raw-to-validated path as user input, so a typo here
+/// is a test-detected programming error.
 const DEFAULT_TOOLS_TOML: &str = include_str!("default-tools.toml");
 
 // ---------------------------------------------------------------------------
@@ -342,7 +347,7 @@ pub(crate) struct ConfigReport {
     /// The one resolver both set kinds and both flags answer through (#738).
     /// Cheap to clone: every table is a shared handle.
     set_scopes: crate::set_scope::SetScopes,
-    uses_defaults: bool,
+    declares_no_tools: bool,
     conflicts: Vec<ConfigConflict>,
     /// What the project config sourced (ADR-0074), in declaration order.
     sources: SourcesReport,
@@ -430,10 +435,10 @@ impl ConfigReport {
         self.user_mounts.as_ref()
     }
 
-    /// True when neither file declared a tool and the compiled-in defaults
-    /// supplied the catalog.
-    pub(crate) fn uses_defaults(&self) -> bool {
-        self.uses_defaults
+    /// True when no readable tier declares a tool, so the catalog is the
+    /// synthesized `shell` fallback alone (#750).
+    pub(crate) fn declares_no_tools(&self) -> bool {
+        self.declares_no_tools
     }
 
     /// Cross-tier conflicts in project declaration order; empty for a clean
@@ -497,9 +502,9 @@ impl ConfigReport {
 
 /// Resolve every retained definition, then select the launch verbs and append
 /// the built-in `shell` fallback when no launch winner claims that name. The one
-/// constructor for both a loaded config ([`ConfigReport::into_launch_catalog`])
-/// and the compiled-in defaults ([`default_launch_catalog`]), so the fallback
-/// cannot differ between them.
+/// constructor for a loaded config ([`ConfigReport::into_launch_catalog`]), so
+/// the fallback cannot differ between a config that declares tools and one that
+/// declares none.
 ///
 /// Resolution runs *before* selection because a hidden definition still supplies
 /// its own file's references (#395). The fallback is resolved from a singleton
@@ -513,7 +518,8 @@ fn catalog_from_tools(
     let name_conflicts = std::mem::take(&mut tools.conflicts);
     // Suppression follows **launch slots**, never names: the fallback is added
     // unless some retained definition actually claimed the bare `shell` route,
-    // which only a project entry (or the shipped catalog itself) can do (E3/F6).
+    // which only a project entry (or a built-in, when the fallback scope itself
+    // is being resolved) can do (E3/F6).
     // A user or sourced `shell` reachable as `home:shell`/`repo:shell` therefore
     // cannot delete the fallback, and two colliding sourced shells leave the
     // bare route to it.
@@ -543,17 +549,6 @@ fn catalog_from_tools(
         declared_len,
         direct,
     })
-}
-
-/// The compiled-in default launch catalog, resolved without touching the
-/// environment. Used by `setup` to verify the shipped tools when a project or
-/// user config is broken (a missing default entry is already a hard error, so
-/// this cannot itself fail on the shipped catalog), and by tests.
-pub(crate) fn default_launch_catalog() -> Result<LaunchCatalog> {
-    catalog_from_tools(
-        ResolvedTools::from_defaults(default_tools()?),
-        &mut config_mounts::MountExpansionWork::fresh(),
-    )
 }
 
 /// The catalog a user reaches after pasting `agent-vm tools print`, resolved
@@ -740,23 +735,21 @@ pub(crate) struct CatalogEntry {
     ///
     /// The fourth facet of the same closure [`Self::provisioned`],
     /// [`Self::requested_names`] and [`Self::persist`] describe, and resolved over
-    /// the same one visited mask. Empty for a direct launch and for anything the
-    /// built-in catalog supplies.
+    /// the same one visited mask. Empty for a direct launch.
     mounts: ResolvedMountList,
     /// True iff a configuration file declared this entry: the one condition
     /// under which its own `network_requests` are granted as egress on launch
     /// (#735 R5, now #749: the declaration is the authority). False for the
-    /// compiled-in defaults and for the synthesized `shell` fallback, whose
-    /// build-in metadata stays report-only and which keep ADR-0036 default-deny.
+    /// synthesized `shell` fallback, whose build-in metadata stays report-only
+    /// and which keeps ADR-0036 default-deny.
     authorized_egress: bool,
     /// This launch's guest environment: the launched tool's own, then each
     /// effective `default_tools` contributor's, own first. Equal to the tool's
     /// own for every entry but the shell affordance (#749).
     guest_env: BTreeMap<String, String>,
     /// The same fold for `network_requests`: the launched tool's own, then each
-    /// *declared* default contributor's. A built-in contributor's requests stay
-    /// report-only, so the shipped list grants no egress request on its own
-    /// (#749 E5).
+    /// *declared* default contributor's. The grant never authorizes a request on
+    /// its own: only a declaration does (#749).
     network_requests: NetworkRequests,
 }
 
@@ -819,7 +812,7 @@ impl CatalogEntry {
         }
         self.network_requests = self.network_requests.union(&defaults.network_requests);
         // A declared contributor's requests are authority, so a shell launch
-        // grants them; the shipped list alone never does (E5).
+        // grants them; the grant alone never does (E5).
         self.authorized_egress |= defaults.authored_egress;
         // The grant is only as trustworthy as the read that declared each of its
         // contributors: a blocked one refuses this launch with its own verdict,
@@ -1018,17 +1011,69 @@ impl LaunchCatalog {
     }
 }
 
-/// The shipped `shell` definition, re-parsed from `default-tools.toml` so
-/// there is exactly one source of it. A missing entry is a programming error
-/// (guarded by a test over [`default_tools`]), so it is a hard error rather
-/// than a silent skip.
+/// The one shipped definition the runtime reads, isolated from the print-only
+/// templates **before** any typed decode (#750).
+///
+/// The constant is a printer's inventory plus this one runtime definition.
+/// Decoding the whole file would let a semantic error in an agent template — a
+/// value the printer must refuse but that no fallback launch reads — break a
+/// launch, `--help` or `doctor` that has no config at all. Syntax is still the
+/// constant's own: the file is a compile-time input whose shape the tests pin
+/// (`builtin_shell_text_is_the_files_only_shell_block`).
+fn builtin_shell_text() -> Result<&'static str> {
+    shell_block(DEFAULT_TOOLS_TOML)
+}
+
+/// The `[[tools]]` block that declares [`SHELL_TOOL_NAME`], as its own TOML
+/// document. Exactly one block must name it: a duplicate or a missing block is
+/// a programming error in the compile-time constant, not a user's mistake.
+fn shell_block(text: &str) -> Result<&str> {
+    const HEADER: &str = "[[tools]]\n";
+    let starts: Vec<usize> = text
+        .match_indices(HEADER)
+        .map(|(offset, _)| offset)
+        .collect();
+    let mut found: Vec<&str> = Vec::new();
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        let block = &text[*start..end];
+        if block.lines().any(declares_shell) {
+            found.push(block);
+        }
+    }
+    match found.as_slice() {
+        [block] => Ok(block),
+        _ => Err(anyhow!(
+            "config: default-tools.toml carries {} `{SHELL_TOOL_NAME}` [[tools]] blocks, not one; \
+             this is a bug",
+            found.len()
+        )),
+    }
+}
+
+/// Whether one line of a block is this tool's `name`.
+fn declares_shell(line: &str) -> bool {
+    line.trim_end()
+        .strip_prefix("name = ")
+        .and_then(|value| value.strip_prefix('"'))
+        .and_then(|value| value.strip_suffix('"'))
+        == Some(SHELL_TOOL_NAME)
+}
+
+/// The shipped `shell` definition, decoded from its own block so no print-only
+/// template is decoded or validated to build the fallback (#750). A block that
+/// does not yield exactly that one tool is a programming error, so it is a hard
+/// error rather than a silent skip.
 fn builtin_shell() -> Result<Tool> {
-    default_tools()?
-        .into_iter()
-        .find(|tool| tool.name() == SHELL_TOOL_NAME)
-        .ok_or_else(|| {
-            anyhow!("config: the built-in defaults have no `{SHELL_TOOL_NAME}` tool; this is a bug")
-        })
+    let block = builtin_shell_text()?;
+    let mut tools = tools_from_builtin_text(block)?;
+    match tools.as_slice() {
+        [shell] if shell.name() == SHELL_TOOL_NAME => Ok(tools.remove(0)),
+        _ => Err(anyhow!(
+            "config: the built-in `{SHELL_TOOL_NAME}` block does not declare exactly that one \
+             tool; this is a bug"
+        )),
+    }
 }
 
 /// One entry of the retained definition arena. Private: it indexes
@@ -1046,16 +1091,13 @@ pub(crate) struct DefinitionId(usize);
 #[derive(Debug)]
 pub(crate) struct ResolvedTools {
     /// Complete user declarations, then complete project declarations, then each
-    /// source's declarations in `sources` order; on the defaults path, the
-    /// shipped definitions.
+    /// source's declarations in `sources` order; on the fallback path, the one
+    /// shipped `shell`.
     definitions: Vec<Tool>,
     /// One launch spelling per definition, indexed by arena position.
     names: Vec<LaunchSlot>,
     /// Bare names two or more files declare, in arena order.
     conflicts: Vec<NameConflict>,
-    /// True when the compiled-in catalog supplied the definitions: `doctor`
-    /// renders its own `resolved:` label for that state.
-    uses_defaults: bool,
     /// The effective `default_tools`, resolved to arena positions where every
     /// definition is known (#749).
     defaults: DefaultRoots,
@@ -1064,9 +1106,7 @@ pub(crate) struct ResolvedTools {
 /// The effective `default_tools` as arena positions (#749).
 #[derive(Debug, Default)]
 struct DefaultRoots {
-    /// The shipped compatibility list (only when the compiled-in catalog
-    /// applies) plus every authored contribution, deduplicated in contribution
-    /// order.
+    /// Every authored contribution, deduplicated in contribution order.
     all: Vec<DefinitionId>,
     /// The authored contributions alone: what a direct command receives (E5).
     authored: Vec<DefinitionId>,
@@ -1113,8 +1153,8 @@ impl ResolvedTools {
         })
     }
 
-    /// The compiled-in catalog (or the singleton `shell` fallback scope): every
-    /// definition a launch verb, under its bare name only.
+    /// The singleton `shell` fallback scope: one definition a launch verb, under
+    /// its bare name only, granting nothing.
     fn from_defaults(tools: Vec<Tool>) -> Self {
         let names = tools
             .iter()
@@ -1124,27 +1164,15 @@ impl ResolvedTools {
                 trust: None,
             })
             .collect();
-        // E5: the shipped list is the shell's own compatibility grant. It is
-        // every shipped definition but the shell itself, and it is never part of
-        // an authored contribution — so a direct command never receives it. The
-        // singleton fallback scope holds only `shell`, whose selection is a
-        // definition *and* the affordance, so nothing is granted there.
-        let defaults = tools
-            .iter()
-            .enumerate()
-            .filter(|(_, tool)| tool.name() != SHELL_TOOL_NAME)
-            .map(|(position, _)| DefinitionId(position))
-            .collect();
+        // No shipped compatibility list exists any more (#750): the fallback
+        // scope holds only `shell`, and its grants come from an authored
+        // `default_tools` list carried onto the affordance (`carry_defaults`),
+        // so nothing is granted *here*.
         Self {
             definitions: tools,
             names,
             conflicts: Vec::new(),
-            uses_defaults: true,
-            defaults: DefaultRoots {
-                all: defaults,
-                authored: Vec::new(),
-                authored_present: false,
-            },
+            defaults: DefaultRoots::default(),
         }
     }
 }
@@ -2374,9 +2402,9 @@ pub(crate) fn load_with_content_approval(
     let network = UserNetwork::merge(adopted_networks, project_network);
     let mounts = config_mounts::merge_adopted_mounts(mount_contributions, user_sets_mounts)?;
 
-    // Declaring any `[[tools]]` replaces the shipped catalog (ADR-0017); `allow`
-    // stays independent of that, because a disallowed source's declarations are
-    // counted by the `source_tools` emptiness test below.
+    // A source's declarations reach the catalog only when it is `allow`ed; the
+    // count below is what decides whether *any* readable tier declares a tool
+    // (the fact `doctor` renders, #750).
     let any_allowed_source_configures_tools = reads
         .iter()
         .any(|read| read.attributes.allow && !read.contents.tools.is_empty());
@@ -2419,7 +2447,11 @@ pub(crate) fn load_with_content_approval(
     // #738: every `use_mounts`/`use_egress` choice was validated by the scope's
     // constructor, against the namespace it names, whether or not a reference
     // consumes it (the `use_tools` shape).
-    let defaults_apply = user_contents.tools.is_empty()
+    //
+    // #750: "nothing declares a tool" is now a *report* fact only. It decides
+    // `doctor`'s label and its hint; the catalog is the `shell` fallback either
+    // way, and no shipped definition is swapped in behind a declaration.
+    let declares_no_tools = user_contents.tools.is_empty()
         && project_contents.tools.is_empty()
         && !any_allowed_source_configures_tools
         && source_tools.iter().all(Vec::is_empty);
@@ -2429,7 +2461,6 @@ pub(crate) fn load_with_content_approval(
         project: project_contents.tools,
         sources: source_tools,
         project_file: project_config_path,
-        defaults_apply,
         user_trust: user_contents.reference_trust.take(),
         grants: DefaultContributions {
             project: project_contents.default_tools.take(),
@@ -2437,7 +2468,6 @@ pub(crate) fn load_with_content_approval(
             use_tools: project_contents.use_tools.take().unwrap_or_default(),
         },
     })?;
-    let uses_defaults = resolved.uses_defaults;
 
     // Ownership is checked per launch (in `resolve_provisioning`), not across
     // every declaration: two sources may each define a tool that persists one
@@ -2453,7 +2483,7 @@ pub(crate) fn load_with_content_approval(
         user_network: network,
         user_mounts: mounts,
         set_scopes,
-        uses_defaults,
+        declares_no_tools,
         conflicts,
         sources: SourcesReport {
             sourcing: sources.sourcing(),
@@ -4216,8 +4246,8 @@ fn sources_refusal(file: &Path) -> anyhow::Error {
 }
 
 /// ADR-0076 R3 (as amended by #738): sets are declarations, not grants, so they
-/// are legal in every tier. Only the compiled-in catalog — which may grant nothing
-/// — still refuses them, by presence.
+/// are legal in every tier. Only the shipped templates — which may grant nothing
+/// — still refuse them, by presence.
 fn refuse_builtin_authority(raw: &RawConfig, path: &Path) -> Result<()> {
     if let Some(value) = raw.network.as_ref() {
         return Err(network_refusal(value, path, RefusingTier::BuiltIn));
@@ -4327,8 +4357,8 @@ fn tool_mounts_refusal(file: &Path, tier: RefusingTier, declaration: usize) -> a
     )
 }
 
-/// `[mount_sets]` in the compiled-in catalog, which may declare nothing (#738 T23:
-/// only that tier still refuses sets).
+/// `[mount_sets]` in the shipped templates, which may declare nothing (#738 T23:
+/// only that read still refuses sets).
 fn mount_sets_refusal(file: &Path) -> anyhow::Error {
     anyhow!(
         "config: {}: mount_sets cannot be declared by the built-in config; declare sets in a \
@@ -4366,7 +4396,10 @@ fn validate_image(raw: Option<&str>, file: &Path) -> Result<Option<ConfiguredIma
     }
 }
 
-/// Parse the embedded fallback catalog through the same validated path.
+/// Every shipped template, validated: the printer's inventory and the oracle the
+/// tests compare a paste against. The runtime never reads this: [`builtin_shell`]
+/// decodes the `shell` block alone (#750).
+#[cfg(test)]
 fn default_tools() -> Result<Vec<Tool>> {
     tools_from_builtin_text(DEFAULT_TOOLS_TOML)
 }
@@ -4463,10 +4496,6 @@ struct CatalogInputs<'a> {
     /// default user config's live in `user`.
     sources: Vec<Vec<Tool>>,
     project_file: Option<&'a Path>,
-    /// True when no readable tier declares a tool, so the compiled-in catalog
-    /// applies. Any source definition is then retained beside it: a declaration
-    /// is a launch verb, never inert.
-    defaults_apply: bool,
     /// The default user config's measured verdict, cloned into every definition
     /// it declares.
     user_trust: Option<crate::config_authority::ReferenceTrust>,
@@ -4498,8 +4527,8 @@ impl DefaultEntry {
 /// union reads them (#749): the project config's own list first, then each
 /// `allow = true` source's in `[[sources]]` order.
 ///
-/// The shipped list is not here: it is the shell's own compatibility grant and
-/// applies only when the compiled-in catalog supplies the definitions (E5).
+/// The union is authored only: no shipped compatibility list contributes to it
+/// (#750).
 #[derive(Debug, Default)]
 struct DefaultContributions {
     /// `Some` exactly when the project config wrote the key.
@@ -4537,7 +4566,6 @@ fn catalog_names(inputs: CatalogInputs<'_>) -> Result<(ResolvedTools, Vec<Config
         project,
         sources,
         project_file,
-        defaults_apply,
         user_trust,
         grants,
     } = inputs;
@@ -4547,14 +4575,10 @@ fn catalog_names(inputs: CatalogInputs<'_>) -> Result<(ResolvedTools, Vec<Config
     for file in sources {
         decls.extend(file);
     }
-    // Declaring any `[[tools]]` replaces the shipped catalog — the rule `tools
-    // print` states and ADR-0017 promises. A shipped/source name rank is
-    // `default_tools` P3's concern, where the fallback becomes per name.
-    let definitions = if defaults_apply {
-        default_tools()?
-    } else {
-        decls
-    };
+    // #750: the definitions are exactly what the readable tiers declare. Nothing
+    // is prepended or appended behind them, and no readable declaration leaves
+    // the catalog to the `shell` fallback `catalog_from_tools` appends.
+    let definitions = decls;
 
     let mut names: Vec<LaunchSlot> = definitions
         .iter()
@@ -4635,21 +4659,14 @@ fn catalog_names(inputs: CatalogInputs<'_>) -> Result<(ResolvedTools, Vec<Config
     }
     // The effective `default_tools`, resolved here because this is the one place
     // every definition and every launch spelling is known (#749).
-    let defaults = resolve_default_tools(
-        &definitions,
-        &by_name,
-        &user_alias,
-        defaults_apply,
-        &grants,
-        project_file,
-    )?;
+    let defaults =
+        resolve_default_tools(&definitions, &by_name, &user_alias, &grants, project_file)?;
     drop(by_name);
     Ok((
         ResolvedTools {
             definitions,
             names,
             conflicts: name_conflicts,
-            uses_defaults: defaults_apply,
             defaults,
         },
         conflicts,
@@ -4662,9 +4679,8 @@ fn catalog_names(inputs: CatalogInputs<'_>) -> Result<(ResolvedTools, Vec<Config
 /// `[[sources]]` order; a source's entries resolve **within that source**, while
 /// a project entry resolves project-local first, then through the project's
 /// `use_tools` choice, then by uniqueness across every other file, and otherwise
-/// refuses naming both candidates. The shipped list is not part of this union: it
-/// applies only when the compiled-in catalog supplies the definitions, and is
-/// then the shell's own compatibility grant (E5).
+/// refuses naming both candidates. Only authored lists contribute: there is no
+/// shipped compatibility list to prepend (#750).
 ///
 /// Deduplication is by definition: one definition granted twice would fold its
 /// facets twice.
@@ -4672,7 +4688,6 @@ fn resolve_default_tools(
     definitions: &[Tool],
     by_name: &BTreeMap<&str, Vec<usize>>,
     user_alias: &crate::config_sources::SourceAlias,
-    defaults_apply: bool,
     grants: &DefaultContributions,
     project_file: Option<&Path>,
 ) -> Result<DefaultRoots> {
@@ -4684,17 +4699,6 @@ fn resolve_default_tools(
         resolve_use_tools_choice(alias, chosen, definitions, user_alias, project_file)?;
     }
     let mut all: Vec<DefinitionId> = Vec::new();
-    if defaults_apply {
-        // The shipped catalog is the arena here, so its compatibility list is
-        // every shipped definition but the shell — six names, five providers.
-        all.extend(
-            definitions
-                .iter()
-                .enumerate()
-                .filter(|(_, tool)| tool.name() != SHELL_TOOL_NAME)
-                .map(|(position, _)| DefinitionId(position)),
-        );
-    }
     let mut authored: Vec<DefinitionId> = Vec::new();
     if let Some(project) = grants.project.as_ref() {
         for entry in project {
@@ -4909,8 +4913,9 @@ fn definition_of_alias(
 }
 
 /// The rank of an origin for a **bare** name. The project config is this
-/// project's own decision; the shipped catalog is the local one when nothing
-/// else declares tools (the two never coexist). Every other file is a source.
+/// project's own decision; a built-in is the synthesized `shell` fallback's
+/// scope, which holds that one entry alone (#750). Every other file is a
+/// source.
 fn bare_rank(origin: &ToolOrigin) -> u8 {
     match origin {
         ToolOrigin::Project(_) | ToolOrigin::BuiltIn => 0,
@@ -6258,9 +6263,8 @@ fn use_sets_refusal(file: &Path, key: SetKey) -> anyhow::Error {
     )
 }
 
-/// `default_tools` is an automatic grant, so the compiled-in catalog may not
-/// declare one (E5: the shipped list is the shell's own compatibility grant, not
-/// a config field).
+/// `default_tools` is a config field, so the shipped templates may not declare
+/// one: they are a printer's inventory, not a file a launch reads (#750).
 fn default_tools_refusal(file: &Path, tier: RefusingTier) -> anyhow::Error {
     let reason = match tier {
         RefusingTier::Project => "default_tools cannot be declared by the project config",
@@ -7046,7 +7050,7 @@ mod tests {
         let f = Fixture::new();
         let report = f.user(&one_tool("custom")).load().unwrap();
         assert!(report.user_mounts().is_none());
-        assert!(!report.uses_defaults());
+        assert!(!report.declares_no_tools());
 
         let report = f
             .user(&format!("mounts = []\n{}", one_tool("custom")))
@@ -7058,7 +7062,7 @@ mod tests {
         assert!(mounts.defaults().is_none_or(ResolvedMountList::is_empty));
         // A mounts-only file declares no tools, so the shipped defaults stand.
         let report = f.user("mounts = [\"/a\"]\n").load().unwrap();
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
         assert_eq!(report.user_mounts().map(UserMounts::len), Some(1));
     }
 
@@ -7236,7 +7240,7 @@ mod tests {
             .user("[mount_sets]\nempty = []\nagent = [\"/a:/g:ro\"]\n")
             .load()
             .unwrap();
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
         let mounts = report.user_mounts().expect("a sets-only file is present");
         assert!(!mounts.has_defaults());
         assert!(mounts.defaults().is_none());
@@ -7698,28 +7702,18 @@ mod tests {
         }
     }
 
-    /// A `mounts`-only user file keeps the seven shipped tools (and `shell`),
-    /// because declaring no tool is not the same as declaring an empty list.
+    /// A `mounts`-only user file declares no tool, so the catalog is the `shell`
+    /// fallback alone: the mounts still resolve, and no shipped agent appears.
     #[test]
-    fn a_mounts_only_user_config_keeps_the_defaults() {
+    fn a_mounts_only_user_config_offers_only_the_shell_fallback() {
         let f = Fixture::new();
         let report = f.user("mounts = [\"/a\"]\n").load().unwrap();
-        assert!(report.uses_defaults());
-        let names: Vec<String> = report
-            .into_launch_catalog()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .map(|entry| entry.tool.name().to_string())
-            .collect();
-        let shipped: Vec<String> = default_launch_catalog()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .map(|entry| entry.tool.name().to_string())
-            .collect();
-        assert_eq!(names, shipped);
-        assert_eq!(names.len(), 7, "the seven shipped tools, `shell` included");
+        assert!(report.declares_no_tools());
+        assert_eq!(report.user_mounts().map(UserMounts::len), Some(1));
+        let catalog = report.into_launch_catalog().unwrap();
+        assert_eq!(verbs_of(&catalog), ["shell"]);
+        assert!(catalog.declarations().is_empty());
+        assert!(catalog.has_shell_fallback());
     }
 
     /// `~/` expands against [`ConfigPaths::home`] and nothing else: not the
@@ -8290,14 +8284,13 @@ mod tests {
         }
     }
 
-    /// #396 AC-full-definition: a mount-only setting never patches a shipped tool,
-    /// and a full custom definition still replaces the whole catalog.
+    /// #396 AC-full-definition: a mount-only setting never patches a shipped
+    /// template, and a definition's own fields are the whole definition.
     #[test]
     fn user_tool_mounts_are_not_partial_builtin_overrides() {
-        // A full custom `pi` replaces the shipped catalog, so its absent
-        // Claude/Codex edges are a dangling reference rather than a silent reuse of
-        // the shipped ones. That is the ordinary full-definition rule, unchanged by
-        // the mount field.
+        // A declared `pi` is the definition, so its absent Claude/Codex edges are
+        // a dangling reference rather than a silent reuse of a shipped template's.
+        // That is the ordinary full-definition rule, unchanged by the mount field.
         let f = Fixture::new();
         f.user(&tool(
             "name = \"pi\"\ncommand = \"pi\"\ntools = [\"claude\", \"codex\"]\nmounts = [\"/a:/g:ro\"]\n",
@@ -8510,12 +8503,12 @@ mod tests {
         // The fallback: a custom catalog with no declared `shell` gets the shipped
         // one, whose scope is itself alone, so it inherits nothing from the user's
         // tools — but it is still an entry that can receive user-wide defaults.
-        // A mounts-only file declares no tools, so the shipped catalog stands and
-        // `shell` is a declaration rather than the fallback.
+        // A mounts-only file declares no tools, so nothing gives it the mounts:
+        // the catalog is the fallback, whose scope is itself alone (#750).
         let f = Fixture::new();
         f.user("mounts = [\"/d:/d:ro\"]\n");
         let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert!(!catalog.has_shell_fallback());
+        assert!(catalog.has_shell_fallback());
         assert!(guest_mounts(&catalog, "shell").is_empty());
         // A custom catalog that declares an agent but no shell: the synthesized
         // fallback closes over itself alone, so it inherits nothing from the user's
@@ -9020,9 +9013,9 @@ mod tests {
         }
     }
 
-    /// #749: the compiled-in catalog applies only when no readable tier declares
-    /// a tool, so a source definition retained beside it is *also* a launch verb —
-    /// and every defined reference is still validated, dangling ones included.
+    /// #750: no template is part of a loaded catalog, so a source definition is
+    /// the only thing its file contributes — and every defined reference is still
+    /// validated, dangling ones included.
     #[test]
     fn defaults_path_validates_and_launches_a_sources_definitions() {
         // (a) The dangling name is refused, naming the source file.
@@ -9034,8 +9027,8 @@ mod tests {
         f.write_project(&sources_block(&["repo ./r.toml"]));
         let report = f.load().expect("the source declares a tool");
         assert!(
-            !report.uses_defaults(),
-            "declaring any [[tools]] replaces the shipped catalog (ADR-0017)"
+            !report.declares_no_tools(),
+            "a source declaration is a declaration, so nothing falls back"
         );
         let error = format!("{:#}", report.into_launch_catalog().unwrap_err());
         assert!(
@@ -9044,7 +9037,7 @@ mod tests {
         );
 
         // (b) Sibling control: a resolvable pair builds, and both are verbs
-        // beside the shipped catalog.
+        // beside the `shell` fallback.
         let f = SourcesFixture::new();
         f.write_repo(
             "r.toml",
@@ -9053,7 +9046,7 @@ mod tests {
         );
         f.write_project(&sources_block(&["repo ./r.toml"]));
         let report = f.load().expect("a resolvable pair");
-        assert!(!report.uses_defaults());
+        assert!(!report.declares_no_tools());
         let catalog = report.into_launch_catalog().expect("the declared catalog");
         assert_eq!(verbs_of(&catalog), ["a", "b", "shell"]);
 
@@ -9067,7 +9060,7 @@ mod tests {
         let error = format!("{:#}", f.load().unwrap().into_launch_catalog().unwrap_err());
         assert!(
             error.contains("names no tool in this configuration file"),
-            "the shipped catalog is not a fallback for a source file: {error}"
+            "no template is a fallback for a source file: {error}"
         );
     }
 
@@ -9733,64 +9726,135 @@ mod tests {
 
     // -- defaults and schema ----------------------------------------------
 
+    /// **AC1.** With no readable declaration the catalog is the synthesized
+    /// `shell` fallback and nothing else: no agent verb, no template restored
+    /// behind the declaration list, and no facet of its own beyond the command it
+    /// runs. The declaration prefix is pinned too — `direct_defaults().is_empty()`
+    /// only looks at the root names, so an empty *prefix* is the fact that says
+    /// nothing was declared.
     #[test]
-    fn absent_tiers_yield_the_seven_defaults_in_order() {
+    fn no_declaration_leaves_only_the_shell_fallback() {
         let fixture = Fixture::new();
         let report = fixture.load().unwrap();
 
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
         assert!(report.conflicts().is_empty());
         assert_eq!(report.user().status(), &TierStatus::Absent);
         assert!(matches!(
             report.project().status(),
             TierStatus::Found { declared_tools: 0 } | TierStatus::Absent
         ));
-
-        let tools: Vec<&Tool> = report.resolved().launch_tools().collect();
-        assert_eq!(tools.len(), 7);
-        let names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
-        assert_eq!(
-            names,
-            [
-                "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell"
-            ]
+        assert!(
+            report.resolved().launch_tools().next().is_none(),
+            "no template is a definition"
         );
 
-        let expected = [
-            ("dsh", "dsh", 1, vec![], 1),
-            ("pi", "pi", 0, vec!["antigravity"], 0),
-            ("codex", "codex", 0, vec!["openai"], 0),
-            (
-                "opencode",
-                "opencode",
-                0,
-                vec!["openai", "opencode-static"],
-                0,
-            ),
-            ("claude", "claude", 1, vec!["anthropic"], 0),
-            ("copilot", "copilot", 1, vec!["copilot"], 0),
-            ("shell", "bash", 2, vec![], 0),
-        ];
-        for (tool, (name, command, arg_count, providers, persist)) in tools.iter().zip(expected) {
-            assert_eq!(
-                tool_summary(tool),
-                (
-                    name.to_string(),
-                    command.to_string(),
-                    arg_count,
-                    providers,
-                    persist
-                ),
-            );
-            assert_eq!(tool.origin(), &ToolOrigin::BuiltIn);
-        }
+        let catalog = report.into_launch_catalog().unwrap();
+        assert_eq!(verbs_of(&catalog), ["shell"]);
+        assert!(
+            catalog.declarations().is_empty(),
+            "the fallback is a launch affordance, not a declaration"
+        );
+        assert!(catalog.has_shell_fallback());
+        let shell = entry_of(&catalog, "shell");
+        assert_eq!(shell.tool().origin(), &ToolOrigin::BuiltIn);
+        assert_eq!(shell.tool().command(), "bash");
+        assert_eq!(
+            tool_summary(shell.tool()),
+            ("shell".to_owned(), "bash".to_owned(), 2, vec![], 0)
+        );
+        assert!(
+            shell.provisioned().iter().next().is_none(),
+            "provisions nothing"
+        );
+        assert!(
+            shell.requested_names().is_empty(),
+            "requests no credential name of its own"
+        );
+        assert!(shell.persist().is_empty(), "persists nothing");
+        assert!(shell.mounts().is_empty(), "mounts nothing");
+        assert!(shell.guest_env().is_empty(), "declares no env");
+        assert!(
+            shell.network_requests().is_empty(),
+            "declares no destination"
+        );
+        assert!(
+            !shell.is_authorized_egress(),
+            "a synthesized fallback is not a declaration"
+        );
+        assert!(
+            catalog.direct_defaults().is_empty(),
+            "no file wrote `default_tools`, so a direct command gets nothing"
+        );
+
+        // A `default_tools` entry can only name a declaration. Naming a template
+        // without one is refused, and the refusal names the spelling the user
+        // wrote — the diagnostic that points at `agent-vm tools print`.
+        let fixture = Fixture::new();
+        fixture.project("default_tools = [\"codex\"]\n");
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(error.contains("\"codex\""), "{error}");
+        assert!(
+            error.contains("names no tool any readable config declares"),
+            "{error}"
+        );
+    }
+
+    /// **#750 Finding 1.** The runtime takes a shell-only input: the `shell` block
+    /// is isolated from `default-tools.toml` as text and decoded on its own, so a
+    /// semantic error in a print-only agent template — a value the printer must
+    /// refuse — cannot break the fallback, `--help` or `doctor`. The control is
+    /// the printer, which reads the same file and must refuse it.
+    #[test]
+    fn an_invalid_agent_template_cannot_break_the_shell_fallback() {
+        const BROKEN: &str = "\
+[[tools]]
+name = \"shell\"
+command = \"bash\"
+args = [\"-O\", \"histappend\"]
+
+[[tools]]
+name = \"codex\"
+command = \"codex\"
+args = 7
+";
+        // The printer decodes every block, so it refuses the document.
+        let error = crate::config::builtin_print::printed_from(BROKEN, &[])
+            .expect_err("the printer must refuse a declaration it cannot validate");
+        assert!(error.to_string().contains("invalid TOML"), "{error}");
+
+        // The runtime's input is the shell block alone, and it still decodes.
+        let block = shell_block(BROKEN).expect("the shell block is isolated before decoding");
+        let tools = tools_from_builtin_text(block).expect("the isolated shell block validates");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), SHELL_TOOL_NAME);
+        assert_eq!(tools[0].command(), "bash");
+
+        // The same isolation over the real constant: one block, one definition,
+        // and the fallback is exactly that definition.
+        let text = builtin_shell_text().expect("the constant carries one shell block");
+        assert!(
+            DEFAULT_TOOLS_TOML.contains(text),
+            "the block is the file's own"
+        );
+        assert_eq!(
+            tools_from_builtin_text(text).unwrap(),
+            vec![builtin_shell().unwrap()]
+        );
+        // A file whose shell block is missing or duplicated is a bug, not a skip.
+        assert!(shell_block("[[tools]]\nname = \"codex\"\ncommand = \"codex\"\n").is_err());
+        assert!(
+            shell_block(&format!("{text}\n{text}")).is_err(),
+            "two `shell` blocks must be refused, not silently narrowed"
+        );
     }
 
     #[test]
     fn shell_argv_keeps_two_elements_and_agents_carry_no_invented_flag() {
-        let fixture = Fixture::new();
-        let report = fixture.load().unwrap();
-        let tools: Vec<&Tool> = report.resolved().launch_tools().collect();
+        // The templates themselves: no config declares an agent since #750, so
+        // the argv facts are read where they live.
+        let shipped = default_tools().unwrap();
+        let tools: Vec<&Tool> = shipped.iter().collect();
 
         let shell = tools.iter().find(|tool| tool.name() == "shell").unwrap();
         assert_eq!(shell.argv, ["-O", "histappend"]);
@@ -9804,17 +9868,22 @@ mod tests {
     }
 
     #[test]
-    fn empty_comment_only_and_tools_empty_tiers_all_yield_defaults() {
+    fn empty_comment_only_and_tools_empty_tiers_all_leave_the_fallback() {
         for (user, project) in [("", "# just a comment\n"), ("tools = []\n", ""), ("", "")] {
             let fixture = Fixture::new();
             fixture.user(user).project(project);
             let report = fixture.load().unwrap();
-            assert!(report.uses_defaults(), "user={user:?} project={project:?}");
-            assert_eq!(report.resolved().launch_tools().len(), 7);
+            assert!(
+                report.declares_no_tools(),
+                "user={user:?} project={project:?}"
+            );
             assert_eq!(
                 report.user().status(),
                 &TierStatus::Found { declared_tools: 0 }
             );
+            assert!(report.resolved().launch_tools().next().is_none());
+            let catalog = report.into_launch_catalog().unwrap();
+            assert_eq!(verbs_of(&catalog), ["shell"], "user={user:?}");
         }
     }
 
@@ -9835,7 +9904,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
         let report = fixture.load().unwrap();
-        assert!(!report.uses_defaults());
+        assert!(!report.declares_no_tools());
         let tools: Vec<&Tool> = report.resolved().launch_tools().collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "solo");
@@ -9972,22 +10041,24 @@ mod tests {
         }
     }
 
-    /// **T1.** The provisioning set of each shipped verb, transcribed from
+    /// **T1.** The provisioning set of each shipped template, transcribed from
     /// ADR-0017's per-verb table. The acceptance criterion written as an
-    /// assertion; fails on *any* closure or default bug. `credentials` is the
+    /// assertion; fails on *any* closure or grant bug. `credentials` is the
     /// *requirement* set and is asserted separately, so an implementation that
     /// conflates the two fails here. `pi` is the one shipped verb whose two
     /// sets differ: it declares `tools = ["claude", "codex"]`, so the
     /// `pi -> claude` and `pi -> codex` edges provision Anthropic and OpenAI
     /// without requiring either.
+    ///
+    /// The declared set is read from the printed starter (#750): since the
+    /// compiled-in catalog is gone, that paste is the one way the shipped
+    /// templates reach a launch. The shell row is the declared `home:shell`,
+    /// which owns no facets; the fallback that folds the starter's
+    /// `default_tools` grant is asserted beside it.
     #[test]
     fn default_catalog_provisioning_sets_are_exactly_the_spec_table() {
         use CredentialProvider::*;
-        let catalog = Fixture::new()
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let catalog = starter_launch_catalog().unwrap();
         let expected: [(&str, &[CredentialProvider], &[CredentialProvider]); 7] = [
             //  verb        credentials (required)     provisioned
             ("dsh", &[], &[]),
@@ -10000,27 +10071,29 @@ mod tests {
             ),
             ("claude", &[Anthropic], &[Anthropic]),
             ("copilot", &[Copilot], &[Copilot]),
-            (
-                "shell",
-                &[],
-                &[Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity],
-            ),
+            ("home:shell", &[], &[]),
         ];
-        assert_eq!(catalog.as_slice().len(), expected.len());
-        for (name, credentials, provisioned) in expected {
+        assert_eq!(catalog.declarations().len(), expected.len());
+        for (verb, credentials, provisioned) in expected {
             let entry = catalog
-                .as_slice()
+                .declarations()
                 .iter()
-                .find(|entry| entry.tool().name() == name)
-                .unwrap_or_else(|| panic!("{name} missing from the default catalog"));
+                .find(|entry| entry.label() == verb)
+                .unwrap_or_else(|| panic!("{verb} missing from the starter"));
             assert_eq!(
                 entry.tool().credentials(),
                 credentials,
-                "requirement set for {name}"
+                "requirement set for {verb}"
             );
             let actual: Vec<CredentialProvider> = entry.provisioned().iter().collect();
-            assert_eq!(actual, provisioned, "provisioning set for {name}");
+            assert_eq!(actual, provisioned, "provisioning set for {verb}");
         }
+        // The affordance folds the starter's `default_tools` list: six names,
+        // five providers, provisioned and not required.
+        assert_eq!(
+            provisioned_of(&catalog, "shell"),
+            [Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity]
+        );
     }
 
     /// **T3.** `help` is reserved: clap synthesizes it unconditionally, so a
@@ -10084,27 +10157,25 @@ mod tests {
         assert_eq!(entry_of(&catalog, "shell").tool().command(), "bash");
     }
 
-    /// **T4c/T4d.** The default path (both tiers empty, or `tools = []`) does
-    /// not double-append `shell`. This goes through `load`'s both-empty
-    /// branch, not the fallback.
+    /// **T4c/T4d.** The no-declaration path (both tiers empty, or `tools = []`)
+    /// offers exactly one entry: the `shell` fallback. It is a launch
+    /// affordance, not a declaration, and no template is restored beside it
+    /// (#750).
     #[test]
-    fn the_default_catalog_does_not_append_a_second_shell() {
+    fn the_no_config_path_appends_exactly_one_fallback() {
         for (user, project) in [("", ""), ("tools = []\n", "")] {
             let fixture = Fixture::new();
             fixture.user(user).project(project);
             let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-            assert!(!catalog.has_shell_fallback());
+            assert!(catalog.has_shell_fallback());
+            assert!(catalog.declarations().is_empty());
+            assert_eq!(verbs_of(&catalog), ["shell"]);
             let names: Vec<&str> = catalog
                 .as_slice()
                 .iter()
                 .map(|entry| entry.tool().name())
                 .collect();
-            assert_eq!(
-                names,
-                [
-                    "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell"
-                ]
-            );
+            assert_eq!(names, ["shell"]);
         }
     }
 
@@ -10749,11 +10820,7 @@ mod tests {
         );
 
         // The shipped `pi` provisions both providers and requires neither.
-        let defaults = Fixture::new()
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let defaults = starter_launch_catalog().unwrap();
         assert_eq!(
             provisioned_of(&defaults, "pi"),
             vec![Anthropic, OpenAi, Antigravity]
@@ -10894,24 +10961,21 @@ mod tests {
         );
     }
 
-    /// **U9 / §A6–A7.** The shipped catalog, the isolated fallback and a declared
-    /// `shell` keep three distinct contracts.
+    /// **U9 / §A6–A7.** The no-config fallback and a declared `shell` keep
+    /// distinct contracts.
     #[test]
     fn shipped_fallback_and_declared_shell_keep_their_own_scopes() {
-        // The shipped catalog keeps its seven verbs and exact facets.
+        // With no config the catalog is the fallback alone, and it declares
+        // nothing of its own: no shipped agent, no shipped persist (#750).
         let defaults = Fixture::new()
             .load()
             .unwrap()
             .into_launch_catalog()
             .unwrap();
-        assert_eq!(
-            verbs_of(&defaults),
-            [
-                "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell"
-            ]
-        );
-        assert!(!defaults.has_shell_fallback());
-        assert_eq!(persist_of(&defaults, "dsh"), [".dsh"]);
+        assert_eq!(verbs_of(&defaults), ["shell"]);
+        assert!(defaults.has_shell_fallback());
+        assert!(defaults.declarations().is_empty());
+        assert!(persist_of(&defaults, "shell").is_empty());
 
         // The custom-catalog fallback provisions nothing at all — no shipped
         // provider, no requested name, no declared persist, and no shipped agent.
@@ -11036,22 +11100,25 @@ mod tests {
         );
     }
 
-    /// **T3 / §A1.** In the shipped default catalog every tool is BuiltIn, so
-    /// `shell`'s wildcard still closes over all seven — the spec table is
-    /// unchanged by the file-scoped rule. This pins the *reason* (origin
-    /// equality), so a change to `default-tools.toml` or the fallback's origin
-    /// is caught here.
+    /// **T3 / §A1, re-pinned for #750.** The wildcard is retired; what covers
+    /// the shipped templates now is the starter's `default_tools` header, and
+    /// the shell affordance it reaches is the synthesized fallback. This pins
+    /// the *reason* — an authored grant, not an origin — so a change to
+    /// `default-tools.toml`'s header or to the fallback's grant is caught here.
     #[test]
-    fn the_shipped_default_wildcard_covers_all_seven_builtin_tools() {
+    fn the_starter_header_grants_every_shipped_agent_to_the_fallback() {
         use CredentialProvider::*;
-        let catalog = Fixture::new()
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let catalog = starter_launch_catalog().unwrap();
         assert_eq!(
             provisioned_of(&catalog, "shell"),
             vec![Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity]
+        );
+        // The grant is authored, so it is authority, and the declared shell it
+        // does not reach keeps its own empty facets.
+        assert!(entry_of(&catalog, "shell").is_authorized_egress());
+        assert_eq!(
+            provisioned_of(&catalog, "home:shell"),
+            Vec::<CredentialProvider>::new()
         );
     }
 
@@ -11772,7 +11839,7 @@ mod tests {
         fixture.user("image = \"localhost:1/user:latest\"\n");
         let report = fixture.load().unwrap();
         assert!(
-            report.uses_defaults(),
+            report.declares_no_tools(),
             "an image-only file keeps the shipped tools"
         );
         assert_eq!(
@@ -11785,7 +11852,7 @@ mod tests {
         fixture.project("image = \"localhost:1/project:latest\"\ntools = []\n");
         let report = fixture.load().unwrap();
         assert!(
-            report.uses_defaults(),
+            report.declares_no_tools(),
             "explicit tools=[] also keeps the defaults"
         );
         assert_eq!(
@@ -12439,25 +12506,22 @@ mod tests {
         );
     }
 
-    /// **V3.** `provisioned()` is unchanged for every embedded default entry by
-    /// the `launch_closure` refactor. Two deliberate exceptions are both on
-    /// `pi`: `tools = ["claude"]` (the image-owned pi-claude-bridge extension
-    /// needs Claude Code's own credential) and `tools = ["codex"]` (the
-    /// image-owned agent-vm-codex extension needs the `codex/auth.json`
-    /// placeholder, ADR-0044), so it now provisions Anthropic and OpenAI while
-    /// still requiring nothing.
+    /// **V3.** `provisioned()` is unchanged for every shipped template by the
+    /// `launch_closure` refactor. Two deliberate exceptions are both on `pi`:
+    /// `tools = ["claude"]` (the image-owned pi-claude-bridge extension needs
+    /// Claude Code's own credential) and `tools = ["codex"]` (the image-owned
+    /// agent-vm-codex extension needs the `codex/auth.json` placeholder,
+    /// ADR-0044), so it now provisions Anthropic and OpenAI while still
+    /// requiring nothing. Read from the printed starter, which is where the
+    /// templates reach a launch since #750.
     #[test]
     fn default_catalog_provisioning_is_unchanged() {
         use CredentialProvider::*;
-        let catalog = Fixture::new()
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let catalog = starter_launch_catalog().unwrap();
         let observed: Vec<(&str, Vec<CredentialProvider>)> = catalog
             .as_slice()
             .iter()
-            .map(|entry| (entry.tool().name(), entry.provisioned().iter().collect()))
+            .map(|entry| (entry.label(), entry.provisioned().iter().collect()))
             .collect();
         assert_eq!(
             observed,
@@ -12468,6 +12532,7 @@ mod tests {
                 ("opencode", vec![OpenAi, OpencodeStatic]),
                 ("claude", vec![Anthropic]),
                 ("copilot", vec![Copilot]),
+                ("home:shell", vec![]),
                 (
                     "shell",
                     vec![Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity]
@@ -12954,7 +13019,7 @@ mod tests {
             report.user().status(),
             &TierStatus::Found { declared_tools: 1 }
         );
-        assert!(!report.uses_defaults());
+        assert!(!report.declares_no_tools());
     }
 
     // -- properties --------------------------------------------------------
@@ -12972,7 +13037,7 @@ mod tests {
         ) {
             let unique_user = dedupe(user_names);
             let unique_project = dedupe(project_names);
-            // Both empty activates the compiled-in defaults, a different path
+            // Both empty leaves only the `shell` fallback, a different path
             // than the merge this property characterizes.
             proptest::prop_assume!(!(unique_user.is_empty() && unique_project.is_empty()));
 
@@ -14078,7 +14143,7 @@ mod tests {
             one_tool("u")
         ));
         let report = f.load().expect("implicit load");
-        assert!(!report.uses_defaults());
+        assert!(!report.declares_no_tools());
         assert_eq!(
             report.user().status(),
             &TierStatus::Found { declared_tools: 1 }
@@ -14114,7 +14179,7 @@ mod tests {
         let f = SourcesFixture::new();
         let report = f.load().expect("no config files at all");
         assert_eq!(report.user().status(), &TierStatus::Absent);
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
         assert_eq!(report.sources().sourcing(), Sourcing::Implicit);
         assert_eq!(report.sources().entries().len(), 1);
 
@@ -14124,7 +14189,7 @@ mod tests {
             .expect("an explicit missing home:trust source is still absent");
         assert_eq!(report.user().status(), &TierStatus::Absent);
         assert_eq!(report.sources().sourcing(), Sourcing::Listed);
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
         assert_eq!(image_ref(report.images().user()), None);
     }
 
@@ -14171,7 +14236,7 @@ mod tests {
         let f = SourcesFixture::new();
         f.write_user("this is not = = toml\n");
         let report = f.with_project(&sources_block(&[])).expect("empty list");
-        assert!(report.uses_defaults());
+        assert!(report.declares_no_tools());
     }
 
     /// V8: a source's tools carry their own provenance and reference scope, and a
@@ -15022,7 +15087,7 @@ mod tests {
             "{:#}",
             builtin_raw_config("allow_tools = []\n")
                 .err()
-                .expect("the shipped catalog refuses it")
+                .expect("the shipped templates refuse it")
         );
         assert_eq!(
             error,
@@ -18074,20 +18139,6 @@ mod tests {
         assert_eq!(persist_of(&catalog, "shell"), ["own", "nested/helper"]);
     }
 
-    /// E5: the shipped list is the shell's own compatibility grant. It is not the
-    /// effective union, and a direct command gets nothing from it.
-    #[test]
-    fn the_shipped_list_is_the_shells_alone() {
-        use CredentialProvider::*;
-        let catalog = default_launch_catalog().unwrap();
-        assert_eq!(
-            provisioned_of(&catalog, "shell"),
-            vec![Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity],
-            "six names, five providers, provisioned and not required"
-        );
-        assert!(persist_of(&catalog, "shell").contains(&".dsh".to_string()));
-    }
-
     /// #749 E2 (revised) with E5: the shipped definitions are a **shell
     /// fallback**, nothing more. They are consulted only for the shell
     /// affordance, only when no declaration claims that route, and they never
@@ -18133,23 +18184,17 @@ mod tests {
             "{error}"
         );
 
-        // The control: with no declaration at all the shipped catalog *is* the
-        // catalog, so the same entry names a real tool and is honoured (E5).
+        // The control: with no declaration at all the entry is refused the same
+        // way. #750 removed the compiled-in catalog a grant used to resolve
+        // against, so "names no tool any readable config declares" is now the
+        // only answer a bare entry can get without a declaration.
         let fixture = Fixture::new();
         fixture.project("default_tools = [\"codex\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(
-            catalog.direct_defaults().names(),
-            ["codex"],
-            "the authored entry resolves against the shipped catalog it is in"
-        );
-        assert_eq!(
-            catalog
-                .direct_defaults()
-                .provisioned()
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![CredentialProvider::OpenAi]
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(error.contains("\"codex\""), "{error}");
+        assert!(
+            error.contains("names no tool any readable config declares"),
+            "{error}"
         );
     }
 

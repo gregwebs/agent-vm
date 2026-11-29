@@ -1264,8 +1264,9 @@ fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Opti
         describe_tier(report.project(), "project"),
     );
     let sources = describe_sources(report.sources());
-    let resolved_label = if report.uses_defaults() {
-        "resolved: built-in defaults; launch-verb order\n"
+    let declares_no_tools = report.declares_no_tools();
+    let resolved_label = if declares_no_tools {
+        "resolved: no tools declared; launch-verb order\n"
     } else {
         "resolved: declared tools; launch-verb order\n"
     };
@@ -1289,9 +1290,19 @@ fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Opti
             }
             if catalog.has_shell_fallback() {
                 out.push_str(
-                    "note: the bare `shell` verb is the built-in fallback, because no project or\n\
-                     built-in entry claims that route; a `shell` you declared stays reachable as\n\
-                     its `<alias>:shell` spelling.\n",
+                    "note: the bare `shell` verb is the built-in fallback, because no project entry\n\
+                     claims that route; a `shell` you declared stays reachable as its\n\
+                     `<alias>:shell` spelling.\n",
+                );
+            }
+            // #750: nothing declares a tool, so the one row above is the whole
+            // catalog. Say so, and name the command that creates a config rather
+            // than leaving the reader with a single verb and no explanation.
+            if declares_no_tools {
+                out.push_str(
+                    "note: no config file declares a tool, so only the `shell` fallback and\n\
+                     `agent-vm run` launch; write the starter with\n\
+                     `agent-vm tools print > ~/.config/agent-vm/config.toml`.\n",
                 );
             }
             out.push_str(&describe_default_tools(&catalog));
@@ -2407,7 +2418,6 @@ mod tests {
     fn assert_tail(text: &str) {
         for heading in [
             "==> tool configuration",
-            "==> credentials.yaml (launch credentials)",
             "==> boot image",
             "==> image network requests",
             "==> agent-vm doctor: available operations",
@@ -2641,15 +2651,15 @@ this build's bundled schema: m20261030_000001
 
 ==> host agent credentials
 claude    <fixture>/home/.claude/.credentials.json
-          absent - replaced by credentials.yaml for pi, claude, shell (host file not read)
+          absent - not requested by any configured launch
 codex     <fixture>/home/.codex/auth.json
-          absent
+          absent - not requested by any configured launch
 opencode  <fixture>/home/.local/share/opencode/auth.json
-          absent
+          absent - not requested by any configured launch
 copilot   <fixture>/home/.cache/claude-vm/copilot-token.json
-          absent
+          absent - not requested by any configured launch
 pi        <fixture>/home/.pi/agent/auth.json
-          absent
+          absent - not requested by any configured launch
 
 ==> this project
 dir:      <fixture>/project
@@ -2677,18 +2687,14 @@ file: <fixture>/home/.config/agent-vm/allowances.json (absent; nothing recorded)
 ==> tool configuration
 user:    <fixture>/home/.config/agent-vm/config.toml (absent)
 project: <fixture>/home/.config/agent-vm/projects/<project-id>/config.toml (absent)
-resolved: built-in defaults; launch-verb order
-  1. dsh -> "dsh"; args=1; credentials=none; provisions=none; persist=1; source=built-in
-  2. pi -> "pi"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=built-in; herdr_agent=pi; network_requests=api.anthropic.com,api.openai.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,+3 more (own 5)
-  3. codex -> "codex"; args=0; credentials=openai; provisions=openai; persist=0; source=built-in; env=1; herdr_agent=codex; network_requests=api.openai.com,auth.openai.com,chatgpt.com
-  4. opencode -> "opencode"; args=0; credentials=openai,opencode-static; provisions=openai,opencode-static; persist=0; source=built-in; herdr_agent=opencode; network_requests=api.openai.com,auth.openai.com,chatgpt.com,models.opencode.ai
-  5. claude -> "claude"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=built-in; herdr_agent=claude; network_requests=api.anthropic.com,mcp-proxy.anthropic.com,platform.claude.com
-  6. copilot -> "copilot"; args=1; credentials=copilot; provisions=copilot; persist=0; source=built-in; herdr_agent=copilot
-  7. shell -> "bash"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true
-
-==> credentials.yaml (launch credentials)
-anthropic  authorized for this launch (replaces the host built-in)
-note: values are not read here; `agent-vm secret ls` reports whether a value is stored.
+resolved: no tools declared; launch-verb order
+  1. shell -> "bash"; args=2; credentials=none; provisions=none; persist=0; source=built-in; interactive_shell=true
+note: the bare `shell` verb is the built-in fallback, because no project entry
+claims that route; a `shell` you declared stays reachable as its
+`<alias>:shell` spelling.
+note: no config file declares a tool, so only the `shell` fallback and
+`agent-vm run` launch; write the starter with
+`agent-vm tools print > ~/.config/agent-vm/config.toml`.
 
 ==> boot image
 AGENT_VM_IMAGE_TAG: <unset>
@@ -4651,70 +4657,47 @@ substituted."#;
         assert_eq!(line, expected);
     }
 
+    /// **AC1.** With no config, `doctor` shows the one fallback row, says the
+    /// catalog is only the fallback, and names the command that writes a real
+    /// one. The verb list stays authoritative (no "diagnostic only" header), and
+    /// no template is rendered beside the fallback.
     #[test]
-    fn describe_config_lists_defaults_in_order_and_shows_argument_counts_only() {
+    fn describe_config_with_no_config_shows_only_the_fallback_and_the_hint() {
         let dir = tempfile::tempdir().unwrap();
         let report = config_report(None, &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let (text, failure, _) = describe_config(report);
+        assert!(failure.is_none(), "{text}");
 
-        // The verb list is authoritative now; the header must not claim it is
-        // "diagnostic only" (the pre-#82 wording), and the default catalog
-        // declares `shell`, so no fallback note appears.
         assert!(text.starts_with("==> tool configuration\n"), "{text}");
         assert!(!text.contains("diagnostic only"), "{text}");
         assert!(!text.contains("was not declared"), "{text}");
         assert!(text.contains("<no HOME; user tier unavailable>"), "{text}");
-        assert!(text.contains("built-in defaults"), "{text}");
-
-        let dsh = text.find("1. dsh").expect("dsh row");
-        let pi = text.find("2. pi").expect("pi row");
-        let codex = text.find("3. codex").expect("codex row");
-        let opencode = text.find("4. opencode").expect("opencode row");
-        let claude = text.find("5. claude").expect("claude row");
         assert!(
-            dsh < pi && pi < codex && codex < opencode && opencode < claude,
+            text.contains("resolved: no tools declared; launch-verb order\n  1. shell -> "),
             "{text}"
         );
-
+        // Exactly one row: the fallback, with no facet of its own.
         assert!(
             text.contains(
-                "dsh -> \"dsh\"; args=1; credentials=none; provisions=none; persist=1; source=built-in"
+                "1. shell -> \"bash\"; args=2; credentials=none; provisions=none; persist=0; source=built-in; interactive_shell=true"
             ),
             "{text}"
         );
-
-        // `pi` is the shipped catalog's one verb whose requirement and
-        // provisioning sets differ: `tools = ["claude", "codex"]` provisions
-        // anthropic and openai without requiring either, so the row is the
-        // visible proof that naming a tool never inherits its hard bail.
-        // Rendered as `credentials=none; provisions=anthropic,openai`
-        // (ADR-0017's `provisions=` column).
+        assert!(!text.contains("2. "), "{text}");
+        // The two notes, in order: the fallback's reason, then the starter.
         assert!(
             text.contains(
-                "pi -> \"pi\"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=built-in"
-            ),
-            "{text}"
-        );
-
-        assert!(
-            text.contains(
-                "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true"
+                "note: the bare `shell` verb is the built-in fallback, because no project entry\n\
+                 claims that route;"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "codex -> \"codex\"; args=0; credentials=openai; provisions=openai; persist=0; source=built-in; env=1"
-            ),
-            "{text}"
-        );
-        assert!(text.contains("claude -> \"claude\"; args=1;"), "{text}");
-        // `claude` declares no `env`, so its row must have no env suffix —
-        // no `; env=0` suffix. V7 (D6/D7).
-        assert!(
-            !text.contains(
-                "claude -> \"claude\"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=built-in; env"
+                "note: no config file declares a tool, so only the `shell` fallback and\n\
+                 `agent-vm run` launch; write the starter with\n\
+                 `agent-vm tools print > ~/.config/agent-vm/config.toml`."
             ),
             "{text}"
         );
@@ -5302,10 +5285,27 @@ credentials:
             "{text}"
         );
     }
+    /// The doctor-side oracle for a template's folded `network_requests`: under
+    /// the printed starter (#750), which is the only way a shipped template
+    /// reaches a launch, each row reports the folded set beside the count the
+    /// template declares — so a row never understates what the launch grants
+    /// (Q3). The no-config catalog has no template to report at all.
     #[test]
-    fn shipped_default_network_requests_doctor_metadata() {
+    fn starter_network_requests_doctor_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let (text, _, _) = describe_config(config_report(None, &dir.path().join("absent.toml")));
+        let user = dir.path().join("config.toml");
+        write_config(&user, crate::config::builtin_tools_toml(&[]).unwrap());
+        let (text, failure, _) = describe_config(config_report(
+            Some(&user),
+            &dir.path().join("absent-project.toml"),
+        ));
+        assert!(failure.is_none(), "{text}");
+
+        let row_of = |verb: &str| {
+            text.lines()
+                .find(|line| line.contains(&format!(". {verb} ->")))
+                .unwrap_or_else(|| panic!("no row for {verb} in:\n{text}"))
+        };
         let expected = [
             ("dsh", ""),
             (
@@ -5322,30 +5322,14 @@ credentials:
                 "api.anthropic.com,mcp-proxy.anthropic.com,platform.claude.com",
             ),
             ("copilot", ""),
-            ("shell", ""),
+            ("home:shell", ""),
+            (
+                "shell",
+                "api.anthropic.com,api.openai.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,+4 more (own 0)",
+            ),
         ];
-        let baseline_rows = [
-            "dsh -> \"dsh\"; args=1; credentials=none; provisions=none; persist=1; source=built-in",
-            "pi -> \"pi\"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=built-in; herdr_agent=pi",
-            "codex -> \"codex\"; args=0; credentials=openai; provisions=openai; persist=0; source=built-in; env=1; herdr_agent=codex",
-            "opencode -> \"opencode\"; args=0; credentials=openai,opencode-static; provisions=openai,opencode-static; persist=0; source=built-in; herdr_agent=opencode",
-            "claude -> \"claude\"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=built-in; herdr_agent=claude",
-            "copilot -> \"copilot\"; args=1; credentials=copilot; provisions=copilot; persist=0; source=built-in; herdr_agent=copilot",
-            "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true",
-        ];
-        for (i, (name, names)) in expected.into_iter().enumerate() {
-            let row = text
-                .lines()
-                .find(|line| line.contains(&format!("{}. {name} ->", i + 1)))
-                .unwrap();
-            let unchanged = row
-                .split_once(". ")
-                .unwrap()
-                .1
-                .split("; network_requests=")
-                .next()
-                .unwrap();
-            assert_eq!(unchanged, baseline_rows[i]);
+        for (verb, names) in expected {
+            let row = row_of(verb);
             if names.is_empty() {
                 assert!(!row.contains("network_requests"), "{row}");
             } else {
@@ -5355,6 +5339,13 @@ credentials:
                 );
             }
         }
+        // The fallback is the row the grant reaches: its folded set is every
+        // starter template's destinations, so its declared count is zero.
+        assert!(
+            row_of("shell")
+                .contains("provisions=anthropic,openai,opencode-static,copilot,antigravity"),
+            "{text}"
+        );
     }
 
     #[test]
