@@ -373,6 +373,73 @@ fn pasted_output_is_the_same_verb_list() {
     assert_eq!(catalog_verbs(&stdout_of(&with_defaults)), ["shell"]);
 }
 
+/// **AC2, from the user's side.** With no config, `agent-vm pi` exits 2 with the
+/// two commands that declare it, and reaches neither the runtime nor any state —
+/// the isolated `HOME` here has no config, no approval and a decoy `msb`, so a
+/// launch or an approval prompt would be visible.
+#[test]
+fn an_unconfigured_template_verb_is_refused_without_launching() {
+    let harness = Harness::new();
+    for (verb, append) in [
+        ("pi", "pi claude codex"),
+        ("claude", "claude"),
+        ("dsh", "dsh"),
+    ] {
+        let out = harness.run(&[verb]);
+        assert_eq!(out.status.code(), Some(2), "{verb}: {}", stderr_of(&out));
+        assert!(
+            stdout_of(&out).is_empty(),
+            "{verb}: a refusal writes nothing to stdout: {}",
+            stdout_of(&out)
+        );
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains(&format!(
+                "\"{verb}\" is not configured: agent-vm launches only tools a config file \
+                 declares."
+            )),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                 > ~/.config/agent-vm/config.toml"
+            ),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "agent-vm tools print {append} >> ~/.config/agent-vm/config.toml"
+            )),
+            "{verb}: {stderr}"
+        );
+    }
+}
+
+/// Help, version and invalid argv are never launches and never approval
+/// prompts: each exits on its own status with no runtime call, no state dir and
+/// nothing written to `$HOME`. The isolated harness above makes every one of
+/// those observably false if it happened.
+#[test]
+fn help_version_and_invalid_argv_never_launch() {
+    let harness = Harness::new();
+    for (argv, status) in [
+        (vec!["--help"], Some(0)),
+        (vec!["--version"], Some(0)),
+        (vec!["nope"], Some(2)),
+        (vec!["--no-such-option"], Some(2)),
+    ] {
+        let out = harness.run(&argv);
+        assert_eq!(out.status.code(), status, "{argv:?}: {}", stderr_of(&out));
+        assert!(
+            !stdout_of(&out).contains("==> Launching")
+                && !stderr_of(&out).contains("==> Launching"),
+            "{argv:?}: {}",
+            stderr_of(&out)
+        );
+    }
+}
+
 /// The state USAGE warns about, edited the way it says to edit it: a file that
 /// already holds a real `[network]` grant and a valid top-level `tools = []`, which
 /// a bare `>>` would turn into an invalid document (taking the grant with it).

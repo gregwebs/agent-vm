@@ -2202,17 +2202,23 @@ fn claude_only_config_registers_claude_and_the_shell_fallback() {
         stderr_of(&claude)
     );
 
-    // `codex` is NOT registered — clap's "unrecognized subcommand".
+    // `codex` is not registered, and since #750 the answer is the refusal that
+    // names the commands declaring it — not clap's "unrecognized subcommand",
+    // which would leave the user hunting for a typo.
     let codex = harness.launch_default("codex");
-    assert!(!codex.status.success(), "codex should not be registered");
+    assert_eq!(codex.status.code(), Some(2), "codex must be refused");
     let codex_err = stderr_of(&codex);
     assert!(
-        codex_err.contains("unrecognized subcommand"),
-        "expected clap unrecognized-subcommand, got: {codex_err}"
+        codex_err.contains("\"codex\" is not configured"),
+        "the refusal must name the verb: {codex_err}"
     );
     assert!(
-        codex_err.contains("codex"),
-        "the error should name the offending verb: {codex_err}"
+        codex_err.contains("agent-vm tools print codex >> ~/.config/agent-vm/config.toml"),
+        "the refusal must name the command that declares it: {codex_err}"
+    );
+    assert!(
+        !codex_err.contains(CONFIG_MARKER),
+        "a refused verb must not boot: {codex_err}"
     );
 
     // `shell` is not declared, so the built-in fallback registers it.
@@ -5630,10 +5636,21 @@ fn image_only_config_offers_only_the_shell_fallback() {
             !claude.status.success(),
             "{name}: an undeclared agent must not launch"
         );
+        let refusal = stderr_of(&claude);
         assert!(
-            !stderr_of(&claude).contains(CONFIG_MARKER),
-            "{name}: an undeclared agent must not boot: {}",
-            stderr_of(&claude)
+            !refusal.contains(CONFIG_MARKER),
+            "{name}: an undeclared agent must not boot: {refusal}"
+        );
+        // Exit 2 and the commands that declare it (#750 AC2): the refusal names
+        // both, and names no destination the launcher never read.
+        assert_eq!(claude.status.code(), Some(2), "{name}: {refusal}");
+        assert!(
+            refusal.contains("\"claude\" is not configured"),
+            "{name}: {refusal}"
+        );
+        assert!(
+            refusal.contains("agent-vm tools print claude >> ~/.config/agent-vm/config.toml"),
+            "{name}: {refusal}"
         );
     }
 

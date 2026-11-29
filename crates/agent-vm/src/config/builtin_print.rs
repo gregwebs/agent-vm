@@ -99,6 +99,79 @@ fn select<'a>(tools: &'a [RawTool], names: &[String]) -> Result<Vec<&'a RawTool>
     Ok(selected)
 }
 
+/// The refusal for a verb that names one of the shipped templates no config file
+/// declares (#750, AC2), or `None` when `verb` is not such a name.
+///
+/// `shell` is never refused: it is the fallback, so it is always launchable. The
+/// matched name and its transitive `tools` closure are read from the constant as
+/// **untyped** TOML — names and edges only, no per-field validation — so the
+/// same semantic error in a template that the printer refuses cannot break this
+/// path either (Finding 1).
+///
+/// Nothing but a compile-time name is ever echoed, so this is safe on the
+/// scrub-sensitive parse path, and it never stats the user's config: one fixed
+/// message, as decided for Q2.
+pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
+    // `shell` is the synthesized fallback, so it is never unconfigured.
+    if verb == super::SHELL_TOOL_NAME {
+        return None;
+    }
+    let document: toml::Table = toml::from_str(DEFAULT_TOOLS_TOML).ok()?;
+    let templates = document.get("tools")?.as_array()?;
+    fn name_of(tool: &toml::Value) -> Option<&str> {
+        tool.get("name").and_then(toml::Value::as_str)
+    }
+    if !templates.iter().any(|tool| name_of(tool) == Some(verb)) {
+        return None;
+    }
+    // The verb, then its transitive raw `tools` closure in template order: `pi`
+    // needs `claude` and `codex` in the same file, because a `tools` list
+    // resolves only there.
+    let mut names: Vec<&str> = Vec::new();
+    let mut pending: Vec<&str> = vec![verb];
+    while let Some(name) = pending.pop() {
+        if names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+        let edges = templates
+            .iter()
+            .find(|tool| name_of(tool) == Some(name))
+            .and_then(|tool| tool.get("tools"))
+            .and_then(toml::Value::as_array);
+        // Reversed, so the list's own order is the order they are visited.
+        for edge in edges
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            pending.push(edge);
+        }
+    }
+    let mut text = format!(
+        "{verb:?} is not configured: agent-vm launches only tools a config file declares.\n\
+         Write a new starter file (create the directory first):\n  \
+         mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
+         Or add it to an existing file (only the names it lacks):\n  \
+         agent-vm tools print {} >> ~/.config/agent-vm/config.toml",
+        names.join(" ")
+    );
+    if names.len() > 1 {
+        text.push_str(&format!(
+            "\n  `{verb}` needs {} in the same file: a `tools` list resolves only there.",
+            names[1..]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ));
+    }
+    Some(text)
+}
+
 /// The three facts a reader of a pasted block needs and cannot see in the TOML:
 /// that declaring any `[[tools]]` replaces the shipped catalog, that every
 /// declaration is a launch verb (#749), and that a `tools` list resolves only
@@ -477,6 +550,78 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "agent-vm tools print: no built-in tool is named \"nope\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, shell"
+        );
+    }
+
+    /// **AC2.** Every template name but `shell` is refused when no config declares
+    /// it, in the printer's own words: the new-file command and the append
+    /// command, both literal.
+    #[test]
+    fn an_unconfigured_template_verb_is_refused_with_both_commands() {
+        for verb in ["dsh", "pi", "codex", "opencode", "claude", "copilot"] {
+            let refusal = unconfigured_template_refusal(verb)
+                .unwrap_or_else(|| panic!("{verb} is a shipped template"));
+            assert!(
+                refusal.starts_with(&format!(
+                    "\"{verb}\" is not configured: agent-vm launches only tools a config file \
+                     declares.\n"
+                )),
+                "{refusal}"
+            );
+            // Both commands, spelled out: the new file with its directory, and the
+            // append that keeps an existing file's other settings.
+            assert!(
+                refusal.contains(
+                    "mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                     > ~/.config/agent-vm/config.toml"
+                ),
+                "{refusal}"
+            );
+            let append = format!("agent-vm tools print {verb}");
+            assert!(refusal.contains(&append), "{refusal}");
+            assert!(
+                refusal.contains(">> ~/.config/agent-vm/config.toml"),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// `shell` is the fallback, so it is never unconfigured; a name that is not a
+    /// template, or a spelling that only resembles one, gets clap's own error and
+    /// no advice about a tool that does not exist.
+    #[test]
+    fn only_an_exact_template_name_is_refused() {
+        for verb in ["shell", "nope", "", "pi ", " pi", "PI", "claude\n"] {
+            assert!(unconfigured_template_refusal(verb).is_none(), "{verb:?}");
+        }
+    }
+
+    /// `pi` names `claude` and `codex`, so the append command carries its
+    /// closure: `tools print pi` alone would print a dangling reference. The
+    /// whole text is pinned, so neither half can drift silently.
+    #[test]
+    fn the_refusal_of_a_template_with_a_closure_lists_the_closure() {
+        assert_eq!(
+            unconfigured_template_refusal("pi").unwrap(),
+            "\"pi\" is not configured: agent-vm launches only tools a config file declares.\n\
+             Write a new starter file (create the directory first):\n  \
+             mkdir -p ~/.config/agent-vm && agent-vm tools print \
+             > ~/.config/agent-vm/config.toml\n\
+             Or add it to an existing file (only the names it lacks):\n  \
+             agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml\n  \
+             `pi` needs `claude` and `codex` in the same file: a `tools` list resolves \
+             only there."
+        );
+        // A template with no closure prints one name and no closure sentence.
+        assert_eq!(
+            unconfigured_template_refusal("claude").unwrap(),
+            "\"claude\" is not configured: agent-vm launches only tools a config file \
+             declares.\n\
+             Write a new starter file (create the directory first):\n  \
+             mkdir -p ~/.config/agent-vm && agent-vm tools print \
+             > ~/.config/agent-vm/config.toml\n\
+             Or add it to an existing file (only the names it lacks):\n  \
+             agent-vm tools print claude >> ~/.config/agent-vm/config.toml"
         );
     }
 
