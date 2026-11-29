@@ -1097,14 +1097,13 @@ mod tests {
         let project = outside_project();
         let record = home.path().join("argv.txt");
         let opener = home.path().join("opener.sh");
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &opener,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
                 record.display()
             ),
-        )
-        .unwrap();
+        );
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
         env.set_var("HOME", home.path());
         env.set_var(TEST_OPEN_SETTING, &opener);
@@ -1134,7 +1133,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = outside_project();
         let opener = home.path().join("opener.sh");
-        std::fs::write(&opener, "#!/bin/sh\nexit 3\n").unwrap();
+        crate::test_fixtures::write_executable(&opener, "#!/bin/sh\nexit 3\n");
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
         env.set_var("HOME", home.path());
         env.set_var(TEST_OPEN_SETTING, &opener);

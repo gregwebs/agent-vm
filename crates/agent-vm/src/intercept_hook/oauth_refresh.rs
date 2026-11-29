@@ -1357,9 +1357,7 @@ mod tests {
     // ── run_host_cli fake-executable contract ──────────────────────
 
     fn write_executable_script(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fixtures::write_executable(path, body);
     }
 
     #[test]

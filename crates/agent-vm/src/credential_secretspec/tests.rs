@@ -1289,8 +1289,7 @@ fn text(path: &Path) -> String {
 fn script(body: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("secretspec-fixture");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write the fixture");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    crate::test_fixtures::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     (dir, path)
 }
 
@@ -1398,7 +1397,7 @@ fn a_foreign_owned_but_non_writable_executable_is_accepted() {
     // target under a group-writable parent. Only the target's own bits are read.
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("Cellar-bin");
-    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    crate::test_fixtures::write_executable(&target, "#!/bin/sh\nexit 0\n");
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555)).unwrap();
     let link = dir.path().join("bin-link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
@@ -1468,16 +1467,14 @@ fn the_child_gets_exact_argv_root_cwd_and_no_secretspec_variables() {
     let dir = tempfile::tempdir().unwrap();
     let observed = dir.path().join("observed");
     let path = dir.path().join("fixture");
-    std::fs::write(
+    crate::test_fixtures::write_executable(
         &path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" > {0}\npwd > {0}.pwd\n\
              env | sed -n 's/=.*//' | grep '^SECRETSPEC_' > {0}.env || true\nexit 1\n",
             text(&observed)
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let observed = dir.path().join("observed");
     let mut guard = crate::test_env::guard();
     guard.set_var("SECRETSPEC_FILE", "/tmp/decoy.toml");

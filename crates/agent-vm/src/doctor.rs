@@ -3467,12 +3467,10 @@ credentials:
         let bin = tempfile::tempdir().unwrap();
         let log = bin.path().join("argv");
         let mv = bin.path().join("mv");
-        write_config(
+        crate::test_fixtures::write_executable(
             &mv,
             "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"${MV_ARGV_LOG:?}\"\n",
         );
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&mv, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!(
             "{}:{}",
             bin.path().display(),

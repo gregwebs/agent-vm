@@ -5486,11 +5486,9 @@ mod tests {
 
     #[test]
     fn direct_guard_preserves_literal_argv_and_guest_status() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let probe = temp.path().join("probe");
-        std::fs::write(&probe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\nexit 23\n").unwrap();
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&probe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\nexit 23\n");
         let vector = direct_args(&[
             "",
             "a b",
@@ -5545,8 +5543,7 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             for name in ["probe", "probe\n", "probe\n\n", "日本'語\t"] {
                 let file = bin.join(name);
-                std::fs::write(&file, "#!/bin/sh\nprintf 'executed\\n'\nexit 23\n").unwrap();
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+                write_executable(&file, "#!/bin/sh\nprintf 'executed\\n'\nexit 23\n");
                 for bash in host_bashes() {
                     for program in [name, file.to_str().unwrap()] {
                         let output = direct_tail(DirectTail {
@@ -5609,14 +5606,12 @@ mod tests {
 
     #[test]
     fn direct_guard_uses_post_hook_path_not_functions_aliases_or_stale_hash() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let bin = bin.to_str().unwrap();
         let file = Path::new(bin).join("probe");
-        std::fs::write(&file, "#!/bin/sh\nprintf external\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&file, "#!/bin/sh\nprintf external\n");
         for bash in host_bashes() {
             // The hash entry is created after the prefix's last PATH assignment:
             // assigning PATH empties the table itself, so an earlier `hash -p`
@@ -5661,7 +5656,6 @@ mod tests {
 
     #[test]
     fn direct_guard_ignores_a_hook_left_stale_hash_after_a_move_or_replacement() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let mut case = 0;
         for bash in host_bashes() {
@@ -5674,17 +5668,10 @@ mod tests {
                     std::fs::create_dir_all(&earlier).unwrap();
                     std::fs::create_dir_all(&later_bin).unwrap();
                     let earlier_probe = earlier.join("probe");
-                    std::fs::write(&earlier_probe, "#!/bin/sh\nprintf earlier\n").unwrap();
-                    std::fs::set_permissions(
-                        &earlier_probe,
-                        std::fs::Permissions::from_mode(0o755),
-                    )
-                    .unwrap();
+                    write_executable(&earlier_probe, "#!/bin/sh\nprintf earlier\n");
                     if let Some(body) = later {
                         let file = later_bin.join("probe");
-                        std::fs::write(&file, format!("#!/bin/sh\nprintf {body}\n")).unwrap();
-                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                            .unwrap();
+                        write_executable(&file, &format!("#!/bin/sh\nprintf {body}\n"));
                     }
                     // Hook shape: run a PATH program (hashing it), then remove or
                     // directory-replace it with no further PATH assignment.
@@ -5733,8 +5720,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().to_str().unwrap();
         let file = temp.path().join("probe");
-        std::fs::write(&file, "#!/bin/sh\nprintf external\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&file, "#!/bin/sh\nprintf external\n");
         let nonexec = temp.path().join("nonexec");
         std::fs::write(&nonexec, "not executable").unwrap();
         std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -9820,18 +9806,14 @@ options ndots:2 timeout:1";
         }
 
         fn write_executable(&self, name: &str, body: &str) -> std::path::PathBuf {
-            use std::os::unix::fs::PermissionsExt;
             let path = self.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fixtures::write_executable(&path, body);
             path
         }
 
         fn seed_hook(&self, name: &str, body: &str) -> std::path::PathBuf {
-            use std::os::unix::fs::PermissionsExt;
             let path = self.path().join("seed.d").join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fixtures::write_executable(&path, body);
             path
         }
 

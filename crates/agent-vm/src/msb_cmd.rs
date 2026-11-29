@@ -96,8 +96,6 @@ pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     #[derive(Parser)]
@@ -190,12 +188,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let stub_path = dir.join("msb");
         let out_path = dir.join("out");
-        {
-            let mut f = std::fs::File::create(&stub_path).unwrap();
-            writeln!(f, "#!/bin/sh").unwrap();
-            writeln!(f, "printf '%s' \"$PATH\" > \"$1\"").unwrap();
-        }
-        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fixtures::write_executable(
+            &stub_path,
+            "#!/bin/sh\nprintf '%s' \"$PATH\" > \"$1\"\n",
+        );
 
         let code = run_with_path(
             Some(stub_path.into_os_string()),
