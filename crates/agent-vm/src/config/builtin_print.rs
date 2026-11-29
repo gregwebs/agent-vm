@@ -168,28 +168,39 @@ pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
     Some(text)
 }
 
-/// The two ways to put declarations in place, as both the refusal and `doctor`
-/// spell them (#750, Finding 9). `>` is a new file only: on a file that exists it
-/// truncates, and an image-only or `[network]`-only file is a supported input
-/// that would lose its settings. Appending keeps them, and a header key goes
-/// above the file's tables, because TOML reads a top-level key after a `[table]`
-/// header as one of that table's.
+/// The two ways to put declarations in place, as the refusal, `doctor` and
+/// `setup` spell them (#750, Finding 9, S1). `>` is a new file only: on a file
+/// that exists it truncates, and an image-only or `[network]`-only file is a
+/// supported input that would lose its settings.
 ///
-/// One helper, so the two surfaces cannot tell a reader different things about
-/// the same file. Neither stats the user config: the labels describe both cases
-/// at once, as decided for Q2.
+/// `>>` offers **blocks only**, because TOML reads a top-level key after a
+/// `[table]` header as one of that table's, and the no-argument output starts
+/// with one. So `default_tools` is a separate, optional edit above the first
+/// table — never an append — and the named command lists only what the file
+/// lacks: a repeated declaration is refused, and the file may already declare
+/// a refused verb's own dependency.
+///
+/// One helper, so the three surfaces cannot tell a reader different things about
+/// the same file. `names` is what the caller knows is missing; empty means it
+/// knows nothing, so the example names every starter tool — the same content the
+/// no-argument output would declare, as blocks. None of them stats the user
+/// config: the labels describe both cases at once, as decided for Q2.
 pub(crate) fn starter_guidance(names: &[&str]) -> String {
     let names = if names.is_empty() {
-        String::new()
+        "dsh pi codex opencode claude copilot".to_owned()
     } else {
-        format!(" {}", names.join(" "))
+        names.join(" ")
     };
     format!(
         "Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
          mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
-         Or append to a file that exists, keeping everything else it sets:\n  \
-         agent-vm tools print{names} >> ~/.config/agent-vm/config.toml\n  \
-         A `default_tools = [...]` line belongs above that file's [table] sections."
+         Or append blocks to a file that exists, keeping everything else it sets:\n  \
+         agent-vm tools print {names} >> ~/.config/agent-vm/config.toml\n  \
+         Name only tools the file does not declare: a second declaration of a name is\n  \
+         refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+         separate, optional edit, and when you write it the line goes above the\n  \
+         file's first [table] section.\n  \
+         A project config whose `sources` list omits `home` never reads this file."
     )
 }
 
@@ -591,7 +602,7 @@ mod tests {
                 "{refusal}"
             );
             // Both commands, spelled out: the new file with its directory, and the
-            // append that keeps an existing file's other settings.
+            // block-only append that keeps an existing file's other settings.
             assert!(
                 refusal.contains(
                     "mkdir -p ~/.config/agent-vm && agent-vm tools print \
@@ -603,6 +614,22 @@ mod tests {
             assert!(refusal.contains(&append), "{refusal}");
             assert!(
                 refusal.contains(">> ~/.config/agent-vm/config.toml"),
+                "{refusal}"
+            );
+            // The no-argument starter carries a top-level key, which `>>` would
+            // hand to the last table: it is never offered as an append.
+            assert!(
+                !refusal.contains("tools print >> ~/.config/agent-vm/config.toml"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("`default_tools = [...]` is a\n  separate, optional edit"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(
+                    "A project config whose `sources` list omits `home` never reads this file."
+                ),
                 "{refusal}"
             );
         }
@@ -623,31 +650,34 @@ mod tests {
     /// whole text is pinned, so neither half can drift silently.
     #[test]
     fn the_refusal_of_a_template_with_a_closure_lists_the_closure() {
+        let guidance = "Write a new file (`>` is for a file that does not exist yet; create its \
+                        directory first):\n  \
+                        mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                        > ~/.config/agent-vm/config.toml\n\
+                        Or append blocks to a file that exists, keeping everything else it sets:\n  \
+                        agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml\n  \
+                        Name only tools the file does not declare: a second declaration of a name is\n  \
+                        refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+                        separate, optional edit, and when you write it the line goes above the\n  \
+                        file's first [table] section.\n  \
+                        A project config whose `sources` list omits `home` never reads this file.";
         assert_eq!(
             unconfigured_template_refusal("pi").unwrap(),
-            "\"pi\" is not configured: agent-vm launches only tools a config file declares.\n\
-             Write a new file (`>` is for a file that does not exist yet; create its \
-             directory first):\n  \
-             mkdir -p ~/.config/agent-vm && agent-vm tools print \
-             > ~/.config/agent-vm/config.toml\n\
-             Or append to a file that exists, keeping everything else it sets:\n  \
-             agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml\n  \
-             A `default_tools = [...]` line belongs above that file's [table] sections.\n  \
-             `pi` needs `claude` and `codex` in the same file: a `tools` list resolves \
-             only there."
+            format!(
+                "\"pi\" is not configured: agent-vm launches only tools a config file \
+                 declares.\n{guidance}\n  \
+                 `pi` needs `claude` and `codex` in the same file: a `tools` list resolves \
+                 only there."
+            )
         );
         // A template with no closure prints one name and no closure sentence.
+        let guidance = guidance.replace("pi claude codex", "claude");
         assert_eq!(
             unconfigured_template_refusal("claude").unwrap(),
-            "\"claude\" is not configured: agent-vm launches only tools a config file \
-             declares.\n\
-             Write a new file (`>` is for a file that does not exist yet; create its \
-             directory first):\n  \
-             mkdir -p ~/.config/agent-vm && agent-vm tools print \
-             > ~/.config/agent-vm/config.toml\n\
-             Or append to a file that exists, keeping everything else it sets:\n  \
-             agent-vm tools print claude >> ~/.config/agent-vm/config.toml\n  \
-             A `default_tools = [...]` line belongs above that file's [table] sections."
+            format!(
+                "\"claude\" is not configured: agent-vm launches only tools a config file \
+                 declares.\n{guidance}"
+            )
         );
     }
 
@@ -796,8 +826,9 @@ command = "b"
     }
 
     /// Finding 9: both commands, and `>` labelled for a file that does not exist.
-    /// The refusal and `doctor` print this same text, so neither can offer the
-    /// truncating form to a reader who already has a config file.
+    /// The refusal, `doctor` and `setup` print this same text, so none of them can
+    /// offer the truncating form to a reader who already has a config file, or the
+    /// no-argument starter as an append.
     #[test]
     fn the_guidance_labels_the_truncating_form_for_new_files_only() {
         let guidance = starter_guidance(&["pi", "claude"]);
@@ -813,7 +844,9 @@ command = "b"
             "{guidance}"
         );
         assert!(
-            guidance.contains("Or append to a file that exists, keeping everything else it sets:"),
+            guidance.contains(
+                "Or append blocks to a file that exists, keeping everything else it sets:"
+            ),
             "{guidance}"
         );
         assert!(
@@ -822,18 +855,20 @@ command = "b"
         );
         assert!(
             guidance.contains(
-                "A `default_tools = [...]` line belongs above that file's [table] sections."
+                "`default_tools = [...]` is a\n  separate, optional edit, and when you write it \
+                 the line goes above the\n  file's first [table] section."
             ),
             "{guidance}"
         );
-        // No name and no command the reader cannot run: the empty list prints the
-        // whole starter, which is what `doctor`'s note needs.
+        // A caller that knows no missing name still gets a concrete, block-only
+        // example: the placeholder form would be unreadable, and the starter is
+        // the one output `>>` must never be given.
+        let unnamed = starter_guidance(&[]);
         assert!(
-            starter_guidance(&[])
-                .contains("agent-vm tools print >> ~/.config/agent-vm/config.toml"),
-            "{}",
-            starter_guidance(&[])
+            unnamed.contains("agent-vm tools print dsh pi codex opencode claude copilot >>"),
+            "{unnamed}"
         );
+        assert!(!unnamed.contains("tools print >>"), "{unnamed}");
     }
 
     #[test]

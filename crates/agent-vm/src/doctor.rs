@@ -2697,9 +2697,13 @@ note: no config file declares a tool, so only the `shell` fallback and
 `agent-vm run` launch.
 Write a new file (`>` is for a file that does not exist yet; create its directory first):
   mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml
-Or append to a file that exists, keeping everything else it sets:
-  agent-vm tools print >> ~/.config/agent-vm/config.toml
-  A `default_tools = [...]` line belongs above that file's [table] sections.
+Or append blocks to a file that exists, keeping everything else it sets:
+  agent-vm tools print dsh pi codex opencode claude copilot >> ~/.config/agent-vm/config.toml
+  Name only tools the file does not declare: a second declaration of a name is
+  refused. That command appends blocks only; `default_tools = [...]` is a
+  separate, optional edit, and when you write it the line goes above the
+  file's first [table] section.
+  A project config whose `sources` list omits `home` never reads this file.
 
 ==> boot image
 AGENT_VM_IMAGE_TAG: <unset>

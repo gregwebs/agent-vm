@@ -238,17 +238,23 @@ fn reports_defaults_and_preserves_the_pre_existing_sections() {
         !stdout.contains("2. "),
         "the fallback is the only verb: {stdout}"
     );
-    // Finding 9: the two commands, with `>` labelled for a new file, because an
-    // image-only config also reaches this note and `>` would erase its settings.
+    // Finding 9 and the Major: the two commands, with `>` labelled for a new
+    // file, because an image-only config also reaches this note and `>` would
+    // erase its settings; and never the starter as an append, whose top-level
+    // `default_tools` would land in the file's last table.
     assert!(
         stdout.contains(
             "note: no config file declares a tool, so only the `shell` fallback and\n\
              `agent-vm run` launch.\n\
              Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
              mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
-             Or append to a file that exists, keeping everything else it sets:\n  \
-             agent-vm tools print >> ~/.config/agent-vm/config.toml\n  \
-             A `default_tools = [...]` line belongs above that file's [table] sections."
+             Or append blocks to a file that exists, keeping everything else it sets:\n  \
+             agent-vm tools print dsh pi codex opencode claude copilot >> ~/.config/agent-vm/config.toml\n  \
+             Name only tools the file does not declare: a second declaration of a name is\n  \
+             refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+             separate, optional edit, and when you write it the line goes above the\n  \
+             file's first [table] section.\n  \
+             A project config whose `sources` list omits `home` never reads this file."
         ),
         "{stdout}"
     );
