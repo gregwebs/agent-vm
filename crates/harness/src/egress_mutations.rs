@@ -4807,8 +4807,8 @@ fn ledger() -> Vec<Row> {
             // reports it as `EEXIST` after acquisition instead.
             name: r#"project-writer-dangling-route-name-created"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        Err(Errno::NOENT) => classify_missing_child(parent, step, config),"#,
-            new: r#"        Err(Errno::NOENT) => Ok(None),"#,
+            old: r#"            classify_missing_child(parent, step, config)"#,
+            new: r#"            Ok(None)"#,
             run: Run::AgentBin(r#"a_dangling_dotfile_alias_is_refused_rather_than_created_over"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
