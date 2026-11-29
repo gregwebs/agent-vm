@@ -32,8 +32,9 @@ pub(crate) enum ToolsCmd {
     /// Append named blocks to an existing file with `>>`, only the names it lacks:
     /// that keeps its other settings. `[[tools]]` blocks may follow existing
     /// `[[tools]]` blocks; a top-level `tools = …` assignment cannot be extended
-    /// and must be replaced with the printed blocks, and the `default_tools` line
-    /// belongs above every header.
+    /// and must be replaced with the printed blocks. A `default_tools` line belongs
+    /// above every header: edit the one the file already has rather than writing a
+    /// second, and add it yourself — an append carries blocks only.
     Print(PrintArgs),
 }
 

@@ -771,6 +771,7 @@ fn the_sub_help_states_the_default_the_order_and_the_target_file() {
         "With no NAME, prints every built-in tool and a `default_tools` header",
         "Named tools print in the order given",
         "adopting this starter opts a direct command in too",
+        "edit the one the file already has rather than writing a second",
         "~/.config/agent-vm/config.toml",
     ] {
         assert!(help.contains(expected), "{expected:?} missing from: {help}");
