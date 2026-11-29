@@ -8,6 +8,16 @@ of [#302](https://github.com/gregwebs/agent-vm/issues/302). Follows
 [ADR-0037](0037-hostname-egress-allowances.md); amends
 [ADR-0018](0018-machine-checked-boundary-contracts.md).
 
+**Amended in 0.8.8 by [ADR-0083](0083-no-compiled-in-runtime-tools.md):** the report described below is **unreachable
+from a launch**. A declared tool's requests are granted (ADR-0059, ADR-0079), and
+nothing shipped is a declaration any more, so no launch has an unmet request to
+report. The rules this record sets for the report — the 64-entry cap, the
+sorted canonical set, the port-443 default, the reporting budget — stay as
+written, and the code path they describe retires with the report in
+[#783](https://github.com/gregwebs/agent-vm/issues/783). An **image label's**
+requests are a different input and still print: non-authoritative, never a grant,
+never a failed launch.
+
 **Amended by [ADR-0075](0075-explicit-tool-authorization.md)**, which narrows
 this ADR's scope to the compiled-in defaults. An *authorized* tool's
 `network_requests` are now real egress (exact `tcp://HOST:PORT` grants), and the

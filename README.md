@@ -79,6 +79,10 @@ git submodule update --init --recursive vendor/microsandbox
 # build from source
 cargo build --release
 
+# Write the starter tool config: this is what makes a tool launchable
+mkdir -p ~/.config/agent-vm
+agent-vm tools print > ~/.config/agent-vm/config.toml
+
 # Acquire the selected OCI image; optionally verify it in a guest
 agent-vm image pull       # acquisition only, no guest
 agent-vm setup            # acquisition plus boot/tool verification
@@ -88,9 +92,10 @@ agent-vm --allow-internet-egress claude
 ```
 
 Run a guest executable directly — no catalog entry, defaults, environment or
-credential provisioning. Piped stdin is forwarded to the program and host EOF
-closes it; `-t`/`-T` choose a PTY or streaming I/O explicitly, and a host
-`SIGINT`/`SIGTERM` is forwarded with a five-second grace before the launcher
+credential provisioning, except the `default_tools` grant a config file wrote,
+which a direct command receives too. Piped stdin is forwarded to the program and
+host EOF closes it; `-t`/`-T` choose a PTY or streaming I/O explicitly, and a
+host `SIGINT`/`SIGTERM` is forwarded with a five-second grace before the launcher
 stops waiting:
 
 ```sh

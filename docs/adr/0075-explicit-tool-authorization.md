@@ -113,6 +113,13 @@ project's own `allow_tools` is a hard error.
 still stay non-authoritative metadata, and a built-in `default_tools`
 contributor never makes a grant authoritative on its own.
 
+**Amended in 0.8.8 by [ADR-0083](0083-no-compiled-in-runtime-tools.md):** `uses_defaults` is still computed, and still
+names the state this decision describes, but it no longer selects a catalog —
+nothing compiled in launches, so the state means "only the `shell` fallback and
+`run`/`--`" and a compiled-in default's requests have no contributor left. The
+field and its rank arms collapse in
+[#783](https://github.com/gregwebs/agent-vm/issues/783).
+
 `uses_defaults` is true iff no tier declares a tool *and* no tier declares
 `allow_tools`. Declaring `[[tools]]` without `allow_tools` (or `allow_tools = []`)
 authorizes nothing and registers only the synthesized `shell` fallback. A

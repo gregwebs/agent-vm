@@ -21,6 +21,11 @@ trigger is `default_tools`),
 [ADR-0073](0073-host-managed-project-config.md) and
 [ADR-0074](0074-flat-config-sources.md).
 
+Amended in **0.8.8** by
+[ADR-0083](0083-no-compiled-in-runtime-tools.md): the compiled-in catalog this
+record's §3, §8, §10 and *Accepted limits* describe is removed, so a launch verb
+exists only where a declaration does.
+
 ## Context
 
 ADR-0075 made `allow_tools` the verb list and called a `[[tools]]` block a
@@ -49,9 +54,11 @@ cannot reach.
    definition gets one **bare** spelling when it wins the name and, for a user or
    sourced definition, the qualified `<alias>:<tool>` spelling always.
 
-2. **The bare name is resolved, not assumed.** A project declaration (or the
-   shipped catalog) outranks a user or sourced one for the bare spelling. Among
-   the remaining rank, one claimant takes the bare name; two or more leave it
+2. **The bare name is resolved, not assumed.** A project declaration outranks a
+   user or sourced one for the bare spelling (the shipped catalog had that rank
+   until 0.8.8 removed it —
+   [ADR-0083](0083-no-compiled-in-runtime-tools.md)). Among the remaining rank,
+   one claimant takes the bare name; two or more leave it
    **in conflict**, with every candidate still launchable as `<alias>:<tool>` and
    the bare launch refused naming both. So an unqualified verb works whenever the
    name is unique (a sourced tool included) and never guesses when it is not:
@@ -116,10 +123,12 @@ cannot reach.
    scope holding only that one shipped definition, so it provisions nothing
    beyond what `default_tools` grants it. Under the compiled-in catalog the
    shipped compatibility list (every shipped definition but `shell`) is that
-   grant, and it never becomes an authored contribution. **#750 handover:** that
-   compiled-in compatibility list is exactly what #750 removes, so removing it
-   must not silently change the executable behind a familiar verb — the shell
-   route then depends only on declarations and `default_tools`.
+   grant, and it never becomes an authored contribution. **#750 handover, done
+   in 0.8.8 ([ADR-0083](0083-no-compiled-in-runtime-tools.md)):** that
+   compiled-in compatibility list is removed, and removing it does not change the
+   executable behind a familiar verb — the shell route now depends only on
+   declarations and `default_tools`. Declaring any tool no longer "replaces the
+   whole compiled-in catalog": there is no catalog to replace.
 
 9. **The bare `shell` route belongs to a project entry or that fallback.** A user
    or sourced `shell` keeps only `home:shell`/`repo:shell`, even when it is the
@@ -133,6 +142,9 @@ cannot reach.
     folds over each contributor's closure, not just the roots. A built-in
     contributor's `network_requests` stay report metadata: only a
     configuration-declared contributor makes the grant authoritative egress.
+    Since 0.8.8 ([ADR-0083](0083-no-compiled-in-runtime-tools.md)) a
+    configuration-declared contributor is the only kind there is, so a
+    contributor's requests are always granted.
 
 ## Alternatives rejected
 
@@ -199,4 +211,7 @@ cannot reach.
   363-tool chain #749 must keep usable.
 - **The shipped catalog's `network_requests` remain report-only.** The compiled-in
   definitions are not authority, so a shell launch under the shipped catalog
-  grants no egress request from them; only an authored contributor does.
+  grants no egress request from them; only an authored contributor does. Since
+  0.8.8 ([ADR-0083](0083-no-compiled-in-runtime-tools.md)) there is no shipped
+  catalog to grant from: the starter's `default_tools` is the authored
+  contributor, and it grants the 12 destinations that record lists.

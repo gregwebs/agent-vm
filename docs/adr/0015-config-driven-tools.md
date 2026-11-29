@@ -8,6 +8,10 @@ every `[[tools]]` declaration is a launch verb again (the declaration is the
 authority), the `tools = ["*"]` wildcard and `shell`'s implicit one are retired,
 and automatic provisioning belongs to `default_tools`.
 
+Amended in **0.8.8** by [ADR-0083](0083-no-compiled-in-runtime-tools.md): the compiled-in fallback catalog is gone, so
+the verb list is declarations only, plus the synthesized `shell` fallback and
+`run`/`--`.
+
 ## Context
 
 Until #82 the set of agents was a **compile-time fact**: `main.rs` had one clap variant per agent, and `run.rs`'s `Agent` enum knew each agent's guest command, default argv, and credential subsystem. Adding or renaming an agent meant editing and rebuilding Rust.

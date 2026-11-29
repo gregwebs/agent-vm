@@ -19,6 +19,10 @@ a [single binary](macos-build.md#build-a-single-binary) with `./script/build/mac
 ```bash
 cargo build
 
+# Write the starter tool config. A new file, so `>` is safe here (0.8.8):
+mkdir -p ~/.config/agent-vm
+agent-vm tools print > ~/.config/agent-vm/config.toml
+
 agent-vm setup            # acquires the selected image and verifies it boots
 
 cd ~/your-project
@@ -99,11 +103,17 @@ access [--session ID] [--all]       show what the project's sandboxes refused,
 The launch verbs are the tools your configuration **declares**: every
 `[[tools]]` block is an `agent-vm <name>` verb, and a user or sourced declaration
 is also reachable as `<alias>:<name>` (see *Tool configuration* below). With no
-config files you get the seven shipped defaults `dsh`, `pi`, `codex`, `opencode`,
-`claude`, `copilot`, `shell`; if your config declares only `claude`, then only
-`agent-vm claude` (plus the built-ins and a `shell` fallback) exists.
+config file only `shell` and `run`/`--` exist: `agent-vm claude` — any shipped
+template name — is refused with the `tools print` command to run. If your config
+declares only `claude`, then only `agent-vm claude` (plus the built-ins and a
+`shell` fallback) exists.
 `agent-vm --help` and `agent-vm doctor` always show the same list, in the same
 order.
+
+A bare `agent-vm` with no arguments prints this help and exits: it launches
+nothing. Booting a VM because someone typed the binary name to see what it does
+is the wrong answer, so the affordance is `agent-vm shell`. Help, version and
+invalid argv are never launches either, so none of them can ask for an approval.
 
 ### Running under herdr
 
@@ -140,6 +150,54 @@ A replacement catalog labels only what it declares.
   `herdr server reload-agent-manifests` (see
   [detection manifests](https://herdr.dev/tui/docs/agents/#detection-manifests)).
   Check which manifest is active with `herdr server agent-manifests --json`.
+
+### Changed in 0.8.8: no built-in tool without a config
+
+One breaking change for a first run, from
+[#750](https://github.com/gregwebs/agent-vm/issues/750). The shipped definitions
+in [`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml)
+are **templates** now: `agent-vm tools print` renders them, and nothing in them
+launches until a config file declares it.
+
+**1. The compiled-in catalog is gone.** With no readable `[[tools]]` declaration
+there are no agent verbs. The bare `shell` fallback and `run`/`--` remain, so
+`agent-vm --help` and `agent-vm doctor` list one verb until you write a file. A
+shipped name that no config declares is refused with the commands that declare
+it, because clap's "unrecognized subcommand" reads as a typo.
+
+**2. `default_tools` may name only declared tools.** It already resolved inside
+the declaring file; a shipped name that file does not declare is now a config
+error rather than a reference into a catalog that no longer exists.
+
+**3. `setup` on a broken config verifies no tool.** It still establishes the boot
+image (and says so), warns that the configuration could not be read, and then
+fails with that config error in its own words rather than reporting success.
+
+**The migration is one command**, on a machine that has no
+`~/.config/agent-vm/config.toml` yet:
+
+```bash
+mkdir -p ~/.config/agent-vm
+agent-vm tools print > ~/.config/agent-vm/config.toml
+```
+
+`>` is for a file that does not exist yet. To add tools to a file that already
+holds settings — an image reference, `[network]` — append only the names it
+lacks with `>>`, and put a `default_tools = [...]` line above its tables:
+
+```bash
+agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
+```
+
+**The egress consequence, stated up front.** A declaration is authority
+(ADR-0079), so the pasted starter grants what it declares: `agent-vm claude`
+gets Claude's three hosts, and `agent-vm shell` gets exactly 12 destinations —
+the union over the six `default_tools` names, Pi's 11 folded through `tools`
+plus `models.opencode.ai`
+([the list](docs/default-tool-network-requests.md#the-starters-twelve-destinations)).
+That is narrower than the quick start's `--allow-internet-egress` and it is
+granted, not reported. A config that declares no `default_tools` provisions
+nothing on a shell launch; a direct command gets the authored list only.
 
 ### Changed in 0.8.6: `allow_tools` is gone, and the declaration is the verb
 
@@ -2613,9 +2671,9 @@ explicit --mount
   unused tool's missing path cannot block a launch; selecting it fails that
   launch, naming `tools[N].mounts[I] in "<file>"`, unless an initialized `:fork`
   copy is reusable.
-- **Full definitions only.** A `mounts` field never patches a shipped tool: with
-  no `command` the entry is the usual schema error, and declaring any tool
-  replaces the shipped catalog whole.
+- **Full definitions only.** A `mounts` field never patches a shipped template: with
+  no `command` the entry is the usual schema error, and a shipped template is
+  never patched by a file that names it.
 - **`--no-config-mounts` removes every automatic input** — the defaults *and* the
   launched tool's own and inherited lists — while `--mount`, providers,
   credential requests, persistence and every config check keep working.
@@ -2635,7 +2693,7 @@ explicit --mount
 
 #### Complete copyable catalog
 
-The block below is a **full replacement** catalog: it keeps every shipped tool,
+The block below is a **complete starter** catalog: it keeps every shipped tool,
 command, argv, credential, environment, persistence, pane hint and shell
 setting, and adds one `[mount_sets]` entry plus the per-tool selections. Create
 the referenced
@@ -2652,7 +2710,7 @@ the printed blocks.
 
 <!-- tool-mount-catalog -->
 ```toml
-# ~/.config/agent-vm/config.toml — full replacement tool catalog.
+# ~/.config/agent-vm/config.toml — complete starter tool catalog.
 # Optional every-launch defaults go here, BEFORE any header:
 default_tools = ["dsh", "pi", "codex", "opencode", "claude", "copilot"]
 # mounts = ["~/reference:ro"]
@@ -3350,9 +3408,9 @@ sources:
 resolved: declared tools; launch-verb order
   1. pi -> "pi"; …; source=sourced:repo:/work/app/.agent-vm/config.toml
 default_tools: pi -> provisioned for `shell` and a direct command
-note: the bare `shell` verb is the built-in fallback, because no project or
-built-in entry claims that route; a `shell` you declared stays reachable as
-its `<alias>:shell` spelling.
+note: the bare `shell` verb is the built-in fallback, because no project entry
+claims that route; a `shell` you declared stays reachable as its
+`<alias>:shell` spelling.
 …
 ==> boot image
 …
@@ -3425,9 +3483,10 @@ herdr_agent = "mytool"               # optional; herdr pane label for a launch o
 - `image` — optional top-level; an OCI image reference selecting the **boot
   image** for every session (see
   [Selecting the boot image](#selecting-the-boot-image)). It is independent of
-  the tools: a file that sets only `image` declares zero tools and keeps the
-  shipped defaults. Only OCI references are accepted here; a local path is
-  rejected (use `--image` for a local rootfs).
+  the tools: a file that sets only `image` declares zero tools, so a launch here
+  has only the `shell` fallback and `run`/`--` — an image-only file is a
+  supported way to have no tools (ADR-0083). Only OCI references are accepted
+  here; a local path is rejected (use `--image` for a local rootfs).
 - `sources` — optional top-level array of `[[sources]]` tables, **project
   config only** and only after all top-level keys. See [Sources](#sources).
 - `mounts` — optional top-level array of strings, before the first `[table]`
@@ -3570,7 +3629,7 @@ all **hard errors** — as are invalid `tools` entries: `"*"` at all (it is
 refused with its `default_tools` replacement), an empty or NUL-containing name,
 and a tool name no
 definition in that same configuration file provides (including a name only the
-other tier, or only the shipped catalog, declares), and a tool named `*`. They
+other tier declares), and a tool named `*`. They
 are also hard errors for
 invalid `env` entries: a key that is empty, or contains
 `=`/NUL/whitespace/control characters, or starts with `MSB_`, or is
@@ -3594,8 +3653,9 @@ differing `network_requests` list is a conflict rather than a merge.
 
 The top-level `image` is **not** merged: the project config's own `image` wins,
 and otherwise the first `allow = true` source in `[[sources]]` order supplies the
-fallback (ADR-0076). The compiled-in catalog applies only when no readable tier
-declares a tool; declaring one opts out, while an image-only file does not.
+fallback (ADR-0076). There is no compiled-in catalog to fall back to any more: no
+readable tier declaring a tool leaves only the `shell` fallback and `run`/`--`,
+and an image-only file is a supported way to have no tools.
 
 A project declaration that differs from a same-named user or sourced definition
 warns once, and the project definition is the bare verb, e.g.:
@@ -3654,9 +3714,8 @@ degraded behaviour:
 - **A name only the other file declares is refused.** With `pi` in your user
   config, a project tool that says `tools = ["pi"]` fails. The error names the
   tier, the declaring file, the declaration index, the tool and the field
-  (`tools[0]`). Declaring any tools also replaces the shipped catalog, so
-  naming a shipped agent such as `claude` from a custom catalog is the same
-  error.
+  (`tools[0]`). A shipped template is not a local declaration, so naming
+  `claude` from a catalog that does not declare it is the same error.
 - **Every definition's references are validated, including one no verb reaches.**
   A project `pi` that loses its name to your user `pi` is not a verb, but its own
   `tools` list must still resolve locally. Shadowing a broken definition is not a
@@ -3707,7 +3766,7 @@ omitted `tools` inherits nothing (`[]`); automatic provisioning is
 ### The `shell` fallback
 
 When no retained definition claims the **bare** `shell` route — only a project
-entry or the shipped catalog can — the built-in `shell`
+entry can claim it — the `shell` template
 (from [`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml))
 is appended, so a config that omits — or typos — `shell` never leaves you
 without a way into the guest. It is **conditional**: a *project* config that
@@ -3716,33 +3775,39 @@ user or sourced `shell` is reached only as `home:shell`/`repo:shell`, so the
 fallback still appears. The fallback does not fire on an unparseable config (see
 *Errors and recovery*), and `doctor` labels the row with a note when it is in use.
 
-Under a custom catalog the fallback provisions **nothing of its own**: no
-credential provider, no requested credential name, no `persist` path, and no
-shipped agent restored. It is resolved from a scope holding only that one
-shipped `shell` definition, and it receives the effective `default_tools` grant,
-which is empty unless a readable config writes that key. It is also not an
+**The affordance is `agent-vm shell`.** A bare `agent-vm` with no arguments prints
+help and exits, and help, version and invalid argv never become a launch, so none
+of them can boot a VM or ask for an approval.
+
+Under a config that declares nothing, the fallback provisions **nothing of its
+own**: no credential provider, no requested credential name, no `persist` path,
+and no agent restored. It is resolved from a scope holding only that one shipped
+`shell` definition, and it receives the effective `default_tools` grant, which is
+empty unless a readable config writes that key. It is also not an
 explicit-reference target (see
 [Tool references are local to their file](#tool-references-are-local-to-their-file)).
 
-Only when **no readable tier** declares a tool (the user config, the project
-config, and every source included) does the compiled-in defaults list apply:
-`dsh`, `pi`, `codex`, `opencode`,
-`claude`, `copilot`, `shell`, in that order. They are defined once in
-[`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml),
-embedded into the binary and never written to disk; `agent-vm tools print`
-prints them (see [Printing the built-in tools](#printing-the-built-in-tools)).
+The **templates** in
+[`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml)
+are `dsh`, `pi`, `codex`, `opencode`, `claude`, `copilot`, `shell`, in that order.
+They are defined once, embedded into the binary and never written to disk, and
+`agent-vm tools print` renders them as your config
+(see [Generating your tool config](#generating-your-tool-config)). Nothing in
+them launches until a file declares it (ADR-0083): the templates are the source
+of the paste, not a catalog the launcher carries.
 **`codex` and `opencode` have empty `args` on purpose** — their non-interactive
 configuration is persisted as files, not a flag; do not add one.
 
-`codex` and `shell` are the only shipped tools that declare `env`: both set
+`codex` is the only shipped tool that declares `env`: it sets
 `CODEX_HOME=/agent-vm-state/codex`. Codex is the one agent with no
 `~/<dotfile>` symlink into the project state dir (its install prefix holds
-`packages/`, so a `~/.codex` symlink would shadow the binary itself), and the
-shipped `default_tools` list grants the shell every shipped tool but itself, so
-the OpenAI credential is provisioned into that state dir on a shell launch;
+`packages/`, so a `~/.codex` symlink would shadow the binary itself). The
+starter's `default_tools` names `codex`, so a shell launch folds the pair onto
+`CODEX_HOME` and the OpenAI credential is provisioned into that state dir;
 dropping the pointer would leave a fully-provisioned, unreachable credential.
-Any launch whose `tools` closure reaches `codex` inherits the pair, and no other
-shipped definition reads it. See
+Any launch whose `tools` closure reaches `codex` inherits the pair, a `pi` launch
+included (`pi` declares `tools = ["claude", "codex"]`), and no other shipped
+definition reads it. See
 [ADR-0016](docs/adr/0016-tool-declared-guest-env.md).
 
 **`pi`.** Pi's user state (`~/.pi`, i.e. auth, settings, sessions, and global
@@ -3892,38 +3957,40 @@ future sign-in; the two are complementary and the launcher warning is emitted
 regardless of whether Pi itself starts. It never prints a value, command or
 environment reference, and it never blocks the launch.
 
-The built-in `shell` declares **no** `credentials` and no `tools`, so in the
-shipped catalog it *provisions* every provider `default-tools.toml`'s tools
-declare without *requiring* any of them: the shipped `default_tools` list names
-every shipped tool but `shell`, and the bare shell route is the one that receives
-it. `agent-vm shell` still works for a user
-with no Anthropic or Copilot login, and an in-guest `copilot` works too. The
-grant belongs to the route, not to the name: a `shell` you declare is
-`home:shell` and provisions only its own `tools` closure, and `tools = ["*"]`
-is refused.
+The shipped `shell` declares **no** `credentials` and no `tools`, so under the
+starter it *provisions* every provider the six `default_tools` names declare
+without *requiring* any of them: the starter names every shipped template but
+`shell`, and the bare shell route is the one that receives the grant. `agent-vm
+shell` still works for a user with no Anthropic or Copilot login, and an in-guest
+`copilot` works too. The grant belongs to the route, not to the name: a `shell`
+you declare is `home:shell` and provisions only its own `tools` closure, and
+`tools = ["*"]` is refused. A config that writes no `default_tools` gives a shell
+launch nothing to provision.
 
 If you declare your own `codex` or `shell` tool in
-`~/.config/agent-vm/config.toml` or this project's config, your definition
-wins wholesale and does **not** inherit the shipped `env` — add
+`~/.config/agent-vm/config.toml` or this project's config, your definition wins
+wholesale and has no shipped `env` to inherit — the template is not a parent
+definition. Add
 `env = { CODEX_HOME = "/agent-vm-state/codex" }` to it, or name a tool whose
 closure declares it, or codex will start in the guest as signed out.
 
-### Printing the built-in tools
+### Generating your tool config
 
-`agent-vm tools print` writes this release's built-in tool definitions to
-stdout as user-config TOML; `agent-vm tools print NAME...` writes only those
-tools, in the order given. The output comes from the binary, never from a
-config file, so it works with a broken or absent config and always matches the
-installed release.
+`agent-vm tools print` writes this release's shipped tool definitions to stdout
+as user-config TOML; `agent-vm tools print NAME...` writes only those tools, in
+the order given. The output comes from the binary, never from a config file, so
+it works with a broken or absent config, always matches the installed release,
+and is the only thing that makes a tool launchable: agent-vm launches only
+declared tools (ADR-0083).
 
 The output is a **complete `tools` section**, not an increment: it goes where
-your `tools` declarations go, and the rest of your file stays as it is. Every
-declaration is a launch verb, so the pasted output needs no second key.
+your `tools` declarations go. Every declaration is a launch verb, so the pasted
+output needs no second key.
 
 The no-argument form is the **complete starter**: it carries the top-level
 `default_tools` header that says what `agent-vm shell` provisions automatically
-and what an authored direct route receives. For a new config file, this is the
-whole file:
+and what an authored direct route receives. For a file that does not exist yet,
+this is the whole file (`>` truncates, so it is the new-file form):
 
 ```bash
 mkdir -p ~/.config/agent-vm
@@ -3938,9 +4005,21 @@ default_tools = ["dsh", "pi", "codex", "opencode", "claude", "copilot"]
 
 A named subset (`agent-vm tools print pi`) emits **blocks only**, because it must
 land in a file that already has its own top-level header — a second
-`default_tools` assignment would make the document invalid TOML. For an existing
-file that holds other settings and declares no tools, append the printed blocks
-with `>>`; no existing key needs editing.
+`default_tools` assignment would make the document invalid TOML. That is the
+form for a file you already have: append it with `>>`, naming only what the file
+lacks, and its other settings (`image`, `[network]`, another tool) stay as they
+are.
+
+```bash
+agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
+```
+
+If you also want `agent-vm shell` to provision those tools, add the header
+yourself: a top-level `default_tools = [...]` line belongs **above** the file's
+first `[table]` or `[[tools]]` header, because TOML reads a top-level key after
+a table header as one of that table's. The no-argument output's own header line
+is already in that position, which is why `>` is the simpler form for a file
+with nothing in it.
 
 Use one, not both: `>` writes the whole file, `>>` appends to one already there.
 What an existing `tools` declaration needs first depends on its TOML form. An
@@ -3958,10 +4037,10 @@ file does not already declare can follow them; a name declared twice is a config
 error, not a TOML one. Every block you add is a verb immediately; there is no
 list to update.
 
-- Declaring any tool replaces the whole built-in catalog, so the no-argument
-  form is the one-paste starting point for a file with no tools of its own. A
-  file that already declares some gets only the names it lacks: one file cannot
-  declare a name twice.
+- agent-vm launches only declared tools, so the no-argument form is the
+  starting point for a file with no tools of its own. A file that already
+  declares some gets only the names it lacks: one file cannot declare a name
+  twice.
 - A `tools` list resolves only within its own file (see [Tool references are
   local to their file](#tool-references-are-local-to-their-file)): `pi` names
   `claude` and `codex`, so a file holding `pi` alone loads but fails catalog
@@ -4103,9 +4182,10 @@ A launch only captures, injects and proxies the credentials its verb
 `tools`, transitively — and, for the bare shell route, the effective
 `default_tools` closure. `agent-vm codex` never captures your Anthropic token;
 `agent-vm claude` never captures your OpenAI one. `agent-vm shell` provisions
-all five, because the shipped `default_tools` list names
-`default-tools.toml`'s six agents. `agent-vm doctor` prints each verb's
-resolved set as `provisions=…` next to its `credentials=…` requirement set.
+all five when the starter's `default_tools` names the six agents; a config that
+writes no `default_tools` provisions nothing on a shell launch. `agent-vm
+doctor` prints each verb's resolved set as `provisions=…` next to its
+`credentials=…` requirement set.
 
 The guest's `~/.claude`, `~/.copilot` and `~/.config/opencode` symlinks are
 created on every launch regardless — they are furniture, not capability. What a
@@ -4223,8 +4303,10 @@ Six consequences are worth knowing:
 - **A host Codex login overwrites a credential at `/agent-vm-state/codex/auth.json`.**
   Successful capture replaces tokens stored there, for example by a prior
   `agent-vm codex`/`shell` launch or an explicit `CODEX_HOME`, with agent-vm's
-  placeholder. Pi inherits neither `CODEX_HOME` nor a guest-HOME `.codex` link;
-  this does not overwrite an arbitrary HOME-relative in-Pi `codex login`.
+  placeholder. `pi` itself declares no `CODEX_HOME`, but it declares
+  `tools = ["claude", "codex"]`, so its closure inherits the pair; it still has
+  no guest-HOME `.codex` link, and this does not overwrite an arbitrary
+  HOME-relative in-Pi `codex login`.
   With no host Codex login the file is left byte-for-byte alone.
 - **An image that ships the `pi-claude-bridge` provider must also carry a
   working `claude` executable.** The default boot image ships Pi with the
@@ -5483,17 +5565,18 @@ network_requests = ["api.example.com", "git.example.com:8443"]
   `repo:shell`. See [The `shell` fallback](#the-shell-fallback).
 - **`allow_tools` is refused**, at every readable site, with the migration text
   in [Changed in 0.8.6](#changed-in-086-allow_tools-is-gone-and-the-declaration-is-the-verb).
-- **Any declaration opts out of the shipped catalog**, whole. `default_tools`
-  alone does not.
+- **A shipped template is not a declaration.** Nothing compiled in is
+  launchable, so there is no catalog for a declaration to opt out of; a
+  `default_tools` entry names a tool the declaring file must declare.
 
 #### `default_tools`: the automatic grant
 
 `default_tools = [...]` is a root-only list naming tools to provision
 automatically. It is the one key that grants something no launch asked for:
 
-- **`agent-vm shell` gets the effective closure** — the union of the project's
-  list, each `allow = true` source's list, and (under the shipped catalog) the
-  shipped compatibility list. Every facet folds over the same visited mask:
+- **`agent-vm shell` gets the effective closure** — the union of the
+  project's list and each `allow = true` source's list (the user config is the
+  implicit `home` source). Every facet folds over the same visited mask:
   credentials, requested names, `persist`, `mounts`, tool `env` and
   `network_requests`.
 - **A direct command gets the authored list only**, and only when a readable
@@ -5505,7 +5588,7 @@ automatically. It is the one key that grants something no launch asked for:
   source's list resolve **inside that file**, so an entry may name only a tool
   that file declares (the user config is the implicit `home` source):
   `default_tools = ["pi"]` in your user config needs that file to declare `pi`,
-  and it never reaches a source or the shipped catalog.
+  and it never reaches a source.
 - **A bare name two sources declare is settled by `use_tools`**, project config
   only: `use_tools = ["repo:pi"]` says which declaration a bare
   `default_tools = ["pi"]` means. It settles the grant, not the launch verb: the
@@ -5569,18 +5652,19 @@ Rules:
 
 - **The whole closure folds.** A `tools = ["helper"]` edge contributes the
   helper's declared requests too, because every facet folds over one visited
-  mask. A built-in contributor (a shipped `default_tools` member) stays report
-  metadata and grants nothing on its own.
+  mask, and an authored `default_tools` list folds the same way for a shell
+  launch. Under the starter that is 12 exact destinations for `agent-vm shell`
+  ([the list](docs/default-tool-network-requests.md#the-starters-twelve-destinations)).
 - **Each request becomes a pinning grant.** It is expanded to an explicit
   `tcp://HOST:PORT`, 443 when the request names no port, so no request is ever
   widened the way a bare `--allow-egress` or persisted name is. Its port does
   join the launch's intercepted ports, which widens every *other* bare grant to
   that port.
-- **Only a declaration grants.** A compiled-in default's requests stay
-  [non-authoritative metadata](#tool-network-requests) under default-deny, and a
-  **direct** launch (`agent-vm run …` / `agent-vm -- …`) of the very same program
-  and argv gets none of a tool's facets — no grants, no mounts, no env, no
-  persisted paths — except the authored `default_tools` grant documented above.
+- **Only a declaration grants.** Nothing compiled in is a declaration, so no
+  shipped definition grants egress on its own (ADR-0083). A **direct** launch
+  (`agent-vm run …` / `agent-vm -- …`) of the very same program and argv gets
+  none of a tool's facets — no grants, no mounts, no env, no persisted paths —
+  except the authored `default_tools` grant documented above.
 - A selected host HTTP proxy cannot enforce hostname allowances, so such a launch
   is refused before launch. The parenthetical names the source, including the
   declared tool:
@@ -5676,7 +5760,7 @@ Rules:
   resolves against **that file's own `[egress_sets]`**; in the project config a
   bare name resolves to the project's own set first, then a `use_egress` choice,
   then the one source that declares it, and a qualified `set:ALIAS:NAME` always
-  names its holder. The shipped catalog declares none. A tool is not a set
+  names its holder. A tool is not a set
   member: launch the declared tool instead
   ([Tool authorization](#tool-authorization-the-declaration-is-the-verb)).
 - **Cycles are config errors**, including a cycle in a set nothing references.
@@ -5826,25 +5910,30 @@ grammar*); `NO_PROXY=*` is the only exemption.
 Shipped Claude/Codex/OpenCode/Pi declare a [scoped baseline](docs/default-tool-network-requests.md)
 for provider, provisioned account-refresh, relay and catalog paths, not every
 optional connection. Copilot is deliberately incomplete pending [#340](https://github.com/gregwebs/agent-vm/issues/340).
-Dsh has no configured universal provider; shell has no provider destination and
-grants no requests of its own, and the shipped `default_tools` list's requests
-stay report-only. Empty metadata does not mean
-offline. Custom catalogs do not inherit these defaults.
+Dsh has no configured universal provider; shell has no provider destination of
+its own. Empty metadata does not mean offline, and a custom catalog inherits none
+of it: a tool's `network_requests` fold over its own `tools` closure, and a
+`default_tools` grant folds the same way.
 
-For already-provisioned Claude auth with no grants, the built-in report lists
-`api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` as unmet;
-see the [restricted built-in example](docs/default-tool-network-requests.md#restricted-built-in-example)
+**Since 0.8.8 no launch prints a tool network-request report.** A declared tool's
+requests are authority: the launch grants each name as an exact hostname
+allowance (see [Tool authorization](#tool-authorization-the-declaration-is-the-verb)),
+so nothing is unmet, and with no declaration there is no tool whose requests
+could be reported (ADR-0083). The report renderer and its `built-in defaults`
+label retire in [#783](https://github.com/gregwebs/agent-vm/issues/783);
+`agent-vm doctor` is where a resolved tool's list is visible, as
+`network_requests=…` with `(own N)` when its closure adds more than it declares.
+
+Under the starter, `agent-vm shell` therefore takes 12 exact TCP/443
+destinations, Pi's 11 folded through `tools` plus `models.opencode.ai`; see
+[the list](docs/default-tool-network-requests.md#the-starters-twelve-destinations)
 and the evidence document for versions, exclusions and maintenance ownership.
 
-Only the launched tool's own `network_requests` are reported, and only when that
-tool is a **compiled-in default**. Unmet requests are informational; the launch
-always continues and no authority is added.
-
-An **authorized** tool's requests are granted instead of reported, so it prints no
-report at all — see
-[Authorized tools grant their own `network_requests`](#authorized-tools-grant-their-own-network_requests).
-“Covered” means lookup-free syntactic coverage by public or same-name grants,
-not a connectivity promise.
+The report that **does** print is about an **image's** declared hosts, below:
+those are requests, never authority, and the launch continues. Its coverage check
+is lookup-free and syntactic, not a promise of connectivity, and the same check
+suppresses a covered host in a first report and a covered addition in a change
+report:
 
 | Launch grant | Request coverage |
 |---|---|
@@ -5855,27 +5944,6 @@ not a connectivity promise.
 Covered names still depend on resolution/NXDOMAIN and private-answer eligibility
 ([DNS and launch behavior](#dns-and-launch-behavior)), and
 [TLS client requirements](#tls-client-requirements).
-
-No requests means no report. With all covered, the single line is:
-
-```text
-==> Tool network requests (user config): all 2 covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access
-```
-
-With unmet requests (tier labels are `built-in defaults`, `user config` or
-`project config`):
-
-```text
-==> Tool network requests (project config): 2 of 2 not covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access and the launch continues
-==>   unmet: api.example.com
-==>   unmet: tcp://git.corp.example:8443
-==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names
-```
-
-At most 8 sorted unmet entries are printed; further entries produce
-`==>   … and N more not shown`. The report is at most 11 lines. Covered
-requests are never listed beside approval wording, and the grant hint never
-contains a project-supplied value.
 
 ### Image network requests
 
@@ -5904,8 +5972,9 @@ printed, once per selected image reference and then as changes:
 ==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names
 ```
 
-Coverage is the same lookup-free check the tool report uses. It suppresses
-covered requests in a first report and covered additions in a change report. It
+Coverage is the lookup-free check described under
+[Tool network requests](#tool-network-requests). It suppresses covered requests
+in a first report and covered additions in a change report. It
 never suppresses a removal, an ignored label or a count line, so a fully covered
 group prints nothing while a host the labels removed still prints.
 

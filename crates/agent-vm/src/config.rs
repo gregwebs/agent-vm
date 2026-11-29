@@ -6266,7 +6266,10 @@ fn use_sets_refusal(file: &Path, key: SetKey) -> anyhow::Error {
 }
 
 /// `default_tools` is a config field, so the shipped templates may not declare
-/// one: they are a printer's inventory, not a file a launch reads (#750).
+/// one: they are a printer's inventory, not a file a launch reads (#750). There
+/// is no shipped compatibility grant left to name either — the bare `shell` route
+/// takes the authored list, and `agent-vm tools print` writes that header in the
+/// file the user pastes (#750, ADR-0083).
 fn default_tools_refusal(file: &Path, tier: RefusingTier) -> anyhow::Error {
     let reason = match tier {
         RefusingTier::Project => "default_tools cannot be declared by the project config",
@@ -6274,7 +6277,8 @@ fn default_tools_refusal(file: &Path, tier: RefusingTier) -> anyhow::Error {
         RefusingTier::BuiltIn => "default_tools cannot be declared by the built-in config",
     };
     anyhow!(
-        "config: {}: {reason}; the shipped list is the shell's own compatibility grant",
+        "config: {}: {reason}; declare it in a config file, where the bare `shell` route takes \
+         it and `agent-vm tools print` writes it",
         crate::one_line::quoted_path(file)
     )
 }

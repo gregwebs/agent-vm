@@ -456,8 +456,11 @@ The resolved, validated model of a configuration's declared **tools** — what
 configuration error cannot disagree about which state the process is in:
 `Catalog::Ready(LaunchCatalog)` or `Catalog::Broken(err)`. It retains every
 definition from every **tool config tier** — user, project and each source — as
-a union of whole definitions, and falls back to the compiled-in catalog only when
-no readable tier declares a tool. It is **not** the config files themselves.
+a union of whole definitions. Since 0.8.8 there is no compiled-in catalog to fall
+back to (#750, [ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)): no
+readable declaration means the synthesized `shell` fallback and `run`/`--` only,
+so `default-tools.toml` is **print-only templates**. It is **not** the config
+files themselves.
 
 _Avoid_: bare "catalog" when the distinction matters — say **Launch catalog**
 for the resolved tools plus each one's provisioning set plus the built-in
@@ -536,8 +539,10 @@ verb. The **bare** spelling is won by a project declaration, or by the one user
 or sourced declaration of that name; two files declaring one name leave it in
 conflict, so both stay launchable as `<alias>:<name>` and the bare launch is
 refused naming both. A project declaration of a name wins the bare route, and a
-differing definition yields one `doctor` warning. Only when no readable tier
-declares a tool do the compiled-in defaults apply. The
+differing definition yields one `doctor` warning. A tier that declares no tool
+contributes no verb: the compiled-in defaults that used to fill that gap are gone
+since 0.8.8 (#750, [ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)).
+The
 authority-bearing fields are verified-tier only: `[network]`
 ([persisted grant](#egress-authority)), the top-level `mounts` ([config
 mount](#config-mount)) and `default_tools`. A set table ([mount set](#mount-set))
@@ -582,7 +587,9 @@ stored in the protected project store. A way-as-yet unadopted `image` takes
 effect when the project config selects it with `image = "NAME:image"`. A tool
 it declares is a **launch verb** either way — `allow` governs only the top-level
 keys — and its `default_tools` contributes only when `allow = true`. A source
-therefore **opts out of the shipped catalog** merely by declaring a tool. A
+therefore needs no opt-out from anything shipped: there is no compiled-in catalog
+for a declaration to replace since 0.8.8 (#750,
+[ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)). A
 project `use_tools` choice may settle which source a bare `default_tools` entry
 means; a project `use_mounts`/`use_egress` choice settles which source a bare
 `set:NAME` means, and settles the flags too. Sourcing is **flat**: only the project config may declare
@@ -1130,11 +1137,13 @@ wrote the key; a project `use_tools` list settles which source a bare
 source a bare `set:NAME` means, in the project config and on both flags.
 
 **Network request**: a tool declaration's statement of a TLS destination (exact
-name + port) it expects to contact. For a **declared** tool it is authority:
-the launch grants each as an exact `tcp://HOST:PORT` hostname allowance. For a
-compiled-in default it stays non-authoritative metadata, reported when unmet and
-never a grant on its own. A request folds over the same-file `tools` closure,
-with a built-in member staying report-only.
+name + port) it expects to contact. For a **declared** tool it is authority: the
+launch grants each as an exact `tcp://HOST:PORT` hostname allowance. A request
+folds over the same-file `tools` closure, and a `default_tools` grant folds the
+same way. A shipped template grants nothing on its own: it is not a declaration
+until a config file declares it (since 0.8.8, #750,
+[ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)). An **image label's**
+request is different and stays non-authoritative: reported, never granted.
 
 **Egress reference**: an `allow_egress` entry (persisted or `--allow-egress`)
 that stands for other allowances. `set:[ALIAS:]NAME` is an **Egress set** lookup:
@@ -1298,7 +1307,10 @@ _Avoid_: "block log", "refusal cache" (it is the record, not a cache of one), an
 
 See [ADR-0036](docs/adr/0036-default-deny-launch-egress.md) for DNS limitations and
 [ADR-0037](docs/adr/0037-hostname-egress-allowances.md) for hostname allowances;
-[ADR-0039](docs/adr/0039-non-authoritative-tool-network-requests.md) for requests.
+[ADR-0039](docs/adr/0039-non-authoritative-tool-network-requests.md) for requests
+— since 0.8.8 only an image label's requests can be reported, because a declared
+tool's are granted and nothing shipped is a declaration
+([ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)).
 
 _Avoid_: "saved policy" / "profile" for a persisted grant;
 "requested allowance" and "tool allowance" for a network request or an

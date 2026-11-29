@@ -13,16 +13,21 @@ deferred to [#340](https://github.com/gregwebs/agent-vm/issues/340).
 ## Contract and scope
 
 These are potential **TLS over TCP 443** needs: exact lowercase names, not URLs,
-wildcards, CDN aliases or an allowlist. They never grant egress authority,
-provision credentials, authorize DNS, or enable TLS interception. Grants remain
-user decisions. Coverage is syntactic, not proof of connectivity or login; see
+wildcards, CDN aliases or an allowlist. As written here they are an **inventory**,
+not authority: the file is `agent-vm tools print`'s source, and nothing in it
+launches or grants anything until a config file declares it (#750, ADR-0083).
+Once a tool is declared, its `network_requests` **are** authority for that
+launch: each name becomes an exact `tcp://HOST:PORT` allowance (ADR-0059,
+ADR-0079). They provision no credentials, authorize no DNS and enable no TLS
+interception. Coverage is syntactic, not proof of connectivity or login; see
 [USAGE](../USAGE.md#tool-network-requests) and
 [TLS client requirements](../USAGE.md#tls-client-requirements).
 
 ```text
-catalog requests ──► bounded diagnostics ◄── protected user/CLI grants
-                         │                          │
-                    launch continues           network policy
+config declaration ──► exact hostname allowances (authority)
+        │
+        └─► these names, folded, are what `agent-vm shell`
+            receives through the starter's `default_tools`
 ```
 
 The baseline includes provider inference, post-login account validation/refresh,
@@ -35,26 +40,44 @@ claim that each session contacts every name.
 Excluded: host-browser sign-in, installers/updaters, arbitrary WebFetch/Git/MCP
 servers, optional plugins/telemetry and user-configured providers/proxies.
 No env/argv disables those features here. Empty metadata does not mean offline.
-Custom catalogs replace defaults wholesale; `tools` provisioning never inherits
-requests. Doctor and launch diagnostics show at most eight entries; consult the
-source for the full set if future declarations overflow.
+A `tools` closure **does** fold requests: `pi` declares `tools = ["claude",
+"codex"]`, so a `pi` launch grants 11 destinations while `pi`'s own list names
+five. The starter's `default_tools` folds the same way, which is what makes a
+bare `shell` launch grant all 12. Doctor shows at most eight entries; consult
+the source for the full set if future declarations overflow.
 
-## Restricted built-in example
+## The starter's twelve destinations
 
-With already-provisioned Claude auth and no grants (`agent-vm claude`), launch
-continues after this informational block; destinations remain denied:
+Under the printed starter, `agent-vm shell` (and a project `shell` that carries
+the same `default_tools`) takes exactly these, each TCP/443:
 
 ```text
-==> Tool network requests (built-in defaults): 3 of 3 not covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access and the launch continues
-==>   unmet: api.anthropic.com
-==>   unmet: mcp-proxy.anthropic.com
-==>   unmet: platform.claude.com
-==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names
+cloudcode-pa.googleapis.com           oauth2.googleapis.com
+api.anthropic.com                     pi.dev
+mcp-proxy.anthropic.com               platform.claude.com
+api.openai.com                        auth.openai.com
+chatgpt.com                           models.opencode.ai
+daily-cloudcode-pa.googleapis.com     daily-cloudcode-pa.sandbox.googleapis.com
 ```
 
-An API:443-only hostname allowance leaves two unmet. API:8443-only leaves all
-three unmet; a public internet grant prints one all-three-covered header. None
-of these reports proves authentication, resolution or TLS compatibility.
+`home:shell` does not inherit them: the grant belongs to the bare shell route.
+`dsh` and `copilot` declare no requests, so they add nothing to the union.
+
+## Reports a launch no longer prints
+
+Since 0.8.8 no launch prints a **tool** network-request report. A declared tool's
+requests are granted, so there is nothing unmet to report; and with no
+declaration there is no tool whose requests could be reported (ADR-0083). The
+report renderer and its `built-in defaults` tier string are retired by
+[#783](https://github.com/gregwebs/agent-vm/issues/783). To see a declared tool's
+list, run `agent-vm doctor`.
+
+The report that **does** print is about an **image's** declared hosts
+([USAGE](../USAGE.md#image-network-requests)): it is read from OCI labels before
+boot, it grants nothing, and it never fails a launch. The image report's coverage
+rule is the same lookup-free check the tool report used, so a covered host is
+suppressed in a first report and a covered addition in a change report. None of
+that proves authentication, resolution or TLS compatibility.
 
 ## Evidence matrix
 

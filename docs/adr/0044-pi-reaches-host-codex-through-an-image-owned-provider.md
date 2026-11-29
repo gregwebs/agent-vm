@@ -193,10 +193,14 @@ result).
   *without* provisioning.
 - **A successful capture overwrites `/agent-vm-state/codex/auth.json`** with
   the placeholder, including a guest credential stored there by a prior
-  `agent-vm codex`/`shell` launch or explicit `CODEX_HOME`. Pi inherits neither
-  `CODEX_HOME` nor a guest-HOME `.codex` link; this is not an overwrite of an
-  arbitrary HOME-relative in-Pi login. Existing `refresh_openai` behaviour,
-  now reachable from `pi`; a failed capture still spares that file.
+  `agent-vm codex`/`shell` launch or explicit `CODEX_HOME`. **Amended in 0.8.8 by
+  [ADR-0083](0083-no-compiled-in-runtime-tools.md):** the workaround this record was written against — that `pi` must
+  reach the host Codex login *without* inheriting `CODEX_HOME` — no longer
+  describes a `pi` launch. `pi` declares `tools = ["claude", "codex"]`, so `env`
+  folds and the pair arrives through `codex`; what `pi` still does not have is a
+  guest-HOME `.codex` link, and this is not an overwrite of an arbitrary
+  HOME-relative in-Pi login. Existing `refresh_openai` behaviour, now reachable
+  from `pi`; a failed capture still spares that file.
 - **`codex/config.toml` is written on every `pi` launch**, because
   `write_bypass_configs` follows the provisioning set, not capture.
 - **The warning is advisory, not a boundary.** A guest-authored `models.json`

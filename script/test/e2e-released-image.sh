@@ -146,8 +146,10 @@ probe() {
 }
 launch r version --version
 cat "$WORK/version.log"
-# This first launch has no config, override or test seam; all tool provisioning
-# uses the shipped catalog. Managed policy/keyring must have no GHCR credential.
+# This first launch has no config, override or test seam, and provisions nothing:
+# there are no compiled-in tools since 0.8.8 (#750), so the probe checks guest
+# binaries and the generic `.pi` link only. Managed policy/keyring must have no
+# GHCR credential.
 probe r registry
 record="$WORK/r/home/.config/agent-vm/default-image.json"
 jq -e --arg ref "$REF" '.version == 1 and .image == $ref' "$record" >/dev/null
