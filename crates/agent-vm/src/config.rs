@@ -9830,16 +9830,11 @@ mod tests {
             (
                 "pi",
                 &[
-                    "api.anthropic.com",
-                    "auth.openai.com",
-                    "chatgpt.com",
                     "cloudcode-pa.googleapis.com",
                     "daily-cloudcode-pa.googleapis.com",
                     "daily-cloudcode-pa.sandbox.googleapis.com",
-                    "mcp-proxy.anthropic.com",
                     "oauth2.googleapis.com",
                     "pi.dev",
-                    "platform.claude.com",
                 ],
             ),
             (
@@ -11468,12 +11463,14 @@ mod tests {
         }
     }
 
-    /// **V5.** The shipped catalog declares `CODEX_HOME` on exactly `codex`
-    /// and `shell`; `pi`, `opencode`, `claude` and `copilot` declare no env.
+    /// **V5.** The shipped catalog declares `CODEX_HOME` on exactly `codex`;
+    /// `pi` inherits it through its `tools` closure and `shell` gets it from the
+    /// `default_tools` grant that names `codex`, while neither declares a second
+    /// copy. `opencode`, `claude` and `copilot` declare no env.
     /// This is the single assertion a future edit to `default-tools.toml` must
     /// consciously update (D2, F1).
     #[test]
-    fn shipped_catalog_declares_codex_home_only_for_codex_and_shell() {
+    fn shipped_catalog_declares_codex_home_only_for_codex() {
         for tool in default_tools().unwrap() {
             let pairs: Vec<(&str, &str)> = tool
                 .guest_env()
@@ -11481,13 +11478,13 @@ mod tests {
                 .map(|(key, value)| (key.as_str(), value.as_str()))
                 .collect();
             match tool.name() {
-                "codex" | "shell" => assert_eq!(
+                "codex" => assert_eq!(
                     pairs,
                     [("CODEX_HOME", "/agent-vm-state/codex")],
                     "{}",
                     tool.name()
                 ),
-                "pi" | "opencode" | "claude" | "copilot" | "dsh" => {
+                "pi" | "opencode" | "claude" | "copilot" | "dsh" | "shell" => {
                     assert!(pairs.is_empty(), "{} must declare no env", tool.name())
                 }
                 other => panic!("unexpected default tool {other}"),

@@ -2669,7 +2669,7 @@ mounts = ["set:agent"]
 
 [[tools]]
 name = "pi"
-network_requests = ["api.anthropic.com", "auth.openai.com", "chatgpt.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "mcp-proxy.anthropic.com", "oauth2.googleapis.com", "pi.dev", "platform.claude.com"]
+network_requests = ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "oauth2.googleapis.com", "pi.dev"]
 herdr_agent = "pi"
 command = "pi"
 args = []
@@ -2724,7 +2724,6 @@ command = "bash"
 args = ["-O", "histappend"]
 persist = []
 interactive_shell = true
-env = { CODEX_HOME = "/agent-vm-state/codex" }
 # tools omitted deliberately: `default_tools` above grants the agents' mounts.
 ```
 <!-- /tool-mount-catalog -->
@@ -2750,7 +2749,6 @@ command = "bash"
 args = ["-O", "histappend"]
 persist = []
 interactive_shell = true
-env = { CODEX_HOME = "/agent-vm-state/codex" }
 tools = []
 ```
 

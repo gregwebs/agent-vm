@@ -73,15 +73,15 @@ implementations or maintained primary documentation below.
 | OpenCode 1.18.34 | `auth.openai.com` | OpenAI OAuth issuer/refresh | D |
 | OpenCode 1.18.34 | `chatgpt.com` | OpenAI subscription inference | D |
 | OpenCode 1.18.34 | `models.opencode.ai` | Credential-free provider-catalog refresh | D |
-| Pi 0.87.1 + bridge 0.8.0 | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | Explicit shipped Claude bridge baseline under the same provisioned auth conditions, not all Pi adapters or a provisioning union | A, A1, E |
+| Pi 0.87.1 + bridge 0.8.0 | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | Explicit shipped Claude bridge baseline under the same provisioned auth conditions, not all Pi adapters or a provisioning union. `claude` declares these three; a `pi` launch folds them in through its `tools` closure, so Pi's own list omits them | A, A1, E |
 | Pi 1.4.0 (host) / 1.3.0 (image) | `pi.dev` | Provider-catalog refresh for `/model`: one JSON GET per provider per 4 h, cached catalog kept on failure; credential-free and not inference | G |
-| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `chatgpt.com` | ChatGPT subscription inference (`/backend-api/codex/responses`) carrying the provisioned placeholder | F |
-| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `auth.openai.com` | Placeholder OAuth refresh on a 401, answered host-side by `_intercept_hook`; already-provisioned baseline | F |
+| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `chatgpt.com` | ChatGPT subscription inference (`/backend-api/codex/responses`) carrying the provisioned placeholder. `codex` declares it; a `pi` launch folds it in through `tools` | F |
+| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `auth.openai.com` | Placeholder OAuth refresh on a 401, answered host-side by `_intercept_hook`; already-provisioned baseline. Declared by `codex`, folded into `pi` the same way | F |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com` | Antigravity inference and quota; the default endpoint plus its two fallbacks, carrying the provisioned placeholder bearer | H |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `oauth2.googleapis.com` | Google token refresh when the provisioned credential's `expires` is within five minutes; answered host-side by `_intercept_hook` with placeholders after rotating the host login | H |
 | Copilot 1.0.90 | omitted | **Incomplete evidence**, not absence of provider traffic; #340 | C |
 | dsh | omitted | Dormant multi-provider adapter, no configured/required provider, no universal inference name; browser UI ingress is not egress | Embedded catalog |
-| shell | omitted | General command shell, no universal provider destination despite wildcard provisioning | Embedded catalog |
+| shell | omitted | General command shell, no universal provider destination. A bare shell still grants the requests of whatever `default_tools` names, because that grant folds their closures | Embedded catalog |
 
 API-key and subscription modes need different subsets. OpenCode may retire its
 OpenAI default when only other static providers are wired. Self-update defaults

@@ -40,13 +40,11 @@
 # `codex` needs CODEX_HOME because codex is the one agent with no ~/<dotfile>
 # symlink into the state dir — its install prefix holds `packages/` and a
 # symlink at ~/.codex would shadow the binary itself (ARCHITECTURE.md,
-# credential_provider::guest_home_links). `shell` carries the same pair
-# because under the shipped catalog the top-level `default_tools` list names
-# this file's six agents (see ADR-0017), so codex/auth.json is provisioned on a
-# shell launch and dropping the pointer would leave a fully-provisioned,
-# unreachable credential. Since #749 `env` folds over the same `tools` closure
-# as the other facets, so `pi` — which names `codex` — inherits the pair too.
-# No other shipped definition reads CODEX_HOME.
+# credential_provider::guest_home_links). Since #749 `env` folds over the same
+# `tools` closure as the other facets, so `pi` — which names `codex` — and a
+# shell whose `default_tools` names `codex` inherit the pair too. No other
+# shipped definition reads CODEX_HOME, and `shell` does not declare it: a
+# second copy would only duplicate the folded one.
 #
 # `shell` declares no `credentials`: it is not an agent and must not inherit
 # any provider's hard bail (Anthropic's and Copilot's would make `agent-vm
@@ -58,7 +56,7 @@
 # This entry is also the fallback when no project or built-in entry claims the
 # bare `shell` route, and it is re-parsed into a scope holding only itself
 # (#395): a custom catalog's fallback therefore provisions nothing of its own,
-# while under the shipped catalog `default_tools` grants it the other six.
+# while a `default_tools` that names the agents grants it their facets.
 
 # Network requests are TLS/TCP 443 diagnostic metadata, not grants or
 # credential effects. Scoped provider/refresh/relay/catalog baseline, not all
@@ -130,12 +128,16 @@ persist = [".dsh"]
 [[tools]]
 name = "pi"
 herdr_agent = "pi"
-# Explicit shipped baseline: the bridge's three names, the two the image-owned
-# agent-vm-codex extension dials, and Pi's own model catalog. This list is the
-# tool's own and deliberately without api.openai.com: only Pi's built-in `openai`
-# provider reaches it, and only with a user-configured key (ADR-0039). A `tools`
-# closure member's requests fold in too (#749), and a built-in member of
-# `default_tools` stays report-only.
+# Pi's own hosts only: the cloudcode trio, Google's token refresh, Pi's model
+# catalog, and none of the provider names its `tools` closure already supplies.
+# `claude` declares the bridge's three hosts and `codex` the two the image-owned
+# agent-vm-codex extension dials, and since #749 their requests fold in over the
+# same closure as the other facets, so a `pi` launch grants all eleven. Repeating
+# them here would be a second copy of another definition's list.
+#
+# `api.openai.com` is still nobody's declaration here, and deliberately so: only
+# Pi's built-in `openai` provider reaches it, and only with a user-configured key
+# (ADR-0039).
 #
 # `pi.dev` is provider-catalog refresh, not inference: `/model` fetches
 # `/api/models/providers/<id>` per provider, at most once per 4 h per provider,
@@ -147,7 +149,7 @@ herdr_agent = "pi"
 # The cloudcode hosts are the image-owned `pi-antigravity` provider's inference
 # and quota paths; `oauth2.googleapis.com` is its token refresh, answered by
 # `intercept_hook` with placeholders after rotating the host credential.
-network_requests = ["api.anthropic.com", "auth.openai.com", "chatgpt.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "mcp-proxy.anthropic.com", "oauth2.googleapis.com", "pi.dev", "platform.claude.com"]
+network_requests = ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "oauth2.googleapis.com", "pi.dev"]
 command = "pi"
 args = []
 tools = ["claude", "codex"]
@@ -212,4 +214,3 @@ command = "bash"
 args = ["-O", "histappend"]
 persist = []
 interactive_shell = true
-env = { CODEX_HOME = "/agent-vm-state/codex" }

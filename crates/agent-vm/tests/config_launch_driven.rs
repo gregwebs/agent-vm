@@ -2494,8 +2494,9 @@ fn tool_declared_env_is_published_in_both_modes_and_keeps_equals_signs() {
     }
 }
 
-/// **#119 (F8).** `codex` and `shell` are the only shipped tools that declare
-/// `CODEX_HOME` (V5). A user who shadows either in `~/.config/agent-vm/config.toml`
+/// **#119 (F8).** `codex` is the only shipped tool that declares
+/// `CODEX_HOME` (V5); a shell receives it from the `default_tools` grant that
+/// names `codex`. A user who shadows either in `~/.config/agent-vm/config.toml`
 /// replaces its definition **wholesale**, so the shipped `env` is not inherited
 /// and the tool gets no `CODEX_HOME` unless the user re-declares it — the
 /// upgrade regression `USAGE.md` / ADR-0016 warn about. This pins both halves:
@@ -8915,8 +8916,10 @@ const SHIPPED_REQUESTS: [(&str, &[&str]); 7] = [
     ("dsh", &[]),
     (
         "pi",
-        // Its own ten, plus `codex`'s `api.openai.com` through the `tools` edge:
-        // every facet folds over the same visited mask (#749 AC2/AC3).
+        // Its own five, plus `claude`'s three and `codex`'s three through the
+        // `tools` edge: every facet folds over the same visited mask (#749
+        // AC2/AC3), so deduplicating Pi's list changes the declaration, not the
+        // launch.
         &[
             "api.anthropic.com",
             "api.openai.com",

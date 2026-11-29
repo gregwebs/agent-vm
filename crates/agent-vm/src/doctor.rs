@@ -1879,11 +1879,22 @@ fn describe_tool(entry: &CatalogEntry) -> String {
         Some(hint) => format!("; herdr_agent={}", hint.as_str()),
         None => String::new(),
     };
-    let requests = tool.network_requests();
-    let requests = if requests.is_empty() {
+    // The **folded** set, because that is what a launch grants: `pi` declares
+    // five hosts and its `tools` closure adds `claude`'s three and `codex`'s
+    // three. Printing only the declared five would understate the authority a
+    // `pi` launch carries, so the declared count rides along like `persist`'s.
+    let own_requests = tool.network_requests();
+    let folded_requests = entry.network_requests();
+    let requests = if folded_requests.is_empty() {
         String::new()
+    } else if folded_requests.len() == own_requests.len() {
+        format!("; network_requests={}", folded_requests.bounded_display())
     } else {
-        format!("; network_requests={}", requests.bounded_display())
+        format!(
+            "; network_requests={} (own {})",
+            folded_requests.bounded_display(),
+            own_requests.len()
+        )
     };
     // A blocked or unverified declaring read still loads, but every launch
     // refuses it; the row says so with the launch's own sentence (E8/V4).
@@ -2668,12 +2679,12 @@ user:    <fixture>/home/.config/agent-vm/config.toml (absent)
 project: <fixture>/home/.config/agent-vm/projects/<project-id>/config.toml (absent)
 resolved: built-in defaults; launch-verb order
   1. dsh -> "dsh"; args=1; credentials=none; provisions=none; persist=1; source=built-in
-  2. pi -> "pi"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=built-in; herdr_agent=pi; network_requests=api.anthropic.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,oauth2.googleapis.com,+2 more
+  2. pi -> "pi"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=built-in; herdr_agent=pi; network_requests=api.anthropic.com,api.openai.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,+3 more (own 5)
   3. codex -> "codex"; args=0; credentials=openai; provisions=openai; persist=0; source=built-in; env=1; herdr_agent=codex; network_requests=api.openai.com,auth.openai.com,chatgpt.com
   4. opencode -> "opencode"; args=0; credentials=openai,opencode-static; provisions=openai,opencode-static; persist=0; source=built-in; herdr_agent=opencode; network_requests=api.openai.com,auth.openai.com,chatgpt.com,models.opencode.ai
   5. claude -> "claude"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=built-in; herdr_agent=claude; network_requests=api.anthropic.com,mcp-proxy.anthropic.com,platform.claude.com
   6. copilot -> "copilot"; args=1; credentials=copilot; provisions=copilot; persist=0; source=built-in; herdr_agent=copilot
-  7. shell -> "bash"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true; env=1
+  7. shell -> "bash"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true
 
 ==> credentials.yaml (launch credentials)
 anthropic  authorized for this launch (replaces the host built-in)
@@ -4688,7 +4699,7 @@ substituted."#;
 
         assert!(
             text.contains(
-                "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true; env=1"
+                "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true"
             ),
             "{text}"
         );
@@ -5249,7 +5260,7 @@ credentials:
             ("dsh", ""),
             (
                 "pi",
-                "api.anthropic.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,oauth2.googleapis.com,+2 more",
+                "api.anthropic.com,api.openai.com,auth.openai.com,chatgpt.com,cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,daily-cloudcode-pa.sandbox.googleapis.com,mcp-proxy.anthropic.com,+3 more (own 5)",
             ),
             ("codex", "api.openai.com,auth.openai.com,chatgpt.com"),
             (
@@ -5270,7 +5281,7 @@ credentials:
             "opencode -> \"opencode\"; args=0; credentials=openai,opencode-static; provisions=openai,opencode-static; persist=0; source=built-in; herdr_agent=opencode",
             "claude -> \"claude\"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=built-in; herdr_agent=claude",
             "copilot -> \"copilot\"; args=1; credentials=copilot; provisions=copilot; persist=0; source=built-in; herdr_agent=copilot",
-            "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true; env=1",
+            "shell -> \"bash\"; args=2; credentials=none; provisions=anthropic,openai,opencode-static,copilot,antigravity; persist=1 (own 0); source=built-in; interactive_shell=true",
         ];
         for (i, (name, names)) in expected.into_iter().enumerate() {
             let row = text
