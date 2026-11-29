@@ -886,14 +886,22 @@ fn a_post_rename_rotation_header_is_rolled_forward_by_the_next_writer() {
             lock_id: Some(identity_of(&f.lock_path())),
         }
     );
-    // The other interruption: staged, rename did not happen. A writer refuses.
+    // The other interruption: staged, rename did not happen. The store is not
+    // readable at all, and a review that predates the stage cannot commit across
+    // it (a marker that only blocked new approvals would leave the reviewed one
+    // usable).
+    let review = f.observe();
     f.write_lock_record(&LockHeader::Rotating {
         prev: Some(generation),
         next: other,
     });
+    assert!(matches!(
+        f.store().observe().unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
     let error = f
         .store()
-        .update(&f.observe(), &CommitBatch::default(), 3000)
+        .update(&review, &CommitBatch::default(), 3000)
         .unwrap_err();
     assert!(
         matches!(error, WriteError::InterruptedRotation),
@@ -978,7 +986,222 @@ fn reset_force_repairs_a_corrupt_header_and_bumps_past_u64_max() {
     assert_eq!(std::fs::read(f.pins_path()).unwrap(), manifest);
 }
 
-// ---- V9/V12: idempotence and snapshot integrity ----
+// ---- #739 removal: a revocation barrier, not just an unlink ----
+
+#[test]
+fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let committed = f.commit("/w/a.toml", b"foo\n", 1000);
+    let observed = f.observe();
+    let lock_identity = identity_of(&f.lock_path());
+    let dir_identity = identity_of(&f.store_dir());
+    let manifest_before = std::fs::read(f.pins_path()).unwrap();
+    assert!(!manifest_before.is_empty());
+
+    let PinStart::Marked(mark) = f
+        .store()
+        .mark_removal(PinObservation::Observed(&observed))
+        .unwrap()
+    else {
+        panic!("an existing store directory is marked");
+    };
+    assert!(mark.staged);
+    assert!(mark.had_manifest);
+    // The first state change revokes on its own: the manifest bytes are still
+    // there and no reader may use them. A marker that only blocked new approvals
+    // would leave this review free to record into the store it approved.
+    assert_eq!(std::fs::read(f.pins_path()).unwrap(), manifest_before);
+    assert!(
+        std::fs::read(f.snapshot_path(committed.generation, b"foo\n")).is_ok(),
+        "the snapshot bytes are still on disk at this point"
+    );
+    assert!(matches!(
+        f.store().observe().unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
+    assert!(matches!(
+        f.store().read_for_diff(&observed, &[]).unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
+    let error = f
+        .store()
+        .update(&observed, &CommitBatch::default(), 2000)
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteError::InterruptedRotation),
+        "{error:?}"
+    );
+
+    // And the crash state is retryable: finishing it is what `config rm` does.
+    let PinRemove::Removed {
+        had_manifest,
+        warnings,
+        cleanup_complete,
+    } = f.store().finish_removal(&mark).unwrap()
+    else {
+        panic!("a store with a manifest reports a removal");
+    };
+    assert!(had_manifest);
+    assert!(cleanup_complete);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Bytes, not names: the manifest is gone, and so is the exact snapshot.
+    assert_eq!(
+        std::fs::read(f.pins_path()).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        std::fs::read(f.snapshot_path(committed.generation, b"foo\n"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    // The directory and both permanent inodes survive; the store reads as an
+    // absent manifest behind a live, advanced generation.
+    assert_eq!(identity_of(&f.store_dir()), dir_identity);
+    assert_eq!(identity_of(&f.lock_path()), lock_identity);
+    assert_eq!(
+        std::fs::read(f.lock_path()).unwrap(),
+        encode_lock_header(&LockHeader::Live(mark.next))
+    );
+    assert!(matches!(
+        f.observe().state,
+        ObservedStoreState::Absent { lock: Some(_) }
+    ));
+
+    // A review inspected before the removal cannot record into the cleared store.
+    let error = f
+        .store()
+        .update(&observed, &CommitBatch::default(), 2000)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteError::ResetConflict | WriteError::IncarnationChanged
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn removal_of_an_absent_manifest_still_fences_a_first_use_review() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let observed = f.observe();
+    assert!(matches!(
+        observed.state,
+        ObservedStoreState::Absent { lock: None }
+    ));
+    let PinStart::Marked(mark) = f
+        .store()
+        .mark_removal(PinObservation::Observed(&observed))
+        .unwrap()
+    else {
+        panic!("an existing store directory is fenced");
+    };
+    assert!(!mark.had_manifest);
+    assert!(matches!(
+        f.store().observe().unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
+    let PinRemove::Removed {
+        had_manifest,
+        cleanup_complete,
+        ..
+    } = f.store().finish_removal(&mark).unwrap()
+    else {
+        panic!("an existing store directory is fenced");
+    };
+    assert!(!had_manifest);
+    assert!(cleanup_complete);
+    // No manifest is created, and the advanced generation is what refuses the
+    // review that observed the absent store.
+    assert!(!f.pins_path().exists());
+    assert!(matches!(
+        f.observe().state,
+        ObservedStoreState::Absent { lock: Some(_) }
+    ));
+    let error = f
+        .store()
+        .update(&observed, &CommitBatch::default(), 2000)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteError::ResetConflict | WriteError::IncarnationChanged
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn removal_refuses_a_store_a_peer_reset_after_the_observation() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    f.commit("/w/a.toml", b"foo\n", 1000);
+    let observed = f.observe();
+    // A peer reset the store on after the observation: its generation moved, so
+    // this removal would be deleting state it no longer reviewed.
+    let reset = f.store().reset(ResetMode::Normal).unwrap();
+    let error = f
+        .store()
+        .mark_removal(PinObservation::Observed(&observed))
+        .unwrap_err();
+    assert!(matches!(error, WriteError::ResetConflict), "{error:?}");
+    assert_eq!(
+        std::fs::read(f.lock_path()).unwrap(),
+        encode_lock_header(&LockHeader::Live(reset.generation))
+    );
+}
+
+#[test]
+fn removal_completes_an_interrupted_unlink_and_removes_orphan_snapshots() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let committed = f.commit("/w/a.toml", b"foo\n", 1000);
+    // An orphan from an earlier interrupted write: no manifest names it.
+    let orphan = f.store_dir().join(snapshot_name(
+        committed.generation.store_id,
+        &hash(b"orphan\n"),
+    ));
+    std::fs::write(&orphan, b"orphan\n").unwrap();
+    // The unlink happened; the finalization did not.
+    std::fs::remove_file(f.pins_path()).unwrap();
+    let next = LiveGeneration {
+        store_id: StoreId::parse_hex("33333333333333333333333333333333").unwrap(),
+        reset_epoch: 2,
+    };
+    f.write_lock_record(&LockHeader::Rotating {
+        prev: Some(committed.generation),
+        next,
+    });
+    assert!(matches!(
+        f.store().observe().unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
+
+    let completed = f.store().complete_interrupted_removal().unwrap();
+    let PinRemove::Removed {
+        cleanup_complete,
+        had_manifest,
+        ..
+    } = completed
+    else {
+        panic!("an interrupted removal is completed");
+    };
+    assert!(!had_manifest);
+    assert!(cleanup_complete);
+    assert_eq!(
+        std::fs::read(f.lock_path()).unwrap(),
+        encode_lock_header(&LockHeader::Live(next))
+    );
+    assert!(!orphan.exists(), "the sweep removed the orphan snapshot");
+    assert!(matches!(
+        f.observe().state,
+        ObservedStoreState::Absent { lock: Some(_) }
+    ));
+}
 
 #[test]
 fn reapproving_the_active_digest_leaves_the_manifest_inode_and_mtime_alone() {
@@ -1819,20 +2042,29 @@ fn a_concurrently_evicted_assumed_approval_refuses_the_whole_batch() {
 // ---- The recovery advice preserves the store's invariants ----
 //
 // Two invariants the advice must not contradict: `pins.lock` is a permanent
-// inode this build never unlinks, and this release ships no reset command. Every
-// recovery line therefore names the manifest for a supported quiesced move-aside
-// (or the backup-restore path) and says the lock is kept.
+// inode this build never unlinks, and this release ships no reset command. Damage
+// this release cannot repair therefore names the manifest for a supported quiesced
+// move-aside (or the backup-restore path) and says the lock is kept. An
+// interrupted removal is *not* in that class: `config rm` finishes it, so its
+// advice names that command rather than a backup (#739 C1).
 
 #[test]
 fn recovery_advice_keeps_the_lock_and_names_no_missing_command() {
-    let lines = [
+    // The class `config rm` repairs: a staged removal, whether it is read as a
+    // store problem or as a commit's refusal.
+    for line in [
+        Problem::Damaged(Damage::InterruptedRotation).line(),
+        WriteError::InterruptedRotation.line(),
+    ] {
+        assert!(line.contains("agent-vm config rm"), "{line}");
+        assert!(!line.contains("backup"), "{line}");
+        assert!(!line.contains("move `pins.json` aside"), "{line}");
+    }
+
+    let damaged = [
         (
             "damaged manifest",
             Problem::Damaged(Damage::Undecodable).line(),
-        ),
-        (
-            "interrupted rotation",
-            Problem::Damaged(Damage::InterruptedRotation).line(),
         ),
         (
             "corrupt lock header",
@@ -1842,13 +2074,9 @@ fn recovery_advice_keeps_the_lock_and_names_no_missing_command() {
             "write refusal",
             WriteError::Damaged(Damage::Undecodable).line(),
         ),
-        (
-            "unfinished rotation",
-            WriteError::InterruptedRotation.line(),
-        ),
         ("exhausted epoch", WriteError::EpochExhausted.line()),
     ];
-    for (name, line) in &lines {
+    for (name, line) in &damaged {
         assert!(line.contains("quiesce"), "{name}: {line}");
         assert!(
             line.contains("pins.json"),
@@ -1871,16 +2099,16 @@ fn recovery_advice_keeps_the_lock_and_names_no_missing_command() {
         }
     }
 
-    // The two classes keep their own supported remedy.
+    // And each unrepairable class keeps its own supported remedy.
     assert!(
-        lines[0].1.contains("move `pins.json` aside"),
+        damaged[0].1.contains("move `pins.json` aside"),
         "a damaged manifest is moved aside: {}",
-        lines[0].1
+        damaged[0].1
     );
     assert!(
-        lines[1].1.contains("restore") && lines[1].1.contains("backup"),
-        "an unfinished rotation is restored from backup: {}",
-        lines[1].1
+        damaged[1].1.contains("restore") && damaged[1].1.contains("backup"),
+        "a corrupt lock header is restored from backup: {}",
+        damaged[1].1
     );
 }
 

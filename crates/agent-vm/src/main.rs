@@ -8,9 +8,11 @@ mod cli;
 mod clipboard;
 mod config;
 mod config_authority;
+mod config_cmd;
 mod config_mounts;
 // Phases 1-5 use most of this module; the staged inspection and the
 // non-interactive entry points are #739's `config diff|approve`.
+mod config_gate;
 #[cfg_attr(not(test), allow(dead_code))]
 mod config_pins;
 mod config_schema;
@@ -477,6 +479,19 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
         return tools_cmd::run(args);
     }
 
+    // `config` manages the project config itself, so it must work when that config
+    // is broken or has unapproved pins (#739): it ignores the carried catalog,
+    // reloads what it needs itself, and returns before credential preflight,
+    // `point_at_msb` and the runtime. Its accessor is lossy-free: the verb exits
+    // 1 for a refusal and prints its own diagnostics, so `main` adds no report.
+    if let Dispatch::Builtin {
+        cmd: Cmd::Config(args),
+        ..
+    } = dispatch
+    {
+        return exit_with(config_cmd::run(args, project)?);
+    }
+
     // `image pins` lists this project's approvals (ADR-0068). It has its own
     // branch rather than joining `show` below: approvals do not depend on the
     // carried catalog or configuration, so a broken configuration (which `show`
@@ -677,6 +692,12 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
                 ..
             } => {
                 unreachable!("Cmd::NotifyClick is dispatched pre-runtime, see above")
+            }
+            Dispatch::Builtin {
+                cmd: Cmd::Config(_),
+                ..
+            } => {
+                unreachable!("Cmd::Config is dispatched pre-runtime, see above")
             }
         }
     })

@@ -805,7 +805,10 @@ pub(crate) enum InspectedStatus {
 pub(crate) struct PinInspection {
     project_config: PathBuf,
     store_dir: PathBuf,
-    observed: ObservedStore,
+    /// `None` when the inspection read no store: a project that declares no
+    /// pinned source has no state to inspect, and a damaged manifest must not
+    /// block it (#739 finding 6).
+    observed: Option<ObservedStore>,
     entries: Vec<InspectedSource>,
     pending: Vec<PendingSource>,
     all_declared_keys: BTreeSet<PinKey>,
@@ -816,7 +819,7 @@ impl PinInspection {
     pub(crate) fn new(
         project_config: PathBuf,
         store_dir: PathBuf,
-        observed: ObservedStore,
+        observed: Option<ObservedStore>,
         entries: Vec<InspectedSource>,
         pending: Vec<PendingSource>,
         all_declared_keys: BTreeSet<PinKey>,
@@ -836,10 +839,7 @@ impl PinInspection {
         Self {
             project_config: PathBuf::new(),
             store_dir: PathBuf::new(),
-            observed: ObservedStore {
-                store_dir_id: None,
-                state: store::ObservedStoreState::Absent { lock: None },
-            },
+            observed: None,
             entries: Vec::new(),
             pending: Vec::new(),
             all_declared_keys: BTreeSet::new(),
@@ -854,8 +854,20 @@ impl PinInspection {
         &self.store_dir
     }
 
-    pub(crate) fn observed(&self) -> ObservedStore {
+    pub(crate) fn observed(&self) -> Option<ObservedStore> {
         self.observed
+    }
+
+    /// Every inspected pinned source's alias and the digest this read hashed, in
+    /// declaration order — approved or pending, and **without** approving
+    /// anything. The read-only inventory `config approve --expect` names
+    /// unchanged aliases from (#739 finding 5).
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by #739 part B
+    pub(crate) fn digest_inventory(&self) -> Vec<(&SourceAlias, &ContentHash)> {
+        self.entries
+            .iter()
+            .map(|entry| (&entry.alias, &entry.hash))
+            .collect()
     }
 
     pub(crate) fn entries(&self) -> &[InspectedSource] {

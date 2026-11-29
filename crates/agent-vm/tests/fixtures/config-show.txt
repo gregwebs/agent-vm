@@ -1,0 +1,18 @@
+project config: <home>/.config/agent-vm/projects/<id>/config.toml (found)
+sources:
+  home <home>/.config/agent-vm/config.toml (found, 1 tool) [trust=true, allow=true]
+  repo <project>/repo.toml (found, 1 tool) [trust=false, allow=true, pin=approved sha256:aa7cc6e04630928c322336973daa0276d25c2bbb5574f2af3575507f91b6af45]
+image:
+  user:    none
+  project: example.com/team/tools:1 [repo:image <project>/repo.toml]
+default_tools: repo-lint, user-shell -> provisioned for `shell` and a direct command
+use_tools: repo:repo-lint
+use_mounts: home:agent
+use_egress: home:corp
+mounts:
+  mounts[0] in "<project>/repo.toml": "/srv/team"
+  mount_sets["agent"][0] in "<home>/.config/agent-vm/config.toml": "<home>/shared"
+network:
+  files: <home>/.config/agent-vm/config.toml, <project>/repo.toml
+  lan: true
+  allow_egress: 10.0.0.5/32, tcp://[93.184.216.34/32]:443
