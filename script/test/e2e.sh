@@ -181,8 +181,8 @@ OWNED_BUILDER=""
 
 # #733 (ADR-0073): every fixture below seeds the host-managed project config at
 # `$HOME/.config/agent-vm/projects/<digest>/config.toml`. A candidate that still
-# reads `<project>/.agent-vm/config.toml` would silently fall back to the
-# built-in defaults, so an un-migrated launcher is refused up front rather than
+# reads `<project>/.agent-vm/config.toml` would load a different catalog than
+# the fixture wrote, so an un-migrated launcher is refused up front rather than
 # passing vacuously. `agent-vm <major>.<minor>.<patch> (...)`:
 # 0.8.1 is the first release with the host-managed tier, flat `sources`
 # (ADR-0074) and the flipped image precedence; 0.8.2 added explicit tool
@@ -193,8 +193,10 @@ OWNED_BUILDER=""
 # retired `allow_tools`, so every `[[tools]]` declaration is a launch verb and
 # the key is refused; 0.8.7 moved set references to `set:[ALIAS:]NAME`, makes a
 # bare mount word a refusal, and accepts `[mount_sets]`/`[egress_sets]` in every
-# tier, which is the complete #738 dialect. Version 0.8.7 is the minimum branch
-# contract; these
+# tier, which is the complete #738 dialect; 0.8.8 removed the compiled-in tool
+# catalog, so a no-config launch lists only the `shell` fallback and an
+# unconfigured template verb is refused with the `tools print` fix. Version 0.8.8
+# is the minimum branch contract; these
 # VM fixtures do not themselves exercise the pin gate.
 candidate_reads_host_managed_config() {
   local bin="$1" version major minor patch
@@ -209,7 +211,7 @@ candidate_reads_host_managed_config() {
   patch="${version#*.*.}"
   patch="${patch%%[!0-9]*}"
   [ "$major" -gt 0 ] ||
-    { [ "$major" -eq 0 ] && { [ "$minor" -gt 8 ] || { [ "$minor" -eq 8 ] && [ "$patch" -ge 7 ]; }; }; }
+    { [ "$major" -eq 0 ] && { [ "$minor" -gt 8 ] || { [ "$minor" -eq 8 ] && [ "$patch" -ge 8 ]; }; }; }
 }
 
 [[ -x "$AGENT_VM" ]] || die "launcher not found at $AGENT_VM; build it with
@@ -270,7 +272,7 @@ candidate_reads_the_738_mount_grammar() {
 for candidate in "$AGENT_VM" "$AGENT_VM_DEV_BIN" "$AGENT_VM_RELEASE_BIN"; do
   [[ -x "$candidate" ]] || continue
   candidate_reads_host_managed_config "$candidate" ||
-    die "the launcher at $candidate is older than 0.8.7; it reads <project>/.agent-vm/config.toml instead of the host-managed project config (ADR-0073), predates explicit tool authorization (ADR-0075), cannot read [[sources]] tables (ADR-0076), does not pin trust = false sources (ADR-0077), has the old set-default host-record setter instead of the verified project-config writer (ADR-0078), still accepts the retired allow_tools key (#749), or reads the pre-#738 mount grammar. Rebuild it from this branch."
+    die "the launcher at $candidate is older than 0.8.8; it reads <project>/.agent-vm/config.toml instead of the host-managed project config (ADR-0073), predates explicit tool authorization (ADR-0075), cannot read [[sources]] tables (ADR-0076), does not pin trust = false sources (ADR-0077), has the old set-default host-record setter instead of the verified project-config writer (ADR-0078), still accepts the retired allow_tools key (#749), still launches compiled-in tools with no config (#750), or reads the pre-#738 mount grammar. Rebuild it from this branch."
   candidate_refuses_the_retired_key "$candidate" ||
     die "the launcher at $candidate accepts the retired allow_tools key, so it predates #749's cutover however its version string reads; rebuild it from this branch."
   candidate_reads_the_738_mount_grammar "$candidate" ||
@@ -6090,9 +6092,9 @@ EOF
   assert_single_boot_ref "poisoned config still selects the image" "$CUSTOM_MARKER" "$out" || return 1
 }
 
-# An image-only user config keeps the shipped runtime tools and selects the
-# image for both a shipped shell and a project-declared tool. The user config is
-# removed afterward, including on failure.
+# An image-only user config declares no tool, so it selects the image and leaves
+# only the `shell` fallback (#750). The user config is removed afterward,
+# including on failure.
 custom_image_user_image_only_config() {
   local rc=0
   _custom_image_user_image_only_body || rc=1
@@ -6108,19 +6110,43 @@ EOF
   local empty_proj="$WORK/custom-user-image-empty"
   mkdir -p "$empty_proj" || return 1
 
-  # Help and doctor expose the seven shipped runtime tools (an image-only file
-  # declares zero tools, so the shipped defaults apply).
+  # An image-only file declares zero tools, and nothing compiled in fills the
+  # gap since 0.8.8: help and doctor show the one `shell` fallback, and an agent
+  # template name is refused with the command that declares it.
   local out tool
   out="$(cd "$empty_proj" && "${CUSTOM_ENV[@]}" HOME="$CUSTOM_HOME" "$AGENT_VM" --help 2>&1)" || return 1
-  for tool in dsh pi codex opencode claude copilot shell; do
-    grep -qE "^  $tool " <<<"$out" || {
-      echo "    FAIL: help does not list $tool under an image-only user config"
+  for tool in dsh pi codex opencode claude copilot; do
+    if grep -qE "^  $tool " <<<"$out"; then
+      echo "    FAIL: help lists $tool although no config declares it"
       return 1
-    }
+    fi
   done
+  grep -qE '^  shell ' <<<"$out" || {
+    echo "    FAIL: help does not list the shell fallback"
+    return 1
+  }
   out="$(cd "$empty_proj" && "${CUSTOM_ENV[@]}" HOME="$CUSTOM_HOME" "$AGENT_VM" doctor 2>&1)" || return 1
-  grep -qE '^  7\. shell -> ' <<<"$out" || {
-    echo "    FAIL: doctor does not list the seven shipped tools under an image-only user config"
+  grep -qE '^  1\. shell -> ' <<<"$out" || {
+    echo "    FAIL: doctor does not list the one shell fallback under an image-only user config"
+    return 1
+  }
+  grep -qF 'agent-vm tools print > ~/.config/agent-vm/config.toml' <<<"$out" || {
+    echo "    FAIL: doctor does not print the tools-print hint"
+    return 1
+  }
+  if grep -qE '^  2\. ' <<<"$out"; then
+    echo "    FAIL: doctor lists a second verb although no config declares a tool"
+    return 1
+  fi
+  local refusal refusal_status
+  refusal="$(cd "$empty_proj" && "${CUSTOM_ENV[@]}" HOME="$CUSTOM_HOME" "$AGENT_VM" claude 2>&1)"
+  refusal_status=$?
+  [ "$refusal_status" -eq 2 ] || {
+    echo "    FAIL: an unconfigured claude verb exited $refusal_status, not 2"
+    return 1
+  }
+  grep -qF '"claude" is not configured' <<<"$refusal" || {
+    echo "    FAIL: an unconfigured claude verb did not name the fix"
     return 1
   }
   grep -qF "selected (without --image): $CUSTOM_MARKER" <<<"$out" || {
@@ -6243,9 +6269,10 @@ assert_dump() {
 # setup verifies exactly the *declared* tools and fails on any of them, on any
 # image. The synthesized `shell` fallback is not a declaration, so this config
 # declares only `hello-258` (which answers `--version`); `bash` is deliberately
-# not verified. A config that declared nothing would fall back to the seven
-# shipped tools and fail, which is the separate point of the `custom-user-image-*`
-# checks below (they never call setup). After the positive assertions this check
+# not verified. A config that declared nothing would verify no tool at all — not
+# the seven shipped ones, which no longer exist as a catalog (#750) — and that is
+# the separate point of the `custom-user-image-*` checks below (they never call
+# setup). After the positive assertions this check
 # also runs `custom_image_setup_verification_negative`, reusing its pushed image.
 custom_image_setup_verification_uses_selected_ref() {
   local name="custom-setup-verify" proj="$WORK/custom-setup-verify-proj"

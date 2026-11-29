@@ -274,8 +274,8 @@ here. Use a dedicated serial native host, no concurrent agent-vm/msb VMs, compat
 managed runtime policy and no matching GHCR/loopback credentials in the OS keyring.
 Never edit operator policy/keychain to make a test pass.
 
-Every launcher the run is pointed at must report `--version` at or above 0.8.7:
-0.8.7 is this branch's minimum contract, and
+Every launcher the run is pointed at must report `--version` at or above 0.8.8:
+0.8.8 is this branch's minimum contract, and
 `candidate_reads_host_managed_config` refuses anything older before the first
 row. 0.8.1 brought the host-managed project tier, flat `sources` and the
 project-first image precedence; 0.8.2 brought explicit tool authorization
@@ -286,11 +286,15 @@ project-first image precedence; 0.8.2 brought explicit tool authorization
 word a refusal, added `./` host paths and `use_mounts`/`use_egress`, and made
 `[mount_sets]`/`[egress_sets]` legal declarations in every tier (a sourced file
 resolves `set:NAME` inside itself; a project nests other files' sets with
-`set:ALIAS:NAME`). It is the complete #738 dialect. An older
+`set:ALIAS:NAME`), which is the complete #738 dialect; 0.8.8 removed the
+compiled-in tool catalog, so a no-config launch lists only the `shell` fallback
+and an unconfigured template verb is refused with the `tools print` commands
+(ADR-0083). An older
 candidate reads a fixture from the wrong path, launches a `[[tools]]` block this
 branch treats as inert, accepts unapproved sourced bytes, rejects every seeded
-project config as a schema error, exercises the old host-record setter, or reads a
-bare set name as a set — and passes the rows for the wrong reason. The floor is a
+project config as a schema error, exercises the old host-record setter, reads a
+bare set name as a set, or executes shipped tools a fixture never declared — and
+passes the rows for the wrong reason. The floor is a
 version string, so `candidate_reads_the_738_mount_grammar` also asks the binary
 itself: a bare mount word must be refused with the migration, and the same list
 written with `set:NAME` must load and print the user row. This floor does not
