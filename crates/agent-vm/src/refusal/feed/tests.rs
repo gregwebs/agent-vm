@@ -883,10 +883,10 @@ async fn finish_drains_lines_written_after_the_last_poll() {
 }
 
 /// The whole path, real engine and real log: a line written to the runtime's
-/// file reaches the project log within AC3's two seconds — measured from the
-/// moment the follower *ingested* it, not from the moment the file appeared,
-/// because the runtime's own poll (up to two seconds) is ingestion and the
-/// deadline is about what happens after it.
+/// file reaches the project log within AC3's two seconds, measured from the
+/// follower ingesting it. The runtime's fallback poll is separately bounded at
+/// six seconds, loosely enough that a regression to an unbounded poll cannot
+/// hide behind AC3.
 #[tokio::test]
 async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
     const NAME: &str = "agent-vm-refusal-persist";
@@ -898,6 +898,7 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
 
     microsandbox::with_backend(Arc::clone(&backend), async {
         let task_start = std::time::Instant::now();
+        let ingest_deadline = task_start + Duration::from_secs(30);
         let (stop, receiver) = watch::channel(false);
         let task = tokio::spawn(follow(
             public_opener(NAME, Arc::clone(&backend)),
@@ -917,11 +918,20 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
                 break std::time::Instant::now();
             }
             assert!(
-                task_start.elapsed() < Duration::from_secs(30),
+                std::time::Instant::now() < ingest_deadline,
                 "the runtime's own stream never yielded the line"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        // Issue #588 measured 2.54 s under a full-suite run. Six seconds is
+        // three `POST_INTERVAL`s of margin, while still catching an unbounded or
+        // minute-scale fallback poll.
+        assert!(
+            ingested.duration_since(task_start) <= Duration::from_secs(6),
+            "the runtime's fallback poll did not surface the line within six seconds; \
+             an unbounded or minute-scale poll must fail here: {:?}",
+            ingested.duration_since(task_start)
+        );
         loop {
             let persisted = dir
                 .read()
@@ -939,12 +949,6 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            ingested.duration_since(task_start) <= Duration::from_secs(2),
-            "ingestion exceeded the runtime's fallback poll, the net for a notification \
-             that never arrived: {:?}",
-            ingested.duration_since(task_start)
-        );
         let _ = stop.send(true);
         let _ = task.await;
     })
