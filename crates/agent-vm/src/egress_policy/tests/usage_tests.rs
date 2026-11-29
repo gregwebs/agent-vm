@@ -123,3 +123,128 @@ fn usage_set_examples_print_these_bytes() {
 ==> list: agent-vm access egress\n"
     );
 }
+
+/// #738 B4.5: the two-holder notice block, recorded rather than predicted (G17).
+///
+/// Two files declare `corp` with distinguishable destinations, so the collapsed
+/// line must say which holder each row came from: `ALIAS:NAME` for a source,
+/// bare `NAME` for the project. Every single-holder launch keeps today's bytes,
+/// which the twin below pins.
+#[test]
+fn a_two_holder_notice_block_is_pinned() {
+    use crate::config_sources::SourceAlias;
+    use crate::egress_reference::{AllowanceEntry, ReferenceScope, resolve};
+    use crate::set_scope::{LaunchScope, SetKey, SourceHolder, SourceScope};
+
+    let home_file = std::path::Path::new(REFERENCE_USER_FILE);
+    let repo_file = std::path::Path::new("/home/u/repo/config.toml");
+    let project_file = std::path::Path::new("/project/config.toml");
+    let home = crate::egress_reference::test_support::user_namespace(
+        home_file,
+        &[],
+        Some("corp = [\"tcp://git.home.example:443\"]\n"),
+    );
+    let repo = crate::egress_reference::test_support::user_namespace(
+        repo_file,
+        &[],
+        Some("corp = [\"tcp://git.repo.example:8443\"]\n"),
+    );
+    let scope = |with_repo: bool| -> LaunchScope<crate::egress_reference::EgressNamespace> {
+        let aliases = crate::config_sources::AliasScope::new(
+            [
+                (SourceAlias::home(), home_file),
+                (SourceAlias::parse("repo").unwrap(), repo_file),
+            ]
+            .into_iter()
+            .map(|(alias, path)| crate::config_sources::DeclaredAlias {
+                alias,
+                present: true,
+                path: path.to_path_buf(),
+            })
+            .collect(),
+            Some(SourceAlias::home()),
+        );
+        let mut holders = vec![SourceHolder {
+            alias: SourceAlias::home(),
+            file: std::sync::Arc::from(home_file),
+            describe: format!("user config {}", crate::one_line::quoted_path(home_file)),
+            gate: crate::set_scope::HolderGate::ReadGate,
+            table: home.clone(),
+        }];
+        if with_repo {
+            holders.push(SourceHolder {
+                alias: SourceAlias::parse("repo").unwrap(),
+                file: std::sync::Arc::from(repo_file),
+                describe: format!("source repo {}", crate::one_line::quoted_path(repo_file)),
+                gate: crate::set_scope::HolderGate::ReadGate,
+                table: repo.clone(),
+            });
+        }
+        // `use_egress = ["home:corp"]`: the unqualified spelling in the project's
+        // own `[network]` is settled, so it is a lookup rather than a conflict.
+        SourceScope::new(
+            SetKey::Egress,
+            Some(project_file),
+            aliases,
+            holders,
+            vec![crate::set_scope::SetChoice {
+                index: 0,
+                alias: SourceAlias::home(),
+                name: "corp".to_owned(),
+            }],
+        )
+        .expect("the fixture's choice is valid")
+        .launch(None)
+    };
+    let parse = |text: &str| AllowanceEntry::parse(text).expect("a valid entry");
+
+    // The project writes two spellings of one identity, and the command line
+    // names the other holder's same-named set.
+    let two = scope(true);
+    let persisted = resolve(
+        vec![parse("set:corp"), parse("set:home:corp")],
+        Some(ReferenceScope::Project {
+            scope: &two,
+            file: project_file,
+        }),
+    )
+    .expect("both spellings are one identity");
+    let user = crate::user_network::UserNetwork::for_test_resolved(project_file, persisted);
+    let cli = ["set:repo:corp".to_owned()];
+    let authority = EgressAuthority::resolve(
+        CliEgress {
+            allowances: &cli,
+            ..empty_cli()
+        },
+        Some(user.egress()),
+        Some(&two),
+        None,
+    )
+    .expect("repo declares corp");
+    assert_eq!(
+        notice_of(&authority),
+        "==> Egress policy: allowing TLS to home:corp (1) on ports 443\n\
+==> Egress policy: allowing TLS to repo:corp (1) on ports 8443 (--allow-egress)\n\
+==> list: agent-vm access egress\n",
+    );
+
+    // The twin, with only the default user file holding `corp`: today's bytes, and
+    // no `on ports 443` because 443 is the only intercepted port (A4).
+    let one = scope(false);
+    let persisted = resolve(
+        vec![parse("set:corp")],
+        Some(ReferenceScope::Project {
+            scope: &one,
+            file: project_file,
+        }),
+    )
+    .expect("home declares corp");
+    let user = crate::user_network::UserNetwork::for_test_resolved(project_file, persisted);
+    let authority = EgressAuthority::resolve(empty_cli(), Some(user.egress()), Some(&one), None)
+        .expect("one holder answers");
+    assert_eq!(
+        notice_of(&authority),
+        "==> Egress policy: allowing TLS to corp (1)\n\
+==> list: agent-vm access egress\n",
+    );
+}

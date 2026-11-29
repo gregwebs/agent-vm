@@ -14,7 +14,10 @@ fn table(text: &str) -> toml::Value {
 }
 
 fn parse(text: &str) -> Result<ParsedEgressSets, EgressSetError> {
-    super::parse(&table(text))
+    super::parse(
+        &table(text),
+        crate::set_reference::ReferencePolicy::SameFile,
+    )
 }
 
 /// Compile one body, through the production entry point.
@@ -170,7 +173,10 @@ fn schema_and_entry_errors_are_named_by_site() {
         })
     );
     assert_eq!(
-        super::parse(&toml::Value::Integer(7)),
+        super::parse(
+            &toml::Value::Integer(7),
+            crate::set_reference::ReferencePolicy::SameFile,
+        ),
         Err(EgressSetError::NotTable)
     );
     assert_eq!(
@@ -266,13 +272,18 @@ fn unknown_set_is_named_by_site() {
         EgressSetError::Entry {
             definition: 1,
             index: 1,
-            error: crate::egress_reference::EntryError::UnknownSet,
+            error: crate::egress_reference::EntryError::Scope(Box::new(
+                crate::set_scope::SetScopeError::Unknown {
+                    key: crate::set_scope::SetKey::Egress,
+                    reference: crate::set_reference::SetReference::parse_body("nope")
+                        .expect("a bare name"),
+                }
+            )),
         }
     );
     assert_eq!(
         error.to_string(),
-        "egress_sets[1][1]: an egress reference must name a set declared in the user config's own \
-         [egress_sets]; project and built-in configs cannot declare sets"
+        "egress_sets[1][1]: no file this project reads declares an egress set of that name"
     );
 }
 
@@ -549,8 +560,7 @@ fn parse_errors_precede_the_budget_and_the_budget_is_first_exceeded_first() {
     let error = compile(&first).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "egress_sets[0][0]: an egress reference must name a set declared in the user \
-         config's own [egress_sets]; project and built-in configs cannot declare sets"
+        "egress_sets[0][0]: no file this project reads declares an egress set of that name"
     );
 
     // `zbad` sorts last, but parse binds every reference before compile folds any
@@ -562,7 +572,13 @@ fn parse_errors_precede_the_budget_and_the_budget_is_first_exceeded_first() {
         Err(EgressSetError::Entry {
             definition: 257,
             index: 0,
-            error: crate::egress_reference::EntryError::UnknownSet,
+            error: crate::egress_reference::EntryError::Scope(Box::new(
+                crate::set_scope::SetScopeError::Unknown {
+                    key: crate::set_scope::SetKey::Egress,
+                    reference: crate::set_reference::SetReference::parse_body("nope")
+                        .expect("a bare name"),
+                }
+            )),
         })
     );
     assert_eq!(
@@ -627,7 +643,11 @@ fn set_errors_never_echo_keys_or_entries() {
             EgressSetError::Entry {
                 definition: 0,
                 index: 0,
-                error: EntryError::UnknownSet,
+                error: EntryError::Scope(Box::new(crate::set_scope::SetScopeError::Unknown {
+                    key: crate::set_scope::SetKey::Egress,
+                    reference: crate::set_reference::SetReference::parse_body(SENTINEL)
+                        .expect("a bare name"),
+                })),
             },
         ),
         (

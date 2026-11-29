@@ -274,18 +274,26 @@ here. Use a dedicated serial native host, no concurrent agent-vm/msb VMs, compat
 managed runtime policy and no matching GHCR/loopback credentials in the OS keyring.
 Never edit operator policy/keychain to make a test pass.
 
-Every launcher the run is pointed at must report `--version` at or above 0.8.5:
-0.8.5 is this branch's minimum contract, and
+Every launcher the run is pointed at must report `--version` at or above 0.8.7:
+0.8.7 is this branch's minimum contract, and
 `candidate_reads_host_managed_config` refuses anything older before the first
 row. 0.8.1 brought the host-managed project tier, flat `sources` and the
 project-first image precedence; 0.8.2 brought explicit tool authorization
 (ADR-0075); 0.8.3 brought `[[sources]]` tables with independent `trust` and
 `allow` (ADR-0076); 0.8.4 pins every `trust = false` source before decoding
 (ADR-0077); 0.8.5 writes the root project `image` through the verified writer
-(ADR-0078). An older candidate reads a fixture from the wrong path, launches a
-`[[tools]]` block this branch treats as inert, accepts unapproved sourced bytes,
-rejects every seeded project config as a schema error, or exercises the old
-host-record setter and passes the rows for the wrong reason. This floor does not
+(ADR-0078); 0.8.7 moved set references to `set:[ALIAS:]NAME`, made a bare mount
+word a refusal, added `./` host paths and `use_mounts`/`use_egress`, and made
+`[mount_sets]`/`[egress_sets]` legal declarations in every tier (a sourced file
+resolves `set:NAME` inside itself; a project nests other files' sets with
+`set:ALIAS:NAME`). It is the complete #738 dialect. An older
+candidate reads a fixture from the wrong path, launches a `[[tools]]` block this
+branch treats as inert, accepts unapproved sourced bytes, rejects every seeded
+project config as a schema error, exercises the old host-record setter, or reads a
+bare set name as a set — and passes the rows for the wrong reason. The floor is a
+version string, so `candidate_reads_the_738_mount_grammar` also asks the binary
+itself: a bare mount word must be refused with the migration, and the same list
+written with `set:NAME` must load and print the user row. This floor does not
 claim the present VM fixtures exercise the pin gate.
 
 For released-image, first authenticate/download both v0.1.3 archives using the
@@ -794,13 +802,13 @@ same owned synthetic `home/cm/{ro,rw,fork}` fixtures, after the N rows' cleanup:
 - **CM-S1** — the same file with a `[mount_sets]` table and **no** `mounts`
   list: all three set mounts are absent while the project marker is present
   (definitions alone mount nothing).
-- **CM-S2** — `mounts = ["all-set"]` prepended before the table: the `:ro` set
+- **CM-S2** — `mounts = ["set:all-set"]` prepended before the table: the `:ro` set
   leaf reads its exact seed and both write attempts are denied, the `:rw` leaf
   writes its exact marker through to the host, and the `:fork` leaf reads the
   copy CM-N3a wrote.
 - **CM-S3** — the same file with `--no-config-mounts`: all three absent, project
   marker visible.
-- **CM-S4** — the same file with `--no-config-mounts --mount all-set`: the same
+- **CM-S4** — the same file with `--no-config-mounts --mount set:all-set`: the same
   observable access and modes as S2, no unrelated mount, and the fork still
   holds the earlier `guest-fork` rather than the host's later write.
 
@@ -849,7 +857,7 @@ weakening either set's evidence.
   user tool is referenced, and the deliberately user-wide default is still there.
 - CM-T8 opt-out `pi` and declared `shell` — no defaults, no shell-own, no
   inherited agent mounts and no Pi marker; the project marker is present.
-- CM-T9 opt-out plus explicit `--mount agent` — only the explicit agent topology
+- CM-T9 opt-out plus explicit `--mount set:agent` — only the explicit agent topology
   returns, with the same rw/ro operations, and no tool is inferred from set
   selection.
 - CM-T10 equivalent explicit Pi fork — opt-out plus an absolute CLI fork

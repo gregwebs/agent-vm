@@ -49,7 +49,7 @@ from `default_tools` and its own named `tools` list.
   a user-only `[mount_sets]` table whose bare, exact names the top-level `mounts`
   defaults and `--mount` may select, with nesting, forward references, iterative
   cycle rejection, per-set closure validation at load under a global expansion
-  budget (decisions A2/R1 in [USAGE](../../USAGE.md#named-mount-sets-user-config)),
+  budget (decisions A2/R1 in [USAGE](../../USAGE.md#named-mount-sets)),
   `--no-config-mounts` withholding the defaults only, and unchanged fork
   identity. Evidence is boot-free — unit, CLI and launch tests — and native: the
   guest-marker rows **CM-S1–S4** passed, with the ten [#394](https://github.com/gregwebs/agent-vm/issues/394)
@@ -72,6 +72,17 @@ a local improvement certified by an independent vector oracle; the wider
 preparation work belongs to the follow-up issue.
 
 ## Context
+
+> **Superseded in 0.8.7 by
+> [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738).** The
+> Context below is the 0.7.13 design and is kept as that record. Four of its rules
+> no longer hold: sets belong to no one tier (the user config, the project config
+> and every sourced file may declare them, and only the compiled-in catalog still
+> refuses a set table by presence); a set reference is `set:NAME` or
+> `set:ALIAS:NAME`, not a bare name; a config host may be project-relative
+> (`./x`, `../x`, `a/b`) as well as absolute or `~/`; and a sourced file's
+> reference resolves strictly inside that file. The examples below are corrected
+> to the shipped spelling; the native-evidence argv and rows are left as run.
 
 Mount declarations and named **mount sets** belong only to user configuration;
 project configuration cannot declare or select them, including through empty
@@ -121,6 +132,13 @@ the schema, not to one table, so a `[mount_sets]` key named `egress_sets` is
 refused by the same sentence. Egress sets copy this rule from mount sets rather
 than inventing a second one.
 
+_Amended in 0.8.7 by
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738)._ The
+reserved set of top-level field names is now the whole schema — eleven names,
+including `sources`, `default_tools`, `use_tools`, `use_mounts` and
+`use_egress` — not the six this ADR could name in 0.7.13. The rule and its
+sentence are unchanged; only the list grew with the schema.
+
 `--no-config-mounts` skips configuration-selected mount preparation, not schema,
 reference, cycle, or authority validation. Explicit CLI paths and named sets still
 apply. Unknown set names never fall back to relative host paths. `~/` expansion
@@ -167,12 +185,14 @@ Project tool closures contain no mount declarations.
 
 ### Working example: user defaults and named sets (shipped)
 
-One supported selection pattern: the top-level defaults list and `--mount NAME`.
-A full user `[[tools]]` list is the other, and the two compose.
+One supported selection pattern: the top-level defaults list and a `set:`
+reference. A full user `[[tools]]` list is the other, and the two compose. (This
+file shipped the bare spellings in 0.7.13; since 0.8.7 a bare word is refused —
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
 
 ```toml
 # Before any table: optional defaults, including for project tools and shell.
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [mount_sets]
 agent = [
@@ -180,13 +200,13 @@ agent = [
   "~/.agents",
   "~/.config/github-app:ro",
 ]
-pi-agent = ["agent", "~/.pi:fork"]
+pi-agent = ["set:agent", "~/.pi:fork"]
 ```
 
 ```sh
 agent-vm pi
-agent-vm --mount agent shell
-agent-vm --no-config-mounts --mount pi-agent shell
+agent-vm --mount set:agent shell
+agent-vm --no-config-mounts --mount set:pi-agent shell
 ```
 
 The second command selects only that set — not the Pi fork and not any tool's
@@ -195,7 +215,7 @@ launch still receives `pi-agent` plus the launcher's ordinary project/state
 mounts, and `--no-config-mounts` disables neither credential provisioning nor
 persisted paths. Repeated selection of the same mount, including through several
 nested sets, is deduplicated. See
-[USAGE](../../USAGE.md#named-mount-sets-user-config) for names, nesting,
+[USAGE](../../USAGE.md#named-mount-sets) for names, nesting,
 validation, the expansion budget and the conflict rules.
 
 ### Tool-level mounts (implemented, #396)
@@ -213,13 +233,19 @@ fork through its omitted `tools` wildcard; **since 0.8.6
 retired**, a user or sourced `shell` is reachable only as `home:shell`, and the
 bare shell route gets its mounts from `default_tools` instead. `tools = []` and
 `--no-config-mounts` keep their effects, and the built-in fallback's own list is
-empty. `--mount agent`
-selects only that set, and `--no-config-mounts --mount agent` removes every
+empty. `--mount set:agent`
+selects only that set, and `--no-config-mounts --mount set:agent` removes every
 automatic input while keeping the explicit set. Neither changes credential
 provisioning or persisted paths, and repeated selection of the same mount across
 tools or nested sets is deduplicated by the shared claim.
 
 ## Native evidence
+
+> The config values and the `--mount` argv in this section are the 0.7.13 form,
+> where a bare set name was a reference. Since 0.8.7 a bare word is refused, so
+> the same rows are written `mounts = ["set:all-set"]` and `--mount set:all-set`
+> ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)). The rows are
+> left exactly as run.
 
 The four named-set rows (CM-S1–S4) and the ten #394 rows (CM-N1…N5 with their
 host oracles) ran together, on one candidate, and all passed:

@@ -2653,20 +2653,22 @@ fn shell_rows_report_the_tier_local_provisioning_set() {
 fn an_unused_mount_set_error_is_reported_and_a_missing_source_is_not() {
     for (body, needle) in [
         (
-            "[mount_sets]\nisland = [\"island\"]\n",
+            "[mount_sets]\nisland = [\"set:island\"]\n",
             "mount_sets[0][0]: mount-set reference cycle",
         ),
         (
-            "[mount_sets]\nunused = [\"nope\"]\n",
-            "mount_sets[0][0] \"nope\": unknown mount set name",
+            "[mount_sets]\nunused = [\"set:nope\"]\n",
+            "mount_sets[0][0] \"set:nope\": unknown mount set name",
         ),
         (
-            "mounts = [\"nope\"]\n[mount_sets]\nunused = []\n",
-            "mounts[0] \"nope\": unknown mount set name",
+            "mounts = [\"set:nope\"]\n[mount_sets]\nunused = []\n",
+            "mounts[0] \"set:nope\": unknown mount set name",
         ),
+        // Inverted in #738 (G1): `agent:ro` is a bare word with modes, and the
+        // sentence names both spellings that work.
         (
             "[mount_sets]\nbad = [\"agent:ro\"]\n",
-            "mount_sets[0][0] \"agent:ro\": a mount-set reference is a bare name",
+            "mount_sets[0][0] \"agent:ro\": a bare word is not a mount declaration",
         ),
     ] {
         let h = Harness::new();
@@ -2724,9 +2726,7 @@ fn an_unused_mount_set_error_is_reported_and_a_missing_source_is_not() {
 fn doctor_accepts_tool_mounts_without_inspecting_sources() {
     let h = Harness::new();
     h.write_user(
-        "[mount_sets]\nagent = [\"/nonexistent-agent-vm-396-agent:/agents:ro\"]\n\
-         [[tools]]\nname = \"t\"\ncommand = \"t\"\ncredentials = [\"openai\"]\npersist = [\"t-state\"]\n\
-         mounts = [\"agent\", \"/nonexistent-agent-vm-396-own:/own:ro\"]\n",
+        "[mount_sets]\nagent = [\"/nonexistent-agent-vm-396-agent:/agents:ro\"]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\ncredentials = [\"openai\"]\npersist = [\"t-state\"]\nmounts = [\"set:agent\", \"/nonexistent-agent-vm-396-own:/own:ro\"]\n",
     );
     let before = h.state_root.clone();
     let out = h.run_doctor();
@@ -2768,11 +2768,7 @@ fn doctor_accepts_tool_mounts_without_inspecting_sources() {
 #[test]
 fn doctor_accepts_a_guest_tilde_in_a_set_and_in_a_tool() {
     let h = Harness::new();
-    let config = "[mount_sets]\nkache = [\n  \
-         \"~/.pi/agent/quota-dispatch.agent-vm.json:~/.pi/agent/quota-dispatch.json:ro\",\n  \
-         \"~/Library/Caches/kache:~/.cache/kache:rw\",\n\
-         ]\n\
-         [[tools]]\nname = \"t\"\ncommand = \"t\"\ncredentials = [\"openai\"]\nmounts = [\"kache\"]\n";
+    let config = "[mount_sets]\nkache = [\n  \"~/.pi/agent/quota-dispatch.agent-vm.json:~/.pi/agent/quota-dispatch.json:ro\",\n  \"~/Library/Caches/kache:~/.cache/kache:rw\",\n]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\ncredentials = [\"openai\"]\nmounts = [\"set:kache\"]\n";
     h.write_user(config);
     let out = h.run_doctor();
     assert_success(&out);
@@ -2815,12 +2811,12 @@ fn doctor_reports_tool_mount_errors_with_exact_file_and_field() {
             "tools[0].mounts[1]: must be a string",
         ),
         (
-            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"nope\"]\n",
-            "tools[0].mounts[0] \"nope\": unknown mount set name",
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:nope\"]\n",
+            "tools[0].mounts[0] \"set:nope\": unknown mount set name",
         ),
         (
             "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"agent:ro\"]\n",
-            "tools[0].mounts[0] \"agent:ro\": a mount-set reference is a bare name",
+            "tools[0].mounts[0] \"agent:ro\": a bare word is not a mount declaration",
         ),
         (
             // A closure conflict: two valid lists that only disagree together.
@@ -2830,7 +2826,7 @@ fn doctor_reports_tool_mount_errors_with_exact_file_and_field() {
         ),
         (
             // An unused set's cycle is a load error, not a selection question.
-            "[mount_sets]\ncyc = [\"cyc\"]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = []\n",
+            "[mount_sets]\ncyc = [\"set:cyc\"]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = []\n",
             "mount_sets[0][0]: mount-set reference cycle",
         ),
         (

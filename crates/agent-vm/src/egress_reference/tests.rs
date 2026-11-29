@@ -41,7 +41,11 @@ pub(crate) mod test_support {
         egress_sets: Option<&str>,
     ) -> EgressNamespace {
         let table: toml::Table = egress_sets.unwrap_or_default().parse().expect("test TOML");
-        let parsed = sets::parse(&toml::Value::Table(table)).expect("test [egress_sets] is valid");
+        let parsed = sets::parse(
+            &toml::Value::Table(table),
+            crate::set_reference::ReferencePolicy::SameFile,
+        )
+        .expect("test [egress_sets] is valid");
         EgressNamespace::new(ReferenceTrust::verified_for_test(file), Some(parsed))
             .expect("test egress sets compile")
     }
@@ -61,8 +65,24 @@ pub(crate) mod test_support {
     /// The set reference one claimed `set:NAME` becomes, spelled here rather
     /// than constructed inline so the private payload is reached in one place.
     pub(super) fn set_ref(name: &str) -> EgressReference {
-        EgressReference(
-            super::super::sets::EgressSetName::parse(name).expect("a valid egress-set name"),
+        match AllowanceEntry::parse(&format!("set:{name}")).expect("a valid egress-set name") {
+            AllowanceEntry::Reference(reference) => reference,
+            AllowanceEntry::Literal(_) => panic!("set:{name} is a reference"),
+        }
+    }
+
+    /// The scope a fixture's own file gives: one holder, labelled `home` at the
+    /// fixture's path. The alternative is `None`, "no file behind this call".
+    pub(crate) fn scope_of(
+        user_sets: Option<&EgressNamespace>,
+    ) -> Option<crate::egress_reference::ReferenceScope<'_>> {
+        static HOME: std::sync::LazyLock<crate::config_sources::SourceAlias> =
+            std::sync::LazyLock::new(crate::config_sources::SourceAlias::home);
+        user_sets.map(
+            |namespace| crate::egress_reference::ReferenceScope::SameFile {
+                namespace,
+                alias: &HOME,
+            },
         )
     }
 
@@ -74,7 +94,7 @@ pub(crate) mod test_support {
             .iter()
             .map(|text| AllowanceEntry::parse(text).unwrap())
             .collect();
-        resolve(entries, user_sets).unwrap()
+        resolve(entries, scope_of(user_sets)).unwrap()
     }
 }
 
@@ -247,23 +267,32 @@ fn set_reference_parse_table() {
 #[test]
 fn malformed_set_names_are_one_fixed_text() {
     const SENTINEL: &str = "SENTINEL7";
-    const MALFORMED_INDEPENDENT: &str = "an egress reference must be set:NAME with a valid egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])";
+    const MALFORMED_INDEPENDENT: &str = "an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])";
     assert_eq!(
         MALFORMED_SET, MALFORMED_INDEPENDENT,
         "the sentence A5 pins is the sentence the crate ships"
     );
+    // #738 (B8.4): `a:b` moved out of this table — it is now a *qualified*
+    // reference — and the shapes that stay malformed are the empty name, a name
+    // outside the name rule, and every colon count other than exactly one
+    // interior colon (G9).
     for name in [
         "",
         "-x",
         ".x",
         "a/b",
         "a b",
-        "a:b",
         "café",
         "\x1bSENTINEL7",
         "..",
         "*",
         "a\tb",
+        "a:b:c",
+        ":b",
+        "a:",
+        "a::b",
+        "A:b",
+        "-a:b",
     ] {
         let error = AllowanceEntry::parse(&format!("set:{name}")).unwrap_err();
         assert_eq!(
@@ -295,15 +324,36 @@ fn set_reference_names_match_mount_set_names() {
             .map(|f| (*f).to_owned()),
     );
     for name in corpus {
-        let reference_accepts = matches!(
-            AllowanceEntry::parse(&format!("set:{name}")),
-            Ok(AllowanceEntry::Reference(_))
-        );
-        assert_eq!(
-            crate::config_mounts::mount_set_name_bytes(name.as_bytes()),
-            reference_accepts,
-            "the two name rules disagreed for {name:?}"
-        );
+        // #738 (B8.4): the *name half* of the shared reference grammar must be
+        // the mount-set name rule. A colon in `name` now makes a qualified
+        // reference, so this asks `SetReference::parse_body` rather than the
+        // whole entry.
+        // A colon-bearing body is a *shape* decision, so only a colon-free body
+        // is the name rule's own question (B8.4).
+        if !name.contains(':') {
+            let body_accepts = crate::set_reference::SetReference::parse_body(&name)
+                .map(|reference| {
+                    crate::config_mounts::mount_set_name_bytes(reference.name().as_bytes())
+                })
+                .unwrap_or(false);
+            assert_eq!(
+                crate::config_mounts::mount_set_name_bytes(name.as_bytes()),
+                body_accepts,
+                "the two name rules disagreed for {name:?}"
+            );
+        }
+        // And the qualified spelling accepts a name iff the name rule does.
+        for candidate in ["a", "a.b", "-x", "a/b", ""] {
+            let qualified = matches!(
+                AllowanceEntry::parse(&format!("set:a:{candidate}")),
+                Ok(AllowanceEntry::Reference(_))
+            );
+            assert_eq!(
+                crate::config_mounts::mount_set_name_bytes(candidate.as_bytes()),
+                qualified,
+                "set:a:{candidate:?} disagreed with the name rule"
+            );
+        }
     }
 }
 
@@ -323,26 +373,32 @@ fn claimed_text_is_only_an_error_or_the_set_hostname(text: &str) {
         }
         return;
     }
-    let name = text
+    let body = text
         .get(SET_PREFIX_LEN..)
         .expect("the claim fixes four ASCII bytes, so this is a char boundary");
-    let name_is_valid = crate::config_mounts::mount_set_name_bytes(name.as_bytes());
+    // #738 (G9): after `set:` the shape decides first — one interior colon is
+    // alias plus name — and only then must the *name* half pass the shared name
+    // rule.
+    let written = crate::set_reference::SetReference::parse_body(body);
+    let name_is_valid = written.as_ref().is_ok_and(|reference| {
+        crate::config_mounts::mount_set_name_bytes(reference.name().as_bytes())
+    });
     let entry = AllowanceEntry::parse(text);
     match &entry {
         Ok(AllowanceEntry::Reference(reference)) => {
             assert!(
                 name_is_valid,
-                "claimed {text:?} became a reference, but `mount_set_name_bytes` rejects the name {name:?}"
+                "claimed {text:?} became a reference, but its name half is not a set name"
             );
             assert_eq!(
                 reference.set_name().as_str(),
-                name,
-                "a claimed reference must hold exactly the bytes after the prefix"
+                written.expect("a reference is a written shape").name(),
+                "a claimed reference must hold exactly the name half after the prefix"
             );
         }
         Err(EntryError::MalformedSetReference) => assert!(
             !name_is_valid,
-            "claimed {text:?} was refused as malformed, but the name {name:?} is valid"
+            "claimed {text:?} was refused as malformed, but {body:?} is a valid reference body"
         ),
         other => panic!("claimed text did not reach the reference rule: {text:?} -> {other:?}"),
     }
@@ -504,13 +560,80 @@ fn resolve_dedupes_and_attributes() {
     let resolved = resolve_ok(&["set:corp", "set:corp", "10.0.0.1"], Some(&tools));
     let rendered: Vec<String> = resolved.allowances().map(ToString::to_string).collect();
     assert_eq!(rendered, vec!["10.0.0.1/32", "10.0.0.2/32"]);
-    let corp = set_ref("corp");
-    assert_eq!(resolved.references().collect::<Vec<_>>(), vec![&corp]);
+    assert_eq!(
+        resolved
+            .references()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["set:corp"]
+    );
     let allowance = Allowance::parse("10.0.0.1").unwrap();
     let origin = resolved.entry_origin(&allowance);
     assert!(origin.direct, "the literal entry granted it directly");
     assert_eq!(origin.via.len(), 1, "and via set:corp");
     assert_eq!(origin.via[0].to_string(), "set:corp");
+}
+
+/// G10: identity is `(resolved file, exact name)`, so two spellings that reach
+/// one file are one row — while the same name in another file is a second.
+///
+/// This is the row `egress-reference-identity-compares-spelling` fails: a key
+/// built from the written text would fold nothing here and would print the second
+/// spelling as a second reference.
+#[test]
+fn bare_and_qualified_spellings_of_one_set_fold() {
+    let home =
+        test_support::user_namespace(Path::new(USER_FILE), &[], Some("corp = [\"10.0.0.1\"]\n"));
+    let both = test_support::resolve_ok(&["set:corp", "set:home:corp"], Some(&home));
+    assert_eq!(
+        both.references()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["set:corp"],
+        "one identity, and the first spelling is the one it renders"
+    );
+    assert_eq!(
+        both.references()
+            .next()
+            .expect("one row")
+            .authors()
+            .iter()
+            .map(|(_, spelling)| spelling.to_string())
+            .collect::<Vec<_>>(),
+        ["set:corp", "set:home:corp"],
+        "both spellings are kept as provenance"
+    );
+    assert_eq!(
+        both.allowances()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.0.0.1/32"],
+        "and the allowance is granted once"
+    );
+
+    // The same name in another file is a second identity, never a fold.
+    let repo = test_support::user_namespace(
+        Path::new("/home/u/repo/config.toml"),
+        &[],
+        Some("corp = [\"10.0.0.2\"]\n"),
+    );
+    let mut merged = both.clone();
+    merged.extend_from(&test_support::resolve_ok(&["set:corp"], Some(&repo)));
+    assert_eq!(
+        merged
+            .references()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["set:corp", "set:corp"],
+        "two files, two rows"
+    );
+    assert_eq!(
+        merged
+            .allowances()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.0.0.1/32", "10.0.0.2/32"]
+    );
 }
 
 /// A45 and R23: a repeated reference is applied once, and the count that proves
@@ -583,27 +706,26 @@ fn a_declared_set_resolves_to_its_closure() {
 fn set_resolution_errors_and_precedence() {
     let parse = |text: &str| AllowanceEntry::parse(text).unwrap();
     const SENTINEL: &str = "SENTINEL7";
-    // R22: no user config file at all is `NoUserSets`.
+    // R22 (inverted in #738, G13): a call with no file behind it has no scope,
+    // so the reference is unknown rather than "no user config file was found".
     let failure = resolve(vec![parse("set:corp")], None).unwrap_err();
     assert_eq!(failure.index, 0);
-    assert_eq!(failure.error, EntryError::NoUserSets);
     assert_eq!(
         failure.error.to_string(),
-        "an egress reference resolves only against the user config's own [egress_sets], and no user config file was found"
+        "no file this project reads declares an egress set of that name"
     );
     // A namespace with no `[egress_sets]` declares no set, so a well-formed name
     // is unknown; the position is the entry's, and the name is never echoed.
     let tools = test_support::user_namespace(Path::new(USER_FILE), &[], None);
     let failure = resolve(
         vec![parse("10.0.0.5"), parse(&format!("set:{SENTINEL}"))],
-        Some(&tools),
+        test_support::scope_of(Some(&tools)),
     )
     .unwrap_err();
     assert_eq!(failure.index, 1);
-    assert_eq!(failure.error, EntryError::UnknownSet);
     assert_eq!(
         failure.error.to_string(),
-        "an egress reference must name a set declared in the user config's own [egress_sets]; project and built-in configs cannot declare sets"
+        "no file this project reads declares an egress set of that name"
     );
     assert!(!failure.error.to_string().contains(SENTINEL));
 }
@@ -623,20 +745,20 @@ fn a_set_reference_is_refused_for_an_untrusted_file() {
     let declarations: toml::Table = format!("{SENTINEL} = [\"10.0.0.1\"]")
         .parse()
         .expect("test TOML");
-    let parsed =
-        super::sets::parse(&toml::Value::Table(declarations)).expect("a literal-only set compiles");
+    let parsed = super::sets::parse(
+        &toml::Value::Table(declarations),
+        crate::set_reference::ReferencePolicy::SameFile,
+    )
+    .expect("a literal-only set compiles");
     let namespace = EgressNamespace::new(trust, Some(parsed)).expect("literal-only set");
 
     let failure = resolve(
         vec![AllowanceEntry::parse(&format!("set:{SENTINEL}")).unwrap()],
-        Some(&namespace),
+        test_support::scope_of(Some(&namespace)),
     )
     .unwrap_err();
     assert_eq!(failure.index, 0);
-    assert!(
-        matches!(failure.error, EntryError::Untrusted { .. }),
-        "{failure:?}"
-    );
+    assert!(matches!(failure.error, EntryError::Scope(_)), "{failure:?}");
     // The declared set exists, so only the verdict can refuse this entry.
     assert_eq!(
         failure.error.to_string(),
@@ -926,10 +1048,20 @@ fn the_tripwire_rejects_forbidden_edits_to_production() {
 /// `render_list` is the one list grammar the diagnostics share.
 #[test]
 fn render_list_matches_the_shared_grammar() {
-    let references: Vec<EgressReference> = ["a", "b", "c", "d"]
-        .iter()
-        .map(|set| set_ref(set))
-        .collect();
+    // Every entry through the real resolver, so the labels are the ones a view
+    // builds rather than a hand-made pair.
+    let resolved = test_support::resolve_ok(
+        &["set:a", "set:b", "set:c", "set:d"],
+        Some(&test_support::user_namespace(
+            Path::new(USER_FILE),
+            &[],
+            Some(
+                "a = [\"10.0.0.1\"]\nb = [\"10.0.0.2\"]\nc = [\"10.0.0.3\"]\nd = [\"10.0.0.4\"]\n",
+            ),
+        )),
+    );
+    let references: Vec<&_> = resolved.references().collect();
+    let labels = crate::egress_reference::ReferenceLabels::new(references.iter().copied());
     for (count, expected) in [
         (0usize, ""),
         (1, "set:a"),
@@ -937,7 +1069,7 @@ fn render_list_matches_the_shared_grammar() {
         (3, "set:a, set:b and set:c"),
         (4, "set:a, set:b, set:c and set:d"),
     ] {
-        let borrowed: Vec<&EgressReference> = references[..count].iter().collect();
-        assert_eq!(render_list(&borrowed), expected);
+        let borrowed: Vec<&_> = references[..count].to_vec();
+        assert_eq!(render_list(&labels, &borrowed), expected);
     }
 }

@@ -93,7 +93,8 @@ use crate::egress_hostname::{
     CanonicalHostname, HostnameAllowance, InterceptedPorts, domain_rules,
 };
 use crate::egress_reference::{
-    AllowanceEntry, EgressNamespace, EgressReference, EntryOrigin, ResolvedAllowances, render_list,
+    AllowanceEntry, EgressNamespace, EntryOrigin, ReferenceLabels, ReferenceRow,
+    ResolvedAllowances, render_list,
 };
 
 mod hostname_notice;
@@ -230,10 +231,12 @@ struct EntrySources {
 /// Both tiers are kept even when only one granted anything, because the tag text
 /// is a two-clause sentence and the joiner depends on whether *either* clause
 /// mentions a reference.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct TierSources<'a> {
     user: EntryOrigin<'a>,
     cli: EntryOrigin<'a>,
+    /// The view's one label policy, so a tag names the same set the notice does.
+    labels: ReferenceLabels,
     /// This project's own recorded allowance granted it (ADR-0065). Not an
     /// `EntryOrigin`: a record names no reference the user selected this launch,
     /// so there is nothing to attribute beyond the file the header already named.
@@ -244,8 +247,8 @@ impl TierSources<'_> {
     /// The parenthesised tag, or `None` when no tier granted it (which no entry
     /// in a resolved set can be).
     fn tag(&self) -> Option<String> {
-        let user = phrase("persisted grants", &self.user);
-        let cli = phrase("--allow-egress", &self.cli);
+        let user = phrase("persisted grants", &self.user, &self.labels);
+        let cli = phrase("--allow-egress", &self.cli, &self.labels);
         let project = self.project.then(|| "project allowance".to_owned());
         // Legacy " and " when no reference is involved; "; " otherwise, because
         // `persisted grants via tool:a and --allow-egress` reads as one list of
@@ -264,12 +267,15 @@ impl TierSources<'_> {
 
 /// One tier's clause: absent when this tier did not grant it, bare when it
 /// granted it directly and by no reference, and otherwise naming its references.
-fn phrase(base: &str, origin: &EntryOrigin<'_>) -> Option<String> {
+fn phrase(base: &str, origin: &EntryOrigin<'_>, labels: &ReferenceLabels) -> Option<String> {
     match (origin.direct, origin.via.as_slice()) {
         (false, []) => None,
         (true, []) => Some(base.to_owned()),
-        (false, via) => Some(format!("{base} via {}", render_list(via))),
-        (true, via) => Some(format!("{base}, directly and via {}", render_list(via))),
+        (false, via) => Some(format!("{base} via {}", render_list(labels, via))),
+        (true, via) => Some(format!(
+            "{base}, directly and via {}",
+            render_list(labels, via)
+        )),
     }
 }
 
@@ -313,10 +319,12 @@ pub(crate) struct HostnameAuthority<'a> {
     /// The launch's `--allow-egress` references, present iff the command line
     /// granted any hostname at all: a literal grant keeps its pre-#735 sentence,
     /// with an empty reference list (#735 review S4).
-    pub(crate) cli: Option<Vec<&'a EgressReference>>,
+    pub(crate) cli: Option<Vec<&'a ReferenceRow>>,
     /// The saved `[network]` table's files (in adoption order) and its
     /// hostname-granting references.
-    pub(crate) saved: Option<(&'a [std::path::PathBuf], Vec<&'a EgressReference>)>,
+    pub(crate) saved: Option<(&'a [std::path::PathBuf], Vec<&'a ReferenceRow>)>,
+    /// The labels both lists print (B4.2).
+    pub(crate) labels: ReferenceLabels,
     /// The authorized tool whose own `network_requests` are in force.
     pub(crate) tool: Option<&'a str>,
 }
@@ -439,7 +447,7 @@ impl EgressAuthority {
     pub(crate) fn resolve(
         cli: CliEgress<'_>,
         user: Option<UserEgress<'_>>,
-        user_sets: Option<&EgressNamespace>,
+        set_scope: Option<&crate::set_scope::LaunchScope<EgressNamespace>>,
         tool: Option<AuthorizedToolEgress<'_>>,
     ) -> anyhow::Result<Self> {
         let internet = resolve_grant(
@@ -474,7 +482,22 @@ impl EgressAuthority {
         }
         // Raised before any launch state, pin or MSB home exists: `run::launch`
         // builds this plan before its first side effect (R16).
-        let cli = crate::egress_reference::resolve(entries, user_sets).map_err(|failure| {
+        // #738: the command line answers through the same scope a project
+        // `[network]` entry does, so both flags and the config cannot disagree.
+        // A CLI row's author is the command line itself, which no view prints:
+        // `doctor` has no argv, so CLI provenance never reaches an attribution.
+        // No load behind the call means no scope: a test plan that declares no
+        // aliases.
+        let cli = crate::egress_reference::resolve(
+            entries,
+            set_scope.map(|scope| crate::egress_reference::ReferenceScope::Project {
+                scope,
+                // The command line is this row's author. Never rendered: `doctor`
+                // has no argv, so CLI provenance stays out of every attribution.
+                file: std::path::Path::new("<command line>"),
+            }),
+        )
+        .map_err(|failure| {
             anyhow::anyhow!("--allow-egress #{}: {}", failure.index + 1, failure.error)
         })?;
         let user_entries = user.as_ref().map(|u| u.allowances.clone());
@@ -597,9 +620,19 @@ impl EgressAuthority {
                 )
             })
         });
+        let labels = ReferenceLabels::new(
+            self.reference_order().into_iter().chain(
+                saved
+                    .as_ref()
+                    .map(|(_, references)| references.iter().copied())
+                    .into_iter()
+                    .flatten(),
+            ),
+        );
         Some(HostnameAuthority {
             cli: self.cli.has_hostnames().then_some(cli),
             saved,
+            labels,
             tool: self.tool.as_ref().map(|tool| tool.name.as_str()),
         })
     }
@@ -648,6 +681,7 @@ impl EgressAuthority {
     }
     fn tier_sources(&self, allowance: &Allowance) -> TierSources<'_> {
         TierSources {
+            labels: self.reference_labels(),
             user: self
                 .provenance
                 .as_ref()
@@ -2260,7 +2294,17 @@ mod tests {
             entries,
             sets,
         );
-        EgressAuthority::resolve(cli, Some(user.egress()), Some(sets), None).unwrap()
+        EgressAuthority::resolve(
+            cli,
+            Some(user.egress()),
+            Some(&crate::set_scope::LaunchScope::single_holder(
+                crate::config_sources::SourceAlias::home(),
+                std::path::Path::new(REFERENCE_USER_FILE),
+                sets.clone(),
+            )),
+            None,
+        )
+        .unwrap()
     }
 
     fn cli_refusal_lines(cli: &[&str], sets: &crate::egress_reference::EgressNamespace) -> String {
@@ -2271,7 +2315,11 @@ mod tests {
                 ..empty_cli()
             },
             None,
-            Some(sets),
+            Some(&crate::set_scope::LaunchScope::single_holder(
+                crate::config_sources::SourceAlias::home(),
+                std::path::Path::new(REFERENCE_USER_FILE),
+                sets.clone(),
+            )),
             None,
         )
         .unwrap();
@@ -2691,7 +2739,11 @@ mod tests {
                 ..empty_cli()
             },
             None,
-            Some(&sets),
+            Some(&crate::set_scope::LaunchScope::single_holder(
+                crate::config_sources::SourceAlias::home(),
+                std::path::Path::new(REFERENCE_USER_FILE),
+                sets.clone(),
+            )),
             None,
         )
         .unwrap();

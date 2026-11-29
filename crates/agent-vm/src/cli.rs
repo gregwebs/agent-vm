@@ -297,11 +297,11 @@ pub(crate) enum Dispatch {
         /// images. Boxed because the merged multi-file table is large beside the
         /// built-in arms.
         user_network: Option<Box<crate::user_network::UserNetwork>>,
-        /// The user file's own `[egress_sets]` as an egress-reference namespace,
-        /// captured the same way (ADR-0059). `None` when there is no user file,
-        /// which is why a CLI `set:NAME` then reports "no user config file was
-        /// found".
-        user_tools: Option<crate::egress_reference::EgressNamespace>,
+        /// The load's one resolver per set kind (#738), captured the same way: a
+        /// CLI `set:[ALIAS:]NAME` on either flag answers through it, so the
+        /// command line and the project config cannot disagree. Boxed: two
+        /// launched scopes are wider than the built-in arms.
+        set_scopes: Box<crate::set_scope::SetScopes>,
         /// Verified user `mounts`, captured the same way (ADR-0046). `None` when
         /// the file declared none, so a launch can tell "no declarations" from
         /// "an empty list" — but both select nothing.
@@ -331,8 +331,8 @@ pub(crate) struct CapturedConfig {
     images: ConfiguredImages,
     images_read: bool,
     user_network: Option<Box<crate::user_network::UserNetwork>>,
-    user_tools: Option<crate::egress_reference::EgressNamespace>,
     user_mounts: Option<crate::config_mounts::UserMounts>,
+    set_scopes: Box<crate::set_scope::SetScopes>,
     trusted_sources: Box<[std::path::PathBuf]>,
 }
 
@@ -432,8 +432,8 @@ where
         Ok(report) => {
             let images = report.images().clone();
             let user_network = report.user_network().cloned().map(Box::new);
-            let user_tools = report.user_tool_requests().cloned();
             let user_mounts = report.user_mounts().cloned();
+            let set_scopes = Box::new(report.set_scopes().clone());
             let trusted_sources: Box<[std::path::PathBuf]> = report.trusted_source_files().into();
             match report.into_launch_catalog() {
                 Ok(catalog) => (
@@ -442,8 +442,8 @@ where
                         images,
                         images_read: true,
                         user_network,
-                        user_tools,
                         user_mounts,
+                        set_scopes,
                         trusted_sources,
                     },
                 ),
@@ -453,8 +453,8 @@ where
                         images,
                         images_read: true,
                         user_network: None,
-                        user_tools: None,
                         user_mounts: None,
+                        set_scopes: Box::new(crate::set_scope::SetScopes::empty()),
                         trusted_sources,
                     },
                 ),
@@ -468,8 +468,8 @@ where
                 images: ConfiguredImages::default(),
                 images_read: false,
                 user_network: None,
-                user_tools: None,
                 user_mounts: None,
+                set_scopes: Box::new(crate::set_scope::SetScopes::empty()),
                 trusted_sources: Box::default(),
             },
         ),
@@ -523,8 +523,8 @@ where
                     Ok(Dispatch::Launch {
                         images: Box::new(captured.images),
                         user_network: captured.user_network,
-                        user_tools: captured.user_tools,
                         user_mounts: captured.user_mounts,
+                        set_scopes: captured.set_scopes,
                         resources,
                         trusted_sources: captured.trusted_sources,
                         args: Box::new(args),
@@ -621,8 +621,8 @@ fn direct_dispatch(
             },
             images: Box::new(captured.images),
             user_network: captured.user_network,
-            user_tools: captured.user_tools,
             user_mounts: captured.user_mounts,
+            set_scopes: captured.set_scopes,
             resources,
             trusted_sources: captured.trusted_sources,
             args: Box::new(args),
@@ -2709,19 +2709,19 @@ mod tests {
         assert!(!text.contains("unrecognized subcommand"), "{text}");
     }
 
-    /// ADR-0076 R3: a project `[network]` is adopted, so the load-time refusal
-    /// this row measures is the still-refused `[mount_sets]` table. Either way a
-    /// configuration load error must degrade to a deferred catalog error rather
-    /// than taking `doctor`/`--help` down.
+    /// A configuration load error must degrade to a deferred catalog error rather
+    /// than taking `doctor`/`--help` down. #738 P3: a project `[mount_sets]` is a
+    /// legal inert declaration now, so this uses the replacement fixture — a
+    /// project list naming a set no file declares, which is still a load error.
     #[test]
-    fn project_mount_sets_rejection_is_a_deferred_catalog_error() {
+    fn a_project_config_load_error_is_a_deferred_catalog_error() {
         let mut env = crate::test_env::guard();
         for name in ["AGENT_VM_MEMORY_GIB", "AGENT_VM_CPUS", "AGENT_VM_IMAGE_TAG"] {
             env.remove_var(name);
         }
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project.toml");
-        std::fs::write(&project, "[mount_sets]\nagent = []\n").unwrap();
+        std::fs::write(&project, "mounts = [\"set:nope\"]\n").unwrap();
         let load =
             || crate::config::load(&crate::config::ConfigPaths::for_test(None, project.clone()));
         assert!(matches!(
@@ -2747,7 +2747,10 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("mount_sets cannot be declared by the project config"));
+        assert!(
+            error.contains("no file this project reads declares mount set"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2784,12 +2787,11 @@ mod tests {
         ));
     }
 
-    /// ADR-0059: both launch routes carry the user file's own `[egress_sets]`, so a
-    /// CLI `set:NAME` resolves the same way through `run`/`--` as through a
-    /// catalog verb. A broken catalog carries `None` with the rest of the launch
-    /// state.
+    /// #738: both launch routes carry the load's resolver, so a CLI reference
+    /// resolves the same way through `run`/`--` as through a catalog verb. A
+    /// broken catalog carries empty scopes with the rest of the launch state.
     #[test]
-    fn parse_from_carries_user_tools_into_a_launch() {
+    fn parse_from_carries_the_set_scopes_into_a_launch() {
         let _env = clear_launch_env();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2804,32 +2806,20 @@ mod tests {
         let paths = || {
             crate::config::ConfigPaths::for_test(Some(file.clone()), dir.path().join("absent.toml"))
         };
-        let expected = crate::config::load(&paths())
-            .unwrap()
-            .user_tool_requests()
-            .cloned();
-        assert!(expected.is_some());
+        let expected = crate::config::load(&paths()).unwrap().set_scopes().clone();
         for tokens in [
             vec!["agent-vm", "shell"],
             vec!["agent-vm", "run", "probe"],
             vec!["agent-vm", "--", "probe"],
         ] {
-            let Dispatch::Launch { user_tools, .. } =
+            let Dispatch::Launch { set_scopes, .. } =
                 parse_from(argv_of(&tokens), crate::config::load(&paths())).unwrap()
             else {
                 panic!("expected a launch: {tokens:?}")
             };
-            assert_eq!(user_tools, expected, "{tokens:?}");
+            assert_eq!(set_scopes.egress, expected.egress, "{tokens:?}");
+            assert_eq!(set_scopes.mounts, expected.mounts, "{tokens:?}");
         }
-        // No user file at all: `None`, which is what makes a CLI reference answer
-        // "no user config file was found".
-        std::fs::write(&file, "[[tools]]\nname = \"x\"\ncommand = \"x\"\n").unwrap();
-        let Dispatch::Launch { user_tools, .. } =
-            parse_from(["agent-vm", "shell"], crate::config::load(&paths())).unwrap()
-        else {
-            panic!("launch")
-        };
-        assert!(user_tools.is_some(), "a tools-only file still supplies one");
     }
 
     #[test]
@@ -3010,7 +3000,7 @@ mod tests {
             .expect("long help renders");
         let help = String::from_utf8(buffer).unwrap();
         for needle in [
-            "a full user [[tools]] may also declare its own mounts",
+            "a full [[tools]] may also declare its own mounts",
             "then the launched tool's own list together with the lists of",
             "every tool it transitively references (one facet, folded in file order)",
             "inherits every same-file tool's mounts",

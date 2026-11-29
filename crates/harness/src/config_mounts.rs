@@ -83,7 +83,7 @@ ro-set = ["~/cm/ro:/cm/ro:ro"]
 rw-set = ["~/cm/rw:/cm/rw:rw"]
 fork-set = ["~/cm/fork:/cm/fork:fork"]
 "#;
-const SETS_DEFAULT: &str = "mounts = [\"all-set\"]\n";
+const SETS_DEFAULT: &str = "mounts = [\"set:all-set\"]\n";
 /// The three leaves, in the order the default config declares them.
 const DEFAULTS_CONFIG: &str =
     "mounts = [\"~/cm/ro:/cm/ro:ro\", \"~/cm/rw:/cm/rw:rw\", \"~/cm/fork:/cm/fork:fork\"]\n";
@@ -189,7 +189,7 @@ fn tools_default_fork() -> String {
 
 fn tools_nested_set() -> String {
     format!(
-        "[mount_sets]\nouter = [\"inner\"]\ninner = [\"~/.pi:fork\"]\n{}{}{}",
+        "[mount_sets]\nouter = [\"set:inner\"]\ninner = [\"~/.pi:fork\"]\n{}{}{}",
         tool("pi", "[\"claude\", \"codex\"]", Some("[\"outer\"]")),
         tool("claude", "[]", None),
         tool("codex", "[]", None)
@@ -1653,7 +1653,7 @@ impl Driver {
             &[
                 "--no-config-mounts".to_owned(),
                 "--mount".to_owned(),
-                "all-set".to_owned(),
+                "set:all-set".to_owned(),
             ],
         )?;
         receipt.record(
@@ -1965,7 +1965,7 @@ impl Driver {
             &[
                 "--no-config-mounts".to_owned(),
                 "--mount".to_owned(),
-                "agent".to_owned(),
+                "set:agent".to_owned(),
             ],
         )?;
         receipt.record(

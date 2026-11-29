@@ -711,21 +711,78 @@ fn fork_root_context(verb: &str, declaration: Declaration<'_>, source: &Path) ->
 // (see `harness egress-mutations`); `path_spelling` is the one documented
 // exception, just below.
 verus! {
-/// Which path spellings a grammar accepts, in either path field.
+/// Which path spellings one grammar accepts in the **host** field.
 ///
 /// `--mount` gets `Disabled`: the shell already expanded `~`, so a quoted `~/x`
-/// is a relative path and must stay "must be absolute" (ADR-0046 pins that).
-/// User-config `mounts` gets `Enabled`, which is the only place `~/` means HOME.
+/// is a relative path and must stay "must be absolute" (ADR-0046 pins that), and
+/// argv has no project root to expand `./` against. A config file gets
+/// `HomeAndProject`, because a `mounts` entry may name `~/` (ADR-0046) and, since
+/// #738, a project-relative path (ADR-0080). `Home` is the same grammar without
+/// the project root: a `~/`-only caller with no captured checkout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
-pub enum HomeExpansion { Disabled, Enabled }
+pub enum ConfigExpansion { Disabled, Home, HomeAndProject }
+
+/// Which path spellings the **guest** field accepts.
+///
+/// A separate enum with no project arm, because a guest is never expanded against
+/// the project directory (G6/G12): `HOST:./g` names a guest the grammar refuses,
+/// and no caller can hand this type a value that would project-expand it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum GuestExpansion { Disabled, Home }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
-pub enum PathSpelling { Literal, ExpandHome, Refused }
+pub enum PathSpelling { Literal, ExpandHome, ExpandProject, Refused }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum GuestSpelling { Literal, ExpandHome, Refused }
 
 pub open spec fn starts_slash(b: Seq<u8>) -> bool { b.len() >= 1 && b[0] == 0x2fu8 }
 pub open spec fn starts_dot(b: Seq<u8>) -> bool { b.len() >= 1 && b[0] == 0x2eu8 }
 pub open spec fn starts_tilde_slash(b: Seq<u8>) -> bool {
     b.len() >= 2 && b[0] == 0x7eu8 && b[1] == 0x2fu8 }
+pub open spec fn contains_slash(b: Seq<u8>) -> bool {
+    exists|i: int| 0 <= i < b.len() && b[i] == 0x2fu8 }
+
+/// The project-relative spellings a config host may use (G1): non-empty, not led
+/// by `/`, `~` or `$`, and either `.`-led or containing `/`.
+///
+/// A bare word is excluded on purpose. `mounts = ["agent"]` could otherwise be
+/// either a set reference or `<ProjectDir>/agent`, and silently choosing one drops
+/// a mount or mounts a directory the user never named. `$` is excluded because a
+/// `$HOME/x` entry is a shell mistake, and expanding it would mean guessing an
+/// environment (G14).
+pub open spec fn relative_spelling(b: Seq<u8>) -> bool {
+    b.len() >= 1 && b[0] != 0x2fu8 && b[0] != 0x7eu8 && b[0] != 0x24u8
+        && (b[0] == 0x2eu8 || contains_slash(b))
+}
+
+/// [`relative_spelling`], executable: the decision the selector also asks.
+pub(crate) fn relative_spelling_bytes(bytes: &[u8]) -> (r: bool)
+    ensures r == relative_spelling(bytes@),
+{
+    if bytes.is_empty() { return false; }
+    if bytes[0] == 0x2f || bytes[0] == 0x7e || bytes[0] == 0x24 { return false; }
+    bytes[0] == 0x2e || contains_slash_bytes(bytes)
+}
+
+fn contains_slash_bytes(bytes: &[u8]) -> (r: bool)
+    ensures r == contains_slash(bytes@),
+{
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            forall|j: int| 0 <= j < i ==> bytes@[j] != 0x2fu8,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == 0x2f {
+            proof { assert(contains_slash(bytes@)); }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 // The exception to the shape rule above: this body is deliberately spelled the
 // way `starts_slash` is, so the proof is a case split rather than a lemma about a
@@ -734,29 +791,64 @@ pub open spec fn starts_tilde_slash(b: Seq<u8>) -> bool {
 // anchors on the home-expansion arm's own byte tests rather than on a single
 // expression the `ensures` also spells.
 #[allow(clippy::len_zero)]
-pub fn path_spelling(bytes: &[u8], home: HomeExpansion) -> (d: PathSpelling)
+pub fn path_spelling(bytes: &[u8], e: ConfigExpansion) -> (d: PathSpelling)
     ensures
         (d == PathSpelling::Literal) == starts_slash(bytes@),
-        (d == PathSpelling::ExpandHome) == (home == HomeExpansion::Enabled && starts_tilde_slash(bytes@)),
-        home == HomeExpansion::Disabled ==> d != PathSpelling::ExpandHome,
+        (d == PathSpelling::ExpandHome) == (e != ConfigExpansion::Disabled && starts_tilde_slash(bytes@)),
+        (d == PathSpelling::ExpandProject) == (e == ConfigExpansion::HomeAndProject && relative_spelling(bytes@)),
+        // G12, host half: an absolute or `~/` host is never project-expanded,
+        // whatever else is true of it.
+        (starts_slash(bytes@) || starts_tilde_slash(bytes@)) ==> d != PathSpelling::ExpandProject,
 {
     if bytes.len() >= 1 && bytes[0] == 0x2f { PathSpelling::Literal }
-    else if home == HomeExpansion::Enabled && bytes.len() >= 2 && bytes[0] == 0x7e && bytes[1] == 0x2f { PathSpelling::ExpandHome }
+    else if e != ConfigExpansion::Disabled && bytes.len() >= 2 && bytes[0] == 0x7e && bytes[1] == 0x2f { PathSpelling::ExpandHome }
+    else if e == ConfigExpansion::HomeAndProject && bytes.len() >= 1
+        && bytes[0] != 0x7e && bytes[0] != 0x24
+        && (bytes[0] == 0x2e || contains_slash_bytes(bytes)) { PathSpelling::ExpandProject }
     else { PathSpelling::Refused }
 }
 
-/// The sole rule that disambiguates `HOST:GUEST` from `HOST:MODE`: a guest is a
-/// path spelling the grammar accepts, or a `.`-relative path kept a guest so it is
-/// refused as "must be absolute" rather than as an unknown mode. `~/` is a guest
-/// only where `~/` expands (#530), so argv keeps reading `/a:~/b` as a mode.
-#[allow(clippy::len_zero)]
-pub fn segment_is_guest_path(bytes: &[u8], home: HomeExpansion) -> (g: bool)
-    ensures
-        g == (starts_dot(bytes@) || starts_slash(bytes@)
-              || (home == HomeExpansion::Enabled && starts_tilde_slash(bytes@))),
-        (home == HomeExpansion::Disabled && starts_tilde_slash(bytes@)) ==> !g,
+/// The guest half of the grammar the host was parsed with (G12).
+///
+/// `HomeAndProject` collapses to `Home`: there is no project arm, so a guest can
+/// never be expanded against the checkout by construction, not by a call site's
+/// discipline.
+pub fn guest_expansion(e: ConfigExpansion) -> (g: GuestExpansion)
+    ensures (g == GuestExpansion::Home) == (e != ConfigExpansion::Disabled),
 {
-    (bytes.len() >= 1 && bytes[0] == 0x2e) || path_spelling(bytes, home) != PathSpelling::Refused
+    match e {
+        ConfigExpansion::Disabled => GuestExpansion::Disabled,
+        ConfigExpansion::Home | ConfigExpansion::HomeAndProject => GuestExpansion::Home,
+    }
+}
+
+/// Which spellings the **guest** field accepts: `/...` literal, `~/...` where the
+/// grammar expands `~`, and nothing else. A relative guest is kept as written by
+/// the caller and then refused as "must be absolute" (G12, guest half).
+#[allow(clippy::len_zero)]
+pub fn guest_spelling(bytes: &[u8], g: GuestExpansion) -> (d: GuestSpelling)
+    ensures
+        (d == GuestSpelling::Literal) == starts_slash(bytes@),
+        (d == GuestSpelling::ExpandHome) == (g == GuestExpansion::Home && starts_tilde_slash(bytes@)),
+        relative_spelling(bytes@) ==> d == GuestSpelling::Refused,
+{
+    if bytes.len() >= 1 && bytes[0] == 0x2f { GuestSpelling::Literal }
+    else if g == GuestExpansion::Home && bytes.len() >= 2 && bytes[0] == 0x7e && bytes[1] == 0x2f { GuestSpelling::ExpandHome }
+    else { GuestSpelling::Refused }
+}
+
+/// The sole rule that disambiguates `HOST:GUEST` from `HOST:MODE`: a guest is a
+/// path spelling the guest grammar accepts, or a `.`-relative path kept a guest so
+/// it is refused as "must be absolute" rather than as an unknown mode. `~/` is a
+/// guest only where `~/` expands (#530), so argv keeps reading `/a:~/b` as a mode.
+#[allow(clippy::len_zero)]
+pub fn segment_is_guest_path(bytes: &[u8], g: GuestExpansion) -> (r: bool)
+    ensures
+        r == (starts_dot(bytes@) || starts_slash(bytes@)
+              || (g == GuestExpansion::Home && starts_tilde_slash(bytes@))),
+        (g == GuestExpansion::Disabled && starts_tilde_slash(bytes@)) ==> !r,
+{
+    (bytes.len() >= 1 && bytes[0] == 0x2e) || guest_spelling(bytes, g) != GuestSpelling::Refused
 }
 
 /// The six facts [`same_declaration`] measures. Named fields rather than six
@@ -812,34 +904,61 @@ fn expand_home(home: &str, field: &str) -> String {
     format!("{home}{}", &field[1..])
 }
 
+/// `<ProjectDir>/rest`: the project-relative spelling, kept **lexical**.
+///
+/// Only a leading `./` is dropped, because that is the spelling of "the project
+/// itself". `../x` keeps its `..` (G12): normalizing it here would make the
+/// declared path differ from the path the user wrote, and `prepare` is what
+/// measures and normalizes a real source. Nothing else is rewritten, so a
+/// spelling that escapes the checkout still names the directory it names.
+fn expand_project(root: &str, field: &str) -> String {
+    let rest = field.strip_prefix("./").unwrap_or(field);
+    format!("{root}/{rest}")
+}
+
 /// Which host spellings one caller's grammar accepts.
 ///
-/// Three states, not a bool: `--mount` is absolute-only, user-config `mounts`
-/// also accepts `~/`, and a `~/` entry is only decidable once `$HOME` is known
-/// (`None` = the host has no usable home, which is a rejection, not a silent
-/// relative path).
+/// `--mount` is absolute-only (the shell already expanded `~`, and argv has no
+/// project root). A config file may also write `~/`, which is only decidable once
+/// `$HOME` is known, and — since #738 — a project-relative path, which is only
+/// decidable once the captured `ProjectDir` is known. `None` for either base means
+/// the spelling that needs it is a rejection, never a silent relative path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HostSyntax<'a> {
     /// `--mount`: absolute host paths only (the shell already expanded `~`).
     AbsoluteOnly,
-    /// Verified user config: absolute, or `~/` + `home`. [`crate::config_mounts`]
-    /// is the only caller; `None` means the host has no UTF-8 home, so only a
-    /// `~/` entry is refused.
-    AbsoluteOrHome { home: Option<&'a str> },
+    /// A verified config file: absolute, `~/` + `home`, or `./`/relative against
+    /// the captured `project`. [`crate::config_mounts`] is the only caller.
+    Config {
+        home: Option<&'a str>,
+        project: Option<&'a str>,
+    },
 }
 
 impl HostSyntax<'_> {
-    fn expansion(&self) -> HomeExpansion {
+    fn expansion(&self) -> ConfigExpansion {
         match self {
-            Self::AbsoluteOnly => HomeExpansion::Disabled,
-            Self::AbsoluteOrHome { .. } => HomeExpansion::Enabled,
+            Self::AbsoluteOnly => ConfigExpansion::Disabled,
+            Self::Config { .. } => ConfigExpansion::HomeAndProject,
         }
+    }
+
+    /// The guest grammar of this host grammar: a projection with no project arm.
+    fn guest_expansion(&self) -> GuestExpansion {
+        guest_expansion(self.expansion())
     }
 
     fn home(&self) -> Option<&str> {
         match self {
             Self::AbsoluteOnly => None,
-            Self::AbsoluteOrHome { home } => *home,
+            Self::Config { home, .. } => *home,
+        }
+    }
+
+    fn project(&self) -> Option<&str> {
+        match self {
+            Self::AbsoluteOnly => None,
+            Self::Config { project, .. } => *project,
         }
     }
 }
@@ -856,6 +975,9 @@ pub(crate) enum MountSpecErrorKind {
     EmptyHost,
     HostNotAccepted,
     HomeUnavailable,
+    /// A `./` or relative host needs the captured project directory, and this
+    /// grammar had none (an argv entry, or a load with no project tier).
+    ProjectUnavailable,
     GuestNotAbsolute,
     GuestUnmountable,
     EmptySegment,
@@ -904,10 +1026,13 @@ impl fmt::Display for MountSpecErrorKind {
                 f.write_str("mount declaration must be HOST[:GUEST][:MODE]... (non-empty)")
             }
             Self::HostNotAccepted => f.write_str(
-                "host path must be absolute or start with ~/ (environment variables and other \
-                 relative paths are not expanded)",
+                "host path must be absolute, start with ~/, or be a project-relative path that \
+                 starts with . or contains / (environment variables are not expanded)",
             ),
             Self::HomeUnavailable => f.write_str("a ~/ host or guest path needs a UTF-8 $HOME"),
+            Self::ProjectUnavailable => f.write_str(
+                "a ./ or relative host path needs the project directory as a UTF-8 path",
+            ),
             Self::GuestNotAbsolute => f.write_str("guest path must be absolute"),
             Self::GuestUnmountable => f.write_str(
                 "guest path contains control characters that can't be carried into the guest",
@@ -982,6 +1107,18 @@ pub(crate) fn parse_mount_spec(
                 ));
             }
         },
+        PathSpelling::ExpandProject => match syntax.project() {
+            Some(project) => expand_project(project, &host_s),
+            None => {
+                return Err(MountSpecError::new(
+                    MountSpecErrorKind::ProjectUnavailable,
+                    anyhow::anyhow!(
+                        "--mount host path {host_s:?} is project-relative and this grammar has no \
+                         project directory"
+                    ),
+                ));
+            }
+        },
         PathSpelling::Refused => {
             return Err(MountSpecError::new(
                 MountSpecErrorKind::HostNotAccepted,
@@ -992,19 +1129,21 @@ pub(crate) fn parse_mount_spec(
 
     // Optional GUEST: only the first tail segment, and only if it looks like a
     // path under this grammar. Otherwise GUEST mirrors HOST (today's default).
-    // The guest then goes through the same spelling decision as the host, so
-    // everything downstream sees an absolute path, exactly as if it were typed.
-    let expansion = syntax.expansion();
+    // The guest then goes through the guest grammar's own spelling decision — a
+    // type with no project arm, so no guest is ever expanded against the
+    // checkout (G6/G12) — so everything downstream sees an absolute path, exactly
+    // as if it were typed.
+    let guest_grammar = syntax.guest_expansion();
     let explicit_guest = tail
         .first()
-        .is_some_and(|s| segment_is_guest_path(s.as_bytes(), expansion));
+        .is_some_and(|s| segment_is_guest_path(s.as_bytes(), guest_grammar));
     let guest_s = if explicit_guest {
         let seg = tail.remove(0);
-        match path_spelling(seg.as_bytes(), expansion) {
+        match guest_spelling(seg.as_bytes(), guest_grammar) {
             // `Refused` here is only a `.`-relative guest: kept as written so the
             // absolute check below refuses it with today's bytes.
-            PathSpelling::Literal | PathSpelling::Refused => seg.to_string(),
-            PathSpelling::ExpandHome => match syntax.home() {
+            GuestSpelling::Literal | GuestSpelling::Refused => seg.to_string(),
+            GuestSpelling::ExpandHome => match syntax.home() {
                 Some(home) => expand_home(home, seg),
                 None => {
                     return Err(MountSpecError::new(
@@ -1076,7 +1215,7 @@ pub(crate) fn parse_mount_spec(
             // classifier, as "would config expand this?".
             let tilde_guest = position == 0
                 && !explicit_guest
-                && path_spelling(kw.as_bytes(), HomeExpansion::Enabled) == PathSpelling::ExpandHome;
+                && path_spelling(kw.as_bytes(), ConfigExpansion::Home) == PathSpelling::ExpandHome;
             let hint = if tilde_guest {
                 "; the shell does not expand ~ after ':', so write the guest path absolute"
             } else {
@@ -1114,13 +1253,14 @@ pub(crate) fn parse_mount_spec(
     // *trimmed*, exactly as GUEST above was, so the two cannot disagree about
     // where the modes start.
     let second = entry.split(':').nth(1).unwrap_or_default().trim();
-    for suffix in entry
-        .split(':')
-        .skip(if segment_is_guest_path(second.as_bytes(), expansion) {
-            2
-        } else {
-            1
-        })
+    for suffix in
+        entry
+            .split(':')
+            .skip(if segment_is_guest_path(second.as_bytes(), guest_grammar) {
+                2
+            } else {
+                1
+            })
     {
         let suffix = suffix.trim();
         if let Some(value) = suffix.strip_prefix("exclude=") {
@@ -1184,25 +1324,46 @@ pub(crate) fn parse_mount_spec(
 /// Field position mirrors [`parse_mount_spec`]: the host is segment 0, and the
 /// guest is segment 1 iff it is a guest path under this grammar.
 pub(crate) fn expanded_entry(entry: &str, syntax: HostSyntax<'_>) -> Option<String> {
-    let home = syntax.home()?;
     let expansion = syntax.expansion();
+    let guest_grammar = syntax.guest_expansion();
     let mut expanded = false;
     let fields: Vec<String> = entry
         .split(':')
         .enumerate()
         .map(|(index, raw)| {
             let field = raw.trim_start();
-            let path = index == 0
-                || (index == 1 && segment_is_guest_path(field.trim_end().as_bytes(), expansion));
-            if path && path_spelling(field.as_bytes(), expansion) == PathSpelling::ExpandHome {
-                expanded = true;
-                format!(
-                    "{}{}",
-                    &raw[..raw.len() - field.len()],
-                    expand_home(home, field)
-                )
+            let prefix = &raw[..raw.len() - field.len()];
+            let spelled = if index == 0 {
+                path_spelling(field.as_bytes(), expansion)
+            } else if index == 1
+                && segment_is_guest_path(field.trim_end().as_bytes(), guest_grammar)
+            {
+                // The guest has its own grammar: a `./` guest is a refusal, never a
+                // project expansion, so this arm asks `guest_spelling`.
+                match guest_spelling(field.as_bytes(), guest_grammar) {
+                    GuestSpelling::Literal => PathSpelling::Literal,
+                    GuestSpelling::ExpandHome => PathSpelling::ExpandHome,
+                    GuestSpelling::Refused => PathSpelling::Refused,
+                }
             } else {
-                raw.to_string()
+                PathSpelling::Refused
+            };
+            match spelled {
+                PathSpelling::ExpandHome => match syntax.home() {
+                    Some(home) => {
+                        expanded = true;
+                        format!("{prefix}{}", expand_home(home, field))
+                    }
+                    None => raw.to_string(),
+                },
+                PathSpelling::ExpandProject => match syntax.project() {
+                    Some(project) => {
+                        expanded = true;
+                        format!("{prefix}{}", expand_project(project, field))
+                    }
+                    None => raw.to_string(),
+                },
+                PathSpelling::Literal | PathSpelling::Refused => raw.to_string(),
             }
         })
         .collect();
@@ -3017,11 +3178,23 @@ mod tests {
     /// the table carries the spellings either field can be given.
     #[test]
     fn path_spelling_matches_the_oracle_table() {
-        fn oracle(home: HomeExpansion, text: &str) -> PathSpelling {
-            match (home, text.starts_with('/'), text.starts_with("~/")) {
-                (_, true, _) => PathSpelling::Literal,
-                (HomeExpansion::Enabled, false, true) => PathSpelling::ExpandHome,
-                _ => PathSpelling::Refused,
+        fn relative(text: &str) -> bool {
+            let bytes = text.as_bytes();
+            !bytes.is_empty()
+                && bytes[0] != b'/'
+                && bytes[0] != b'~'
+                && bytes[0] != b'$'
+                && (bytes[0] == b'.' || bytes.contains(&b'/'))
+        }
+        fn oracle(expansion: ConfigExpansion, text: &str) -> PathSpelling {
+            if text.starts_with('/') {
+                PathSpelling::Literal
+            } else if expansion != ConfigExpansion::Disabled && text.starts_with("~/") {
+                PathSpelling::ExpandHome
+            } else if expansion == ConfigExpansion::HomeAndProject && relative(text) {
+                PathSpelling::ExpandProject
+            } else {
+                PathSpelling::Refused
             }
         }
         const TEXTS: &[&str] = &[
@@ -3034,23 +3207,43 @@ mod tests {
             "~/",
             "~/x",
             "~x",
+            "~a",
+            "~a/b",
             "x",
             "./x",
-            "foo/bar",
-            "~//x",
-            "/~/x",
+            "./a",
             ".",
             "..",
+            "../a",
+            ".hidden",
+            "a/b",
+            "foo/bar",
+            "$H/x",
+            "$HOME",
+            "~//x",
+            "/~/x",
             "ro",
             "exclude=x",
             "~user/x",
         ];
-        for home in [HomeExpansion::Disabled, HomeExpansion::Enabled] {
+        for expansion in [
+            ConfigExpansion::Disabled,
+            ConfigExpansion::Home,
+            ConfigExpansion::HomeAndProject,
+        ] {
             for text in TEXTS {
                 assert_eq!(
-                    path_spelling(text.as_bytes(), home),
-                    oracle(home, text),
-                    "for {home:?} {text:?}"
+                    path_spelling(text.as_bytes(), expansion),
+                    oracle(expansion, text),
+                    "for {expansion:?} {text:?}"
+                );
+            }
+            // G12, host half: an absolute or `~/` host is never project-expanded.
+            for text in ["/x", "~/x", "~/", "/ "] {
+                assert_ne!(
+                    path_spelling(text.as_bytes(), expansion),
+                    PathSpelling::ExpandProject,
+                    "{text:?} under {expansion:?}"
                 );
             }
         }
@@ -3063,10 +3256,10 @@ mod tests {
     /// switch a mount's destination for a mode.
     #[test]
     fn segment_is_guest_path_matches_the_oracle_table() {
-        fn oracle(home: HomeExpansion, text: &str) -> bool {
+        fn oracle(grammar: GuestExpansion, text: &str) -> bool {
             text.starts_with('.')
                 || text.starts_with('/')
-                || (home == HomeExpansion::Enabled && text.starts_with("~/"))
+                || (grammar == GuestExpansion::Home && text.starts_with("~/"))
         }
         const TEXTS: &[&str] = &[
             "/x",
@@ -3090,25 +3283,130 @@ mod tests {
             "x",
             "$HOME/x",
         ];
-        for home in [HomeExpansion::Disabled, HomeExpansion::Enabled] {
+        for grammar in [GuestExpansion::Disabled, GuestExpansion::Home] {
             for text in TEXTS {
                 assert_eq!(
-                    segment_is_guest_path(text.as_bytes(), home),
-                    oracle(home, text),
-                    "for {home:?} {text:?}"
+                    segment_is_guest_path(text.as_bytes(), grammar),
+                    oracle(grammar, text),
+                    "for {grammar:?} {text:?}"
                 );
             }
         }
         // A mode keyword must never be read as a guest under either grammar, or
         // `HOST:ro` would become a guest path named `ro`.
         for keyword in ["ro", "rw", "fork", "follow-links", "exclude=REL"] {
-            for home in [HomeExpansion::Disabled, HomeExpansion::Enabled] {
+            for grammar in [GuestExpansion::Disabled, GuestExpansion::Home] {
                 assert!(
-                    !segment_is_guest_path(keyword.as_bytes(), home),
-                    "{keyword:?} is a mode keyword for {home:?}"
+                    !segment_is_guest_path(keyword.as_bytes(), grammar),
+                    "{keyword:?} is a mode keyword for {grammar:?}"
                 );
             }
         }
+    }
+
+    /// The guest spelling table (#738, G12): `/...` literal, `~/...` where the
+    /// guest grammar expands `~`, everything else refused — with no project arm,
+    /// so a `./g` guest can only ever be refused as "must be absolute".
+    #[test]
+    fn guest_spelling_matches_the_oracle_table() {
+        fn oracle(grammar: GuestExpansion, text: &str) -> GuestSpelling {
+            if text.starts_with('/') {
+                GuestSpelling::Literal
+            } else if grammar == GuestExpansion::Home && text.starts_with("~/") {
+                GuestSpelling::ExpandHome
+            } else {
+                GuestSpelling::Refused
+            }
+        }
+        const TEXTS: &[&str] = &[
+            "", "/", "/g", "~/g", "~/", "~g", "./g", "../g", "g/h", "g", "$HOME/g", "ro",
+        ];
+        for grammar in [GuestExpansion::Disabled, GuestExpansion::Home] {
+            for text in TEXTS {
+                assert_eq!(
+                    guest_spelling(text.as_bytes(), grammar),
+                    oracle(grammar, text),
+                    "for {grammar:?} {text:?}"
+                );
+            }
+        }
+    }
+
+    /// #738: a `.`-led or slash-bearing config host expands against the captured
+    /// project directory, and the guest half of the same grammar still refuses it.
+    /// Preservation test: green before P1 too, because a `.`-relative guest was
+    /// already kept as written and refused as "must be absolute". Its proof is the
+    /// `dot-guest-project-expanded` mutation.
+    #[test]
+    fn a_dot_guest_is_never_project_expanded() {
+        let config = HostSyntax::Config {
+            home: Some("/home"),
+            project: Some("/checkout"),
+        };
+        // The host expands; the mirrored guest is the expanded host, so it stays a
+        // path the guest grammar accepts.
+        let mount = parse_mount_spec("./data", config).expect("a relative host expands");
+        assert_eq!(mount.source_spelling, "/checkout/data");
+        assert_eq!(&mount.host, &PathBuf::from("/checkout/data"));
+        assert_eq!(&mount.guest, &PathBuf::from("/checkout/data"));
+        // An explicit `.`-relative guest is never project-expanded: it is kept as
+        // written and refused by the absolute check.
+        let error = parse_mount_spec("/h:./g", config).expect_err("a dot guest is relative");
+        assert_eq!(error.kind(), MountSpecErrorKind::GuestNotAbsolute);
+        // And the project root is not consulted for it, so even a project-free
+        // grammar refuses the same way.
+        let error = parse_mount_spec(
+            "/h:./g",
+            HostSyntax::Config {
+                home: Some("/home"),
+                project: None,
+            },
+        )
+        .expect_err("a dot guest is relative");
+        assert_eq!(error.kind(), MountSpecErrorKind::GuestNotAbsolute);
+    }
+
+    /// #738: the host expansion table for the project grammar, including the
+    /// lexical `..` that is deliberately not normalized (G12).
+    #[test]
+    fn project_relative_hosts_expand_lexically() {
+        let config = HostSyntax::Config {
+            home: Some("/home/u"),
+            project: Some("/checkout"),
+        };
+        for (entry, host) in [
+            ("./data:/d:ro", "/checkout/data"),
+            ("./x", "/checkout/x"),
+            (".hidden:/g", "/checkout/.hidden"),
+            ("a/b:/g", "/checkout/a/b"),
+            ("../x:/g", "/checkout/../x"),
+            ("~/x:/g", "/home/u/x"),
+            ("/x:/g", "/x"),
+        ] {
+            let mount = parse_mount_spec(entry, config).expect("a config host spelling");
+            assert_eq!(&mount.host, &PathBuf::from(host), "for {entry:?}");
+        }
+        // No captured project: a relative host is a refusal, not a silent path.
+        let error = parse_mount_spec(
+            "./data",
+            HostSyntax::Config {
+                home: None,
+                project: None,
+            },
+        )
+        .expect_err("a relative host needs the project directory");
+        assert_eq!(error.kind(), MountSpecErrorKind::ProjectUnavailable);
+        // `$`-leading spellings stay refused, and the config sentence names the two
+        // remedies (G14).
+        let error = parse_mount_spec("$HOME/x:/g", config).expect_err("no environment guessing");
+        assert_eq!(error.kind(), MountSpecErrorKind::HostNotAccepted);
+        assert!(
+            error
+                .kind()
+                .to_string()
+                .contains("start with ~/, or be a project-relative path"),
+            "{error:?}"
+        );
     }
 
     /// The expansion a refusal after expansion shows (D1): the whole entry with
@@ -3118,7 +3416,10 @@ mod tests {
     /// refusal of an untouched entry byte-identical to today (D3/R8a).
     #[test]
     fn expanded_entry_substitutes_only_expanded_fields() {
-        let config = HostSyntax::AbsoluteOrHome { home: Some("/h") };
+        let config = HostSyntax::Config {
+            home: Some("/h"),
+            project: None,
+        };
         for (entry, expected) in [
             ("~/a:~/x:ro", Some("/h/a:/h/x:ro")),
             ("/a:~/x", Some("/a:/h/x")),
@@ -3139,13 +3440,19 @@ mod tests {
         // with no usable home: there is nothing to show beside the entry.
         assert_eq!(expanded_entry("~/a:~/x", HostSyntax::AbsoluteOnly), None);
         assert_eq!(
-            expanded_entry("~/a:~/x", HostSyntax::AbsoluteOrHome { home: None }),
+            expanded_entry(
+                "~/a:~/x",
+                HostSyntax::Config {
+                    home: None,
+                    project: None
+                }
+            ),
             None
         );
     }
 
     /// `--mount` is absolute-only, so the `~/` expansion cannot be reached from
-    /// argv at all — in either field: replacing the `home == HomeExpansion::Enabled`
+    /// argv at all — in either field: replacing the `e != ConfigExpansion::Disabled`
     /// guard with a bare length check would turn a quoted `~/x` into an expansion
     /// instead of the "must be absolute" the shell contract promises, and passing
     /// the wrong grammar would turn argv's `/x:~/y` into a guest.
@@ -3163,8 +3470,9 @@ mod tests {
         // The same text on the config route expands, and only there.
         let mount = parse_mount_spec(
             "~/x",
-            HostSyntax::AbsoluteOrHome {
+            HostSyntax::Config {
                 home: Some("/home/u"),
+                project: None,
             },
         )
         .expect("the config syntax expands `~/`");
@@ -3176,8 +3484,9 @@ mod tests {
         assert_eq!(error.kind(), MountSpecErrorKind::UnknownMode("~/y".into()));
         let mount = parse_mount_spec(
             "/x:~/y",
-            HostSyntax::AbsoluteOrHome {
+            HostSyntax::Config {
                 home: Some("/home/u"),
+                project: None,
             },
         )
         .expect("the config syntax expands a `~/` guest");
@@ -3192,18 +3501,31 @@ mod tests {
     fn a_tilde_host_without_a_usable_home_is_refused() {
         // No usable HOME is its own kind — the config route tells the user the
         // entry needs a UTF-8 `$HOME` rather than blaming the path.
-        let error = parse_mount_spec("~/x", HostSyntax::AbsoluteOrHome { home: None })
-            .expect_err("a `~/` host cannot be expanded without a home");
+        let error = parse_mount_spec(
+            "~/x",
+            HostSyntax::Config {
+                home: None,
+                project: None,
+            },
+        )
+        .expect_err("a `~/` host cannot be expanded without a home");
         assert_eq!(error.kind(), MountSpecErrorKind::HomeUnavailable);
         // A *relative* home is a caller bug, not a user error: it must not produce
         // a relative host, so it falls back to the absolute-host rejection.
-        let error = parse_mount_spec("~/x", HostSyntax::AbsoluteOrHome { home: Some("rel") })
-            .expect_err("a relative home cannot make a relative host absolute");
+        let error = parse_mount_spec(
+            "~/x",
+            HostSyntax::Config {
+                home: Some("rel"),
+                project: None,
+            },
+        )
+        .expect_err("a relative home cannot make a relative host absolute");
         assert_eq!(error.kind(), MountSpecErrorKind::HostNotAccepted);
         let mount = parse_mount_spec(
             "~/x",
-            HostSyntax::AbsoluteOrHome {
+            HostSyntax::Config {
                 home: Some("/home/u"),
+                project: None,
             },
         )
         .expect("a usable home expands");
@@ -3211,18 +3533,36 @@ mod tests {
 
         // The guest field: refused with the same kind, so the config route can
         // print one sentence covering both fields.
-        let error = parse_mount_spec("/x:~/y", HostSyntax::AbsoluteOrHome { home: None })
-            .expect_err("a `~/` guest cannot be expanded without a home");
+        let error = parse_mount_spec(
+            "/x:~/y",
+            HostSyntax::Config {
+                home: None,
+                project: None,
+            },
+        )
+        .expect_err("a `~/` guest cannot be expanded without a home");
         assert_eq!(error.kind(), MountSpecErrorKind::HomeUnavailable);
         // A relative home cannot make a relative *guest* absolute either: the
         // expanded guest stays relative, so the absolute-guest check refuses it.
-        let error = parse_mount_spec("/x:~/y", HostSyntax::AbsoluteOrHome { home: Some("rel") })
-            .expect_err("a relative home cannot make a relative guest absolute");
+        let error = parse_mount_spec(
+            "/x:~/y",
+            HostSyntax::Config {
+                home: Some("rel"),
+                project: None,
+            },
+        )
+        .expect_err("a relative home cannot make a relative guest absolute");
         assert_eq!(error.kind(), MountSpecErrorKind::GuestNotAbsolute);
         // The host decision comes first, so an entry whose *host* needs the home
         // reports the host's refusal rather than the guest's.
-        let error = parse_mount_spec("~/x:~/y", HostSyntax::AbsoluteOrHome { home: None })
-            .expect_err("the host field is decided first");
+        let error = parse_mount_spec(
+            "~/x:~/y",
+            HostSyntax::Config {
+                home: None,
+                project: None,
+            },
+        )
+        .expect_err("the host field is decided first");
         assert_eq!(error.kind(), MountSpecErrorKind::HomeUnavailable);
     }
 
@@ -3236,8 +3576,9 @@ mod tests {
         const TRAILING: &str = "/h/";
         let mount = parse_mount_spec(
             "/a:~/x",
-            HostSyntax::AbsoluteOrHome {
+            HostSyntax::Config {
                 home: Some(TRAILING),
+                project: None,
             },
         )
         .expect("a `~/` guest is accepted by the config syntax");
@@ -3254,8 +3595,9 @@ mod tests {
         // the host's expanded text — `//` included — is the guest.
         let mirror = parse_mount_spec(
             "~/a",
-            HostSyntax::AbsoluteOrHome {
+            HostSyntax::Config {
                 home: Some(TRAILING),
+                project: None,
             },
         )
         .expect("a `~/` host is accepted by the config syntax");
@@ -3276,7 +3618,7 @@ mod tests {
             let home = format!("/home/{}", home_tail.join("/"));
             let mount = parse_mount_spec(
                 &format!("~/{rest}"),
-                HostSyntax::AbsoluteOrHome { home: Some(&home) },
+                HostSyntax::Config { home: Some(&home), project: None },
             )
             .expect("a `~/` host is accepted by the config syntax");
             let expanded = format!("{home}/{rest}");
@@ -3288,7 +3630,7 @@ mod tests {
             // `<home>/x:~/<rest>` names, not a `/h//<rest>` surprise.
             let guest = parse_mount_spec(
                 &format!("/abs:~/{rest}"),
-                HostSyntax::AbsoluteOrHome { home: Some(&home) },
+                HostSyntax::Config { home: Some(&home), project: None },
             )
             .expect("a `~/` guest is accepted by the config syntax");
             prop_assert_eq!(&guest.host, &PathBuf::from("/abs"));
@@ -3341,7 +3683,7 @@ mod tests {
             let cli_text = format!("{home}/{rest}{cli_suffix}");
             let from_config = parse_mount_spec(
                 &config_text,
-                HostSyntax::AbsoluteOrHome { home: Some(&home) },
+                HostSyntax::Config { home: Some(&home), project: None },
             )
             .expect("the config syntax accepts it");
             let from_cli = parse_extra_mounts(std::slice::from_ref(&cli_text))
@@ -3389,8 +3731,14 @@ mod tests {
         for (config_text, cli_text) in
             [("~/..", "/home/u/.."), ("~/a:~/..", "/home/u/a:/home/u/..")]
         {
-            let from_config = parse_mount_spec(config_text, HostSyntax::AbsoluteOrHome { home })
-                .expect("the config syntax accepts it");
+            let from_config = parse_mount_spec(
+                config_text,
+                HostSyntax::Config {
+                    home,
+                    project: None,
+                },
+            )
+            .expect("the config syntax accepts it");
             let from_cli = parse_extra_mounts(&[cli_text.to_string()])
                 .expect("argv accepts the shell-expanded text");
             for (text, mount, origin) in [

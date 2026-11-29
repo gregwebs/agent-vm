@@ -32,7 +32,7 @@
 
 use super::{
     ConfigMountLeaf, EntrySite, MountSelector, MountSetName, MountValues, ResolvedMountList,
-    SelectorError, ToolMountLists, UserMountsError, parse_selector,
+    ToolMountLists, UserMountsError, parse_selector,
 };
 use crate::mount::{
     ClaimDecision, ClaimFacts, ExtraMount, HostSyntax, MountOrigin, MountRequest, claim_decision,
@@ -196,6 +196,12 @@ struct ChildTracker {
     /// One slot per declared set, stamped with the generation that last admitted
     /// it. Never cleared per list.
     seen: Vec<u32>,
+    /// One slot per **foreign** identity this file has admitted, stamped the same
+    /// way (#738 B4.4). A project list may name the same foreign set twice; the
+    /// closure is already unique, so the second visit is skipped *before* it is
+    /// traversed, and the map is bounded by the file's distinct references rather
+    /// than by the number of lists.
+    foreign: std::collections::HashMap<crate::set_scope::SetIdentity, u32>,
     generation: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     admissions: usize,
@@ -205,6 +211,7 @@ impl ChildTracker {
     fn new(sets: usize) -> Self {
         Self {
             seen: vec![0; sets],
+            foreign: std::collections::HashMap::new(),
             generation: 0,
             admissions: 0,
         }
@@ -219,6 +226,23 @@ impl ChildTracker {
         if self.generation == 0 {
             self.seen.fill(0);
             self.generation = 1;
+        }
+    }
+
+    /// Admit one foreign identity into the current list: `true` the first time it
+    /// appears, so a repeated foreign child is skipped before traversal.
+    fn admit_foreign(&mut self, child: &crate::set_scope::SetIdentity) -> bool {
+        self.admissions += 1;
+        match self.foreign.get_mut(child) {
+            Some(stamp) if *stamp == self.generation => false,
+            Some(stamp) => {
+                *stamp = self.generation;
+                true
+            }
+            None => {
+                self.foreign.insert(child.clone(), self.generation);
+                true
+            }
         }
     }
 
@@ -287,6 +311,11 @@ impl ListSite {
 /// a missing argument: its direct entries are bounded by the config file size and
 /// every closure it can reference was already admitted when that closure was
 /// compiled, so charging it again would double-count the same work.
+///
+/// #738 keeps that bound true once a defaults list may name a foreign set: each
+/// distinct foreign closure is traversed **once per list** (the child tracker's
+/// identity key), and its size was charged when its holder compiled it, so the
+/// exempt work never exceeds work the load has already admitted.
 enum Charge<'a> {
     /// The one historical exemption: the top-level defaults merge.
     Exempt,
@@ -308,8 +337,8 @@ struct SetDefinition {
 /// [`validate_references_and_cycles`] and [`compile_closures`] before this type
 /// exists: a definition's reference cannot call the interface because the closure
 /// it would return is what that walk is computing.
-#[derive(Clone, Debug)]
-struct SetNamespace {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MountSetTable {
     /// Name to definition, exact spelling, no folding.
     index: BTreeMap<MountSetName, SetId>,
     /// Per set, its unique leaves in first-seen order, as a shared list so a
@@ -327,13 +356,31 @@ struct SetSelection {
     list: ResolvedMountList,
 }
 
-impl SetNamespace {
+impl crate::set_scope::SetTable for MountSetTable {
+    type Closure = ResolvedMountList;
+
+    /// Whether this file declares `name`, without compiling or cloning anything.
+    fn declares(&self, name: &str) -> bool {
+        MountSetName::parse(name).is_ok_and(|name| self.index.contains_key(&name))
+    }
+
+    /// The already-compiled closure, as a shared handle: a lookup is one refcount
+    /// bump, never a payload copy and never a second validation pass.
+    fn closure(&self, name: &str) -> Option<ResolvedMountList> {
+        MountSetName::parse(name)
+            .ok()
+            .and_then(|name| self.requests_for_set(&name))
+            .map(|selected| selected.list)
+    }
+}
+
+impl MountSetTable {
     /// A namespace with no definitions.
     ///
-    /// What a project config or sourced file's tool lists are parsed against
-    /// until #738 gives those tiers their own `[mount_sets]`: a `--mount NAME`
-    /// can never select a name here, and a name inside such a list is refused.
-    fn empty() -> Self {
+    /// What a file that declares no `[mount_sets]` answers: a `set:NAME` inside
+    /// it is refused as unknown, and a `--mount set:NAME` cannot select a name
+    /// here.
+    pub(crate) fn empty() -> Self {
         Self {
             index: BTreeMap::new(),
             closures: Vec::new(),
@@ -354,6 +401,39 @@ impl SetNamespace {
             set,
             list: self.closures[set.0].clone(),
         })
+    }
+
+    /// The selection one `set:` reference names, or why it cannot be one.
+    ///
+    /// The one place a reference becomes a selection, shared by the set-entry
+    /// binder, the defaults binder and the tool-list binder, so the qualified
+    /// refusal (AC3) and the name rule cannot differ per list.
+    fn reference_selection(
+        &self,
+        reference: &crate::set_reference::SetReference,
+        site: EntrySite,
+        text: &str,
+        policy: super::ReferencePolicy,
+    ) -> Result<SetSelection, UserMountsError> {
+        if reference.is_qualified() && policy == super::ReferencePolicy::SameFile {
+            return Err(UserMountsError::QualifiedReference {
+                site,
+                declaration: text.to_string(),
+            });
+        }
+        // `parse_selector` already validated the name; re-parsing keeps this
+        // lookup total instead of trusting a caller for its argument type.
+        let name = MountSetName::parse(reference.name()).map_err(|_| {
+            UserMountsError::MalformedSetReference {
+                site: site.clone(),
+                declaration: text.to_string(),
+            }
+        })?;
+        self.requests_for_set(&name)
+            .ok_or_else(|| UserMountsError::UnknownSet {
+                site,
+                declaration: text.to_string(),
+            })
     }
 
     /// The compiled closure at a position an earlier `requests_for_set` returned.
@@ -379,14 +459,14 @@ pub(crate) struct UserMounts {
     /// (ADR-0076 R4.2). One entry for a single-file load, so every notice's bytes
     /// are unchanged; `file` is the first.
     files: Vec<PathBuf>,
-    /// The default user config that supplied `[mount_sets]`, when one did. Only
-    /// that tier may declare sets until #738.
+    /// The file that supplied this model's `[mount_sets]`, when one did (the
+    /// default user config for the adopted model, a source for its own).
     sets_file: Option<PathBuf>,
     /// `Some` iff the file has a top-level `mounts` key, present-empty included.
     defaults: Option<ResolvedMountList>,
     /// The validated namespace the defaults list and every tool list selected
     /// their sets from, kept for `--mount`.
-    sets: SetNamespace,
+    sets: MountSetTable,
     /// Each full `[[tools]]` definition's own list, indexed by declaration.
     tool_lists: ToolMountLists,
     /// The raw graph entry count. Retained rather than recomputed so a test can
@@ -413,11 +493,6 @@ impl UserMounts {
         &self.files
     }
 
-    /// The file that supplied `[mount_sets]`, when this configuration has sets.
-    pub(crate) fn sets_file(&self) -> Option<&Path> {
-        self.sets_file.as_deref()
-    }
-
     /// The declarations this file selects automatically on every launch, after
     /// merging. A file with no top-level list selects nothing here even when its
     /// tools declare mounts: those are selected per tool.
@@ -441,14 +516,20 @@ impl UserMounts {
     }
 
     /// The declarations one named set expands to, or `None` when this file
-    /// declares no such set — the projection `--mount` uses of the one lookup,
-    /// [`SetNamespace::requests_for_set`], which the defaults list and every tool
-    /// list already called at load. A caller with no list to track needs only the
-    /// closure, not the position.
+    /// declares no such set — the projection the resolver's table makes, and a
+    /// test-only reader now that `--mount` answers through the scope.
+    #[cfg(test)]
     pub(crate) fn requests_for_set(&self, name: &MountSetName) -> Option<ResolvedMountList> {
         self.sets
             .requests_for_set(name)
             .map(|selected| selected.list)
+    }
+
+    /// This file's validated namespace, as the resolver's table (#738). A cheap
+    /// clone: the closures are shared handles, so a scope costs one `Arc` bump per
+    /// set, never a copy of the leaves.
+    pub(crate) fn set_table(&self) -> MountSetTable {
+        self.sets.clone()
     }
 
     /// Take the tool lists out, so they can live on the validated tools and the
@@ -495,9 +576,10 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
+        policy: super::ReferencePolicy,
         work: &mut MountExpansionWork,
     ) -> Result<Self, UserMountsError> {
-        Self::build(file, values, syntax, work)
+        Self::build(file, values, syntax, policy, work)
     }
 
     /// [`Self::parse`], reporting the leaf visits it admitted even when it
@@ -508,9 +590,10 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
+        policy: super::ReferencePolicy,
     ) -> (Result<Self, UserMountsError>, usize) {
         let mut work = MountExpansionWork::fresh();
-        let parsed = Self::build(file, values, syntax, &mut work);
+        let parsed = Self::build(file, values, syntax, policy, &mut work);
         (parsed, work.used())
     }
 
@@ -518,6 +601,7 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
+        policy: super::ReferencePolicy,
         work: &mut MountExpansionWork,
     ) -> Result<Self, UserMountsError> {
         let mut builder = Builder {
@@ -587,24 +671,35 @@ impl UserMounts {
                         text,
                         syntax,
                     )?),
-                    Ok(MountSelector::Set(target)) => match index.get(&target) {
-                        Some(&target) => Entry::Reference(target),
-                        None => {
-                            return Err(UserMountsError::UnknownSet {
-                                site,
+                    Ok(MountSelector::Set(reference)) => {
+                        // A definition may only reach its own file's sets, so a
+                        // qualified reference is refused here whatever the
+                        // caller's policy is (AC3). The closure table does not
+                        // exist yet, so this binds the definition's position from
+                        // the name index the walk below uses.
+                        if reference.is_qualified() {
+                            return Err(UserMountsError::QualifiedReference {
+                                site: site.clone(),
                                 declaration: text.to_string(),
                             });
                         }
-                    },
-                    Err(SelectorError::Direct(error)) => {
-                        return Err(UserMountsError::entry(site, &error, text, syntax));
+                        let target = MountSetName::parse(reference.name()).map_err(|_| {
+                            UserMountsError::MalformedSetReference {
+                                site: site.clone(),
+                                declaration: text.to_string(),
+                            }
+                        })?;
+                        match index.get(&target) {
+                            Some(&target) => Entry::Reference(target),
+                            None => {
+                                return Err(UserMountsError::UnknownSet {
+                                    site: site.clone(),
+                                    declaration: text.to_string(),
+                                });
+                            }
+                        }
                     }
-                    Err(SelectorError::SetModifier) => {
-                        return Err(UserMountsError::SetReferenceModified {
-                            site,
-                            declaration: text.to_string(),
-                        });
-                    }
+                    Err(error) => return Err(UserMountsError::selector(site, error, text, syntax)),
                 });
             }
             definitions.push(SetDefinition { entries: bound });
@@ -618,8 +713,8 @@ impl UserMounts {
 
         // Stage the validated namespace now, before either automatic selection is
         // bound: from here on a set is selected by name only through
-        // `SetNamespace::requests_for_set`, the same call `--mount` makes.
-        let sets = SetNamespace { index, closures };
+        // `MountSetTable::requests_for_set`, the same call `--mount` makes.
+        let sets = MountSetTable { index, closures };
 
         // Defaults next. They are validated even when a launch suppresses them,
         // but they are not charged to the shared budget (decision R1, see
@@ -629,6 +724,7 @@ impl UserMounts {
             ListSite::Defaults,
             &sets,
             syntax,
+            policy,
             &mut builder,
         )? {
             None => None,
@@ -648,6 +744,7 @@ impl UserMounts {
             values.tools,
             &sets,
             syntax,
+            policy,
             &mut builder,
             &mut tracker,
             work,
@@ -681,7 +778,9 @@ impl UserMounts {
 /// claim rule `--mount` uses: an identical declaration at the same guest path
 /// deduplicates first-seen, and differing declarations there are a hard load error
 /// naming both files and both sites. `user_sets_mounts` carries the default user
-/// config's `[mount_sets]` namespace, which only that tier may declare until #738.
+/// config's own `[mount_sets]` namespace, which `--mount set:NAME` resolves
+/// through for a single-file load (#738 P3 keeps a source's namespace in that
+/// source's holder, not here).
 ///
 /// Single-file behaviour is byte-identical: one contribution produces a
 /// `UserMounts` whose `files` is that one file, and `mount_selection` renders it
@@ -750,7 +849,7 @@ pub(crate) fn merge_adopted_mounts(
     let first = contributions[0].0.clone();
     let (sets, sets_file) = match user_sets_mounts {
         Some(sets_mounts) => (sets_mounts.sets, sets_mounts.sets_file),
-        None => (SetNamespace::empty(), None),
+        None => (MountSetTable::empty(), None),
     };
     Ok(Some(UserMounts {
         file: first,
@@ -764,41 +863,6 @@ pub(crate) fn merge_adopted_mounts(
     }))
 }
 
-impl UserMounts {
-    /// Parse **only** a file's top-level `mounts` into a resolved list, with an
-    /// empty set namespace and the caller's host grammar (ADR-0076 R4.2).
-    ///
-    /// The project config and every `allow = true` source take this path, so all of
-    /// them are bound and merged by the same `bind_entries` + `merge_entries` code
-    /// as the default user config, with zero host-path I/O. `[mount_sets]` stays
-    /// the default user config's alone until #738, so a `set:` selector here can
-    /// only be refused, exactly as in a project or sourced tool list.
-    pub(super) fn parse_top_level_defaults(
-        file: PathBuf,
-        defaults: &toml::Value,
-        syntax: HostSyntax<'_>,
-    ) -> Result<ResolvedMountList, UserMountsError> {
-        let mut builder = Builder {
-            file,
-            leaves: Vec::new(),
-            entries: 0,
-        };
-        let sets = SetNamespace::empty();
-        let mut tracker = ChildTracker::new(0);
-        let bound = bind_entries(
-            Some(defaults),
-            ListSite::Defaults,
-            &sets,
-            syntax,
-            &mut builder,
-        )?
-        .expect("a present defaults value binds to a present list");
-        // Exempt, as the verified parser's defaults list is: the shared budget
-        // bounds a *launch's* comparisons, and a defaults list is not one.
-        merge_entries(&bound, &builder.leaves, &sets, Charge::Exempt, &mut tracker)
-    }
-}
-
 /// The one tool-list loop, shared by the verified user parser and the inert
 /// project/sourced parser (#735, D6).
 ///
@@ -807,8 +871,9 @@ impl UserMounts {
 /// diverging between the two entry points, because there is only one.
 fn bind_tool_lists(
     tools: &[super::ToolMountValue<'_>],
-    sets: &SetNamespace,
+    sets: &MountSetTable,
     syntax: HostSyntax<'_>,
+    policy: super::ReferencePolicy,
     builder: &mut Builder,
     tracker: &mut ChildTracker,
     work: &mut MountExpansionWork,
@@ -824,6 +889,7 @@ fn bind_tool_lists(
             },
             sets,
             syntax,
+            policy,
             builder,
         )?
         .expect("a present tool list binds to a present list");
@@ -839,43 +905,488 @@ fn bind_tool_lists(
     Ok(tool_lists)
 }
 
-/// Parse `[[tools]]` `mounts = [...]` from a project config or a sourced file.
+/// One entry of a project config's mount list, before its references are looked
+/// up (G11).
 ///
-/// These lists are parsed for every declared tool (#749): the declaration is the
-/// authority, so a launch selects them. The declaration is validated here —
-/// syntax, `~/` expansion against the captured home, and this file's own
-/// per-tool conflicts — with zero host-path I/O, so a selection cannot activate
-/// a declaration that was never checked.
+/// A direct entry is fully decided at parse: syntax, `~/`/`./` expansion and
+/// normalization all happen early, so a malformed project loses to its own syntax
+/// error rather than to a pending pin. A `set:` reference keeps only the words it
+/// was written with; the lookup is the one thing that moves after the reads.
+#[derive(Clone, Debug)]
+enum PendingEntry {
+    Direct(LeafId),
+    Reference {
+        reference: crate::set_reference::SetReference,
+        site: EntrySite,
+    },
+}
+
+/// One entry after its references resolved: a local leaf, or an
+/// already-compiled foreign closure with the identity it belongs to.
+enum ProjectEntry {
+    Direct(LeafId),
+    Foreign(crate::set_scope::SetIdentity, ResolvedMountList),
+}
+
+/// One entry of one **project** set definition (#738 P3).
 ///
-/// The set namespace is empty: sourced and project `[mount_sets]` are #738's.
-/// `HostSyntax::AbsoluteOrHome` is likewise #735's whole grammar; `./`
-/// project-relative paths are #738's. The leaves are charged to the *load's* one
-/// counter, so a declaration cannot buy a second budget.
+/// A bare name the project itself declares is a local graph edge, so a forward
+/// local reference can never bind to a source's set. A qualified reference, and a
+/// bare name the project does not declare, are foreign leaves answered after the
+/// reads (`b'1.1`).
+enum SetEntry {
+    Direct(LeafId),
+    Local(SetId),
+    Foreign(crate::set_reference::SetReference, EntrySite),
+}
+
+/// One project set entry after its foreign lookups resolved, for compilation.
+enum CompiledSetEntry {
+    Direct(LeafId),
+    Local(SetId),
+    External(crate::set_scope::SetIdentity, ResolvedMountList),
+}
+
+/// The project config's mount declarations: parsed early, bound late (G11).
 ///
-/// `pub(crate)` with no token argument on purpose: a tool list is a selection,
-/// not authority, and the authority that matters is the file's own verified
-/// read, which happened before this parse.
-pub(crate) fn parse_declared_tool_mounts(
-    file: &Path,
-    tools: &[super::ToolMountValue<'_>],
-    home: Option<&Path>,
-    work: &mut MountExpansionWork,
-) -> Result<ToolMountLists, UserMountsError> {
-    let mut builder = Builder {
-        file: file.to_path_buf(),
-        leaves: Vec::new(),
-        entries: 0,
+/// Two halves of one grammar. [`Self::parse`] does everything a decision about
+/// the project's **own bytes** can do — entry syntax, direct-path normalization,
+/// the direct–direct claim, the set names and the local edges between them — and
+/// keeps each `set:` reference unresolved. [`Self::compile_sets`] then answers
+/// its own sets' references through the load's sources and compiles the project
+/// table; [`Self::bind_consumers`] answers the defaults and tool lists through the
+/// [`crate::set_scope::LaunchScope`] that holds it.
+///
+/// Why the split: resolving a reference against a file whose content is not yet
+/// approved would decide access from unapproved bytes, so a pending pin must
+/// report first (G3). Nothing else moves.
+pub(crate) struct DeclaredMounts {
+    leaves: Vec<Arc<ConfigMountLeaf>>,
+    defaults: Option<Vec<PendingEntry>>,
+    /// Each full `[[tools]]` definition's own list, in declaration order.
+    tools: Vec<(usize, Vec<PendingEntry>)>,
+    index: BTreeMap<MountSetName, SetId>,
+    definitions: Vec<Vec<SetEntry>>,
+    /// The dependency-first order of the local edges, decided at parse (E4).
+    order: Vec<SetId>,
+}
+
+impl DeclaredMounts {
+    /// Parse every mount field of a project config: the defaults list and each
+    /// tool's own list, in declaration order.
+    ///
+    /// `pub(crate)` with no authority token on purpose (B3.4): the project tier's
+    /// read is verified unconditionally by `read_project_tier`, before any of this
+    /// text is decoded, so the caller cannot reach here from an unverified read.
+    /// `values.sets` is refused by presence before this call until P3 gives the
+    /// project its own table.
+    pub(crate) fn parse(
+        file: &Path,
+        values: super::MountValues<'_>,
+        syntax: HostSyntax<'_>,
+        work: &mut MountExpansionWork,
+    ) -> Result<Self, UserMountsError> {
+        let mut builder = Builder {
+            file: file.to_path_buf(),
+            leaves: Vec::new(),
+            entries: 0,
+        };
+        // The project's own set names first, in sorted order, so a forward local
+        // reference resolves and the definition numbers do not depend on TOML's
+        // key order. Names, reserved names and entry syntax are decided here (E4);
+        // only lookups move after the reads (G11).
+        let mut names: Vec<MountSetName> = Vec::new();
+        let mut set_index: BTreeMap<MountSetName, SetId> = BTreeMap::new();
+        let mut pairs: Vec<(&String, &toml::Value)> = Vec::new();
+        if let Some(value) = values.sets {
+            let table = value.as_table().ok_or(UserMountsError::SetsNotTable)?;
+            pairs.extend(table.iter());
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+        }
+        for (definition, (key, _)) in pairs.iter().enumerate() {
+            if let Some(top_level) = crate::config::top_level_field(key) {
+                return Err(UserMountsError::TopLevelKey {
+                    definition,
+                    key: top_level,
+                });
+            }
+            let name =
+                MountSetName::parse(key).map_err(|_| UserMountsError::SetName { definition })?;
+            set_index.insert(name.clone(), SetId(definition));
+            names.push(name);
+        }
+        let shared: Vec<Arc<str>> = names.iter().map(|name| Arc::from(name.as_str())).collect();
+        let mut definitions: Vec<Vec<SetEntry>> = Vec::with_capacity(pairs.len());
+        for (definition, (_, value)) in pairs.iter().enumerate() {
+            let entries = value
+                .as_array()
+                .ok_or(UserMountsError::SetNotArray { definition })?;
+            let mut bound: Vec<SetEntry> = Vec::with_capacity(entries.len());
+            for (entry_index, entry) in entries.iter().enumerate() {
+                let site = EntrySite::SetEntry {
+                    definition,
+                    index: entry_index,
+                };
+                let text = entry.as_str().ok_or(UserMountsError::SetNotString {
+                    definition,
+                    index: entry_index,
+                })?;
+                builder.entries += 1;
+                bound.push(match parse_selector(text, syntax) {
+                    Ok(MountSelector::Direct(mount)) => SetEntry::Direct(builder.push_leaf(
+                        MountOrigin::UserSet {
+                            file: builder.file.clone(),
+                            set: Arc::clone(&shared[definition]),
+                            index: entry_index,
+                        },
+                        site,
+                        mount,
+                        text,
+                        syntax,
+                    )?),
+                    Ok(MountSelector::Set(reference)) => {
+                        let target = MountSetName::parse(reference.name()).map_err(|_| {
+                            UserMountsError::MalformedSetReference {
+                                site: site.clone(),
+                                declaration: text.to_string(),
+                            }
+                        })?;
+                        match (!reference.is_qualified())
+                            .then(|| set_index.get(&target).copied())
+                            .flatten()
+                        {
+                            Some(target) => SetEntry::Local(target),
+                            None => SetEntry::Foreign(reference, site),
+                        }
+                    }
+                    Err(error) => return Err(UserMountsError::selector(site, error, text, syntax)),
+                });
+            }
+            definitions.push(bound);
+        }
+        // Local edges and their cycle walk, at parse: a project cycle is the
+        // project's own syntax error and must beat a pending pin (E4, G11).
+        let order = validate_set_edges(&definitions)?;
+        let defaults =
+            bind_pending_entries(values.defaults, ListSite::Defaults, syntax, &mut builder)?;
+        let mut tools: Vec<(usize, Vec<PendingEntry>)> = Vec::new();
+        let mut ordered: Vec<&super::ToolMountValue<'_>> = values.tools.iter().collect();
+        ordered.sort_by_key(|tool| tool.declaration);
+        for tool in ordered {
+            let bound = bind_pending_entries(
+                Some(tool.value),
+                ListSite::Tool {
+                    declaration: tool.declaration,
+                },
+                syntax,
+                &mut builder,
+            )?
+            .expect("a present tool list binds to a present list");
+            tools.push((tool.declaration, bound));
+        }
+        let parsed = Self {
+            leaves: builder.leaves,
+            defaults,
+            tools,
+            index: set_index,
+            definitions,
+            order,
+        };
+        parsed.claim_direct_entries(work)?;
+        Ok(parsed)
+    }
+
+    /// Compile the project's own `[mount_sets]` against the load's sources (L3).
+    ///
+    /// `scope` holds every read source and **no** project table, so this is the
+    /// only place a project-local name can be told apart from a foreign one:
+    /// [`crate::set_scope::SourceScope::bind_project_entry`] consults the local
+    /// index for a bare reference first and never for a qualified one. A foreign
+    /// leaf is not an edge of this graph, so the project's cycle cannot escape into
+    /// another file, and a foreign file's `x` cannot name this project's `x`
+    /// because that file compiled without a project table.
+    pub(crate) fn compile_sets(
+        &mut self,
+        scope: &crate::set_scope::SourceScope<MountSetTable>,
+        work: &mut MountExpansionWork,
+    ) -> Result<MountSetTable, UserMountsError> {
+        if self.definitions.is_empty() {
+            return Ok(MountSetTable::empty());
+        }
+        let mut definitions: Vec<Vec<CompiledSetEntry>> =
+            Vec::with_capacity(self.definitions.len());
+        for entries in &self.definitions {
+            let mut bound: Vec<CompiledSetEntry> = Vec::with_capacity(entries.len());
+            for entry in entries {
+                match entry {
+                    SetEntry::Direct(leaf) => bound.push(CompiledSetEntry::Direct(*leaf)),
+                    SetEntry::Local(target) => bound.push(CompiledSetEntry::Local(*target)),
+                    SetEntry::Foreign(reference, site) => {
+                        let local = |name: &str| {
+                            MountSetName::parse(name)
+                                .ok()
+                                .and_then(|parsed| self.index.get(&parsed).copied())
+                        };
+                        match scope
+                            .bind_project_entry(reference, local)
+                            .map_err(|error| UserMountsError::Scope {
+                                site: site.clone(),
+                                error: Box::new(error),
+                            })? {
+                            crate::set_scope::ProjectEdge::Local(target) => {
+                                bound.push(CompiledSetEntry::Local(target));
+                            }
+                            crate::set_scope::ProjectEdge::Foreign(resolved) => {
+                                bound.push(CompiledSetEntry::External(
+                                    resolved.identity,
+                                    resolved.closure,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            definitions.push(bound);
+        }
+        let mut tracker = ChildTracker::new(definitions.len());
+        let closures =
+            compile_project_closures(&definitions, &self.leaves, &self.order, work, &mut tracker)?;
+        Ok(MountSetTable {
+            index: std::mem::take(&mut self.index),
+            closures,
+        })
+    }
+
+    /// The direct–direct claims, at their historical position (E5, E7).
+    ///
+    /// A claim cannot run without its charge (ADR-0018: charge before work), so a
+    /// direct-only list is charged here and not again by the late merge. This is
+    /// also what keeps `mounts = ["/a:/g:ro", "/b:/g:ro"]` a syntax-position
+    /// refusal: it is decided before any source is read. Each direct leaf's one
+    /// extra probe in the late merge is bounded by the charge this pass already
+    /// spent on it.
+    fn claim_direct_entries(&self, work: &mut MountExpansionWork) -> Result<(), UserMountsError> {
+        let mut tracker = ChildTracker::new(0);
+        if let Some(defaults) = &self.defaults {
+            let direct = direct_entries(defaults);
+            merge_project(&direct, &self.leaves, Charge::Exempt, true, &mut tracker)?;
+        }
+        for (_, entries) in &self.tools {
+            let direct = direct_entries(entries);
+            merge_project(
+                &direct,
+                &self.leaves,
+                Charge::ToolMounts(work),
+                true,
+                &mut tracker,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Answer every `set:` reference through `scope` and merge each list in
+    /// written order (L4, L5).
+    ///
+    /// The defaults list first, then each tool's own list in declaration order, so
+    /// a refusal names the same list the file wrote first. Foreign and reference
+    /// leaves are charged; direct leaves are not, because the early claim did.
+    pub(crate) fn bind_consumers(
+        self,
+        scope: &crate::set_scope::LaunchScope<MountSetTable>,
+        work: &mut MountExpansionWork,
+    ) -> Result<(Option<ResolvedMountList>, ToolMountLists), UserMountsError> {
+        let mut tracker = ChildTracker::new(0);
+        let defaults = match &self.defaults {
+            None => None,
+            Some(entries) => Some(merge_project(
+                &resolve_entries(entries, scope)?,
+                &self.leaves,
+                Charge::Exempt,
+                false,
+                &mut tracker,
+            )?),
+        };
+        let mut lists = ToolMountLists::empty();
+        for (declaration, entries) in &self.tools {
+            let bound = resolve_entries(entries, scope)?;
+            lists.set(
+                *declaration,
+                merge_project(
+                    &bound,
+                    &self.leaves,
+                    Charge::ToolMounts(work),
+                    false,
+                    &mut tracker,
+                )?,
+            );
+        }
+        Ok((defaults, lists))
+    }
+}
+
+/// The direct subset of one list, for the early claim pass.
+fn direct_entries(entries: &[PendingEntry]) -> Vec<ProjectEntry> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            PendingEntry::Direct(leaf) => Some(ProjectEntry::Direct(*leaf)),
+            PendingEntry::Reference { .. } => None,
+        })
+        .collect()
+}
+
+/// Bind one list's selectors, keeping every `set:` reference unresolved.
+///
+/// The reference's *name* is still checked here: a name no mount set could have is
+/// a syntax error (E5), not an unknown one, so it must not wait for the reads.
+fn bind_pending_entries(
+    value: Option<&toml::Value>,
+    site: ListSite,
+    syntax: HostSyntax<'_>,
+    builder: &mut Builder,
+) -> Result<Option<Vec<PendingEntry>>, UserMountsError> {
+    let Some(value) = value else {
+        return Ok(None);
     };
-    let sets = SetNamespace::empty();
-    let mut tracker = ChildTracker::new(0);
-    bind_tool_lists(
-        tools,
-        &sets,
-        super::host_syntax(home),
-        &mut builder,
-        &mut tracker,
-        work,
-    )
+    let entries = value.as_array().ok_or_else(|| site.not_array())?;
+    let mut bound: Vec<PendingEntry> = Vec::with_capacity(entries.len());
+    for (entry_index, entry) in entries.iter().enumerate() {
+        let entry_site = site.entry(entry_index);
+        let text = entry.as_str().ok_or_else(|| site.not_string(entry_index))?;
+        builder.entries += 1;
+        bound.push(match parse_selector(text, syntax) {
+            Ok(MountSelector::Direct(mount)) => PendingEntry::Direct(builder.push_leaf(
+                match site {
+                    ListSite::Defaults => MountOrigin::UserConfig {
+                        file: builder.file.clone(),
+                        index: entry_index,
+                    },
+                    ListSite::Tool { declaration } => MountOrigin::Tool {
+                        file: builder.file.clone(),
+                        declaration,
+                        index: entry_index,
+                    },
+                },
+                entry_site,
+                mount,
+                text,
+                syntax,
+            )?),
+            Ok(MountSelector::Set(reference)) => {
+                MountSetName::parse(reference.name()).map_err(|_| {
+                    UserMountsError::MalformedSetReference {
+                        site: entry_site.clone(),
+                        declaration: text.to_string(),
+                    }
+                })?;
+                PendingEntry::Reference {
+                    reference,
+                    site: entry_site,
+                }
+            }
+            Err(error) => return Err(UserMountsError::selector(entry_site, error, text, syntax)),
+        });
+    }
+    Ok(Some(bound))
+}
+
+/// Answer every reference in one list, in written order.
+fn resolve_entries(
+    entries: &[PendingEntry],
+    scope: &crate::set_scope::LaunchScope<MountSetTable>,
+) -> Result<Vec<ProjectEntry>, UserMountsError> {
+    let mut bound: Vec<ProjectEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            PendingEntry::Direct(leaf) => bound.push(ProjectEntry::Direct(*leaf)),
+            PendingEntry::Reference {
+                reference, site, ..
+            } => {
+                let resolved =
+                    scope
+                        .resolve(reference)
+                        .map_err(|error| UserMountsError::Scope {
+                            site: site.clone(),
+                            error: Box::new(error),
+                        })?;
+                bound.push(ProjectEntry::Foreign(resolved.identity, resolved.closure));
+            }
+        }
+    }
+    Ok(bound)
+}
+
+/// Merge one project list into unique leaves, in written order.
+///
+/// A repeated foreign child is skipped **before** it is traversed: its closure is
+/// already unique by guest path, so a second visit could contribute nothing but
+/// duplicate candidates and a second charge. A first visit is charged, and a
+/// direct leaf is not — its early claim already spent that probe.
+fn merge_project(
+    entries: &[ProjectEntry],
+    leaves: &[Arc<ConfigMountLeaf>],
+    charge: Charge<'_>,
+    charge_direct: bool,
+    tracker: &mut ChildTracker,
+) -> Result<ResolvedMountList, UserMountsError> {
+    let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
+    let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
+    let mut charge = charge;
+    tracker.next_list();
+    for entry in entries {
+        match entry {
+            ProjectEntry::Direct(leaf) => {
+                let early = if charge_direct { charge.borrow() } else { None };
+                admit_project_candidate(&mut index, &mut unique, &leaves[leaf.0], early)?
+            }
+            ProjectEntry::Foreign(identity, closure) => {
+                if !tracker.admit_foreign(identity) {
+                    continue;
+                }
+                for leaf in closure.leaves() {
+                    admit_project_candidate(&mut index, &mut unique, leaf, charge.borrow())?;
+                }
+            }
+        }
+    }
+    Ok(share(&unique))
+}
+
+/// [`admit_candidate`], naming the declaring file when the two leaves came from
+/// different files (#738 G4).
+///
+/// One claim path, not two: the shared candidate adjudication decides, and only
+/// the *sentence* differs, because a reader with two edits to make needs to be
+/// told which file the other one is in. A same-file conflict keeps `Conflict`'s
+/// bytes exactly.
+fn admit_project_candidate<'a>(
+    index: &mut BTreeMap<&'a Path, &'a Arc<ConfigMountLeaf>>,
+    unique: &mut Vec<&'a Arc<ConfigMountLeaf>>,
+    candidate: &'a Arc<ConfigMountLeaf>,
+    charge: Option<(&mut MountExpansionWork, ExpansionStage)>,
+) -> Result<(), UserMountsError> {
+    let guest: &'a Path = candidate.request.mount.guest.as_path();
+    // Read before the mutable borrow, and only for the refusal sentence: the
+    // candidate adjudication itself is shared with every other list.
+    let first_file = index
+        .get(guest)
+        .and_then(|leaf| leaf.request.origin.config_file())
+        .map(Path::to_path_buf);
+    match admit_candidate(index, unique, candidate, charge) {
+        Err(UserMountsError::Conflict { site, other }) => {
+            match (candidate.request.origin.config_file(), first_file) {
+                (Some(candidate_file), Some(first_file)) if candidate_file != first_file => {
+                    Err(UserMountsError::ForeignConflict {
+                        site,
+                        other_file: first_file,
+                        other_site: other,
+                    })
+                }
+                _ => Err(UserMountsError::Conflict { site, other }),
+            }
+        }
+        other => other,
+    }
 }
 
 /// The arena under construction: every declaration this file contains and the
@@ -921,8 +1432,9 @@ impl Builder {
 fn bind_entries(
     value: Option<&toml::Value>,
     site: ListSite,
-    sets: &SetNamespace,
+    sets: &MountSetTable,
     syntax: HostSyntax<'_>,
+    policy: super::ReferencePolicy,
     builder: &mut Builder,
 ) -> Result<Option<Vec<Entry>>, UserMountsError> {
     let Some(value) = value else {
@@ -952,24 +1464,11 @@ fn bind_entries(
                 text,
                 syntax,
             )?),
-            Ok(MountSelector::Set(target)) => match sets.requests_for_set(&target) {
-                Some(selected) => Entry::Reference(selected.set),
-                None => {
-                    return Err(UserMountsError::UnknownSet {
-                        site: entry_site,
-                        declaration: text.to_string(),
-                    });
-                }
-            },
-            Err(SelectorError::Direct(error)) => {
-                return Err(UserMountsError::entry(entry_site, &error, text, syntax));
-            }
-            Err(SelectorError::SetModifier) => {
-                return Err(UserMountsError::SetReferenceModified {
-                    site: entry_site,
-                    declaration: text.to_string(),
-                });
-            }
+            Ok(MountSelector::Set(reference)) => Entry::Reference(
+                sets.reference_selection(&reference, entry_site, text, policy)?
+                    .set,
+            ),
+            Err(error) => return Err(UserMountsError::selector(entry_site, error, text, syntax)),
         });
     }
     Ok(Some(bound))
@@ -1086,6 +1585,119 @@ fn compile_closures(
     Ok(closures)
 }
 
+/// Bind every project set's **local** edges and reject every local cycle,
+/// dependency-first.
+///
+/// A foreign leaf is not an edge: it was compiled by another file, so it can
+/// neither close a project cycle nor be closed by one (`b'1.1`). Same walk as the
+/// sourced compiler, over the project's own edges only.
+fn validate_set_edges(definitions: &[Vec<SetEntry>]) -> Result<Vec<SetId>, UserMountsError> {
+    let mut colors = vec![VisitState::Unseen; definitions.len()];
+    let mut order: Vec<SetId> = Vec::with_capacity(definitions.len());
+    let mut stack: Vec<(SetId, usize)> = Vec::new();
+    for root in 0..definitions.len() {
+        if colors[root] != VisitState::Unseen {
+            continue;
+        }
+        colors[root] = VisitState::Active;
+        stack.push((SetId(root), 0));
+        while let Some((set, next)) = stack.last_mut() {
+            let entries = &definitions[set.0];
+            if *next == entries.len() {
+                colors[set.0] = VisitState::Complete;
+                order.push(*set);
+                stack.pop();
+                continue;
+            }
+            let index = *next;
+            *next += 1;
+            let SetEntry::Local(target) = entries[index] else {
+                continue;
+            };
+            match visit_decision(colors[target.0]) {
+                VisitDecision::Enter => {
+                    colors[target.0] = VisitState::Active;
+                    stack.push((target, 0));
+                }
+                VisitDecision::Cycle => {
+                    return Err(UserMountsError::Cycle {
+                        site: EntrySite::SetEntry {
+                            definition: set.0,
+                            index,
+                        },
+                    });
+                }
+                VisitDecision::Skip => {}
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// Compile every **project** set's unique closure, dependency-first.
+///
+/// The sourced compiler's twin, with one more entry kind: a foreign leaf's closure
+/// is traversed once per definition (`ChildTracker::admit_foreign`), charged on
+/// its first visit like a local child, so a repeated foreign child can contribute
+/// nothing but duplicate candidates and a second charge.
+fn compile_project_closures(
+    definitions: &[Vec<CompiledSetEntry>],
+    leaves: &[Arc<ConfigMountLeaf>],
+    order: &[SetId],
+    work: &mut MountExpansionWork,
+    tracker: &mut ChildTracker,
+) -> Result<Vec<ResolvedMountList>, UserMountsError> {
+    let mut closures: Vec<ResolvedMountList> = vec![ResolvedMountList::empty(); definitions.len()];
+    let mut compiled = vec![false; definitions.len()];
+    for set in order {
+        tracker.next_list();
+        let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
+        let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
+        for entry in &definitions[set.0] {
+            match entry {
+                CompiledSetEntry::Direct(leaf) => admit_project_candidate(
+                    &mut index,
+                    &mut unique,
+                    &leaves[leaf.0],
+                    Some((work, ExpansionStage::SetClosure)),
+                )?,
+                CompiledSetEntry::Local(child) => {
+                    if !tracker.admit(*child) {
+                        continue;
+                    }
+                    if !compiled[child.0] {
+                        return Err(UserMountsError::ReferenceOrder);
+                    }
+                    for leaf in closures[child.0].leaves() {
+                        admit_project_candidate(
+                            &mut index,
+                            &mut unique,
+                            leaf,
+                            Some((work, ExpansionStage::SetClosure)),
+                        )?;
+                    }
+                }
+                CompiledSetEntry::External(identity, closure) => {
+                    if !tracker.admit_foreign(identity) {
+                        continue;
+                    }
+                    for leaf in closure.leaves() {
+                        admit_project_candidate(
+                            &mut index,
+                            &mut unique,
+                            leaf,
+                            Some((work, ExpansionStage::SetClosure)),
+                        )?;
+                    }
+                }
+            }
+        }
+        closures[set.0] = share(&unique);
+        compiled[set.0] = true;
+    }
+    Ok(closures)
+}
+
 /// Merge one ordered entry list into unique leaves, indexed by normalized guest
 /// path.
 ///
@@ -1095,7 +1707,7 @@ fn compile_closures(
 fn merge_entries(
     entries: &[Entry],
     leaves: &[Arc<ConfigMountLeaf>],
-    sets: &SetNamespace,
+    sets: &MountSetTable,
     charge: Charge<'_>,
     tracker: &mut ChildTracker,
 ) -> Result<ResolvedMountList, UserMountsError> {
@@ -1204,7 +1816,8 @@ mod tests {
     use super::*;
     use crate::config_authority::{AuthorityTriggers, verify};
     use crate::config_mounts::{
-        from_verified_value_fresh, from_verified_value_with_work, mount_set_name_bytes,
+        SelectorError, SelectorFacts, SelectorKind, from_verified_value_fresh,
+        from_verified_value_with_work, mount_set_name_bytes, selector_kind,
     };
     use crate::host_paths::read_bounded_regular_file_noting_symlink;
     use crate::mount::{MountPolicy, MountSpecErrorKind, Spelling};
@@ -1287,7 +1900,8 @@ mod tests {
             let parsed = UserMounts::parse(
                 authorized.file().to_path_buf(),
                 values,
-                crate::config_mounts::host_syntax(Some(Path::new(HOME))),
+                crate::config_mounts::host_syntax(Some(Path::new(HOME)), None),
+                crate::config_mounts::ReferencePolicy::SameFile,
                 &mut work,
             );
             (parsed, work)
@@ -1443,34 +2057,57 @@ mod tests {
         }
     }
 
-    /// The selector classification table: paths keep the path grammar, bare names
-    /// are set lookups, and a name with any `:` is refused as a modifier.
+    /// The selector classification table: absolute and `~/` hosts keep the path
+    /// grammar, a claimed `set:` is always a reference (two colons mean alias plus
+    /// name, G9), a project-relative spelling is a path, and a bare word is refused
+    /// with the migration (G1).
     ///
     /// Written as an explicit literal table rather than by calling the kernel, so a
     /// wrong body is caught here as well as by the proof.
     #[test]
     fn selector_classification_matches_the_table() {
-        let home = HostSyntax::AbsoluteOrHome { home: Some("/h") };
+        let home = HostSyntax::Config {
+            home: Some("/h"),
+            project: Some("/p"),
+        };
         for (entry, expected) in [
-            ("agent", "set:agent"),
-            ("pi-agent", "set:pi-agent"),
-            ("  agent  ", "set:agent"),
-            ("agent:ro", "modifier"),
-            ("agent:fork", "modifier"),
-            ("agent:/g", "modifier"),
-            ("agent:exclude=x", "modifier"),
-            ("agent:", "modifier"),
-            ("unknown:ro", "modifier"),
+            ("set:agent", "set:agent"),
+            ("SET:agent", "set:agent"),
+            ("  set:agent  ", "set:agent"),
+            ("set:pi-agent", "set:pi-agent"),
+            // G9: two colons are alias plus name, never a modifier.
+            ("set:h:agent", "set:h:agent"),
+            ("set:agent:ro", "set:agent:ro"),
+            // Three colons, an empty half, or a bad alias: malformed, no lookup.
+            ("set:a:b:c", "malformed"),
+            ("set::b", "malformed"),
+            ("set:a:", "malformed"),
+            ("set:A:b", "malformed"),
+            ("set:", "malformed"),
+            ("set:", "malformed"),
+            // `set://x` is not a reference claim: it is the direct grammar's host.
+            ("set://x", "direct"),
+            // A bare word is refused, with or without a modifier (G1).
+            ("agent", "bare:agent"),
+            ("pi-agent", "bare:pi-agent"),
+            ("  agent  ", "bare:agent"),
+            ("agent:ro", "bare:agent:ro"),
+            ("agent:fork", "bare:agent:fork"),
+            ("agent:/g", "bare:agent:/g"),
+            ("agent:", "bare:agent:"),
+            // The name grammar excludes a leading `-`, so this is the direct
+            // parser's refusal rather than a bare word.
             ("-agent", "direct"),
-            ("-", "direct"),
+            // Paths: absolute, `~/`, and the project-relative spellings #738 adds.
             (".", "direct"),
             ("..", "direct"),
             ("../x", "direct"),
             ("./x", "direct"),
+            ("a/b", "direct"),
             ("~x", "direct"),
             ("~", "direct"),
             ("$X", "direct"),
-            ("a/b", "direct"),
+            ("-", "direct"),
             ("a b", "direct"),
             ("", "direct"),
             (":/g", "direct"),
@@ -1483,9 +2120,16 @@ mod tests {
             ("~/x:ro", "direct"),
         ] {
             let actual = match parse_selector(entry, home) {
-                Ok(MountSelector::Set(name)) => format!("set:{}", name.as_str()),
+                Ok(MountSelector::Set(reference)) => reference.to_string(),
                 Ok(MountSelector::Direct(_)) => "direct".to_string(),
-                Err(SelectorError::SetModifier) => "modifier".to_string(),
+                Err(SelectorError::BareWord(word)) => {
+                    if word.modified {
+                        format!("bare:{}", entry.trim())
+                    } else {
+                        format!("bare:{}", word.name.as_str())
+                    }
+                }
+                Err(SelectorError::MalformedReference) => "malformed".to_string(),
                 Err(SelectorError::Direct(_)) => "direct-refused".to_string(),
             };
             // `direct` and `direct-refused` are one classification: the path
@@ -1496,9 +2140,36 @@ mod tests {
             };
             assert_eq!(actual, expected, "{entry:?}");
         }
-        // The path grammar's own verdicts, unchanged: every rejected relative
-        // spelling is still the historical host refusal.
-        for refused in ["-agent", "..", "~", "~x", "$X", "a/b", "a b", "", ":/g"] {
+        // `set:` is malformed, and the empty body never becomes a lookup.
+        assert!(matches!(
+            parse_selector("set:", home),
+            Err(SelectorError::MalformedReference)
+        ));
+        // The kernel's conflicting-facts row (G12): an absolute or `~/` host is a
+        // path whatever else is true of it.
+        assert_eq!(
+            selector_kind(SelectorFacts {
+                absolute_or_home: true,
+                set_claim: true,
+                relative_path: false,
+                name_spelling: true,
+            }),
+            SelectorKind::Path
+        );
+        assert_eq!(
+            selector_kind(SelectorFacts {
+                absolute_or_home: true,
+                set_claim: false,
+                relative_path: true,
+                name_spelling: true,
+            }),
+            SelectorKind::Path
+        );
+        // `--mount` keeps its absolute-only grammar: a relative spelling is still
+        // the historical host refusal, not a project expansion.
+        for refused in [
+            "-agent", "..", "~", "~x", "$X", "a/b", "a b", "", ":/g", "./x",
+        ] {
             assert!(
                 matches!(
                     parse_selector(refused, HostSyntax::AbsoluteOnly),
@@ -1507,8 +2178,6 @@ mod tests {
                 "{refused:?}"
             );
         }
-        // A quoted literal `~/x` on the command line is *not* expanded, exactly as
-        // before names existed.
         assert!(matches!(
             parse_selector("~/x", HostSyntax::AbsoluteOnly),
             Err(SelectorError::Direct(error)) if error.kind() == MountSpecErrorKind::HostNotAccepted
@@ -1522,7 +2191,7 @@ mod tests {
         for body in [
             "",
             "empty = []\n",
-            "empty = []\nouter = [\"empty\", \"empty\"]\n",
+            "empty = []\nouter = [\"set:empty\", \"set:empty\"]\n",
         ] {
             let mounts = sets(body).expect(body);
             assert!(mounts.defaults().is_none(), "{body}");
@@ -1539,9 +2208,7 @@ mod tests {
     #[test]
     fn forward_and_nested_references_resolve_in_list_order() {
         let mounts = sets(
-            "agent = [\"docs\", \"/h/scratch:/scratch:rw\"]\n\
-             docs = [\"/h/notes:/notes:ro\"]\n\
-             deep = [\"agent\", \"docs\"]\n",
+            "agent = [\"set:docs\", \"/h/scratch:/scratch:rw\"]\n             docs = [\"/h/notes:/notes:ro\"]\n             deep = [\"set:agent\", \"set:docs\"]\n",
         )
         .unwrap();
         assert_eq!(
@@ -1579,47 +2246,55 @@ mod tests {
     fn reference_errors_are_named_by_site() {
         // `[mount_sets]` sorted: agent < deep < docs for the multi-hop fixture.
         assert_eq!(
-            rendered(defaults_and_sets("[\"ref\"]", "")),
-            at("mounts[0]", "ref") + "unknown mount set name"
+            rendered(defaults_and_sets("[\"set:ref\"]", "")),
+            at("mounts[0]", "set:ref") + "unknown mount set name"
         );
         assert_eq!(
-            rendered(defaults_and_sets("[\"/a:ro\", \"ref\"]", "")),
-            at("mounts[1]", "ref") + "unknown mount set name"
+            rendered(defaults_and_sets("[\"/a:ro\", \"set:ref\"]", "")),
+            at("mounts[1]", "set:ref") + "unknown mount set name"
         );
         assert_eq!(
-            rendered(sets("unused = [\"nope\"]\n")),
-            at("mount_sets[0][0]", "nope") + "unknown mount set name"
+            rendered(sets("unused = [\"set:nope\"]\n")),
+            at("mount_sets[0][0]", "set:nope") + "unknown mount set name"
         );
         assert_eq!(
-            rendered(sets("a = [\"a\"]\n")),
+            rendered(sets("a = [\"set:a\"]\n")),
             "mount_sets[0][0]: mount-set reference cycle"
         );
         assert_eq!(
-            rendered(sets("a = [\"b\"]\nb = [\"a\"]\n")),
+            rendered(sets("a = [\"set:b\"]\nb = [\"set:a\"]\n")),
             "mount_sets[1][0]: mount-set reference cycle"
         );
         assert_eq!(
-            rendered(sets("a = [\"b\"]\nb = [\"c\"]\nc = [\"a\"]\n")),
+            rendered(sets("a = [\"set:b\"]\nb = [\"set:c\"]\nc = [\"set:a\"]\n")),
             "mount_sets[2][0]: mount-set reference cycle"
         );
         // Disconnected from anything a launch would select, still refused.
         assert_eq!(
-            rendered(sets("island = [\"island\"]\nroot = []\n")),
+            rendered(sets("island = [\"set:island\"]\nroot = []\n")),
             "mount_sets[0][0]: mount-set reference cycle"
         );
         // Two sets that reference one shared child are a diamond, not a cycle.
-        assert!(sets("a = [\"shared\"]\nb = [\"shared\"]\nshared = [\"/h/s:/s:ro\"]\n").is_ok());
+        assert!(
+            sets("a = [\"set:shared\"]\nb = [\"set:shared\"]\nshared = [\"/h/s:/s:ro\"]\n").is_ok()
+        );
     }
 
-    /// A set entry's own grammar and modifier refusals name the set's coordinates
-    /// and quote the entry; a claim refusal keeps the site and its own sentence.
+    /// A set entry's own grammar refusals name the set's coordinates and quote the
+    /// entry; a claim refusal keeps the site and its own sentence.
+    ///
+    /// Inverted in #738 (G1, G13): `agent:ro` used to be the `SetModifier`
+    /// refusal. A bare word with a `:` is now the migration sentence, because the
+    /// set spelling is `set:agent`; `./rel` used to be a refused relative host and
+    /// is now a project-relative path, refused here only because this grammar has
+    /// no captured project directory.
     #[test]
     fn set_entries_keep_the_direct_grammar_and_refuse_modifiers() {
         assert_eq!(
             rendered(sets("a = [\"agent:ro\"]\n")),
             at("mount_sets[0][0]", "agent:ro")
-                + "a mount-set reference is a bare name; modes, a guest path and exclusions \
-                   belong to the paths declared inside the set"
+                + "a bare word is not a mount declaration; write set:agent for the set (modes go \
+                   on its members), or \"./agent:ro\" for the path"
         );
         assert_eq!(
             rendered(sets("a = [\"/abs:ro:rw\"]\n")),
@@ -1628,8 +2303,7 @@ mod tests {
         assert_eq!(
             rendered(sets("a = [\"./rel\"]\n")),
             at("mount_sets[0][0]", "./rel")
-                + "host path must be absolute or start with ~/ (environment variables and other \
-                   relative paths are not expanded)"
+                + "a ./ or relative host path needs the project directory as a UTF-8 path"
         );
         assert_eq!(
             rendered(sets("a = [\"/abs:/a/../b\"]\n")),
@@ -1738,12 +2412,14 @@ mod tests {
         );
         // Nested through a shared child, so the differing pair is not adjacent.
         assert_eq!(
-            rendered(sets("a = [\"b\", \"/h/y:/g:ro\"]\nb = [\"/h/x:/g:ro\"]\n")),
+            rendered(sets(
+                "a = [\"set:b\", \"/h/y:/g:ro\"]\nb = [\"/h/x:/g:ro\"]\n"
+            )),
             "mount_sets[0][1]: claims the same guest path as mount_sets[1][0] with a different \
              declaration"
         );
         // Identical declarations, reached twice, merge and keep the first origin.
-        let mounts = sets("a = [\"/h/x:/g:ro\", \"b\"]\nb = [\"/h/x:/g//./:ro\"]\n").unwrap();
+        let mounts = sets("a = [\"/h/x:/g:ro\", \"set:b\"]\nb = [\"/h/x:/g//./:ro\"]\n").unwrap();
         assert_eq!(
             expansion(&mounts, "a"),
             [(Spelling::new("/h/x"), "/g".to_string(), true)]
@@ -1757,7 +2433,7 @@ mod tests {
         // defaults-selected, and by `prepare` when argv selects the second.
         assert_eq!(
             rendered(defaults_and_sets(
-                "[\"one\", \"two\"]",
+                "[\"set:one\", \"set:two\"]",
                 "one = [\"/h/x:/g:ro\"]\ntwo = [\"/h/y:/g:ro\"]\n"
             )),
             "mount_sets[1][0]: claims the same guest path as mount_sets[0][0] with a different \
@@ -1773,20 +2449,20 @@ mod tests {
         // the list order and not on which kind of entry it was.
         assert_eq!(
             rendered(defaults_and_sets(
-                "[\"/h/d:/g:ro\", \"s\"]",
+                "[\"/h/d:/g:ro\", \"set:s\"]",
                 "s = [\"/h/s:/g:ro\"]\n"
             )),
             "mount_sets[0][0]: claims the same guest path as mounts[0] with a different declaration"
         );
         assert_eq!(
             rendered(defaults_and_sets(
-                "[\"s\", \"/h/other:/g:ro\"]",
+                "[\"set:s\", \"/h/other:/g:ro\"]",
                 "s = [\"/h/s:/g:ro\"]\n"
             )),
             "mounts[1]: claims the same guest path as mount_sets[0][0] with a different declaration"
         );
         // Identical in both places merges, and the first-seen origin is kept.
-        let merged = defaults_and_sets("[\"s\", \"/h/s:/g:ro\"]", "s = [\"/h/s:/g:ro\"]\n")
+        let merged = defaults_and_sets("[\"set:s\", \"/h/s:/g:ro\"]", "s = [\"/h/s:/g:ro\"]\n")
             .expect("identical declarations merge");
         assert_eq!(merged.len(), 1);
         assert_eq!(
@@ -1804,7 +2480,7 @@ mod tests {
             }
         );
         let mounts =
-            defaults_and_sets("[\"s\", \"/h/d:/d:ro\"]", "s = [\"/h/s:/g:ro\"]\n").unwrap();
+            defaults_and_sets("[\"set:s\", \"/h/d:/d:ro\"]", "s = [\"/h/s:/g:ro\"]\n").unwrap();
         assert_eq!(
             names(&mounts),
             [
@@ -1870,7 +2546,7 @@ mod tests {
         let missing = "/nonexistent-agent-vm-mount-set-probe";
         assert!(!Path::new(missing).exists());
         let mounts =
-            defaults_and_sets("[\"a\"]", &format!("a = [\"{missing}:/g:fork\"]\n")).unwrap();
+            defaults_and_sets("[\"set:a\"]", &format!("a = [\"{missing}:/g:fork\"]\n")).unwrap();
         assert_eq!(mounts.len(), 1);
         let mounts = sets(&format!("unused = [\"{missing}:/g:fork\"]\n")).unwrap();
         assert!(mounts.defaults().is_none());
@@ -1914,7 +2590,7 @@ mod tests {
             for index in 0..length {
                 if index + 1 < length {
                     body.push_str(&format!(
-                        "s{index:04} = [\"/h/{index:04}:/g/{index:04}:ro\", \"s{:04}\"]\n",
+                        "s{index:04} = [\"/h/{index:04}:/g/{index:04}:ro\", \"set:s{:04}\"]\n",
                         index + 1
                     ));
                 } else {
@@ -1961,7 +2637,7 @@ mod tests {
                     entries.push("\"/h/leaf:/leaf:ro\"".to_string());
                 }
                 if index + 1 < length {
-                    entries.push(format!("\"s{:04}\"", index + 1));
+                    entries.push(format!("\"set:s{:04}\"", index + 1));
                 }
                 body.push_str(&format!("s{index:04} = [{}]\n", entries.join(", ")));
             }
@@ -2079,7 +2755,7 @@ mod tests {
             if index > 0 {
                 body.push_str(", ");
             }
-            body.push_str(&format!("\"c{index:05}\""));
+            body.push_str(&format!("\"set:c{index:05}\""));
         }
         body.push_str("]\n");
         for index in 0..CHILDREN {
@@ -2105,7 +2781,7 @@ mod tests {
             if index > 0 {
                 defaults.push_str(", ");
             }
-            defaults.push_str(&format!("\"c{index:05}\""));
+            defaults.push_str(&format!("\"set:c{index:05}\""));
         }
         defaults.push_str("]\n");
         let mounts = parse_document(&format!("{defaults}[mount_sets]\n{body}"))
@@ -2126,7 +2802,7 @@ mod tests {
             if index > 0 {
                 repeated.push_str(", ");
             }
-            repeated.push_str("\"leaf\"");
+            repeated.push_str("\"set:leaf\"");
         }
         repeated.push_str("]\n[mount_sets]\nleaf = [\"/h:/g:ro\"]\n");
         let mounts = parse_document(&repeated).expect("repeated defaults are valid");
@@ -2288,7 +2964,10 @@ mod tests {
         for (index, entry) in list.iter().enumerate() {
             let mount = crate::mount::parse_mount_spec(
                 entry,
-                crate::mount::HostSyntax::AbsoluteOrHome { home: Some(HOME) },
+                crate::mount::HostSyntax::Config {
+                    home: Some(HOME),
+                    project: None,
+                },
             )
             .expect("the fixture entries are valid declarations");
             requests.push(MountRequest {
@@ -2343,15 +3022,14 @@ mod tests {
         }
         body.push_str("]\n");
         for index in 0..1_000 {
-            body.push_str(&format!("s{index:04} = [\"shared\"]\n"));
+            body.push_str(&format!("s{index:04} = [\"set:shared\"]\n"));
         }
         assert_eq!(
             rendered(parse_document(&format!("[mount_sets]\n{body}"))),
             "mount_sets: expansion work exceeds limit of 65536 leaf visits"
         );
         let (mounts, work) = parse_document_keeping_work(
-            "[mount_sets]\nshared = [\"/h/x:/x:ro\", \"/h/y:/y:ro\"]\n\
-             a = [\"shared\"]\nb = [\"shared\"]\n",
+            "[mount_sets]\nshared = [\"/h/x:/x:ro\", \"/h/y:/y:ro\"]\n             a = [\"set:shared\"]\nb = [\"set:shared\"]\n",
         );
         let mounts = mounts.unwrap();
         assert_eq!(expansion(&mounts, "a").len(), 2);
@@ -2365,12 +3043,7 @@ mod tests {
     /// keeps the origin of the set that declared it.
     #[test]
     fn tool_lists_use_cached_set_closures_and_keep_leaf_origins() {
-        let document = "[mount_sets]\n\
-                        diamond = [\"nested\", \"nested\"]\n\
-                        nested = [\"/h/n:/n:ro\", \"/h/n2:/n2:ro\"]\n\
-                        empty = []\n\
-                        [[tools]]\nname = \"a\"\ncommand = \"a\"\n\
-                        mounts = [\"diamond\", \"/h/o:/o:rw\", \"~/home:/home:ro\"]\n";
+        let document = "[mount_sets]\n                        diamond = [\"set:nested\", \"set:nested\"]\n                        nested = [\"/h/n:/n:ro\", \"/h/n2:/n2:ro\"]\n                        empty = []\n                        [[tools]]\nname = \"a\"\ncommand = \"a\"\n                        mounts = [\"set:diamond\", \"/h/o:/o:rw\", \"~/home:/home:ro\"]\n";
         let mounts = parse_document(document).unwrap();
         // The set's compiled closure is what the tool list expands, so the two
         // agree declaration for declaration — a second expansion path would show
@@ -2424,26 +3097,26 @@ mod tests {
         assert!(origins[2].starts_with("tools[0].mounts[1]"), "{origins:?}");
         assert!(origins[3].starts_with("tools[0].mounts[2]"), "{origins:?}");
 
-        // A direct tool list shares the defaults list's selector: a bare name is a
-        // set, and the same name with `:ro` is refused as a modifier.
+        // A direct tool list shares the defaults list's selector: a bare name is
+        // refused with the migration sentence (G1, inverted from the `SetModifier`
+        // refusal this row used to pin), and a `set:` reference is a lookup.
         assert_eq!(
             rendered(parse_document(
                 "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"empty:ro\"]\n"
             )),
             at("tools[0].mounts[0]", "empty:ro")
-                + "a mount-set reference is a bare name; modes, a guest path and exclusions \
-                   belong to the paths declared inside the set"
+                + "a bare word is not a mount declaration; write set:empty for the set (modes \
+                   go on its members), or \"./empty:ro\" for the path"
         );
         assert_eq!(
             rendered(parse_document(
-                "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"modified\"]\n"
+                "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"set:modified\"]\n"
             )),
-            at("tools[0].mounts[0]", "modified") + "unknown mount set name"
+            at("tools[0].mounts[0]", "set:modified") + "unknown mount set name"
         );
         // An empty set costs no leaf and selects nothing.
         let mut mounts = parse_document(
-            "[mount_sets]\nempty = []\n[[tools]]\nname = \"a\"\ncommand = \"a\"\n\
-             mounts = [\"empty\"]\n",
+            "[mount_sets]\nempty = []\n[[tools]]\nname = \"a\"\ncommand = \"a\"\n             mounts = [\"set:empty\"]\n",
         )
         .unwrap();
         assert!(mounts.take_tool_lists().get(0).is_empty());
@@ -2458,8 +3131,7 @@ mod tests {
     #[test]
     fn mount_budget_is_shared_by_sets_tool_lists_and_launch_folds() {
         // Sets first: one set with two leaves costs 2.
-        let document = "[mount_sets]\ns = [\"/h/a:/a:ro\", \"/h/b:/b:ro\"]\n\
-                        [[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"s\", \"/h/c:/c:ro\"]\n";
+        let document = "[mount_sets]\ns = [\"/h/a:/a:ro\", \"/h/b:/b:ro\"]\n                        [[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:s\", \"/h/c:/c:ro\"]\n";
         let (mounts, used) = parse_document_with_work(document);
         let mut mounts = mounts.unwrap();
         // 2 for the set closure + 3 for the tool list (2 set leaves + 1 direct).
@@ -2492,7 +3164,7 @@ mod tests {
         // the file is refused long before it finishes.
         for index in 0..40 {
             body.push_str(&format!(
-                "[[tools]]\nname = \"t{index:02}\"\ncommand = \"t\"\nmounts = [\"big\"]\n"
+                "[[tools]]\nname = \"t{index:02}\"\ncommand = \"t\"\nmounts = [\"set:big\"]\n"
             ));
         }
         assert!(
@@ -2510,7 +3182,7 @@ mod tests {
         for index in 0..LEAVES {
             one.push_str(&format!("\"/h/{index:05}:/g{index:05}:ro\",\n"));
         }
-        one.push_str("]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"big\"]\n");
+        one.push_str("]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:big\"]\n");
         assert!(parse_document(&one).is_ok());
     }
 
@@ -2526,7 +3198,7 @@ mod tests {
         }
         let references = |count: usize| {
             (0..count)
-                .map(|index| format!("\"c{index:05}\""))
+                .map(|index| format!("\"set:c{index:05}\""))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -2534,8 +3206,7 @@ mod tests {
         // Two tool lists each naming the parent once: the parent's closure is
         // empty, so no leaf visit is spent — the count is pure reference work.
         body.push_str(
-            "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"parent\"]\n\
-             [[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"parent\"]\n",
+            "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"set:parent\"]\n             [[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"set:parent\"]\n",
         );
         let (mounts, work) = parse_document_keeping_work(&body);
         let mounts = mounts.expect("the fan-out is valid");
@@ -2597,8 +3268,7 @@ mod tests {
             ("/a:/g:ro", "/b:/g:ro"),
         ] {
             let body = format!(
-                "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"{first}\"]\n\
-                 [[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"{second}\"]\n"
+                "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"{first}\"]\n[[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"{second}\"]\n"
             );
             let (mounts, mut work) = parse_document_keeping_work(&body);
             let mut mounts = mounts.expect("each list parses alone");

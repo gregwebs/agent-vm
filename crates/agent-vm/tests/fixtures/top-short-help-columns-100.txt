@@ -37,7 +37,7 @@ Credentials:
                                    unreadable
 
 Mounts & ports:
-      --mount <SET|HOST[:GUEST][:MODE]...>
+      --mount <set:[ALIAS:]NAME | HOST[:GUEST][:MODE]...>
           Bind an extra host path into the guest, or select a named mount set (repeatable)
       --no-config-mounts
           Skip this launch's automatic config mounts: the top-level `mounts` defaults and the

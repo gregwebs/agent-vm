@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use crate::egress_hostname::InterceptedPorts;
-use crate::egress_reference::{EgressReference, EntryOrigin, ResolvedAllowances};
+use crate::egress_reference::{EntryOrigin, ReferenceLabels, ReferenceRow, ResolvedAllowances};
 use microsandbox_network::policy::{Destination, DomainName};
 
 use super::{Allowance, EgressAllowance, EgressAuthority, GrantSource, Transport};
@@ -31,12 +31,12 @@ pub(super) struct HostnameAttribution<'a> {
     pub(super) tool: Option<&'a str>,
 }
 
-/// The position of `reference` in the user's written order; a reference the
-/// order does not hold is a bug, so it sorts last in release.
-pub(super) fn written_index(order: &[&EgressReference], reference: &EgressReference) -> usize {
+/// The position of `row` in the user's written order; a reference the order does
+/// not hold is a bug, so it sorts last in release.
+pub(super) fn written_index(order: &[&ReferenceRow], row: &ReferenceRow) -> usize {
     order
         .iter()
-        .position(|candidate| *candidate == reference)
+        .position(|candidate| candidate.identity() == row.identity())
         .unwrap_or_else(|| {
             debug_assert!(
                 false,
@@ -95,19 +95,25 @@ impl EgressAuthority {
 
     /// Every reference in the order the user wrote it: the user file's in
     /// first-use order, then the CLI's that the file did not already name.
-    pub(super) fn reference_order(&self) -> Vec<&EgressReference> {
-        let mut order: Vec<&EgressReference> = Vec::new();
-        for reference in self
+    pub(super) fn reference_order(&self) -> Vec<&ReferenceRow> {
+        let mut order: Vec<&ReferenceRow> = Vec::new();
+        for row in self
             .provenance
             .iter()
             .flat_map(|p| p.user_entries.references())
             .chain(self.cli.references())
         {
-            if !order.contains(&reference) {
-                order.push(reference);
+            if !order.iter().any(|seen| seen.identity() == row.identity()) {
+                order.push(row);
             }
         }
         order
+    }
+
+    /// The labels this view's notices and refusals print (B4.2), built once from
+    /// the rows the view can name so two call sites cannot disagree.
+    pub(super) fn reference_labels(&self) -> ReferenceLabels {
+        ReferenceLabels::new(self.reference_order())
     }
 
     /// The grants that authorize arbitrary-name DNS, in the notice's own words.
@@ -165,6 +171,7 @@ impl EgressAuthority {
         configured: RowStatus,
     ) -> Vec<EgressRow> {
         let order = self.reference_order();
+        let labels = ReferenceLabels::new(order.iter().copied());
         let ports = self.intercepted_ports();
         let mut rows = Vec::new();
 
@@ -193,6 +200,7 @@ impl EgressAuthority {
                         index,
                         tier,
                         &order,
+                        &labels,
                         ports,
                         configured,
                         &mut referenced,
@@ -262,7 +270,7 @@ impl EgressAuthority {
                     rows.push(EgressRow {
                         destination: destination.clone(),
                         ports: ports.clone(),
-                        via: Some(reference.to_string()),
+                        via: Some(labels.listing(reference).to_owned()),
                         source,
                         status: configured,
                     });
@@ -372,17 +380,21 @@ fn tier_hostname_rows(
     source: RowSource,
     domain_index: usize,
     tier: Tier,
-    order: &[&EgressReference],
+    order: &[&ReferenceRow],
+    labels: &ReferenceLabels,
     ports: &InterceptedPorts,
     status: RowStatus,
     referenced: &mut Vec<((usize, usize, Tier), EgressRow)>,
     bare: &mut Vec<EgressRow>,
 ) -> bool {
     let grants = grants.hostname_grants(name);
-    let mut references: Vec<&EgressReference> = Vec::new();
+    let mut references: Vec<&ReferenceRow> = Vec::new();
     for (_, origin) in &grants {
         for reference in &origin.via {
-            if !references.contains(reference) {
+            if !references
+                .iter()
+                .any(|seen| seen.identity() == reference.identity())
+            {
                 references.push(reference);
             }
         }
@@ -392,7 +404,7 @@ fn tier_hostname_rows(
     for reference in references {
         let granted: BTreeSet<u16> = grants
             .iter()
-            .filter(|(_, origin)| origin.via.contains(&reference))
+            .filter(|(_, origin)| origin.via.iter().any(|seen| same(seen, reference)))
             .flat_map(|(allowance, _)| allowance.effective_ports(ports))
             .collect();
         referenced.push((
@@ -404,7 +416,7 @@ fn tier_hostname_rows(
                 ports: RowPorts::Tls {
                     ports: granted.into_iter().collect(),
                 },
-                via: Some(reference.to_string()),
+                via: Some(labels.listing(reference).to_owned()),
                 source,
                 status,
             },
@@ -523,6 +535,11 @@ fn live_address_rows(allowance: &Allowance, live: &[LiveEntry]) -> Vec<EgressRow
             status: key.status,
         })
         .collect()
+}
+
+/// Two rows are the same reference when their identities are (G10).
+fn same(a: &ReferenceRow, b: &ReferenceRow) -> bool {
+    a.identity() == b.identity()
 }
 
 /// An address row's DESTINATION cell, as `ipnetwork` prints the network.

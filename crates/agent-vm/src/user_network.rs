@@ -10,12 +10,12 @@
 //! `AuthorizedConfig` token, so a table cannot be parsed from an unverified
 //! read.
 
+#[cfg(test)]
+use crate::egress_reference::EgressNamespace;
 use crate::{
     config_authority::AdoptedAuthority,
     egress_policy::UserEgress,
-    egress_reference::{
-        AllowanceEntry, EgressNamespace, EntryError, EntryFailure, ResolvedAllowances,
-    },
+    egress_reference::{AllowanceEntry, EntryError, EntryFailure, ResolvedAllowances},
 };
 use std::{
     fmt,
@@ -45,10 +45,6 @@ pub(crate) struct UserNetwork {
     /// Every file whose `[network]` contributed, in adoption order (ADR-0076
     /// R4.3). One entry for a single-file load, so its notices are byte-identical.
     files: Vec<PathBuf>,
-    /// The file whose `[network]` supplied the `set:NAME` references this launch
-    /// resolves. Only the default user config may declare `[egress_sets]`, so a
-    /// merged table names that file, not the first contributor (ADR-0076 R5.2).
-    reference_file: Option<PathBuf>,
     groups: SavedGroups,
     allowances: ResolvedAllowances,
 }
@@ -65,14 +61,6 @@ impl UserNetwork {
     /// Every contributing file, in adoption order.
     pub(crate) fn files(&self) -> &[PathBuf] {
         &self.files
-    }
-
-    /// The file whose `[network]` supplied the declared `set:NAME` references, so
-    /// `doctor`'s reference block names the declaring file even after a merge.
-    /// Falls back to the first contributor, which is the single-file case byte
-    /// for byte.
-    pub(crate) fn reference_file(&self) -> &Path {
-        self.reference_file.as_deref().unwrap_or(&self.file)
     }
 
     pub(crate) fn egress(&self) -> UserEgress<'_> {
@@ -130,15 +118,9 @@ impl UserNetwork {
             .first()
             .cloned()
             .expect("a merged network has at least one file");
-        let reference_file = adopted_sources
-            .iter()
-            .chain(project.iter())
-            .find(|network| network.allowances.expansions().next().is_some())
-            .map(|network| network.file.clone());
         Some(UserNetwork {
             file,
             files,
-            reference_file,
             groups: SavedGroups {
                 internet: group(|groups| groups.internet),
                 lan: group(|groups| groups.lan),
@@ -152,6 +134,23 @@ impl UserNetwork {
     pub(crate) fn allowances(&self) -> &ResolvedAllowances {
         &self.allowances
     }
+    /// A saved table whose allowances are already resolved, for the views that
+    /// must be shown two holders (#738 B4.5): a project `[network]` that names one
+    /// file's set while another file declared the same name.
+    #[cfg(test)]
+    pub(crate) fn for_test_resolved(
+        file: impl Into<PathBuf>,
+        allowances: crate::egress_reference::ResolvedAllowances,
+    ) -> Self {
+        let file = file.into();
+        Self {
+            files: vec![file.clone()],
+            file,
+            groups: SavedGroups::default(),
+            allowances,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         file: impl Into<PathBuf>,
@@ -185,9 +184,19 @@ impl UserNetwork {
         Self {
             files: vec![file.clone()],
             file,
-            reference_file: None,
             groups,
-            allowances: crate::egress_reference::resolve(entries, user_tools).unwrap(),
+            allowances: crate::egress_reference::resolve(
+                entries,
+                user_tools.map(|namespace| {
+                    static HOME: std::sync::LazyLock<crate::config_sources::SourceAlias> =
+                        std::sync::LazyLock::new(crate::config_sources::SourceAlias::home);
+                    crate::egress_reference::ReferenceScope::SameFile {
+                        namespace,
+                        alias: &HOME,
+                    }
+                }),
+            )
+            .unwrap(),
         }
     }
 }
@@ -284,31 +293,19 @@ pub(crate) struct ParsedUserNetwork {
 }
 
 impl ParsedUserNetwork {
-    /// Resolve with **no** set namespace: a project config or an `allow = true`
-    /// source may grant literals only until #738 adds `set:` selectors for them
-    /// (ADR-0076 R3), so a reference there is refused for the file rather than
-    /// resolved against another file's names.
-    pub(crate) fn resolve_without_sets(self) -> Result<UserNetwork, UserNetworkError> {
-        Ok(UserNetwork {
-            files: vec![self.file.clone()],
-            file: self.file,
-            reference_file: None,
-            groups: self.groups,
-            allowances: crate::egress_reference::resolve(self.entries, None)
-                .map_err(UserNetworkError::unresolved)?,
-        })
-    }
-
+    /// Resolve every entry through `scope` (#738): a sourced file's own
+    /// namespace, the project's `LaunchScope`, or — for a file that has neither —
+    /// nothing at all, where a reference is unknown and no other file's set can
+    /// answer it. A sourced file never sees another file's names (ADR-0076 R3).
     pub(crate) fn resolve(
         self,
-        user_tools: &EgressNamespace,
+        scope: Option<crate::egress_reference::ReferenceScope<'_>>,
     ) -> Result<UserNetwork, UserNetworkError> {
         Ok(UserNetwork {
             files: vec![self.file.clone()],
             file: self.file,
-            reference_file: None,
             groups: self.groups,
-            allowances: crate::egress_reference::resolve(self.entries, Some(user_tools))
+            allowances: crate::egress_reference::resolve(self.entries, scope)
                 .map_err(UserNetworkError::unresolved)?,
         })
     }
@@ -325,12 +322,13 @@ impl ParsedUserNetwork {
 pub(crate) fn from_authorized_value(
     authority: &AdoptedAuthority<'_>,
     value: &toml::Value,
+    policy: crate::set_reference::ReferencePolicy,
 ) -> Result<ParsedUserNetwork, UserNetworkError> {
     let table = value.as_table().ok_or(UserNetworkError::Setting {
         setting: SettingPath::Table,
         reason: SettingReason::NotTable,
     })?;
-    parse_table(authority.file(), table)
+    parse_table(authority.file(), table, policy)
 }
 
 fn parse_bool(setting: &'static str, value: &toml::Value) -> Result<bool, UserNetworkError> {
@@ -340,7 +338,21 @@ fn parse_bool(setting: &'static str, value: &toml::Value) -> Result<bool, UserNe
     })
 }
 
-fn parse_table(file: &Path, table: &toml::Table) -> Result<ParsedUserNetwork, UserNetworkError> {
+/// [`parse_table`] under the same-file policy: what a unit test's table is, since
+/// a sourced file may not write a qualified reference (AC3).
+#[cfg(test)]
+fn parse_table_same_file(
+    file: &Path,
+    table: &toml::Table,
+) -> Result<ParsedUserNetwork, UserNetworkError> {
+    parse_table(file, table, crate::set_reference::ReferencePolicy::SameFile)
+}
+
+fn parse_table(
+    file: &Path,
+    table: &toml::Table,
+    policy: crate::set_reference::ReferencePolicy,
+) -> Result<ParsedUserNetwork, UserNetworkError> {
     let mut groups = SavedGroups::default();
     let mut parsed_entries = Vec::new();
     for (key, value) in table {
@@ -358,11 +370,12 @@ fn parse_table(file: &Path, table: &toml::Table) -> Result<ParsedUserNetwork, Us
                         setting: SettingPath::EgressEntry(index),
                         reason: SettingReason::NotString,
                     })?;
-                    let entry =
-                        AllowanceEntry::parse(text).map_err(|error| UserNetworkError::Setting {
+                    let entry = AllowanceEntry::parse_in_file(text, policy).map_err(|error| {
+                        UserNetworkError::Setting {
                             setting: SettingPath::EgressEntry(index),
                             reason: SettingReason::Entry(error),
-                        })?;
+                        }
+                    })?;
                     parsed_entries.push(entry);
                 }
             }
@@ -402,7 +415,7 @@ mod tests {
             ("allow_host", 2),
         ] {
             for value in [false, true] {
-                let parsed = parse_table(
+                let parsed = parse_table_same_file(
                     Path::new("config.toml"),
                     &table(&format!("{setting} = {value}")),
                 )
@@ -419,7 +432,7 @@ mod tests {
                 );
             }
         }
-        let mixed = parse_table(
+        let mixed = parse_table_same_file(
             Path::new("config.toml"),
             &table("allow_internet_egress = false\nallow_lan = true\nallow_host = false"),
         )
@@ -433,11 +446,23 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_table(Path::new("config.toml"), &table(""))
+            parse_table_same_file(Path::new("config.toml"), &table(""))
                 .unwrap()
                 .groups,
             SavedGroups::default()
         );
+    }
+
+    /// One fixture namespace as the scope a same-file resolve takes.
+    fn test_scope(
+        namespace: &EgressNamespace,
+    ) -> Option<crate::egress_reference::ReferenceScope<'_>> {
+        static HOME: std::sync::LazyLock<crate::config_sources::SourceAlias> =
+            std::sync::LazyLock::new(crate::config_sources::SourceAlias::home);
+        Some(crate::egress_reference::ReferenceScope::SameFile {
+            namespace,
+            alias: &HOME,
+        })
     }
 
     /// The set-less namespace every accepting test resolves against: a literal
@@ -452,7 +477,7 @@ mod tests {
 
     #[test]
     fn parse_accepts_settings_and_canonicalizes() {
-        let parsed = parse_table(
+        let parsed = parse_table_same_file(
             Path::new("user.toml"),
             &table(
                 r#"
@@ -464,7 +489,7 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
             ),
         )
         .unwrap()
-        .resolve(&no_sets())
+        .resolve(test_scope(&no_sets()))
         .unwrap();
         assert_eq!(
             parsed,
@@ -478,9 +503,9 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
                 &["10.0.0.5/32", "api.example.com"]
             )
         );
-        let empty = parse_table(Path::new("user.toml"), &table(""))
+        let empty = parse_table_same_file(Path::new("user.toml"), &table(""))
             .unwrap()
-            .resolve(&no_sets())
+            .resolve(test_scope(&no_sets()))
             .unwrap();
         assert_eq!(empty.groups, SavedGroups::default());
         assert!(empty.allowances().allowances().next().is_none());
@@ -498,7 +523,7 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
     #[test]
     fn mounts_key_in_network_table_gets_the_top_level_hint() {
         const SENTINEL: &str = "sk-live-SENTINEL-mounts";
-        let error = parse_table(
+        let error = parse_table_same_file(
             Path::new("user.toml"),
             &table(&format!("mounts = \"{SENTINEL}\"")),
         )
@@ -513,7 +538,7 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
         // Any other key, and a sentinel key, keep today's bytes.
         for key in ["mount", "mounts2", SENTINEL] {
             assert_eq!(
-                parse_table(Path::new("user.toml"), &table(&format!("{key} = true")))
+                parse_table_same_file(Path::new("user.toml"), &table(&format!("{key} = true")))
                     .unwrap_err()
                     .to_string(),
                 "[network]: unknown setting; supported settings are allow_internet_egress, \
@@ -526,7 +551,7 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
     fn parse_errors_name_the_setting_and_never_echo_values() {
         let sentinel = "sk-live-SENTINEL";
         for setting in &SETTINGS[..3] {
-            let error = parse_table(
+            let error = parse_table_same_file(
                 Path::new("user.toml"),
                 &table(&format!("{setting} = \"{sentinel}\"")),
             )
@@ -552,7 +577,7 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
                 "network.allow_egress[1]: unsupported scheme; use tcp:// or udp:// (or no scheme for all protocols)",
             ),
         ] {
-            let error = parse_table(Path::new("user.toml"), &table(&text))
+            let error = parse_table_same_file(Path::new("user.toml"), &table(&text))
                 .unwrap_err()
                 .to_string();
             assert_eq!(error, expected);
@@ -574,19 +599,19 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
         for (text, expected) in [
             (
                 format!("allow_egress = [\"10.0.0.1\", \"SET:{SENTINEL}\"]"),
-                "network.allow_egress[1]: an egress reference must name a set declared in the user config's own [egress_sets]; project and built-in configs cannot declare sets",
+                "network.allow_egress[1]: no file this project reads declares an egress set of that name",
             ),
             (
                 "allow_egress = [\"set:a b\"]".to_owned(),
-                "network.allow_egress[0]: an egress reference must be set:NAME with a valid egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])",
+                "network.allow_egress[0]: an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])",
             ),
             (
                 format!("allow_egress = [\"set:{SENTINEL}\\u0000\"]"),
-                "network.allow_egress[0]: an egress reference must be set:NAME with a valid egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])",
+                "network.allow_egress[0]: an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])",
             ),
         ] {
-            let error = parse_table(Path::new("user.toml"), &table(&text))
-                .and_then(|parsed| parsed.resolve(&sets))
+            let error = parse_table_same_file(Path::new("user.toml"), &table(&text))
+                .and_then(|parsed| parsed.resolve(test_scope(&sets)))
                 .unwrap_err()
                 .to_string();
             assert_eq!(error, expected, "{text}");
@@ -616,19 +641,19 @@ allow_egress = ["10.0.0.5", "10.0.0.5/32", "API.example.com.", "api.example.com"
                 "network.allow_egress[0]: port must be a decimal number 1-65535",
             ),
         ] {
-            let error = parse_table(Path::new("user.toml"), &table(&text))
-                .and_then(|parsed| parsed.resolve(&sets))
+            let error = parse_table_same_file(Path::new("user.toml"), &table(&text))
+                .and_then(|parsed| parsed.resolve(test_scope(&sets)))
                 .unwrap_err()
                 .to_string();
             assert_eq!(error, expected);
             assert!(!error.contains(SENTINEL));
         }
-        let resolved = parse_table(
+        let resolved = parse_table_same_file(
             Path::new("user.toml"),
             &table("allow_egress = [\"tool:443\"]"),
         )
         .unwrap()
-        .resolve(&sets)
+        .resolve(test_scope(&sets))
         .unwrap();
         let rendered: Vec<String> = resolved
             .allowances()

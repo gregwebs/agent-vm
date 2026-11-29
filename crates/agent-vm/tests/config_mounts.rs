@@ -1277,7 +1277,7 @@ fn a_guest_tilde_applies_to_set_and_tool_declarations() {
     );
 
     // Definitions alone select nothing, so the set is named explicitly.
-    let out = h.launch(&["--mount", "set-a"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:set-a"], "shell", &[]);
     let stderr = stderr_of(&out);
     let binds = bind_mounts(&debug_config_json(&stderr));
     assert!(
@@ -2851,13 +2851,7 @@ fn set_declaration(h: &Harness, set: &str, index: usize) -> String {
 
 /// The `[mount_sets]` body the rows below share: one set per mode, an outer set
 /// that composes them, and a repeated reference.
-const SETS_BODY: &str = "\
-[mount_sets]
-ro-set = [\"~/ro:/ro:ro\"]
-rw-set = [\"~/rw:/rw:rw\"]
-fork-set = [\"~/fork:/fork:fork\"]
-all-set = [\"ro-set\", \"rw-set\", \"fork-set\", \"ro-set\"]
-";
+const SETS_BODY: &str = "[mount_sets]\nro-set = [\"~/ro:/ro:ro\"]\nrw-set = [\"~/rw:/rw:rw\"]\nfork-set = [\"~/fork:/fork:fork\"]\nall-set = [\"set:ro-set\", \"set:rw-set\", \"set:fork-set\", \"set:ro-set\"]\n";
 
 /// A `mounts`/`[mount_sets]` document: the defaults line must precede the table.
 fn with_defaults(defaults: &str) -> String {
@@ -2906,7 +2900,7 @@ fn named_mount_sets_definitions_alone_select_nothing() {
 fn named_mount_sets_defaults_select_forward_and_nested_names() {
     let h = Harness::new();
     seed_set_sources(&h);
-    h.write_user(&with_defaults("\"all-set\""));
+    h.write_user(&with_defaults("\"set:all-set\""));
 
     let stderr = stderr_of(&h.launch(&[], "shell", &[]));
     let binds = bind_mounts(&debug_config_json(&stderr));
@@ -2943,7 +2937,7 @@ fn named_mount_sets_defaults_select_forward_and_nested_names() {
 fn named_mount_sets_opt_out_keeps_an_explicit_selection() {
     let h = Harness::new();
     seed_set_sources(&h);
-    h.write_user(&with_defaults("\"rw-set\""));
+    h.write_user(&with_defaults("\"set:rw-set\""));
     // Positive control first: the defaults select `rw`.
     let automatic = stderr_of(&h.launch(&[], "shell", &[]));
     assert!(
@@ -2953,7 +2947,11 @@ fn named_mount_sets_opt_out_keeps_an_explicit_selection() {
         "the control must select the default set: {automatic}"
     );
 
-    let stderr = stderr_of(&h.launch(&["--no-config-mounts", "--mount", "all-set"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(
+        &["--no-config-mounts", "--mount", "set:all-set"],
+        "shell",
+        &[],
+    ));
     let binds = bind_mounts(&debug_config_json(&stderr));
     let home = h.home_root.display().to_string();
     for (name, guest) in [("ro", "/ro"), ("rw", "/rw")] {
@@ -3022,21 +3020,22 @@ fn named_mount_sets_unknown_names_never_fall_back() {
     h.write_user("[mount_sets]\nother = []\n");
 
     let before = h.before();
-    let out = h.launch(&["--mount", "agent"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:agent"], "shell", &[]);
     let stderr = stderr_of(&out);
     assert!(
-        stderr.contains(&format!(
-            "mount set \"agent\" is not defined by any [mount_sets] in \"{}\"",
-            h.user_config().display()
-        )),
+        stderr.contains("\"set:agent\": no file this project reads declares mount set \"agent\""),
         "{stderr}"
     );
     h.assert_refused_before_launch_state(&out, &before, "parsing --mount");
 
     // Positive control: the definition that *does* exist is selected by name.
     seed_set_sources(&h);
-    h.write_user(&with_defaults("\"all-set\""));
-    let stderr = stderr_of(&h.launch(&["--no-config-mounts", "--mount", "all-set"], "shell", &[]));
+    h.write_user(&with_defaults("\"set:all-set\""));
+    let stderr = stderr_of(&h.launch(
+        &["--no-config-mounts", "--mount", "set:all-set"],
+        "shell",
+        &[],
+    ));
     assert!(
         bind_mounts(&debug_config_json(&stderr))
             .iter()
@@ -3045,19 +3044,34 @@ fn named_mount_sets_unknown_names_never_fall_back() {
     );
 }
 
-/// A per-selection modifier is refused for a name that exists and for one that
-/// does not: `agent:ro` is never a modified set, and never a relative path.
+/// Two colons after `set:` are alias plus name, never a modifier (G9), and
+/// three are malformed. Inverted in #738: this test used to pin the
+/// `SetModifier` refusal for `agent:ro`; that spelling is now a qualified
+/// lookup, so the refusal moved to the *shape* rule and to the alias it names.
 #[test]
 fn named_mount_sets_refuse_per_selection_modifiers() {
     let h = Harness::new();
     seed_set_sources(&h);
     h.write_user(SETS_BODY);
     for (selection, needle) in [
-        ("ro-set:ro", "a mount-set name is a bare name"),
-        ("all-set:fork", "a mount-set name is a bare name"),
-        ("all-set:/guest", "a mount-set name is a bare name"),
-        ("all-set:exclude=x", "a mount-set name is a bare name"),
-        ("unknown:ro", "a mount-set name is a bare name"),
+        (
+            "set:ro-set:ro:fork",
+            "a mount-set reference is set:NAME or set:ALIAS:NAME",
+        ),
+        (
+            "set:all-set::x",
+            "a mount-set reference is set:NAME or set:ALIAS:NAME",
+        ),
+        (
+            "set::x",
+            "a mount-set reference is set:NAME or set:ALIAS:NAME",
+        ),
+        (
+            // Two colons are a qualified lookup, so an alias that names no
+            // source is refused as exactly that: never "takes no modes".
+            "set:unknown:ro",
+            "\"unknown\" is not a source this project declares",
+        ),
     ] {
         let before = h.before();
         let out = h.launch(&["--mount", selection], "shell", &[]);
@@ -3090,23 +3104,23 @@ fn named_mount_sets_refuse_per_selection_modifiers() {
 fn named_mount_sets_reference_errors_refuse_load_under_every_option() {
     for (body, needle) in [
         (
-            "mounts = [\"nope\"]\n[mount_sets]\nunused = []\n",
-            "mounts[0] \"nope\": unknown mount set name",
+            "mounts = [\"set:nope\"]\n[mount_sets]\nunused = []\n",
+            "mounts[0] \"set:nope\": unknown mount set name",
         ),
         (
-            "[mount_sets]\nunused = [\"nope\"]\n",
-            "mount_sets[0][0] \"nope\": unknown mount set name",
+            "[mount_sets]\nunused = [\"set:nope\"]\n",
+            "mount_sets[0][0] \"set:nope\": unknown mount set name",
         ),
         (
-            "[mount_sets]\na = [\"a\"]\n",
+            "[mount_sets]\na = [\"set:a\"]\n",
             "mount_sets[0][0]: mount-set reference cycle",
         ),
         (
-            "[mount_sets]\na = [\"b\"]\nb = [\"a\"]\n",
+            "[mount_sets]\na = [\"set:b\"]\nb = [\"set:a\"]\n",
             "mount_sets[1][0]: mount-set reference cycle",
         ),
         (
-            "[mount_sets]\nisland = [\"island\"]\nroot = []\n",
+            "[mount_sets]\nisland = [\"set:island\"]\nroot = []\n",
             "mount_sets[0][0]: mount-set reference cycle",
         ),
     ] {
@@ -3150,7 +3164,7 @@ fn named_mount_sets_expansion_chain_refuses_before_state() {
         for index in 0..length {
             if index + 1 < length {
                 body.push_str(&format!(
-                    "s{index:04} = [\"/h/{index:04}:/g/{index:04}:ro\", \"s{:04}\"]\n",
+                    "s{index:04} = [\"/h/{index:04}:/g/{index:04}:ro\", \"set:s{:04}\"]\n",
                     index + 1
                 ));
             } else {
@@ -3197,7 +3211,7 @@ fn named_mount_sets_unused_missing_source_is_never_checked() {
         "{SETS_BODY}absent-set = [\"~/absent:/absent:ro\"]\nmissing-set = [\"{}:/missing:ro\"]\n",
         missing.display()
     ));
-    let stderr = stderr_of(&h.launch(&["--mount", "ro-set"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(&["--mount", "set:ro-set"], "shell", &[]));
     assert!(
         stderr.contains(CONFIG_MARKER),
         "an unselected set's missing source must not block the launch: {stderr}"
@@ -3211,7 +3225,7 @@ fn named_mount_sets_unused_missing_source_is_never_checked() {
 
     for name in ["absent-set", "missing-set"] {
         let before = h.before();
-        let out = h.launch(&["--mount", name], "shell", &[]);
+        let out = h.launch(&["--mount", &format!("set:{name}")], "shell", &[]);
         let stderr = stderr_of(&out);
         assert!(!out.status.success(), "{name}: {stderr}");
         h.assert_refused_before_launch_state(&out, &before, "canonicalizing");
@@ -3229,9 +3243,13 @@ fn named_mount_sets_duplicate_selections_bind_once() {
     let h = Harness::new();
     seed_set_sources(&h);
     h.write_user(&format!(
-        "mounts = [\"all-set\", \"ro-set\", \"all-set\"]\n{SETS_BODY}"
+        "mounts = [\"set:all-set\", \"set:ro-set\", \"set:all-set\"]\n{SETS_BODY}"
     ));
-    let stderr = stderr_of(&h.launch(&["--mount", "all-set", "--mount", "ro-set"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(
+        &["--mount", "set:all-set", "--mount", "set:ro-set"],
+        "shell",
+        &[],
+    ));
     let binds = bind_mounts(&debug_config_json(&stderr));
     for guest in ["/ro", "/rw", "/fork"] {
         let count = binds.iter().filter(|(_, bind, _)| bind == guest).count();
@@ -3263,20 +3281,20 @@ fn named_mount_sets_conflicts_are_refused_in_both_orders() {
     let _ = (&a, &b);
     // Defaults versus a selected set, both orders.
     conflict(
-        "mounts = [\"~/a:/g:ro\", \"s\"]\n[mount_sets]\ns = [\"~/b:/g:ro\"]\n",
+        "mounts = [\"~/a:/g:ro\", \"set:s\"]\n[mount_sets]\ns = [\"~/b:/g:ro\"]\n",
         &[],
     );
     conflict(
-        "mounts = [\"s\", \"~/b:/g:rw\"]\n[mount_sets]\ns = [\"~/a:/g:ro\"]\n",
+        "mounts = [\"set:s\", \"~/b:/g:rw\"]\n[mount_sets]\ns = [\"~/a:/g:ro\"]\n",
         &[],
     );
     // Set versus set, both orders.
     conflict(
-        "mounts = [\"one\", \"two\"]\n[mount_sets]\none = [\"~/a:/g:ro\"]\ntwo = [\"~/b:/g:ro\"]\n",
+        "mounts = [\"set:one\", \"set:two\"]\n[mount_sets]\none = [\"~/a:/g:ro\"]\ntwo = [\"~/b:/g:ro\"]\n",
         &[],
     );
     conflict(
-        "mounts = [\"two\", \"one\"]\n[mount_sets]\none = [\"~/a:/g:ro\"]\ntwo = [\"~/b:/g:ro\"]\n",
+        "mounts = [\"set:two\", \"set:one\"]\n[mount_sets]\none = [\"~/a:/g:ro\"]\ntwo = [\"~/b:/g:ro\"]\n",
         &[],
     );
     // Explicit CLI versus an explicitly selected set, both orders.
@@ -3287,9 +3305,9 @@ fn named_mount_sets_conflicts_are_refused_in_both_orders() {
         h2.write_user("[mount_sets]\ns = [\"~/b:/g:ro\"]\n");
         let direct = format!("{}:/g:ro", a.display());
         let argv: Vec<&str> = if reversed {
-            vec!["--no-config-mounts", "--mount", "s", "--mount", &direct]
+            vec!["--no-config-mounts", "--mount", "set:s", "--mount", &direct]
         } else {
-            vec!["--no-config-mounts", "--mount", &direct, "--mount", "s"]
+            vec!["--no-config-mounts", "--mount", &direct, "--mount", "set:s"]
         };
         let before = h2.before();
         let out = h2.launch(&argv, "shell", &[]);
@@ -3317,7 +3335,7 @@ fn named_mount_sets_allow_a_readwrite_parent_with_a_readonly_child() {
     std::fs::create_dir(&child).unwrap();
     std::fs::write(child.join("inner"), "inner").unwrap();
     h.write_user("[mount_sets]\ntree = [\"~/tree:/tree:rw\", \"~/tree/child:/tree/child:ro\"]\n");
-    let stderr = stderr_of(&h.launch(&["--mount", "tree"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(&["--mount", "set:tree"], "shell", &[]));
     let binds = bind_mounts(&debug_config_json(&stderr));
     assert!(
         binds
@@ -3345,7 +3363,7 @@ fn named_mount_sets_respect_the_shared_protections() {
     let h = Harness::new();
     h.write_user("[mount_sets]\ncfg = [\"~/.config:rw\"]\n");
     let before = h.before();
-    let out = h.launch(&["--mount", "cfg"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:cfg"], "shell", &[]);
     h.assert_refused_before_launch_state(&out, &before, &set_declaration(&h, "cfg", 0));
 
     // A live bind of the host Pi credential file.
@@ -3354,7 +3372,7 @@ fn named_mount_sets_respect_the_shared_protections() {
     write_file(&auth, "{\"token\":\"host\"}");
     h.write_user("[mount_sets]\npi-live = [\"~/.pi:ro\"]\n");
     let before = h.before();
-    let out = h.launch(&["--mount", "pi-live"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:pi-live"], "shell", &[]);
     h.assert_refused_before_launch_state(
         &out,
         &before,
@@ -3373,7 +3391,7 @@ fn named_mount_sets_respect_the_shared_protections() {
         file.display()
     ));
     let before = h.before();
-    let out = h.launch(&["--mount", "file"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:file"], "shell", &[]);
     h.assert_refused_before_launch_state(&out, &before, "a file can only be mounted read-only");
 
     // An agent-vm core guest path: refused with set-specific advice, and never
@@ -3382,7 +3400,7 @@ fn named_mount_sets_respect_the_shared_protections() {
     seed_source(&h, "a");
     h.write_user("[mount_sets]\ncore = [\"~/a:/agent-vm-state:ro\"]\n");
     let before = h.before();
-    let out = h.launch(&["--mount", "core"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:core"], "shell", &[]);
     let stderr = stderr_of(&out);
     assert!(
         stderr.contains("collides with an agent-vm core mount"),
@@ -3403,7 +3421,7 @@ fn named_mount_sets_respect_the_shared_protections() {
         h.home_root.display()
     ));
     let before = h.before();
-    let out = h.launch(&["--mount", "fork"], "aider", &[]);
+    let out = h.launch(&["--mount", "set:fork"], "aider", &[]);
     assert_eq!(
         stderr_of(&out).lines().next().unwrap_or_default(),
         persist_collision_message(&h.home_root.display().to_string())
@@ -3433,7 +3451,7 @@ fn named_mount_sets_keep_modes_follow_links_and_fork_seeding() {
          pi = [\"~/.pi:/pi-fork:fork\"]\n",
     );
 
-    let stderr = stderr_of(&h.launch(&["--mount", "skills"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(&["--mount", "set:skills"], "shell", &[]));
     let binds = bind_mounts(&debug_config_json(&stderr));
     let real = skills.join("real").display().to_string();
     assert!(
@@ -3443,7 +3461,7 @@ fn named_mount_sets_keep_modes_follow_links_and_fork_seeding() {
         "a follow-links target inside a set is discovered read-only: {binds:?}"
     );
 
-    let stderr = stderr_of(&h.launch(&["--mount", "seed"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(&["--mount", "set:seed"], "shell", &[]));
     assert!(
         stderr.contains(&initialized_fork(&src.display().to_string())),
         "{stderr}"
@@ -3456,7 +3474,7 @@ fn named_mount_sets_keep_modes_follow_links_and_fork_seeding() {
         data.display()
     );
 
-    let stderr = stderr_of(&h.launch(&["--mount", "pi"], "shell", &[]));
+    let stderr = stderr_of(&h.launch(&["--mount", "set:pi"], "shell", &[]));
     assert!(
         stderr.contains("Omitted host Pi credential file agent/auth.json"),
         "{stderr}"
@@ -3487,7 +3505,7 @@ fn named_mount_sets_do_not_change_provisioning() {
         let h = Harness::new();
         if with_sets {
             seed_source(&h, "a");
-            h.write_user("mounts = [\"a-set\"]\n[mount_sets]\na-set = [\"~/a:/a:ro\"]\n");
+            h.write_user("mounts = [\"set:a-set\"]\n[mount_sets]\na-set = [\"~/a:/a:ro\"]\n");
         }
         h.write_project(
             "[[tools]]\nname = \"t\"\ncommand = \"/bin/true\"\ncredentials = [\"my-service\"]\n\
@@ -3528,7 +3546,7 @@ fn named_mount_sets_do_not_change_provisioning() {
     for options in [
         vec![],
         vec!["--no-config-mounts"],
-        vec!["--no-config-mounts", "--mount", "a-set"],
+        vec!["--no-config-mounts", "--mount", "set:a-set"],
     ] {
         assert_eq!(
             facets(&options, true),
@@ -3545,7 +3563,7 @@ fn named_mount_sets_do_not_change_provisioning() {
 fn named_mount_sets_scan_repos_like_their_direct_twin() {
     let h = Harness::new();
     let checkout = seed_github_checkout(&h, "checkout", "example/visible");
-    h.write_user("mounts = [\"s\"]\n[mount_sets]\ns = [\"~/checkout:ro\"]\n");
+    h.write_user("mounts = [\"set:s\"]\n[mount_sets]\ns = [\"~/checkout:ro\"]\n");
     let configured = stderr_of(&h.launch(&[], "shell", &[]));
     assert_eq!(
         repo_scope(&configured),
@@ -3567,7 +3585,7 @@ fn named_mount_sets_scan_repos_like_their_direct_twin() {
     // between these two launches, so neither the absent nor the present scope can
     // come from different bytes.
     h.write_user(&format!(
-        "mounts = [\"scan\"]\n{SETS_BODY}scan = [\"~/checkout:ro\"]\n"
+        "mounts = [\"set:scan\"]\n{SETS_BODY}scan = [\"~/checkout:ro\"]\n"
     ));
     let unsuppressed = stderr_of(&h.launch(&[], "shell", &[]));
     assert_eq!(
@@ -3590,7 +3608,8 @@ fn named_mount_sets_scan_repos_like_their_direct_twin() {
         "the opt-out must say what it skipped: {suppressed}"
     );
     // ...and the explicit name still contributes under the same opt-out.
-    let explicit = stderr_of(&h.launch(&["--no-config-mounts", "--mount", "scan"], "shell", &[]));
+    let explicit =
+        stderr_of(&h.launch(&["--no-config-mounts", "--mount", "set:scan"], "shell", &[]));
     assert_eq!(
         repo_scope(&explicit),
         "==> GitHub repo scope (1): example/visible",
@@ -3633,19 +3652,18 @@ fn named_mount_sets_fork_identity_survives_every_declaration_form() {
         ),
         (
             // 3. Named default.
-            "mounts = [\"s\"]\n[mount_sets]\ns = [\"~/src:/f:fork\"]\n",
+            "mounts = [\"set:s\"]\n[mount_sets]\ns = [\"~/src:/f:fork\"]\n",
             vec![],
         ),
         (
             // 4. Nested named default through a renamed, reordered set.
-            "mounts = [\"outer\"]\n[mount_sets]\nouter = [\"zzz\", \"s\"]\n\
-             s = [\"~/src:/f:fork\"]\nzzz = []\n",
+            "mounts = [\"set:outer\"]\n[mount_sets]\nouter = [\"set:zzz\", \"set:s\"]\ns = [\"~/src:/f:fork\"]\nzzz = []\n",
             vec![],
         ),
         (
             // 5. Explicit set under the opt-out.
             "[mount_sets]\ns = [\"~/src:/f:fork\"]\n",
-            vec!["--no-config-mounts", "--mount", "s"],
+            vec!["--no-config-mounts", "--mount", "set:s"],
         ),
     ];
     for (body, options) in forms {
@@ -3685,7 +3703,7 @@ fn named_mount_sets_fork_identity_survives_every_declaration_form() {
     std::fs::create_dir(&src).unwrap();
     std::fs::write(src.join("seed"), "seed").unwrap();
     second.write_user("[mount_sets]\ns = [\"~/src:/f:fork\"]\n");
-    let seeded = stderr_of(&second.launch(&["--mount", "s"], "shell", &[]));
+    let seeded = stderr_of(&second.launch(&["--mount", "set:s"], "shell", &[]));
     assert!(seeded.contains("==> Initialized fork"), "{seeded}");
     let set_committed = only_fork_data(&second);
     std::fs::remove_file(src.join("seed")).unwrap();
@@ -3749,7 +3767,11 @@ fn named_mount_sets_are_never_inferred_from_tool_names() {
 
     // The control: the very same document does select both names explicitly, so
     // the absence above is the *selection rule*, not an unreadable set.
-    let named = stderr_of(&h.launch(&["--mount", "pi", "--mount", "pi-agent"], "shell", &[]));
+    let named = stderr_of(&h.launch(
+        &["--mount", "set:pi", "--mount", "set:pi-agent"],
+        "shell",
+        &[],
+    ));
     let binds = bind_mounts(&debug_config_json(&named));
     for guest in ["/ro", "/rw"] {
         assert!(
@@ -3757,7 +3779,7 @@ fn named_mount_sets_are_never_inferred_from_tool_names() {
             "{guest} must be bound when its set is named: {binds:?}"
         );
     }
-    // ...and `--mount pi` selected the *set*, not the tool: the verb is still
+    // ...and `--mount set:pi` selected the *set*, not the tool: the verb is still
     // `shell`, and the tool's own command never ran.
     assert!(
         named.contains("==> agent-vm-") && !named.contains("/bin/true"),
@@ -3792,7 +3814,7 @@ fn named_mount_sets_fail_only_when_a_launch_selects_both() {
     );
 
     for (name, source) in [("x", &a), ("y", &b)] {
-        let stderr = stderr_of(&h.launch(&["--mount", name], "shell", &[]));
+        let stderr = stderr_of(&h.launch(&["--mount", &format!("set:{name}")], "shell", &[]));
         let binds = bind_mounts(&debug_config_json(&stderr));
         assert!(
             binds
@@ -3804,7 +3826,16 @@ fn named_mount_sets_fail_only_when_a_launch_selects_both() {
 
     for order in [["x", "y"], ["y", "x"]] {
         let before = h.before();
-        let out = h.launch(&["--mount", order[0], "--mount", order[1]], "shell", &[]);
+        let out = h.launch(
+            &[
+                "--mount",
+                &format!("set:{}", order[0]),
+                "--mount",
+                &format!("set:{}", order[1]),
+            ],
+            "shell",
+            &[],
+        );
         let stderr = stderr_of(&out);
         assert!(
             stderr.contains("guest path /g is claimed by different declarations"),
@@ -3868,7 +3899,7 @@ fn named_mount_sets_empty_table_and_empty_set_select_nothing() {
         "an empty set selects nothing: {empty_set}"
     );
 
-    let selected = stderr_of(&h.launch(&["--mount", "empty"], "shell", &[]));
+    let selected = stderr_of(&h.launch(&["--mount", "set:empty"], "shell", &[]));
     assert!(
         selected.contains(CONFIG_MARKER),
         "`--mount` on an empty set is a legal no-op: {selected}"
@@ -3882,14 +3913,14 @@ fn named_mount_sets_empty_table_and_empty_set_select_nothing() {
 }
 
 /// Set names are case-sensitive lookups (decision A1): `A` and `a` are two
-/// sets, and `--mount agent` never finds `Agent`.
+/// sets, and `--mount set:agent` never finds `Agent`.
 #[test]
 fn named_mount_sets_look_up_names_case_sensitively() {
     let h = Harness::new();
     seed_set_sources(&h);
     h.write_user("[mount_sets]\nA = [\"~/ro:/ro:ro\"]\na = [\"~/rw:/rw\"]\n");
 
-    let upper = stderr_of(&h.launch(&["--mount", "A"], "shell", &[]));
+    let upper = stderr_of(&h.launch(&["--mount", "set:A"], "shell", &[]));
     let binds = bind_mounts(&debug_config_json(&upper));
     assert!(
         binds.iter().any(|(_, guest, _)| guest == "/ro"),
@@ -3900,7 +3931,7 @@ fn named_mount_sets_look_up_names_case_sensitively() {
         "`A` must not resolve to `a`: {binds:?}"
     );
 
-    let lower = stderr_of(&h.launch(&["--mount", "a"], "shell", &[]));
+    let lower = stderr_of(&h.launch(&["--mount", "set:a"], "shell", &[]));
     let binds = bind_mounts(&debug_config_json(&lower));
     assert!(
         binds.iter().any(|(_, guest, _)| guest == "/rw"),
@@ -3908,67 +3939,65 @@ fn named_mount_sets_look_up_names_case_sensitively() {
     );
 
     let before = h.before();
-    let out = h.launch(&["--mount", "Agent"], "shell", &[]);
+    let out = h.launch(&["--mount", "set:Agent"], "shell", &[]);
     let stderr = stderr_of(&out);
     assert!(
-        stderr.contains(&format!(
-            "mount set \"Agent\" is not defined by any [mount_sets] in \"{}\"",
-            h.user_config().display()
-        )),
+        stderr.contains("\"set:Agent\": no file this project reads declares mount set \"Agent\""),
         "{stderr}"
     );
     h.assert_refused_before_launch_state(&out, &before, "parsing --mount");
 }
 
-/// The project tier cannot introduce a mount-set namespace: it may neither
-/// define `[mount_sets]` (empty or not) nor select a user name from `mounts`.
-/// The refusal is the same project-tier rule `mounts` already had, so a project
-/// file cannot shadow a user set — or plant one in a checkout the guest writes.
+/// #738 P3 (AC1, AC4): the project tier declares and selects its own sets. A
+/// project `[mount_sets]` in the checkout is a legal inert declaration, and the
+/// project's own `mounts = ["set:agent"]` resolves to the project's set — never
+/// the user file's of the same name (G8's activation rule), because a project
+/// local name wins unqualified.
 #[test]
-fn named_mount_sets_cannot_be_declared_or_selected_by_the_project() {
-    // A real user set of that name, so "the project defined it" and "the project
-    // selected the user's" are both live possibilities the refusal must exclude.
+fn named_mount_sets_are_declared_and_selected_by_the_project() {
     let h = Harness::new();
     seed_set_sources(&h);
     h.write_user("[mount_sets]\nagent = [\"~/ro:/ro:ro\"]\n");
 
-    for (body, needle) in [
-        (
-            "[mount_sets]\n",
-            "mount_sets cannot be declared by the project config",
-        ),
-        (
-            "[mount_sets]\nagent = []\n",
-            "mount_sets cannot be declared by the project config",
-        ),
-        (
-            "[mount_sets]\nagent = [\"~/rw:/rw\"]\n",
-            "mount_sets cannot be declared by the project config",
-        ),
-    ] {
+    // A project table loads and grants nothing by itself: an empty table, an
+    // empty set and a populated one all launch with no set-selected bind.
+    for body in ["[mount_sets]\n", "[mount_sets]\nagent = []\n"] {
         h.write_project(body);
-        let before = h.before();
-        let out = h.launch(&[], "shell", &[]);
-        let stderr = stderr_of(&out);
+        let stderr = stderr_of(&h.launch(&[], "shell", &[]));
+        assert!(stderr.contains(CONFIG_MARKER), "{body}: {stderr}");
         assert!(
-            stderr.contains(&format!(
-                "config: \"{}\": {needle}",
-                h.project_config().display()
-            )),
-            "{body}: {stderr}"
+            !bind_mounts(&debug_config_json(&stderr))
+                .iter()
+                .any(|(_, guest, _)| guest == "/ro" || guest == "/rw"),
+            "{body}: a declaration selects nothing: {stderr}"
         );
-        h.assert_refused_before_launch_state(&out, &before, needle);
     }
 
-    // The user tier is untouched by the project's attempt: the same launch with
-    // no project file selects the user's set by name.
-    h.write_project("");
-    let stderr = stderr_of(&h.launch(&["--mount", "agent"], "shell", &[]));
+    // The project's own set is selected by the project, and it wins the name.
+    h.write_project("mounts = [\"set:agent\"]\n[mount_sets]\nagent = [\"~/rw:/rw\"]\n");
+    let stderr = stderr_of(&h.launch(&[], "shell", &[]));
+    let binds = bind_mounts(&debug_config_json(&stderr));
     assert!(
-        bind_mounts(&debug_config_json(&stderr))
-            .iter()
-            .any(|(_, guest, _)| guest == "/ro"),
-        "the user set must still be the one that resolves: {stderr}"
+        binds.iter().any(|(_, guest, _)| guest == "/rw"),
+        "the project's own set binds: {binds:?}"
+    );
+    assert!(
+        !binds.iter().any(|(_, guest, _)| guest == "/ro"),
+        "the user set of the same name must not answer: {binds:?}"
+    );
+
+    // A qualified reference still reaches the user file's set (AC4); the
+    // project's own automatic selection keeps its own bind, which is why the
+    // user's `/ro` can only come from the qualified spelling.
+    let stderr = stderr_of(&h.launch(&["--mount", "set:home:agent"], "shell", &[]));
+    let binds = bind_mounts(&debug_config_json(&stderr));
+    assert!(
+        binds.iter().any(|(_, guest, _)| guest == "/ro"),
+        "`set:home:agent` names the user holder: {binds:?}"
+    );
+    assert!(
+        binds.iter().any(|(_, guest, _)| guest == "/rw"),
+        "the project's automatic selection is unchanged: {binds:?}"
     );
 }
 
@@ -4082,14 +4111,7 @@ fn tool_mounts_select_shared_named_sets_without_tool_inference() {
     let _nested = seed_dir(&h, "nested");
     let _tool = seed_dir(&h, "agent-tool");
     h.write_user(
-        "[mount_sets]\nagent = [\"~/agents:/agents:rw\", \"nested\"]\n\
-         nested = [\"~/nested:/nested:ro\"]\nempty = []\n\
-         [[tools]]\nname = \"pi\"\ncommand = \"/bin/echo\"\nmounts = [\"agent\", \"empty\"]\n\
-         [[tools]]\nname = \"plain\"\ncommand = \"/bin/echo\"\n\
-         [[tools]]\nname = \"agent\"\ncommand = \"/bin/echo\"\n\
-         mounts = [\"~/agent-tool:/agent-tool:ro\"]\n\
-         network_requests = [\"agent-tool.example\"]\n\
-         persist = [\"agent-tool-state\"]\n",
+        "[mount_sets]\nagent = [\"~/agents:/agents:rw\", \"set:nested\"]\nnested = [\"~/nested:/nested:ro\"]\nempty = []\n[[tools]]\nname = \"pi\"\ncommand = \"/bin/echo\"\nmounts = [\"set:agent\", \"set:empty\"]\n[[tools]]\nname = \"plain\"\ncommand = \"/bin/echo\"\n[[tools]]\nname = \"agent\"\ncommand = \"/bin/echo\"\nmounts = [\"~/agent-tool:/agent-tool:ro\"]\nnetwork_requests = [\"agent-tool.example\"]\npersist = [\"agent-tool-state\"]\n",
     );
     let guests = verb_guests(&h, &[], "pi");
     assert!(guests.iter().any(|guest| guest == "/agents"));
@@ -4099,10 +4121,10 @@ fn tool_mounts_select_shared_named_sets_without_tool_inference() {
         "the tool's own leaf is not selected by a set name: {guests:?}"
     );
 
-    // A set name is never provisioned as a tool: `--mount agent` selects the set,
+    // A set name is never provisioned as a tool: `--mount set:agent` selects the set,
     // and the same-named tool's bind, requested name and persisted link all stay
     // out of the launch.
-    let stored = stderr_of(&h.launch(&["--mount", "agent"], "plain", &[]));
+    let stored = stderr_of(&h.launch(&["--mount", "set:agent"], "plain", &[]));
     let binds = sorted_binds(&debug_config_json(&stored));
     assert!(
         binds.iter().any(|(_, guest, _)| guest == "/agents"),
@@ -4172,10 +4194,7 @@ fn tool_list_mixes_set_and_direct_and_merges_with_defaults() {
     h.write_user(
         // The defaults and the tool list declare the *same* guest path with the
         // same declaration; the set names it a third time.
-        "mounts = [\"~/default:/default:ro\", \"~/shared:/shared:ro\"]\n\
-         [mount_sets]\nagent = [\"~/agents:/agents:rw\", \"~/shared:/shared:ro\"]\n\
-         [[tools]]\nname = \"pi\"\ncommand = \"/bin/echo\"\ntools = []\n\
-         mounts = [\"agent\", \"~/own:/own:ro\", \"~/shared:/shared:ro\"]\n",
+        "mounts = [\"~/default:/default:ro\", \"~/shared:/shared:ro\"]\n[mount_sets]\nagent = [\"~/agents:/agents:rw\", \"~/shared:/shared:ro\"]\n[[tools]]\nname = \"pi\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = [\"set:agent\", \"~/own:/own:ro\", \"~/shared:/shared:ro\"]\n",
     );
     let stderr = stderr_of(&h.launch(&[], "pi", &[]));
     assert!(
@@ -4293,8 +4312,7 @@ fn tool_mount_conflicts_name_every_opposing_declaration_pair() {
         // argv × set leaf
         ("argv/set", |h, b| {
             h.write_user(
-                "[mount_sets]\ns = [\"~/a:/g:ro\"]\n[[tools]]\nname = \"t\"\n\
-                     command = \"/bin/echo\"\ntools = []\nmounts = [\"s\"]\n",
+                "[mount_sets]\ns = [\"~/a:/g:ro\"]\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = [\"set:s\"]\n",
             );
             (
                 "t",
@@ -4319,9 +4337,7 @@ fn tool_mount_conflicts_name_every_opposing_declaration_pair() {
         // defaults × set leaf
         ("defaults/set", |h, _| {
             h.write_user(
-                "mounts = [\"~/a:/g:ro\"]\n[mount_sets]\ns = [\"~/b:/g:ro\"]\n\
-                     [[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = []\n\
-                     mounts = [\"s\"]\n",
+                "mounts = [\"~/a:/g:ro\"]\n[mount_sets]\ns = [\"~/b:/g:ro\"]\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = [\"set:s\"]\n",
             );
             (
                 "t",
@@ -4354,10 +4370,7 @@ fn tool_mount_conflicts_name_every_opposing_declaration_pair() {
         // is a load-site pointer rather than the leaf's declaration.
         ("set/tool", |h, _| {
             h.write_user(
-                "[mount_sets]\ns = [\"~/a:/g:ro\"]\n[[tools]]\nname = \"t\"\n\
-                     command = \"/bin/echo\"\ntools = [\"u\"]\nmounts = [\"s\"]\n\
-                     [[tools]]\nname = \"u\"\ncommand = \"/bin/echo\"\ntools = []\n\
-                     mounts = [\"~/b:/g:ro\"]\n",
+                "[mount_sets]\ns = [\"~/a:/g:ro\"]\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = [\"u\"]\nmounts = [\"set:s\"]\n[[tools]]\nname = \"u\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = [\"~/b:/g:ro\"]\n",
             );
             (
                 "t",
@@ -4737,7 +4750,7 @@ fn opt_out_removes_defaults_own_and_inherited_mounts_but_keeps_cli() {
         &[
             "--no-config-mounts",
             "--mount",
-            "s",
+            "set:s",
             "--mount",
             &format!("{}:/direct:ro", h.home_root.join("cli").display()),
         ],
@@ -4793,8 +4806,7 @@ fn tool_mount_opt_out_keeps_all_nonmount_facets_and_checks() {
     // A broken mount declaration still refuses under the opt-out: schema, set
     // cycles and closure conflicts are load facts, not selections.
     h.write_user(
-        "mounts = []\n[mount_sets]\ncyc = [\"cyc\"]\n\
-         [[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\nmounts = []\n",
+        "mounts = []\n[mount_sets]\ncyc = [\"set:cyc\"]\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\nmounts = []\n",
     );
     let before = h.before();
     let out = h.launch(&["--no-config-mounts"], "t", &[]);
@@ -4924,19 +4936,13 @@ fn tool_and_inherited_forks_preserve_identity_across_every_selector() {
         ),
         (
             "set",
-            "[mount_sets]\nrenamed-set = [\"~/src:/f:fork\"]\n\
-             [[tools]]\nname = \"solo\"\ncommand = \"/bin/echo\"\ntools = []\n\
-             mounts = [\"renamed-set\"]\n"
+            "[mount_sets]\nrenamed-set = [\"~/src:/f:fork\"]\n[[tools]]\nname = \"solo\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = [\"set:renamed-set\"]\n"
                 .to_string(),
             vec![],
         ),
         (
             "nested set, reordered edges",
-            "[mount_sets]\ninner = [\"~/src:/f:fork\"]\nouter = [\"inner\"]\n\
-             [[tools]]\nname = \"solo\"\ncommand = \"/bin/echo\"\ntools = [\"helper\"]\n\
-             mounts = [\"outer\"]\n\
-             [[tools]]\nname = \"helper\"\ncommand = \"/bin/echo\"\ntools = [\"leaf\"]\nmounts = []\n\
-             [[tools]]\nname = \"leaf\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = []\n"
+            "[mount_sets]\ninner = [\"~/src:/f:fork\"]\nouter = [\"set:inner\"]\n[[tools]]\nname = \"solo\"\ncommand = \"/bin/echo\"\ntools = [\"helper\"]\nmounts = [\"set:outer\"]\n[[tools]]\nname = \"helper\"\ncommand = \"/bin/echo\"\ntools = [\"leaf\"]\nmounts = []\n[[tools]]\nname = \"leaf\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = []\n"
                 .to_string(),
             vec![],
         ),
@@ -5256,10 +5262,7 @@ fn inherited_rw_parent_and_ro_child_keep_both_modes_in_either_order() {
             declared[1]
         };
         h.write_user(&format!(
-            "[mount_sets]\nleaf = [{in_set}]\n\
-             [[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = [\"u\"]\n\
-             mounts = [{direct}, \"leaf\"]\n\
-             [[tools]]\nname = \"u\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = []\n"
+            "[mount_sets]\nleaf = [{in_set}]\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\ntools = [\"u\"]\nmounts = [{direct}, \"set:leaf\"]\n[[tools]]\nname = \"u\"\ncommand = \"/bin/echo\"\ntools = []\nmounts = []\n"
         ));
         let binds = verb_binds(&h, &[], "t");
         let mode = |guest: &str| {

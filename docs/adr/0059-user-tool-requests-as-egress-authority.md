@@ -16,13 +16,26 @@ removed.** Authorizing a tool through `allow_tools` grants its own
 1-65535`), and `tool:443` is the literal hostname `tcp://tool:443`. Everything
 downstream of the reference — the closure budget, the canonicalization, the
 attribution — is unchanged. Everything
-below about `set:NAME` — resolution against the user file's own `[egress_sets]`,
-the verified read, entry-level attribution and the closure budget — still holds.
+below about `set:NAME` — resolution against the user file's own `[egress_sets]`
+(until 0.8.7, when any file's may hold the name —
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)), the verified
+read, entry-level attribution and the closure budget — still holds.
 
 **Amended in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**
 a `[[tools]]` declaration grants its own `network_requests` (no `allow_tools`
 entry is needed or accepted), and a declared `default_tools` contributor grants
 its requests to the shell affordance and to an authored direct route.
+
+**Amended in 0.8.7 by
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+reference is `set:[ALIAS:]NAME`, and it may name a set held by any file the
+launch reads. `set:NAME` resolves project-local first, then through the
+project's `use_egress`, then against the one file that declares the name, and a
+qualified spelling names its holder outright; a sourced file's reference
+resolves inside that file. A resolved reference is identified by `(resolved
+file, exact name)`, the first-use spelling still renders notices, and `doctor`
+now attributes each persisted row to the file that wrote it (a row two files
+wrote prints under each) rather than one list per namespace.
 
 ## Context
 
@@ -35,8 +48,10 @@ them would let a repo widen access.
 An `allow_egress` entry (persisted or `--allow-egress`) may be an **egress
 reference**: `tool:NAME` grants that tool's own `network_requests`, each as an
 exact `tcp://HOST:PORT` hostname allowance; `set:NAME` grants the closure of a
-user `[egress_sets]` entry — its literals, its `tool:` expansions and its nested
-sets, compiled once at load.
+`[egress_sets]` entry — its literals, its `tool:` expansions and its nested
+sets, compiled once at load. (In 0.7.32 that entry was the user config's only;
+since 0.8.7 it may be in any file the launch reads —
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
 
 `tool:NAME` resolves **only** against tools declared in the user config file.
 Never the project tier, even when the project's definition is the launchable
@@ -77,8 +92,8 @@ to make that one paste.
 
 ## Implementation notes (#506)
 
-The operational reference is [USAGE → Egress references (user
-tools)](../../USAGE.md#egress-references-user-tools). What is worth recording
+The operational reference is [USAGE → Egress
+references](../../USAGE.md#egress-references). What is worth recording
 here is the shape, and the one part that is machine-checked.
 
 **Routing is a proved kernel, and it is the only new contract.**
@@ -173,12 +188,15 @@ notice line is byte-identical to 0.7.30. The host-proxy refusal gains
 `, including via tool:X,` in the same condition, and `doctor` gains a
 `persisted egress references in "<file>" [network]:` block listing each
 reference's expansion (user-authored authority, so it is listed, not bounded like
-ADR-0039's repository metadata).
+ADR-0039's repository metadata). Since 0.8.7 the block prints under **each file
+that wrote a row**, naming the holder when it is not the author, and a row two
+files wrote prints under each
+([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
 
 ## Implementation notes (#511)
 
 The operational reference is
-[USAGE → Egress sets (user config)](../../USAGE.md#egress-sets-user-config). What
+[USAGE → Egress sets](../../USAGE.md#egress-sets). What
 is worth recording is the shape, the two places this slice deliberately reuses a
 proved rule, and the one compatibility claim.
 

@@ -28,6 +28,7 @@ use crate::egress_policy::Allowance;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
+    sync::Arc,
 };
 use vstd::prelude::*;
 
@@ -106,15 +107,28 @@ struct SetId(usize);
 /// `Set` keeps the target's id because the walk needs edges, and the lookup that
 /// produced it is the one that proved the name exists. #735 removed the `Tool`
 /// bound with the `tool:` reference it carried (ADR-0075).
-#[derive(Debug, PartialEq, Eq)]
+///
+/// `External` and `Pending` exist only for the project config (#738 P3): a bare
+/// name the project does not itself declare, and every qualified spelling, are
+/// foreign leaves answered after the source reads. A sourced file has neither —
+/// its entries bind at its own read, inside its own table (AC3).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Bound {
     Literal(Allowance),
     Set(SetId),
+    /// A foreign set already resolved to its declaring file's closure.
+    External {
+        identity: crate::set_scope::SetIdentity,
+        closure: std::sync::Arc<[Allowance]>,
+    },
+    /// A project entry whose lookup is deferred until every source is read (G3).
+    Pending(crate::set_reference::SetReference),
 }
 
 /// A syntactically valid `[egress_sets]`: names, bound entries and the
-/// dependency-first order. Nothing here has resolved a tool yet.
-#[derive(Debug, PartialEq, Eq)]
+/// dependency-first order. Nothing here has resolved a tool yet, and a project's
+/// `Pending` entries are unanswered until [`compile_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedEgressSets {
     names: Vec<EgressSetName>,
     definitions: Vec<Vec<Bound>>,
@@ -129,16 +143,18 @@ pub(crate) struct ParsedEgressSets {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct EgressSets {
     index: BTreeMap<EgressSetName, SetId>,
-    closures: Vec<Vec<Allowance>>,
+    /// Per set, its unique allowances in first-seen order, as a shared handle: a
+    /// lookup is an `Arc` bump, never a payload copy (#738 B4.4).
+    closures: Vec<Arc<[Allowance]>>,
     work: usize,
 }
 
 impl EgressSets {
     /// What `name` grants, or `None` when the file does not declare it.
-    pub(super) fn closure(&self, name: &EgressSetName) -> Option<&[Allowance]> {
+    pub(super) fn closure(&self, name: &EgressSetName) -> Option<Arc<[Allowance]>> {
         self.index
             .get(name)
-            .map(|set| self.closures[set.0].as_slice())
+            .map(|set| Arc::clone(&self.closures[set.0]))
     }
 }
 
@@ -178,6 +194,13 @@ pub(crate) enum EgressSetError {
         definition: usize,
         index: usize,
     },
+    /// A project entry's lookup, refused after the reads (#738 G3): the set
+    /// resolver's value-free sentence at this entry's site.
+    Scope {
+        definition: usize,
+        index: usize,
+        error: Box<crate::set_scope::SetScopeError>,
+    },
     ExpansionWorkLimit,
     ReferenceOrder,
 }
@@ -215,6 +238,11 @@ impl fmt::Display for EgressSetError {
                 f,
                 "egress_sets[{definition}][{index}]: egress-set reference cycle"
             ),
+            Self::Scope {
+                definition,
+                index,
+                error,
+            } => write!(f, "egress_sets[{definition}][{index}]: {error}"),
             Self::ExpansionWorkLimit => write!(
                 f,
                 "egress_sets: expansion work exceeds limit of {MAX_EGRESS_SET_EXPANSION_WORK} \
@@ -252,7 +280,10 @@ impl ExpansionWork {
 /// *sorted* keys rather than TOML's order, then entries. Nothing here looks at the
 /// tools, which is why structure surfaces before tool validation — and why a cycle
 /// needs no more than the names.
-pub(super) fn parse(value: &toml::Value) -> Result<ParsedEgressSets, EgressSetError> {
+pub(super) fn parse(
+    value: &toml::Value,
+    policy: crate::set_reference::ReferencePolicy,
+) -> Result<ParsedEgressSets, EgressSetError> {
     let table = value.as_table().ok_or(EgressSetError::NotTable)?;
     let mut pairs: Vec<(&String, &toml::Value)> = table.iter().collect();
     pairs.sort_by(|a, b| a.0.cmp(b.0));
@@ -293,17 +324,36 @@ pub(super) fn parse(value: &toml::Value) -> Result<ParsedEgressSets, EgressSetEr
                 index: index_in_set,
                 error,
             };
-            bound.push(match super::AllowanceEntry::parse(text).map_err(site)? {
-                super::AllowanceEntry::Literal(allowance) => Bound::Literal(allowance),
-                // A forward reference is legal: every name is bound above, from
-                // the one TOML parse, before any entry is read.
-                super::AllowanceEntry::Reference(reference) => {
-                    match index.get(reference.set_name()) {
-                        Some(&target) => Bound::Set(target),
-                        None => return Err(site(super::EntryError::UnknownSet)),
+            bound.push(
+                match super::AllowanceEntry::parse_in_file(text, policy).map_err(site)? {
+                    super::AllowanceEntry::Literal(allowance) => Bound::Literal(allowance),
+                    // A forward reference is legal: every name is bound above, from
+                    // the one TOML parse, before any entry is read. A **qualified**
+                    // reference never binds locally (G9), whatever names this file
+                    // declares.
+                    super::AllowanceEntry::Reference(reference) => {
+                        let local = (!reference.written.is_qualified())
+                            .then(|| index.get(reference.set_name()).copied())
+                            .flatten();
+                        match (local, policy) {
+                            (Some(target), _) => Bound::Set(target),
+                            // The project's foreign leaves are answered after the
+                            // reads, so their lookup waits (G3, G11).
+                            (None, crate::set_reference::ReferencePolicy::Project) => {
+                                Bound::Pending(reference.written.clone())
+                            }
+                            (None, crate::set_reference::ReferencePolicy::SameFile) => {
+                                return Err(site(super::EntryError::Scope(Box::new(
+                                    crate::set_scope::SetScopeError::Unknown {
+                                        key: crate::set_scope::SetKey::Egress,
+                                        reference: reference.written.clone(),
+                                    },
+                                ))));
+                            }
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         definitions.push(bound);
     }
@@ -344,6 +394,8 @@ fn walk(definitions: &[Vec<Bound>]) -> Result<Vec<SetId>, EgressSetError> {
             let index = *next;
             *next += 1;
             let Bound::Set(target) = entries[index] else {
+                // A literal, or a project entry's foreign leaf: no local edge, so
+                // it can neither close nor extend this file's own cycle.
                 continue;
             };
             match visit_decision(colors[target.0]) {
@@ -378,6 +430,73 @@ fn walk(definitions: &[Vec<Bound>]) -> Result<Vec<SetId>, EgressSetError> {
 /// declaration order, so the first failure — an entry error or exhaustion — is the
 /// one reported (R19). No earlier stage is re-ordered to make that nicer.
 pub(super) fn compile(parsed: ParsedEgressSets) -> Result<EgressSets, EgressSetError> {
+    finish(parsed)
+}
+
+/// Compile the **project** config's sets against the load's already-built scopes
+/// (#738 P3, AC4).
+///
+/// `scope` holds every read source and no project table at all, so a bare name
+/// the project declares binds locally first (via `bind_project_entry`'s name
+/// index) and every other reference is a foreign leaf whose holder was read
+/// before this call. A qualified reference bypasses the local index entirely, so
+/// `set:home:x` is never answered by the project's own `x` (G9).
+///
+/// Foreign leaves are not edges of the project's graph: a cycle cannot escape
+/// into another file, and a foreign `x` naming this project's `x` cannot exist
+/// because the other file was read and compiled without a project table.
+pub(super) fn compile_with(
+    parsed: ParsedEgressSets,
+    scope: &crate::set_scope::SourceScope<crate::egress_reference::EgressNamespace>,
+) -> Result<EgressSets, EgressSetError> {
+    let ParsedEgressSets {
+        names,
+        mut definitions,
+        order,
+    } = parsed;
+    let index: BTreeMap<&EgressSetName, SetId> = names
+        .iter()
+        .enumerate()
+        .map(|(definition, name)| (name, SetId(definition)))
+        .collect();
+    for (definition, entries) in definitions.iter_mut().enumerate() {
+        for (index_in_set, entry) in entries.iter_mut().enumerate() {
+            let Bound::Pending(reference) = entry else {
+                continue;
+            };
+            let site = |error| EgressSetError::Scope {
+                definition,
+                index: index_in_set,
+                error: Box::new(error),
+            };
+            match scope
+                .bind_project_entry(reference, |name| {
+                    EgressSetName::parse(name)
+                        .ok()
+                        .and_then(|parsed| index.get(&parsed).copied())
+                })
+                .map_err(site)?
+            {
+                crate::set_scope::ProjectEdge::Local(target) => *entry = Bound::Set(target),
+                crate::set_scope::ProjectEdge::Foreign(resolved) => {
+                    *entry = Bound::External {
+                        identity: resolved.identity,
+                        closure: resolved.closure,
+                    };
+                }
+            }
+        }
+    }
+    finish(ParsedEgressSets {
+        names,
+        definitions,
+        order,
+    })
+}
+
+/// The shared compile: validate the walk covered every definition, then fold each
+/// set in the postorder.
+fn finish(parsed: ParsedEgressSets) -> Result<EgressSets, EgressSetError> {
     let ParsedEgressSets {
         names,
         definitions,
@@ -397,7 +516,7 @@ pub(super) fn compile(parsed: ParsedEgressSets) -> Result<EgressSets, EgressSetE
     }
 
     let mut work = ExpansionWork { used: 0 };
-    let mut closures: Vec<Vec<Allowance>> = vec![Vec::new(); definitions.len()];
+    let mut closures: Vec<Arc<[Allowance]>> = vec![Arc::from([]); definitions.len()];
     let mut compiled = vec![false; definitions.len()];
     for set in &order {
         // A hash index, not a scan: a wide closure would otherwise be quadratic in
@@ -405,27 +524,41 @@ pub(super) fn compile(parsed: ParsedEgressSets) -> Result<EgressSets, EgressSetE
         let mut seen: HashSet<Allowance> = HashSet::new();
         let mut unique: Vec<Allowance> = Vec::new();
         // Per set, so a repeated child costs one membership probe rather than a
-        // pass over its closure.
-        let mut children: HashSet<SetId> = HashSet::new();
+        // pass over its closure. Local children and foreign identities are two
+        // keys: a repeated foreign leaf is skipped **before** it is traversed
+        // (#738 B4.4).
+        let mut children: HashSet<ChildKey> = HashSet::new();
         for entry in &definitions[set.0] {
             match entry {
                 Bound::Literal(allowance) => {
                     admit_allowance(&mut seen, &mut unique, allowance, &mut work)?;
                 }
                 Bound::Set(child) => {
-                    if !children.insert(*child) {
+                    if !children.insert(ChildKey::Local(*child)) {
                         continue;
                     }
                     if !compiled[child.0] {
                         return Err(EgressSetError::ReferenceOrder);
                     }
-                    for allowance in &closures[child.0] {
+                    for allowance in closures[child.0].iter() {
                         admit_allowance(&mut seen, &mut unique, allowance, &mut work)?;
                     }
                 }
+                Bound::External { identity, closure } => {
+                    if !children.insert(ChildKey::Foreign(identity.clone())) {
+                        continue;
+                    }
+                    for allowance in closure.iter() {
+                        admit_allowance(&mut seen, &mut unique, allowance, &mut work)?;
+                    }
+                }
+                // A sourced file binds every entry at its own read, and the
+                // project's were replaced by `compile_with`. Reaching one here is
+                // an internal ordering bug, not a config error: refuse closed.
+                Bound::Pending(_) => return Err(EgressSetError::ReferenceOrder),
             }
         }
-        closures[set.0] = unique;
+        closures[set.0] = Arc::from(unique);
         compiled[set.0] = true;
     }
 
@@ -441,6 +574,14 @@ pub(super) fn compile(parsed: ParsedEgressSets) -> Result<EgressSets, EgressSetE
         closures,
         work: work.used,
     })
+}
+
+/// One distinct child of a definition: a set this file declares, or a foreign
+/// set's identity (#738 B4.4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ChildKey {
+    Local(SetId),
+    Foreign(crate::set_scope::SetIdentity),
 }
 
 /// Admit one candidate allowance: charge it, then fold it into the closure.

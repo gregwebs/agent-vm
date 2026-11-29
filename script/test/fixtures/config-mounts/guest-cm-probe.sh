@@ -231,7 +231,7 @@ row_tool_optout() {
         "$(tree "$probe/tool/shell-own")" "$(tree "$probe/tool/default")" "$project"
 }
 
-# CM-T9: an explicit `--mount agent` returns exactly the agent topology — both
+# CM-T9: an explicit `--mount set:agent` returns exactly the agent topology — both
 # read-only trees included, not only the nested one — and nothing about the other
 # automatic sources. Selecting a set named like a tool provisions no tool: the
 # same-named tool's own leaf and its `persist` link are read here, and CM-T9-control
@@ -251,7 +251,7 @@ row_tool_set_explicit() {
 # CM-T9-control: the positive control for the two observables above. The tool named
 # exactly like the `agent` set *is* this launch, so its own read-only leaf and its
 # declared `persist` link both have to appear; the same statements printing
-# `absent` under `--mount agent` is then a real measurement.
+# `absent` under `--mount set:agent` is then a real measurement.
 row_tool_agent_name() {
     printf 'CM-T9-control agent-tool=%s agent-tool-state=%s\n' \
         "$(marker "$probe/tool/agent-tool/marker")" "$(tree "$cm_home/agent-tool-state")"

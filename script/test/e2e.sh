@@ -191,8 +191,11 @@ OWNED_BUILDER=""
 # schema error; 0.8.4 pins every `trust = false` source before decoding; 0.8.5
 # writes the root image through the verified project-config writer; 0.8.6
 # retired `allow_tools`, so every `[[tools]]` declaration is a launch verb and
-# the key is refused. Version 0.8.6 is the minimum branch contract; these VM
-# fixtures do not themselves exercise the pin gate.
+# the key is refused; 0.8.7 moved set references to `set:[ALIAS:]NAME`, makes a
+# bare mount word a refusal, and accepts `[mount_sets]`/`[egress_sets]` in every
+# tier, which is the complete #738 dialect. Version 0.8.7 is the minimum branch
+# contract; these
+# VM fixtures do not themselves exercise the pin gate.
 candidate_reads_host_managed_config() {
   local bin="$1" version major minor patch
   version="$("$bin" --version 2>/dev/null | awk 'NR == 1 {print $2}')" || return 1
@@ -206,7 +209,7 @@ candidate_reads_host_managed_config() {
   patch="${version#*.*.}"
   patch="${patch%%[!0-9]*}"
   [ "$major" -gt 0 ] ||
-    { [ "$major" -eq 0 ] && { [ "$minor" -gt 8 ] || { [ "$minor" -eq 8 ] && [ "$patch" -ge 6 ]; }; }; }
+    { [ "$major" -eq 0 ] && { [ "$minor" -gt 8 ] || { [ "$minor" -eq 8 ] && [ "$patch" -ge 7 ]; }; }; }
 }
 
 [[ -x "$AGENT_VM" ]] || die "launcher not found at $AGENT_VM; build it with
@@ -232,15 +235,46 @@ candidate_refuses_the_retired_key() {
   rm -rf "$home"
 }
 
+# #738: the version string is not the dialect. Ask the exact binary that will run
+# the fixtures whether it reads the `set:[ALIAS:]NAME` mount grammar: a bare word
+# must be refused with the migration, and the `set:` spelling must load and print
+# the user row. A negative alone would pass a binary that refuses everything, so
+# the positive twin is required too. HOME *and* the working directory are both
+# isolated, and `mounts` precedes the table header so it is a top-level key.
+candidate_reads_the_738_mount_grammar() {
+  local bin="$1" root rc
+  root="$(mktemp -d "${TMPDIR:-/tmp}/agent-vm-dialect.XXXXXX")" || return 1
+  mkdir -p "$root/.config/agent-vm" "$root/work" || return 1
+  # Negative: a bare word is refused with the migration.
+  printf 'mounts = ["x"]\n[mount_sets]\nx = []\n' >"$root/.config/agent-vm/config.toml" || return 1
+  (cd "$root/work" && HOME="$root" "$bin" doctor) >"$root/out" 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q 'a bare word is not a mount declaration' "$root/out"; then
+    rm -rf "$root"
+    return 1
+  fi
+  # Positive twin: the set: spelling loads. The user row renders only on a
+  # successful load, so a candidate that refuses everything fails here.
+  printf 'mounts = ["set:x"]\n[mount_sets]\nx = []\n' >"$root/.config/agent-vm/config.toml" || return 1
+  (cd "$root/work" && HOME="$root" "$bin" doctor) >"$root/out" 2>&1
+  if ! grep -q '^user: .*(found, 0 tools)$' "$root/out" || grep -q 'is not a mount declaration' "$root/out"; then
+    rm -rf "$root"
+    return 1
+  fi
+  rm -rf "$root"
+}
+
 # Both launch candidates must be built from this branch, not only the debug one:
 # the retained-default, upgrade and pins rows switch between them under one
 # seeded project store, and a legacy reader would mask an un-migrated candidate.
 for candidate in "$AGENT_VM" "$AGENT_VM_DEV_BIN" "$AGENT_VM_RELEASE_BIN"; do
   [[ -x "$candidate" ]] || continue
   candidate_reads_host_managed_config "$candidate" ||
-    die "the launcher at $candidate is older than 0.8.6; it reads <project>/.agent-vm/config.toml instead of the host-managed project config (ADR-0073), predates explicit tool authorization (ADR-0075), cannot read [[sources]] tables (ADR-0076), does not pin trust = false sources (ADR-0077), has the old set-default host-record setter instead of the verified project-config writer (ADR-0078), or still accepts the retired allow_tools key (#749). Rebuild it from this branch."
+    die "the launcher at $candidate is older than 0.8.7; it reads <project>/.agent-vm/config.toml instead of the host-managed project config (ADR-0073), predates explicit tool authorization (ADR-0075), cannot read [[sources]] tables (ADR-0076), does not pin trust = false sources (ADR-0077), has the old set-default host-record setter instead of the verified project-config writer (ADR-0078), still accepts the retired allow_tools key (#749), or reads the pre-#738 mount grammar. Rebuild it from this branch."
   candidate_refuses_the_retired_key "$candidate" ||
     die "the launcher at $candidate accepts the retired allow_tools key, so it predates #749's cutover however its version string reads; rebuild it from this branch."
+  candidate_reads_the_738_mount_grammar "$candidate" ||
+    die "the launcher at $candidate does not read the #738 mount grammar: it must refuse a bare mount word with the set:/./ migration and load the same list written with set:NAME. Rebuild it from this branch."
 done
 
 command -v docker >/dev/null 2>&1 || die "docker is required but not on PATH"

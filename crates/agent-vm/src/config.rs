@@ -137,7 +137,9 @@ use crate::config_authority::{self, AuthorityTriggers, ContentApprovalPolicy as 
 use crate::config_mounts::{self, ResolvedMountList, UserMounts};
 use crate::egress_reference::{self, EgressNamespace};
 use crate::host_paths::FinalComponent;
+use crate::set_scope::{SetChoice, SetKey};
 use crate::user_network::{self, UserNetwork};
+use std::sync::Arc;
 
 use crate::network_requests::{NetworkRequests, RequestTier};
 use std::{
@@ -239,6 +241,10 @@ pub(crate) struct ConfigPaths {
     /// path, so a launch cannot read one `config.toml` and expand `~/` against a
     /// different home.
     pub(crate) home: Option<PathBuf>,
+    /// The captured `ProjectDir`: the only base a `./` or relative host path in
+    /// any config file's `mounts` may expand against (#738). Independent of
+    /// `home`, because a load can have a project root without a usable home.
+    pub(crate) project_root: Option<PathBuf>,
 }
 
 impl ConfigPaths {
@@ -271,6 +277,7 @@ impl ConfigPaths {
                     },
                 }),
             home,
+            project_root: Some(project.path().to_path_buf()),
         }
     }
 
@@ -315,6 +322,9 @@ impl ConfigPaths {
             user,
             project: Some(crate::project_config::ProjectTierPaths::uncaptured(project)),
             home,
+            // No captured root, so a `./` entry is `ProjectUnavailable` rather
+            // than silently expanded against a path this fixture never captured.
+            project_root: None,
         }
     }
 }
@@ -329,8 +339,9 @@ pub(crate) struct ConfigReport {
     images: ConfiguredImages,
     user_network: Option<UserNetwork>,
     user_mounts: Option<UserMounts>,
-    /// The user file's own tools as an egress-reference namespace (ADR-0059).
-    user_tools: Option<EgressNamespace>,
+    /// The one resolver both set kinds and both flags answer through (#738).
+    /// Cheap to clone: every table is a shared handle.
+    set_scopes: crate::set_scope::SetScopes,
     uses_defaults: bool,
     conflicts: Vec<ConfigConflict>,
     /// What the project config sourced (ADR-0074), in declaration order.
@@ -397,22 +408,24 @@ impl ConfigReport {
         self.user_network.as_ref()
     }
 
-    /// The namespace a CLI `set:NAME` resolves against: the **user tier's own**
-    /// `[egress_sets]`, from the same read as their trust verdict, captured before
-    /// the cross-tier merge (ADR-0059).
+    /// The one resolver both set kinds and both flags answer through (#738,
+    /// AC4): the load's scope per kind, each holding every read source's compiled
+    /// table and the project's own.
     ///
-    /// `None` when there is no user file at all, which is why a reference then
-    /// reports "no user config file was found" rather than an unknown set. Read
-    /// before `into_launch_catalog` consumes the report, like [`Self::images`].
-    pub(crate) fn user_tool_requests(&self) -> Option<&EgressNamespace> {
-        self.user_tools.as_ref()
+    /// Read before `into_launch_catalog` consumes the report, like
+    /// [`Self::images`], because a CLI `set:[ALIAS:]NAME` is parsed after the
+    /// catalog build.
+    pub(crate) fn set_scopes(&self) -> &crate::set_scope::SetScopes {
+        &self.set_scopes
     }
 
     /// The verified user mount configuration, `Some` when the file declares
     /// `mounts` or `[mount_sets]` — present-empty and definitions-only included:
-    /// a file that declared either key is authority-bearing, and its namespace is
-    /// what an explicit `--mount NAME` resolves against. Read before
-    /// `into_launch_catalog` consumes the report, like [`Self::images`].
+    /// a file that declared either key is authority-bearing. Its *namespace* is
+    /// no longer read here: a `--mount set:[ALIAS:]NAME` resolves through
+    /// [`Self::set_scopes`], so the flag and the project config answer alike
+    /// (#738). Read before `into_launch_catalog` consumes the report, like
+    /// [`Self::images`].
     pub(crate) fn user_mounts(&self) -> Option<&UserMounts> {
         self.user_mounts.as_ref()
     }
@@ -1944,7 +1957,12 @@ pub(crate) fn load_with_content_approval(
         // authorizes its own top-level `mounts` and `[network]` (ADR-0076 R3).
         verified: project_verified,
     } = match &paths.project {
-        Some(project) => read_project_tier(project, paths.home.as_deref(), &mut work)?,
+        Some(project) => read_project_tier(
+            project,
+            paths.home.as_deref(),
+            paths.project_root.as_deref(),
+            &mut work,
+        )?,
         None => ProjectRead::unavailable(),
     };
     let (sources, project_image) = match &paths.project {
@@ -1999,6 +2017,7 @@ pub(crate) fn load_with_content_approval(
                 entry.path(),
                 paths.route(),
                 paths.home.as_deref(),
+                paths.project_root.as_deref(),
                 &mut work,
                 &mut budget,
             )?;
@@ -2015,6 +2034,7 @@ pub(crate) fn load_with_content_approval(
                 verified_project,
                 paths.route(),
                 paths.home.as_deref(),
+                paths.project_root.as_deref(),
                 &mut work,
                 &mut budget,
             )?;
@@ -2035,6 +2055,7 @@ pub(crate) fn load_with_content_approval(
                 paths.route(),
                 boundary.as_ref(),
                 paths.home.as_deref(),
+                paths.project_root.as_deref(),
                 &mut work,
                 &mut budget,
             )?
@@ -2111,6 +2132,30 @@ pub(crate) fn load_with_content_approval(
         Some(index) => reads[index].tier.clone(),
         None => not_sourced_tier(paths.user.as_deref()),
     };
+    // #738 B1.3: the declared-alias inventory and the default user file's own
+    // alias, both derived from the reads this load made. `present` is false only
+    // for a declared file that does not exist — in practice the default user
+    // config, which a project may source without having one. A CLI
+    // `set:ALIAS:NAME` needs these, and a project refusal must mask whatever the
+    // CLI would have done, so they are captured here once.
+    let alias_scope = crate::config_sources::AliasScope::new(
+        sources
+            .entries()
+            .iter()
+            .map(|entry| crate::config_sources::DeclaredAlias {
+                alias: entry.alias().clone(),
+                present: reads.iter().any(|read| {
+                    &read.alias == entry.alias()
+                        && matches!(read.tier.status(), TierStatus::Found { .. })
+                }),
+                path: entry.path().to_path_buf(),
+            })
+            .collect(),
+        reads
+            .iter()
+            .find(|read| read.is_default_user)
+            .map(|read| read.alias.clone()),
+    );
 
     let images = resolve_images(project_image, &sources, &reads, project_config_path)?;
     // An `allow = false` source's `image` is inert only when the project config
@@ -2121,6 +2166,160 @@ pub(crate) fn load_with_content_approval(
         .filter(|row| matches!(row.status(), SourceImageStatus::Inert))
         .map(|row| row.alias().clone())
         .collect();
+
+    // #738 B1.3/B3.2/P3: the load's one scope per set kind, built from the reads —
+    // after the pending check (G3) and after `resolve_images`, so every lookup
+    // this phase defers happens here and nothing else moves.
+    //
+    // Every read source is a holder (#738 P3): `trust` true or false, `allow` true
+    // or false. Its alias, its file, the wording a refusal uses, the verdict that
+    // read captured and its compiled table are what a `set:ALIAS:NAME` asks for.
+    let mut mount_holders: Vec<crate::set_scope::SourceHolder<config_mounts::MountSetTable>> =
+        Vec::new();
+    let mut egress_holders: Vec<crate::set_scope::SourceHolder<EgressNamespace>> = Vec::new();
+    for read in &reads {
+        let Some(file) = read.tier.path() else {
+            continue;
+        };
+        let describe = if read.is_default_user {
+            format!("user config {}", crate::one_line::quoted_path(file))
+        } else {
+            format!(
+                "source {} {}",
+                read.alias.as_str(),
+                crate::one_line::quoted_path(file)
+            )
+        };
+        let gate = match read.contents.reference_trust.clone() {
+            Some(trust) => crate::set_scope::HolderGate::Measured(trust),
+            None => crate::set_scope::HolderGate::ReadGate,
+        };
+        let file: Arc<Path> = Arc::from(file);
+        mount_holders.push(crate::set_scope::SourceHolder {
+            alias: read.alias.clone(),
+            file: Arc::clone(&file),
+            describe: describe.clone(),
+            gate: gate.clone(),
+            // A present file with no mount field is still a holder: "who is
+            // `home`?" is answered by the file, and its verdict is what a
+            // qualified reference must see first (A1).
+            table: read
+                .contents
+                .mounts
+                .as_ref()
+                .map(UserMounts::set_table)
+                .unwrap_or_else(config_mounts::MountSetTable::empty),
+        });
+        egress_holders.push(crate::set_scope::SourceHolder {
+            alias: read.alias.clone(),
+            file: Arc::clone(&file),
+            describe,
+            gate,
+            table: read
+                .contents
+                .reference_tools
+                .clone()
+                .unwrap_or_else(|| EgressNamespace::empty_for(&file)),
+        });
+    }
+    let scope_error = |error: crate::set_scope::SetScopeError| {
+        anyhow!(
+            "config: {}: {error}",
+            crate::one_line::quoted_path(project_config_path.unwrap_or(Path::new("")))
+        )
+    };
+    let mounts_sources = crate::set_scope::SourceScope::new(
+        SetKey::Mounts,
+        project_config_path,
+        alias_scope.clone(),
+        mount_holders,
+        project_contents.use_mounts.take().unwrap_or_default(),
+    )
+    .map_err(scope_error)?;
+    let egress_sources = crate::set_scope::SourceScope::new(
+        SetKey::Egress,
+        project_config_path,
+        alias_scope.clone(),
+        egress_holders,
+        project_contents.use_egress.take().unwrap_or_default(),
+    )
+    .map_err(scope_error)?;
+    let project_file = project_config_path.unwrap_or(Path::new(""));
+    let mut pending = project_contents.pending.take();
+    // L2: the project's `[egress_sets]`, whose foreign leaves are answered now
+    // that every source was read and its verdict captured. Then L3: its
+    // `[mount_sets]`, with local edges bound from its own preindexed names first.
+    let project_egress = EgressNamespace::project(
+        project_file,
+        pending
+            .as_mut()
+            .and_then(|pending| pending.egress_sets.take()),
+        &egress_sources,
+    )
+    .map_err(|error| {
+        anyhow!(
+            "config: {}: {error}",
+            crate::one_line::quoted_path(project_file)
+        )
+    })?;
+    let project_mounts = match pending.as_mut().and_then(|pending| pending.mounts.as_mut()) {
+        Some(declared) => Some(declared.compile_sets(&mounts_sources, &mut work).map_err(
+            |error| {
+                anyhow!(
+                    "config: {}: {error}",
+                    crate::one_line::quoted_path(project_file)
+                )
+            },
+        )?),
+        None => None,
+    };
+    let set_scopes = crate::set_scope::SetScopes {
+        mounts: mounts_sources.launch(Some(crate::set_scope::ProjectHolder {
+            file: Arc::from(project_file),
+            table: project_mounts.unwrap_or_else(config_mounts::MountSetTable::empty),
+        })),
+        egress: egress_sources.launch(Some(crate::set_scope::ProjectHolder {
+            file: Arc::from(project_file),
+            table: project_egress,
+        })),
+    };
+
+    // L4-L6: the project's own consumers bind now, through a scope that holds
+    // every source and the project's own compiled tables, so a project reference
+    // never binds before the reads and a forward local name can never bind to a
+    // source.
+    if let Some(mut pending) = pending {
+        let project_file = project_config_path.unwrap_or(Path::new(""));
+        let (defaults, tool_lists) = match pending.mounts.take() {
+            Some(declared) => declared
+                .bind_consumers(&set_scopes.mounts, &mut work)
+                .map_err(|error| {
+                    anyhow!(
+                        "config: {}: {error}",
+                        crate::one_line::quoted_path(project_file)
+                    )
+                })?,
+            None => (None, config_mounts::ToolMountLists::empty()),
+        };
+        project_contents.adopted_mounts = defaults;
+        project_contents.tools = finish_tools(pending.tools, tool_lists)?;
+        project_contents.network = match pending.network.take() {
+            Some(parsed) => Some(
+                parsed
+                    .resolve(Some(crate::egress_reference::ReferenceScope::Project {
+                        scope: &set_scopes.egress,
+                        file: project_file,
+                    }))
+                    .map_err(|error| {
+                        anyhow!(
+                            "config: {}: {error}",
+                            crate::one_line::quoted_path(project_file)
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+    }
 
     // ADR-0076 R4.2/R4.3: union the adopted top-level `mounts` and `[network]`
     // tables in `[[sources]]` order, then the project config's.
@@ -2196,6 +2395,9 @@ pub(crate) fn load_with_content_approval(
         });
     }
 
+    // #738: every `use_mounts`/`use_egress` choice was validated by the scope's
+    // constructor, against the namespace it names, whether or not a reference
+    // consumes it (the `use_tools` shape).
     let defaults_apply = user_contents.tools.is_empty()
         && project_contents.tools.is_empty()
         && !any_allowed_source_configures_tools
@@ -2229,7 +2431,7 @@ pub(crate) fn load_with_content_approval(
         images,
         user_network: network,
         user_mounts: mounts,
-        user_tools: user_contents.reference_tools,
+        set_scopes,
         uses_defaults,
         conflicts,
         sources: SourcesReport {
@@ -2282,7 +2484,12 @@ pub(crate) fn inspect_pinned_sources(
     let mut work = config_mounts::MountExpansionWork::fresh();
     let ProjectRead {
         declared, verified, ..
-    } = read_project_tier(project, paths.home.as_deref(), &mut work)?;
+    } = read_project_tier(
+        project,
+        paths.home.as_deref(),
+        paths.project_root.as_deref(),
+        &mut work,
+    )?;
     let sources = declared_sources(paths, declared.sources.as_ref(), &project.config)?;
     let all_declared_keys = declared_pin_keys(sources.entries(), Some(&project.config))?;
 
@@ -2467,6 +2674,10 @@ struct TierContents {
     /// The project config's `use_tools`, in declaration order. Every other tier
     /// refuses the key, so this is `Some` for the project only.
     use_tools: Option<Vec<(crate::config_sources::SourceAlias, ToolName)>>,
+    /// The project config's `use_mounts`/`use_egress` choices (#738), validated
+    /// for grammar and duplicates at parse and for existence after the reads.
+    use_mounts: Option<Vec<SetChoice>>,
+    use_egress: Option<Vec<SetChoice>>,
     image: Option<ConfiguredImage>,
     /// The user tier's egress-reference namespace, built from these sets. `None`
     /// for the project tier and for an absent user file.
@@ -2475,6 +2686,28 @@ struct TierContents {
     /// read so a launch of one of its tools can be refused by the verdict of the
     /// very bytes that declared it (#749, E8).
     reference_trust: Option<crate::config_authority::ReferenceTrust>,
+    /// The project config's parsed-but-unbound half (#738, G11). `Some` only for
+    /// the project tier: everything here is a *lookup*, which cannot be answered
+    /// until every source has been read.
+    pending: Option<ProjectPending>,
+}
+
+/// A project config validated in place except for the three lookups (G11).
+///
+/// The lists and tables are parsed and their own syntax decided by `build_tier`;
+/// what is left is answering `set:` references and merging the results, which
+/// must happen after the reads and after the pending check (G3). Holding this as
+/// one value is what keeps `mounts`, tool `mounts` and `[network]` from being
+/// bound at three different moments.
+struct ProjectPending {
+    mounts: Option<config_mounts::DeclaredMounts>,
+    /// Validated in place (E8) but unfinished: `finish_tools` attaches the lists
+    /// once they have been bound, so a draft can never reach `catalog_names`.
+    tools: Vec<ToolDraft>,
+    network: Option<user_network::ParsedUserNetwork>,
+    /// #738 P3: the project's own `[egress_sets]`, whose foreign leaves are
+    /// answered after the reads and whose cycle was already walked at parse.
+    egress_sets: Option<egress_reference::ParsedEgressSets>,
 }
 
 impl TierContents {
@@ -2483,12 +2716,15 @@ impl TierContents {
             tools: Vec::new(),
             default_tools: None,
             use_tools: None,
+            use_mounts: None,
+            use_egress: None,
             image: None,
             network: None,
             mounts: None,
             adopted_mounts: None,
             reference_tools: None,
             reference_trust: None,
+            pending: None,
         }
     }
 }
@@ -2498,7 +2734,9 @@ impl TierContents {
 /// reference scope's identity.
 #[derive(Clone, Copy)]
 enum FileTierKind<'a> {
-    User,
+    /// The default user config, under the alias its project gave it (#738): the
+    /// alias keys the identity and the `ALIAS:NAME` label a two-holder view needs.
+    User(&'a crate::config_sources::SourceAlias),
     Project,
     Source(&'a crate::config_sources::SourceAlias),
 }
@@ -2506,12 +2744,28 @@ enum FileTierKind<'a> {
 impl FileTierKind<'_> {
     fn origin(self, file: &Path) -> ToolOrigin {
         match self {
-            FileTierKind::User => ToolOrigin::User(file.to_path_buf()),
+            FileTierKind::User(_) => ToolOrigin::User(file.to_path_buf()),
             FileTierKind::Project => ToolOrigin::Project(file.to_path_buf()),
             FileTierKind::Source(alias) => ToolOrigin::Source {
                 alias: alias.clone(),
                 file: file.to_path_buf(),
             },
+        }
+    }
+}
+
+/// Which reference policy a tier's mount and egress lists are parsed with (AC3).
+///
+/// The project config and the command line may name a holder; every sourced file —
+/// the default user config included — resolves a reference inside itself and
+/// refuses a qualified one, because a file cannot know which alias a project gave
+/// it. P1's project namespace is still empty, so a project reference is refused as
+/// unknown rather than resolved; P2 gives it a scope.
+fn reference_policy(kind: FileTierKind<'_>) -> crate::set_reference::ReferencePolicy {
+    match kind {
+        FileTierKind::Project => crate::set_reference::ReferencePolicy::Project,
+        FileTierKind::User(_) | FileTierKind::Source(_) => {
+            crate::set_reference::ReferencePolicy::SameFile
         }
     }
 }
@@ -2628,7 +2882,7 @@ fn refuse_retired_keys(document: &toml::Table, path: &Path) -> Result<()> {
 /// The site itself comes from [`crate::config_schema::misplaced_key`], the one
 /// classifier the writer also reads; this list is the reader's *policy* (which
 /// keys must sit at the root), never a second list of top-level names.
-const ROOT_ONLY_KEYS: [&str; 2] = ["default_tools", "use_tools"];
+const ROOT_ONLY_KEYS: [&str; 4] = ["default_tools", "use_egress", "use_mounts", "use_tools"];
 
 /// Refuse a root-only key that landed inside a table (#749).
 ///
@@ -2877,12 +3131,14 @@ impl SourceBytes {
 /// vanishes before the read is an error, not a quiet fallback. A final symlink is
 /// followed, and the bytes are read before the verdict: that is the user tier's
 /// shipped rule and it is unchanged.
+#[allow(clippy::too_many_arguments)] // the read context: route, both captured bases, work, budget
 fn read_default_user_source(
     entry: &crate::config_sources::SourceEntry,
     project: Option<&config_authority::VerifiedProject>,
     user_path: &Path,
     route: &crate::project_config::RouteAnchor,
     home: Option<&Path>,
+    project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
     budget: &mut SourceBytes,
 ) -> Result<(TierReport, TierContents, InertDeclarations)> {
@@ -2963,8 +3219,9 @@ fn read_default_user_source(
             authorized: verification.authorized,
             references: verification.references,
         },
-        FileTierKind::User,
+        FileTierKind::User(entry.alias()),
         home,
+        project_root,
         work,
     )?;
     Ok((report, contents, inert))
@@ -3000,6 +3257,7 @@ fn first_tool_mounts(document: &toml::Table) -> Option<usize> {
 fn read_project_tier(
     project: &crate::project_config::ProjectTierPaths,
     home: Option<&Path>,
+    project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
 ) -> Result<ProjectRead> {
     // Every store-route outcome is named, including the one that checks nothing
@@ -3064,6 +3322,7 @@ fn read_project_tier(
         TierAuthority::Project(verified.authorized()),
         FileTierKind::Project,
         home,
+        project_root,
         work,
     )?;
     Ok(ProjectRead {
@@ -3086,6 +3345,7 @@ fn read_trusted_source(
     project: Option<&config_authority::VerifiedProject>,
     route: &crate::project_config::RouteAnchor,
     home: Option<&Path>,
+    project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
     budget: &mut SourceBytes,
 ) -> Result<(TierReport, TierContents, InertDeclarations)> {
@@ -3129,6 +3389,7 @@ fn read_trusted_source(
         },
         FileTierKind::Source(entry.alias()),
         home,
+        project_root,
         work,
     )?;
     Ok((report, contents, inert))
@@ -3152,6 +3413,7 @@ fn read_source_tier(
     route: &crate::project_config::RouteAnchor,
     boundary: Option<&crate::project_config::CheckoutBoundary>,
     home: Option<&Path>,
+    project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
     budget: &mut SourceBytes,
 ) -> Result<SourceReadOutcome> {
@@ -3184,6 +3446,7 @@ fn read_source_tier(
                 TierAuthority::Source(adopted),
                 FileTierKind::Source(entry.alias()),
                 home,
+                project_root,
                 work,
             )?;
             Ok(SourceReadOutcome::Approved {
@@ -3614,6 +3877,7 @@ fn build_tier(
     authority: TierAuthority<'_>,
     kind: FileTierKind<'_>,
     home: Option<&Path>,
+    project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
 ) -> Result<(TierReport, TierContents)> {
     // ADR-0076: flat sourcing. `read_project_tier` has already taken the project's
@@ -3656,13 +3920,6 @@ fn build_tier(
         TierAuthority::Source(adopted) => *adopted,
         _ => authorized.map(config_authority::AdoptedAuthority::from_verified),
     };
-    // `[mount_sets]` and `[egress_sets]` stay the default user config's until
-    // #738; every other tier refuses them by presence, empty tables included.
-    match kind {
-        FileTierKind::Project => refuse_non_user_sets(&raw, path, RefusingTier::Project)?,
-        FileTierKind::Source(_) => refuse_non_user_sets(&raw, path, RefusingTier::Source)?,
-        FileTierKind::User => {}
-    }
     let parsed_network = match raw.network.as_ref() {
         Some(value) => {
             // A present field always produced a token (presence *is* the
@@ -3676,30 +3933,34 @@ fn build_tier(
                 ));
             };
             Some(
-                user_network::from_authorized_value(adopted, value).map_err(|error| {
-                    anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-                })?,
+                user_network::from_authorized_value(adopted, value, reference_policy(kind))
+                    .map_err(|error| {
+                        anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
+                    })?,
             )
         }
         None => None,
     };
-    let parsed_sets = match raw.egress_sets.as_ref() {
+    // #738 P3: sets are legal declarations in every tier. They grant nothing by
+    // themselves — a set is selected by `--mount set:NAME`, a project or tool
+    // list, a nested entry, or nothing at all — and only the built-in catalog
+    // still refuses them by presence (`refuse_builtin_authority`).
+    let mut parsed_sets = match raw.egress_sets.as_ref() {
         Some(value) => {
-            // As for `[network]` and `mounts`: presence *is* the trigger, so a
-            // present field always produced a token. Refusing rather than skipping
-            // keeps that invariant load-bearing — dropping definitions a file
+            // A `trust = true` file and the default user config parse under the
+            // verified token they already hold; an approved `trust = false`
+            // source's read was its gate, and it declares sets like any other
+            // file. Presence *is* the trigger, so dropping definitions a file
             // declares must never be the quiet outcome.
-            let Some(authorized) = authorized else {
-                return Err(anyhow!(
-                    "config: {}: [egress_sets]: authority was not measured",
-                    crate::one_line::quoted_path(path)
-                ));
+            let parsed = match authorized {
+                Some(authorized) => {
+                    egress_reference::parse_sets(authorized, value, reference_policy(kind))
+                }
+                None => egress_reference::parse_declared_sets(value, reference_policy(kind)),
             };
-            Some(
-                egress_reference::parse_sets(authorized, value).map_err(|error| {
-                    anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-                })?,
-            )
+            Some(parsed.map_err(|error| {
+                anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
+            })?)
         }
         None => None,
     };
@@ -3710,13 +3971,15 @@ fn build_tier(
     // is pinned before decoding (#736). Demanding the ADR-0040 token for them here
     // would refuse a shape the project tier is now allowed to declare.
     let tool_mounts_need_a_token =
-        matches!(kind, FileTierKind::User) && !tool_mount_values.is_empty();
+        matches!(kind, FileTierKind::User(_)) && !tool_mount_values.is_empty();
     let mut mounts = None;
     let mut adopted_mounts = None;
-    if matches!(kind, FileTierKind::User) {
+    let mut declared_mounts = None;
+    let mut pending_network: Option<user_network::ParsedUserNetwork> = None;
+    if matches!(kind, FileTierKind::User(_)) {
         if raw.mounts.is_some() || raw.mount_sets.is_some() || tool_mounts_need_a_token {
             // One parser for all three fields: a sets-only file still needs the
-            // verified token, because a `--mount NAME` may select one of its sets,
+            // verified token, because a `--mount set:NAME` may select one of its sets,
             // and a file whose only mount field is inside a tool must still be
             // parsed here or its declarations would reach `validate_tools`
             // unparsed.
@@ -3734,6 +3997,10 @@ fn build_tier(
                     tools: &tool_mount_values,
                 },
                 home,
+                project_root,
+                // Every sourced file — this user file included — resolves a set
+                // reference inside itself and refuses a qualified one (AC3).
+                config_mounts::ReferencePolicy::SameFile,
                 work,
             )
             .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
@@ -3746,68 +4013,143 @@ fn build_tier(
             }
             mounts = Some(parsed);
         }
-    } else if let Some(value) = raw.mounts.as_ref() {
-        let Some(adopted) = adopted.as_ref() else {
-            return Err(anyhow!(
-                "config: {}: mounts: authority was not measured",
-                crate::one_line::quoted_path(path)
-            ));
-        };
-        adopted_mounts = Some(
-            config_mounts::from_adopted_defaults(adopted, value, home).map_err(|error| {
-                anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-            })?,
-        );
-    }
-    let image = validate_image(raw.image.as_deref(), path)?;
-    // A project or sourced file's tool `mounts` are parsed here, with zero
-    // host-path I/O and charged to the load's one counter. #749 makes them
-    // active: the declaration is the authority, so the tool's own launch selects
-    // them like any user-tier tool's. The built-in tier's refusal already fired
-    // by presence.
-    let tool_lists = match (kind, mounts.as_mut()) {
-        (FileTierKind::User, Some(mounts)) => mounts.take_tool_lists(),
-        (FileTierKind::User, None) => config_mounts::ToolMountLists::empty(),
-        (FileTierKind::Project | FileTierKind::Source(_), _) if tool_mount_values.is_empty() => {
-            config_mounts::ToolMountLists::empty()
-        }
-        (FileTierKind::Project | FileTierKind::Source(_), _) => {
-            config_mounts::parse_declared_tool_mounts(path, &tool_mount_values, home, work)
+    } else if matches!(kind, FileTierKind::Project) {
+        // #738 B3.1 (E4, E5, E7): the project's lists and its own set definitions
+        // are parsed and their own bytes decided here — entry syntax, direct
+        // normalization, the direct–direct claim, the set names and the local
+        // edges between them — but every foreign `set:` reference stays
+        // unresolved. Answering one against a file whose content is not yet
+        // approved would decide access from unapproved bytes, so the lookup moves
+        // after the reads (G3, G11).
+        if raw.mounts.is_some() || raw.mount_sets.is_some() || !tool_mount_values.is_empty() {
+            declared_mounts = Some(
+                config_mounts::DeclaredMounts::parse(
+                    path,
+                    config_mounts::MountValues {
+                        defaults: raw.mounts.as_ref(),
+                        sets: raw.mount_sets.as_ref(),
+                        tools: &tool_mount_values,
+                    },
+                    config_mounts::host_syntax(home, project_root),
+                    work,
+                )
                 .map_err(|error| {
                     anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-                })?
+                })?,
+            );
         }
+    } else if matches!(kind, FileTierKind::Source(_)) {
+        // #738 P3: one tokenless parse for a sourced file's whole mount
+        // configuration. Its sets, its own `set:NAME` references and each tool's
+        // list are bound by the same binder as the verified user file's, with a
+        // **same-file** policy: a reference resolves inside this file and a
+        // qualified spelling is refused (AC3). An `allow = false` source's
+        // top-level `mounts` is already gone (`record_inert`), so a reference
+        // there is inert rather than refused.
+        if raw.mounts.is_some() || raw.mount_sets.is_some() || !tool_mount_values.is_empty() {
+            let parsed = config_mounts::from_declared_value(
+                path,
+                config_mounts::MountValues {
+                    defaults: raw.mounts.as_ref(),
+                    sets: raw.mount_sets.as_ref(),
+                    tools: &tool_mount_values,
+                },
+                home,
+                project_root,
+                work,
+            )
+            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
+            if raw.mounts.is_some() {
+                adopted_mounts = parsed.defaults().cloned();
+            }
+            mounts = Some(parsed);
+        }
+    }
+    let image = validate_image(raw.image.as_deref(), path)?;
+    // A sourced file's tool `mounts` are parsed here, with zero host-path I/O and
+    // charged to the load's one counter. #749 makes them active: the declaration
+    // is the authority, so the tool's own launch selects them like any user-tier
+    // tool's. The built-in tier's refusal already fired by presence.
+    //
+    // The project is the exception (G4): its tool lists live in
+    // `DeclaredMounts`, which answers their `set:` references only after the
+    // reads, so they cannot be attached here.
+    let tool_lists = match mounts.as_mut() {
+        Some(mounts) => mounts.take_tool_lists(),
+        None => config_mounts::ToolMountLists::empty(),
     };
-    let tools = validate_tools(raw.tools, kind.origin(path), tool_lists)?;
+    // G4/G11: the project's tools are validated in place but finished only once
+    // its own lists have been bound, against the project's own declarations — by
+    // name, and never against an empty catalog or a source's set.
+    let (tools, drafts) = if matches!(kind, FileTierKind::Project) {
+        (
+            Vec::new(),
+            validate_tool_drafts(raw.tools, kind.origin(path))?,
+        )
+    } else {
+        (
+            validate_tools(raw.tools, kind.origin(path), tool_lists)?,
+            Vec::new(),
+        )
+    };
+    let declared_tools = if drafts.is_empty() {
+        tools.len()
+    } else {
+        drafts.len()
+    };
     // #749: the two grant fields. `default_tools` is accepted wherever a launch
     // can be configured; `use_tools` is the project's own choice, refused by the
     // other tiers here — the embedded catalog included, through
     // `refuse_builtin_authority`.
     let default_tools = validate_default_tools(raw.default_tools, kind, path)?;
     let use_tools = validate_use_tools(raw.use_tools, kind, path)?;
+    // #738: the two set-choice keys. Grammar and duplicates now; existence after
+    // the reads, where every holder is known (the scope's constructor).
+    let use_mounts = validate_use_sets(raw.use_mounts, SetKey::Mounts, kind, path)?;
+    let use_egress = validate_use_sets(raw.use_egress, SetKey::Egress, kind, path)?;
     // This tier's own validated tools, before `merge` and from the same read as
-    // the verdict: the only namespace an egress reference may resolve against
-    // (ADR-0059). The project tier gets `None`, so it can never be one.
-    let reference_tools = match &reference_trust {
-        Some(trust) => {
-            let namespace = EgressNamespace::new(trust.clone(), parsed_sets).map_err(|error| {
+    // the verdict: every namespace a `set:NAME` in `[network]` may resolve
+    // against (ADR-0059, #738). A sourced file always has one — an empty table
+    // answers "this file declares no set" and carries its verdict for a
+    // qualified reference's check (A1). The project tier's table is compiled after
+    // the reads and is never one of these (G11).
+    let reference_tools = match &kind {
+        FileTierKind::Project => None,
+        _ => Some(match &reference_trust {
+            Some(trust) => {
+                EgressNamespace::new(trust.clone(), parsed_sets.clone()).map_err(|error| {
+                    anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
+                })?
+            }
+            // An approved `trust = false` source: its read was the gate, and its
+            // sets resolve inside itself alone (AC3).
+            None => EgressNamespace::declared(path, parsed_sets.clone()).map_err(|error| {
                 anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-            })?;
-            Some(namespace)
-        }
-        None => None,
+            })?,
+        }),
     };
     let network = match parsed_network {
+        Some(parsed) if matches!(kind, FileTierKind::Project) => {
+            // Deferred with the rest of the project's lookups (G11). Syntax and
+            // entry classification already happened in `from_authorized_value`.
+            pending_network = Some(parsed);
+            None
+        }
         Some(parsed) => {
-            // Only the default user config has an `[egress_sets]` namespace until
-            // #738, so a `set:NAME` reference in any other tier's `[network]` is
-            // refused for the file (ADR-0076 R3), never resolved against another
-            // file's names.
-            let resolved = match (&reference_tools, kind) {
-                (Some(namespace), FileTierKind::User) => parsed.resolve(namespace),
-                _ => parsed.resolve_without_sets(),
+            // A sourced file — the default user config included — resolves a
+            // `set:NAME` reference inside itself, and only there (AC3). A file
+            // with no `[egress_sets]` namespace of its own (an approved-pin
+            // `trust = false` source) answers no reference at all.
+            let alias = match kind {
+                FileTierKind::User(alias) | FileTierKind::Source(alias) => alias,
+                FileTierKind::Project => {
+                    unreachable!("the project's [network] is deferred above")
+                }
             };
-            Some(resolved.map_err(|error| {
+            let scope = reference_tools.as_ref().map(|namespace| {
+                crate::egress_reference::ReferenceScope::SameFile { namespace, alias }
+            });
+            Some(parsed.resolve(scope).map_err(|error| {
                 anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
             })?)
         }
@@ -3817,20 +4159,26 @@ fn build_tier(
     Ok((
         TierReport {
             path: Some(path.to_path_buf()),
-            status: TierStatus::Found {
-                declared_tools: tools.len(),
-            },
+            status: TierStatus::Found { declared_tools },
         },
         TierContents {
             tools,
             default_tools,
             use_tools,
+            use_mounts,
+            use_egress,
             image,
             network,
             mounts,
             adopted_mounts,
             reference_tools,
             reference_trust,
+            pending: matches!(kind, FileTierKind::Project).then(|| ProjectPending {
+                mounts: declared_mounts.take(),
+                tools: drafts,
+                network: pending_network.take(),
+                egress_sets: parsed_sets.take(),
+            }),
         },
     ))
 }
@@ -3846,23 +4194,9 @@ fn sources_refusal(file: &Path) -> anyhow::Error {
     )
 }
 
-/// ADR-0076 R3: `[mount_sets]` and `[egress_sets]` stay the default user config's
-/// alone until #738, so a project config or a sourced file refuses them by
-/// presence — empty tables included, because a name that nothing may resolve must
-/// not look declared.
-fn refuse_non_user_sets(raw: &RawConfig, path: &Path, tier: RefusingTier) -> Result<()> {
-    if raw.mount_sets.is_some() {
-        return Err(mount_sets_refusal(path, tier));
-    }
-    if raw.egress_sets.is_some() {
-        return Err(egress_sets_refusal(path, tier));
-    }
-    Ok(())
-}
-
-/// The compiled-in defaults may grant nothing. Every authority-bearing field is
-/// refused by **presence**: empty, a table, a number, on a shadowed or otherwise
-/// unreachable tool definition — asking for anything is what authority means.
+/// ADR-0076 R3 (as amended by #738): sets are declarations, not grants, so they
+/// are legal in every tier. Only the compiled-in catalog — which may grant nothing
+/// — still refuses them, by presence.
 fn refuse_builtin_authority(raw: &RawConfig, path: &Path) -> Result<()> {
     if let Some(value) = raw.network.as_ref() {
         return Err(network_refusal(value, path, RefusingTier::BuiltIn));
@@ -3873,14 +4207,20 @@ fn refuse_builtin_authority(raw: &RawConfig, path: &Path) -> Result<()> {
     if raw.use_tools.is_some() {
         return Err(use_tools_refusal(path));
     }
+    if raw.use_mounts.is_some() {
+        return Err(use_sets_refusal(path, SetKey::Mounts));
+    }
+    if raw.use_egress.is_some() {
+        return Err(use_sets_refusal(path, SetKey::Egress));
+    }
     if raw.mounts.is_some() {
         return Err(mounts_refusal(path, RefusingTier::BuiltIn));
     }
     if raw.mount_sets.is_some() {
-        return Err(mount_sets_refusal(path, RefusingTier::BuiltIn));
+        return Err(mount_sets_refusal(path));
     }
     if raw.egress_sets.is_some() {
-        return Err(egress_sets_refusal(path, RefusingTier::BuiltIn));
+        return Err(egress_sets_refusal(path));
     }
     if let Some(declaration) = raw.tools.iter().position(|tool| tool.mounts.is_some()) {
         return Err(tool_mounts_refusal(
@@ -3893,6 +4233,7 @@ fn refuse_builtin_authority(raw: &RawConfig, path: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // the project and sourced arms are kept for their sentences
 enum RefusingTier {
     Project,
     /// A file the project config sources (a `[mount_sets]`/`[egress_sets]`
@@ -3965,36 +4306,21 @@ fn tool_mounts_refusal(file: &Path, tier: RefusingTier, declaration: usize) -> a
     )
 }
 
-/// `[mount_sets]` is user-only for the same reason `mounts` is, and a project
-/// table of definitions could otherwise tempt a launch into resolving a project
-/// name against the user namespace. There is deliberately no such shadowing: the
-/// field is refused by its presence alone, empty table included.
-fn mount_sets_refusal(file: &Path, tier: RefusingTier) -> anyhow::Error {
-    let reason = match tier {
-        RefusingTier::Project => "mount_sets cannot be declared by the project config",
-        RefusingTier::Source => "mount_sets are user-config-only until #738",
-        RefusingTier::BuiltIn => "mount_sets cannot be declared by the built-in config",
-    };
+/// `[mount_sets]` in the compiled-in catalog, which may declare nothing (#738 T23:
+/// only that tier still refuses sets).
+fn mount_sets_refusal(file: &Path) -> anyhow::Error {
     anyhow!(
-        "config: {}: {reason}; declare mount sets in the user config and select them with \
-         --mount NAME",
+        "config: {}: mount_sets cannot be declared by the built-in config; declare sets in a \
+         project or sourced config and select them with set:NAME",
         crate::one_line::quoted_path(file)
     )
 }
 
-/// `[egress_sets]` is user-only for the same reason `[mount_sets]` is: a project
-/// table of definitions could otherwise tempt a launch into resolving a project
-/// name against the user namespace. There is deliberately no such shadowing —
-/// naming a set a file cannot resolve must never be the quiet outcome.
-fn egress_sets_refusal(file: &Path, tier: RefusingTier) -> anyhow::Error {
-    let reason = match tier {
-        RefusingTier::Project => "egress_sets cannot be declared by the project config",
-        RefusingTier::Source => "egress_sets are user-config-only until #738",
-        RefusingTier::BuiltIn => "egress_sets cannot be declared by the built-in config",
-    };
+/// The `[egress_sets]` twin of [`mount_sets_refusal`].
+fn egress_sets_refusal(file: &Path) -> anyhow::Error {
     anyhow!(
-        "config: {}: {reason}; declare egress sets in the user config and select them with \
-         set:NAME",
+        "config: {}: egress_sets cannot be declared by the built-in config; declare sets in a \
+         project or sourced config and select them with set:NAME",
         crate::one_line::quoted_path(file)
     )
 }
@@ -5218,7 +5544,7 @@ fn launch_closure(
 /// Held here rather than in `config_mounts` because this module owns the schema the
 /// names come from: the test beside `RawConfig` proves each one is still accepted at
 /// the top level, so a renamed field cannot leave a stale reservation behind.
-pub(crate) const TOP_LEVEL_FIELDS: [&str; 9] = [
+pub(crate) const TOP_LEVEL_FIELDS: [&str; 11] = [
     "default_tools",
     "egress_sets",
     "image",
@@ -5227,6 +5553,8 @@ pub(crate) const TOP_LEVEL_FIELDS: [&str; 9] = [
     "network",
     "sources",
     "tools",
+    "use_egress",
+    "use_mounts",
     "use_tools",
 ];
 
@@ -5300,13 +5628,13 @@ struct RawConfig {
     // *that* is a value-free `mounts[N]` diagnostic rather than a serde message.
     #[serde(default)]
     mounts: Option<toml::Value>,
-    // User tier only (ADR-0048): the named **mount sets**. Untyped at this narrow
+    // A declaration in every tier (#738): the named **mount sets**. Untyped at this narrow
     // seam for the same reason as `mounts` — an empty table, a wrong type and a
     // named empty array must all reach the authority decision before the schema
     // complains, because presence is what makes the file authority-bearing.
     #[serde(default)]
     mount_sets: Option<toml::Value>,
-    // User tier only (#511): the named **egress sets**. Untyped at this narrow
+    // A declaration in every tier (#738): the named **egress sets**. Untyped at this narrow
     // seam for the same reason as `mount_sets` — an empty table, a number and a
     // wrongly shaped definition must all reach the authority decision before the
     // schema complains, because presence is what makes the file authority-bearing.
@@ -5333,6 +5661,15 @@ struct RawConfig {
     /// two sources declare. Project-only, enforced per tier in `build_tier`.
     #[serde(default)]
     use_tools: Option<Vec<String>>,
+    /// #738: the project config's own choice settling an unqualified `set:NAME`
+    /// that more than one file declares. Project-only and root-only, like
+    /// `use_tools`; grammar and duplicates are validated here, existence after the
+    /// reads.
+    #[serde(default)]
+    use_mounts: Option<Vec<String>>,
+    /// #738: the egress twin of [`Self::use_mounts`].
+    #[serde(default)]
+    use_egress: Option<Vec<String>>,
     #[serde(default)]
     tools: Vec<RawTool>,
 }
@@ -5380,15 +5717,50 @@ struct RawTool {
     mounts: Option<toml::Value>,
 }
 
+/// A project `[[tools]]` entry validated in place except its own `mounts` (G4,
+/// G11).
+///
+/// Not a `Tool`: `catalog_names` takes `Vec<Tool>`, so an unfinished draft cannot
+/// reach the catalog, and the only way to finish one is [`finish_tools`].
+struct ToolDraft {
+    tool: Tool,
+}
+
+/// The one checked handoff from drafts to tools.
+///
+/// A project tool's own `mounts` are answered only after every source has been
+/// read, so `validate_tools` cannot have attached them. This is the single call
+/// that does, and it refuses an unattached draft rather than letting it launch
+/// with an empty list.
+fn finish_tools(drafts: Vec<ToolDraft>, lists: config_mounts::ToolMountLists) -> Result<Vec<Tool>> {
+    let mut tools = Vec::with_capacity(drafts.len());
+    for (index, draft) in drafts.into_iter().enumerate() {
+        let ToolDraft { mut tool } = draft;
+        tool.mounts = lists.get(index);
+        tools.push(tool);
+    }
+    Ok(tools)
+}
+
 /// Validate the raw `[[tools]]` entries into a catalog, rejecting duplicate
 /// names and reporting the exact field that failed. Sequentially applying
 /// focused validators keeps each diagnosis specific instead of collapsing the
 /// whole entry into one generic parse error.
+///
+/// [`validate_tool_drafts`] with a tier's already-resolved mount lists attached;
+/// one body, so a user or sourced list and a project one cannot be validated
+/// differently.
 fn validate_tools(
     raw: Vec<RawTool>,
     origin: ToolOrigin,
     mounts: config_mounts::ToolMountLists,
 ) -> Result<Vec<Tool>> {
+    finish_tools(validate_tool_drafts(raw, origin)?, mounts)
+}
+
+/// [`validate_tools`] without the mount lists, for a tier whose own lists are
+/// answered after the reads (#738).
+fn validate_tool_drafts(raw: Vec<RawTool>, origin: ToolOrigin) -> Result<Vec<ToolDraft>> {
     let mut tools = Vec::with_capacity(raw.len());
     let mut first_index: HashMap<String, usize> = HashMap::new();
     for (index, tool) in raw.into_iter().enumerate() {
@@ -5422,25 +5794,26 @@ fn validate_tools(
             .transpose()
             .map_err(|detail| tool_error(&origin, index, &name, detail))?;
 
-        tools.push(Tool {
-            name,
-            command,
-            argv,
-            credentials,
-            credential_names,
-            tools: tools_field,
-            persist,
-            interactive_shell: tool.interactive_shell,
-            env,
-            network_requests,
-            herdr_agent,
-            // Already parsed and validated from the verified read, so this is a
-            // shared handle, not a second parse. Whole-definition merging needs no
-            // special case here: a user winner keeps all of its own fields, and a
-            // project definition's mount field was refused before this point.
-            mounts: mounts.get(index),
-            origin: origin.clone(),
-            declaration_index: index,
+        tools.push(ToolDraft {
+            tool: Tool {
+                name,
+                command,
+                argv,
+                credentials,
+                credential_names,
+                tools: tools_field,
+                persist,
+                interactive_shell: tool.interactive_shell,
+                env,
+                network_requests,
+                herdr_agent,
+                // Attached by `finish_tools` from the lists the caller bound: a
+                // user or sourced list is already resolved here, the project's is
+                // not, and an empty placeholder cannot reach a catalog.
+                mounts: config_mounts::ResolvedMountList::empty(),
+                origin: origin.clone(),
+                declaration_index: index,
+            },
         });
     }
     Ok(tools)
@@ -5793,6 +6166,74 @@ fn use_tools_refusal(file: &Path) -> anyhow::Error {
          delete the key here, move the choice to the project config, or launch the qualified \
          <alias>:<name> verb directly",
         crate::one_line::quoted_path(file)
+    )
+}
+
+/// Validate one tier's `use_mounts` or `use_egress` into the project's choices
+/// (#738, AC4).
+///
+/// Project-only is a property of the key, so every other tier refuses it by
+/// presence — empty list included, because a key no reader may honour must not
+/// look declared. Grammar and duplicate targets are decided here; whether the
+/// named source declares the set is a fact about the reads, so
+/// [`validate_use_set_choices`] decides it in `load`.
+fn validate_use_sets(
+    raw: Option<Vec<String>>,
+    key: SetKey,
+    kind: FileTierKind<'_>,
+    path: &Path,
+) -> Result<Option<Vec<SetChoice>>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !matches!(kind, FileTierKind::Project) {
+        return Err(use_sets_refusal(path, key));
+    }
+    let mut choices: Vec<SetChoice> = Vec::with_capacity(raw.len());
+    for (index, entry) in raw.iter().enumerate() {
+        let field = key.field();
+        let Some(reference) = crate::set_reference::SetReference::parse_body(entry)
+            .ok()
+            .filter(crate::set_reference::SetReference::is_qualified)
+        else {
+            return Err(anyhow!(
+                "config: {}: {field}[{index}]: write the choice as <alias>:<name>, the qualified \
+                 spelling of the {} the project means (for example {field} = [\"repo:agent\"])",
+                crate::one_line::quoted_path(path),
+                key.noun()
+            ));
+        };
+        let name = reference.name().to_owned();
+        if let Some(first) = choices.iter().position(|chosen| chosen.name == name) {
+            return Err(anyhow!(
+                "config: {}: {field}[{index}]: this entry already chosen at {field}[{first}]; two \
+                 entries may not target the one {} name, because together they settle nothing",
+                crate::one_line::quoted_path(path),
+                key.noun()
+            ));
+        }
+        choices.push(SetChoice {
+            index,
+            alias: reference
+                .alias()
+                .expect("a qualified reference carries an alias")
+                .clone(),
+            name,
+        });
+    }
+    Ok(Some(choices))
+}
+
+/// The one sentence every tier but the project answers `use_mounts`/`use_egress`
+/// with (#738).
+fn use_sets_refusal(file: &Path, key: SetKey) -> anyhow::Error {
+    let field = key.field();
+    anyhow!(
+        "config: {}: {field}: only the project config may settle a {} name with {field}; delete \
+         the key here, move the choice to the project config, or select the qualified \
+         set:<alias>:<name> reference directly",
+        crate::one_line::quoted_path(file),
+        key.noun()
     )
 }
 
@@ -6837,14 +7278,16 @@ mod tests {
             ("network", "{}"),
             ("sources", "[]"),
             ("tools", "[]"),
+            ("use_egress", "[]"),
+            ("use_mounts", "[]"),
             ("use_tools", "[]"),
         ];
         assert_eq!(fields.map(|(name, _)| name), TOP_LEVEL_FIELDS);
         for (name, value) in fields {
-            // `sources` and `use_tools` are the project config's own keys (flat
-            // sourcing, ADR-0074; project-only choices, #749); every other field
-            // still loads in the user tier.
-            let result = if matches!(name, "sources" | "use_tools") {
+            // `sources` and the three `use_*` keys are the project config's own
+            // (flat sourcing, ADR-0074; project-only choices, #749 and #738);
+            // every other field still loads in the user tier.
+            let result = if matches!(name, "sources" | "use_tools" | "use_mounts" | "use_egress") {
                 SourcesFixture::new().with_project(&format!("{name} = {value}\n"))
             } else {
                 Fixture::new().user(&format!("{name} = {value}\n")).load()
@@ -6868,56 +7311,49 @@ mod tests {
         }
     }
 
-    /// A8 and R7: `[egress_sets]` is user-only, and presence alone is the reason —
-    /// an empty table, a number and a well-shaped definition are all refused the
-    /// same way, so a project or shipped file cannot even suggest a set name.
+    /// #738 P3: a project `[egress_sets]` is an **inert declaration**. Empty,
+    /// empty-named and populated tables load, grant nothing and select nothing by
+    /// being present; a wrong *type* is still the schema error. This is the
+    /// acceptance twin of the retired `egress-sets-project-accepted` row, so the
+    /// coverage the retirement removed is replaced here in the same commit.
     #[test]
-    fn project_egress_sets_are_refused_even_when_empty() {
+    fn project_egress_sets_are_inert_declarations() {
         for body in [
             "[egress_sets]\n",
             "[egress_sets]\ncorp = []\n",
-            "egress_sets = 7\n",
+            "[egress_sets]\ncorp = [\"tcp://project.example:443\"]\n",
         ] {
             let f = Fixture::new();
             f.project(body);
-            let error = f.load().unwrap_err().to_string();
-            assert_eq!(
-                error,
-                format!(
-                    "config: {:?}: egress_sets cannot be declared by the project config; declare \
-                     egress sets in the user config and select them with set:NAME",
-                    f.project
-                ),
-                "{body}"
+            let report = f.load().unwrap_or_else(|error| panic!("{body}: {error:#}"));
+            assert!(
+                report.user_network().is_none(),
+                "{body}: a project's sets grant nothing by themselves"
+            );
+            assert!(
+                report.user_mounts().is_none(),
+                "{body}: a project's sets select no mount"
             );
         }
-        // ADR-0076 R3: the set tables are the *only* project-side authority
-        // fields refused now, and they are refused before the adopted fields.
-        for (body, expected) in [
-            (
-                "[egress_sets]\n[network]\nallow_host = true\n",
-                "egress_sets cannot be declared by the project config",
-            ),
-            (
-                "mounts = []\n[egress_sets]\n",
-                "egress_sets cannot be declared by the project config",
-            ),
-            (
-                "[mount_sets]\n[egress_sets]\n",
-                "mount_sets cannot be declared by the project config",
-            ),
-            // `[egress_sets]` precedes the first tool's `mounts`, so a file that
-            // declares both is refused for the table, not for the tool field.
-            (
-                "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = []\n[egress_sets]\n",
-                "egress_sets cannot be declared by the project config",
-            ),
-        ] {
-            let f = Fixture::new();
-            f.project(body);
-            let error = f.load().unwrap_err().to_string();
-            assert!(error.contains(expected), "{body}: {error}");
-        }
+        // A wrong type is still the schema error, with the numeric site and no
+        // value echoed.
+        let f = Fixture::new();
+        f.project("egress_sets = 7\n");
+        let error = f.load().unwrap_err().to_string();
+        assert!(
+            error.contains("egress_sets: must be a table of named arrays"),
+            "{error}"
+        );
+        // A project set entry that no source declares is a load error naming the
+        // entry's site and the resolver's value-free sentence.
+        let f = Fixture::new();
+        f.project("[egress_sets]\nall = [\"set:missing\"]\n");
+        let error = f.load().unwrap_err().to_string();
+        assert!(
+            error.contains("egress_sets[0][0]:")
+                && error.contains("no file this project reads declares an egress set"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -6931,7 +7367,7 @@ mod tests {
             assert_eq!(
                 error,
                 "config: \"default-tools.toml\": egress_sets cannot be declared by the built-in \
-                 config; declare egress sets in the user config and select them with set:NAME",
+                 config; declare sets in a project or sourced config and select them with set:NAME",
                 "{body}"
             );
         }
@@ -7014,7 +7450,7 @@ mod tests {
         let error = f.load().unwrap_err().to_string();
         assert!(error.contains("egress_sets[0][0]:"), "{error}");
         assert!(
-            error.contains("must name a set declared in the user config's own [egress_sets]"),
+            error.contains("no file this project reads declares an egress set of that name"),
             "{error}"
         );
         assert!(!error.contains("project.example"), "{error}");
@@ -7045,8 +7481,7 @@ mod tests {
         const MALFORMED: &str = "not an IP address, CIDR or hostname (hostnames: one or more \
              labels of ASCII letters, digits and '-', not ending in a numeric label; write \
              non-ASCII names as A-labels; no wildcards)";
-        const UNKNOWN_SET: &str = "an egress reference must name a set declared in the user \
-             config's own [egress_sets]; project and built-in configs cannot declare sets";
+        const UNKNOWN_SET: &str = "no file this project reads declares an egress set of that name";
         const NOT_ARRAY: &str = "must be an array of strings";
         const BAD_TOOL_NAME: &str = "name must be a single command-name token, not a path";
         // #735 removed the `tool:` claim, so a set entry no longer has a
@@ -7175,46 +7610,53 @@ mod tests {
         );
     }
 
-    /// A project or built-in `[mount_sets]` is refused by presence alone — empty
-    /// table, wrong type and named list alike — and a project *selection* of a
-    /// user set name is refused before any lookup, so a project can never reach the
-    /// user namespace.
+    /// #738 P3: a project `[mount_sets]` is an **inert declaration**. Empty,
+    /// empty-named and populated tables load and select nothing by themselves; a
+    /// wrong type is still the schema error, and a project list that names a set
+    /// nothing declares is still a lookup error at its own site. This is the
+    /// acceptance twin of the retired `mount-sets-project-accepted` row.
     #[test]
-    fn project_mount_sets_are_refused_even_when_empty() {
+    fn project_mount_sets_are_inert_declarations() {
         for body in [
             "[mount_sets]\n",
             "[mount_sets]\nagent = []\n",
-            "mount_sets = 7\n",
+            "[mount_sets]\nagent = [\"/p:/g:ro\"]\n",
         ] {
             let f = Fixture::new();
             f.project(body);
-            let error = f.load().unwrap_err().to_string();
+            let report = f.load().unwrap_or_else(|error| panic!("{body}: {error:#}"));
             assert!(
-                error.contains(&format!(
-                    "config: {:?}: mount_sets cannot be declared by the project config; declare \
-                     mount sets in the user config and select them with --mount NAME",
-                    f.project
-                )),
-                "{body}: {error}"
+                report.user_mounts().is_none(),
+                "{body}: a project's sets select no mount by themselves"
+            );
+            assert!(
+                report.user_network().is_none(),
+                "{body}: a project's set declarations grant no egress"
             );
         }
-        // A project config's own top-level `mounts` is a direct declaration, not a
-        // set reference: it is adopted through the verified read, and a name that
-        // only the user config's `[mount_sets]` defines is a different namespace
-        // (ADR-0076 R3).
         let f = Fixture::new();
-        f.user("[mount_sets]\nagent = [\"/a:/g:ro\"]\n");
-        f.project("mounts = [\"/p:/g:ro\"]\n");
-        let report = f.load().expect("a project mount is adopted");
-        assert_eq!(report.user_mounts().map(UserMounts::len), Some(1));
-        // The set tables are refused before the adopted `[network]`.
-        let f = Fixture::new();
-        f.project("[mount_sets]\n[network]\nallow_host = true\n");
+        f.project("mount_sets = 7\n");
         let error = f.load().unwrap_err().to_string();
         assert!(
-            error.contains("mount_sets cannot be declared by the project config"),
+            error.contains("mount_sets: must be a table of named arrays"),
             "{error}"
         );
+        // A project `mounts` list naming a set nothing declares is the resolver's
+        // sentence at that site — the project can select its own sets now, and a
+        // name no file declares is still an error.
+        let f = Fixture::new();
+        f.project("mounts = [\"set:missing\"]\n");
+        let error = f.load().unwrap_err().to_string();
+        assert!(
+            error.contains("mounts[0]: \"set:missing\": no file this project reads declares mount set \"missing\""),
+            "{error}"
+        );
+        // The project's own top-level `mounts` is adopted, and its own set is
+        // selectable from it.
+        let f = Fixture::new();
+        f.project("mounts = [\"set:agent\"]\n[mount_sets]\nagent = [\"/a:/g:ro\"]\n");
+        let report = f.load().expect("the project selects its own set");
+        assert_eq!(report.user_mounts().map(UserMounts::len), Some(1));
     }
 
     #[test]
@@ -8135,7 +8577,7 @@ mod tests {
         let f = Fixture::new();
         f.user(&format!(
             "mounts = [\"/d:/g:ro\"]\n[mount_sets]\ns = [\"/s:/g:rw\"]\n{}",
-            tool("name = \"t\"\ncommand = \"t\"\ntools = []\nmounts = [\"s\"]\n")
+            tool("name = \"t\"\ncommand = \"t\"\ntools = []\nmounts = [\"set:s\"]\n")
         ));
         let catalog = f.load().unwrap().into_launch_catalog().unwrap();
         assert_eq!(guest_mounts(&catalog, "t"), ["/g"]);
@@ -8272,7 +8714,7 @@ mod tests {
         );
         for index in 0..TOOLS {
             body.push_str(&format!(
-                "[[tools]]\nname = \"t{index:02}\"\ncommand = \"t\"\nmounts = [\"{set_name}\"]\n"
+                "[[tools]]\nname = \"t{index:02}\"\ncommand = \"t\"\nmounts = [\"set:{set_name}\"]\n"
             ));
         }
         assert!(
@@ -8326,7 +8768,7 @@ mod tests {
         let f = Fixture::new();
         f.user(&format!(
             "[mount_sets]\nagent = [\"~/agents:/agents:rw\"]\n{}",
-            tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"agent\", \"~/own:/own:ro\"]\n")
+            tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\", \"~/own:/own:ro\"]\n")
         ));
         let catalog = f
             .load_with_home(Path::new("/synthetic-home"))
@@ -8349,12 +8791,29 @@ mod tests {
         // Numeric sites, and the entry quoted back when the entry's own grammar
         // is what refused it.
         const SENTINEL: &str = "s3cr3t-SENTINEL-396";
+        // #738 (G13 ledger): `./SENTINEL` used to be "host path must be
+        // absolute". A `./` spelling is now a project-relative path, refused by
+        // this fixture only because it captured no project root; the
+        // value-escaping leg it carried moved to `~SENTINEL/x:/g`, which is still
+        // the host refusal and still quotes the entry escaped.
         for (body, expected) in [
             (
                 tool(&format!(
                     "name = \"t\"\ncommand = \"t\"\nmounts = [\"./{SENTINEL}:/g\"]\n"
                 )),
-                format!("tools[0].mounts[0] \"./{SENTINEL}:/g\": host path must be absolute"),
+                format!(
+                    "tools[0].mounts[0] \"./{SENTINEL}:/g\": a ./ or relative host path needs \
+                     the project directory as a UTF-8 path"
+                ),
+            ),
+            (
+                tool(&format!(
+                    "name = \"t\"\ncommand = \"t\"\nmounts = [\"~{SENTINEL}/x:/g\"]\n"
+                )),
+                format!(
+                    "tools[0].mounts[0] \"~{SENTINEL}/x:/g\": host path must be absolute, start \
+                     with ~/, or be a project-relative path"
+                ),
             ),
             (
                 tool(&format!(
@@ -8365,12 +8824,22 @@ mod tests {
                 ),
             ),
             (
-                tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"nope\"]\n"),
-                "tools[0].mounts[0] \"nope\": unknown mount set name".to_string(),
+                tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"set:nope\"]\n"),
+                "tools[0].mounts[0] \"set:nope\": unknown mount set name".to_string(),
             ),
+            // Inverted in #738: `agent:ro` was the `SetModifier` refusal; the bare
+            // word now gets the migration sentence, naming both spellings (G1).
             (
                 tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"agent:ro\"]\n"),
-                "tools[0].mounts[0] \"agent:ro\": a mount-set reference is a bare name".to_string(),
+                "tools[0].mounts[0] \"agent:ro\": a bare word is not a mount declaration; write \
+                 set:agent for the set (modes go on its members), or \"./agent:ro\" for the path"
+                    .to_string(),
+            ),
+            (
+                tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"agent\"]\n"),
+                "tools[0].mounts[0] \"agent\": a bare word is not a mount declaration; write \
+                 set:agent for the set, or \"./agent\" for the path"
+                    .to_string(),
             ),
         ] {
             let f = Fixture::new();
@@ -8667,6 +9136,54 @@ mod tests {
             error.contains(&f.repo("r.toml").display().to_string()),
             "{error}"
         );
+
+        // #738 B3.2 leg (d): a list with a *reference* is re-walked by its late
+        // merge, so its foreign leaves are charged there. The project's own two
+        // direct leaves are charged at its early claim, then the set's `half + 1`
+        // leaves by the late merge — which crosses the limit, after every source
+        // was read. A `repo` source of `half - 2` direct leaves is read in
+        // between, and the refusal still names the *project*, because the project
+        // is charged after every source.
+        let f = SourcesFixture::new();
+        f.write_user(&format!(
+            "[mount_sets]\nbig = [{}]\n",
+            entries(half + 1, "/b/")
+        ));
+        f.write_repo(
+            "r.toml",
+            &format!(
+                "[[tools]]\nname = \"s\"\ncommand = \"s\"\nmounts = [{}]\n",
+                entries(half - 2, "/s/")
+            ),
+        );
+        let error = format!(
+            "{:#}",
+            f.with_project(&format!(
+                "{}\n[[tools]]\nname = \"p\"\ncommand = \"p\"\nmounts = [\"set:big\", \"/p0:/lp0:ro\"]\n",
+                sources_block(&[HOME_SOURCE, "repo:allow ./r.toml"])
+            ))
+            .expect_err("the late merge crosses the limit")
+        );
+        assert!(error.contains("work"), "{error}");
+        assert!(
+            error.contains(&f.project_config().display().to_string()),
+            "the late charge names the project file: {error}"
+        );
+
+        // Leg (e): the top-level defaults list is `Charge::Exempt`, so the same
+        // set costs only the user compile's charge and the load fits.
+        let f = SourcesFixture::new();
+        f.write_user(&format!("[mount_sets]\nbig = [{}]\n", entries(half, "/b/")));
+        f.write_project(&format!(
+            "mounts = [\"set:big\"]\n{}",
+            sources_block(&[HOME_SOURCE])
+        ));
+        let report = f.load().expect("an exempt defaults list still fits");
+        assert_eq!(
+            report.mount_work_used(),
+            half,
+            "only the user compile's charge is spent"
+        );
     }
 
     /// V23(b), D6: the load's counter is handed to the catalog build, so a
@@ -8921,6 +9438,16 @@ mod tests {
 
         fn user(&self, contents: &str) -> &Self {
             write_file(&self.user, contents);
+            self
+        }
+
+        /// The user config written at `mode`, for the ADR-0040 verdict rows: a
+        /// `0664` file loads when it declares no authority-bearing field and
+        /// carries a failed verdict a later lookup must consult.
+        fn user_with_mode(&self, contents: &str, mode: u32) -> &Self {
+            use std::os::unix::fs::PermissionsExt;
+            write_file(&self.user, contents);
+            fs::set_permissions(&self.user, fs::Permissions::from_mode(mode)).unwrap();
             self
         }
 
@@ -12284,6 +12811,7 @@ mod tests {
                         },
                     }),
                     home: Some(self.home.clone()),
+                    project_root: Some(self.project.path().to_path_buf()),
                 })
             }
         }
@@ -13328,9 +13856,8 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "config: {}: network.allow_egress[0]: an egress reference must name a set declared \
-                 in the user config's own [egress_sets]; project and built-in configs cannot \
-                 declare sets",
+                "config: {}: network.allow_egress[0]: no file this project reads declares an \
+                 egress set of that name",
                 crate::one_line::quoted_path(&fixture.user)
             )
         );
@@ -13350,7 +13877,10 @@ mod tests {
         let resolve_set = |report: &ConfigReport| {
             crate::egress_reference::resolve(
                 vec![crate::egress_reference::AllowanceEntry::parse("set:corp").unwrap()],
-                report.user_tool_requests(),
+                Some(crate::egress_reference::ReferenceScope::Project {
+                    scope: &report.set_scopes().egress,
+                    file: std::path::Path::new("/project/config.toml"),
+                }),
             )
         };
 
@@ -13408,7 +13938,10 @@ mod tests {
         assert!(
             crate::egress_reference::resolve(
                 vec![crate::egress_reference::AllowanceEntry::parse("set:corp").unwrap()],
-                report.user_tool_requests(),
+                Some(crate::egress_reference::ReferenceScope::Project {
+                    scope: &report.set_scopes().egress,
+                    file: std::path::Path::new("/project/config.toml"),
+                }),
             )
             .is_ok(),
             "a file made writable after load does not re-measure"
@@ -13445,10 +13978,12 @@ mod tests {
             .user("[egress_sets]\nfetcher = [\"a.example\"]\n");
         let report = fixture.load().unwrap();
         assert!(report.user_network().is_none());
-        let namespace = report.user_tool_requests().expect("the user tier loaded");
         let resolved = crate::egress_reference::resolve(
             vec![crate::egress_reference::AllowanceEntry::parse("set:fetcher").unwrap()],
-            Some(namespace),
+            Some(crate::egress_reference::ReferenceScope::Project {
+                scope: &report.set_scopes().egress,
+                file: std::path::Path::new("/project/config.toml"),
+            }),
         )
         .unwrap();
         assert!(
@@ -13832,31 +14367,37 @@ mod tests {
         assert!(report.user_network().is_none());
         assert!(report.resolved().labels().any(|label| label == "t"));
 
-        for (label, body, pointer) in [
-            (
-                "mount_sets",
-                "[mount_sets]\n",
-                "mount_sets are user-config-only",
-            ),
+        // #738 P3 inverts these two arms: a sourced file's set tables are inert
+        // declarations now, so the file loads and grants nothing. Each arm also
+        // pairs the declaration with its tool's own same-file reference, so a
+        // refusal cannot pass for inertness (AC1).
+        for (label, body) in [
+            ("mount_sets", "[mount_sets]\ncorp = [\"/a:/g:ro\"]\n"),
             (
                 "egress_sets",
-                "[egress_sets]\n",
-                "egress_sets are user-config-only",
+                "[egress_sets]\ncorp = [\"tcp://corp.example:443\"]\n",
             ),
         ] {
             let f = SourcesFixture::new();
             let repo = f.write_repo(".agent-vm/config.toml", body);
-            f.write_project(&sources_block(&[REPO_SOURCE]));
-            let error = format!("{:#}", f.load().expect_err(label));
+            let report = f
+                .with_project(&sources_block(&[REPO_SOURCE]))
+                .unwrap_or_else(|error| panic!("{label}: {error:#}"));
             assert!(
-                error.contains("user-config-only until #738"),
-                "{label}: {error}"
+                report.user_mounts().is_none(),
+                "{label}: a disallowed source's sets adopt no mount"
             );
             assert!(
-                error.contains(&repo.display().to_string()),
-                "{label}: {error}"
+                report.user_network().is_none(),
+                "{label}: a disallowed source's sets grant no egress"
             );
-            assert!(error.contains(pointer), "{label}: {error}");
+            assert!(
+                report.sources().entries()[0]
+                    .tier()
+                    .path()
+                    .is_some_and(|path| path == repo),
+                "{label}: the file was read"
+            );
         }
 
         // A sourced tool's `mounts` is *not* authority any more (#735): it is inert
@@ -15338,6 +15879,497 @@ mod tests {
         assert!(!pin.active(), "A is approved but not the active baseline");
     }
 
+    /// #738 B3.4: the precedence table, one cell per site and fault.
+    ///
+    /// Moving the project's *lookups* after the reads changes which refusal a
+    /// doubly-broken config reports, so every cell is pinned rather than
+    /// discovered. Three winners follow from the split (G11):
+    ///
+    /// * the project's own syntax, schema and direct claims are decided before any
+    ///   source is read, so they beat a pending pin (`ProjectSyntax`);
+    /// * a lookup that would need a source's bytes waits for the read, so a pending
+    ///   pin and a source's own error both beat it;
+    /// * only once every source is read and approved does the lookup speak
+    ///   (`ProjectLookup`), naming the project file and the site.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Site {
+        TopLevelMounts,
+        ToolMounts,
+        Network,
+        /// #738 P3: the project's own `[mount_sets]` entry.
+        MountSetEntry,
+        /// #738 P3: the project's own `[egress_sets]` entry.
+        EgressSetEntry,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        /// A reference with three colons: malformed at every site.
+        Malformed,
+        /// A bare word: the migration refusal, mount sites only.
+        BareWord,
+        /// Two direct declarations of one guest path, mount sites only.
+        DirectConflict,
+        /// A well-formed reference nothing declares.
+        UnknownReference,
+        /// A valid declaration that loads.
+        Valid,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Source {
+        Pending,
+        /// Approved bytes whose own `mounts = 7` cannot parse.
+        ApprovedBroken,
+        ApprovedValid,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Winner {
+        ProjectSyntax,
+        Pending,
+        SourceError,
+        ProjectLookup,
+        Loads,
+    }
+
+    /// `f` is the fixture, so the classifier can name each file the way a refusal
+    /// does.
+    fn winner(f: &SourcesFixture, result: &Result<ConfigReport>) -> Winner {
+        let Err(error) = result else {
+            return Winner::Loads;
+        };
+        if error
+            .downcast_ref::<crate::config_pins::UnapprovedSources>()
+            .is_some()
+        {
+            return Winner::Pending;
+        }
+        let text = format!("{error:#}");
+        // The project's own bytes, decided before any source is opened.
+        for marker in [
+            "a mount-set reference is set:NAME",
+            "a bare word is not a mount declaration",
+            "claims the same guest path as",
+            "an egress reference must be set:NAME",
+        ] {
+            if text.contains(marker) && text.contains(&format!("{:?}", f.project_config())) {
+                return Winner::ProjectSyntax;
+            }
+        }
+        // The sourced file's own parse, which the read reaches before the lookup.
+        if text.contains("mounts: must be an array of strings")
+            && text.contains(&format!("{:?}", f.repo("r.toml")))
+        {
+            return Winner::SourceError;
+        }
+        if text.contains("no file this project reads declares")
+            && text.contains(&format!("{:?}", f.project_config()))
+        {
+            return Winner::ProjectLookup;
+        }
+        panic!("unclassified refusal: {text}");
+    }
+
+    #[test]
+    fn project_errors_and_pending_pins_follow_the_precedence_table() {
+        // One entry per (site, fault): a mount declaration is not an allowance, so
+        // the egress site's values are its own.
+        let entry_of = |site: Site, fault: Fault| -> &'static str {
+            match (site, fault) {
+                (_, Fault::Malformed) => "set:a:b:c",
+                (_, Fault::Valid) if matches!(site, Site::Network | Site::EgressSetEntry) => {
+                    "corp.example.com"
+                }
+                (_, Fault::Valid) => "/ok:/ok:ro",
+                (_, Fault::UnknownReference) => "set:missing",
+                (_, Fault::BareWord) => "agent",
+                (_, Fault::DirectConflict) => "/a:/g:ro\", \"/b:/g:ro",
+            }
+        };
+        // Root keys first: a bare key after `[[sources]]` belongs to that source.
+        let project_body = |site: Site, fault: Fault| -> String {
+            let entry = entry_of(site, fault);
+            let sources = sources_block(&["repo:allow ./r.toml"]);
+            match site {
+                Site::TopLevelMounts => format!("mounts = [\"{entry}\"]\n{sources}"),
+                Site::ToolMounts => format!(
+                    "{sources}\n[[tools]]\nname = \"t\"\ncommand = \"/bin/echo\"\nmounts = [\"{entry}\"]\n"
+                ),
+                Site::Network => format!("{sources}\n[network]\nallow_egress = [\"{entry}\"]\n"),
+                Site::MountSetEntry => {
+                    format!("{sources}\n[mount_sets]\nall = [\"{entry}\"]\n")
+                }
+                Site::EgressSetEntry => {
+                    format!("{sources}\n[egress_sets]\nall = [\"{entry}\"]\n")
+                }
+            }
+        };
+        // Which cells a site has: the mount-only faults do not exist for egress.
+        let faults = |site: Site| -> Vec<Fault> {
+            match site {
+                Site::TopLevelMounts | Site::ToolMounts => vec![
+                    Fault::Malformed,
+                    Fault::BareWord,
+                    Fault::DirectConflict,
+                    Fault::UnknownReference,
+                    Fault::Valid,
+                ],
+                Site::Network | Site::EgressSetEntry => {
+                    vec![Fault::Malformed, Fault::UnknownReference, Fault::Valid]
+                }
+                Site::MountSetEntry => vec![
+                    Fault::Malformed,
+                    Fault::BareWord,
+                    Fault::UnknownReference,
+                    Fault::Valid,
+                ],
+            }
+        };
+        for site in [
+            Site::TopLevelMounts,
+            Site::ToolMounts,
+            Site::Network,
+            Site::MountSetEntry,
+            Site::EgressSetEntry,
+        ] {
+            for fault in faults(site) {
+                for source in [
+                    Source::Pending,
+                    Source::ApprovedBroken,
+                    Source::ApprovedValid,
+                ] {
+                    let f = SourcesFixture::new();
+                    match source {
+                        Source::Pending | Source::ApprovedValid => {
+                            f.write_repo("r.toml", &one_tool("r"));
+                        }
+                        Source::ApprovedBroken => {
+                            f.write_repo("r.toml", "mounts = 7\n");
+                        }
+                    }
+                    f.write_project(&project_body(site, fault));
+                    let result = match source {
+                        Source::Pending => f.load_unapproved(),
+                        // Approves the candidate bytes, then loads again: the
+                        // broken file is approved *and* unparseable, which is what
+                        // makes the source error reachable at all.
+                        Source::ApprovedBroken | Source::ApprovedValid => f.load(),
+                    };
+                    let syntax_fault = matches!(
+                        fault,
+                        Fault::Malformed | Fault::BareWord | Fault::DirectConflict
+                    );
+                    let expected = if syntax_fault {
+                        Winner::ProjectSyntax
+                    } else {
+                        match (fault, source) {
+                            (Fault::UnknownReference, Source::Pending) => Winner::Pending,
+                            (Fault::UnknownReference, Source::ApprovedBroken) => {
+                                Winner::SourceError
+                            }
+                            (Fault::UnknownReference, Source::ApprovedValid) => {
+                                Winner::ProjectLookup
+                            }
+                            (Fault::Valid, Source::Pending) => Winner::Pending,
+                            (Fault::Valid, Source::ApprovedBroken) => Winner::SourceError,
+                            (Fault::Valid, Source::ApprovedValid) => Winner::Loads,
+                            _ => unreachable!("a syntax fault never reaches the sources"),
+                        }
+                    };
+                    assert_eq!(
+                        winner(&f, &result),
+                        expected,
+                        "{site:?} {fault:?} {source:?}: {:?}",
+                        result.err().map(|error| format!("{error:#}"))
+                    );
+                }
+            }
+        }
+    }
+
+    /// G4: a project tool's own `mounts` are validated against the project's own
+    /// declarations and bound through the load's scope — not against an empty
+    /// catalog, and not by a second decision after the catalog was built.
+    #[test]
+    fn a_project_tool_resolves_its_own_mounts_through_the_scope() {
+        let f = Fixture::new();
+        f.user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.project(&tool(
+            "name = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\", \"/p:/p:ro\"]\n",
+        ));
+        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
+        assert_eq!(guest_mounts(&catalog, "t"), ["/u", "/p"]);
+        let origins: Vec<String> = entry_of(&catalog, "t")
+            .mounts()
+            .requests()
+            .map(|request| request.origin.to_string())
+            .collect();
+        assert!(
+            origins[0].starts_with("mount_sets[\"agent\"][0] in"),
+            "{origins:?}"
+        );
+        assert!(origins[0].contains(f.user.to_str().unwrap()), "{origins:?}");
+        assert!(
+            origins[1].starts_with("tools[0].mounts[1] in"),
+            "{origins:?}"
+        );
+        assert!(
+            origins[1].contains(f.project.to_str().unwrap()),
+            "{origins:?}"
+        );
+
+        // The claim is decided by the late merge, and it names *both* files: the
+        // reader has two edits to make and only one of them is in front of them.
+        let f = Fixture::new();
+        f.user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.project(&tool(
+            "name = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\", \"/x:/u:rw\"]\n",
+        ));
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert_eq!(
+            error,
+            format!(
+                "config: {}: tools[0].mounts[1] conflicts with {}: mount_sets[0][0]: both \
+                 declare the same guest path; remove or align one of them",
+                crate::one_line::quoted_path(&f.project),
+                crate::one_line::quoted_path(&f.user)
+            )
+        );
+    }
+
+    /// A1/G9: a present default user config that declares no namespace still
+    /// answers `who is `home``, and its captured verdict is what answers — before
+    /// its (empty) table is read. Every surface is checked in its **own** load,
+    /// because a project refusal masks whatever the CLI would have done.
+    #[test]
+    fn an_unverified_user_config_refuses_a_qualified_reference_before_its_contents() {
+        const TOOLS_ONLY: &str = "[[tools]]\nname = \"x\"\ncommand = \"x\"\n";
+        const VERDICT: &str = "refuses a group- or other-writable config.toml";
+        // A tools-only file at mode 0664: it loads (ADR-0040 keeps the dotfile
+        // compatibility for a file with no authority-bearing field) with a failed
+        // verdict, and it declares no `[egress_sets]` and no `[mount_sets]`.
+        let refused = |project: &str| -> String {
+            let f = Fixture::new();
+            f.user_with_mode(TOOLS_ONLY, 0o664);
+            f.project(project);
+            format!("{:#}", f.load().unwrap_err())
+        };
+
+        // The project's own two sites.
+        let error = refused("mounts = [\"set:home:agent\"]\n");
+        assert!(error.contains(VERDICT), "{error}");
+        assert!(!error.contains("declares no mount set"), "{error}");
+        let error = refused("[network]\nallow_egress = [\"set:home:corp\"]\n");
+        assert!(error.contains(VERDICT), "{error}");
+        assert!(!error.contains("declares no egress set"), "{error}");
+
+        // Both flags, each in a load of its own: the file loads, so the reference
+        // is the only thing that can refuse, and the CLI answers through the same
+        // captured verdict the project would.
+        let f = Fixture::new();
+        f.user_with_mode(TOOLS_ONLY, 0o664);
+        f.project("");
+        let report = f.load().expect("a tools-only file at 0664 still loads");
+        static NO_TOOL_MOUNTS: std::sync::LazyLock<ResolvedMountList> =
+            std::sync::LazyLock::new(ResolvedMountList::empty);
+        let error = format!(
+            "{:#}",
+            crate::mount_selection::select(
+                crate::mount_selection::AutomaticMounts {
+                    user: report.user_mounts(),
+                    tool: &NO_TOOL_MOUNTS,
+                    sets: Some(&report.set_scopes().mounts),
+                },
+                crate::mount_selection::ConfigMountPolicy::Apply,
+                &["set:home:agent".to_owned()],
+            )
+            .expect_err("--mount names the unverified file")
+        );
+        assert!(error.contains("parsing --mount"), "{error}");
+        assert!(error.contains(VERDICT), "{error}");
+        assert!(!error.contains("declares no mount set"), "{error}");
+        let error = crate::egress_reference::resolve(
+            vec![crate::egress_reference::AllowanceEntry::parse("set:home:corp").unwrap()],
+            Some(crate::egress_reference::ReferenceScope::Project {
+                scope: &report.set_scopes().egress,
+                file: &f.project,
+            }),
+        )
+        .map(|_| ())
+        .expect_err("--allow-egress names the unverified file")
+        .error
+        .to_string();
+        assert!(error.contains(VERDICT), "{error}");
+        assert!(!error.contains("declares no egress set"), "{error}");
+
+        // The control: the same file private loads, and then the namespace really
+        // is empty, so the sentence is about the sets it does not declare.
+        let f = Fixture::new();
+        f.user(TOOLS_ONLY);
+        f.project("mounts = [\"set:home:agent\"]\n");
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(error.contains("declares no mount set"), "{error}");
+        let f = Fixture::new();
+        f.user(TOOLS_ONLY);
+        f.project("[network]\nallow_egress = [\"set:home:corp\"]\n");
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(error.contains("declares no egress set"), "{error}");
+    }
+
+    /// #738 B2.2, the P2 half: the case list a project's reference sites share,
+    /// resolved against the only holder P2 has. P3 adds the holder-mixing rows
+    /// (local, conflict, qualified bypass) once a project may declare sets.
+    #[test]
+    fn project_set_references_follow_the_scope_rule() {
+        const USER_SETS: &str =
+            "[mount_sets]\nagent = [\"/u:/u:ro\"]\n[egress_sets]\ncorp = [\"corp.example.com\"]\n";
+        // One probe per site: the project's own body plus the entry under test.
+        // A root `mounts` key must precede `[[sources]]`, or TOML scopes it into
+        // that source.
+        let refusals = |project: &str, mount: &str, egress: &str| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            for (body, site) in [
+                (format!("mounts = [\"{mount}\"]\n{project}"), "mounts[0]"),
+                (
+                    format!(
+                        "{project}\n[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"{mount}\"]\n"
+                    ),
+                    "tools[0].mounts[0]",
+                ),
+                (
+                    format!("{project}\n[network]\nallow_egress = [\"{egress}\"]\n"),
+                    "network.allow_egress[0]",
+                ),
+            ] {
+                let f = SourcesFixture::new();
+                f.write_user(USER_SETS);
+                f.write_project(&body);
+                match f.load() {
+                    Ok(_) => out.push((site.to_owned(), String::new())),
+                    Err(error) => out.push((site.to_owned(), format!("{error:#}"))),
+                }
+            }
+            out
+        };
+
+        // The user file is the only holder, so a bare name resolves to it and the
+        // default user's own alias names it.
+        for entry in ["set:agent", "set:home:agent"] {
+            let egress = entry.replace("agent", "corp");
+            for (site, error) in refusals(&sources_block(&[HOME_SOURCE]), entry, &egress) {
+                assert!(error.is_empty(), "{entry} at {site}: {error}");
+            }
+        }
+
+        // A bare name nothing declares is `Unknown`, at the site that asked.
+        for (site, error) in refusals(&sources_block(&[HOME_SOURCE]), "set:missing", "set:missing")
+        {
+            assert!(error.contains(&site), "{site}: {error}");
+            assert!(
+                error.contains("no file this project reads declares")
+                    || error.contains("declares no mount set"),
+                "{site}: {error}"
+            );
+        }
+
+        // A named miss is `UnknownInSource`: never a fallback to another file.
+        for (site, error) in refusals(
+            &sources_block(&[HOME_SOURCE]),
+            "set:home:other",
+            "set:home:other",
+        ) {
+            assert!(error.contains(&site), "{site}: {error}");
+            assert!(
+                error.contains("declares no mount set") || error.contains("declares no egress set"),
+                "{site}: {error}"
+            );
+        }
+
+        // An undeclared alias names the aliases the project *does* declare, and
+        // the egress sentence stays value-free about the set's name.
+        const SENTINEL: &str = "sk-live-SENTINEL";
+        for (site, error) in refusals(
+            &sources_block(&[HOME_SOURCE]),
+            &format!("set:ghost:{SENTINEL}"),
+            &format!("set:ghost:{SENTINEL}"),
+        ) {
+            assert!(error.contains(&site), "{site}: {error}");
+            assert!(
+                error.contains("is not a source this project declares")
+                    || error.contains("source alias is not one this project declares"),
+                "{site}: {error}"
+            );
+            assert!(error.contains("it declares home"), "{site}: {error}");
+        }
+
+        // A declared file that does not exist is named with its path.
+        let f = SourcesFixture::new();
+        f.write_project(&format!(
+            "mounts = [\"set:home:agent\"]\n{}",
+            sources_block(&[HOME_SOURCE])
+        ));
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains("does not exist")
+                && error.contains(&f.user_config().display().to_string()),
+            "{error}"
+        );
+
+        // A renamed default user answers to its own alias, and only that one.
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.write_project(&format!(
+            "mounts = [\"set:dot:agent\"]\n{}",
+            sources_block(&[&format!("dot:trust:allow {}", f.user_config().display())])
+        ));
+        let report = f.load().expect("set:dot:agent resolves");
+        let origins: Vec<String> = report
+            .user_mounts()
+            .expect("the project declared a list")
+            .defaults()
+            .expect("it is a defaults list")
+            .requests()
+            .map(|request| request.origin.to_string())
+            .collect();
+        assert!(
+            origins
+                .iter()
+                .any(|origin| origin.contains("mount_sets[\"agent\"][0]")),
+            "{origins:?}"
+        );
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.write_project(&format!(
+            "mounts = [\"set:home:agent\"]\n{}",
+            sources_block(&[&format!("dot:trust:allow {}", f.user_config().display())])
+        ));
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains("\"home\" is not a source this project declares")
+                && error.contains("it declares dot"),
+            "{error}"
+        );
+
+        // A `use_mounts`/`use_egress` choice settles the one holder it names, and
+        // a choice nothing could settle is still a load error.
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.write_project(&format!(
+            "use_mounts = [\"home:agent\"]\nmounts = [\"set:agent\"]\n{}",
+            sources_block(&[HOME_SOURCE])
+        ));
+        f.load().expect("the choice names a declared set");
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/u:/u:ro\"]\n");
+        f.write_project(&format!(
+            "use_egress = [\"home:missing\"]\n{}",
+            sources_block(&[HOME_SOURCE])
+        ));
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains("use_egress[0]") && error.contains("declares no [egress_sets]"),
+            "{error}"
+        );
+    }
+
     /// V21: an unapproved source is the pending refusal, never "unknown tool";
     /// malformed TOML is never parsed.
     #[test]
@@ -15872,8 +16904,8 @@ mod tests {
             );
             assert!(error.contains(PLACEMENT), "{body}: {error}");
         }
-        // The two set tables are user-only, so the placement refusal is observed
-        // on the tier that may declare them at all.
+        // The two set tables are declarations in every tier, so the placement
+        // refusal is observed on the user file that declares them.
         for (body, key, site) in [
             (
                 "[mount_sets.s]\ndefault_tools = []\n",
@@ -16030,6 +17062,416 @@ mod tests {
             error.contains("default_tools cannot be declared by the built-in config"),
             "{error}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #738 P1: the set-reference grammar, `use_mounts`/`use_egress`, and the
+    // declared-alias inventory.
+    // -----------------------------------------------------------------------
+
+    /// AC3: a **sourced** file — the default user config included — may not write
+    /// a qualified reference at any parsed site. It cannot know which alias a
+    /// project gave it, so `<alias>:NAME` is refused where the entry is parsed.
+    #[test]
+    fn a_sourced_file_refuses_every_qualified_set_reference() {
+        // The user tier's five sites. Egress sentences are value-free; mount
+        // sentences quote the entry and name the numeric site.
+        for (body, expected) in [
+            (
+                "mounts = [\"set:home:agent\"]\n",
+                "mounts[0] \"set:home:agent\": a qualified set reference is for the project \
+                 config and the command line; inside a sourced file write set:NAME, which \
+                 resolves in this file only",
+            ),
+            (
+                "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:home:agent\"]\n",
+                "tools[0].mounts[0] \"set:home:agent\": a qualified set reference",
+            ),
+            (
+                "[mount_sets]\ncorp = [\"set:home:agent\"]\n",
+                "mount_sets[0][0] \"set:home:agent\": a qualified set reference",
+            ),
+            (
+                "[egress_sets]\ncorp = [\"set:home:corp\"]\n",
+                "egress_sets[0][0]: a qualified set reference is for the project config and the \
+                 command line; inside a sourced file write set:NAME, which resolves in this file \
+                 only",
+            ),
+            (
+                "[network]\nallow_egress = [\"set:home:corp\"]\n",
+                "network.allow_egress[0]: a qualified set reference",
+            ),
+        ] {
+            let f = Fixture::new();
+            let error = format!("{:#}", f.user(body).load().unwrap_err());
+            assert!(
+                error.contains(expected),
+                "{body}: expected {expected:?} in {error}"
+            );
+        }
+        // An `allow = true` source's top-level `mounts`, tool `mounts` and
+        // `[network]`; the set-table sites are the loop below (P3).
+        for (body, expected) in [
+            (
+                "mounts = [\"set:home:agent\"]\n",
+                "mounts[0] \"set:home:agent\": a qualified set reference",
+            ),
+            (
+                "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:home:agent\"]\n",
+                "tools[0].mounts[0] \"set:home:agent\": a qualified set reference",
+            ),
+            (
+                "[network]\nallow_egress = [\"set:home:corp\"]\n",
+                "network.allow_egress[0]: a qualified set reference",
+            ),
+        ] {
+            let f = SourcesFixture::new();
+            let path = f.base().join("team.toml");
+            fs::write(&path, body).unwrap();
+            let error = format!(
+                "{:#}",
+                f.with_project(&source_table("team", &path, true, true))
+                    .expect_err("a sourced file refuses a qualified reference")
+            );
+            assert!(
+                error.contains(expected),
+                "{body}: expected {expected:?} in {error}"
+            );
+        }
+        // #738 P3: the two set-table sites of a sourced file, for a `trust = true`
+        // source and for an approved `trust = false` one. A sourced set entry is
+        // the file's own namespace, so a qualified spelling there is the same
+        // refusal — and the file's own alias is no exception (G9).
+        for trust in [false, true] {
+            for (body, expected) in [
+                (
+                    "[mount_sets]\ncorp = [\"set:home:agent\"]\n",
+                    "mount_sets[0][0] \"set:home:agent\": a qualified set reference",
+                ),
+                (
+                    "[egress_sets]\ncorp = [\"set:home:corp\"]\n",
+                    "egress_sets[0][0]: a qualified set reference",
+                ),
+            ] {
+                let f = SourcesFixture::new();
+                let path = if trust {
+                    let path = f.base().join("team.toml");
+                    fs::write(&path, body).unwrap();
+                    path
+                } else {
+                    f.write_repo("team.toml", body)
+                };
+                let error = format!(
+                    "{:#}",
+                    f.with_project(&source_table("team", &path, trust, true))
+                        .expect_err("a sourced file's set entry refuses a qualified reference")
+                );
+                assert!(
+                    error.contains(expected) && error.contains(&path.display().to_string()),
+                    "trust={trust} {body}: {error}"
+                );
+            }
+        }
+    }
+
+    /// AC2/§B5.2: `./` and other lexical relative spellings expand against the
+    /// **captured** `ProjectDir` in every parsed config consumer — and nowhere
+    /// else: `prepare` is what measures the result, and `..` is never normalized
+    /// here.
+    #[test]
+    fn project_relative_mounts_expand_in_every_tier() {
+        let f = SourcesFixture::new();
+        let source = f.base().join("team.toml");
+        fs::write(
+            &source,
+            "mounts = [\"./sp:/sp:ro\"]\n\
+             [mount_sets]\nts = [\"./ts:/ts:ro\"]\n\
+             [[tools]]\nname = \"st\"\ncommand = \"st\"\n\
+             mounts = [\"./st:/st:ro\", \"../up:/up:ro\", \"set:ts\"]\n",
+        )
+        .unwrap();
+        f.write_user(
+            "mounts = [\"./up:/up:ro\"]\n\
+             [mount_sets]\nus = [\"./us:/us:ro\"]\n\
+             [[tools]]\nname = \"ut\"\ncommand = \"ut\"\nmounts = [\"./ut:/ut:ro\"]\n",
+        );
+        f.write_project(&format!(
+            "mounts = [\"./pp:/pp:ro\", \"set:ps\"]\n{}{}\n\
+             [mount_sets]\nps = [\"./ps:/ps:ro\"]\n",
+            source_table("home", &f.user_config(), true, true),
+            source_table("team", &source, true, true)
+        ));
+        let report = f.load().expect("relative host paths load");
+        let checkout = f.checkout().display().to_string();
+        let host_of = |guest: &str| -> String {
+            report
+                .user_mounts()
+                .expect("mounts")
+                .defaults()
+                .expect("defaults")
+                .requests()
+                .find(|request| request.mount.guest.as_path() == Path::new(guest))
+                .unwrap_or_else(|| panic!("{guest} missing from the defaults"))
+                .mount
+                .host
+                .display()
+                .to_string()
+        };
+        // #738 P3: a project set entry's `./` expands against the same capture.
+        for (guest, name) in [("/up", "up"), ("/pp", "pp"), ("/sp", "sp"), ("/ps", "ps")] {
+            assert_eq!(
+                host_of(guest),
+                format!("{checkout}/{name}"),
+                "the top-level sites expand against the captured checkout"
+            );
+        }
+        // A user `[mount_sets]` entry.
+        let named = crate::config_mounts::MountSetName::parse("us").unwrap();
+        assert_eq!(
+            report
+                .user_mounts()
+                .expect("mounts")
+                .requests_for_set(&named)
+                .expect("the set exists")
+                .requests()
+                .next()
+                .unwrap()
+                .mount
+                .host,
+            PathBuf::from(format!("{checkout}/us"))
+        );
+        // Both tiers' tool lists, including the lexical `..` that is kept as
+        // written (G12): the declared spelling is not silently normalized.
+        let catalog = report.into_launch_catalog().expect("the catalog builds");
+        let hosts = |name: &str| -> Vec<String> {
+            entry_of(&catalog, name)
+                .mounts()
+                .requests()
+                .map(|request| request.mount.host.display().to_string())
+                .collect()
+        };
+        assert_eq!(hosts("ut"), [format!("{checkout}/ut")]);
+        assert_eq!(
+            hosts("st"),
+            [
+                format!("{checkout}/st"),
+                format!("{checkout}/../up"),
+                format!("{checkout}/ts")
+            ],
+            "a sourced set entry's `./` expands against the captured checkout"
+        );
+    }
+
+    /// AC4 keys, first half: `use_mounts`/`use_egress` are the project config's
+    /// own, by **presence**, at every other readable site — the sourced-file guard
+    /// and the built-in guard are separate legs (B2.5).
+    #[test]
+    fn use_mounts_and_use_egress_are_project_only() {
+        // The project positive: both keys are accepted, empty included.
+        let f = SourcesFixture::new();
+        f.with_project("use_mounts = []\nuse_egress = []\n")
+            .expect("the project may declare both keys");
+        for (key, noun) in [("use_mounts", "mount set"), ("use_egress", "egress set")] {
+            let refusal = format!("only the project config may settle a {noun} name with {key}");
+            // The default user config.
+            let fixture = Fixture::new();
+            let error = format!(
+                "{:#}",
+                fixture
+                    .user(&format!("{key} = [\"home:x\"]\n"))
+                    .load()
+                    .unwrap_err()
+            );
+            assert!(error.contains(&refusal), "{key} in the user tier: {error}");
+            // An `allow = true` and an `allow = false` source, through the real
+            // route: the field's own rule, not the tier's inertness.
+            for allow in [true, false] {
+                let f = SourcesFixture::new();
+                let path = f.base().join("one.toml");
+                fs::write(&path, format!("{key} = []\n")).unwrap();
+                let error = format!(
+                    "{:#}",
+                    f.with_project(&source_table("one", &path, true, allow))
+                        .expect_err("a sourced file may not settle a lookup")
+                );
+                assert!(error.contains(&refusal), "{key} allow = {allow}: {error}");
+            }
+            // The embedded catalog.
+            let error = format!(
+                "{:#}",
+                tools_from_builtin_text(&format!("{key} = []\n")).unwrap_err()
+            );
+            assert!(error.contains(&refusal), "{key} built-in: {error}");
+        }
+    }
+
+    /// AC4 keys, second half: each entry is `<alias>:<name>`, targets one name
+    /// only once, names a declared source, and names a set that source declares.
+    #[test]
+    fn use_set_entries_are_qualified_unique_and_declared() {
+        let with_user_sets = || {
+            let f = SourcesFixture::new();
+            f.write_user(
+                "[mount_sets]\nagent = [\"/h/a:/a:ro\"]\n[egress_sets]\ncorp = [\"a.example\"]\n",
+            );
+            f
+        };
+        // The positive controls: one choice per key, declared by the user file.
+        let f = with_user_sets();
+        f.with_project("use_mounts = [\"home:agent\"]\nuse_egress = [\"home:corp\"]\n")
+            .expect("both choices name a set the user file declares");
+
+        for (key, entries, expected) in [
+            (
+                "use_mounts",
+                "[\"agent\"]",
+                "write the choice as <alias>:<name>, the qualified spelling of the mount set",
+            ),
+            (
+                "use_egress",
+                "[\"corp\"]",
+                "write the choice as <alias>:<name>, the qualified spelling of the egress set",
+            ),
+            (
+                "use_mounts",
+                "[\"home:a:b\"]",
+                "write the choice as <alias>:<name>",
+            ),
+            (
+                "use_mounts",
+                "[\"home:agent\", \"home:agent\"]",
+                "this entry already chosen at use_mounts[0]",
+            ),
+            (
+                "use_mounts",
+                "[\"home:nope\"]",
+                "source \"home\" declares no [mount_sets]",
+            ),
+            (
+                "use_egress",
+                "[\"home:nope\"]",
+                "source \"home\" declares no [egress_sets]",
+            ),
+            (
+                "use_mounts",
+                "[\"nope:agent\"]",
+                "source \"nope\" is not a source this project declares",
+            ),
+        ] {
+            let f = with_user_sets();
+            let error = format!(
+                "{:#}",
+                f.with_project(&format!("{key} = {entries}\n"))
+                    .expect_err("the choice is refused")
+            );
+            assert!(
+                error.contains(expected),
+                "{key} = {entries}: expected {expected:?} in {error}"
+            );
+            // The refusal names the project file, and never echoes a set name it
+            // refused for existence beyond the quoted choice.
+            assert!(
+                error.contains(&f.project_config().display().to_string()),
+                "{key} = {entries}: the project file must be named: {error}"
+            );
+        }
+    }
+
+    /// G9 on the choice path: a `use_*` entry names a holder, so the holder's
+    /// captured verdict answers before its namespace does — including the
+    /// tools-only file that declares no namespace at all. Reading the table
+    /// first would report "declares no set" for a file the launch refuses.
+    #[test]
+    fn an_unverified_user_config_answers_a_use_choice_with_its_verdict() {
+        const TOOLS_ONLY: &str = "[[tools]]\nname = \"x\"\ncommand = \"x\"\n";
+        const VERDICT: &str = "refuses a group- or other-writable config.toml";
+        let refused = |project: &str| -> String {
+            let f = Fixture::new();
+            f.user_with_mode(TOOLS_ONLY, 0o664);
+            f.project(project);
+            format!("{:#}", f.load().unwrap_err())
+        };
+
+        for (project, missing) in [
+            (
+                "use_mounts = [\"home:agent\"]\n",
+                "declares no [mount_sets]",
+            ),
+            (
+                "use_egress = [\"home:corp\"]\n",
+                "declares no [egress_sets]",
+            ),
+        ] {
+            let error = refused(project);
+            assert!(error.contains(VERDICT), "{project}: {error}");
+            assert!(!error.contains(missing), "{project}: {error}");
+        }
+    }
+
+    /// A choice no reference consumes is still validated: a stale choice cannot
+    /// load silently (the `use_tools` shape, moved to the project's lookup keys).
+    #[test]
+    fn every_use_set_choice_is_validated_without_a_consumer() {
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/h/a:/a:ro\"]\n");
+        let error = format!(
+            "{:#}",
+            f.with_project("use_mounts = [\"home:stale\"]\n")
+                .expect_err("an unconsumed choice is still checked")
+        );
+        assert!(
+            error.contains("source \"home\" declares no [mount_sets]"),
+            "{error}"
+        );
+        let error = format!(
+            "{:#}",
+            f.with_project("use_egress = [\"home:stale\"]\n")
+                .expect_err("an unconsumed choice is still checked")
+        );
+        assert!(
+            error.contains("source \"home\" declares no [egress_sets]"),
+            "{error}"
+        );
+        // The valid-but-unused control: a declared set with no reference loads.
+        let f = SourcesFixture::new();
+        f.write_user("[mount_sets]\nagent = [\"/h/a:/a:ro\"]\n");
+        f.with_project("use_mounts = [\"home:agent\"]\n")
+            .expect("a valid unused choice loads");
+    }
+
+    /// #738/B8.3: both keys are root-only, and both are reserved set names, so a
+    /// later assignment cannot be swallowed by a table header.
+    #[test]
+    fn use_set_keys_are_root_only_and_reserved() {
+        for key in ["use_mounts", "use_egress"] {
+            // Root-only, so a later assignment — in *any* table, the set tables
+            // included — is refused before the typed decode. That is also why the
+            // set-name reservation never sees these two keys: the placement gate
+            // owns them first.
+            for body in [
+                format!("[mount_sets]\n{key} = []\n"),
+                format!("[egress_sets]\n{key} = []\n"),
+                format!("[network]\n{key} = []\n"),
+                format!("[[sources]]\nname = \"x\"\npath = \"/p\"\n{key} = []\n"),
+                format!("[[tools]]\nname = \"t\"\ncommand = \"t\"\n{key} = []\n"),
+            ] {
+                let f = Fixture::new();
+                let result = f.user(&body).load();
+                // The `[[sources]]` placement is refused by the project-only rule
+                // in a user file unless the placement gate answers first; either
+                // way nothing is silently accepted.
+                let error = format!(
+                    "{:#}",
+                    result
+                        .err()
+                        .unwrap_or_else(|| panic!("{body} must be refused"))
+                );
+                assert!(
+                    error.contains(&format!("{key} is a top-level key")),
+                    "{body}: {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -16770,6 +18212,923 @@ mod tests {
         assert_eq!(
             provisioned_of(&catalog, "shell"),
             vec![CredentialProvider::OpenAi]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #738 P3: sets are inert declarations in every tier, a sourced file's
+    // references resolve inside it, and a project's sets nest other files' sets.
+    // -----------------------------------------------------------------------
+
+    /// `(guest, host, origin)` for one resolved list, the triple every mount leg
+    /// compares.
+    fn mount_triples(list: &ResolvedMountList) -> Vec<(String, String, String)> {
+        list.requests()
+            .map(|request| {
+                (
+                    request.mount.guest.display().to_string(),
+                    request.mount.host.display().to_string(),
+                    request.origin.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every allowance in one resolved egress set, as `(destination, holder file)`.
+    fn egress_triples(network: &crate::user_network::UserNetwork) -> Vec<(String, String)> {
+        let allowances = network.allowances();
+        allowances
+            .allowances()
+            .map(|allowance| {
+                let origin = allowances.entry_origin(allowance);
+                let holder = origin
+                    .via
+                    .first()
+                    .map(|row| row.identity().file().display().to_string())
+                    .unwrap_or_default();
+                (allowance.to_string(), holder)
+            })
+            .collect()
+    }
+
+    /// One body per holder, with distinct hosts, guests and destinations so every
+    /// answer identifies the file that supplied it.
+    fn holder_sets(tag: &str) -> String {
+        format!(
+            "[mount_sets]\nagent = [\"/{tag}/agent:/g/{tag}:ro\"]\n\
+             [egress_sets]\ncorp = [\"tcp://{tag}.corp.example:443\"]\n"
+        )
+    }
+
+    /// The P3 fixture: `home`, `team` (`trust = true, allow = true`), `ext`
+    /// (`trust = true, allow = false`), `repo` (`trust = false, allow = true`,
+    /// pinned) and `pin` (`trust = false, allow = false`, pinned). Every holder
+    /// declares `agent`/`corp`, so the project's own set always has a competitor.
+    struct SetHolders {
+        f: SourcesFixture,
+        team: PathBuf,
+        ext: PathBuf,
+        repo: PathBuf,
+        pin: PathBuf,
+    }
+
+    impl SetHolders {
+        fn new() -> Self {
+            let f = SourcesFixture::new();
+            f.write_user(&holder_sets("home"));
+            let team = f.base().join("team.toml");
+            fs::write(&team, holder_sets("team")).unwrap();
+            let ext = f.base().join("ext.toml");
+            fs::write(&ext, holder_sets("ext")).unwrap();
+            let repo = f.write_repo("repo.toml", &holder_sets("repo"));
+            let pin = f.write_repo("pin.toml", &holder_sets("pin"));
+            Self {
+                f,
+                team,
+                ext,
+                repo,
+                pin,
+            }
+        }
+
+        fn sources(&self) -> String {
+            sources_block(&[
+                &format!("home:trust:allow {}", self.f.user_config().display()),
+                &format!("team:trust:allow {}", self.team.display()),
+                &format!("ext:trust {}", self.ext.display()),
+                &format!("repo:allow {}", self.repo.display()),
+                &format!("pin {}", self.pin.display()),
+            ])
+        }
+
+        fn project(&self, root: &str) -> String {
+            format!("{root}\n{}", self.sources())
+        }
+    }
+
+    /// AC1: `[mount_sets]` and `[egress_sets]` are **inert declarations** in every
+    /// tier. Empty, empty-named and populated tables all load in the project and
+    /// in a `trust x allow` source, and none of them adopts a mount or grants an
+    /// allowance — a set is selected, never applied by presence.
+    #[test]
+    fn every_tier_accepts_set_declarations_inertly() {
+        for body in [
+            "[mount_sets]\n",
+            "[mount_sets]\na = []\n",
+            "[mount_sets]\na = [\"/a:/g:ro\"]\n[mount_sets2]\n",
+        ] {
+            // The project tier.
+            let f = Fixture::new();
+            f.project(body.replace("[mount_sets2]", "").as_str());
+            let report = f.load().unwrap_or_else(|error| panic!("{body}: {error:#}"));
+            assert!(report.user_mounts().is_none(), "{body}");
+            assert!(report.user_network().is_none(), "{body}");
+
+            let body = body.replace("[mount_sets2]", "[egress_sets]\nc = [\"c.example.com\"]\n");
+            for trust in [false, true] {
+                for allow in [false, true] {
+                    let label = format!("trust={trust} allow={allow}: {body}");
+                    let f = SourcesFixture::new();
+                    let path = if trust {
+                        let path = f.base().join("t.toml");
+                        fs::write(&path, &body).unwrap();
+                        path
+                    } else {
+                        f.write_repo("t.toml", &body)
+                    };
+                    let report = f
+                        .with_project(&source_table("t", &path, trust, allow))
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                    assert!(report.user_mounts().is_none(), "{label}");
+                    assert!(report.user_network().is_none(), "{label}");
+                }
+            }
+        }
+    }
+
+    /// AC3: a sourced file's bare `set:NAME` resolves **inside that file** on
+    /// every parsed site, and a same-named decoy in another file is never reached.
+    /// The positive legs are exact: the holder's own leaf, allowance and origin.
+    #[test]
+    fn sourced_set_references_resolve_in_their_own_file() {
+        // `repo` selects its own `agent`/`corp` from its defaults list, its tool's
+        // list, its own set entries, and its `[network]` — with `home` (and every
+        // other holder) declaring the same names.
+        let board = "mounts = [\"set:agent\"]\n\
+                     [network]\nallow_egress = [\"set:corp\"]\n\
+                     [mount_sets]\nagent = [\"/repo/agent:/g/repo:ro\"]\nall = [\"set:agent\"]\n\
+                     [egress_sets]\ncorp = [\"tcp://repo.corp.example:443\"]\nall = [\"set:corp\"]\n\
+                     [[tools]]\nname = \"rt\"\ncommand = \"rt\"\nmounts = [\"set:all\"]\n";
+        let holders = SetHolders::new();
+        std::fs::write(&holders.repo, board).unwrap();
+        let project = holders.project("mounts = [\"set:repo:all\"]");
+        let report = holders
+            .f
+            .with_project(&project)
+            .unwrap_or_else(|error| panic!("{error:#}"));
+
+        // The adopted top-level list: repo's leaf, from repo's own set.
+        let adopted = report
+            .user_mounts()
+            .expect("the project and repo adopted mounts");
+        let triples = mount_triples(adopted.defaults().expect("a defaults list"));
+        assert!(
+            triples
+                .iter()
+                .any(|(guest, host, origin)| guest == "/g/repo"
+                    && host == "/repo/agent"
+                    && origin.starts_with("mount_sets[\"agent\"][0] in")),
+            "{triples:?}"
+        );
+        // The project's own `set:repo:all` adds repo's leaves through the qualified
+        // route, and no other holder's `agent` leaf is anywhere.
+        assert!(
+            !triples.iter().any(|(guest, _, _)| guest == "/g/home"
+                || guest == "/g/team"
+                || guest == "/g/ext"
+                || guest == "/g/pin"),
+            "{triples:?}"
+        );
+
+        // The tool facet: `rt` launches as `repo:rt` and binds repo's set.
+        let catalog = report.into_launch_catalog().unwrap();
+        let facet = mount_triples(entry_of(&catalog, "repo:rt").mounts());
+        assert!(
+            facet.iter().any(|(guest, host, origin)| guest == "/g/repo"
+                && host == "/repo/agent"
+                && origin.starts_with("mount_sets[\"agent\"][0] in")),
+            "{facet:?}"
+        );
+        assert!(
+            !facet.iter().any(|(guest, _, _)| guest == "/g/home"),
+            "the decoy must not be reached: {facet:?}"
+        );
+
+        // The `[network]` leg: repo's allowance, from repo's own `corp`.
+        let holders = SetHolders::new();
+        std::fs::write(&holders.repo, board).unwrap();
+        let repo_file = holders.repo.display().to_string();
+        let network = {
+            let project = holders.project("[network]\nallow_egress = [\"set:repo:all\"]");
+            holders
+                .f
+                .with_project(&project)
+                .unwrap_or_else(|error| panic!("{error:#}"))
+                .user_network()
+                .cloned()
+                .expect("the project declares [network]")
+        };
+        let triples = egress_triples(&network);
+        assert!(
+            triples.iter().any(|(destination, holder)| destination
+                == "tcp://repo.corp.example:443"
+                && holder == &repo_file),
+            "{triples:?}"
+        );
+        assert!(
+            !triples
+                .iter()
+                .any(|(destination, _)| destination.contains("home.corp")
+                    || destination.contains("team.corp")),
+            "{triples:?}"
+        );
+
+        // The negative: a name only `home` declares is unknown *in repo*, never
+        // home's leaves.
+        let holders = SetHolders::new();
+        let mut body = holder_sets("repo");
+        body.push_str("[mount_sets2]\n");
+        let body = body.replace("[mount_sets2]\n", "");
+        std::fs::write(
+            &holders.repo,
+            format!("mounts = [\"set:onlyhome\"]\n{body}"),
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            holders
+                .f
+                .with_project(&format!(
+                    "mounts = [\"set:repo:agent\"]\n{}",
+                    holders.sources()
+                ))
+                .unwrap_err()
+        );
+        assert!(
+            error.contains(&holders.repo.display().to_string())
+                && error.contains("unknown mount set name")
+                && error.contains("\"set:onlyhome\""),
+            "{error}"
+        );
+
+        // An `allow = false` source's tool leg is selectable (a declaration is not
+        // a grant, #749), and its set is selectable by the project through the
+        // qualified route (D5).
+        let holders = SetHolders::new();
+        let mut pin = holder_sets("pin");
+        pin.push_str("[[tools]]\nname = \"pt\"\ncommand = \"pt\"\nmounts = [\"set:agent\"]\n");
+        std::fs::write(&holders.pin, &pin).unwrap();
+        let project = holders.project("mounts = [\"set:pin:agent\"]");
+        let report = holders
+            .f
+            .with_project(&project)
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let catalog = report.into_launch_catalog().unwrap();
+        let facet = mount_triples(entry_of(&catalog, "pin:pt").mounts());
+        assert!(
+            facet
+                .iter()
+                .any(|(guest, host, _)| guest == "/g/pin" && host == "/pin/agent"),
+            "{facet:?}"
+        );
+    }
+
+    /// AC1: an `allow = false` source's top-level `mounts` and `[network]` stay
+    /// inert — a reference written there is never refused, because nothing reads
+    /// it — while its `[mount_sets]`/`[egress_sets]` are declarations and remain
+    /// selectable. The same body with `allow = true` does resolve, so inertness is
+    /// a property of the tier, not of the text.
+    #[test]
+    fn an_allow_false_sources_top_level_mounts_and_network_stay_inert_with_set_references() {
+        let body = "mounts = [\"set:agent\"]\n\
+                    [network]\nallow_egress = [\"set:nope\"]\n\
+                    [mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n\
+                    [egress_sets]\ncorp = [\"tcp://p.corp.example:443\"]\n";
+        let f = SourcesFixture::new();
+        let path = f.base().join("pin.toml");
+        fs::write(&path, body).unwrap();
+        let project = format!(
+            "{}\n[mount_sets]\nall = [\"set:pin:agent\"]\n",
+            source_table("pin", &path, true, false)
+        );
+        let report = f
+            .with_project(&project)
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let entry = &report.sources().entries()[0];
+        assert!(entry.inert().mounts, "top-level mounts are inert");
+        assert!(entry.inert().network, "[network] is inert");
+        assert!(report.user_mounts().is_none());
+        assert!(report.user_network().is_none());
+
+        // A qualified selection still reaches the declaration.
+        let f = SourcesFixture::new();
+        let path = f.base().join("pin.toml");
+        fs::write(&path, body).unwrap();
+        let report = f
+            .with_project(&format!(
+                "mounts = [\"set:pin:agent\"]\n{}",
+                source_table("pin", &path, true, false)
+            ))
+            .unwrap();
+        let triples = mount_triples(report.user_mounts().unwrap().defaults().unwrap());
+        assert!(
+            triples.iter().any(|(guest, _, _)| guest == "/g/p"),
+            "{triples:?}"
+        );
+
+        // The control: `allow = true` reads the same reference and resolves it.
+        let f = SourcesFixture::new();
+        let path = f.base().join("open.toml");
+        fs::write(&path, body).unwrap();
+        let f = SourcesFixture::new();
+        let path = f.base().join("open.toml");
+        fs::write(
+            &path,
+            "mounts = [\"set:agent\"]\n[network]\nallow_egress = [\"set:corp\"]\n\
+             [mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n\
+             [egress_sets]\ncorp = [\"tcp://p.corp.example:443\"]\n",
+        )
+        .unwrap();
+        let report = f
+            .with_project(&source_table("open", &path, true, true))
+            .expect("its valid same-file references resolve");
+        assert!(
+            egress_triples(report.user_network().unwrap())
+                .iter()
+                .any(|(destination, _)| destination == "tcp://p.corp.example:443")
+        );
+        assert!(
+            mount_triples(report.user_mounts().unwrap().defaults().unwrap())
+                .iter()
+                .any(|(guest, _, _)| guest == "/g/p")
+        );
+        // Its `[network]` reference is *not* inert, so an unknown name is refused
+        // value-free rather than silently dropped.
+        let f = SourcesFixture::new();
+        let path = f.base().join("open.toml");
+        fs::write(
+            &path,
+            "mounts = [\"set:agent\"]\n[network]\nallow_egress = [\"set:nope\"]\n\
+             [mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n",
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            f.with_project(&source_table("open", &path, true, true))
+                .expect_err("an unknown reference in an allowed source is refused")
+        );
+        assert!(
+            error.contains(&path.display().to_string())
+                && error.contains("no file this project reads declares an egress set"),
+            "{error}"
+        );
+    }
+
+    /// AC4 (G8's activation rule): declaring a set name in a second holder changes
+    /// only **unqualified** answers. The qualified spelling keeps its holder in
+    /// every configuration, so a reader who wants a stable answer writes it.
+    #[test]
+    fn declaring_a_same_named_set_changes_only_unqualified_answers() {
+        // Config 1: home declares both; repo is listed with no sets.
+        let config1 = |repo_body: &str, choice: &str, project_sets: &str| {
+            let f = SourcesFixture::new();
+            f.write_user(&holder_sets("home"));
+            let repo = f.write_repo("repo.toml", repo_body);
+            let mut root = format!(
+                "mounts = [\"set:agent\"]\n{choice}{project_sets}{}",
+                sources_block(&[
+                    &format!("home:trust:allow {}", f.user_config().display()),
+                    &format!("repo:allow {}", repo.display()),
+                ])
+            );
+            root.push_str("[network]\nallow_egress = [\"set:corp\"]\n");
+            f.write_project(&root);
+            f
+        };
+        let answers = |f: &SourcesFixture| -> (Vec<String>, Vec<String>, String) {
+            match f.load() {
+                Ok(report) => {
+                    let mounts = report
+                        .user_mounts()
+                        .and_then(|mounts| mounts.defaults().cloned())
+                        .map(|list| {
+                            mount_triples(&list)
+                                .into_iter()
+                                .map(|(guest, host, _)| format!("{guest} {host}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let egress = report
+                        .user_network()
+                        .map(|network| {
+                            egress_triples(network)
+                                .into_iter()
+                                .map(|(destination, _)| destination)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (mounts, egress, String::new())
+                }
+                Err(error) => (Vec::new(), Vec::new(), format!("{error:#}")),
+            }
+        };
+
+        // One holder: home's sets answer both sites.
+        let f = config1("[[tools]]\nname = \"r\"\ncommand = \"r\"\n", "", "");
+        let (mounts, egress, error) = answers(&f);
+        assert!(error.is_empty(), "{error}");
+        assert_eq!(mounts, ["/g/home /home/agent"]);
+        assert_eq!(egress, ["tcp://home.corp.example:443"]);
+
+        // Repo declares the names too: the same bytes become a conflict naming
+        // both holders, with both settlements.
+        let f = config1(&holder_sets("repo"), "", "");
+        let (_, _, error) = answers(&f);
+        assert!(
+            error.contains("is declared by user config")
+                && error.contains("source repo")
+                && error.contains("set:home:agent")
+                && error.contains("set:repo:agent"),
+            "{error}"
+        );
+
+        // A `use_*` choice settles it.
+        let f = config1(
+            &holder_sets("repo"),
+            "use_mounts = [\"repo:agent\"]\nuse_egress = [\"repo:corp\"]\n",
+            "",
+        );
+        let (mounts, egress, error) = answers(&f);
+        assert!(error.is_empty(), "{error}");
+        assert_eq!(mounts, ["/g/repo /repo/agent"]);
+        assert_eq!(egress, ["tcp://repo.corp.example:443"]);
+
+        // Config 2: the project declares the names. They win unqualified, and a
+        // qualified reference still does not move.
+        let f = config1(
+            &holder_sets("repo"),
+            "",
+            "[mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n\
+             [egress_sets]\ncorp = [\"tcp://p.corp.example:443\"]\n",
+        );
+        let (mounts, egress, error) = answers(&f);
+        assert!(error.is_empty(), "{error}");
+        assert_eq!(mounts, ["/g/p /p/agent"]);
+        assert_eq!(egress, ["tcp://p.corp.example:443"]);
+
+        // Config 3: `set:home:agent`/`set:home:corp` keep home in all three.
+        for (repo_body, choice, project_sets) in [
+            ("[[tools]]\nname = \"r\"\ncommand = \"r\"\n", "", ""),
+            (&*holder_sets("repo"), "", ""),
+            (
+                &*holder_sets("repo"),
+                "",
+                "[mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n\
+                 [egress_sets]\ncorp = [\"tcp://p.corp.example:443\"]\n",
+            ),
+        ] {
+            let f = SourcesFixture::new();
+            f.write_user(&holder_sets("home"));
+            let repo = f.write_repo("repo.toml", repo_body);
+            f.write_project(&format!(
+                "mounts = [\"set:home:agent\"]\n{choice}{project_sets}{}\
+                 [network]\nallow_egress = [\"set:home:corp\"]\n",
+                sources_block(&[
+                    &format!("home:trust:allow {}", f.user_config().display()),
+                    &format!("repo:allow {}", repo.display()),
+                ])
+            ));
+            let (mounts, egress, error) = answers(&f);
+            assert!(error.is_empty(), "{error}");
+            assert_eq!(mounts, ["/g/home /home/agent"], "{error}");
+            assert_eq!(egress, ["tcp://home.corp.example:443"]);
+        }
+    }
+
+    /// AC4: the project's own table wins unqualified at every site, and its
+    /// `allow = false` holder is selectable by the qualified spelling (D5).
+    #[test]
+    fn project_set_references_prefer_the_project_and_name_each_holder() {
+        let holders = SetHolders::new();
+        // The project declares both names and selects them at four sites.
+        let root = "mounts = [\"set:agent\"]\n\
+                    [[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\"]\n\
+                    [network]\nallow_egress = [\"set:corp\"]\n\
+                    [mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n\
+                    [egress_sets]\ncorp = [\"tcp://p.corp.example:443\"]\n";
+        let report = holders
+            .f
+            .with_project(&holders.project(root))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let triples = mount_triples(report.user_mounts().unwrap().defaults().unwrap());
+        assert_eq!(
+            triples
+                .iter()
+                .map(|(guest, host, _)| (guest.as_str(), host.as_str()))
+                .collect::<Vec<_>>(),
+            [("/g/p", "/p/agent")]
+        );
+        let catalog = report.into_launch_catalog().unwrap();
+        assert_eq!(
+            mount_triples(entry_of(&catalog, "t").mounts())
+                .iter()
+                .map(|(guest, _, _)| guest.as_str())
+                .collect::<Vec<_>>(),
+            ["/g/p"]
+        );
+
+        // The `allow = false` holder is selectable by its alias and by nothing
+        // else; a bare name stays the project's.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "mounts = [\"set:pin:agent\"]\n[network]\nallow_egress = [\"set:pin:corp\"]\n\
+                 [mount_sets]\nagent = [\"/p/agent:/g/p:ro\"]\n",
+            ))
+            .unwrap();
+        assert!(
+            mount_triples(report.user_mounts().unwrap().defaults().unwrap())
+                .iter()
+                .any(|(guest, _, _)| guest == "/g/pin")
+        );
+        assert!(
+            egress_triples(report.user_network().unwrap())
+                .iter()
+                .any(|(destination, _)| destination == "tcp://pin.corp.example:443")
+        );
+    }
+
+    /// G4 (A3): a project tool's direct mount and a leaf from the project's **own**
+    /// set collide at one guest path, so the refusal proves the set really was
+    /// attached to the tool's list — and it names the project file on both sides.
+    #[test]
+    fn a_project_tool_prefers_its_own_set() {
+        let f = Fixture::new();
+        f.user("[mount_sets]\nagent = [\"/u/agent:/g/u:ro\"]\n");
+        f.project(
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\"]\n\
+             [mount_sets]\nagent = [\"/p/p:/g/p:ro\"]\n",
+        );
+        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
+        let facet = entry_of(&catalog, "t").mounts();
+        assert_eq!(guest_mounts(&catalog, "t"), ["/g/p"]);
+        let origin = facet.requests().next().unwrap().origin.to_string();
+        assert!(
+            origin.starts_with("mount_sets[\"agent\"][0] in"),
+            "{origin}"
+        );
+        assert!(origin.contains(f.project.to_str().unwrap()), "{origin}");
+
+        // The collision: the tool's own direct entry and its set's leaf both
+        // declare `/a`, so the tool site and the project file are both named.
+        let f = Fixture::new();
+        f.project(
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"/direct:/a:ro\", \"set:agent\"]\n\
+             [mount_sets]\nagent = [\"/set:/a:ro\"]\n",
+        );
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains("tools[0].mounts[0]")
+                && error.contains("mount_sets[0][0]")
+                && error.contains(f.project.to_str().unwrap()),
+            "{error}"
+        );
+
+        // A conflict *inside* the project's own set is refused naming the project.
+        let f = Fixture::new();
+        f.project("mounts = [\"set:agent\"]\n[mount_sets]\nagent = [\"/a:/g:ro\", \"/b:/g:ro\"]\n");
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains("mount_sets[0][1]") && error.contains(f.project.to_str().unwrap()),
+            "{error}"
+        );
+    }
+
+    /// B1.1 (`a`-`e`) on **both** compilers: a project's local edges bind before
+    /// any lookup, a qualified reference bypasses them, a local cycle is refused at
+    /// parse (`[1][0]`) before a pending pin, a foreign leaf is not a cycle, and a
+    /// foreign leaf reached through a choice is still a leaf.
+    #[test]
+    fn project_sets_bind_local_edges_before_any_lookup() {
+        // (a) Forward-local shadow: `all` names `zz` before `zz` is defined, and
+        // `zz` is a local name, so home's `zz` must never answer.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "mounts = [\"set:all\"]\n\
+                 [mount_sets]\nall = [\"set:zz\"]\nzz = [\"/p/zz:/g/p:ro\"]\n",
+            ))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let triples = mount_triples(report.user_mounts().unwrap().defaults().unwrap());
+        assert_eq!(
+            triples
+                .iter()
+                .map(|(guest, host, _)| (guest.as_str(), host.as_str()))
+                .collect::<Vec<_>>(),
+            [("/g/p", "/p/zz")]
+        );
+
+        // The same shape for egress: a forward local `zz` is a local edge.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "[network]\nallow_egress = [\"set:all\"]\n\
+                 [egress_sets]\nall = [\"set:zz\"]\n\
+                 zz = [\"tcp://p.zz.example:443\"]\n",
+            ))
+            .unwrap();
+        assert_eq!(
+            egress_triples(report.user_network().unwrap())
+                .into_iter()
+                .map(|(destination, _)| destination)
+                .collect::<Vec<_>>(),
+            ["tcp://p.zz.example:443"]
+        );
+
+        // (b) Qualified shadow-bypass: `set:home:zz` beside a local `zz` reaches
+        // home, on both keys.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "mounts = [\"set:all\"]\n[network]\nallow_egress = [\"set:eall\"]\n\
+                 [mount_sets]\nall = [\"set:home:agent\"]\nagent = [\"/p/agent:/g/p/agent:ro\"]\n\
+                 [egress_sets]\neall = [\"set:home:corp\"]\ncorp = [\"tcp://p.corp.example:443\"]\n",
+            ))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(
+            mount_triples(report.user_mounts().unwrap().defaults().unwrap())
+                .iter()
+                .map(|(guest, host, _)| (guest.as_str(), host.as_str()))
+                .collect::<Vec<_>>(),
+            [("/g/home", "/home/agent")]
+        );
+        assert_eq!(
+            egress_triples(report.user_network().unwrap())
+                .into_iter()
+                .map(|(destination, _)| destination)
+                .collect::<Vec<_>>(),
+            ["tcp://home.corp.example:443"]
+        );
+
+        // (c) A local cycle is a project error, and it is reported at `[1][0]` —
+        // the sorted names are `a`, `b`, and `b`'s entry is the one that closes it
+        // — even while a pinned source is still pending (the project's own walk is
+        // decided before the reads).
+        for (root, site) in [
+            (
+                "mounts = [\"set:a\"]\n[mount_sets]\na = [\"set:b\"]\nb = [\"set:a\"]\n",
+                "mount_sets[1][0]: mount-set reference cycle",
+            ),
+            (
+                "[network]\nallow_egress = [\"set:a\"]\n\
+                 [egress_sets]\na = [\"set:b\"]\nb = [\"set:a\"]\n",
+                "egress_sets[1][0]: egress-set reference cycle",
+            ),
+        ] {
+            let f = SourcesFixture::new();
+            f.write_repo("r.toml", &one_tool("r"));
+            let error = format!(
+                "{:#}",
+                f.with_project(&format!("{root}{}", sources_block(&["repo ./r.toml"])))
+                    .unwrap_err()
+            );
+            assert!(error.contains(site), "{error}");
+        }
+
+        // (d) A foreign leaf is not a cycle: project `x` names home's `x`.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(
+                &holders.project("mounts = [\"set:x\"]\n[mount_sets]\nx = [\"set:home:agent\"]\n"),
+            )
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let triples = mount_triples(report.user_mounts().unwrap().defaults().unwrap());
+        assert!(
+            triples
+                .iter()
+                .any(|(guest, host, origin)| guest == "/g/home"
+                    && host == "/home/agent"
+                    && origin.contains("mount_sets[\"agent\"][0] in")),
+            "{triples:?}"
+        );
+
+        // (e) A foreign leaf reached through a `use_mounts` choice is still a leaf.
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "use_mounts = [\"team:agent\"]\nmounts = [\"set:all\"]\n\
+                 [mount_sets]\nall = [\"set:agent\"]\n",
+            ))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(
+            mount_triples(report.user_mounts().unwrap().defaults().unwrap())
+                .iter()
+                .map(|(guest, _, _)| guest.as_str())
+                .collect::<Vec<_>>(),
+            ["/g/team"]
+        );
+    }
+
+    /// AC1: a declared set selects nothing by presence, in any tier. The control
+    /// is the same file's set selected by name, so a "declarations are access"
+    /// regression cannot pass on an empty fixture.
+    #[test]
+    fn a_declared_set_mounts_and_grants_nothing_in_any_tier() {
+        let sets = "[mount_sets]\nagent = [\"/h/a:/g/h:ro\"]\n\
+                    [egress_sets]\ncorp = [\"tcp://h.corp.example:443\"]\n";
+        // The user tier: the model exists (the file declares a set field), but
+        // neither its defaults list nor its allowances select anything.
+        let f = Fixture::new();
+        f.user(sets);
+        let report = f.load().unwrap();
+        let mounts = report.user_mounts().expect("the file declares a set table");
+        assert!(mounts.defaults().is_none(), "a definition selects nothing");
+        assert!(
+            report.user_network().is_none(),
+            "a definition grants nothing"
+        );
+        // The positive control: `mounts = ["set:agent"]` really does select it.
+        let f = Fixture::new();
+        f.user(&format!("mounts = [\"set:agent\"]\n{sets}"));
+        let report = f.load().unwrap();
+        assert_eq!(
+            report.user_mounts().unwrap().defaults().unwrap().len(),
+            1,
+            "the same set selected by name contributes"
+        );
+
+        // Every source tier, with the project selecting nothing.
+        for trust in [false, true] {
+            for allow in [false, true] {
+                let f = SourcesFixture::new();
+                let path = if trust {
+                    let path = f.base().join("t.toml");
+                    fs::write(&path, sets).unwrap();
+                    path
+                } else {
+                    f.write_repo("t.toml", sets)
+                };
+                let report = f
+                    .with_project(&source_table("t", &path, trust, allow))
+                    .unwrap_or_else(|error| panic!("trust={trust} allow={allow}: {error:#}"));
+                assert!(
+                    report.user_mounts().is_none(),
+                    "trust={trust} allow={allow}: a source set selects nothing"
+                );
+                assert!(
+                    report.user_network().is_none(),
+                    "trust={trust} allow={allow}: a source set grants nothing"
+                );
+            }
+        }
+    }
+
+    /// B2.4: the project's sets nest local and foreign sets, and both flags print
+    /// the flattened closure in first-seen order with each leaf's real origin.
+    #[test]
+    fn project_sets_nest_local_and_foreign_sets() {
+        let holders = SetHolders::new();
+        let report = holders
+            .f
+            .with_project(&holders.project(
+                "mounts = [\"set:all\"]\n[network]\nallow_egress = [\"set:all\"]\n\
+                 [mount_sets]\n\
+                 all = [\"set:local\", \"set:team:agent\", \"set:pin:agent\"]\n\
+                 local = [\"/p/local:/g/local:ro\"]\n\
+                 [egress_sets]\n\
+                 all = [\"set:local\", \"set:team:corp\", \"set:pin:corp\"]\n\
+                 local = [\"tcp://p.local.example:443\"]\n",
+            ))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let triples = mount_triples(report.user_mounts().unwrap().defaults().unwrap());
+        assert_eq!(
+            triples
+                .iter()
+                .map(|(guest, host, _)| (guest.as_str(), host.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("/g/local", "/p/local"),
+                ("/g/team", "/team/agent"),
+                ("/g/pin", "/pin/agent")
+            ]
+        );
+        assert!(
+            triples[1].2.starts_with("mount_sets[\"agent\"][0] in")
+                && triples[1].2.contains(holders.team.to_str().unwrap()),
+            "{triples:?}"
+        );
+        let egress = egress_triples(report.user_network().unwrap());
+        assert_eq!(
+            egress
+                .iter()
+                .map(|(destination, _)| destination.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "tcp://p.local.example:443",
+                "tcp://team.corp.example:443",
+                "tcp://pin.corp.example:443"
+            ]
+        );
+        // A project entry's allowances are attributed to the project row that
+        // carried them; the holder files are named on the mount side above.
+        assert!(egress.iter().all(|(_, holder)| !holder.is_empty()));
+    }
+
+    /// B4.4: a repeated foreign child is skipped **before** it is traversed. The
+    /// set is large enough that one traversal fits the file's expansion budget and
+    /// three do not, so a mutant that re-traverses the same identity is refused
+    /// rather than merely slower — a dedup that only touches the output would pass.
+    #[test]
+    fn a_repeated_foreign_child_is_traversed_once() {
+        const LEAVES: usize = 30_000;
+        // Mounts: one foreign set named three times (twice bare, once qualified).
+        let mut big = String::from("[mount_sets]\nbig = [");
+        for index in 0..LEAVES {
+            if index > 0 {
+                big.push_str(", ");
+            }
+            big.push_str(&format!("\"/h{index}:/g{index}:ro\""));
+        }
+        big.push_str("]\n");
+        let f = SourcesFixture::new();
+        f.write_user(&big);
+        let repo = f.write_repo("repo.toml", &one_tool("r"));
+        let report = f
+            .with_project(&format!(
+                "mounts = [\"set:all\"]\n\
+                 [mount_sets]\nall = [\"set:home:big\", \"set:big\", \"set:home:big\"]\n{}",
+                sources_block(&[
+                    &format!("home:trust:allow {}", f.user_config().display()),
+                    &format!("repo:allow {}", repo.display()),
+                ])
+            ))
+            .unwrap_or_else(|error| panic!("one traversal fits the budget: {error:#}"));
+        assert_eq!(
+            report
+                .user_mounts()
+                .unwrap()
+                .defaults()
+                .unwrap()
+                .requests()
+                .count(),
+            LEAVES
+        );
+
+        // Egress: the same shape on the other key, with its own file so each
+        // file's expansion budget is measured alone.
+        let mut big = String::from("[egress_sets]\nbig = [");
+        for index in 0..LEAVES {
+            if index > 0 {
+                big.push_str(", ");
+            }
+            big.push_str(&format!("\"tcp://h{index}.example:443\""));
+        }
+        big.push_str("]\n");
+        let f = SourcesFixture::new();
+        f.write_user(&big);
+        let repo = f.write_repo("repo.toml", &one_tool("r"));
+        let report = f
+            .with_project(&format!(
+                "[network]\nallow_egress = [\"set:eall\"]\n\
+                 [egress_sets]\neall = [\"set:home:big\", \"set:big\", \"set:home:big\"]\n{}",
+                sources_block(&[
+                    &format!("home:trust:allow {}", f.user_config().display()),
+                    &format!("repo:allow {}", repo.display()),
+                ])
+            ))
+            .unwrap_or_else(|error| panic!("one traversal fits the budget: {error:#}"));
+        assert_eq!(
+            report
+                .user_network()
+                .unwrap()
+                .allowances()
+                .allowances()
+                .count(),
+            LEAVES
+        );
+    }
+
+    /// B4.6: a project list nesting two foreign sets that collide names the file
+    /// that **declared** the leaf, not the contribution that carried it.
+    #[test]
+    fn a_foreign_leaf_conflict_names_the_file_that_declared_it() {
+        let holders = SetHolders::new();
+        // Both hold a leaf at `/g/clash` with different hosts.
+        let team = "mounts = []\n[mount_sets]\nagent = [\"/team/clash:/g/clash:ro\"]\n\
+                    [egress_sets]\ncorp = [\"tcp://team.corp.example:443\"]\n";
+        let repo = "mounts = []\n[mount_sets]\nagent = [\"/repo/clash:/g/clash:ro\"]\n\
+                    [egress_sets]\ncorp = [\"tcp://repo.corp.example:443\"]\n";
+        std::fs::write(&holders.team, team).unwrap();
+        std::fs::write(&holders.repo, repo).unwrap();
+        let error = format!(
+            "{:#}",
+            holders
+                .f
+                .with_project(&holders.project(
+                    "mounts = [\"set:all\"]\n[mount_sets]\nall = [\"set:team:agent\", \"set:repo:agent\"]\n"
+                ))
+                .unwrap_err()
+        );
+        assert!(
+            error.contains(&holders.team.display().to_string())
+                && error.contains("both declare the same guest path"),
+            "{error}"
         );
     }
 }

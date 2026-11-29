@@ -31,6 +31,13 @@ a source's tools are launch verbs from their own declaration, with no project
 `default_tools`, which contributes only when `allow = true`. The project's
 `use_tools` choice settles which source a bare `default_tools` name means.
 
+**Amended in 0.8.7 by
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+`[mount_sets]`/`[egress_sets]` table is a declaration in every tier, a reference
+is `set:[ALIAS:]NAME`, and the Consequences bullet that promised the project's
+error first now yields to a source's read error and to a pending pin when the
+project's failure is a `set:` lookup.
+
 ## Context
 
 After [ADR-0073](0073-host-managed-project-config.md) agent-vm reads one
@@ -108,7 +115,8 @@ error, because the user explicitly named it and an empty source would hide a typ
 user config path. That is ADR-0038's guarded file, and the user tier's authority
 namespaces (`user_network`, `user_mounts`, `user_tools` for `tool:NAME` /
 `set:NAME`) are single-namespace — a second trusted file needs
-`set:<alias>:NAME` qualification, which is #738.
+`set:<alias>:NAME` qualification, which arrived in #738
+([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
 
 Trust is a property of the **route**, not of the path spelling. Both the implicit
 entry and an explicit `<alias>:trust ~/.config/agent-vm/config.toml` are read from
@@ -285,7 +293,11 @@ the user config never hides the note.
   line, hence a patch bump.
 - Load order changes: the project config is read first, because it decides which
   files are read at all. A configuration with errors in both tiers now reports the
-  project's error first.
+  project's error first. **Narrowed in 0.8.7 by
+  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+  project's own syntax and schema still report first, but a `set:` lookup binds
+  after every source is read, so a source's read, parse or verify error — and a
+  pending pin — now reports before a project lookup that would have failed.
 - One `lstat` and one bounded read per source per launch.
 
 ## Accepted gaps
@@ -303,12 +315,18 @@ the user config never hides the note.
 - **G4. With `home` unsourced, a CLI `set:NAME` reports the existing "no user
   config file was found".** (ADR-0075 removed the `tool:NAME` half.) The wording
   is accurate in effect and imprecise in cause; #738's selector work owns it.
+  **Closed in 0.8.7 by
+  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md):** a bare name
+  that reaches no holder is one `Unknown` refusal, `no file this project reads
+  declares …`, and only a name that reaches a holder asks that holder's verdict.
+  A qualified `set:ALIAS:NAME` names an absent holder's path instead.
 - **G5. `:trust` is user-config-only.** **Closed by
   [ADR-0076](0076-sources-tables-trust-and-allow.md)**: `trust = true` is
   accepted on any outside-checkout path, guarded by the whole-route walk, an
   unconditional ADR-0040 verified read, the descriptor-identity self-source
   check, and the ADR-0038 guest-write guard over every trusted source route.
-  (Source-qualified namespaces for `[mount_sets]`/`[egress_sets]` remain #738's.)
+  (Source-qualified namespaces for `[mount_sets]`/`[egress_sets]` landed in #738;
+  see [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
 - **G6. A source's tools can request credentials and reuse a familiar verb name.**
   **Closed by [ADR-0079](0079-declaration-is-the-launch-authority.md)**, which
   succeeded ADR-0075's answer: a source's declaration *is* its launch verb, so a

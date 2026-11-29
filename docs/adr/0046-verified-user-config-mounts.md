@@ -25,6 +25,13 @@ a `[[tools]]` declaration is the authority, so a project or sourced tool's
 one, and a declared `mounts` on the shell affordance merges with the effective
 `default_tools` grant under the same one-claim-set rule.
 
+**Amended in 0.8.7 by [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md):**
+set tables and top-level `mounts` belong to no one tier (only the compiled-in
+catalog still refuses them by presence), a set is selected as
+`set:[ALIAS:]NAME` rather than by a bare name, and a config mount host may be
+project-relative. Two of the rules below are superseded and are read as history:
+decision 1's "only the user config accepts `mounts`" and decision 3's host table.
+
 Two extensions have since landed and are part of the current contract, not
 deferrals: **named mount sets** (#397, [ADR-0048](0048-named-mount-sets-and-tier-local-tool-references.md))
 and **full user tool `mounts` lists inherited through the tier-local `tools`
@@ -72,10 +79,13 @@ every declared host path is bound into P2's guest
 
 ## Decision 1: One top-level user-tier list
 
-Only `~/.config/agent-vm/config.toml` accepts a top-level `mounts` array of
-strings. The project tier and the built-in catalog refuse the key **including
-`mounts = []`**: presence, not contents, is what asks for authority, and an
-empty list is the cheapest thing to plant.
+> **At the time (0.7.4):** only `~/.config/agent-vm/config.toml` accepted a
+> top-level `mounts` array of strings, and the project tier refused the key
+> **including `mounts = []`**. **Since 0.8.7 (ADR-0080) the project and every
+> sourced file may declare one; only the built-in catalog still refuses it.**
+> Presence, not contents, is what asks for authority, and an empty list is the
+> cheapest thing to plant — which is why a project's list is adopted only from
+> its own verified read.
 
 **Historical (#394 scope, since superseded).** That release accepted direct path
 specifications only; named mount sets and per-tool `mounts` fields were out of
@@ -146,7 +156,8 @@ The declaration grammar is `--mount`'s: `HOST[:GUEST][:MODE]...`, the same modes
 guest-path rules (absolute, not `/`, no `..`, `:`, `;`, `,` or control bytes),
 and the same downstream checks.
 
-Only `HOST` gains one form:
+`HOST` gains forms the CLI does not accept, because a config entry can be read
+against a known home and a known project directory:
 
 | Config text | Accepted | `source_spelling` |
 |---|---|---|
@@ -154,7 +165,12 @@ Only `HOST` gains one form:
 | `~/` | yes | `$HOME` + `/` |
 | `/abs/$HOME/x` | yes, literally | `/abs/$HOME/x` |
 | `/abs/ref/` | yes | unchanged, trailing `/` kept |
-| `~`, `~user/x`, `rel`, `./x`, `$HOME/x`, `${HOME}/x` | **no** | — |
+| `~`, `~user/x`, `rel`, `$HOME/x`, `${HOME}/x` | **no** | — |
+| `./ref`, `../ref`, `a/b` | **yes since 0.8.7** ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)): expanded against the captured project directory, `..` kept lexical. They were refused at 0.7.4. | the declared text; `source_spelling` keeps it |
+
+A bare word (`rel`, or a set name) is refused since 0.8.7 with a migration
+sentence: `set:NAME` for a set, `./NAME` for a project path. At 0.7.4 a bare
+word was the named-mount-set spelling (ADR-0048) — that rule no longer exists.
 
 `~/` is replaced by the `$HOME` **text**, byte for byte, which is exactly what an
 unquoted `--mount ~/ref` expands to in `bash`/`zsh`. That is why a config entry
@@ -336,19 +352,39 @@ fake-`msb` runs are never counted as that evidence.
 
 ## Amendment: named selectors and a namespace (#397 / ADR-0048)
 
+> **Superseded in part in 0.8.7 by
+> [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+> `mounts` entry is `set:[ALIAS:]NAME` or a path, never a bare set name; `./x`,
+> `../x` and `a/b` are accepted project-relative hosts in a config file; and the
+> project config may declare its own `mounts` and set tables. Only the built-in
+> catalog still refuses them. The #397 records below are kept as run; read them
+> with those three changes.
+
 Named **mount sets** ([ADR-0048](0048-named-mount-sets-and-tier-local-tool-references.md))
-land on top of this decision without changing any of it. The load/launch split,
-the verified-file rule, the `~/`-only host spelling, the preserved source
-spelling, the shared claim rule and the "no source inspection at load" rule are
-all inherited verbatim; `mounts` entries became *selectors*, so an entry may now
-be a bare set name instead of a path.
+land on top of this decision without changing what it was about. The load/launch
+split, the verified-file rule, the preserved source spelling, the shared claim
+rule and the "no source inspection at load" rule are still inherited verbatim.
+
+Two of the rules this section once listed as inherited have since changed, so
+they are recorded here as history rather than as current behaviour:
+
+- the **`~/`-only host spelling** was the 0.7.x rule; since 0.8.7 a config host
+  may also be project-relative (`./x`, `../x`, `a/b`, expanded against the
+  captured project directory, `..` kept lexical), while `/` stays literal and
+  `~`/`$`-led spellings keep their refusals;
+- **"a bare set name is a selector"** was the 0.7.13 rule; since 0.8.7 a bare
+  word is refused with a migration sentence, and a set is selected as
+  `set:NAME` or `set:ALIAS:NAME`.
+
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) states the current
+rule for both; nothing in this section overrides it.
 
 What this ADR's own rows keep saying:
 
 | row | still true |
 |---|---|
 | `mounts` schema, `~/` expansion, guest normalization, intra-config claim | same, now over selectors: the defaults list is merged after every declared set's closure was validated |
-| project/built-in `mounts` refusal | same, and `[mount_sets]` is refused beside it |
+| project/built-in `mounts` refusal | at the time: same, and `[mount_sets]` is refused beside it. Since 0.8.7 only the built-in refusal stands ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)) |
 | no mount-source access at load | same, and it is what makes an unused set's missing source harmless |
 | config-vs-CLI claim, protections, fork identity | same kernel, same identity inputs; a set name, nesting, origin or traversal order enters none of them |
 
@@ -356,16 +392,18 @@ What is new, and recorded in ADR-0048 and USAGE rather than re-derived here:
 
 - `[mount_sets]` is a second authority-bearing field, so presence alone puts the
   file under ADR-0040's gate (ADR-0040 carries the amendment).
-- A bare name in `mounts` or in `--mount` is an exact set lookup; `["ref"]` is
+- A bare name in `mounts` or in `--mount` was an exact set lookup; `["ref"]` was
   therefore no longer a host-spelling refusal but `mounts[0]: unknown mount set
-  name`. Every *disallowed path spelling* refusal (`~`, `~user/x`, `$HOME/x`,
-  `./x`, relative) keeps its bytes.
+  name`. Since 0.8.7 it is a **bare-word refusal** — write `set:ref` or `./ref`
+  — and `~/`, `~user/x` and `$HOME/x` keep their bytes while `./x` and other
+  lexical relative spellings became paths
+  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
 - Every declared set's transitive closure is validated at load (decision A2),
   with a global leaf-visit budget that turns a pathological config into a
   value-free error (decision R1). Both are maintainer decisions recorded in
   ADR-0048.
 - `--no-config-mounts` withholds the automatic defaults list; an explicit
-  `--mount NAME` still selects its set, and every schema, reference, cycle and
+  `--mount set:NAME` still selects its set, and every schema, reference, cycle and
   authority check still runs. (#396 widened the suppressed half to *every*
   automatic input — see the amendment below; an explicitly selected set is still
   outside it.)

@@ -1117,7 +1117,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             new: r#"
@@ -1126,7 +1126,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             run: Run::AgentTest(
@@ -1143,7 +1143,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             new: r#"
@@ -1152,7 +1152,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             run: Run::AgentTest(
@@ -1169,7 +1169,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             new: r#"
@@ -1178,7 +1178,7 @@ fn ledger() -> Vec<Row> {
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;"#,
             run: Run::AgentTest(
@@ -2034,7 +2034,7 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"config-mounts-home-expanded-on-cli"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
-            old: r#"else if home == HomeExpansion::Enabled && bytes.len() >= 2"#,
+            old: r#"else if e != ConfigExpansion::Disabled && bytes.len() >= 2"#,
             new: r#"else if bytes.len() >= 2"#,
             run: Run::AgentBin(r#"path_spelling_matches_the_oracle_table"#),
             markers: &[r#"test result: FAILED"#],
@@ -2043,7 +2043,7 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"config-mounts-home-expanded-on-cli-proof"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
-            old: r#"else if home == HomeExpansion::Enabled && bytes.len() >= 2"#,
+            old: r#"else if e != ConfigExpansion::Disabled && bytes.len() >= 2"#,
             new: r#"else if bytes.len() >= 2"#,
             run: Run::Proof,
             markers: &[r#"verification results::"#],
@@ -2054,8 +2054,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"config-mounts-guest-home-expanded-on-cli"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
-            old: r#"|| path_spelling(bytes, home) != PathSpelling::Refused"#,
-            new: r#"|| path_spelling(bytes, HomeExpansion::Enabled) != PathSpelling::Refused"#,
+            old: r#"|| guest_spelling(bytes, g) != GuestSpelling::Refused"#,
+            new: r#"|| guest_spelling(bytes, GuestExpansion::Home) != GuestSpelling::Refused"#,
             run: Run::AgentBin(r#"segment_is_guest_path_matches_the_oracle_table"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2063,8 +2063,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"config-mounts-guest-home-expanded-on-cli-proof"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
-            old: r#"|| path_spelling(bytes, home) != PathSpelling::Refused"#,
-            new: r#"|| path_spelling(bytes, HomeExpansion::Enabled) != PathSpelling::Refused"#,
+            old: r#"|| guest_spelling(bytes, g) != GuestSpelling::Refused"#,
+            new: r#"|| guest_spelling(bytes, GuestExpansion::Home) != GuestSpelling::Refused"#,
             run: Run::Proof,
             markers: &[r#"verification results::"#],
             anchors: 1,
@@ -2075,8 +2075,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"config-mounts-guest-classified-with-config-grammar"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
-            old: r#".is_some_and(|s| segment_is_guest_path(s.as_bytes(), expansion));"#,
-            new: r#".is_some_and(|s| segment_is_guest_path(s.as_bytes(), HomeExpansion::Enabled));"#,
+            old: r#".is_some_and(|s| segment_is_guest_path(s.as_bytes(), guest_grammar));"#,
+            new: r#".is_some_and(|s| segment_is_guest_path(s.as_bytes(), GuestExpansion::Home));"#,
             run: Run::AgentBin(r#"only_the_config_syntax_may_expand_a_tilde"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2329,24 +2329,10 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        // Declaring a set is user-scope only; accepting a project table would let a
-        // checkout plant filesystem access for every launch of it.
-        Row {
-            name: r#"mount-sets-project-accepted"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"    if raw.mount_sets.is_some() {
-        return Err(mount_sets_refusal(path, tier));
-    }"#,
-            new: r#"    if false {
-        return Err(mount_sets_refusal(path, tier));
-    }"#,
-            run: Run::AgentBin(r#"project_mount_sets_are_refused_even_when_empty"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
         // Every declared closure is validated, unused sets included (decision A2). A
         // cycle edge treated as "already seen" is the smallest way to skip that: the
-        // walk completes and nothing is refused.
+        // walk completes and nothing is refused. #738 P3 added the project's own
+        // walk with the same arm, so one mutation reaches both (anchors = 2).
         Row {
             name: r#"mount-sets-cycle-skipped"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
@@ -2361,7 +2347,7 @@ fn ledger() -> Vec<Row> {
             new: r#"                VisitDecision::Cycle => {}"#,
             run: Run::AgentBin(r#"reference_errors_are_named_by_site"#),
             markers: &[r#"test result: FAILED"#],
-            anchors: 1,
+            anchors: 2,
         },
         Row {
             name: r#"mount-sets-cycle-skipped-launch"#,
@@ -2380,23 +2366,25 @@ fn ledger() -> Vec<Row> {
                 r#"named_mount_sets_reference_errors_refuse_load_under_every_option"#,
             ),
             markers: &[r#"test result: FAILED"#],
-            anchors: 1,
+            anchors: 2,
         },
         // An unknown reference must be refused at load, in an unused set too.
         Row {
             name: r#"mount-sets-unknown-set-skipped"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                        None => {
-                            return Err(UserMountsError::UnknownSet {
-                                site,
-                                declaration: text.to_string(),
-                            });
-                        }
-                    },
-                    Err(SelectorError::Direct(error)) => {"#,
-            new: r#"                        None => Entry::Reference(SetId(0)),
-                    },
-                    Err(SelectorError::Direct(error)) => {"#,
+            old: r#"                        match index.get(&target) {
+                            Some(&target) => Entry::Reference(target),
+                            None => {
+                                return Err(UserMountsError::UnknownSet {
+                                    site: site.clone(),
+                                    declaration: text.to_string(),
+                                });
+                            }
+                        }"#,
+            new: r#"                        match index.get(&target) {
+                            Some(&target) => Entry::Reference(target),
+                            None => Entry::Reference(SetId(0)),
+                        }"#,
             run: Run::AgentBin(r#"reference_errors_are_named_by_site"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2406,8 +2394,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-opt-out-drops-explicit-names"#,
             path: r#"crates/agent-vm/src/mount_selection.rs"#,
-            old: r#"                let selected = explicit_set(user, &name)?;"#,
-            new: r#"                let selected = if policy.suppressed() { ResolvedMountList::empty() } else { explicit_set(user, &name)? };"#,
+            old: r#"                let selected = explicit_set(sets, &reference)?;"#,
+            new: r#"                let selected = if policy.suppressed() { SelectedSet { file: std::path::PathBuf::new(), closure: ResolvedMountList::empty() } } else { explicit_set(sets, &reference)? };"#,
             run: Run::AgentBin(r#"explicit_set_names_survive_the_opt_out"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2415,8 +2403,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-opt-out-drops-explicit-names-launch"#,
             path: r#"crates/agent-vm/src/mount_selection.rs"#,
-            old: r#"                let selected = explicit_set(user, &name)?;"#,
-            new: r#"                let selected = if policy.suppressed() { ResolvedMountList::empty() } else { explicit_set(user, &name)? };"#,
+            old: r#"                let selected = explicit_set(sets, &reference)?;"#,
+            new: r#"                let selected = if policy.suppressed() { SelectedSet { file: std::path::PathBuf::new(), closure: ResolvedMountList::empty() } } else { explicit_set(sets, &reference)? };"#,
             run: Run::AgentTest(
                 r#"config_mounts"#,
                 r#"named_mount_sets_opt_out_keeps_an_explicit_selection"#,
@@ -2435,7 +2423,7 @@ fn ledger() -> Vec<Row> {
             new: r#"                            set: Arc::from(names[definition].as_str()),"#,
             run: Run::AgentBin(r#"mount_set_key_is_stored_once_across_leaves_and_clones"#),
             markers: &[r#"test result: FAILED"#],
-            anchors: 1,
+            anchors: 2,
         },
         // The differential's left-hand side is the real `mount::claim`, so a fact its
         // fixtures never isolate is a fact the indexed adapter can ignore without
@@ -2460,7 +2448,7 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-name-classified-as-path"#,
             path: r#"crates/agent-vm/src/config_mounts.rs"#,
-            old: r#"    if f.path_spelling {
+            old: r#"    if f.absolute_or_home {
         SelectorKind::Path"#,
             new: r#"    if f.name_spelling {
         SelectorKind::Path"#,
@@ -2471,7 +2459,7 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-name-classified-as-path-proof"#,
             path: r#"crates/agent-vm/src/config_mounts.rs"#,
-            old: r#"    if f.path_spelling {
+            old: r#"    if f.absolute_or_home {
         SelectorKind::Path"#,
             new: r#"    if f.name_spelling {
         SelectorKind::Path"#,
@@ -2660,10 +2648,16 @@ fn ledger() -> Vec<Row> {
             name: r#"mount-budget-tier-reset"#,
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"                home,
+                project_root,
+                // Every sourced file — this user file included — resolves a set
+                // reference inside itself and refuses a qualified one (AC3).
+                config_mounts::ReferencePolicy::SameFile,
                 work,
             )
             .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;"#,
             new: r#"                home,
+                project_root,
+                config_mounts::ReferencePolicy::SameFile,
                 &mut config_mounts::MountExpansionWork::fresh(),
             )
             .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;"#,
@@ -2674,13 +2668,26 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-budget-declared-reset"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"            config_mounts::parse_declared_tool_mounts(path, &tool_mount_values, home, work)"#,
-            new: r#"            config_mounts::parse_declared_tool_mounts(
-                path,
-                &tool_mount_values,
-                home,
+            // #738 P3: the sourced declared parse is one call for the file's sets,
+            // adopted defaults and every tool list, so the anchor moved with it.
+            old: r#"                home,
+                project_root,
+                work,
+            )
+            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
+            if raw.mounts.is_some() {
+                adopted_mounts = parsed.defaults().cloned();
+            }
+            mounts = Some(parsed);"#,
+            new: r#"                home,
+                project_root,
                 &mut config_mounts::MountExpansionWork::fresh(),
-            )"#,
+            )
+            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
+            if raw.mounts.is_some() {
+                adopted_mounts = parsed.defaults().cloned();
+            }
+            mounts = Some(parsed);"#,
             run: Run::AgentBin(r#"mount_budget_spans_project_source_and_user_tiers"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2718,21 +2725,6 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        // Declaring sets is user-scope only; accepting a project table would let a
-        // checkout name egress for every launch of it.
-        Row {
-            name: r#"egress-sets-project-accepted"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"    if raw.egress_sets.is_some() {
-        return Err(egress_sets_refusal(path, tier));
-    }"#,
-            new: r#"    if false {
-        return Err(egress_sets_refusal(path, tier));
-    }"#,
-            run: Run::AgentBin(r#"project_egress_sets_are_refused_even_when_empty"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
         // A cycle edge treated as "already seen" is the smallest way to skip the
         // refusal: the walk completes and the load succeeds.
         Row {
@@ -2764,7 +2756,7 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"egress-sets-nested-closure-dropped"#,
             path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                    for allowance in &closures[child.0] {"#,
+            old: r#"                    for allowance in closures[child.0].iter() {"#,
             new: r#"                    for allowance in closures[child.0].iter().take(0) {"#,
             run: Run::AgentBin(r#"issue_example_closures"#),
             markers: &[r#"test result: FAILED"#],
@@ -2802,11 +2794,13 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"egress-sets-repeat-reapplied"#,
             path: r#"crates/agent-vm/src/egress_reference.rs"#,
-            old: r#"                if resolved.reference_index(&reference).is_some() {
+            old: r#"                if let Some(slot) = resolved.reference_index(&named.identity) {
+                    resolved.record_author(slot, scope.author(), reference);
                     continue;
                 }"#,
-            new: r#"                if let Some(slot) = resolved.reference_index(&reference) {
-                    for allowance in resolved.references[slot].1.clone() {
+            new: r#"                if let Some(slot) = resolved.reference_index(&named.identity) {
+                    let expansion = std::sync::Arc::clone(&resolved.references[slot].expansion);
+                    for allowance in expansion.iter().cloned() {
                         resolved.insert(allowance, false, Some(slot));
                     }
                     continue;
@@ -4952,6 +4946,843 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"default_image_upgrade"#,
                 r#"an_alias_shaped_image_argument_is_a_usage_error_with_advice"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // ------------------------------------------------------------------
+        // #738 P1: the `set:[ALIAS:]NAME` grammar, the bare-word migration, the
+        // project-relative host grammar, the same-file reference policy, and the
+        // two `use_*` keys. Every row's mutation must compile, its control must
+        // pass unmutated, and the named assertion must fail for the intended
+        // reason.
+        // ------------------------------------------------------------------
+        Row {
+            // G1: the bare word is a refusal, not the set it used to be. Reading it
+            // as a set makes the same text a lookup again, and the migration
+            // sentence disappears.
+            name: r#"bare-mount-word-read-as-set"#,
+            path: r#"crates/agent-vm/src/config_mounts.rs"#,
+            old: r#"    } else if f.name_spelling {
+        SelectorKind::BareWord"#,
+            new: r#"    } else if f.name_spelling {
+        SelectorKind::Set"#,
+            run: Run::AgentBin(
+                r#"config_mounts::tests::a_bare_mount_word_is_refused_with_the_migration"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"bare-mount-word-read-as-set-proof"#,
+            path: r#"crates/agent-vm/src/config_mounts.rs"#,
+            old: r#"    } else if f.name_spelling {
+        SelectorKind::BareWord"#,
+            new: r#"    } else if f.name_spelling {
+        SelectorKind::Set"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            // G12: an absolute or `~/` host is never project-expanded. Classifying
+            // it as a set would turn every `/abs:...` back into a lookup.
+            name: r#"absolute-host-reclassified-as-set"#,
+            path: r#"crates/agent-vm/src/config_mounts.rs"#,
+            old: r#"    if f.absolute_or_home {
+        SelectorKind::Path
+    } else if f.set_claim {
+        SelectorKind::Set"#,
+            new: r#"    if f.set_claim {
+        SelectorKind::Set
+    } else if f.absolute_or_home {
+        SelectorKind::Path"#,
+            run: Run::AgentBin(
+                r#"config_mounts::sets::tests::selector_classification_matches_the_table"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"absolute-host-reclassified-as-set-proof"#,
+            path: r#"crates/agent-vm/src/config_mounts.rs"#,
+            old: r#"    if f.absolute_or_home {
+        SelectorKind::Path
+    } else if f.set_claim {
+        SelectorKind::Set"#,
+            new: r#"    if f.set_claim {
+        SelectorKind::Set
+    } else if f.absolute_or_home {
+        SelectorKind::Path"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            // G9: exactly one interior colon is a qualified lookup. Loosening the
+            // count re-admits `set:a:b:c` as alias `a` + name `b:c`'s prefix.
+            name: r#"reference-shape-two-colons-qualified"#,
+            path: r#"crates/agent-vm/src/set_reference.rs"#,
+            old: r#"    if colons == 1 {
+        let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
+            new: r#"    if colons >= 1 {
+        let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
+            run: Run::AgentBin(r#"set_reference::tests::reference_shape_matches_the_table"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"reference-shape-two-colons-qualified-proof"#,
+            path: r#"crates/agent-vm/src/set_reference.rs"#,
+            old: r#"    if colons == 1 {
+        let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
+            new: r#"    if colons >= 1 {
+        let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            // AC2/G12: `./` and `a/b` are project-relative, not refusals. Refusing
+            // them silently un-does the feature.
+            name: r#"project-relative-host-refused"#,
+            path: r#"crates/agent-vm/src/mount.rs"#,
+            old: r#"    else if e == ConfigExpansion::HomeAndProject && bytes.len() >= 1
+        && bytes[0] != 0x7e && bytes[0] != 0x24
+        && (bytes[0] == 0x2e || contains_slash_bytes(bytes)) { PathSpelling::ExpandProject }
+"#,
+            new: r#""#,
+            run: Run::AgentBin(
+                r#"config_mounts::tests::relative_host_paths_expand_against_the_captured_project"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"project-relative-host-refused-proof"#,
+            path: r#"crates/agent-vm/src/mount.rs"#,
+            old: r#"    else if e == ConfigExpansion::HomeAndProject && bytes.len() >= 1
+        && bytes[0] != 0x7e && bytes[0] != 0x24
+        && (bytes[0] == 0x2e || contains_slash_bytes(bytes)) { PathSpelling::ExpandProject }
+"#,
+            new: r#""#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            // The captured checkout, never `$HOME`: a relative spelling resolved
+            // against the home directory names a directory nobody declared.
+            name: r#"project-relative-expanded-against-home"#,
+            path: r#"crates/agent-vm/src/mount.rs"#,
+            old: r#"        PathSpelling::ExpandProject => match syntax.project() {
+            Some(project) => expand_project(project, &host_s),"#,
+            new: r#"        PathSpelling::ExpandProject => match syntax.project() {
+            Some(project) => expand_project(syntax.home().unwrap_or(project), &host_s),"#,
+            run: Run::AgentBin(r#"config::tests::project_relative_mounts_expand_in_every_tier"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // G6/G12: the guest grammar has no project arm. Handing the *config*
+            // grammar to the guest branch expands `./g` against the checkout,
+            // which is the one thing the guest path must never do.
+            name: r#"dot-guest-project-expanded"#,
+            path: r#"crates/agent-vm/src/mount.rs"#,
+            old: r#"            GuestSpelling::Literal | GuestSpelling::Refused => seg.to_string(),"#,
+            new: r#"            GuestSpelling::Literal => seg.to_string(),
+            GuestSpelling::Refused => match syntax.project() {
+                Some(project) => expand_project(project, &seg),
+                None => seg.to_string(),
+            },"#,
+            run: Run::AgentBin(r#"a_dot_guest_is_never_project_expanded"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"dot-guest-project-expanded-proof"#,
+            path: r#"crates/agent-vm/src/mount.rs"#,
+            old: r#"    if bytes.len() >= 1 && bytes[0] == 0x2f { GuestSpelling::Literal }
+    else if g == GuestExpansion::Home"#,
+            new: r#"    if bytes.len() >= 1 && (bytes[0] == 0x2f || bytes[0] == 0x2e) { GuestSpelling::Literal }
+    else if g == GuestExpansion::Home"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            // AC3: a sourced file refuses a qualified mount reference.
+            name: r#"sourced-qualified-mount-reference-accepted"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"        if reference.is_qualified() && policy == super::ReferencePolicy::SameFile {"#,
+            new: r#"        if false {"#,
+            run: Run::AgentBin(
+                r#"config::tests::a_sourced_file_refuses_every_qualified_set_reference"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // AC3, the egress half.
+            name: r#"sourced-qualified-egress-reference-accepted"#,
+            path: r#"crates/agent-vm/src/egress_reference.rs"#,
+            old: r#"            if written.is_qualified() && policy == crate::set_reference::ReferencePolicy::SameFile {"#,
+            new: r#"            if false {"#,
+            run: Run::AgentBin(
+                r#"config::tests::a_sourced_file_refuses_every_qualified_set_reference"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // `use_mounts`/`use_egress` are the project's own. Disabling the guard
+            // accepts both keys in every sourced file.
+            name: r#"use-sets-sourced-accepted"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"    if !matches!(kind, FileTierKind::Project) {
+        return Err(use_sets_refusal(path, key));
+    }"#,
+            new: r#"    if false {
+        return Err(use_sets_refusal(path, key));
+    }"#,
+            run: Run::AgentBin(r#"config::tests::use_mounts_and_use_egress_are_project_only"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The built-in (compiled-in) catalog may not settle a lookup either;
+            // its own guard is separate from the sourced-file one.
+            name: r#"use-egress-builtin-accepted"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"    if raw.use_egress.is_some() {
+        return Err(use_sets_refusal(path, SetKey::Egress));
+    }"#,
+            new: r#"    if false {
+        return Err(use_sets_refusal(path, SetKey::Egress));
+    }"#,
+            run: Run::AgentBin(r#"config::tests::use_mounts_and_use_egress_are_project_only"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"use-mounts-builtin-accepted"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"    if raw.use_mounts.is_some() {
+        return Err(use_sets_refusal(path, SetKey::Mounts));
+    }"#,
+            new: r#"    if false {
+        return Err(use_sets_refusal(path, SetKey::Mounts));
+    }"#,
+            run: Run::AgentBin(r#"config::tests::use_mounts_and_use_egress_are_project_only"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Two entries that target one name settle nothing, so they are refused.
+            name: r#"use-set-duplicate-target-accepted"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"        if let Some(first) = choices.iter().position(|chosen| chosen.name == name) {"#,
+            new: r#"        if let Some(first) = None::<usize> {"#,
+            run: Run::AgentBin(
+                r#"config::tests::use_set_entries_are_qualified_unique_and_declared"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A6: a *compiling* missing-target skip. The choice must name a set its
+            // source declares; skipping the check loads a stale choice silently.
+            name: r#"use-set-stale-choice-accepted"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"        if holder.is_some_and(|holder| holder.table.declares(&choice.name)) {
+            return Ok(());
+        }"#,
+            new: r#"        if holder.is_some() {
+            return Ok(());
+        }"#,
+            run: Run::AgentBin(
+                r#"config::tests::every_use_set_choice_is_validated_without_a_consumer"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A choice no reference consumes is still a choice the project wrote, so
+            // the walk is unconditional.
+            name: r#"unused-use-set-choice-skipped"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"        for choice in &scope.choices {
+            scope.validate_choice(choice)?;
+        }"#,
+            new: r#"        for choice in scope.choices.iter().filter(|_| false) {
+            scope.validate_choice(choice)?;
+        }"#,
+            run: Run::AgentBin(
+                r#"config::tests::every_use_set_choice_is_validated_without_a_consumer"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Root-only placement is the reader's policy list.
+            name: r#"use-set-misplaced-accepted"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"const ROOT_ONLY_KEYS: [&str; 4] = ["default_tools", "use_egress", "use_mounts", "use_tools"];"#,
+            new: r#"const ROOT_ONLY_KEYS: [&str; 3] = ["default_tools", "use_egress", "use_tools"];"#,
+            run: Run::AgentBin(r#"config::tests::use_set_keys_are_root_only_and_reserved"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The default-user alias is derived from the reads. Hardcoding `home`
+            // makes a renamed default file answer to an alias the project never
+            // declared, and its own alias unreachable (#738 B1.3).
+            name: r#"default-user-alias-hardcoded"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"        reads
+            .iter()
+            .find(|read| read.is_default_user)
+            .map(|read| read.alias.clone()),"#,
+            new: r#"        reads
+            .iter()
+            .find(|read| read.is_default_user)
+            .map(|_| crate::config_sources::SourceAlias::home()),"#,
+            run: Run::AgentTest(
+                r#"config_launch_driven"#,
+                r#"a_renamed_default_user_config_answers_to_its_own_alias"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // ---- #738 P2: one resolver, captured verdicts, late binding ----
+        // The kernel's four decisions, each skipped in turn. Every one of them
+        // also breaks the `ensures`, so the `-proof` twin and the table test are
+        // two independent kills of the same defect.
+        Row {
+            name: r#"set-resolution-project-local-skipped"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.project_declares {
+        return Resolution::ProjectLocal;
+    }"#,
+            new: r#"    if false {
+        return Resolution::ProjectLocal;
+    }"#,
+            run: Run::AgentBin(r#"set_scope::tests::resolution_matches_the_table"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"set-resolution-project-local-skipped-proof"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.project_declares {
+        return Resolution::ProjectLocal;
+    }"#,
+            new: r#"    if false {
+        return Resolution::ProjectLocal;
+    }"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"set-resolution-use-choice-ignored"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.chosen {
+        return Resolution::Chosen;
+    }"#,
+            new: r#"    if false {
+        return Resolution::Chosen;
+    }"#,
+            run: Run::AgentBin(
+                r#"set_scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"set-resolution-use-choice-ignored-proof"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.chosen {
+        return Resolution::Chosen;
+    }"#,
+            new: r#"    if false {
+        return Resolution::Chosen;
+    }"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"set-resolution-conflict-picks-first"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.others == 1 {
+        return Resolution::Unique;
+    }"#,
+            new: r#"    if f.others >= 1 {
+        return Resolution::Unique;
+    }"#,
+            run: Run::AgentBin(
+                r#"set_scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"set-resolution-conflict-picks-first-proof"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"    if f.others == 1 {
+        return Resolution::Unique;
+    }"#,
+            new: r#"    if f.others >= 1 {
+        return Resolution::Unique;
+    }"#,
+            run: Run::Proof,
+            markers: &[r#"verification results::"#],
+            anchors: 1,
+        },
+        // G9: a qualified reference never reaches the local/bare path, so an
+        // unknown name in the named holder is a refusal, not a fallback.
+        Row {
+            name: r#"set-resolution-qualified-falls-back"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"        if facts.qualified {
+            let alias = reference"#,
+            new: r#"        if facts.qualified && facts.alias_declares {
+            let alias = reference"#,
+            run: Run::AgentBin(r#"set_scope::tests::a_qualified_reference_never_falls_back"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // G10: identity is `(resolved file, exact name)`, so dropping the file
+        // folds two holders' same-named sets into one row.
+        Row {
+            name: r#"egress-reference-identity-drops-file"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"        Self {
+            file: Arc::from(file),
+            name: Arc::from(name),
+        }"#,
+            new: r#"        Self {
+            file: Arc::from(Path::new("")),
+            name: Arc::from(name),
+        }"#,
+            run: Run::AgentBin(
+                r#"egress_reference::tests::bare_and_qualified_spellings_of_one_set_fold"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // G10: keying on the *spelling* rather than the identity leaves two rows
+        // for one set, so the allowance is granted twice and the second spelling
+        // renders.
+        Row {
+            name: r#"egress-reference-identity-compares-spelling"#,
+            path: r#"crates/agent-vm/src/egress_reference.rs"#,
+            old: r#"                let slot = resolved.push_reference(ReferenceRow {
+                    identity: named.identity,"#,
+            new: r#"                let slot = resolved.push_reference(ReferenceRow {
+                    identity: crate::set_scope::SetIdentity::new(
+                        named.identity.file(),
+                        &reference.to_string(),
+                    ),"#,
+            run: Run::AgentBin(
+                r#"egress_reference::tests::bare_and_qualified_spellings_of_one_set_fold"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // D4/G9: an unverified default user file answers with its verdict instead
+        // of the sets it does not declare.
+        Row {
+            name: r#"unverified-home-reference-unknown"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"            let holder = self.holder(alias);
+            if let Some(holder) = holder {
+                holder
+                    .gate
+                    .require()
+                    .map_err(|refusal| SetScopeError::Untrusted {
+                        file: declared.path.clone(),
+                        refusal,
+                    })?;
+            }"#,
+            new: r#"            let holder = self.holder(alias);
+            if let Some(holder) = holder {
+                let _ = &holder.gate;
+            }"#,
+            run: Run::AgentBin(
+                r#"config::tests::an_unverified_user_config_refuses_a_qualified_reference_before_its_contents"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // G9/A1: the qualified path reads the named holder's table *before* its
+        // verdict. The refusal then says "declares no set" about a file nobody has
+        // been allowed to read.
+        Row {
+            name: r#"qualified-holder-verdict-skipped"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"            let holder = self.holder(alias);
+            if let Some(holder) = holder {
+                holder
+                    .gate
+                    .require()
+                    .map_err(|refusal| SetScopeError::Untrusted {
+                        file: declared.path.clone(),
+                        refusal,
+                    })?;
+            }"#,
+            new: r#"            let holder = self.holder(alias);
+            if holder.is_some_and(|holder| !holder.table.declares(name)) {
+                return Err(SetScopeError::UnknownInSource {
+                    key: self.key,
+                    reference: reference.clone(),
+                    describe: holder.map_or_else(
+                        || "the named source".to_owned(),
+                        |holder| holder.describe.clone(),
+                    ),
+                });
+            }"#,
+            run: Run::AgentBin(
+                r#"config::tests::an_unverified_user_config_refuses_a_qualified_reference_before_its_contents"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // G9 on the choice path: `use_mounts`/`use_egress` name a holder, so the
+        // holder's verdict answers before its table does. Reading the table first
+        // turns an unsafe tools-only file into "declares no set".
+        Row {
+            name: r#"choice-holder-verdict-skipped"#,
+            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            old: r#"        let holder = self.holder(&declared.alias);
+        if let Some(holder) = holder {
+            holder
+                .gate
+                .require()
+                .map_err(|refusal| SetScopeError::Untrusted {
+                    file: declared.path.clone(),
+                    refusal,
+                })?;
+        }"#,
+            new: r#"        let holder = self.holder(&declared.alias);"#,
+            run: Run::AgentBin(
+                r#"config::tests::an_unverified_user_config_answers_a_use_choice_with_its_verdict"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // G4: the one checked handoff from a validated draft to a launchable tool.
+        Row {
+            name: r#"project-tool-mounts-left-empty"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"        tool.mounts = lists.get(index);"#,
+            new: r#"        tool.mounts = config_mounts::ResolvedMountList::empty();"#,
+            run: Run::AgentBin(
+                r#"config::tests::a_project_tool_resolves_its_own_mounts_through_the_scope"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // #738 B3.2: the late merge spends the *load's* counter. A fresh one there
+        // makes the same leaves free to charge twice.
+        Row {
+            name: r#"mount-budget-late-project-reset"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"                .bind_consumers(&set_scopes.mounts, &mut work)"#,
+            new: r#"                .bind_consumers(
+                    &set_scopes.mounts,
+                    &mut config_mounts::MountExpansionWork::fresh(),
+                )"#,
+            run: Run::AgentBin(
+                r#"config::tests::mount_budget_spans_project_source_and_user_tiers"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // -- #738 P3: sets in every tier, same-file resolution, project nesting ----
+        // A source's compiled namespace is its holder's table; dropping it makes
+        // every project and CLI reference to that file unknown.
+        Row {
+            name: r#"sourced-sets-namespace-dropped"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"    pub(crate) fn set_table(&self) -> MountSetTable {
+        self.sets.clone()
+    }"#,
+            new: r#"    pub(crate) fn set_table(&self) -> MountSetTable {
+        MountSetTable::empty()
+    }"#,
+            run: Run::AgentBin(
+                r#"config::tests::sourced_set_references_resolve_in_their_own_file"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A definition is not a selection: appending every declared closure to a
+        // file's defaults mounts whatever the file declares.
+        Row {
+            name: r#"declared-sets-selected-by-presence"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"        )? {
+            None => None,
+            Some(bound) => Some(merge_entries(
+                &bound,
+                &builder.leaves,
+                &sets,
+                Charge::Exempt,
+                &mut tracker,
+            )?),
+        };"#,
+            new: r#"        )? {
+            None if sets.index.is_empty() => None,
+            None => Some(merge_entries(
+                &(0..sets.closures.len())
+                    .map(|id| Entry::Reference(SetId(id)))
+                    .collect::<Vec<_>>(),
+                &builder.leaves,
+                &sets,
+                Charge::Exempt,
+                &mut tracker,
+            )?),
+            Some(bound) => Some(merge_entries(
+                &bound,
+                &builder.leaves,
+                &sets,
+                Charge::Exempt,
+                &mut tracker,
+            )?),
+        };"#,
+            run: Run::AgentBin(
+                r#"config::tests::a_declared_set_mounts_and_grants_nothing_in_any_tier"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // An `allow = false` source still declares its sets: hiding them makes a
+        // declaration depend on the grant rather than the read.
+        Row {
+            name: r#"allow-false-source-sets-hidden"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"            table: read
+                .contents
+                .mounts
+                .as_ref()
+                .map(UserMounts::set_table)
+                .unwrap_or_else(config_mounts::MountSetTable::empty),"#,
+            new: r#"            table: if read.attributes.allow {
+                read.contents
+                    .mounts
+                    .as_ref()
+                    .map(UserMounts::set_table)
+                    .unwrap_or_else(config_mounts::MountSetTable::empty)
+            } else {
+                config_mounts::MountSetTable::empty()
+            },"#,
+            run: Run::AgentBin(
+                r#"config::tests::project_set_references_prefer_the_project_and_name_each_holder"#,
+            ),
+            markers: &[r#"test result:: FAILED"#, r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A sourced file's unknown bare name is refused, never answered. The
+        // smallest observable form of a cross-file fallback at this seam is
+        // accepting the name as an empty selection.
+        Row {
+            name: r#"sourced-bare-reference-crosses-files"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"        self.requests_for_set(&name)
+            .ok_or_else(|| UserMountsError::UnknownSet {
+                site,
+                declaration: text.to_string(),
+            })"#,
+            new: r#"        Ok(self.requests_for_set(&name).unwrap_or(SetSelection {
+            set: SetId(0),
+            list: ResolvedMountList::empty(),
+        }))"#,
+            run: Run::AgentBin(
+                r#"config::tests::sourced_set_references_resolve_in_their_own_file"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A project entry that names a local set is a local edge, so skipping the
+        // parse-time branch hides the project's own cycle from the walk.
+        Row {
+            name: r#"project-local-edge-bound-foreign"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"                        match (!reference.is_qualified())
+                            .then(|| set_index.get(&target).copied())
+                            .flatten()
+                        {
+                            Some(target) => SetEntry::Local(target),
+                            None => SetEntry::Foreign(reference, site),
+                        }"#,
+            new: r#"                        match None::<SetId> {
+                            Some(target) => SetEntry::Local(target),
+                            None => SetEntry::Foreign(reference, site),
+                        }"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"project-egress-local-edge-bound-foreign"#,
+            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            old: r#"                        match (local, policy) {
+                            (Some(target), _) => Bound::Set(target),"#,
+            new: r#"                        match (local, policy) {
+                            (Some(_), _) => Bound::Pending(reference.written.clone()),"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // Two colons are a qualified lookup, always: consulting local names first
+        // answers `set:home:NAME` with the project's own set.
+        Row {
+            name: r#"project-qualified-bound-local"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"                        match (!reference.is_qualified())
+                            .then(|| set_index.get(&target).copied())
+                            .flatten()
+                        {
+                            Some(target) => SetEntry::Local(target),
+                            None => SetEntry::Foreign(reference, site),
+                        }"#,
+            new: r#"                        match set_index.get(&target).copied() {
+                            Some(target) => SetEntry::Local(target),
+                            None => SetEntry::Foreign(reference, site),
+                        }"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"project-egress-qualified-bound-local"#,
+            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            old: r#"                        let local = (!reference.written.is_qualified())
+                            .then(|| index.get(reference.set_name()).copied())
+                            .flatten();"#,
+            new: r#"                        let local = index.get(reference.set_name()).copied();"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A foreign set's compiled closure is the leaf source; dropping it makes
+        // every nested project set expand to nothing.
+        Row {
+            name: r#"project-set-external-closure-dropped"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"                CompiledSetEntry::External(identity, closure) => {
+                    if !tracker.admit_foreign(identity) {
+                        continue;
+                    }
+                    for leaf in closure.leaves() {
+                        admit_project_candidate(
+                            &mut index,
+                            &mut unique,
+                            leaf,
+                            Some((work, ExpansionStage::SetClosure)),
+                        )?;
+                    }
+                }"#,
+            new: r#"                CompiledSetEntry::External(_, _) => {}"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_nest_local_and_foreign_sets"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"project-egress-set-external-closure-dropped"#,
+            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            old: r#"                Bound::External { identity, closure } => {
+                    if !children.insert(ChildKey::Foreign(identity.clone())) {
+                        continue;
+                    }
+                    for allowance in closure.iter() {
+                        admit_allowance(&mut seen, &mut unique, allowance, &mut work)?;
+                    }
+                }"#,
+            new: r#"                Bound::External { identity, closure } => {
+                    let _ = closure;
+                    if !children.insert(ChildKey::Foreign(identity.clone())) {
+                        continue;
+                    }
+                }"#,
+            run: Run::AgentBin(r#"config::tests::project_sets_nest_local_and_foreign_sets"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A repeated foreign child is skipped before traversal; without the probe
+        // the work follows the reference count and the budget is spent three times.
+        Row {
+            name: r#"project-foreign-child-retraversed"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"                CompiledSetEntry::External(identity, closure) => {
+                    if !tracker.admit_foreign(identity) {
+                        continue;
+                    }"#,
+            new: r#"                CompiledSetEntry::External(identity, closure) => {
+                    if false {
+                        continue;
+                    }"#,
+            run: Run::AgentBin(r#"config::tests::a_repeated_foreign_child_is_traversed_once"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"project-egress-foreign-child-retraversed"#,
+            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            old: r#"                    if !children.insert(ChildKey::Foreign(identity.clone())) {
+                        continue;
+                    }"#,
+            new: r#"                    if false {
+                        continue;
+                    }"#,
+            run: Run::AgentBin(r#"config::tests::a_repeated_foreign_child_is_traversed_once"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // Every explicitly selected holder is named, in selection order; keeping
+        // only the last drops the first file from the reader's fix list.
+        Row {
+            name: r#"explicit-sets-keeps-last-holder"#,
+            path: r#"crates/agent-vm/src/mount_selection.rs"#,
+            old: r#"                    if !explicit_sets.iter().any(|seen| seen == &selected.file) {
+                        explicit_sets.push(selected.file.clone());
+                    }"#,
+            new: r#"                    explicit_sets.clear();
+                    explicit_sets.push(selected.file.clone());"#,
+            run: Run::AgentBin(r#"mount_selection::tests::two_explicit_sets_name_both_holders"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // A cross-file leaf conflict names the file that *declared* the other
+        // leaf, not the contribution that carried it.
+        Row {
+            name: r#"foreign-leaf-conflict-names-contribution-file"#,
+            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            old: r#"                        other_file: first_file,"#,
+            new: r#"                        other_file: candidate
+                            .request
+                            .origin
+                            .config_file()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default(),"#,
+            run: Run::AgentBin(
+                r#"config::tests::a_foreign_leaf_conflict_names_the_file_that_declared_it"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // The CLI answers `--mount set:` through the load's scope: a CLI that
+        // re-derives its own answer cannot reach a non-home holder at all.
+        Row {
+            name: r#"cli-mount-set-ignores-scope"#,
+            path: r#"crates/agent-vm/src/mount_selection.rs"#,
+            old: r#"                let selected = explicit_set(sets, &reference)?;"#,
+            new: r#"                let selected = explicit_set(None, &reference)?;"#,
+            run: Run::AgentTest(
+                r#"config_launch_driven"#,
+                r#"a_cli_mount_set_resolves_through_the_project_scope"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
