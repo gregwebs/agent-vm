@@ -556,6 +556,27 @@ pub(crate) fn default_launch_catalog() -> Result<LaunchCatalog> {
     )
 }
 
+/// The catalog a user reaches after pasting `agent-vm tools print`, resolved
+/// without touching the environment or the developer's `$HOME` (#750).
+///
+/// A tempdir user config holding the printed starter, an absent project tier,
+/// then the ordinary load — the same read `builtin_print`'s round-trip test
+/// makes, so a fixture cannot drift from the paste it stands for. It is what a
+/// test that used to fixture the compiled-in catalog must use instead: unlike
+/// that catalog this one has `home:`-qualified labels, authorized egress, and
+/// the bare `shell` fallback beside the declared `home:shell`.
+#[cfg(test)]
+pub(crate) fn starter_launch_catalog() -> Result<LaunchCatalog> {
+    let dir = tempfile::tempdir()?;
+    let user = dir.path().join("config.toml");
+    std::fs::write(&user, builtin_tools_toml(&[])?)?;
+    load(&ConfigPaths::for_test(
+        Some(user),
+        dir.path().join("absent-project.toml"),
+    ))?
+    .into_launch_catalog()
+}
+
 /// The outcome of loading the tool config, as data. One value rather than a
 /// `LaunchCatalog` plus a parallel `Option<Error>`, so the catalog and the
 /// deferred error cannot disagree about which state the process is in.
@@ -10140,17 +10161,17 @@ mod tests {
         assert_eq!(catalog.as_slice().len(), 1);
     }
 
-    /// Removing a declaration from the compiled-in default catalog (where
-    /// `shell` is itself declared, so no fallback is appended) must keep the
-    /// prefix within `entries` — the arithmetic bug that made `declarations()`
-    /// panic here — and leave `shell` a declaration.
+    /// Removing a declaration from the printed starter (where `home:shell` is a
+    /// declaration beside the bare `shell` fallback) must keep the prefix within
+    /// `entries` — the arithmetic bug that made `declarations()` panic here — and
+    /// leave both `shell` spellings alone.
     #[test]
-    fn take_entry_decrements_the_prefix_for_a_default_declaration() {
-        let mut catalog = default_launch_catalog().unwrap();
-        assert!(!catalog.has_shell_fallback());
+    fn take_entry_decrements_the_prefix_for_a_starter_declaration() {
+        let mut catalog = starter_launch_catalog().unwrap();
+        assert!(catalog.has_shell_fallback());
         let declared_before = catalog.declarations().len();
 
-        let dsh = catalog.take_entry("dsh").expect("dsh is a default tool");
+        let dsh = catalog.take_entry("dsh").expect("dsh is a starter tool");
         assert_eq!(dsh.tool().name(), "dsh");
         assert_eq!(catalog.declarations().len(), declared_before - 1);
         assert!(
@@ -10165,9 +10186,12 @@ mod tests {
                 .declarations()
                 .iter()
                 .any(|entry| entry.tool().name() == "shell"),
-            "shell is still declared, not a fallback"
+            "`home:shell` is still declared"
         );
-        assert!(!catalog.has_shell_fallback());
+        assert!(
+            catalog.has_shell_fallback(),
+            "the bare `shell` fallback was never the declaration removed"
+        );
     }
 
     /// Removing the `shell` fallback itself leaves the declaration prefix

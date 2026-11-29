@@ -117,7 +117,184 @@
     "policy": {
       "default_egress": "deny",
       "default_ingress": "allow",
-      "rules": []
+      "rules": [
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "api.anthropic.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "api.openai.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "auth.openai.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "chatgpt.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "cloudcode-pa.googleapis.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "daily-cloudcode-pa.googleapis.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "daily-cloudcode-pa.sandbox.googleapis.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "mcp-proxy.anthropic.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "oauth2.googleapis.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "pi.dev"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "platform.claude.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        }
+      ]
     },
     "dns": {
       "rebind_protection": true,

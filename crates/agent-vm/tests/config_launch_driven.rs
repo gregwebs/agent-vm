@@ -12,12 +12,19 @@
 //! ## E1 goldens
 //!
 //! `tests/fixtures/config-launch/<tool>.golden` records, for each of the seven
-//! default tools, the `SandboxConfig` JSON (normalized) and a snapshot of the
-//! per-project state dir. They now record each verb's **declared provisioning
-//! set** (#118): `codex` provisions `{openai}`, `claude` `{anthropic}`, and so
-//! on, so the proxy secret set, the intercept rules and the written guest
-//! placeholders differ per verb. `UPDATE_LAUNCH_GOLDENS=1` reproduces them from
-//! any host (see [`assert_matches_golden`]).
+//! starter tools, the `SandboxConfig` JSON (normalized) and a snapshot of the
+//! per-project state dir. Each harness writes the `agent-vm tools print` starter
+//! to its `$HOME` first (#750), so these pin a *declared* catalog: each verb's
+//! declared provisioning set (#118) — `codex` provisions `{openai}`, `claude`
+//! `{anthropic}`, and so on — and, since #735/#749, the exact egress its
+//! `network_requests` grant. `UPDATE_LAUNCH_GOLDENS=1` reproduces them from any
+//! host (see [`assert_matches_golden`]).
+//!
+//! The fixtures were regenerated in one bulk pass for #750, deliberately: the
+//! change is *only* the launch's network posture (the starter's declared tools
+//! grant their requests instead of reporting them under default-deny), and a
+//! reviewable diff proves it — anything else moving in that diff was a bug, not
+//! drift. The hand-edited `CODEX_HOME` rows of #119 stay hand-edited.
 //!
 //! `intercept.hook` is now verb-dependent: it is present exactly when a verb
 //! has a proxied route (`Plan::configure_network` only calls `.intercept()`
@@ -25,9 +32,10 @@
 //! intercept body.
 //!
 //! #119 moved `CODEX_HOME` off the every-launch generic env
-//! (`credential_provider::GENERIC_GUEST_ENV`) onto the `codex` (and `shell`)
-//! tool's own config `env`, so `opencode`/`claude`/`copilot` emit no
-//! `CODEX_HOME` entry. That is an intentional divergence from the `bb299d1`
+//! (`credential_provider::GENERIC_GUEST_ENV`) onto the `codex` tool's own config
+//! `env`, so `opencode`/`claude`/`copilot` emit no
+//! `CODEX_HOME` entry; a `shell` gets it from the `default_tools` grant that
+//! names `codex`. That is an intentional divergence from the `bb299d1`
 //! capture, **hand-edited** in exactly those three fixtures rather than
 //! bulk-regenerated — it is not drift, and must not be "fixed" by re-running
 //! `UPDATE_LAUNCH_GOLDENS=1` on a developer host.
@@ -94,7 +102,7 @@ const GUEST_CMD_MARKER: &str = "[debug] guest command: ";
 const TYPO_REFERENCE_SENTENCE: &str =
     "names no tool in this configuration file; declare it in this file or remove the entry";
 
-/// The seven shipped default tools, in `default-tools.toml` order.
+/// The seven starter tools, in `default-tools.toml` order.
 const DEFAULT_TOOLS: [&str; 7] = [
     "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell",
 ];
@@ -351,6 +359,27 @@ impl Harness {
             "the seeding HOME wrote no approval, so the first launch still pins"
         );
         h.assert_no_selection("fixture import");
+        h
+    }
+
+    /// [`Self::warm`] with the user tier already holding the `agent-vm tools
+    /// print` starter (#750): the file a first-run user writes, and the state a
+    /// test of a *declared* launch must start from. The bare `shell` verb is
+    /// still the fallback; the six agents and `home:shell` are declarations.
+    ///
+    /// Opt-in per site: the harness itself stays unseeded so the no-config
+    /// behavior keeps its own witnesses.
+    fn starter() -> Self {
+        let h = Self::warm();
+        support::write_starter_user_config(&agent_vm_bin(), &h.home_root);
+        h
+    }
+
+    /// [`Self::starter`] without [`Self::warm`]'s image import, for a test that
+    /// must reach a pre-acquisition seam.
+    fn cold_starter() -> Self {
+        let h = Self::new();
+        support::write_starter_user_config(&agent_vm_bin(), &h.home_root);
         h
     }
 
@@ -1055,7 +1084,8 @@ fn assert_tool_dependent_content(tool: &str, config: &serde_json::Value) {
     );
     // `pi` names `codex` in its `tools` list, and tool env folds over the same
     // closure as the other facets (#749 AC2): the launched tool's own env first,
-    // then every referenced definition's.
+    // then every referenced definition's. The starter declares no `env` on
+    // `shell` either: its shell gets `codex`'s pair from `default_tools`.
     let expects_codex_home = matches!(tool, "codex" | "shell" | "pi");
     assert_eq!(
         env_of("CODEX_HOME"),
@@ -1227,6 +1257,66 @@ fn assert_tool_dependent_content(tool: &str, config: &serde_json::Value) {
         config["network"]["http"]["deny_response_format"],
         serde_json::json!("json"),
         "no credential 403 is sent without a JSON deny response ({tool})"
+    );
+
+    // A **declared** tool's `network_requests` are authority (#735/#749), so
+    // every name in its folded set arrives as one exact 443 allowance. Spelled
+    // out independently of `default-tools.toml` so a requested host that is
+    // silently dropped, duplicated or widened fails here and not only in a
+    // regenerated golden. `dsh` and `copilot` declare none.
+    let expected_domains: &[&str] = match tool {
+        "pi" => &[
+            "api.anthropic.com",
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "mcp-proxy.anthropic.com",
+            "oauth2.googleapis.com",
+            "pi.dev",
+            "platform.claude.com",
+        ],
+        "codex" => &["api.openai.com", "auth.openai.com", "chatgpt.com"],
+        "opencode" => &[
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "models.opencode.ai",
+        ],
+        "claude" => &[
+            "api.anthropic.com",
+            "mcp-proxy.anthropic.com",
+            "platform.claude.com",
+        ],
+        // The shell affordance carries the starter's `default_tools` closure, so
+        // it grants every declared agent's hosts: the union over all six.
+        "shell" => &[
+            "api.anthropic.com",
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "mcp-proxy.anthropic.com",
+            "models.opencode.ai",
+            "oauth2.googleapis.com",
+            "pi.dev",
+            "platform.claude.com",
+        ],
+        "dsh" | "copilot" => &[],
+        other => panic!("unknown starter tool {other}"),
+    };
+    let expected_domains: Vec<(String, Vec<u64>)> = expected_domains
+        .iter()
+        .map(|name| ((*name).to_owned(), vec![443]))
+        .collect();
+    assert_eq!(
+        domain_rules_of(config),
+        expected_domains,
+        "the granted hostname rules changed for {tool}"
     );
 }
 
@@ -1529,7 +1619,7 @@ fn a_same_named_authorization_replaces_the_built_in_but_not_its_configuration() 
 /// entry). One shared state dir across both launches.
 #[test]
 fn replacing_a_built_in_clears_the_placeholder_an_earlier_launch_left() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let first = harness.launch_default("claude");
     let state = state_dir(&stderr_of(&first));
     assert!(
@@ -1570,7 +1660,7 @@ fn replacing_a_built_in_clears_the_placeholder_an_earlier_launch_left() {
 /// launch is byte-identical to the untouched `codex` golden.
 #[test]
 fn an_unrequested_authorization_leaves_the_built_in_alone() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     write_credentials(&harness.home_root, YAML_ANTHROPIC);
     let out = harness.launch_default("codex");
     assert_matches_golden("codex", &observation(&harness, &out));
@@ -2031,7 +2121,7 @@ fn assert_matches_golden(tool: &str, actual: &str) {
 #[test]
 fn default_tools_launch_with_their_declared_provisioning() {
     for tool in DEFAULT_TOOLS {
-        let harness = Harness::warm();
+        let harness = Harness::starter();
         let out = harness.launch_default(tool);
         // Pin the tool-dependent subset directly as well as via the golden, so
         // a future widening of the normalizer cannot stop pinning it.
@@ -2077,7 +2167,7 @@ fn host_environment_normalization_drops_only_the_host_gid_group_append() {
 #[test]
 fn default_tools_emit_the_legacy_guest_command_line() {
     for (tool, expected) in LEGACY_GUEST_COMMANDS {
-        let harness = Harness::warm();
+        let harness = Harness::starter();
         let out = harness.launch_default(tool);
         let stderr = stderr_of(&out);
         assert_eq!(
@@ -2301,7 +2391,7 @@ fn the_launchers_unconditional_env_is_published_in_both_modes() {
 /// assembly, stopped by the harness before VM boot.
 #[test]
 fn launcher_herdr_vars_are_not_in_assembled_guest_env() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_with_env("pi", &[], &[("HERDR_ENV", "1"), ("HERDR_AGENT", "pi")]);
     let stderr = stderr_of(&out);
     assert!(
@@ -2400,7 +2490,7 @@ fn a_hinted_launch_reexecs_once_with_the_label_and_keeps_its_pid() {
 fn an_empty_or_absent_herdr_opt_in_never_relabels_the_launcher() {
     // The empty override is a present value, so the decision is "no" and the
     // exec image keeps `HERDR_AGENT=` rather than gaining the hint.
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_with_env("pi", &[], &[("HERDR_ENV", "1"), ("HERDR_AGENT", "")]);
     let stderr = stderr_of(&out);
     assert_eq!(
@@ -2421,7 +2511,7 @@ fn an_empty_or_absent_herdr_opt_in_never_relabels_the_launcher() {
 
     // Outside herdr: `base_command` clears the environment, so this launch has
     // neither variable — the ordinary-terminal shape.
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch("pi", &[]);
     let stderr = stderr_of(&out);
     assert_eq!(
@@ -2566,7 +2656,7 @@ fn a_shadowed_shipped_tool_does_not_inherit_the_shipped_env() {
 /// provider, so this test removes them first -- otherwise it proves nothing.
 #[test]
 fn pi_launches_with_no_host_credentials_while_claude_still_bails() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     // Deleting the seeds must be *checked*: a silently-failed removal would
     // let this test pass on a host that still has a credential.
     for relative in [
@@ -2621,7 +2711,7 @@ fn pi_launches_with_no_host_credentials_while_claude_still_bails() {
 /// this drives the same property through the real binary.
 #[test]
 fn a_pi_launch_spares_a_guest_authored_claude_credential() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     // No host Claude login. Deleting the seed must be checked: a
     // silently-failed removal would let this pass on a host that has one.
     let host_credential = harness.home_root.join(".claude/.credentials.json");
@@ -2658,7 +2748,7 @@ fn a_pi_launch_spares_a_guest_authored_claude_credential() {
 /// content-scoped clearer spares the same file.)
 #[test]
 fn a_pi_launch_overwrites_a_guest_authored_claude_credential_with_the_placeholder() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     // The harness ships a usable host Claude credential; assert it, because a
     // missing one would make capture fail and this test pass vacuously.
     assert!(
@@ -2691,7 +2781,7 @@ fn a_pi_launch_overwrites_a_guest_authored_claude_credential_with_the_placeholde
 /// `pi` now re-wires Anthropic, so the placeholder survives.
 #[test]
 fn a_shell_placeholder_survives_the_next_pi_launch() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let shell = harness.launch_default("shell");
     let state = state_dir(&stderr_of(&shell));
     let placeholder = std::fs::read(state.join("claude/.credentials.json"))
@@ -2723,7 +2813,7 @@ fn a_shell_placeholder_survives_the_next_pi_launch() {
 /// here rather than leaving it silent. They hold no credential bytes.
 #[test]
 fn a_pi_launch_writes_the_anthropic_bypass_configs_without_a_host_credential() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     std::fs::remove_file(harness.home_root.join(".claude/.credentials.json")).unwrap();
 
     let out = harness.launch_default("pi");
@@ -2765,7 +2855,7 @@ fn a_pi_launch_writes_the_anthropic_bypass_configs_without_a_host_credential() {
 /// would let this pass on a host that still has a login.
 #[test]
 fn pi_without_a_host_codex_login_launches_and_wires_no_openai() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let host_credential = harness.home_root.join(".codex/auth.json");
     std::fs::remove_file(&host_credential).unwrap();
     assert!(
@@ -2802,7 +2892,7 @@ fn pi_without_a_host_codex_login_launches_and_wires_no_openai() {
 /// is documented in USAGE.md; this is the executable statement of it.
 #[test]
 fn a_pi_launch_overwrites_a_guest_authored_codex_credential_with_the_placeholder() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     // Assert the capture precondition explicitly; without it the guest credential
     // would remain and the placeholder assertion below would fail.
     assert!(
@@ -2839,7 +2929,7 @@ fn a_pi_launch_overwrites_a_guest_authored_codex_credential_with_the_placeholder
 /// to delete a guest's own login.
 #[test]
 fn a_pi_launch_with_no_host_codex_login_spares_a_guest_authored_codex_credential() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let host_credential = harness.home_root.join(".codex/auth.json");
     std::fs::remove_file(&host_credential).unwrap();
     assert!(
@@ -2868,7 +2958,7 @@ fn a_pi_launch_with_no_host_codex_login_spares_a_guest_authored_codex_credential
 /// placeholder a `codex` launch wrote is kept rather than deleted as unwired.
 #[test]
 fn a_codex_placeholder_survives_the_next_pi_launch() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let codex = harness.launch_default("codex");
     let state = state_dir(&stderr_of(&codex));
     let placeholder = std::fs::read(state.join("codex/auth.json"))
@@ -2911,7 +3001,7 @@ fn a_pi_launch_discloses_no_host_openai_token_bytes() {
     const ID_TOKEN: &str = "canary-360-id-token-do-not-leak";
     const ACCOUNT: &str = "22222222-2222-2222-2222-222222222222";
 
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let host_path = harness.home_root.join(".codex/auth.json");
     write(
         &host_path,
@@ -3083,7 +3173,7 @@ fn state_regular_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// into guest-visible state.
 #[test]
 fn root_launch_refuses_a_guest_planted_home_symlink() {
-    let harness = Harness::new();
+    let harness = Harness::cold_starter();
 
     // A first root-mode launch learns the exact state dir from the banner and
     // creates it, without provisioning `<state>/home` (root mode has no guest
@@ -3137,7 +3227,7 @@ fn root_launch_refuses_a_guest_planted_home_symlink() {
 /// launch finds the same bytes and materializes the compiled link.
 #[test]
 fn root_first_upgrade_moves_the_legacy_pi_home() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
 
     let probe = harness.launch("pi", &["--root"]);
     let state = state_dir(&stderr_of(&probe));
@@ -3195,7 +3285,7 @@ fn root_first_upgrade_moves_the_legacy_pi_home() {
 /// real directory `force_symlink` refuses to replace.
 #[test]
 fn nonroot_first_upgrade_moves_the_legacy_pi_home() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
 
     // A first non-root launch materializes `<state>/home` and the compiled
     // `.pi` symlink (provisioning runs before the bogus-image pull fails).
@@ -3578,7 +3668,7 @@ fn assert_no_file_contains(root: &Path, needle: &str) {
 /// capability; narrowing it would collide with a real `~/.claude` next launch).
 #[test]
 fn a_codex_launch_provisions_openai_only() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_default("codex");
     let stderr = stderr_of(&out);
     let config = debug_config_json(&stderr);
@@ -3618,7 +3708,7 @@ fn a_codex_launch_provisions_openai_only() {
 /// placeholder config and env var all present together.
 #[test]
 fn a_shell_launch_provisions_all_four_with_a_working_copilot() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_default("shell");
     let stderr = stderr_of(&out);
     let config = debug_config_json(&stderr);
@@ -3652,7 +3742,7 @@ fn a_shell_launch_provisions_all_four_with_a_working_copilot() {
 #[test]
 fn no_default_verb_provisions_a_placeholder_without_its_substitution_entry() {
     for tool in DEFAULT_TOOLS {
-        let harness = Harness::warm();
+        let harness = Harness::starter();
         let out = harness.launch_default(tool);
         let stderr = stderr_of(&out);
         let config = debug_config_json(&stderr);
@@ -3699,7 +3789,7 @@ fn no_default_verb_provisions_a_placeholder_without_its_substitution_entry() {
 /// names). Both launches share one state dir.
 #[test]
 fn a_failed_copilot_capture_clears_the_stale_shell_placeholder() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
 
     // (a) A successful copilot launch writes the placeholder config.
     let first = harness.launch_default("copilot");
@@ -3864,7 +3954,7 @@ fn a_fallback_shell_under_a_custom_catalog_provisions_nothing() {
 /// assertion load-bearing instead of vacuous.
 #[test]
 fn host_credentials_are_never_bind_mounted_into_the_guest() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let out = harness.launch_default("shell");
     let stderr = stderr_of(&out);
     let config = debug_config_json(&stderr);
@@ -3905,7 +3995,7 @@ fn host_credentials_are_never_bind_mounted_into_the_guest() {
 #[test]
 fn copilot_is_captured_despite_no_git() {
     for tool in ["copilot", "shell"] {
-        let harness = Harness::warm();
+        let harness = Harness::starter();
         let out = harness.launch(tool, &["--no-git"]);
         let stderr = stderr_of(&out);
         let config = debug_config_json(&stderr);
@@ -3932,7 +4022,7 @@ fn copilot_is_captured_despite_no_git() {
 /// login, while `claude` refuses.
 #[test]
 fn a_missing_required_host_credential_bails_before_boot() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     std::fs::remove_file(harness.home_root.join(".claude/.credentials.json")).unwrap();
     let out = harness.launch_default("claude");
     let stderr = stderr_of(&out);
@@ -3945,7 +4035,7 @@ fn a_missing_required_host_credential_bails_before_boot() {
         "the bail must happen before the sandbox is built:\n{stderr}"
     );
 
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     std::fs::remove_file(harness.home_root.join(".codex/auth.json")).unwrap();
     let out = harness.launch_default("codex");
     let stderr = stderr_of(&out);
@@ -3966,7 +4056,7 @@ fn a_missing_required_host_credential_bails_before_boot() {
 /// invariant holds at its zero-boundary.
 #[test]
 fn a_shell_launch_with_no_host_credentials_wires_nothing() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     for relative in [
         ".claude/.credentials.json",
         ".codex/auth.json",
@@ -4321,7 +4411,7 @@ fn probe_state_dir(harness: &Harness, tool: &str) -> PathBuf {
 /// image (this is not "assert nonzero and hope").
 #[test]
 fn every_launch_warns_on_guest_managed_pi_credentials() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     let state = probe_state_dir(&harness, "shell");
     seed_pi(
         &state,
@@ -4367,7 +4457,7 @@ fn every_launch_warns_on_guest_managed_pi_credentials() {
 /// must produce no new structural warning in either guest mode.
 #[test]
 fn quiet_pi_state_produces_no_structural_warning() {
-    let harness = Harness::new();
+    let harness = Harness::cold_starter();
     let state = probe_state_dir(&harness, "pi");
     std::fs::create_dir_all(state.join("pi/agent")).unwrap();
     std::fs::write(
@@ -4390,7 +4480,7 @@ fn quiet_pi_state_produces_no_structural_warning() {
 /// (never the raw input), and a models-only credential is still reported.
 #[test]
 fn malformed_and_models_only_pi_state_still_warn() {
-    let harness = Harness::new();
+    let harness = Harness::cold_starter();
     let state = probe_state_dir(&harness, "pi");
     seed_pi(
         &state,
@@ -4417,7 +4507,7 @@ fn malformed_and_models_only_pi_state_still_warn() {
 /// directory is reported at its canonical location, not as legacy state.
 #[test]
 fn legacy_pi_home_is_migrated_before_the_scan() {
-    let harness = Harness::new();
+    let harness = Harness::cold_starter();
     let state = probe_state_dir(&harness, "pi");
     // The probe provisioned the compiled `<state>/home/.pi` symlink; rewind to
     // the pre-#96 shape (a real directory a previous guest left behind).
@@ -7390,7 +7480,7 @@ fn a_refused_resource_ceiling_is_refused_before_the_runtime_prologue() {
     for (options, environment, message) in cases {
         // The tool and `shell` routes answer anyhow's status 1.
         for tool in ["claude", "shell"] {
-            let harness = Harness::new();
+            let harness = Harness::cold_starter();
             let mut argv: Vec<&str> = options.to_vec();
             argv.extend(["--mount", &mount]);
             let out = harness.launch_with_env(tool, &argv, environment);
@@ -7419,7 +7509,7 @@ fn a_refused_resource_ceiling_is_refused_before_the_runtime_prologue() {
     // the prologue and publishes the fork. `warm()`'s import already logged
     // `--version`, and `msb_log` is cumulative, so the assertion is on the part
     // this launch appended.
-    let control = Harness::warm();
+    let control = Harness::starter();
     let hash = project_hash(&control.project_root);
     let mounts = control.state_root.join(format!("{hash}.mounts"));
     assert!(
@@ -12398,7 +12488,7 @@ fn an_invalid_reference_fails_before_any_launch_effect() {
 /// launched tool itself still bails.
 #[test]
 fn an_inherited_provider_never_imposes_its_missing_login_bail() {
-    let harness = Harness::warm();
+    let harness = Harness::starter();
     std::fs::remove_file(harness.home_root.join(".claude/.credentials.json")).unwrap();
     harness.write_user(
         "[[tools]]\nname = \"pi\"\ncommand = \"user-pi\"\ncredentials = [\"anthropic\"]\n",

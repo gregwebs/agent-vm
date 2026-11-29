@@ -2179,17 +2179,11 @@ mod tests {
         .expect("the fixture config parses")
     }
 
-    /// The embedded default catalog, loaded via explicit non-existent paths so
-    /// the test never depends on the developer's `$HOME` or cwd.
+    /// The catalog a user reaches after `agent-vm tools print >
+    /// ~/.config/agent-vm/config.toml`, so a fixture does not depend on the
+    /// developer's `$HOME` or cwd (#750).
     fn default_catalog() -> LaunchCatalog {
-        let dir = tempfile::tempdir().unwrap();
-        crate::config::load(&ConfigPaths::for_test(
-            Some(dir.path().join("no-user-config.toml")),
-            dir.path().join("no-project-config.toml"),
-        ))
-        .expect("the embedded default catalog parses")
-        .into_launch_catalog()
-        .expect("the default catalog resolves")
+        crate::config::starter_launch_catalog().expect("the printed starter resolves")
     }
 
     fn subcommand_names(command: &clap::Command) -> Vec<String> {
@@ -2223,7 +2217,14 @@ mod tests {
             .collect();
         expected.extend(
             [
-                "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell",
+                "dsh",
+                "pi",
+                "codex",
+                "opencode",
+                "claude",
+                "copilot",
+                "home:shell",
+                "shell",
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -2992,7 +2993,7 @@ mod tests {
     fn help_describes_tool_mount_inheritance_and_automatic_opt_out() {
         let _env = clear_launch_env();
         let catalog =
-            crate::config::Catalog::Ready(crate::config::default_launch_catalog().unwrap());
+            crate::config::Catalog::Ready(crate::config::starter_launch_catalog().unwrap());
         let mut command = crate::cli::build_command(&catalog);
         let mut buffer = Vec::new();
         command

@@ -518,10 +518,10 @@ mod tests {
     use super::*;
     use crate::config::ConfigPaths;
 
-    /// The compiled-in default catalog, resolved without touching the
-    /// developer's `$HOME` or cwd.
+    /// The printed starter's catalog, resolved without touching the
+    /// developer's `$HOME` or cwd (#750).
     fn default_catalog() -> LaunchCatalog {
-        config::default_launch_catalog().expect("the embedded default catalog resolves")
+        config::starter_launch_catalog().expect("the printed starter resolves")
     }
 
     /// A catalog from a throwaway project file.
@@ -549,7 +549,7 @@ mod tests {
     // -- which commands `setup` verifies ----------------------------------
 
     #[test]
-    fn default_catalog_verifies_every_shipped_tool_including_dsh() {
+    fn the_starter_verifies_every_declared_tool_including_dsh() {
         assert_eq!(
             summary(&verification_targets(&default_catalog())),
             vec![
@@ -564,15 +564,15 @@ mod tests {
         );
     }
 
-    /// The default config declares `shell` itself, so the fallback is not
-    /// synthesized and `bash` is a real declared target — not a fallback being
-    /// verified.
+    /// The starter declares `home:shell`, so `bash` is a real declared target
+    /// *and* the bare `shell` verb is the synthesized fallback — two entries, one
+    /// command, and only the declaration is verified.
     #[test]
-    fn the_default_shell_is_a_declaration_not_a_fallback() {
+    fn the_default_shell_is_a_declaration_beside_the_fallback() {
         let catalog = default_catalog();
         assert!(
-            !catalog.has_shell_fallback(),
-            "the shipped defaults declare `shell`"
+            catalog.has_shell_fallback(),
+            "a user-declared `shell` stays qualified, so the bare verb is the fallback"
         );
         assert!(
             verification_targets(&catalog)

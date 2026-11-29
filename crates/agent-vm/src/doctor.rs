@@ -4720,6 +4720,59 @@ substituted."#;
         );
     }
 
+    /// The same rows under the printed starter (#750): every definition is the
+    /// user's own, so `source=user:`, and the bare `shell` fallback is an eighth
+    /// entry. Argument counts and `pi`'s requirement/provisioning split are the
+    /// point, so they are asserted here rather than in the no-config test above.
+    #[test]
+    fn starter_rows_show_argument_counts_and_pi_provisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        write_config(&user, crate::config::builtin_tools_toml(&[]).unwrap());
+        let (text, failure, _) = describe_config(config_report(
+            Some(&user),
+            &dir.path().join("absent-project.toml"),
+        ));
+        assert!(failure.is_none(), "{text}");
+        assert!(
+            text.contains("resolved: declared tools; launch-verb order"),
+            "{text}"
+        );
+        for needle in [
+            "dsh -> \"dsh\"; args=1; credentials=none; provisions=none; persist=1; source=user:",
+            "pi -> \"pi\"; args=0; credentials=antigravity; provisions=anthropic,openai,antigravity; persist=0; source=user:",
+            "codex -> \"codex\"; args=0; credentials=openai; provisions=openai; persist=0; source=user:",
+            "claude -> \"claude\"; args=1; credentials=anthropic; provisions=anthropic; persist=0; source=user:",
+            "home:shell -> \"bash\"; args=2; credentials=none; provisions=none; persist=0; source=user:",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        // The declared `shell` carries nothing of its own, so it reports no
+        // `network_requests`; the fallback is the affordance that carries the
+        // starter's `default_tools` grant, which is why its row shows the folded
+        // set beside the declared count of zero.
+        let shell_declaration = text
+            .lines()
+            .find(|line| line.contains("home:shell ->"))
+            .expect("the declared shell row");
+        assert!(
+            !shell_declaration.contains("network_requests"),
+            "{shell_declaration}"
+        );
+        let fallback = text
+            .lines()
+            .find(|line| line.contains(". shell -> \"bash\""))
+            .expect("the fallback row");
+        assert!(
+            fallback.ends_with(",+4 more (own 0)"),
+            "the fallback folds the starter's twelve hosts: {fallback}"
+        );
+        assert!(
+            text.contains("note: the bare `shell` verb is the built-in fallback"),
+            "{text}"
+        );
+    }
+
     /// **V7 (D6).** An `env` *value* is never rendered — only its count is —
     /// so a credential a user pasted into `env` cannot leak through `doctor`.
     /// The suffix renders only when nonzero, and goes after `interactive_shell`.
@@ -4923,13 +4976,10 @@ substituted."#;
         (home, set)
     }
 
-    /// The shipped catalog (all seven verbs), so a launch-selection test does
-    /// not depend on a real project directory.
+    /// The printed starter (all seven verbs plus the bare `shell` fallback), so
+    /// a launch-selection test does not depend on a real project directory.
     fn default_catalog() -> LaunchCatalog {
-        let dir = tempfile::tempdir().unwrap();
-        config_report(None, &dir.path().join("absent.toml"))
-            .into_launch_catalog()
-            .expect("the default catalog builds")
+        crate::config::starter_launch_catalog().expect("the printed starter resolves")
     }
 
     /// A same-named authorization for the built-in `anthropic`, which the
