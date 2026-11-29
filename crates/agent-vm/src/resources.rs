@@ -3163,6 +3163,20 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
+    /// Makes a missed task rendezvous name the event instead of consuming the test shard timeout.
+    async fn await_or_fail<T, E>(
+        rendezvous: impl std::future::Future<Output = Result<T, E>>,
+        event: &str,
+    ) -> T
+    where
+        E: std::fmt::Debug,
+    {
+        tokio::time::timeout(Duration::from_secs(5), rendezvous)
+            .await
+            .expect(event)
+            .expect(event)
+    }
+
     fn bounds(boot_memory_mib: u32, max_memory_mib: u32) -> MemoryBounds {
         MemoryBounds {
             boot_memory_mib,
@@ -9139,7 +9153,7 @@ mod tests {
             )
             .await;
         });
-        entered_rx.await.expect("the resize was entered");
+        await_or_fail(entered_rx, "the resize was entered").await;
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         let monitor = ResourceMonitor::from_task_for_tests(task);
         tokio::time::timeout(Duration::from_secs(5), monitor.stop())
@@ -9180,10 +9194,10 @@ mod tests {
             )
             .await;
         });
-        persisted_rx.await.expect("the seed was persisted");
+        await_or_fail(persisted_rx, "the seed was persisted").await;
         let monitor = ResourceMonitor::from_task_for_tests(task);
         monitor.stop().await;
-        drop_rx.await.expect("the monitor's task is destroyed");
+        await_or_fail(drop_rx, "the monitor's task is destroyed").await;
         // The deterministic window between persisting the seed and returning the prepare
         // plan: abort cannot roll the configuration write back, and no live seed was sent.
         assert_eq!(vm.sdk_actions(), vec![(ResourceApplyMode::NextStart, 640)]);
@@ -9201,7 +9215,7 @@ mod tests {
             let _ = entered_tx.send(());
             std::future::pending::<()>().await;
         });
-        entered_rx.await.expect("the task started");
+        await_or_fail(entered_rx, "the task started").await;
         let monitor = ResourceMonitor::from_task_for_tests(task);
         {
             let stopping = monitor.stop();
@@ -9215,7 +9229,7 @@ mod tests {
             "a cancelled stop must leave the handle for a later hook"
         );
         monitor.stop().await;
-        drop_rx.await.expect("the second stop joined the task");
+        await_or_fail(drop_rx, "the second stop joined the task").await;
         assert!(!monitor.retains_task().await);
     }
 
@@ -9237,11 +9251,11 @@ mod tests {
             }
         });
         item_tx.send(()).await.expect("an item");
-        entered_rx.await.expect("the task started");
+        await_or_fail(entered_rx, "the task started").await;
         assert_eq!(consumed.load(std::sync::atomic::Ordering::SeqCst), 1);
         let monitor = ResourceMonitor::from_task_for_tests(task);
         drop(monitor);
-        drop_rx.await.expect("the aborted task was destroyed");
+        await_or_fail(drop_rx, "the aborted task was destroyed").await;
         // A late item cannot be consumed, and the channel says so: the task is gone
         // rather than merely unobserved.
         assert!(item_tx.send(()).await.is_err());
