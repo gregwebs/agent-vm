@@ -1,0 +1,132 @@
+name: CI retry
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'CI retry sweep' ||
+  format('CI retry for run {0} attempt {1}',
+  github.event.workflow_run.id || inputs.run_id || 'sweep',
+  github.event.workflow_run.run_attempt || inputs.attempt || 'latest') }}
+
+# A hosted macOS runner request can end `cancelled` with no step run after
+# 15m01s (#593, #665). `build-and-test` then names the leg and fails, as it
+# must: a leg that never ran verified nothing. This workflow asks for the runner
+# again, bounded, so a capacity dip costs a queue slot instead of a maintainer's
+# `gh run rerun` (#759). Whether a run qualifies is `harness ci-retry`'s
+# decision; this file fetches its inputs and performs the one request it names:
+# rerun the failed jobs of an attempt whose only failures are abandoned legs
+# and the aggregate that named them.
+on:
+  # zizmor flags every `workflow_run`. Nothing here checks out or executes the
+  # triggering run's code or artifacts: the checkout is the default branch's,
+  # and the only payload values used are the run's id, attempt and conclusion.
+  workflow_run: # zizmor: ignore[dangerous-triggers] see the comment above
+    workflows: ["CI"]
+    types: [completed]
+  # The rerun above is requested with GITHUB_TOKEN, and events that token
+  # causes start no workflow run, so the rerun attempt's own completion is not
+  # expected to come back here. The sweep judges recent failed CI runs instead,
+  # which is what reaches attempt 2.
+  # Every 30 minutes, off the hour: GitHub names the start of every hour as
+  # when scheduled runs are delayed or dropped under load.
+  schedule:
+    - cron: "7,37 * * * *"
+  # Judges one run, or sweeps, on demand: the decision can be checked against
+  # real runs without waiting for a starvation. A dry run unless `rerun` is set.
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run id to judge; empty runs a sweep
+        required: false
+        type: string
+      attempt:
+        description: Past attempt to replay (dry run only); empty judges the latest
+        required: false
+        type: string
+      rerun:
+        description: Perform the rerun the decision names
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  retry:
+    # A cost gate for the event path only; `harness ci-retry` re-checks both,
+    # and the sweep and a dispatch pass straight through. A superseded run ends
+    # `cancelled` with its queued legs cancelled before any step, and retrying
+    # one would cancel the run that replaced it. A fork's run stays a
+    # maintainer's call.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    # One judging job at a time, across every trigger: a sweep and an event can
+    # judge the same attempt, and only one of them may see the old attempt
+    # number. At the job, not the workflow, so an event run whose job the `if`
+    # skipped never takes the single pending slot from one that judges.
+    concurrency:
+      group: ci-retry
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    # Checkout, toolchain and the harness build, then at most 1 + 10 x 6 API
+    # calls (a sweep judges at most 10 runs: 4 reads, a re-read before the
+    # write, and at most 1 rerun each).
+    timeout-minutes: 15
+    permissions:
+      # POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs, and
+      # the run and job reads.
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The workspace manifest names vendor/microsandbox path crates, so
+          # cargo cannot build even the harness without them.
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (2026-08-05)
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build the harness
+        run: cargo build --locked -p agent-vm-harness --bins
+
+      - name: Rerun a leg the platform abandoned
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: bash script/retry-abandoned-legs.sh "$RUN_ID" --attempt "$ATTEMPT" --rerun
+
+      - name: Sweep recent failed CI runs
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash script/retry-abandoned-legs.sh --sweep --rerun
+
+      - name: Judge on demand
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.attempt }}
+          RERUN: ${{ inputs.rerun }}
+        run: |
+          if [[ -n "$RUN_ID" ]]; then
+            args=("$RUN_ID")
+            if [[ -n "$ATTEMPT" ]]; then
+              args+=(--replay "$ATTEMPT")
+            fi
+          else
+            args=(--sweep)
+          fi
+          if [[ "$RERUN" == true ]]; then
+            args+=(--rerun)
+          fi
+          bash script/retry-abandoned-legs.sh "${args[@]}"

@@ -1,0 +1,56 @@
+{
+  "total_count": 3,
+  "workflow_runs": [
+    {
+      "id": 45168591914,
+      "run_number": 1053,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "success",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/735-allow-tools",
+      "head_sha": "0da4a0033de2aa8485df1132876c7076933697ed",
+      "created_at": "2026-11-23T11:49:14Z",
+      "updated_at": "2026-11-23T12:11:20Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45137270321,
+      "run_number": 1050,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/735-allow-tools",
+      "head_sha": "fe24298387c7109bb6b9b47533c46446c9b1b5da",
+      "created_at": "2026-11-23T08:16:21Z",
+      "updated_at": "2026-11-23T08:37:03Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    },
+    {
+      "id": 45134592431,
+      "run_number": 1049,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "cancelled",
+      "event": "pull_request",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 335704163,
+      "head_branch": "feat/735-allow-tools",
+      "head_sha": "dd6333e7f70b1efd6d3dfc2d1c2244dd15edc6d9",
+      "created_at": "2026-11-23T07:55:14Z",
+      "updated_at": "2026-11-23T08:16:42Z",
+      "head_repository": {
+        "full_name": "gregwebs/agent-vm"
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod ci_retry;
 mod runtime_provenance;
 // The egress fixtures are a library as well as a command: #693-#695 port their
 // Python consumers, and `agent-vm`'s dev-dependency uses the same functions.
@@ -72,6 +73,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Decide whether CI's failed jobs are only legs the platform abandoned.
+    CiRetry(ci_retry::CiRetryArgs),
     /// Validate the two Cargo roots and the pinned firmware source.
     RuntimeProvenance(runtime_provenance::RuntimeProvenanceArgs),
     /// Inspect a buildx OCI archive without extracting it.
@@ -142,6 +145,7 @@ impl Cli {
     /// port was written first, which mislabels every later one.
     pub fn failure_label(&self) -> &'static str {
         match self.command {
+            Command::CiRetry(_) => "ci retry",
             Command::RuntimeProvenance(_) => "runtime provenance",
             Command::ConfigDirGuard(_) => "config-dir guard",
             Command::ConfigMounts(_) => "config mounts",
@@ -190,6 +194,7 @@ pub enum Outcome {
 
 pub fn run(cli: Cli) -> Result<Outcome, String> {
     match cli.command {
+        Command::CiRetry(args) => ci_retry::run(args).map(Outcome::Report),
         Command::RuntimeProvenance(args) => runtime_provenance::run(args).map(Outcome::Report),
         Command::BuildArchiveOracle(args) => build_archive_oracle::run(args).map(Outcome::Report),
         Command::BuildProvenance(args) => build_provenance::run(args).map(Outcome::Report),

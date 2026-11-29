@@ -1,0 +1,17 @@
+{
+  "id": 45666053444,
+  "run_number": 1059,
+  "run_attempt": 2,
+  "status": "completed",
+  "conclusion": "failure",
+  "event": "pull_request",
+  "path": ".github/workflows/ci.yml",
+  "workflow_id": 335704163,
+  "head_branch": "feat/736-content-pinning",
+  "head_sha": "5691c117e94de16fe213f1880d66baee66b4c643",
+  "created_at": "2026-11-25T18:13:49Z",
+  "updated_at": "2026-11-25T18:28:58Z",
+  "head_repository": {
+    "full_name": "gregwebs/agent-vm"
+  }
+}

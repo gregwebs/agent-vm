@@ -74,6 +74,9 @@ if [[ "$guard_only" == false ]]; then
     "$REPO_ROOT/script/test/msb-krun-compat-contract.sh"
     bash "$REPO_ROOT/script/test/build-workflow.sh"
     bash "$REPO_ROOT/script/test/rust-toolchain-consistency.sh"
+    # ci-retry.yml cannot execute before merge, so its fake-gh boundary contract
+    # belongs here in the pre-merge, full contracts gate.
+    bash "$REPO_ROOT/script/test/retry-abandoned-legs-contract.sh"
     bash "$REPO_ROOT/script/test/standard-release-pin.sh"
     bash "$REPO_ROOT/script/test/standard-release-pin-test.sh"
     bash "$REPO_ROOT/script/test/no-image-source-dependency.sh"
@@ -198,6 +201,10 @@ syntax_check=(
     script/test/lib/e2e-image-cleanup.sh
     script/test/non-utf8-home-rows.sh
     script/test/ci-legs.sh
+    script/retry-abandoned-legs.sh
+    script/test/retry-abandoned-legs-contract.sh
+    script/test/fixtures/fake-gh.sh
+    script/test/fixtures/stub-harness.sh
     "$self_relative"
 )
 
@@ -268,6 +275,10 @@ shellcheck_files=(
     script/test/lib/e2e-image-cleanup.sh
     script/test/non-utf8-home-rows.sh
     script/test/ci-legs.sh
+    script/retry-abandoned-legs.sh
+    script/test/retry-abandoned-legs-contract.sh
+    script/test/fixtures/fake-gh.sh
+    script/test/fixtures/stub-harness.sh
     "$self_relative"
 )
 
@@ -378,6 +389,16 @@ assert_listed 'bash -n' 'script/test/reclaim-docker-cache.sh' "${syntax_check[@]
 assert_listed 'shellcheck' 'script/test/reclaim-docker-cache.sh' "${shellcheck_files[@]}"
 assert_listed 'bash -n' 'script/test/reclaim-docker-cache-contract.sh' "${syntax_check[@]}"
 assert_listed 'shellcheck' 'script/test/reclaim-docker-cache-contract.sh' "${shellcheck_files[@]}"
+# ci-retry.yml cannot execute before merge, so its caller, fake, malformed
+# selector fixture and contract must stay in both pre-merge guard lists.
+assert_listed 'bash -n' 'script/retry-abandoned-legs.sh' "${syntax_check[@]}"
+assert_listed 'shellcheck' 'script/retry-abandoned-legs.sh' "${shellcheck_files[@]}"
+assert_listed 'bash -n' 'script/test/retry-abandoned-legs-contract.sh' "${syntax_check[@]}"
+assert_listed 'shellcheck' 'script/test/retry-abandoned-legs-contract.sh' "${shellcheck_files[@]}"
+assert_listed 'bash -n' 'script/test/fixtures/fake-gh.sh' "${syntax_check[@]}"
+assert_listed 'shellcheck' 'script/test/fixtures/fake-gh.sh' "${shellcheck_files[@]}"
+assert_listed 'bash -n' 'script/test/fixtures/stub-harness.sh' "${syntax_check[@]}"
+assert_listed 'shellcheck' 'script/test/fixtures/stub-harness.sh' "${shellcheck_files[@]}"
 
 is_vendored() {
     [[ "$1" == vendor/microsandbox/* ]]

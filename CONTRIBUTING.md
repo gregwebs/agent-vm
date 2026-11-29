@@ -1158,7 +1158,8 @@ while ordinary `setup` intentionally creates a verification guest.
 | `cargo test --test image_show` | yes (`cargo test -p agent-vm`) | boot-free black-box `image show` matrix: precedence, provenance, damaged/unused fallback, escaping, help/argument surface, and no runtime/cache/state/network observation. No VM evidence |
 | `script/test/non-utf8-home-rows.sh` | yes (`ci.yml`, shard 0) | runs the two absolute non-UTF-8 `HOME` rows uncaptured, where libtest's capture would otherwise hide a `SKIPPED` line behind `ok`, and fails if either stops running; they fail rather than skip on Linux, which is the only host whose filesystems accept those names |
 | `script/test/build-workflow.sh` | yes (via `ci-legs.sh build-script`, on Linux) | fake-plutil bundle seam, no VM/image sources; host-agnostic, since every tool it drives is a fixture |
-| `script/test/ci-contracts.sh` | yes | runtime provenance, shell guards, offline pin/negative controls, Chrome launcher-path agreement and e2e dispatch contracts |
+| `script/test/ci-contracts.sh` | yes | runtime provenance, shell guards, offline pin/negative controls, CI-retry fake-`gh` contract, Chrome launcher-path agreement and e2e dispatch contracts |
+| `harness ci-retry` | yes (via `ci-contracts.sh`) | frozen GitHub responses bind the scheduled sweep, supersession, zero-step abandonment and write-boundary decisions; no HTTP or write is performed by the harness |
 | `script/test/persisted-network-contract.sh` | yes (`ci-contracts.sh`) | host-only snippet controls, checker P1–P5 and live-shell P6–P10; no native evidence |
 | `script/test/build-provenance-contract.sh` | yes (`ci-contracts.sh`) | real Cargo/Git build-identity controls B1–B19; no native evidence |
 | `script/test/persisted-network-live.sh` | **no** | dedicated macOS arm64 PN rows; required evidence or written waiver |
@@ -1241,6 +1242,22 @@ workflow cannot obtain ([#593](https://github.com/gregwebs/agent-vm/issues/593),
 15 minutes is cancelled before its first step runs. One job per commit is one
 request instead of two, and `build-and-test` names it when the wait ends badly.
 Add a step to that job rather than a job of its own for the same reason.
+
+`ci-retry.yml` retries a capacity-abandoned CI attempt: the completion event
+judges attempt 1 and a 30-minute sweep reaches later attempts. Its only request
+is `rerun-failed-jobs`, only when the failed jobs are abandoned zero-step legs
+and `build-and-test`. It never retries a fork, a superseded run, a leg that ran,
+or attempt 3; the sweep is limited to ten runs updated within two hours. Retry
+runs attach to `main`'s head commit and link their judgement in the summary; the
+maintainer watches for a red one because scheduled-run email follows the bot
+that last changed the cron. A read-only dry run is:
+
+```bash
+gh-app.sh workflow run ci-retry.yml --ref main -f run_id=<id> [-f attempt=<n>]
+```
+
+Omit `run_id` to dry-run a sweep. A dispatch with `rerun` set writes and needs
+repository-maintainer approval before it is started.
 
 Keep the prefix for pre-PR branches. Opening a PR *from* a `ci/` branch brings
 back exactly the duplicate the prefix exists to avoid — one run for the `push`,

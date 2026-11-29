@@ -1,0 +1,17 @@
+{
+  "id": 45821272486,
+  "run_number": 1064,
+  "run_attempt": 3,
+  "status": "completed",
+  "conclusion": "success",
+  "event": "pull_request",
+  "path": ".github/workflows/ci.yml",
+  "workflow_id": 335704163,
+  "head_branch": "fix/665-one-macos-runner-request",
+  "head_sha": "5f6f875fee4a64ed97800eb5523111648d40b472",
+  "created_at": "2026-11-26T12:36:44Z",
+  "updated_at": "2026-11-26T13:31:14Z",
+  "head_repository": {
+    "full_name": "gregwebs/agent-vm"
+  }
+}
