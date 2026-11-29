@@ -1607,12 +1607,13 @@ fn an_unrelated_child_cannot_hold_the_secretspec_pipes_open() {
 
 #[test]
 fn the_group_is_killed_when_the_leader_exited_but_a_helper_holds_stdout() {
-    // The leader writes a partial frame and exits; the helper inherits stdout, so
-    // there is no EOF and the read must time out rather than read a frame.
+    // The leader consumes initialize before it writes a partial frame and exits;
+    // this orders the parent's write before the closed pipe. The helper inherits
+    // stdout, so there is no EOF and the read must time out rather than read a frame.
     let pidfile_dir = tempfile::tempdir().expect("tempdir");
     let pidfile = pidfile_dir.path().join("helper.pid");
     let (dir, path) = script(&format!(
-        "sleep 30 &\necho $! > {}\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"resul'\nexit 0",
+        "sleep 30 &\necho $! > {}\nread init\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"resul'\nexit 0",
         text(&pidfile)
     ));
     let failure = Session::start(
