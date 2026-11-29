@@ -325,6 +325,36 @@ pub(crate) enum MountOrigin {
 /// also pick between the byte-pinned argv spelling and the escaped config one;
 /// this impl is the `--mount` / `mounts[N] in "<file>"` half alone.
 impl MountOrigin {
+    /// The [`Declaration`] this origin's spelling must be rendered through.
+    ///
+    /// A pure map onto the variants the parser already uses, so a `show` row
+    /// prints a config spelling only through [`Spelling::render`] — an argv
+    /// spelling unquoted, a config or automatic one escaped and attributed.
+    pub(crate) fn declaration(&self) -> Declaration<'_> {
+        match self {
+            Self::Cli => Declaration::Argv,
+            Self::GitMetadata { role } => Declaration::GitMetadata { role: *role },
+            Self::UserConfig { file, index } => Declaration::UserConfig {
+                file,
+                index: *index,
+            },
+            Self::UserSet { file, set, index } => Declaration::UserSet {
+                file,
+                set: set.as_ref(),
+                index: *index,
+            },
+            Self::Tool {
+                file,
+                declaration,
+                index,
+            } => Declaration::Tool {
+                file,
+                declaration: *declaration,
+                index: *index,
+            },
+        }
+    }
+
     /// The config file this origin's declaration was written in, or `None` for an
     /// origin no file supplied.
     ///

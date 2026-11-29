@@ -1334,7 +1334,7 @@ fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Opti
 ///
 /// Empty when nothing consulted a list, so every `doctor` output for a config that
 /// wrote no `default_tools` is byte-identical to before this field existed.
-fn describe_default_tools(catalog: &LaunchCatalog) -> String {
+pub(crate) fn describe_default_tools(catalog: &LaunchCatalog) -> String {
     let authored = catalog.direct_defaults();
     if authored.is_empty() {
         return String::new();
@@ -1380,7 +1380,7 @@ fn launch_refusal_note(trust: &crate::config_authority::ReferenceTrust) -> Optio
 ///
 /// `doctor` never shows a CLI row: it has no argv, and CLI provenance lives in the
 /// CLI's own `ResolvedAllowances`.
-fn describe_egress_references(network: &crate::user_network::UserNetwork) -> String {
+pub(crate) fn describe_egress_references(network: &crate::user_network::UserNetwork) -> String {
     const MAX_SHOWN: usize = 64;
     let mut out = String::new();
     for file in network.files() {
@@ -1428,7 +1428,7 @@ fn describe_egress_references(network: &crate::user_network::UserNetwork) -> Str
 /// Empty when sourcing was implicit, so a run that declares no `sources` key prints
 /// exactly what #733 printed. Each row uses the same renderer as a tier row, and the
 /// alias is printed raw because the grammar admits no control byte.
-fn describe_sources(sources: &SourcesReport) -> String {
+pub(crate) fn describe_sources(sources: &SourcesReport) -> String {
     use crate::config_sources::Sourcing;
 
     if sources.sourcing() != Sourcing::Listed {
@@ -1524,7 +1524,7 @@ fn with_legacy_notice(mut section: String, legacy: Option<&LegacyProjectConfig>)
 
 /// Render one tier row. `label` is the tier's own word, because both tiers are
 /// unavailable for the same reason and the row must say which one is missing.
-fn describe_tier(tier: &TierReport, label: &str) -> String {
+pub(crate) fn describe_tier(tier: &TierReport, label: &str) -> String {
     match tier.status() {
         TierStatus::UnavailableHome => format!("<no HOME; {label} tier unavailable>"),
         TierStatus::Absent => format!(
@@ -1761,7 +1761,7 @@ fn describe_project_default_observation(
 /// source in `[[sources]]` order. Each other declared image says what outranked
 /// it, and an `allow = false` one says how to select it instead — it changes
 /// nothing, and the row must not claim the project already asks for it.
-fn describe_image_tiers(images: &ConfiguredImages) -> String {
+pub(crate) fn describe_image_tiers(images: &ConfiguredImages) -> String {
     use crate::config::SourceImageStatus;
 
     let mut out = if images.user().is_some() {

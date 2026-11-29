@@ -5525,7 +5525,7 @@ fn doctor_tool_order(text: &str) -> Vec<String> {
 fn help_tool_order(text: &str) -> Vec<String> {
     // Fixed built-ins, including the direct runner (`run`, #398): the point of
     // this helper is the *catalog* launch verbs and their order.
-    const BUILTINS: [&str; 10] = [
+    const BUILTINS: [&str; 11] = [
         "setup",
         "msb",
         "clipboard",
@@ -5533,8 +5533,10 @@ fn help_tool_order(text: &str) -> Vec<String> {
         "secret",
         "image",
         "tools",
-        // `access` (ADR-0064) is a built-in report, not a catalog launch verb.
+        // `access` (ADR-0064) and `config` (#739) are built-in reports, not
+        // catalog launch verbs.
         "access",
+        "config",
         "run",
         "help",
     ];

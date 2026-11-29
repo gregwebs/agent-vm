@@ -25,7 +25,7 @@
 //! | `init(G)` + absent | `Absent { lock: init(G) }` | first-use commit uses `G` |
 //! | `init(G)` + `Current(G)` | `Existing(G)` (committed) | finalizes `live(G)` |
 //! | `live(G)` + absent | `Absent { lock: live(G) }` | recreate after move-aside |
-//! | `rotating{next:N}` + `Current(prev)` | `Existing(prev)`, not committed | refuses `InterruptedRotation` |
+//! | `rotating{next:N}` + `Current(prev)` | `Damaged(InterruptedRotation)` | refuses `InterruptedRotation` |
 //! | `rotating{next:N}` + `Current(N)` | `Existing(N)` (committed) | finalizes `live(N)` |
 //! | `rotating` + absent | `Damaged(InterruptedRotation)` | refuses; `reset` recovers |
 //! | generation mismatch | `Damaged(GenerationMismatch)` | refuses; `reset(Force)` |
@@ -35,6 +35,13 @@
 //! committed-with-warning: the approvals are on disk, and the next writer rolls
 //! the header forward. It must never be reported as "nothing was approved", and
 //! it must not invite a blind repeat.
+//!
+//! A `rotating` record whose manifest still names the *previous* generation is
+//! **not** a readable store with a stale header: it is a state change that was
+//! announced and not finished, and every reader treats it as unavailable. That is
+//! what makes `config rm`'s marker a revocation rather than a note: from the
+//! moment the marker exists, no approval in that manifest can be read or
+//! extended, whether or not the process that wrote it survived (#739 C1).
 //!
 //! # What this module is not
 //!
@@ -50,6 +57,7 @@ use std::{
 };
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::config_authority::{
     AuthorityRefusal, DirFacts, FileFacts, Reached, authority_dir_refusal, authority_refusal,
@@ -136,17 +144,14 @@ impl Problem {
                 "the source pin store is not trusted: {}; review it before trusting it",
                 crate::allowances::refusal_clause(refusal)
             ),
-            Self::Damaged(damage)
-                if matches!(
-                    damage,
-                    Damage::CorruptLockHeader | Damage::InterruptedRotation
-                ) =>
-            {
-                format!(
-                    "the source pin store could not be used ({}); nothing can be approved across it and this release cannot repair it in place — quiesce every agent-vm process for this project, then restore the store's pins.json and its snapshots from a backup; keep `pins.lock`",
-                    damage.clause()
-                )
-            }
+            Self::Damaged(Damage::CorruptLockHeader) => format!(
+                "the source pin store could not be used ({}); nothing can be approved across it and this release cannot repair it in place — quiesce every agent-vm process for this project, then restore `pins.json` and its snapshots from a backup; keep `pins.lock`",
+                Damage::CorruptLockHeader.clause()
+            ),
+            Self::Damaged(Damage::InterruptedRotation) => format!(
+                "the source pin store could not be used ({}); an interrupted `agent-vm config rm` staged its removal and did not finish it, so no approval can be recorded or read across it — run `agent-vm config rm` in this project to finish the removal; that command also deletes this project's config file, so copy it elsewhere first if you want to keep it",
+                Damage::InterruptedRotation.clause()
+            ),
             Self::Damaged(damage) => format!(
                 "the source pin store could not be used ({}); agent-vm does not repair it — quiesce every agent-vm process for this project, then move `pins.json` aside to start this project's approvals over; keep `pins.lock`",
                 damage.clause()
@@ -404,7 +409,7 @@ impl WriteError {
                 "this project's source approvals were reset while you were reviewing; nothing was approved — rerun to review again".to_owned()
             }
             Self::InterruptedRotation => {
-                "a previous source pin store reset or recovery did not finish; nothing was approved and this release cannot finish it in place — quiesce every agent-vm process for this project, then restore the store's pins.json and its snapshots from a backup; keep `pins.lock`".to_owned()
+                "a source pin removal or reset was staged and did not finish; nothing was approved — run `agent-vm config rm` in this project to finish it; that command also deletes this project's config file, so copy it elsewhere first if you want to keep it".to_owned()
             }
             Self::EpochExhausted => {
                 "the source pin store reset_epoch reached u64::MAX and cannot be incremented; nothing was approved — quiesce every agent-vm process for this project, then restore the store's pins.json and its snapshots from a backup; keep `pins.lock`".to_owned()
@@ -603,6 +608,11 @@ impl PinStore {
                 root_id: project.identity(),
             },
         })
+    }
+
+    /// The store directory this pin state lives in, for a caller's messages.
+    pub(crate) fn store_dir(&self) -> &Path {
+        self.route.config.parent().unwrap_or_else(|| Path::new(""))
     }
 
     /// The post-publish finalization fault seam. Production always finalizes.
@@ -917,6 +927,11 @@ impl PinStore {
         before_publish: impl FnOnce(&Path),
         after_publish: impl FnOnce(&Path),
     ) -> Result<CommitOutcome, WriteError> {
+        // A review can be answered before a `config rm` starts; this is where that
+        // review stops being a rendering and becomes a commit, so a test can hold a
+        // process exactly between the two and put the crash there (#739 C1).
+        crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalPending)
+            .map_err(|error| WriteError::Unreadable(error.to_string()))?;
         let dir = VerifiedStoreDir::open(&self.route)?.ok_or(WriteError::NoStore)?;
         if expected.store_dir_id != Some(dir.store_dir_id) {
             return Err(WriteError::IncarnationChanged);
@@ -958,6 +973,18 @@ impl PinStore {
             return Err(WriteError::InterruptedRotation);
         }
         let current = dir.read_manifest()?;
+        // The revocation fence for an observed-absent store (#739 finding 3).
+        // `rm` deletes the manifest and keeps `pins.lock`'s inode, so the lock
+        // identity cannot see that a review predates the removal: the generation
+        // can. With no manifest, the header's generation is the only state a
+        // review observed, and any generation it did not observe refuses the
+        // batch. A legitimate move-aside recreation (same live generation) still
+        // passes; a first-use reservation at epoch 1 still passes.
+        if current.is_none()
+            && observed_generation_is_stale(expected, header.and_then(|header| header.generation()))
+        {
+            return Err(WriteError::ResetConflict);
+        }
         let mut target = match (&current, header) {
             (None, Some(LockHeader::Init(generation))) => {
                 if expected.state == (ObservedStoreState::Absent { lock: None })
@@ -1263,6 +1290,326 @@ impl PinStore {
     }
 }
 
+impl PinStore {
+    /// Step 1 of `config rm`: write the marker that makes this store's approvals
+    /// unusable, **before** the caller unlinks the config they were recorded for
+    /// (ADR-0078 decision 7).
+    ///
+    /// The marker is a `rotating` record whose manifest still names the previous
+    /// generation, and that state is [`Damage::InterruptedRotation`] to every
+    /// reader: after this returns, no approval in the manifest can be read,
+    /// compared or extended, by a review that already observed it or by one that
+    /// starts later. Two state changes are therefore ordered *announce, then
+    /// destroy*: a crash between them leaves approvals that are already
+    /// unreachable, and [`Self::finish_removal`] (or
+    /// [`Self::complete_interrupted_removal`], when the config is already gone)
+    /// finishes what the crash started.
+    ///
+    /// An absent manifest is marked too, and the generation the marker advances
+    /// past is what fences a first-use review that observed the empty store. No
+    /// directory or lock is created when the store directory itself is absent.
+    pub(crate) fn mark_removal(
+        &self,
+        observation: PinObservation<'_>,
+    ) -> Result<PinStart, WriteError> {
+        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+            return Ok(PinStart::NoStore);
+        };
+        if let PinObservation::Observed(expected) = observation
+            && expected.store_dir_id != Some(dir.store_dir_id)
+        {
+            return Err(WriteError::IncarnationChanged);
+        }
+        // The store directory exists (it held the removed config), so creating
+        // the permanent lock is a fence for an absent store, not a new project.
+        let lock = open_verified_lock_at(
+            &dir.store_fd,
+            OsStr::new(LOCK_FILE),
+            dir.euid,
+            &dir.store_dir.join(LOCK_FILE),
+        )
+        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
+            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+        {
+            FlockWait::Acquired => {}
+            FlockWait::TimedOut => {
+                return Err(WriteError::LockBusy(format!(
+                    "timed out after {}s waiting for pins.lock",
+                    COMMIT_LOCK_WAIT.as_secs()
+                )));
+            }
+        }
+        dir.verify_anchored(Some(&lock))?;
+        // A corrupt header is marked rather than refused: no commit can land
+        // across a header this build cannot read, so there is no newer approval to
+        // protect, and refusing would leave `config rm` unable to remove a config
+        // whose pin store is the reason it is being removed.
+        let header = match dir.read_lock_header() {
+            Ok(header) => header,
+            Err(Problem::Damaged(Damage::CorruptLockHeader))
+                if matches!(observation, PinObservation::Fenceless) =>
+            {
+                None
+            }
+            Err(problem) => return Err(problem.into()),
+        };
+        let manifest = dir.read_manifest_force(true)?;
+        let live_manifest = match &manifest {
+            Some(ManifestState::Current(current)) => Some(current.generation()),
+            Some(ManifestState::Damaged) => header.and_then(|header| header.generation()),
+            None => None,
+        };
+        // The same fence a commit uses: an observed store whose generation moved
+        // (a peer reset or removed it) is not this observation's to remove again.
+        // A normal approval keeps the generation, so approvals recorded after the
+        // observation are still this removal's to delete.
+        if let PinObservation::Observed(expected) = observation
+            && observed_generation_is_stale(
+                expected,
+                live_manifest.or_else(|| header.and_then(|header| header.generation())),
+            )
+        {
+            return Err(WriteError::ResetConflict);
+        }
+        // A previous `rm` that died after this marker was written leaves it here;
+        // adopting it is how a retried `config rm` resumes instead of reporting a
+        // store this release would have to refuse.
+        if let Some(LockHeader::Rotating { prev, next }) = header
+            && (live_manifest.is_none() || prev == live_manifest)
+        {
+            return Ok(PinStart::Marked(PinMark {
+                next,
+                had_manifest: live_manifest.is_some(),
+                staged: false,
+            }));
+        }
+        let mut epochs = Vec::new();
+        if let Some(generation) = live_manifest {
+            epochs.push(generation.reset_epoch);
+        }
+        if let Some(header) = header {
+            if let Some(generation) = header.generation() {
+                epochs.push(generation.reset_epoch);
+            }
+            if let LockHeader::Rotating { next, .. } = header {
+                epochs.push(next.reset_epoch);
+            }
+        }
+        let base_epoch = epochs.into_iter().max().unwrap_or(1);
+        let next = LiveGeneration {
+            store_id: StoreId::generate()
+                .map_err(|error| WriteError::Unreadable(error_line(&error)))?,
+            reset_epoch: base_epoch
+                .checked_add(1)
+                .ok_or(WriteError::EpochExhausted)?
+                .max(2),
+        };
+        // Stage before the unlink: rotating + a manifest at `prev` reads as
+        // `InterruptedRotation`, never as a healthy store, so no approval outlives
+        // this write and no commit can land into the state it announces.
+        write_lock_header(
+            &lock.file,
+            &LockHeader::Rotating {
+                prev: live_manifest,
+                next,
+            },
+        )
+        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
+            .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+        Ok(PinStart::Marked(PinMark {
+            next,
+            had_manifest: live_manifest.is_some(),
+            staged: true,
+        }))
+    }
+
+    /// Step 2 of `config rm`: delete the manifest and every snapshot through the
+    /// verified descriptor, then finalize the marker to `live(next)`.
+    ///
+    /// Keep `pins.lock`'s inode and the directory; sweep every snapshot of every
+    /// generation, because a snapshot from an earlier write that no manifest names
+    /// is still the bytes of an approval nobody re-reviewed. A refused or failed
+    /// step leaves the marker live, so the store stays fail-closed and the next
+    /// `config rm` finishes it.
+    pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
+        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+            return Ok(PinRemove::Absent);
+        };
+        let lock = lock_for_removal(&dir)?;
+        finish_removal_locked(&dir, &lock, Some(mark.next))
+    }
+
+    /// Finish a removal that died after its marker was written: the fail-closed
+    /// state is retryable rather than permanent.
+    ///
+    /// The marker's own target is used, so a retried `config rm` completes the
+    /// removal it started rather than starting a second one; a state with no
+    /// marker is not this protocol's to repair and is refused unchanged.
+    pub(crate) fn complete_interrupted_removal(&self) -> Result<PinRemove, WriteError> {
+        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+            return Ok(PinRemove::Absent);
+        };
+        let lock = lock_for_removal(&dir)?;
+        finish_removal_locked(&dir, &lock, None)
+    }
+}
+
+/// Open (or create) and exclusively lock the permanent `pins.lock` for a removal.
+fn lock_for_removal(dir: &VerifiedStoreDir) -> Result<OpenedLock, WriteError> {
+    let lock = open_verified_lock_at(
+        &dir.store_fd,
+        OsStr::new(LOCK_FILE),
+        dir.euid,
+        &dir.store_dir.join(LOCK_FILE),
+    )
+    .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+    match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
+        .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+    {
+        FlockWait::Acquired => {}
+        FlockWait::TimedOut => {
+            return Err(WriteError::LockBusy(format!(
+                "timed out after {}s waiting for pins.lock",
+                COMMIT_LOCK_WAIT.as_secs()
+            )));
+        }
+    }
+    dir.verify_anchored(Some(&lock))?;
+    Ok(lock)
+}
+
+/// The destructive half both retry paths share: unlink the manifest if it is still
+/// there, finalize the marker, sweep.
+///
+/// `expected_next` is the target this invocation's own marker named. `None` adopts
+/// whatever marker is live, which is what a retried `config rm` does when the
+/// config is already gone and the only evidence left is the marker.
+fn finish_removal_locked(
+    dir: &VerifiedStoreDir,
+    lock: &OpenedLock,
+    expected_next: Option<LiveGeneration>,
+) -> Result<PinRemove, WriteError> {
+    let Some(LockHeader::Rotating { next, .. }) = dir.read_lock_header()? else {
+        return Err(WriteError::InterruptedRotation);
+    };
+    if expected_next.is_some_and(|expected| expected != next) {
+        // A peer reset (or another removal) rotated the marker on after this
+        // invocation staged it: the target is not this removal's to finalize.
+        return Err(WriteError::InterruptedRotation);
+    }
+    let had_manifest = match rustix::fs::statat(
+        &dir.store_fd,
+        OsStr::new(PINS_FILE),
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
+        Err(error) => {
+            return Err(WriteError::Unreadable(format!(
+                "removing {PINS_FILE} failed ({error})"
+            )));
+        }
+    };
+    if had_manifest {
+        match rustix::fs::unlinkat(&dir.store_fd, OsStr::new(PINS_FILE), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => {}
+            Err(error) => {
+                return Err(WriteError::Unreadable(format!(
+                    "removing {PINS_FILE} failed ({error})"
+                )));
+            }
+        }
+    }
+    crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked)
+        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+    let mut warnings = Vec::new();
+    if let Err(error) = write_lock_header(&lock.file, &LockHeader::Live(next)) {
+        warnings.push(format!(
+            "the source pin store was cleared, but its lock could not be finalized ({error}); rerun `agent-vm config rm` in this project to finish recovery"
+        ));
+    }
+    let cleanup_complete = dir.sweep_all(&mut warnings);
+    Ok(PinRemove::Removed {
+        had_manifest,
+        warnings,
+        cleanup_complete,
+    })
+}
+
+/// What `config rm` observed of the source pin store when it started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PinObservation<'a> {
+    /// A healthy store, observed before the config was unlinked: the marker must
+    /// still describe this observation.
+    Observed(&'a ObservedStore),
+    /// The store's lock header cannot be read: mark and repair without a
+    /// generation fence, because no commit can land across such a header.
+    Fenceless,
+}
+
+/// What [`PinStore::mark_removal`] staged.
+#[derive(Debug)]
+pub(crate) enum PinStart {
+    /// No store directory: nothing was marked, fenced or created.
+    NoStore,
+    /// The marker this removal owns.
+    Marked(PinMark),
+}
+
+/// A staged removal marker, as [`PinStore::finish_removal`] reads it back.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinMark {
+    /// The generation the removal finalizes, and the one a review that observed
+    /// the store cannot cross.
+    pub(crate) next: LiveGeneration,
+    /// Whether approvals (or an undecodable manifest) were there to delete.
+    pub(crate) had_manifest: bool,
+    /// False when this invocation adopted a crashed removal's marker.
+    pub(crate) staged: bool,
+}
+
+/// Whether a source-pin removal is staged in the store behind `store_fd` and
+/// unfinished.
+///
+/// Read-only, lock-free, descriptor-relative and creates nothing: it answers one
+/// question for the config writer, which may not publish a replacement config over
+/// a removal that is half done. A `rotating` record is exactly that state — no
+/// other writer survives leaving one behind, because a returned error unwinds its
+/// own stage. A missing or unreadable lock, or one this build cannot parse, is not
+/// a marker: only the state `config rm` writes refuses a publication.
+pub(crate) fn removal_pending(store_fd: impl std::os::fd::AsFd) -> bool {
+    let Ok(fd) = rustix::fs::openat(
+        store_fd.as_fd(),
+        OsStr::new(LOCK_FILE),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let file = std::fs::File::from(fd);
+    matches!(
+        read_header_bytes(&file),
+        Ok(Some(LockHeader::Rotating { .. }))
+    )
+}
+
+/// What [`PinStore::remove`] did.
+#[derive(Debug)]
+pub(crate) enum PinRemove {
+    /// No store directory: nothing was removed or fenced.
+    Absent,
+    /// The generation was advanced; `had_manifest` says whether approvals or
+    /// snapshots were deleted.
+    Removed {
+        had_manifest: bool,
+        warnings: Vec<String>,
+        cleanup_complete: bool,
+    },
+}
+
 enum ManifestState {
     Current(Current),
     Damaged,
@@ -1330,6 +1677,25 @@ impl Drop for StagedRotation<'_> {
 /// (first use, or a recreation after the manifest was moved aside). Every other
 /// presence or identity difference means the store being written is not the one
 /// that was reviewed.
+/// Whether the generation an observation saw no longer describes a manifest-less
+/// store.
+///
+/// A removal keeps `pins.lock`'s inode, so the lock identity cannot see that a
+/// review predates it: the header generation can. With no manifest, that
+/// generation is the only state the review observed, and any generation it did
+/// not observe refuses the batch (or the removal). A legitimate move-aside
+/// recreation (same live generation) and a first-use reservation at epoch 1 still
+/// pass.
+fn observed_generation_is_stale(expected: &ObservedStore, live: Option<LiveGeneration>) -> bool {
+    match expected.state {
+        ObservedStoreState::Existing { generation, .. } => Some(generation) != live,
+        ObservedStoreState::Absent {
+            lock: Some(observation),
+        } => observation.header.generation() != live,
+        ObservedStoreState::Absent { lock: None } => live.is_some_and(|live| live.reset_epoch != 1),
+    }
+}
+
 fn observed_lock_matches(state: ObservedStoreState, acquired: Option<FileIdentity>) -> bool {
     let observed = match state {
         ObservedStoreState::Existing { lock_id, .. } => lock_id,
@@ -1378,8 +1744,17 @@ fn compatible_generation(
                 }
             }
             LockHeader::Rotating { prev, next } => {
-                if current == next || prev == Some(current) {
+                if current == next {
+                    // The manifest was published at the rotation's target: the
+                    // commit point passed and only the header's finalization did
+                    // not. The approvals are the committed ones.
                     Ok(current)
+                } else if prev == Some(current) {
+                    // Staged, not committed: the manifest still names the
+                    // generation the rotation is replacing. This is not a
+                    // readable store with a stale header; it is a change that
+                    // was announced and never finished, so it fails closed.
+                    Err(Problem::Damaged(Damage::InterruptedRotation))
                 } else {
                     Err(Problem::Damaged(Damage::GenerationMismatch))
                 }

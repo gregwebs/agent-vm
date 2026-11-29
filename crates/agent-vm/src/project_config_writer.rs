@@ -228,6 +228,157 @@ impl ProjectConfigStore {
         })
     }
 
+    /// Capture the raw state a removal is compared against. A read, like
+    /// [`Self::snapshot`], and unlike it the bytes need not be UTF-8: `rm` removes
+    /// a config the editor could not open.
+    pub(crate) fn snapshot_raw(&self) -> Result<ConfigSnapshotRaw> {
+        let seams = Seams::default();
+        let walk = self.walk(WalkMode::Open, DIR_MODE, &seams)?;
+        let Some(store) = walk.store() else {
+            return Ok(ConfigSnapshotRaw {
+                route: RouteIdentity {
+                    levels: walk.levels.iter().map(DirLevel::identity).collect(),
+                    lock: None,
+                },
+                file: ConfigFileStateRaw::Absent,
+            });
+        };
+        let lock = self.open_lock(store, false)?;
+        Ok(ConfigSnapshotRaw {
+            route: RouteIdentity {
+                levels: walk.levels.iter().map(DirLevel::identity).collect(),
+                lock: lock.as_ref().map(|lock| lock.identity),
+            },
+            file: self.read_config_raw(store, &seams, false)?,
+        })
+    }
+
+    /// Remove `config.toml` when it is still the file `snapshot` measured.
+    ///
+    /// `before_unlink` runs under `config.lock`, **before** the unlink, and it is
+    /// where `config rm` writes the pin store's removal marker: the announcement
+    /// precedes the destruction, so a crash between them leaves approvals that are
+    /// already unreadable rather than approvals that outlive their config (ADR-0078
+    /// decision 7, #739 C1). `after_unlink` runs under the same lock, after the
+    /// unlink, and finishes what the marker announced. Neither may be skipped: a
+    /// peer cannot publish a replacement config and approve it between the unlink
+    /// and the pin reset, so `rm` can never erase approvals for a config it did not
+    /// remove. An absent store is [`ConfigRemove::Absent`] and nothing is created;
+    /// an absent file is nothing to remove, so neither callback runs.
+    pub(crate) fn remove(
+        &self,
+        snapshot: &ConfigSnapshotRaw,
+        before_unlink: impl FnOnce() -> Result<()>,
+        after_unlink: impl FnOnce() -> Result<()>,
+    ) -> Result<ConfigRemove> {
+        self.remove_with(snapshot, &Seams::default(), before_unlink, after_unlink)
+    }
+
+    fn remove_with(
+        &self,
+        snapshot: &ConfigSnapshotRaw,
+        seams: &Seams<'_>,
+        before_unlink: impl FnOnce() -> Result<()>,
+        after_unlink: impl FnOnce() -> Result<()>,
+    ) -> Result<ConfigRemove> {
+        let config = self.config_path();
+        let euid = current_euid();
+        // Open only: a snapshot of an absent store stays absent, and `rm` never
+        // creates the directory or its first lock.
+        let walk = self.walk(WalkMode::Open, DIR_MODE, seams)?;
+        if !snapshot.route.still_describes(&walk) {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
+        }
+        let Some(store) = walk.store() else {
+            return Ok(match snapshot.file {
+                ConfigFileStateRaw::Absent => ConfigRemove::Absent,
+                ConfigFileStateRaw::Present { .. } => ConfigRemove::Refused(ConfigConflict::Stale),
+            });
+        };
+        let live = self.read_config_raw(store, seams, false)?;
+        if matches!(
+            (&snapshot.file, &live),
+            (ConfigFileStateRaw::Absent, ConfigFileStateRaw::Absent)
+        ) {
+            return Ok(ConfigRemove::Absent);
+        }
+        if !snapshot_matches_raw(&snapshot.file, &live) {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Stale));
+        }
+        // The snapshot's lock is the inode this removal must be serialized on. A
+        // store with a file but no lock yet is the one bootstrap the save rule
+        // allows, and removal inherits it.
+        let lock = match snapshot.route.lock {
+            Some(_) => self.open_lock(store, false)?,
+            None => self.open_lock(store, true)?,
+        };
+        let Some(lock) = lock else {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
+        };
+        if snapshot
+            .route
+            .lock
+            .is_some_and(|observed| observed != lock.identity)
+        {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
+        }
+        let steps = route_steps(&self.project_id)?;
+        let locked = LockedRoute {
+            levels: walk.levels.iter().map(DirLevel::identity).collect(),
+            lock: lock.identity,
+        };
+        if verify_anchored(&walk, &steps, &locked, euid).is_err() {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
+        }
+        match flock_exclusive_within(&lock.file, LOCK_WAIT, |_| {}).map_err(|error| {
+            error.context(format!(
+                "config: {}: locking {CONFIG_LOCK_FILE} failed",
+                quoted_path(config)
+            ))
+        })? {
+            FlockWait::Acquired => {}
+            FlockWait::TimedOut => {
+                return Err(anyhow!(
+                    "config: {}: timed out after {LOCK_WAIT:?} waiting for another agent-vm config writer; nothing was removed",
+                    quoted_path(config),
+                ));
+            }
+        }
+        if verify_anchored(&walk, &steps, &locked, euid).is_err() {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
+        }
+        if let Some(checkpoint) = seams.after_lock_before_read {
+            checkpoint();
+        }
+        // Compare and unlink: the under-lock read and the fence, exactly as save
+        // does for a rename.
+        let live = self.read_config_raw(store, seams, false)?;
+        if !snapshot_matches_raw(&snapshot.file, &live) {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Stale));
+        }
+        let parent = match verify_anchored(&walk, &steps, &locked, euid) {
+            Ok(parent) => parent,
+            Err(conflict) => return Ok(ConfigRemove::Refused(conflict)),
+        };
+        if !final_name_matches_raw(parent, store, &live, config)? {
+            return Ok(ConfigRemove::Refused(ConfigConflict::Stale));
+        }
+        before_unlink()?;
+        rustix::fs::unlinkat(&store.fd, OsStr::new(CONFIG_FILE), AtFlags::empty()).map_err(
+            |error| {
+                anyhow!(
+                    "config: {}: removing {CONFIG_FILE} failed ({error}); nothing was removed",
+                    quoted_path(config),
+                )
+            },
+        )?;
+        crate::config_gate::checkpoint(crate::config_gate::Stage::ConfigUnlinked)?;
+        // Still under `config.lock` on purpose: the pin reset is one protocol with
+        // this unlink, so no replacement config can be published in between.
+        after_unlink()?;
+        Ok(ConfigRemove::Removed)
+    }
+
     /// Publish `new_bytes` for the store `snapshot` observed.
     ///
     /// This is the verified publish transition, and therefore the one walk that may
@@ -353,6 +504,15 @@ impl ProjectConfigStore {
         if stale {
             return Ok(ConfigSave::Refused(ConfigConflict::Stale));
         }
+        // A removal marker makes the pin store fail closed, and `rm` may have died
+        // leaving one. Publishing a replacement config over it would be a config
+        // whose approvals can never be recorded until someone finishes the removal,
+        // so the publication is refused and the operator is told what to run. `rm`
+        // itself never reaches here: the marker only exists after it holds
+        // `config.lock`.
+        if crate::config_pins::store::removal_pending(&store.fd) {
+            return Ok(ConfigSave::Refused(ConfigConflict::RemovalPending));
+        }
         if let ConfigFileState::Present { bytes, .. } = &live
             && bytes.as_bytes() == new_bytes
         {
@@ -471,6 +631,34 @@ impl ProjectConfigStore {
     /// descriptor had when it was opened **and** the size it has now.
     fn read_config(&self, store: &DirLevel, seams: &Seams<'_>) -> Result<ConfigFileState> {
         let config = self.config_path();
+        let raw = self.read_config_raw(store, seams, true)?;
+        Ok(match raw {
+            ConfigFileStateRaw::Absent => ConfigFileState::Absent,
+            ConfigFileStateRaw::Present { identity, bytes } => {
+                let bytes = String::from_utf8(bytes).map_err(|_| {
+                    anyhow!(
+                        "config: {}: the project config is not valid UTF-8; nothing was written",
+                        quoted_path(config),
+                    )
+                })?;
+                ConfigFileState::Present { identity, bytes }
+            }
+        })
+    }
+
+    /// The same measured read, returning raw bytes.
+    ///
+    /// `remove` compares the bytes it will unlink with the snapshot's, and a
+    /// removal must work on a file the editor could not open: a non-UTF-8 config
+    /// is still removable. `require_writable` keeps `save`'s refusal of a file a
+    /// rename would replace; unlinking does not need the file's own write bit.
+    fn read_config_raw(
+        &self,
+        store: &DirLevel,
+        seams: &Seams<'_>,
+        require_writable: bool,
+    ) -> Result<ConfigFileStateRaw> {
+        let config = self.config_path();
         let opened = match open_regular_no_follow_at_classified_checkpointed(
             &store.fd,
             OsStr::new(CONFIG_FILE),
@@ -491,7 +679,7 @@ impl ProjectConfigStore {
                     quoted_path(config),
                 ));
             }
-            OpenNoFollowOutcome::NotFound => return Ok(ConfigFileState::Absent),
+            OpenNoFollowOutcome::NotFound => return Ok(ConfigFileStateRaw::Absent),
         };
         let facts = opened.facts();
         crate::config_authority::verify_project_file_at(
@@ -499,7 +687,7 @@ impl ProjectConfigStore {
             &FinalComponent::Regular(facts),
         )
         .map_err(|refusal| crate::config::project_tier_error(config, &refusal))?;
-        if crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {
+        if require_writable && crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {
             // A rename into the directory would succeed over it, which is exactly
             // why this is refused: the user's own bytes stay where they are.
             return Err(anyhow!(
@@ -534,13 +722,7 @@ impl ProjectConfigStore {
                 quoted_path(config),
             ));
         }
-        let bytes = String::from_utf8(bytes).map_err(|_| {
-            anyhow!(
-                "config: {}: the project config is not valid UTF-8; nothing was written",
-                quoted_path(config),
-            )
-        })?;
-        Ok(ConfigFileState::Present { identity, bytes })
+        Ok(ConfigFileStateRaw::Present { identity, bytes })
     }
 
     /// The one descriptor walk, serving the read-only probe and the
@@ -647,6 +829,27 @@ impl ConfigSnapshot {
     }
 }
 
+/// A raw observation of `config.toml`, for [`ProjectConfigStore::remove`].
+///
+/// Separate from [`ConfigSnapshot`] because removal compares bytes, not text, and
+/// a non-UTF-8 file is still removable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigSnapshotRaw {
+    route: RouteIdentity,
+    file: ConfigFileStateRaw,
+}
+
+/// What a removal did to `config.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigRemove {
+    /// The file was unlinked.
+    Removed,
+    /// There was no file to remove; nothing was created.
+    Absent,
+    /// Nothing was removed, and the base is no longer live.
+    Refused(ConfigConflict),
+}
+
 /// What a save did to `config.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigSave {
@@ -674,6 +877,10 @@ pub(crate) enum ConfigConflict {
     /// the snapshot measured, or an admitted directory left the authority the walk
     /// requires.
     Displaced,
+    /// A `config rm` died after staging this project's source-pin removal: its
+    /// marker is live, so every approval in the store is unreadable and a
+    /// replacement config would have no approvals to record against it.
+    RemovalPending,
 }
 
 impl ConfigConflict {
@@ -685,6 +892,9 @@ impl ConfigConflict {
             }
             Self::Displaced => {
                 "the project config store or its config.lock changed after it was read, so nothing was written"
+            }
+            Self::RemovalPending => {
+                "a source pin removal is pending in this project, so nothing was written; run `agent-vm config rm` to finish it, which also deletes this project's config file"
             }
         }
     }
@@ -755,6 +965,16 @@ impl ConfigFileState {
             Self::Present { bytes, .. } => Some(bytes),
         }
     }
+}
+
+/// [`ConfigFileState`] with undecoded bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfigFileStateRaw {
+    Absent,
+    Present {
+        identity: FileIdentity,
+        bytes: Vec<u8>,
+    },
 }
 
 /// Whether a walk may create the directories it finds missing.
@@ -1347,10 +1567,58 @@ fn final_name_matches(
         Ok(entry) => Ok(match live {
             ConfigFileState::Absent => false,
             ConfigFileState::Present { identity, bytes } => {
-                destination_within_boundary(parent, &entry, *identity, bytes.len())
+                destination_within_boundary(parent, &entry, *identity, bytes.len(), true)
             }
         }),
         Err(Errno::NOENT) => Ok(matches!(live, ConfigFileState::Absent)),
+        Err(error) => Err(anyhow!(error)).with_context(|| {
+            format!(
+                "config: {}: stating {CONFIG_FILE} failed",
+                quoted_path(config)
+            )
+        }),
+    }
+}
+
+/// Whether a removal's raw snapshot still names exactly the live file.
+///
+/// The same comparison `save` makes: identity *and* bytes, in both directions
+/// (absent→present and present→absent are stale). Split into one function because
+/// the removal makes it twice — before the lock and again under it.
+fn snapshot_matches_raw(snapshot: &ConfigFileStateRaw, live: &ConfigFileStateRaw) -> bool {
+    matches!(
+        (snapshot, live),
+        (
+            ConfigFileStateRaw::Present { identity, bytes },
+            ConfigFileStateRaw::Present {
+                identity: live_identity,
+                bytes: live_bytes,
+            },
+        ) if identity == live_identity && bytes == live_bytes
+    )
+}
+
+/// [`final_name_matches`] for a removal: the same boundary, but a read-only file
+/// is still the file the snapshot measured. Unlinking does not need the file's
+/// own write bit, only the directory's.
+fn final_name_matches_raw(
+    parent: DirFacts,
+    store: &DirLevel,
+    live: &ConfigFileStateRaw,
+    config: &Path,
+) -> Result<bool> {
+    match rustix::fs::statat(
+        &store.fd,
+        OsStr::new(CONFIG_FILE),
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(entry) => Ok(match live {
+            ConfigFileStateRaw::Absent => false,
+            ConfigFileStateRaw::Present { identity, bytes } => {
+                destination_within_boundary(parent, &entry, *identity, bytes.len(), false)
+            }
+        }),
+        Err(Errno::NOENT) => Ok(matches!(live, ConfigFileStateRaw::Absent)),
         Err(error) => Err(anyhow!(error)).with_context(|| {
             format!(
                 "config: {}: stating {CONFIG_FILE} failed",
@@ -1372,6 +1640,7 @@ fn destination_within_boundary(
     entry: &rustix::fs::Stat,
     identity: FileIdentity,
     len: usize,
+    require_writable: bool,
 ) -> bool {
     if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
         return false;
@@ -1384,7 +1653,7 @@ fn destination_within_boundary(
     }
     facts.identity() == identity
         && facts.size == len as u64
-        && crate::config_authority::raw_mode_u32(facts.mode) & 0o200 != 0
+        && (!require_writable || crate::config_authority::raw_mode_u32(facts.mode) & 0o200 != 0)
 }
 
 /// The [`HostFileFacts`] of a `statat` result, so the shared authority kernel can
@@ -2342,6 +2611,187 @@ mod tests {
             "a replacement is a rename of a new inode, never an in-place rewrite"
         );
         assert!(no_temporaries(&fixture.store_dir()));
+    }
+
+    // ---- #739 `config rm`: compare-and-unlink, never a create ----
+
+    #[test]
+    fn removal_of_an_absent_store_creates_nothing() {
+        let f = Fixture::new();
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        assert!(matches!(
+            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            ConfigRemove::Absent
+        ));
+        assert!(!f.store_dir().exists(), "rm created the project store");
+        assert!(!f.config().exists());
+    }
+
+    #[test]
+    fn removal_refuses_a_stale_snapshot_and_deletes_nothing() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        std::fs::write(f.config(), NEW).unwrap();
+        assert!(matches!(
+            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            ConfigRemove::Refused(ConfigConflict::Stale)
+        ));
+        assert_eq!(std::fs::read_to_string(f.config()).unwrap(), NEW);
+    }
+
+    #[test]
+    fn removal_keeps_the_directory_and_both_locks() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        // The pin store's permanent lock lives beside the config in production.
+        let pins_lock = f.store_dir().join(crate::config_pins::LOCK_FILE);
+        std::fs::write(&pins_lock, b"").unwrap();
+        let config_lock = f.lock();
+        let config_lock_id = identity_of(&config_lock);
+        let dir_id = identity_of(&f.store_dir());
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        assert!(matches!(
+            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            ConfigRemove::Removed
+        ));
+        assert!(!f.config().exists());
+        assert_eq!(identity_of(&f.store_dir()), dir_id);
+        assert_eq!(identity_of(&config_lock), config_lock_id);
+        assert!(pins_lock.exists());
+    }
+
+    #[test]
+    fn removal_accepts_non_utf8_bytes() {
+        let f = Fixture::new();
+        f.with_store_only();
+        std::fs::write(f.config(), b"image = \"\xff\xfe\"\n").unwrap();
+        std::fs::set_permissions(f.config(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let store = f.store();
+        // The editor's read refuses these bytes; `rm` is the way out.
+        assert!(store.snapshot().is_err());
+        let snapshot = store.snapshot_raw().unwrap();
+        assert!(matches!(
+            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            ConfigRemove::Removed
+        ));
+        assert!(!f.config().exists());
+    }
+
+    #[test]
+    fn removal_refuses_a_symlinked_config() {
+        let f = Fixture::new();
+        f.with_store_only();
+        let target = f.root_path().join("elsewhere.toml");
+        std::fs::write(&target, OLD).unwrap();
+        std::os::unix::fs::symlink(&target, f.config()).unwrap();
+        let error = f.store().snapshot_raw().unwrap_err();
+        assert!(format!("{error:#}").contains("symbolic link"), "{error:#}");
+        assert!(f.config().exists(), "the link was not touched");
+    }
+
+    /// The removal protocol's lock edge (ADR-0078 decision 7): both callbacks run
+    /// while `config.lock` is held, so a peer cannot publish a replacement config
+    /// (and approve it) between the marker, the unlink and the pin reset.
+    #[test]
+    fn a_replacement_cannot_publish_between_the_unlink_and_the_pin_reset() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let peer = f.store();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut peer_thread = None;
+        let outcome = store
+            .remove(
+                &snapshot,
+                || Ok(()),
+                || {
+                    // Started after the unlink, so this observation sees an absent
+                    // config — exactly a replacement writer's own snapshot.
+                    peer_thread = Some(std::thread::spawn(move || {
+                        let replacement = peer.snapshot().unwrap();
+                        started_tx.send(()).unwrap();
+                        let result = peer.save(&replacement, b"image = \"example.com/peer:7\"\n");
+                        let _ = done_tx.send(());
+                        result
+                    }));
+                    started_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the peer started");
+                    assert!(
+                        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                        "a replacement was published while the removal held config.lock"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, ConfigRemove::Removed));
+        let save = peer_thread
+            .expect("the callback spawned the peer")
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            save,
+            ConfigSave::Created,
+            "the peer published after the removal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.config()).unwrap(),
+            "image = \"example.com/peer:7\"\n"
+        );
+    }
+
+    /// A `config rm` that died after its marker leaves the pin store fail-closed.
+    /// Publishing a replacement config over it would create a config whose
+    /// approvals can never be recorded, so the publication is refused and the
+    /// reason names the command that finishes the removal.
+    #[test]
+    fn a_publication_over_a_live_removal_marker_is_refused() {
+        use crate::config_pins::store::{LockHeader, encode_lock_header};
+        use crate::config_pins::{LiveGeneration, StoreId};
+
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let pins_lock = f.store_dir().join(crate::config_pins::LOCK_FILE);
+        let next = LiveGeneration {
+            store_id: StoreId::parse_hex("44444444444444444444444444444444").unwrap(),
+            reset_epoch: 2,
+        };
+        std::fs::write(
+            &pins_lock,
+            encode_lock_header(&LockHeader::Rotating { prev: None, next }),
+        )
+        .unwrap();
+        let store = f.store();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            store.save(&snapshot, NEW.as_bytes()).unwrap(),
+            ConfigSave::Refused(ConfigConflict::RemovalPending)
+        );
+        assert_eq!(
+            std::fs::read(f.config()).unwrap(),
+            OLD.as_bytes(),
+            "the refused publication wrote nothing"
+        );
+        assert!(
+            ConfigConflict::RemovalPending
+                .reason()
+                .contains("agent-vm config rm"),
+            "the refusal names the command that finishes the removal"
+        );
+        assert!(
+            ConfigConflict::RemovalPending
+                .reason()
+                .contains("deletes this project's config file"),
+            "the refusal states what finishing the removal costs: the config it just refused"
+        );
     }
 
     #[test]

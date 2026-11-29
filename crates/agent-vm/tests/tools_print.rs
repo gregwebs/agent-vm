@@ -199,7 +199,7 @@ fn command_rows(help: &str) -> Vec<(String, String)> {
 /// The catalog verbs `-h` offers, in order: the `Commands:` rows minus the fixed
 /// built-ins, which no config file can add or remove.
 fn catalog_verbs(help: &str) -> Vec<String> {
-    const BUILTINS: [&str; 10] = [
+    const BUILTINS: [&str; 11] = [
         "setup",
         "msb",
         "clipboard",
@@ -208,6 +208,7 @@ fn catalog_verbs(help: &str) -> Vec<String> {
         "image",
         "tools",
         "access",
+        "config",
         "run",
         "help",
     ];

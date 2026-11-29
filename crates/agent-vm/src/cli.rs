@@ -252,6 +252,9 @@ pub(crate) enum Cmd {
     /// Show what the project's sandboxes refused, live and after they ended.
     Access(crate::access_cmd::Args),
 
+    /// Inspect or remove this project's configuration.
+    Config(crate::config_cmd::Args),
+
     /// Internal: invoked by msb's interceptor hook for matched OAuth
     /// and scoped GitHub requests. Reads stdin and writes the protocol
     /// response on stdout. Not meant for direct use.
@@ -376,6 +379,7 @@ pub(crate) const BUILTIN_SUBCOMMANDS: &[&str] = &[
     "image",
     "tools",
     "access",
+    "config",
     "_intercept-hook",
     "_notify-click",
     // The direct runner (issue #398) is a fixed launch route, so it is a
@@ -920,13 +924,6 @@ pub(crate) enum LaunchRoute {
     Verb,
 }
 
-/// The verb `#739` will add subcommands to. Until they exist, a `config …` argv
-/// is not eligible to start an interactive pin approval (B3): following the
-/// advice the non-interactive refusal prints must not be able to trigger the
-/// launch prompt. The name bars *prompting* only — a ready catalog's tool that
-/// is genuinely called `config` still launches as the tool it is.
-const CONFIG_ROUTE_VERB: &str = "config";
-
 /// Which verbs a broken catalog may still gain from the pending approvals.
 ///
 /// A broken catalog registers no tool subcommands and absorbs every syntactically
@@ -950,12 +947,12 @@ pub(crate) enum VerbCandidates<'a> {
 /// and which.
 ///
 /// `None` for every other route: help and version, bare `agent-vm`, every clap
-/// usage error, every built-in (including `_notify-click`), `config …` until
-/// #739, a tool verb the pending approvals cannot make dispatchable, non-UTF-8
-/// external tool arguments, and any launch-option or ceiling error. The question
-/// is asked of the command a *broken* catalog produces, because an unapproved
-/// load is exactly that: the tool list is what the approval would reveal, so no
-/// post-approval catalog may be assumed here.
+/// usage error, every built-in (including `_notify-click` and `config …`), a tool
+/// verb the pending approvals cannot make dispatchable, non-UTF-8 external tool
+/// arguments, and any launch-option or ceiling error. The question is asked of
+/// the command a *broken* catalog produces, because an unapproved load is exactly
+/// that: the tool list is what the approval would reveal, so no post-approval
+/// catalog may be assumed here.
 ///
 /// Deliberately the lossy token scanner ([`launch_route_hint`]) is not used: it
 /// classifies errors, and this decides whether state may be written.
@@ -982,7 +979,6 @@ pub(crate) fn preflight_unapproved_route(
             validate_direct_launch(&parsed.argv, sub, &parsed.matches).ok()?;
             Some(LaunchRoute::Direct)
         }
-        CONFIG_ROUTE_VERB => None,
         // `BUILTIN_SUBCOMMANDS` is the classifier the dispatch itself uses
         // (clap matched one of those subcommands), so a new built-in cannot be
         // forgotten here.
@@ -1033,6 +1029,7 @@ fn reconcile_image_args(sub: &clap::ArgMatches, cmd: &mut Cmd) {
         | Cmd::Secret(_)
         | Cmd::Tools(_)
         | Cmd::Access(_)
+        | Cmd::Config(_)
         | Cmd::InterceptHook(_)
         | Cmd::NotifyClick(_) => {}
     }
@@ -1763,6 +1760,7 @@ fn validate_builtin_args(command: &clap::Command, cmd: &Cmd) -> Result<()> {
         | Cmd::Secret(_)
         | Cmd::Tools(_)
         | Cmd::Access(_)
+        | Cmd::Config(_)
         | Cmd::InterceptHook(_)
         | Cmd::NotifyClick(_) => Ok(()),
     };
@@ -3907,6 +3905,7 @@ mod tests {
                 "image",
                 "tools",
                 "access",
+                "config",
                 "_intercept-hook",
                 "_notify-click",
                 "run",
@@ -5824,6 +5823,28 @@ mod tests {
         (route, payload)
     }
 
+    /// `config` is a registered built-in, so a broken or pending catalog still
+    /// parses it: the verb exists precisely to recover a project whose config
+    /// cannot load (#739). Launch options are still refused in front of it.
+    #[test]
+    fn config_dispatches_on_a_broken_and_a_pending_catalog() {
+        let _env = clear_launch_env();
+        for error in [pending_config_error(), anyhow!("config: broken")] {
+            match parse_from(argv_of(&["agent-vm", "config", "show"]), Err(error)).unwrap() {
+                Dispatch::Builtin {
+                    cmd: Cmd::Config(_),
+                    ..
+                } => {}
+                _ => panic!("`config show` must dispatch on a broken catalog"),
+            }
+        }
+        let usage = usage_error(parse_from(
+            argv_of(&["agent-vm", "--mount", "/a:/b", "config", "show"]),
+            Err(pending_config_error()),
+        ));
+        assert_eq!(usage.exit_code(), 2);
+    }
+
     #[test]
     fn the_route_preflight_accepts_only_launches() {
         let _env = clear_launch_env();
@@ -5866,9 +5887,9 @@ mod tests {
             );
         }
 
-        // Everything that is not a launch: the `_notify-click` built-in is in
-        // the classifier the dispatch itself uses, `config …` is B3's exclusion
-        // until #739 lands, and every help/version/usage outcome refuses.
+        // Everything that is not a launch: the `_notify-click` and `config`
+        // built-ins are in the classifier the dispatch itself uses, and every
+        // help/version/usage outcome refuses.
         for tokens in [
             vec!["agent-vm", "-tV", "shell"],
             vec!["agent-vm", "-th", "shell"],
@@ -5903,12 +5924,20 @@ mod tests {
             vec!["agent-vm", "clipboard"],
             vec!["agent-vm", "_intercept-hook"],
             vec!["agent-vm", "_notify-click"],
-            // B3: following the refusal's printed advice must not be able to
-            // start an approval.
+            // Built-ins that manage approval state themselves (#739): following
+            // the refusal's printed advice must not be able to start an
+            // approval, and not even a well-formed `--expect` makes it a launch.
             vec!["agent-vm", "config"],
-            vec!["agent-vm", "config", "diff"],
-            vec!["agent-vm", "config", "approve", "--expect", "a=sha256:0"],
-            vec!["agent-vm", "--root", "config", "diff"],
+            vec!["agent-vm", "config", "show"],
+            vec!["agent-vm", "config", "rm"],
+            vec![
+                "agent-vm",
+                "config",
+                "approve",
+                "--expect",
+                "repo=sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ],
+            vec!["agent-vm", "--root", "config", "show"],
         ] {
             assert_eq!(
                 route_and_payload(&tokens).0,
@@ -6068,26 +6097,23 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_tool_named_config_still_launches() {
+    fn a_tool_named_config_is_refused_as_reserved() {
         let _env = clear_launch_env();
-        // `config` is not a built-in, so a ready catalog's tool by that name is
-        // still its own verb. Only *prompt eligibility* excludes the spelling,
-        // so following the refusal's advice cannot start an approval (B3).
-        let body = "[[tools]]\nname = \"config\"\ncommand = \"c\"\n";
-        let (args, tool_args) = launch_of(
-            parse_from(
-                argv_of(&["agent-vm", "config", "diff"]),
-                Ok(report_from(body)),
-            )
-            .unwrap(),
-        );
-        assert_eq!(tool_args, ["diff"]);
-        assert!(!args.root);
-        assert_eq!(
-            route_and_payload(&["agent-vm", "config", "diff"]).0,
-            None,
-            "the same argv is never a route that may prompt"
-        );
+        // Before #739's reservation, #750 measured that a tool named `config`
+        // still launched. Reserving the name is a spec change, so the refusal
+        // must say which built-in took the route and how to rename the tool.
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("config.toml");
+        std::fs::write(&project, "[[tools]]\nname = \"config\"\ncommand = \"c\"\n").unwrap();
+        let error = crate::config::load(&ConfigPaths::for_test(
+            Some(dir.path().join("no-user-config.toml")),
+            project,
+        ))
+        .expect_err("a tool named config is reserved");
+        let text = format!("{error:#}");
+        assert!(text.contains("name `config` is reserved"), "{text}");
+        assert!(text.contains("agent-vm config"), "{text}");
+        assert!(text.contains("Rename this tool"), "{text}");
     }
 
     #[test]

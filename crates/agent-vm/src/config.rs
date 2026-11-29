@@ -211,6 +211,9 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     // `access` (ADR-0064) is the one verb that answers what a sandbox refused, so
     // a tool by that name could not be reached.
     "access",
+    // `config` (#739) manages this project's configuration — including removing
+    // it — so a tool by that name could not be reached.
+    "config",
     "_intercept-hook",
     // `_notify-click` is spawned by the macOS notification helper, so a tool by
     // that name could never be reached either.
@@ -336,6 +339,16 @@ impl ConfigPaths {
     }
 }
 
+/// The project config's disambiguation choices as the qualified spellings it
+/// wrote, in file order (#739 `config show`). Reporting only: nothing reads this
+/// for authority, and the load resolves the same choices through `set_scopes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectChoices {
+    pub(crate) use_tools: Vec<String>,
+    pub(crate) use_mounts: Vec<String>,
+    pub(crate) use_egress: Vec<String>,
+}
+
 /// The resolved catalog plus the facts `doctor` renders. Construction is
 /// private to this module.
 #[derive(Debug)]
@@ -353,6 +366,9 @@ pub(crate) struct ConfigReport {
     conflicts: Vec<ConfigConflict>,
     /// What the project config sourced (ADR-0074), in declaration order.
     sources: SourcesReport,
+    /// The project config's `use_tools`/`use_mounts`/`use_egress` choices, in file
+    /// order, captured before the load resolves them (#739 `config show`).
+    project_choices: ProjectChoices,
     /// The load's **one** leaf-visit counter, from `read_project_tier` through
     /// every source read and into the single catalog build (#735, D6).
     mount_work: config_mounts::MountExpansionWork,
@@ -377,6 +393,11 @@ impl ConfigReport {
     /// decide whether the legacy in-repo notice still applies (ADR-0074).
     pub(crate) fn sources(&self) -> &SourcesReport {
         &self.sources
+    }
+
+    /// The project config's `use_*` choices as authored (#739 `config show`).
+    pub(crate) fn project_choices(&self) -> &ProjectChoices {
+        &self.project_choices
     }
 
     /// Every `trust = true` source this load read, so the ADR-0038 guest-write
@@ -2016,6 +2037,40 @@ pub(crate) fn load_with_content_approval(
         )?,
         None => ProjectRead::unavailable(),
     };
+    // Captured before the load resolves (and consumes) the choices: `show` must
+    // report the file's own spellings, not a re-derived form.
+    let project_choices = ProjectChoices {
+        use_tools: project_contents
+            .use_tools
+            .as_ref()
+            .map(|choices| {
+                choices
+                    .iter()
+                    .map(|(alias, name)| format!("{}:{}", alias.as_str(), name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        use_mounts: project_contents
+            .use_mounts
+            .as_ref()
+            .map(|choices| {
+                choices
+                    .iter()
+                    .map(|choice| format!("{}:{}", choice.alias.as_str(), choice.name))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        use_egress: project_contents
+            .use_egress
+            .as_ref()
+            .map(|choices| {
+                choices
+                    .iter()
+                    .map(|choice| format!("{}:{}", choice.alias.as_str(), choice.name))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
     let (sources, project_image) = match &paths.project {
         Some(project) => {
             let sources = declared_sources(paths, declared.sources.as_ref(), &project.config)?;
@@ -2488,6 +2543,7 @@ pub(crate) fn load_with_content_approval(
             sourcing: sources.sourcing(),
             entries: reports,
         },
+        project_choices,
         mount_work: work,
         pins,
     })
@@ -2503,13 +2559,21 @@ pub(crate) fn load_with_content_approval(
 pub(crate) enum SourceSelection {
     All,
     Only(std::collections::BTreeSet<crate::config_pins::PinKey>),
+    /// By source name: the spelling `config diff` and `config approve --expect`
+    /// take, so a command line never has to carry an escaped path.
+    Aliases(std::collections::BTreeSet<crate::config_sources::SourceAlias>),
 }
 
 impl SourceSelection {
-    fn includes(&self, key: &crate::config_pins::PinKey) -> bool {
+    fn includes(
+        &self,
+        entry: &crate::config_sources::SourceEntry,
+        key: &crate::config_pins::PinKey,
+    ) -> bool {
         match self {
             Self::All => true,
             Self::Only(keys) => keys.contains(key),
+            Self::Aliases(aliases) => aliases.contains(entry.alias()),
         }
     }
 }
@@ -2531,31 +2595,48 @@ pub(crate) fn inspect_pinned_sources(
     let Some(project) = paths.project.as_ref() else {
         return Ok(crate::config_pins::PinInspection::empty());
     };
-    let mut work = config_mounts::MountExpansionWork::fresh();
-    let ProjectRead {
-        declared, verified, ..
-    } = read_project_tier(
-        project,
-        paths.home.as_deref(),
-        paths.project_root.as_deref(),
-        &mut work,
-    )?;
-    let sources = declared_sources(paths, declared.sources.as_ref(), &project.config)?;
+    // The verified read and decoder the loader uses, stopping **before** the
+    // authority-bearing tier build: an unrelated broken `mounts`, `[network]` or
+    // tool declaration must not stop a review of a valid `[[sources]]` table
+    // (#739 finding 6). Malformed TOML and an invalid source table stay refusals.
+    let Some(document) = read_project_document(project)? else {
+        return Ok(crate::config_pins::PinInspection::empty());
+    };
+    let sources = declared_sources(paths, document.declared.sources.as_ref(), &project.config)?;
     let all_declared_keys = declared_pin_keys(sources.entries(), Some(&project.config))?;
 
-    // Reject an unknown `Only` key before opening any source file: a typo must
+    // Reject an unknown selection before opening any source file: a typo must
     // not look like an approval of something else.
-    if let SourceSelection::Only(keys) = selection {
-        for key in keys {
-            if !all_declared_keys.contains(key) {
-                return Err(anyhow!(
-                    "config: {}: {} is not a declared trust = false source; nothing was inspected",
-                    crate::one_line::quoted_path(&project.config),
-                    crate::one_line::quoted_path(key.as_path()),
-                ));
+    match selection {
+        SourceSelection::Only(keys) => {
+            for key in keys {
+                if !all_declared_keys.contains(key) {
+                    return Err(anyhow!(
+                        "config: {}: {} is not a declared trust = false source; nothing was inspected",
+                        crate::one_line::quoted_path(&project.config),
+                        crate::one_line::quoted_path(key.as_path()),
+                    ));
+                }
             }
         }
+        SourceSelection::Aliases(aliases) => {
+            for alias in aliases {
+                let declared = sources
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.alias() == alias && !entry.is_trusted());
+                if !declared {
+                    return Err(anyhow!(
+                        "config: {}: no trust = false source is named {}; nothing was inspected",
+                        crate::one_line::quoted_path(&project.config),
+                        alias.as_str(),
+                    ));
+                }
+            }
+        }
+        SourceSelection::All => {}
     }
+    let verified = document.verified;
 
     let boundary = if all_declared_keys.is_empty() {
         None
@@ -2566,7 +2647,8 @@ pub(crate) fn inspect_pinned_sources(
     let mut entries: Vec<crate::config_pins::InspectedSource> = Vec::new();
     let mut pending: Vec<crate::config_pins::PendingSource> = Vec::new();
     let mut budget = SourceBytes::fresh();
-    if let Some(verified) = verified.as_ref() {
+    let verified = &verified;
+    {
         for entry in sources.entries().iter().filter(|entry| !entry.is_trusted()) {
             let key = crate::config_pins::PinKey::for_source(entry.path()).map_err(|refusal| {
                 anyhow!(
@@ -2576,7 +2658,7 @@ pub(crate) fn inspect_pinned_sources(
                     refusal.clause()
                 )
             })?;
-            if !selection.includes(&key) {
+            if !selection.includes(entry, &key) {
                 continue;
             }
             let read = read_untrusted_bytes(
@@ -2616,12 +2698,13 @@ pub(crate) fn inspect_pinned_sources(
             }
         }
     }
-    // Read the store once even when nothing is pending, so the report names the
-    // state it inspected. Absent stays absent; no lock is created.
-    policy.load_state()?;
-    let observed = policy
-        .observed()
-        .expect("the inspection read the store state");
+    // Read the store only when there was a pinned source to judge: a damaged
+    // manifest must not block a project that declares none. Absent stays absent;
+    // no lock is created.
+    if !all_declared_keys.is_empty() {
+        policy.load_state()?;
+    }
+    let observed = policy.observed();
     let store_dir = project
         .config
         .parent()
@@ -2670,7 +2753,13 @@ pub(crate) fn approve_all_pinned(paths: &ConfigPaths) {
         retained_keys: inspection.all_declared_keys().iter().cloned().collect(),
     };
     store
-        .update(&inspection.observed(), &batch, 1_000)
+        .update(
+            &inspection
+                .observed()
+                .expect("an approval inspection read the store"),
+            &batch,
+            1_000,
+        )
         .expect("the fixture's approval commits");
 }
 
@@ -3310,21 +3399,54 @@ fn read_project_tier(
     project_root: Option<&Path>,
     work: &mut config_mounts::MountExpansionWork,
 ) -> Result<ProjectRead> {
+    let Some(document) = read_project_document(project)? else {
+        return Ok(ProjectRead::absent(&project.config));
+    };
+    let path = project.config.as_path();
+    let verified = document.verified;
+    let (report, contents) = build_tier(
+        path,
+        document.raw,
+        TierAuthority::Project(verified.authorized()),
+        FileTierKind::Project,
+        home,
+        project_root,
+        work,
+    )?;
+    Ok(ProjectRead {
+        report,
+        contents,
+        declared: document.declared,
+        verified: Some(verified),
+    })
+}
+
+/// The verified, decoded project document: everything the loader and the
+/// inspection share, and nothing the authority-bearing tier build adds.
+///
+/// `None` is a measured absence: no store route and no file. Malformed TOML,
+/// invalid `[[sources]]` shape and unsafe reads stay refusals, because they are
+/// this document's own errors, not the tier build's.
+struct ProjectDocument {
+    raw: RawConfig,
+    declared: ProjectDeclarations,
+    verified: config_authority::VerifiedProject,
+}
+
+fn read_project_document(
+    project: &crate::project_config::ProjectTierPaths,
+) -> Result<Option<ProjectDocument>> {
     // Every store-route outcome is named, including the one that checks nothing
     // (`Unchecked`, reachable only from a hand-built test tier).
     match crate::project_config::check_store_route(project)? {
-        crate::project_config::StoreRoute::Absent => {
-            return Ok(ProjectRead::absent(&project.config));
-        }
+        crate::project_config::StoreRoute::Absent => return Ok(None),
         crate::project_config::StoreRoute::Present
         | crate::project_config::StoreRoute::Unchecked => {}
     }
     let path = project.config.as_path();
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ProjectRead::absent(path));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(safe_io_error("reading metadata for", path, &error)),
     }
 
@@ -3366,21 +3488,11 @@ fn read_project_tier(
         sources: raw.sources.take(),
         image: raw.image.take(),
     };
-    let (report, contents) = build_tier(
-        path,
+    Ok(Some(ProjectDocument {
         raw,
-        TierAuthority::Project(verified.authorized()),
-        FileTierKind::Project,
-        home,
-        project_root,
-        work,
-    )?;
-    Ok(ProjectRead {
-        report,
-        contents,
         declared,
-        verified: Some(verified),
-    })
+        verified,
+    }))
 }
 
 /// Read, verify, decode, and validate a **non-default** `trust = true` source
@@ -5877,6 +5989,10 @@ pub(crate) enum ToolNameRejection {
     Dots,
     Wildcard,
     DirectRun,
+    /// `config` is a built-in now (#739), and a config or inherited name is
+    /// what a user is most likely to already have written, so it gets its own
+    /// migration sentence instead of the generic refusal.
+    Config,
     Reserved,
 }
 
@@ -5901,6 +6017,11 @@ impl ToolNameRejection {
                 "name `run` is reserved: `agent-vm run PROGRAM [ARG...]` runs a guest \
                  program directly. Rename this tool (for example `run-tool`) and launch \
                  it by the new name."
+            }
+            Self::Config => {
+                "name `config` is reserved: `agent-vm config` manages this project's \
+                 configuration (show and rm in this release). Rename this tool (for example \
+                 `config-tool`) and launch it by the new name."
             }
             Self::Reserved => "name is reserved for an agent-vm subcommand; choose another name",
         }
@@ -5944,6 +6065,9 @@ pub(crate) fn tool_name_rejection(raw: &str) -> Option<ToolNameRejection> {
     }
     if raw == crate::launch_target::DIRECT_RUN_VERB {
         return Some(ToolNameRejection::DirectRun);
+    }
+    if raw == "config" {
+        return Some(ToolNameRejection::Config);
     }
     if RESERVED_TOOL_NAMES.contains(&raw) {
         return Some(ToolNameRejection::Reserved);
@@ -16858,6 +16982,100 @@ args = 7
             !error.to_string().contains("not found"),
             "no file was opened: {error}"
         );
+    }
+
+    /// #739 finding 6: inspection shares the verified read and decoder with the
+    /// loader and stops before the authority-bearing tier build, so an unrelated
+    /// broken `[network]` (or `mounts`, or tool declaration) cannot hide a valid
+    /// `[[sources]]` table from a review.
+    #[test]
+    fn inspection_ignores_an_unrelated_semantic_error() {
+        let f = SourcesFixture::new();
+        f.write_repo("team.toml", &one_tool("r"));
+        f.write_project(&format!(
+            "[network]\nallow_egress = [\"set:bad name\"]\n{}",
+            sources_block(&["team ./team.toml"])
+        ));
+        let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::All)
+            .expect("inspection stops before the tier build");
+        assert_eq!(inspection.pending().len(), 1);
+        assert_eq!(inspection.pending()[0].alias.as_str(), "team");
+        // The loader still refuses the same file: inspection skipped the check,
+        // it did not weaken it.
+        let error = format!(
+            "{:#}",
+            f.load_unapproved()
+                .expect_err("the loader refuses the network")
+        );
+        assert!(error.contains("network.allow_egress"), "{error}");
+    }
+
+    /// #739 finding 6: pin state opens only when there is a pinned source to
+    /// judge, so a damaged manifest cannot block a project that declares none.
+    #[test]
+    fn a_damaged_manifest_does_not_block_a_project_with_no_pinned_sources() {
+        let f = SourcesFixture::new();
+        let store = f.project_config().parent().unwrap();
+        fs::create_dir_all(store).unwrap();
+        fs::write(store.join("pins.json"), b"not a manifest").unwrap();
+        // No project config at all: implicit home sourcing, no pinned source.
+        let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::All)
+            .expect("nothing pinned, so no store is opened");
+        assert!(inspection.pending().is_empty());
+        assert!(inspection.observed().is_none());
+        assert!(inspection.digest_inventory().is_empty());
+        f.load()
+            .expect("an implicit home source reads no pin state");
+
+        // The same store with a declared `trust = true` source stays fine.
+        f.write_user("");
+        let trusted = f.write_repo("trusted.toml", &one_tool("t"));
+        f.write_project(&source_table("trusted", &trusted, true, false));
+        let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::All)
+            .expect("a trusted source needs no pin state");
+        assert!(inspection.pending().is_empty());
+        assert!(inspection.observed().is_none());
+    }
+
+    /// Selection by source name: the spelling `config diff`/`--expect` take, with
+    /// a refusal for an alias that is not a declared `trust = false` source.
+    #[test]
+    fn inspection_selects_by_alias_and_refuses_a_trusted_or_unknown_one() {
+        use crate::config_sources::SourceAlias;
+        let f = SourcesFixture::new();
+        let a = f.write_repo("a.toml", &one_tool("a"));
+        let b = f.write_repo("b.toml", &one_tool("b"));
+        f.write_project(&format!(
+            "{}{}",
+            source_table("a", &a, false, false),
+            source_table("b", &b, false, false)
+        ));
+        let alias =
+            |name: &str| std::collections::BTreeSet::from([SourceAlias::parse(name).unwrap()]);
+        let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::Aliases(alias("a")))
+            .expect("alias selection");
+        assert_eq!(inspection.pending().len(), 1);
+        assert_eq!(inspection.pending()[0].alias.as_str(), "a");
+        assert_eq!(
+            inspection.digest_inventory().len(),
+            1,
+            "the inventory names exactly what the selection read"
+        );
+
+        for name in ["home", "missing"] {
+            let error = inspect_pinned_sources(&f.paths(), &SourceSelection::Aliases(alias(name)))
+                .expect_err("not a declared trust = false source");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no trust = false source is named"),
+                "{error}"
+            );
+            assert!(
+                !error.to_string().contains("not found"),
+                "nothing was read: {error}"
+            );
+        }
     }
 
     /// D1: pinned bytes share the 4 MiB source budget with trusted sources.

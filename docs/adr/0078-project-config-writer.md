@@ -9,6 +9,12 @@ Accepted for [#737](https://github.com/gregwebs/agent-vm/issues/737). Release:
 [ADR-0076](0076-sources-tables-trust-and-allow.md) and
 [ADR-0077](0077-pinned-config-sources.md).
 
+**Amended in 0.8.9 by #739 part A.** Decision 7 adds `config rm`'s
+compare-and-unlink, the removal protocol's lock edge, and its announce-then-destroy
+order; the "no source pin or source lock from inside config.lock" sentence in
+Decision 6 and the "'serialising approval through `config.lock`'" rejected
+alternative now have one named exception, `rm`, with its own order.
+
 ## Context
 
 `image set-default --image REF` saves the invoking project's explicit boot-image
@@ -95,16 +101,70 @@ and approval remain separate authorities.
    Its success notice is: `Project boot image reference saved to the project
    config at <path>. Overrides and approvals are unchanged.`
 
+7. **Removal is one protocol with one lock edge (#739).**
+   [`ProjectConfigStore::remove`] compare-and-unlinks `config.toml` exactly as
+   `save` compares and renames: `WalkMode::Open` only, the snapshot's route and
+   lock identities, the under-lock raw-byte and identity comparison, the
+   anchored fence, and a final destination check immediately before
+   `unlinkat`. A read-only file is still removable (unlink needs the directory's
+   write bit, not the file's); non-UTF-8 bytes are removable because the
+   comparison is byte-wise. An absent store is `Absent` and creates no directory
+   or lock.
+
+   While `config.lock` is still held, the pin store's half of the protocol runs in
+   two steps. **Before** the unlink it stages the marker: a `rotating` record whose
+   manifest still names the previous generation, written under `pins.lock`. That
+   state is `InterruptedRotation` to every reader that opens the pin store, so from
+   the marker on no approval in the store can be read, compared or extended —
+   including one a `config approve` had already reviewed, and including one that a
+   reader would have found in the manifest bytes, which are still on disk. A read
+   opens the pin store only when a source is pinned, so the marker is visible to
+   reads while `config.toml` exists; with the config already unlinked, `config
+   show` and `doctor` report a healthy configuration (no project config, nothing
+   pinned) and exit 0, and the retry still completes the marker it finds. `show`
+   does not open the store for its own sake: a damaged manifest must not block a
+   project that declares no pinned source. After the unlink it unlinks `pins.json`
+   through the verified store descriptor, finalizes a new generation, and sweeps
+   every snapshot. `pins.lock` keeps its inode and no directory is removed.
+
+   Announcement precedes destruction because the reverse order is not a revocation:
+   a marker written after the unlink leaves the crash window in which approvals are
+   readable with no config to justify them, and a retried `rm` that finds no config
+   would report `Absent` and exit 0 while the approvals stayed. With the marker
+   first, a crash at any point leaves no usable approval, and the retry finishes the
+   removal: with `config.toml` still present it repeats both steps, and with the
+   config already gone it completes the marker it finds. An absent manifest is
+   marked too, so a first-use review that observed the empty store cannot record
+   approvals after the removal, and an observed store whose generation moved
+   refuses the removal. A corrupt lock header is marked rather than refused —
+   nothing can commit across a header this build cannot read — so `rm` remains the
+   way out of a store whose pins are the reason it is being removed.
+
+   A live marker also refuses a **replacement publication**: `save` reads it before
+   its rename and answers `ConfigConflict::RemovalPending`, naming `agent-vm config
+   rm`. A config published over a half-finished removal could never be approved
+   against, so the peer is told the removal is pending instead of being handed a
+   file that fails closed at its next read.
+
+   The order is therefore `config.lock` → `pins.lock`, and `pins.lock` is never
+   held across an editor or a prompt. This is the one exception Decision 6's
+   "no source lock from inside `config.lock`" sentence allows: without it a peer
+   could publish a replacement config and approve it between the unlink and the
+   pin reset, and `rm` would erase approvals for a config it did not remove.
+
 ## Consequences
 
 - `image set-default --image REF` saves `REF` as root `image` in this project's
   `config.toml`. It does not write `default-image.json`; the retained default is
   a lower-precedence fallback.
-- A typed conflict reports either `the project config changed after it was read,
-  so nothing was written; read it again and repeat` or `the project config store
-  or its config.lock changed after it was read, so nothing was written`. Review
-  the current project config and repeat the command against the intended root
-  `image`; the refused save changed nothing.
+- A typed conflict reports `the project config changed after it was read, so
+  nothing was written; read it again and repeat`, `the project config store or its
+  config.lock changed after it was read, so nothing was written`, or — when a
+  removal marker is live — `a source pin removal is pending in this project, so
+  nothing was written; run `agent-vm config rm` to finish it, which also deletes
+  this project's config file`. Review the current project config and repeat the
+  command against the intended root `image`, or finish the removal; the refused
+  save changed nothing.
 - A resulting file can be valid TOML yet fail the configuration loader for an
   unrelated schema, source, or approval problem. A successful narrow write does
   not claim that the catalog loads.
@@ -128,7 +188,8 @@ and approval remain separate authorities.
   with that digest to roll back. A digest does not bypass OCI authority.
 - The editor UX belongs to #739. This record supplies snapshot and
   compare-and-publish, not an editor, retained temporary buffer, full edited-config
-  validation, `show`, `diff`, `approve`, source review, or in-place `rm`.
+  validation, `show`, `diff` or `approve`. `rm` is Decision 7: it removes
+  `config.toml`, not the store directory or either lock.
 
 ## Rejected alternatives
 
@@ -142,6 +203,9 @@ and approval remain separate authorities.
   coordination identity.
 - **Serialising approval through `config.lock`:** config publication writes no
   approval. A combined protocol would need its own specified lock order.
+  `config rm` is that one specified protocol (Decision 7): config first, then
+  pins, config's lock held across both. Ordinary approval keeps publishing no
+  config and takes no `config.lock`.
 
 ## Accepted limits
 
@@ -164,9 +228,9 @@ and approval remain separate authorities.
 
 ## Follow-on work
 
-#739 inherits the verified writer's snapshot and compare-and-publish seam. Its
-config save and source approval/reset remain separate actions unless its owner
-specifies a joint publication protocol and lock order. #749 owns
+#739 inherits the verified writer's snapshot and compare-and-publish seam. Config
+publication writes no approval and ordinary approval writes no config; `config rm`
+is the only joint protocol, and its order is Decision 7's. #749 owns
 `default_tools`, `use_tools`, and `RawConfig`; the writer preserves those keys
 byte-for-byte and adds neither fields nor a schema registry.
 
