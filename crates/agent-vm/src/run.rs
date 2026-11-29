@@ -9980,12 +9980,23 @@ options ndots:2 timeout:1";
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input)
-            .expect("write the piped input");
+        // The program this launches can exit before reading its input — a
+        // reserved-hook failure is exactly that case — so a closed pipe here is
+        // the outcome, not a fault: these rows assert the launch's verdict, not
+        // that a program which refuses to start consumed its stdin. Every other
+        // write error still fails.
+        // The program this launches can exit before reading its input — a
+        // reserved-hook failure is exactly that case — so a closed pipe here is
+        // the outcome, not a fault: these rows assert the launch's verdict, not
+        // that a program which refuses to start consumed its stdin. Every other
+        // write error still fails.
+        if let Err(error) = child.stdin.take().unwrap().write_all(input) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write the piped input: {error}"
+            );
+        }
         wait_bounded(child, deadline)
     }
 
@@ -10695,6 +10706,24 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 );
                 assert!(output.stdout.is_empty(), "{bash} {body}: {output:?}");
             }
+        }
+    }
+
+    /// A launch that exits before reading its input is not a write failure.
+    ///
+    /// #778: the reserved-hook rows write their program's input after spawning,
+    /// and the launcher that refuses to start the program has already exited by
+    /// then, so the write could land on a closed pipe. The input here is larger
+    /// than a pipe buffer, so the parent is forced to block on a pipe whose only
+    /// reader has gone: `EPIPE` is then certain rather than a scheduling
+    /// question, and the row fails if it is ever read as a fault.
+    #[test]
+    fn a_launch_that_exits_before_reading_its_input_is_not_a_write_failure() {
+        let bootstrap = Bootstrap::new();
+        let input = vec![b'x'; 1 << 20];
+        for bash in host_bashes() {
+            let output = run_bootstrap_line(bash, "exit 9", &input, &bootstrap.search_path());
+            assert_eq!(output.status.code(), Some(9), "{bash}: {output:?}");
         }
     }
 
