@@ -481,7 +481,8 @@ came from. A tool may also declare `mounts`: those are **Config mounts** selecte
 for a launch of that tool, own plus inherited through its `tools` closure. A user
 tool's list is authority and accepts a **Mount set** name; a project or sourced
 tool's list is live on that tool's launch — a declaration is a launch verb
-(#749) — and takes absolute and `~/` paths only; a built-in may not declare one.
+(#749) — and accepts absolute, `~/` and project-relative paths, with its set
+references resolving in its own file. A built-in may not declare one.
 The top-level `mounts` defaults are still selected for every launch. See
 [USAGE.md](USAGE.md#tool-specific-config-mounts).
 
@@ -539,16 +540,19 @@ differing definition yields one `doctor` warning. Only when no readable tier
 declares a tool do the compiled-in defaults apply. The
 authority-bearing fields are verified-tier only: `[network]`
 ([persisted grant](#egress-authority)), the top-level `mounts` ([config
-mount](#config-mount)), `[mount_sets]` ([mount set](#mount-set)),
-`[egress_sets]` and `default_tools`. The project config and an `allow = true`
+mount](#config-mount)) and `default_tools`. A set table ([mount set](#mount-set))
+is not that kind of field: it is a declaration in every tier and grants nothing
+by itself, though its presence still puts the writing file under its own read
+gate. The project config and an `allow = true`
 source **adopt** their
 own `mounts`, `[network]` and `default_tools` through their verified read; an
 `allow = false`
-source's declaration of any of them is inert, not refused, and `[mount_sets]` /
-`[egress_sets]` stay the default user config's alone until #738. The built-ins
-refuse every one of them by presence, because presence is what asks for
-authority; a project or sourced *tool*'s `mounts` is the one mount field legal
-there, and it is live on that tool's launch. A `default_tools` contributor's
+source's declaration of any of them is inert, not refused. `[mount_sets]` /
+`[egress_sets]` are declarations in every tier: a sourced file resolves
+`set:NAME` inside itself, and the project config may nest other files' sets with
+`set:ALIAS:NAME`. The built-in catalog refuses both by presence, because its
+presence would ask for authority it may never have. A project or sourced *tool*'s
+`mounts` is legal there too, and live on that tool's launch. A `default_tools` contributor's
 read verdict is carried to the grant, so a blocked contributor refuses the shell
 launch. A definition always belongs to its own **tool reference scope**, so the
 rest of its file
@@ -580,7 +584,8 @@ it declares is a **launch verb** either way — `allow` governs only the top-lev
 keys — and its `default_tools` contributes only when `allow = true`. A source
 therefore **opts out of the shipped catalog** merely by declaring a tool. A
 project `use_tools` choice may settle which source a bare `default_tools` entry
-means. Sourcing is **flat**: only the project config may declare
+means; a project `use_mounts`/`use_egress` choice settles which source a bare
+`set:NAME` means, and settles the flags too. Sourcing is **flat**: only the project config may declare
 sources. An
 omitted key means the single implicit `{ name = "home", path =
 "~/.config/agent-vm/config.toml", trust = true, allow = true }`.
@@ -958,8 +963,8 @@ mount", which implies lazy shared backing storage.
 
 ## Config mount
 
-A mount declaration a config selects: an entry of the user tier's top-level
-`mounts` defaults, or of a `[[tools]]`'s own `mounts`, or a leaf of a selected
+A mount declaration a config selects: an entry of a file's top-level `mounts`
+defaults, or of a `[[tools]]`'s own `mounts`, or a leaf of a selected
 **Mount set**. The defaults apply to every launch; a user tool's list is authority
 and applies to a launch of that tool, own plus inherited through its `tools`
 closure, while a project or sourced tool's list is live on that tool's launch —
@@ -968,19 +973,22 @@ a declaration is a launch verb (#749). All of it is suppressed for one launch by
 parsed, claimed and prepared exactly like a
 `--mount` (same grammar, guest-path rules, merge/refuse rule and protections); it
 differs in path spelling: `~/` in `HOST` or `GUEST` expands to the host `$HOME`
-text (under `--root` too), and no other relative form is accepted. It also
+text (under `--root` too), a host starting with `.` or containing `/` is
+project-relative, and no other relative form is accepted. It also
 differs in origin, which diagnostics report as `mounts[N] in
 "<file>"`, `tools[N].mounts[I] in "<file>"` or `mount_sets["NAME"][I] in
-"<file>"`. Only the user tier's declarations are **authority**: the presence of
-any of those fields, not its contents, is what makes the user config
-authority-bearing under ADR-0040's read policy. A project file is verified
-unconditionally ([ADR-0073](docs/adr/0073-host-managed-project-config.md)), and a
-sourced file's tool mount is live on that tool's launch (ADR-0079). See
+"<file>"`. Presence, not contents, is what makes the writing file
+**authority-bearing** for its own read: the user config through ADR-0040's read
+policy, the project config through its own unconditional verified read
+([ADR-0073](docs/adr/0073-host-managed-project-config.md)), and a source through
+its route check or pin. An `allow = false` source's top-level `mounts` is inert
+(not refused), and a sourced file's tool mount is live on that tool's launch
+(ADR-0079). See
 [ADR-0046](docs/adr/0046-verified-user-config-mounts.md).
 
-An entry may also be a **Mount set** name, which selects that set's direct
-declarations; the set's leaves are the config mounts, attributed to the set
-entry rather than to the list that selected it.
+An entry may also be a **Mount set** reference (`set:[ALIAS:]NAME`), which selects
+that set's direct declarations; the set's leaves are the config mounts,
+attributed to the set entry rather than to the list that selected it.
 
 _Avoid_: "default mount" — agent-vm's own project/state/home mounts are not
 this, and a config mount can be read-only or forked; "persisted mount" — a
@@ -989,9 +997,11 @@ copy is persisted but is not a config mount.
 
 ## Mount set
 
-A named list of mount declarations in the **user** `[mount_sets]` table,
-selectable by its exact name from the top-level `mounts` defaults, from a full
-user tool's own `mounts` list, or from `--mount NAME`. A set is a selector, never a mount mode, credential request,
+A named list of mount declarations in one file's `[mount_sets]` table — the
+user config, the project config or a sourced file (#738) — selectable by its exact
+name from a defaults list, from a tool's own `mounts` list, from another set's
+entries, or from `--mount set:NAME`: `set:ALIAS:NAME` names the holder, and a
+sourced file's bare reference resolves inside itself. A set is a selector, never a mount mode, credential request,
 tool or store: **declaring one mounts nothing**, and only a launch that selects
 it grants filesystem access. Names are case-sensitive ASCII
 (`[A-Za-z0-9_]` first, then `[A-Za-z0-9_.-]`), so a name can never look like a
@@ -1005,13 +1015,30 @@ declared set's transitive **closure** is validated at load — unknown names,
 invalid definitions, cycles and a closure that claims one guest path twice with
 different declarations are config errors even in an unused set and under
 `--no-config-mounts` — with a bounded number of leaf visits, so a crafted file
-cannot hang load. A set reference is bare: `agent:ro` is refused, and modes,
-guest paths and exclusions belong to the leaves. Selection is deduplicated and
-conflict-checked by the same claim rule as any other mount, and a set name,
-nesting, config origin or traversal order never enters fork identity. Project
-and built-in tiers may neither declare nor select one. Implemented in #397; see
+cannot hang load. A set reference is `set:NAME` or `set:ALIAS:NAME`; a bare word
+is refused, and modes, guest paths and exclusions belong to the leaves. Selection
+is deduplicated and conflict-checked by the same claim rule as any other mount,
+and a set name, nesting, config origin or traversal order never enters fork
+identity. Every tier may **declare** sets: the built-in catalog still refuses one
+by presence (its presence would ask for authority it may never have), a sourced
+file resolves `set:NAME` inside itself and refuses a qualified spelling, and the
+project config's own name wins unqualified while `set:ALIAS:NAME` nests another
+file's set. Implemented in #397 and #738; see
 [ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md) and
-[USAGE.md](USAGE.md#named-mount-sets-user-config).
+[USAGE.md](USAGE.md#named-mount-sets).
+
+**Wiring note (#738 P3), for a reader who owns this code next.**
+
+- `set_scope::SourceScope` owns the **alias inventory** and every read source's
+  compiled table; `SourceScope::launch(project)` adds the project's table and is
+  what a project consumer or a CLI flag resolves through. There is deliberately
+  no `ConfigReport::declared_aliases()` or `default_user_alias()` accessor: the
+  scope is the inventory, and a holder is built from the reads, never from the
+  report.
+- A bare name that reaches **no** holder is `Unknown`, and nothing consults a
+  user-file verdict — "no user config at all" and "no such set name" are one
+  refusal. Only a name that reaches a holder asks that holder's captured verdict.
+  Do not restore a user-verdict refusal for the first case.
 
 _Avoid_: "mount group" / "mount profile" — a set is a list of declarations, not
 a policy; "enabled set" — declaration is not selection.
@@ -1099,7 +1126,8 @@ command, args, `interactive_shell`, env, credentials, `persist`, `mounts` and
 refused). The top-level **`default_tools`** grant is what `agent-vm shell`
 provisions automatically, and what a direct command receives only when a config
 wrote the key; a project `use_tools` list settles which source a bare
-`default_tools` name means.
+`default_tools` name means. A project `use_mounts`/`use_egress` list settles which
+source a bare `set:NAME` means, in the project config and on both flags.
 
 **Network request**: a tool declaration's statement of a TLS destination (exact
 name + port) it expects to contact. For a **declared** tool it is authority:
@@ -1109,19 +1137,24 @@ never a grant on its own. A request folds over the same-file `tools` closure,
 with a built-in member staying report-only.
 
 **Egress reference**: an `allow_egress` entry (persisted or `--allow-egress`)
-that stands for other allowances. `set:NAME` is an **Egress set**, resolved
-against the user file's own `[egress_sets]`; project and built-in sets are never
-resolved. `set:NAME` implemented in #511. `tool:NAME` existed from #506 and was
-removed by ADR-0075, because a declared tool grants its requests directly (the
-ADR-0075 `allow_tools` requirement was itself retired by ADR-0079).
+that stands for other allowances. `set:[ALIAS:]NAME` is an **Egress set** lookup:
+the project config resolves its own set first, then a `use_egress` choice, then
+the one file that declares the name, and a qualified spelling names the holder;
+a sourced file resolves `set:NAME` inside itself (#738). The built-in catalog
+declares no set, so nothing resolves there. `set:NAME` implemented in #511.
+`tool:NAME` existed from #506 and was removed by ADR-0075, because a declared
+tool grants its requests directly (the ADR-0075 `allow_tools` requirement was
+itself retired by ADR-0079).
 
-**Egress set**: a named list of allowances and egress references in the
-**user** `[egress_sets]` table, compiled at load into one closure with the sets
-it nests. Declaring one grants nothing; only a selecting `set:NAME` reference
-does. Every declared set is validated and compiled, used or not, under
-one bounded visit budget; a reference cycle is a config error. Notices and
-`doctor` attribute at entry level — the reference the user wrote, never the sets
-it nests (#511).
+**Egress set**: a named list of allowances and egress references in one file's
+`[egress_sets]` table — the user config, the project config or a sourced file —
+compiled at load into one closure with the sets it nests. Declaring one grants
+nothing; only a selecting `set:NAME` reference does. Every declared set is
+validated and compiled, used or not, under one bounded visit budget; a reference
+cycle is a config error. A resolved reference is identified by `(resolved file,
+exact name)`, so two spellings that reach one file are one row; notices render the
+first-use spelling, and `doctor` attributes each row to the file that wrote it —
+never to the sets it nests (#511, #738).
 
 **Image request**: a **network request** a **boot image** declares in an
 `org.agent-vm.network-requests.image.<component>` OCI label; it applies to every

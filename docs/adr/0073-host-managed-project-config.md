@@ -247,8 +247,10 @@ the commands that treat it as fatal do so exactly as before.
   [ADR-0077](0077-pinned-config-sources.md) now content-pins every `trust = false`
   source before decoding.
   (Amended for #748: the project config may now declare its own top-level
-  `mounts` and `[network]` through this ADR's verified read; `[mount_sets]` and
-  `[egress_sets]` stay refused until #738.)
+  `mounts` and `[network]` through this ADR's verified read. Amended again in
+  0.8.7: `[mount_sets]` and `[egress_sets]` were refused until #738 made every
+  tier's set tables inert declarations — see
+  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
 - **#735/#736/#738/#739** are not implemented here: `allow_tools`,
   pins/`pins.json`, inert sets in sourced files, mount/egress set changes, and
   the `agent-vm config` subcommand. #737's narrow `image set-default` writer is
@@ -258,6 +260,8 @@ the commands that treat it as fatal do so exactly as before.
   [ADR-0079](0079-declaration-is-the-launch-authority.md):** #735 landed, and
   #749 replaced its `allow_tools` with declaration authority, `default_tools`
   and `use_tools`; `allow_tools` is now refused rather than unimplemented.
+  **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier
+  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
 
 ## Alternatives rejected
 

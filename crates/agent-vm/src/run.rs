@@ -483,9 +483,11 @@ Fork mounts:
   fork, remove the exact directory printed at launch, then launch the same declaration again.
 
 Config mounts and named mount sets:
-  mounts = [\"~/ref:ro\", \"agent\"] in ~/.config/agent-vm/config.toml apply to every launch;
-  a full user [[tools]] may also declare its own mounts = [...] there (user config only).
-  [mount_sets] names reusable lists (verified file, like [network]).
+  mounts = [\"~/ref:ro\", \"set:agent\"] in a config file apply to every launch;
+  a full [[tools]] may also declare its own mounts = [...], in any config tier.
+  A bare word is refused: write set:NAME for a set, or ./NAME for a project-relative path.
+  [mount_sets] names reusable lists; any config file may declare one. A sourced file resolves
+  set:NAME inside itself; the project and --mount may name a holder with set:ALIAS:NAME.
   agent = [\"~/.agents\", \"~/.config/github-app:ro\"] — modes belong to these paths, and a
   set whose closure claims one guest path twice with different declarations is a config error,
   even unused. Sets may name other sets. Definitions alone mount nothing.
@@ -494,9 +496,9 @@ Config mounts and named mount sets:
   No source overrides another: two different declarations at one guest path are refused.
   A declared `shell` whose `tools` is omitted inherits every same-file tool's mounts; the
   built-in shell fallback inherits none. tools = [] stops inheritance, not own mounts/defaults.
-  agent-vm --mount agent <tool>            select that set for one launch (no modes, exact name)
+  agent-vm --mount set:agent <tool>        select that set for one launch (no modes, exact name)
   --no-config-mounts skips both automatic config mount inputs (defaults and the tool facet) for
-  one launch; an explicit --mount NAME still applies, and every schema/reference/cycle/authority
+  one launch; an explicit --mount set:NAME still applies, and every schema/reference/cycle/authority
   check, plus providers, credential requests and persistence, still runs.
 
 Networking (deny-by-default; flags compose):
@@ -604,11 +606,15 @@ pub struct Args {
 
     /// Bind an extra host path into the guest, or select a named mount set (repeatable).
     ///
-    /// A bare name selects that user-defined set from `[mount_sets]` in
-    /// `~/.config/agent-vm/config.toml`; it is an exact, case-sensitive lookup and never a
-    /// relative path, a directory or a tool name. Sets may name other sets; an unknown name or a
-    /// set-reference cycle is a config error, and a set name takes no `:MODE` (modes belong to the
-    /// paths declared inside the set). Explicit names still apply under --no-config-mounts.
+    /// `set:NAME` selects that set from the config's `[mount_sets]`, and
+    /// `set:ALIAS:NAME` selects the set of that name in another file the project declares (two
+    /// colons are always alias plus name). The lookup is exact and case-sensitive, never a
+    /// relative path, a directory or a tool name. A bare word is refused: write `set:NAME` for
+    /// the set, or `./NAME` for the project-relative path — inside a config file, where `./`
+    /// expands against the project directory. Sets may name other sets; an unknown name or a
+    /// set-reference cycle is a config error, and a reference takes no `:MODE` (modes belong to
+    /// the paths declared inside the set). Explicit selections still apply under
+    /// --no-config-mounts.
     ///
     /// Otherwise the value is a host path: format `HOST[:GUEST][:MODE]...`; `GUEST` defaults to
     /// `HOST` (mirror at the same absolute path). Valid mode tokens are `ro`, `rw`, `fork`,
@@ -660,11 +666,11 @@ pub struct Args {
     /// host interrupt model and runtime; do not treat a measurement from
     /// one platform as a portable mount limit.
     ///
-    /// Adds to the user config's `mounts` and to any set those select; identical declarations
+    /// Adds to the adopted config mounts and to any set those select; identical declarations
     /// merge and different ones at the same guest path are refused (no override).
     #[arg(
         long = "mount",
-        value_name = "SET|HOST[:GUEST][:MODE]...",
+        value_name = "set:[ALIAS:]NAME | HOST[:GUEST][:MODE]...",
         help_heading = "Mounts & ports"
     )]
     pub(crate) mount: Vec<String>,
@@ -673,7 +679,7 @@ pub struct Args {
     /// launched tool's own and inherited `mounts`, from the file that declares it.
     ///
     /// Only those automatic selections are skipped: an explicit `--mount` still applies, including
-    /// `--mount NAME`, and credentials, persisted paths, agent-vm's own mounts, and every config
+    /// `--mount set:NAME`, and credentials, persisted paths, agent-vm's own mounts, and every config
     /// check (schema, mount sets, references and cycles, tool closure, file authority) are
     /// unchanged. A broken or untrusted config still fails the launch. There is deliberately no
     /// environment variable: skipping ambient host exposure is a per-launch decision made at the
@@ -846,8 +852,8 @@ pub(crate) async fn launch(
     target: LaunchTarget,
     images: &ConfiguredImages,
     user_network: Option<&crate::user_network::UserNetwork>,
-    user_tools: Option<&crate::egress_reference::EgressNamespace>,
     user_mounts: Option<&crate::config_mounts::UserMounts>,
+    set_scopes: &crate::set_scope::SetScopes,
     credential_preflight: CredentialPreflight,
     resources: crate::resources::ResourceCeiling,
     trusted_sources: Vec<PathBuf>,
@@ -901,7 +907,7 @@ pub(crate) async fn launch(
     let mut network_plan = crate::network::Plan::from_args(
         args.network,
         user_network,
-        user_tools,
+        Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;
     // The one output policy for this selection: explicit sources render their
@@ -1013,6 +1019,7 @@ pub(crate) async fn launch(
         crate::mount_selection::AutomaticMounts {
             user: user_mounts,
             tool: grant.mounts(),
+            sets: Some(&set_scopes.mounts),
         },
         config_mount_policy,
         &args.mount,

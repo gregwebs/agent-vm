@@ -297,7 +297,7 @@ proof fn count_append(s: Seq<u8>, b: u8, target: u8)
     assert(s.push(b).drop_last() =~= s);
 }
 
-fn count_byte(s: &[u8], target: u8) -> (r: usize)
+pub(crate) fn count_byte(s: &[u8], target: u8) -> (r: usize)
     ensures r == count(s@, target),
 {
     let mut i = 0usize;
@@ -319,7 +319,7 @@ fn count_byte(s: &[u8], target: u8) -> (r: usize)
     n
 }
 
-proof fn count_properties(s: Seq<u8>, b: u8)
+pub(crate) proof fn count_properties(s: Seq<u8>, b: u8)
     ensures
         (count(s, b) == 0) == (forall|i: int| 0 <= i < s.len() ==> s[i] != b),
         count(s, b) == 1 ==> (forall|i: int, j: int|
@@ -339,7 +339,7 @@ proof fn count_properties(s: Seq<u8>, b: u8)
     }
 }
 
-fn first_byte(s: &[u8], b: u8) -> (r: Option<usize>)
+pub(crate) fn first_byte(s: &[u8], b: u8) -> (r: Option<usize>)
     ensures match r {
         Some(k) => k < s.len() && s@[k as int] == b,
         None => forall|i: int| 0 <= i < s.len() ==> s[i] != b,

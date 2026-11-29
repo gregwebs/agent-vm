@@ -60,7 +60,9 @@ pub(crate) struct Args {
     /// Numeric grants are address-wide. Hostname grants are TLS-only, SNI- and DNS-verified,
     /// and refused with a host HTTP proxy. Bare hostnames use intercepted ports (443 by default).
     /// Use brackets for a port on an IPv6 address or CIDR.
-    /// `set:NAME` grants a user-config `[egress_sets]` entry's compiled closure.
+    /// `set:[ALIAS:]NAME` grants the named file's `[egress_sets]` entry's compiled
+    /// closure; a sourced file resolves `set:NAME` inside itself, and the project
+    /// config and the command line may name a holder with `set:ALIAS:NAME`.
     /// A tool's own `network_requests` need no reference: launching a declared
     /// tool grants them for that launch (#735, #749).
     #[arg(
@@ -224,18 +226,34 @@ impl Plan {
     pub(crate) fn from_args(
         args: Args,
         user: Option<&crate::user_network::UserNetwork>,
-        user_sets: Option<&crate::egress_reference::EgressNamespace>,
+        set_scopes: Option<&crate::set_scope::SetScopes>,
         tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
     ) -> Result<Self> {
-        Self::from_args_with_proxy_lookup(args, user, user_sets, tool, |variable| {
+        Self::with_scope(args, user, set_scopes, tool, |variable| {
             std::env::var(variable).ok()
         })
     }
 
+    /// The same construction for a caller with no load behind it: a unit test's
+    /// plan declares no aliases, so every qualified reference is answered as an
+    /// undeclared alias. A production launch always goes through [`Self::from_args`],
+    /// which has the project's own inventory.
+    #[cfg(test)]
     fn from_args_with_proxy_lookup(
         args: Args,
         user: Option<&crate::user_network::UserNetwork>,
-        user_sets: Option<&crate::egress_reference::EgressNamespace>,
+        set_scopes: Option<&crate::set_scope::SetScopes>,
+        tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        Self::with_scope(args, user, set_scopes, tool, lookup)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the launch seam's resolved inputs, one each
+    fn with_scope(
+        args: Args,
+        user: Option<&crate::user_network::UserNetwork>,
+        set_scopes: Option<&crate::set_scope::SetScopes>,
         tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
@@ -248,7 +266,7 @@ impl Plan {
                 allowances: &args.allow_egress,
             },
             user.map(crate::user_network::UserNetwork::egress),
-            user_sets,
+            set_scopes.map(|scopes| &scopes.egress),
             tool,
         )?;
         let disabled = lookup("AGENT_VM_PROXY_FROM_ENV").is_some_and(|value| {
@@ -272,7 +290,12 @@ impl Plan {
             // the declaration does (#749).
             let suffix = match egress.hostname_authority() {
                 None => String::new(),
-                Some(HostnameAuthority { cli, saved, tool }) => {
+                Some(HostnameAuthority {
+                    cli,
+                    saved,
+                    tool,
+                    labels,
+                }) => {
                     let mut clauses: Vec<String> = Vec::new();
                     match (cli, saved) {
                         // A lone literal `--allow-egress` names no reference, so
@@ -285,22 +308,22 @@ impl Plan {
                         (Some(references), None) => clauses.push(format!(
                             "hostnames from --allow-egress{} apply to this launch; stop passing \
                              them",
-                            including_via(&references)
+                            including_via(&labels, &references)
                         )),
                         (None, Some((files, references))) => clauses.push(format!(
                             "persisted hostname grants from {} [network]{} apply to every \
                              launch; remove them there",
                             crate::egress_policy::quoted_files(files),
-                            including_via(&references)
+                            including_via(&labels, &references)
                         )),
                         (Some(cli_references), Some((files, saved_references))) => {
                             clauses.push(format!(
                                 "hostnames from --allow-egress{} apply to this launch; persisted \
                                  hostname grants from {} [network]{} apply to every launch; \
                                  remove the persisted ones there and stop passing --allow-egress",
-                                including_via(&cli_references),
+                                including_via(&labels, &cli_references),
                                 crate::egress_policy::quoted_files(files),
-                                including_via(&saved_references)
+                                including_via(&labels, &saved_references)
                             ))
                         }
                         // A tool granted every hostname in play: the tool clause
@@ -683,13 +706,16 @@ const HOSTNAME_PROXY_REFUSAL: &str = "hostname allowances cannot be enforced thr
 
 /// The reference clause of a proxy refusal, or nothing when the tier named no
 /// reference — which is what keeps the pre-#506 sentences byte-identical.
-fn including_via(references: &[&crate::egress_reference::EgressReference]) -> String {
+fn including_via(
+    labels: &crate::egress_reference::ReferenceLabels,
+    references: &[&crate::egress_reference::ReferenceRow],
+) -> String {
     if references.is_empty() {
         String::new()
     } else {
         format!(
             ", including via {},",
-            crate::egress_reference::render_list(references)
+            crate::egress_reference::render_list(labels, references)
         )
     }
 }
@@ -950,6 +976,24 @@ mod tests {
     }
 
     mod hostname_tests;
+
+    /// One fixture namespace as the load's scope pair, leaked so a borrow outlives
+    /// a single `Plan`.
+    fn scopes_for(
+        sets: &crate::egress_reference::EgressNamespace,
+    ) -> &'static crate::set_scope::SetScopes {
+        static HOME: std::sync::LazyLock<crate::config_sources::SourceAlias> =
+            std::sync::LazyLock::new(crate::config_sources::SourceAlias::home);
+        let empty = crate::set_scope::SetScopes::empty();
+        Box::leak(Box::new(crate::set_scope::SetScopes {
+            mounts: empty.mounts,
+            egress: crate::set_scope::LaunchScope::single_holder(
+                HOME.clone(),
+                sets.file(),
+                sets.clone(),
+            ),
+        }))
+    }
 
     /// The live derivation is the launch's own one computation: the policy it
     /// derives equals a fresh launch resolved with exactly those entries.
@@ -1438,12 +1482,13 @@ mod tests {
             Default::default(),
             &["api.example.com"],
         );
+        let scope = scopes_for(&sets);
         for (input, user, namespace, cli_arm, tail) in [
             (args(), &saved_only, None, false, "remove them there)"),
             (
                 saved_and_cli_args,
                 &saved_and_cli,
-                Some(&sets),
+                Some(scope),
                 true,
                 "remove the persisted ones there and stop passing --allow-egress)",
             ),
@@ -2243,10 +2288,15 @@ mod tests {
             &["set:corp"],
             &sets,
         );
-        let error =
-            Plan::from_args_with_proxy_lookup(args(), Some(&user), Some(&sets), None, proxy)
-                .unwrap_err()
-                .to_string();
+        let error = Plan::from_args_with_proxy_lookup(
+            args(),
+            Some(&user),
+            Some(scopes_for(&sets)),
+            None,
+            proxy,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(error, PERSISTED_ONLY);
 
         // An authorized tool's own requests, with no reference in sight.
@@ -2276,16 +2326,28 @@ mod tests {
         // A CLI reference, alone and alongside the persisted one.
         let mut reference = args();
         reference.allow_egress = vec!["set:corp".into()];
-        let error = Plan::from_args_with_proxy_lookup(reference, None, Some(&sets), None, proxy)
-            .unwrap_err()
-            .to_string();
+        let error = Plan::from_args_with_proxy_lookup(
+            reference,
+            None,
+            Some(scopes_for(&sets)),
+            None,
+            proxy,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(error, CLI_ONLY);
 
         let mut both = args();
         both.allow_egress = vec!["set:corp".into()];
-        let error = Plan::from_args_with_proxy_lookup(both, Some(&user), Some(&sets), None, proxy)
-            .unwrap_err()
-            .to_string();
+        let error = Plan::from_args_with_proxy_lookup(
+            both,
+            Some(&user),
+            Some(scopes_for(&sets)),
+            None,
+            proxy,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(error, BOTH);
 
         // The three pre-#506 sentences, also pinned independently.
@@ -2395,7 +2457,7 @@ mod tests {
                 refusal(Plan::from_args_with_proxy_lookup(
                     args(),
                     Some(&saved(entries)),
-                    Some(&sets),
+                    Some(scopes_for(&sets)),
                     None,
                     proxy
                 )),
@@ -2412,7 +2474,7 @@ mod tests {
                     "set:corp",
                     "api.example.com"
                 ])),
-                Some(&sets),
+                Some(scopes_for(&sets)),
                 None,
                 proxy
             )),
@@ -2434,7 +2496,7 @@ mod tests {
                 refusal(Plan::from_args_with_proxy_lookup(
                     cli(entries),
                     None,
-                    Some(&sets),
+                    Some(scopes_for(&sets)),
                     None,
                     proxy
                 )),
@@ -2446,7 +2508,7 @@ mod tests {
             refusal(Plan::from_args_with_proxy_lookup(
                 cli(&["set:corp"]),
                 None,
-                Some(&sets),
+                Some(scopes_for(&sets)),
                 None,
                 proxy
             )),
@@ -2459,7 +2521,7 @@ mod tests {
             refusal(Plan::from_args_with_proxy_lookup(
                 cli(&["set:num", "cli.example.com"]),
                 Some(&saved(&["set:corp"])),
-                Some(&sets),
+                Some(scopes_for(&sets)),
                 None,
                 proxy
             )),
@@ -2469,7 +2531,7 @@ mod tests {
             refusal(Plan::from_args_with_proxy_lookup(
                 cli(&["set:corp", "cli.example.com"]),
                 Some(&saved(&["set:num", "api.example.com"])),
-                Some(&sets),
+                Some(scopes_for(&sets)),
                 None,
                 proxy
             )),
@@ -2514,9 +2576,10 @@ mod tests {
         );
         let mut input = args();
         input.allow_egress = vec!["set:nope".into(), "udp://h.example".into()];
-        let error = Plan::from_args_with_proxy_lookup(input, None, Some(&sets), None, |_| None)
-            .unwrap_err()
-            .to_string();
+        let error =
+            Plan::from_args_with_proxy_lookup(input, None, Some(scopes_for(&sets)), None, |_| None)
+                .unwrap_err()
+                .to_string();
         assert_eq!(
             error,
             format!(
@@ -2527,12 +2590,13 @@ mod tests {
         // And the resolution error keeps its own one-based position.
         let mut input = args();
         input.allow_egress = vec!["api.example.com".into(), "set:nope".into()];
-        let error = Plan::from_args_with_proxy_lookup(input, None, Some(&sets), None, |_| None)
-            .unwrap_err()
-            .to_string();
+        let error =
+            Plan::from_args_with_proxy_lookup(input, None, Some(scopes_for(&sets)), None, |_| None)
+                .unwrap_err()
+                .to_string();
         assert_eq!(
             error,
-            "--allow-egress #2: an egress reference must name a set declared in the user config's own [egress_sets]; project and built-in configs cannot declare sets"
+            "--allow-egress #2: no file this project reads declares an egress set of that name"
         );
     }
 }

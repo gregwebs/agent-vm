@@ -8023,15 +8023,15 @@ fn requests_report_cap_network_refusal_and_own_tool_only() {
     assert_eq!(request_block(&stderr), expected);
     assert_eq!(stderr.matches("unmet:").count(), 8);
     let h = Harness::warm();
-    // A still-refused project table keeps the deferred-error clause alive: a
-    // broken config produces no request report at all (ADR-0076 left only the
-    // set tables refused in the project tier).
+    // A project load error keeps the deferred-error clause alive: a broken config
+    // produces no request report at all. #738 P3 made a project `[mount_sets]`
+    // legal, so the broken fixture is a reference no file declares.
     h.write_project(&format!(
-        "[mount_sets]\nfetcher = []\n{FETCHER}{FETCH_REQUESTS}"
+        "mounts = [\"set:nope\"]\n{FETCHER}{FETCH_REQUESTS}"
     ));
     let stderr = stderr_of(&h.launch("fetcher", &[]));
     assert!(
-        stderr.contains("mount_sets cannot be declared by the project config"),
+        stderr.contains("no file this project reads declares mount set"),
         "{stderr}"
     );
     assert!(!stderr.contains(CONFIG_MARKER) && request_block(&stderr).is_empty());
@@ -12900,9 +12900,7 @@ fn named_mount_sets_join_every_launch_route_without_touching_provisioning() {
         std::fs::write(source.join("marker"), "marker").unwrap();
         if with_sets {
             h.write_user(
-                "mounts = [\"fm-set\"]\n[mount_sets]\n\
-                 fm-set = [\"~/fm:/fm:ro\"]\n\
-                 other = [\"/nonexistent-agent-vm-launch-probe:/probe:ro\"]\n",
+                "mounts = [\"set:fm-set\"]\n[mount_sets]\nfm-set = [\"~/fm:/fm:ro\"]\nother = [\"/nonexistent-agent-vm-launch-probe:/probe:ro\"]\n",
             );
         }
         h.write_project(
@@ -12964,7 +12962,7 @@ fn named_mount_sets_join_every_launch_route_without_touching_provisioning() {
             ("default", vec![]),
             (
                 "opt-out plus explicit set",
-                vec!["--no-config-mounts", "--mount", "fm-set"],
+                vec!["--no-config-mounts", "--mount", "set:fm-set"],
             ),
         ] {
             let (command, binds, snapshot) = facets(route, &options, true);
@@ -14843,7 +14841,7 @@ fn direct_routes_accept_and_refuse_references_like_catalog_launches() {
     for (options, reason) in [
         (
             &["--allow-egress", "set:-x"][..],
-            "an egress reference must be set:NAME with a valid egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])".to_owned(),
+            "an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])".to_owned(),
         ),
         (
             &["--allow-egress", "set:nope"][..],
@@ -14946,8 +14944,10 @@ fn direct_routes_expand_a_cli_set_reference_with_no_user_network_table() {
 
 /// The two set-specific refusals, written out independently of the production
 /// constants so a reworded sentence fails here rather than moving with it.
-const EGRESS_SET_UNKNOWN: &str = "an egress reference must name a set declared in the user config's own [egress_sets]; project and built-in configs cannot declare sets";
-const EGRESS_SET_NO_CONFIG: &str = "an egress reference resolves only against the user config's own [egress_sets], and no user config file was found";
+const EGRESS_SET_UNKNOWN: &str = "no file this project reads declares an egress set of that name";
+/// #738 B1.2 (G13): "no user config file was found" is gone. A call with no file
+/// behind it has no holder, so the reference is simply unknown.
+const EGRESS_SET_NO_CONFIG: &str = "no file this project reads declares an egress set of that name";
 
 /// A13 and Q6: a symlinked user file that declares `[egress_sets]` is refused at
 /// load for the *table*, with nothing referencing it, and before any launch
@@ -15105,7 +15105,10 @@ fn cli_set_reference_requires_a_verified_user_file() {
     let target = h.home_root.join(".config/agent-vm/dotfile");
     write(&target, &tools_only);
     h.symlink_user_config(&target);
-    let out = h.launch("shell", &["--allow-egress", "set:corp"]);
+    // #738 A1/G9 (G13): the verdict is asked of a holder the reference *names*.
+    // A bare name no file declares has no holder to ask, so it is simply unknown;
+    // `set:home:corp` names the file, and its verdict is what answers.
+    let out = h.launch("shell", &["--allow-egress", "set:home:corp"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
     let stderr = stderr_of(&out);
     assert!(
@@ -16561,5 +16564,448 @@ fn a_blocked_default_contributor_refuses_a_direct_launch() {
             !stderr.contains(CONFIG_MARKER),
             "{form:?}: nothing may be provisioned from a refused file: {stderr}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #738 P1: the `set:[ALIAS:]NAME` grammar and the declared-alias inventory at
+// the command line. The project's own refusal masks what the CLI would say, so
+// every negative row asserts the sentence the binary actually printed.
+// ---------------------------------------------------------------------------
+
+/// The `SandboxConfig`'s bind mounts as `(host, guest, readonly)`.
+fn cli_binds(config: &serde_json::Value) -> Vec<(String, String, bool)> {
+    config["mounts"]
+        .as_array()
+        .expect("mounts array")
+        .iter()
+        .filter(|mount| mount["type"] == "Bind")
+        .map(|mount| {
+            (
+                mount["host"].as_str().expect("host").to_string(),
+                mount["guest"].as_str().expect("guest").to_string(),
+                mount["options"]["readonly"].as_bool().expect("readonly"),
+            )
+        })
+        .collect()
+}
+
+/// G1: a bare `--mount` word is refused with the migration sentence, naming both
+/// the `set:` spelling and the absolute path the command line can use. The
+/// mode-carrying form gets the modes-go-on-members clause, and `relative-host`
+/// — a valid set name — is no longer a path refusal at all.
+#[test]
+fn a_bare_mount_flag_is_refused_with_the_migration() {
+    let h = Harness::new();
+    h.write_user("[mount_sets]\nagent = [\"/nonexistent-agent:/agent:ro\"]\n");
+    for (argv, expected) in [
+        (
+            "agent",
+            "--mount value \"agent\": a bare word is not a mount declaration; write set:agent \
+             for the set, or an absolute path such as \"$PWD/agent\"",
+        ),
+        (
+            "agent:ro",
+            "--mount value \"agent:ro\": a bare word is not a mount declaration; write set:agent \
+             for the set (modes go on its members), or an absolute path such as \"$PWD/agent:ro\"",
+        ),
+        (
+            "relative-host",
+            "--mount value \"relative-host\": a bare word is not a mount declaration; write \
+             set:relative-host for the set, or an absolute path such as \"$PWD/relative-host\"",
+        ),
+    ] {
+        let out = h.launch("shell", &["--mount", argv]);
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{argv}: a bare word is refused");
+        assert!(
+            stderr.contains(expected),
+            "{argv}: expected {expected:?} in {stderr}"
+        );
+        assert!(
+            stderr.contains("parsing --mount"),
+            "{argv}: the frame must name the flag: {stderr}"
+        );
+        // Nothing was provisioned: the refusal precedes the debug dump.
+        assert!(!stderr.contains(CONFIG_MARKER), "{argv}: {stderr}");
+    }
+}
+
+/// G9 + the declared-alias inventory: a renamed default user file answers to its
+/// own alias, a bare `set:NAME` still reaches it, and `set:home:…` is refused
+/// naming the aliases the project actually declares.
+#[test]
+fn a_renamed_default_user_config_answers_to_its_own_alias() {
+    // Warm: the positive legs read the dumped `SandboxConfig`, which needs the
+    // imported image to get past acquisition.
+    let h = Harness::warm();
+    let shared = h.home_root.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    h.write_user(&format!(
+        "[mount_sets]\nagent = [\"{}:/agent:ro\"]\n[egress_sets]\ncorp = [\"corp.example.com\"]\n",
+        shared.display()
+    ));
+    let user_config = h.user_config();
+    h.write_project(&format!(
+        "[[sources]]\nname = \"dot\"\npath = {:?}\ntrust = true\nallow = true\n",
+        user_config.display().to_string()
+    ));
+
+    // The qualified spelling resolves against `dot`'s own sets, on both flags.
+    // The mount and egress notices come from the prepared plan, before the boot
+    // image is acquired, so a cold harness can assert them without a warm cache.
+    let out = h.launch(
+        "shell",
+        &["--mount", "set:dot:agent", "--allow-egress", "set:dot:corp"],
+    );
+    let stderr = stderr_of(&out);
+    let config = debug_config_json(&stderr);
+    assert!(
+        cli_binds(&config)
+            .iter()
+            .any(|(host, guest, readonly)| Path::new(host) == shared
+                && guest == "/agent"
+                && *readonly),
+        "set:dot:agent must bind dot's leaf: {stderr}"
+    );
+    assert_eq!(
+        domain_rules_of(&config),
+        [("corp.example.com".to_owned(), vec![443])],
+        "set:dot:corp must grant dot's allowance"
+    );
+    // The unqualified spelling still reaches the one holder P1 has.
+    let out = h.launch("shell", &["--mount", "set:agent"]);
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains(&format!(
+            "==> Mounting {} -> /agent (read-only)",
+            shared.display()
+        )),
+        "set:agent resolves against the default user file: {stderr}"
+    );
+    // `home` is not declared here, so it is an undeclared alias — and the
+    // refusal names the alias the project does declare.
+    let out = h.launch("shell", &["--mount", "set:home:agent"]);
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("\"home\" is not a source this project declares")
+            && stderr.contains("it declares dot"),
+        "the refusal must list the declared aliases: {stderr}"
+    );
+}
+
+/// #738 B2.3, the P2 half: both flags answer through the load's one scope, so a
+/// qualified reference names its holder, a bare one resolves against the only
+/// holder P2 has, and neither ever falls back to another file's same-named set.
+#[test]
+fn cli_set_references_follow_the_project_scope() {
+    let h = Harness::warm();
+    let shared = h.home_root.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    h.write_user(&format!(
+        "[mount_sets]\nagent = [\"{0}:/agent:ro\"]\nother = [\"{0}:/other:ro\"]\n\
+         [egress_sets]\ncorp = [\"corp.example.com\"]\nelsewhere = [\"elsewhere.example.com\"]\n",
+        shared.display()
+    ));
+
+    // The bare and the qualified spelling both select the user's leaves, and the
+    // header attributes the selection to the file that declared them.
+    for selection in ["set:agent", "set:home:agent"] {
+        let out = h.launch("shell", &["--mount", selection]);
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains(&format!(
+                "==> Mounting {} -> /agent (read-only)",
+                shared.display()
+            )),
+            "{selection}: {stderr}"
+        );
+    }
+    for selection in ["set:corp", "set:home:corp"] {
+        let out = h.launch("shell", &["--allow-egress", selection]);
+        let config = debug_config_json(&stderr_of(&out));
+        assert_eq!(
+            domain_rules_of(&config),
+            [("corp.example.com".to_owned(), vec![443])],
+            "{selection}"
+        );
+    }
+
+    // A declared alias whose named set is not the one it declares gets
+    // `UnknownInSource` with **no fallback** to the set another file declares:
+    // `set:home:elsewhere` is not answered by `elsewhere` here, because `home`
+    // does declare it — so the miss is a name neither spelling can borrow.
+    let out = h.launch("shell", &["--mount", "set:home:missing"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("declares no mount set \"missing\""),
+        "no fallback to another file's set: {stderr}"
+    );
+
+    // An undeclared alias is refused on both flags, and the egress sentence stays
+    // value-free.
+    const SENTINEL: &str = "sk-live-scope";
+    for (flag, entry) in [
+        ("--mount", format!("set:ghost:{SENTINEL}")),
+        ("--allow-egress", format!("set:ghost:{SENTINEL}")),
+    ] {
+        let out = h.launch("shell", &[flag, &entry]);
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("is not a source this project declares")
+                || stderr.contains("source alias is not one this project declares"),
+            "{flag}: {stderr}"
+        );
+        if flag == "--allow-egress" {
+            assert!(
+                !stderr.contains(SENTINEL),
+                "egress stays value-free: {stderr}"
+            );
+        }
+    }
+}
+
+/// #738 P3 (AC4, B7.3): `--mount set:ALIAS:NAME` resolves through the load's
+/// scope, so a non-home holder answers with **its own** leaf and a named miss
+/// never falls back to another file's same-named set. The killer the row
+/// `cli-mount-set-ignores-scope` names.
+#[test]
+fn a_cli_mount_set_resolves_through_the_project_scope() {
+    let h = Harness::warm();
+    let home_leaf = h.home_root.join("home-leaf");
+    let repo_leaf = h.home_root.join("repo-leaf");
+    std::fs::create_dir_all(&home_leaf).unwrap();
+    std::fs::create_dir_all(&repo_leaf).unwrap();
+    h.write_user(&format!(
+        "[mount_sets]\na = [\"{}:/a:ro\"]\nmissing = [\"{}:/missing:ro\"]\n",
+        home_leaf.display(),
+        home_leaf.display()
+    ));
+    let repo = h.home_root.join("repo-sets.toml");
+    write(
+        &repo,
+        &format!("[mount_sets]\na = [\"{}:/a:ro\"]\n", repo_leaf.display()),
+    );
+    h.write_project(&format!(
+        "[[sources]]\nname = \"repo\"\npath = {:?}\ntrust = true\nallow = true\n",
+        repo.display().to_string()
+    ));
+
+    // `set:repo:a` binds repo's leaf, not home's same-named one.
+    let out = h.launch("shell", &["--mount", "set:repo:a"]);
+    let stderr = stderr_of(&out);
+    let config = debug_config_json(&stderr);
+    let binds = cli_binds(&config);
+    assert!(
+        binds
+            .iter()
+            .any(|(host, guest, readonly)| Path::new(host) == repo_leaf
+                && guest == "/a"
+                && *readonly),
+        "{stderr}"
+    );
+    assert!(
+        !binds
+            .iter()
+            .any(|(host, _, _)| Path::new(host) == home_leaf),
+        "home's same-named set must not answer: {stderr}"
+    );
+
+    // A bare name **only** repo declares is answered by repo with no
+    // qualification at all (the P3 "unique non-home holder" leg).
+    let only_repo = h.home_root.join("only-repo-leaf");
+    std::fs::create_dir_all(&only_repo).unwrap();
+    write(
+        &repo,
+        &format!(
+            "[mount_sets]\na = [\"{}:/a:ro\"]\nuniqueb = [\"{}:/uniqueb:ro\"]\n",
+            repo_leaf.display(),
+            only_repo.display()
+        ),
+    );
+    let out = h.launch("shell", &["--mount", "set:uniqueb"]);
+    let stderr = stderr_of(&out);
+    let binds = cli_binds(&debug_config_json(&stderr));
+    assert!(
+        binds
+            .iter()
+            .any(|(host, guest, _)| Path::new(host) == only_repo && guest == "/uniqueb"),
+        "a bare unique non-home holder answers: {stderr}"
+    );
+
+    // A named miss is `UnknownInSource` naming repo, never home's `missing`.
+    let out = h.launch("shell", &["--mount", "set:repo:missing"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("declares no mount set \"missing\"") && stderr.contains("source repo"),
+        "no fallback to home's set: {stderr}"
+    );
+}
+
+/// #738 P3 (G5, G17): the two-holder launch notice, on a reachable fixture, with
+/// the real bytes the renderer produced. `home` and `repo` each declare `corp`
+/// and the project declares its own, so the collision label rule is pinned for
+/// both kinds of holder: a source prints `ALIAS:NAME` and the project prints the
+/// bare `NAME` (P4 added the project identity; before that the golden only had
+/// two sources). The project writes both spellings of one identity and the CLI
+/// adds the second source holder, so all three appear and each keeps its own
+/// destination and ports.
+#[test]
+fn a_two_holder_launch_notice_is_pinned() {
+    let h = Harness::warm();
+    h.write_user("[egress_sets]\ncorp = [\"tcp://git.home.example:443\"]\n");
+    let repo = h.home_root.join("repo-corp.toml");
+    write(
+        &repo,
+        "[egress_sets]\ncorp = [\"tcp://git.repo.example:8443\"]\n",
+    );
+    h.write_project(&format!(
+        "use_egress = [\"home:corp\"]\n\
+         [[sources]]\nname = \"home\"\npath = {:?}\ntrust = true\nallow = true\n\
+         [[sources]]\nname = \"repo\"\npath = {:?}\ntrust = true\nallow = true\n\
+         [egress_sets]\ncorp = [\"tcp://git.project.example:9443\"]\n\
+         [network]\nallow_egress = [\"set:corp\", \"set:home:corp\"]\n",
+        h.user_config().display().to_string(),
+        repo.display().to_string()
+    ));
+    let out = h.launch("shell", &["--allow-egress", "set:repo:corp"]);
+    let stderr = stderr_of(&out);
+    // Recorded from the renderer, not predicted (G17): the collapsed labels and
+    // the port grouping are the real output's.
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("==> Egress policy: allowing TLS to "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "==> Egress policy: allowing TLS to corp (1) on ports 9443",
+            "==> Egress policy: allowing TLS to home:corp (1) on ports 443",
+            "==> Egress policy: allowing TLS to repo:corp (1) on ports 8443 (--allow-egress)",
+        ],
+        "{stderr}"
+    );
+}
+
+/// A declared alias whose file does not exist is named with its path, not as an
+/// unknown source and not as an unknown set.
+#[test]
+fn a_declared_but_absent_default_user_config_is_named() {
+    let h = Harness::new();
+    let user_config = h.user_config();
+    // No `write_user`: the path the project declares is absent.
+    h.write_project(&format!(
+        "[[sources]]\nname = \"home\"\npath = {:?}\ntrust = true\nallow = true\n",
+        user_config.display().to_string()
+    ));
+    let out = h.launch("shell", &["--mount", "set:home:agent"]);
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("does not exist") && stderr.contains(&user_config.display().to_string()),
+        "the refusal must name the missing file: {stderr}"
+    );
+    // The bare spelling reports the missing namespace instead (#738 B1.2).
+    let out = h.launch("shell", &["--mount", "set:agent"]);
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("no file this project reads declares mount set \"agent\""),
+        "{stderr}"
+    );
+}
+
+/// An undeclared alias is refused for *both* flags, and the egress sentence stays
+/// value-free: an alias is not a secret, but the set name is the value a mistyped
+/// entry would carry.
+#[test]
+fn an_undeclared_alias_is_refused_naming_the_declared_ones() {
+    const SENTINEL: &str = "sk-live-sentinel";
+    let h = Harness::new();
+    h.write_user(&format!(
+        "[mount_sets]\n{SENTINEL} = [\"/nonexistent:/g:ro\"]\n\
+         [egress_sets]\n{SENTINEL} = [\"sentinel.example.com\"]\n"
+    ));
+    let out = h.launch("shell", &["--mount", &format!("set:ghost:{SENTINEL}")]);
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("\"ghost\" is not a source this project declares")
+            && stderr.contains("it declares home"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("\"set:ghost:{SENTINEL}\"")),
+        "a mount refusal quotes the reference it refused: {stderr}"
+    );
+
+    let out = h.launch(
+        "shell",
+        &["--allow-egress", &format!("set:ghost:{SENTINEL}")],
+    );
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("source alias is not one this project declares"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(SENTINEL),
+        "the egress refusal is value-free: {stderr}"
+    );
+}
+
+/// G9: two colons after `set:` are alias plus name, always. With a renamed
+/// default user whose alias is `agent` and which declares `ro`, `set:agent:ro`
+/// is a lookup — not a modifier — and three colons are malformed at both sites.
+#[test]
+fn set_spellings_with_two_colons_are_qualified() {
+    let h = Harness::warm();
+    let shared = h.home_root.join("ro");
+    std::fs::create_dir_all(&shared).unwrap();
+    h.write_user(&format!(
+        "[mount_sets]\nro = [\"{}:/ro:ro\"]\n[egress_sets]\nro = [\"ro.example.com\"]\n",
+        shared.display()
+    ));
+    let user_config = h.user_config();
+    h.write_project(&format!(
+        "[[sources]]\nname = \"agent\"\npath = {:?}\ntrust = true\nallow = true\n",
+        user_config.display().to_string()
+    ));
+    let out = h.launch(
+        "shell",
+        &["--mount", "set:agent:ro", "--allow-egress", "set:agent:ro"],
+    );
+    let stderr = stderr_of(&out);
+    let config = debug_config_json(&stderr);
+    assert!(
+        cli_binds(&config)
+            .iter()
+            .any(|(host, guest, readonly)| Path::new(host) == shared
+                && guest == "/ro"
+                && *readonly),
+        "set:agent:ro must resolve the set ro: {stderr}"
+    );
+    assert_eq!(
+        domain_rules_of(&config),
+        [("ro.example.com".to_owned(), vec![443])],
+        "the egress twin resolves the same way"
+    );
+    // Three colons are malformed, on both flags, with no lookup at all.
+    for (flag, entry) in [
+        ("--mount", "set:agent:ro:fork"),
+        ("--allow-egress", "set:agent:ro:fork"),
+    ] {
+        let out = h.launch("shell", &[flag, entry]);
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{entry}: {stderr}");
+        assert!(
+            stderr.contains("set:NAME or set:ALIAS:NAME"),
+            "{entry}: {stderr}"
+        );
+        assert!(!stderr.contains(CONFIG_MARKER), "{entry}: {stderr}");
     }
 }

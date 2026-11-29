@@ -30,6 +30,14 @@ Amended by [ADR-0078](0078-project-config-writer.md): `image set-default` may
 narrowly add or replace the root `image` without changing these source
 declarations or their trust/allow semantics.
 
+Amended in **0.8.7** by
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738): the rule
+this ADR tracked as R3 — that `set:NAME` was the default user config's alone,
+and that a `[mount_sets]`/`[egress_sets]` table was refused in the project config
+and every non-default source — is superseded. Sets are inert declarations in
+every tier, a reference is `set:[ALIAS:]NAME`, and only the compiled-in catalog
+still refuses a set table by presence.
+
 ## Context
 
 ADR-0074 gave the project config a flat `sources = ["<alias>[:trust] <path>"]`
@@ -176,8 +184,11 @@ declaration order is the priority order.
   kept for `--no-config-mounts` and notices.
 - **`[network]`** — `allow_egress` unions in the same order (deduplicated by
   canonical value, `set:` attributions preserved); group booleans OR-union across
-  the sources and an explicit project boolean overrides them. `set:NAME` stays
-  the default user config's alone until #738.
+  the sources and an explicit project boolean overrides them. `set:NAME` was the
+  default user config's alone until #738; since 0.8.7
+  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)) every tier's
+  `[network]` may carry a reference, a sourced file's resolves inside that file,
+  and the project's resolves through the project scope.
 - **`default_tools`** — each `allow = true` source's list in order, after the
   project's own list; an entry names a tool that source declares. Since 0.8.6
   ([ADR-0079](0079-declaration-is-the-launch-authority.md)) this is the adopted
@@ -193,11 +204,15 @@ still count: a declaration is a launch verb.
 ## Decision 5: the project config adopts its own authority fields
 
 ADR-0073's verified project config now accepts top-level `mounts`
-(`AbsoluteOrHome` entries) and `[network]` (literal allowances and group
-booleans) through its own verification — it is the root of the project's trust,
-so nothing further gates them. `[mount_sets]`/`[egress_sets]` remain refused by
-presence in the project config and every non-default source until #738, which
-owns `set:` selectors and multi-source namespaces.
+(`AbsoluteOrHome` entries; since #738 also `set:` references and project-relative
+hosts) and `[network]` (allowances, egress references and
+group booleans) through its own verification — it is the root of the project's
+trust, so nothing further gates them. **Superseded in 0.8.7 by
+[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):**
+`[mount_sets]` and `[egress_sets]` are no longer refused in the project config or
+in any non-default source. Both tables are inert declarations in every tier, a
+reference is `set:[ALIAS:]NAME`, and only the compiled-in catalog still refuses a
+set table by presence.
 
 The compiled-in `default-tools.toml` still refuses `[network]`, `mounts`,
 `[mount_sets]`, `[egress_sets]`, a tool's `mounts` and `sources` by
@@ -251,8 +266,9 @@ different files.
   trusted read, so a route reached through an owner-controlled symlink records
   the target's ancestry: a bind over the real target overlaps it, not just a
   bind over the link's spelling.
-- **`[mount_sets]` and `[egress_sets]` remain default-user-config-only** until
-  #738.
+- **`[mount_sets]` and `[egress_sets]` were default-user-config-only** until #738,
+  which made them declarations in every tier — see
+  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).
 - **`allow_tools` becomes `default_tools` in #749**, which also owns launch-target
   tool authorization; #748 keeps the key isolated in `config_tool_refs`
   (formerly `config_allow_tools`) and `SourceEntry`. **Done in 0.8.6:** see

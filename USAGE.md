@@ -1790,10 +1790,10 @@ Available launch options:
 | `--no-git` | skip gh/git auth injection (still respects `--repo`) |
 | `--repo OWNER/NAME` | add to the GitHub allow-list (repeatable) |
 | `--allow-missing-credentials` | warn and launch when a requested YAML credential is missing or unreadable (including a SecretSpec read that is unavailable or missing), instead of refusing — see [Authorizing a stored value for injection](#authorizing-a-stored-value-for-injection). Never covers a built-in provider's own missing host credential, or a SecretSpec value agent-vm rejects |
-| `--mount SET\|HOST[:GUEST][:MODE]...` | a bare `SET` name selects that user-defined [mount set](#named-mount-sets-user-config), exactly and case-sensitively, and never a relative path, a directory or a tool; otherwise an extra live bind or project-scoped `:fork`. Directory binds default to writable; a regular file needs an explicit `:ro`. Modes: `:ro`, `:rw`, `:fork`, `:follow-links`, and fork-only repeatable `:exclude=REL`; see [Extra and forked mounts](#extra-and-forked-mounts). A live bind that would expose a host Pi credential file is refused — see [Host Pi credential files are never mounted](#host-pi-credential-files-are-never-mounted). Capacity is host-specific. |
+| `--mount set:[ALIAS:]NAME\|HOST[:GUEST][:MODE]...` | `set:NAME` selects that [mount set](#named-mount-sets), and `set:ALIAS:NAME` selects a set another declared file holds — exactly and case-sensitively, never a relative path, a directory or a tool. A bare word is refused: write `set:NAME` for the set or `./NAME` for the project-relative path (config files only). Otherwise an extra live bind or project-scoped `:fork`. Directory binds default to writable; a regular file needs an explicit `:ro`. Modes: `:ro`, `:rw`, `:fork`, `:follow-links`, and fork-only repeatable `:exclude=REL`; see [Extra and forked mounts](#extra-and-forked-mounts). A live bind that would expose a host Pi credential file is refused — see [Host Pi credential files are never mounted](#host-pi-credential-files-are-never-mounted). Capacity is host-specific. |
 | `--allow-internet-egress`, `--allow-lan`, `--allow-host`, `--allow-egress`, `--publish`, `--auto-publish` | see [Ports & egress](#ports--egress); egress is denied by default |
 | `--git-mount=ro\|rw\|off` | automatic [Git metadata mounts](#git-metadata-for-linked-worktrees) for a linked worktree at the launch directory; default `ro`; independent of `--no-git` and `--no-config-mounts` |
-| `--no-config-mounts` | skip this launch's automatic [config mounts](#config-mounts-user-config) (the user config's `mounts`); an explicit `--mount`, including `--mount NAME`, credentials, persisted paths and every config check still apply |
+| `--no-config-mounts` | skip this launch's automatic [config mounts](#config-mounts-user-config) (the adopted top-level `mounts` defaults); an explicit `--mount`, including `--mount set:NAME`, credentials, persisted paths and every config check still apply |
 | `--root` | run the guest as root (uid 0) instead of the default host user — see [Guest user](#guest-user----root) |
 | `-t`, `--tty` | force a PTY for a **direct** command, even with redirected stdout; requires terminal stdin — see [Direct commands](#direct-commands) |
 | `-T`, `--no-tty` | force streaming I/O for a **direct** command, even from a terminal |
@@ -2165,16 +2165,19 @@ declaration merges, a different one is refused), and there is a remedy for every
 
 ### Extra and forked mounts
 
-`--mount` accepts either a bare [mount set](#named-mount-sets-user-config) name
-(`--mount agent`) or `HOST[:GUEST][:MODE]...`. A bare name is an exact lookup in
-your config's `[mount_sets]` and takes no modes; every working absolute path keeps
+`--mount` accepts either a [mount set](#named-mount-sets) reference
+(`--mount set:agent`, or `--mount set:ALIAS:NAME` for another file's set) or
+`HOST[:GUEST][:MODE]...`. A reference is an exact lookup — never a relative path,
+a directory or a tool — and takes no modes; a bare word is refused with that
+migration. Every working absolute path keeps
 this grammar, `HOST` must be absolute (the shell expands `~`, so a quoted `~/ref`
 is refused), `GUEST` must be absolute too (`GUEST` defaults to `HOST`, a mirror at
 the same absolute path — and the shell does not expand `~` after `:`, so
 `--mount /a:~/b` is refused with a hint to write the guest path absolute), and
 valid mode tokens are `ro`, `rw`, `fork`, `follow-links`, and `exclude=REL`.
 Contradictory tokens (`ro`+`rw`, `rw`+`follow-links`, `fork`+`ro`, `fork`+`rw`)
-are parse errors. Config entries differ: they accept `~/` in both path fields —
+are parse errors. Config entries differ: they accept `~/` in both path fields and
+a project-relative **host** (`./x`, `../x`, `a/b`) —
 see [Config mounts (user config)](#config-mounts-user-config).
 
 | declaration | source and behavior |
@@ -2285,7 +2288,9 @@ project:
 mounts = ["~/reference:ro", "~/scratch:/work/scratch:rw"]
 ```
 
-An entry is either a bare [mount set](#named-mount-sets-user-config) name or the
+An entry is either a [mount set](#named-mount-sets) reference —
+`set:NAME`, or `set:ALIAS:NAME` where the project config and the command line may
+name a holder (a sourced file may not) — or the
 [`--mount`](#extra-and-forked-mounts) grammar — `HOST[:GUEST][:MODE]...` with the
 same modes (`ro`, `rw`, `fork`, `follow-links`, fork-only `exclude=REL`), the same
 guest-path rules (absolute, not `/`, no `..`, `:`, `;`, `,` or control
@@ -2298,9 +2303,14 @@ core-mount collisions, the file-mount restriction, and collisions with a declare
   exactly as an unquoted `--mount ~/ref` is expanded by the shell — so
   `~/Library/Caches/kache:~/.cache/kache:rw` binds `$HOME/Library/Caches/kache`
   from the host at `$HOME/.cache/kache` in the guest. A guest `~/` means your
-  *host* home under `--root` too, never `/root`. No other relative form is
-  accepted in either field: `$HOME/x`, `${HOME}/x`, `~`, `~user/x`, `rel` and
-  `./x` are rejected — there is no environment expansion. A `$HOME` ending in `/`
+  *host* home under `--root` too, never `/root`. A host starting with `.` or
+  containing `/` (`./x`, `../x`, `a/b`) is **project-relative** and expands
+  against the captured project directory, `..` kept lexical; a bare word (`rel`)
+  is refused with the migration sentence, and `$HOME/x`, `${HOME}/x`, `~` and
+  `~user/x` are refused because there is no environment expansion. A **guest**
+  field accepts only an absolute path or `~/`: a `.`-led relative guest is
+  refused as "must be absolute", and a bare word there reads as an unknown mode
+  keyword instead (the same rule that tells `HOST:GUEST` from `HOST:MODE`). A `$HOME` ending in `/`
   therefore produces `//`, which is also what the shell gives you; the guest is
   normalized after expansion, so `/h//x` and `/h/x` are one claim.
 - The spelling is preserved, never canonicalized, because fork identity depends
@@ -2335,9 +2345,11 @@ distinct mounts.
 Selected config mounts apply to catalog tools (including the shipped ones), your
 own project-defined tools, `shell`, and the [direct](#direct-commands) `run` /
 `--` routes. `setup`'s verification guest ignores them, and `image pull` boots
-no guest. Project and built-in configs may not declare
-`mounts` at all: an empty `mounts = []` is refused there too, because mere
-presence, not non-empty contents, is what asks for authority.
+no guest. The built-in config may not declare `mounts` at all: an empty
+`mounts = []` is refused there too, because mere presence, not non-empty
+contents, is what asks for authority. The user config, the project config and an
+`allow = true` source may each declare one; the project's and the sources' are
+adopted through their own verified read (ADR-0076).
 
 **The file must be trusted.** A user config that contains `mounts` — even
 `mounts = []` — must pass the same verified-file policy as `[network]`: a regular
@@ -2377,8 +2389,8 @@ It is a launch option, so it goes before the verb ([launch options go before the
 tool verb](#launch-options)): write `agent-vm --no-config-mounts shell`, not `agent-vm shell --no-config-mounts`,
 because after the tool verb it is a tool argument forwarded verbatim and the
 config mounts still apply. It disables the automatic selection and its
-preparation only. Explicit `--mount` (including `--mount NAME`, which still
-applies a [named set](#named-mount-sets-user-config)), credentials, persisted
+preparation only. Explicit `--mount` (including `--mount set:NAME`, which still
+applies a [named set](#named-mount-sets)), credentials, persisted
 paths, agent-vm's own project/state mounts, egress authority, and every config
 check (schema, mount sets, references and cycles, file trust) are unchanged: a
 broken or untrusted mount config still fails the launch, because that is a
@@ -2393,7 +2405,7 @@ recent `[table]` header, so write it **before the first one**:
 |---|---|
 | `mounts = ["~/ref:ro"]` before any header | top-level; verified and selected |
 | `[network]` then `mounts = [...]` | a network setting: refused with `[network]: mounts is not a network setting; a top-level mounts list must be written before the first table header` |
-| `[[tools]]` … then `mounts = [...]` | that full tool's **own** mount list (a supported construct, not a scoping mistake); a project or built-in tool declaring one is refused |
+| `[[tools]]` … then `mounts = [...]` | that full tool's **own** mount list (a supported construct, not a scoping mistake); a project tool's list resolves through the project scope, and a built-in tool declaring one is refused |
 | `[mounts]` (table form) | top-level and present, so verified, then `mounts: must be an array of strings` |
 | `[tools.env]` with `mounts = "~/private:ro"` | a legitimate **environment variable** named `mounts`; no mount is selected and no authority is asked for |
 | `[[tools]]` with `mounts = 7` | a wrong type, still authority-bearing first, then `tools[0].mounts: must be an array of strings` |
@@ -2401,8 +2413,10 @@ recent `[table]` header, so write it **before the first one**:
 | `[mount_sets.foo]` (nested table) | refused: a set's value must be an array of declarations or set names |
 | `mount_sets = []` or any non-table | `mount_sets: must be a table of named arrays of mount declarations` |
 
-The `==> Mounts:` header names the file, and the `[mount_sets]` names that
-actually supplied one of this launch's declarations:
+The `==> Mounts:` header names every file that supplied one of this launch's
+declarations, and the `[mount_sets]` names that actually did. When two files
+contribute a set of the same name, each is rendered `ALIAS:NAME`; one file's
+bytes are unchanged:
 
 ```text
 ==> Mounts: 3 (config "/Users/you/.config/agent-vm/config.toml", set pi-agent)
@@ -2424,15 +2438,19 @@ there is nothing to report: no declared mount, nothing withheld.
 > (below); tool-specific mount lists arrived in 0.7.15
 > ([below](#tool-specific-config-mounts)).
 
-### Named mount sets (user config)
+### Named mount sets
 
-A **mount set** is a named list of mount declarations in the same user config.
-Declaring one mounts nothing — only the defaults list, a tool's own `mounts`
-list, or an explicit `--mount` selects it — and a set may name other sets:
+A **mount set** is a named list of mount declarations in any config file a
+launch reads: the user config, the project config, or a file the project
+sources. Declaring one mounts nothing — only the defaults list, a tool's own
+`mounts` list, a nested set entry, or an explicit `--mount` selects it — and a
+set may name other sets. A **sourced** file's `set:NAME` resolves inside that
+file only, and a qualified spelling is refused there; the project config and
+the command line may name the holder with `set:ALIAS:NAME`:
 
 ```toml
 # at the top of the file, before any [table] header
-mounts = ["agent"]           # optional automatic selection
+mounts = ["set:agent"]       # optional automatic selection
 
 [mount_sets]
 agent = [
@@ -2440,13 +2458,13 @@ agent = [
   "~/.agents",
   "~/.config/github-app:ro",
 ]
-pi-agent = ["agent", "~/.pi:fork"]
+pi-agent = ["set:agent", "~/.pi:fork"]
 empty = []
 ```
 
 ```sh
-agent-vm --mount agent shell
-agent-vm --no-config-mounts --mount pi-agent shell
+agent-vm --mount set:agent shell
+agent-vm --no-config-mounts --mount set:pi-agent shell
 ```
 
 The first selects that set for one launch. The second suppresses the automatic
@@ -2459,9 +2477,10 @@ persisted paths.
 `[A-Za-z0-9_.-]`. So `agent`, `pi-agent`, `_local`, `a.b` and `A` are names, and
 `A` differs from `a`. `agent:ro`, `-agent`, `--mount`, `../x`, `./x`, `~x`,
 `a/b`, `a b` and any non-ASCII spelling are not. Tool, route and command words are
-not reserved: a set may be called `pi` or `shell`, and `--mount pi` selects the
-set and never a tool. The config's own top-level field names are reserved —
-`mounts`, `mount_sets`, `network`, `image`, `tools` and `egress_sets` — because
+not reserved: a set may be called `pi` or `shell`, and `--mount set:pi` selects the
+set and never a tool. The config's own eleven top-level field names are reserved —
+`default_tools`, `egress_sets`, `image`, `mounts`, `mount_sets`, `network`,
+`sources`, `tools`, `use_egress`, `use_mounts` and `use_tools` — because
 TOML assigns a key to the most recent `[table]` header, so a top-level key written
 after `[mount_sets]` lands in that table. Refusing those names turns the scoping
 mistake into one sentence that names it, instead of `mounts = [...]` quietly
@@ -2471,13 +2490,16 @@ set and no inference from tool names.
 **`--mount` and config entries share one classification.** A host segment
 starting with `/` or `~/` is a path and keeps the whole `HOST[:GUEST][:MODE]...`
 grammar, so every absolute `--mount` that works today still works and is never
-reclassified. A valid bare name is an exact set lookup: no case folding, no
-trimming, no cwd-relative path, no directory discovery and no tool fallback, so a
-directory named `agent` in your project changes nothing. Anything else goes to the
-path grammar and is refused as it always was (`./x`, `~x`, `$X`, `a b`). A name
-with any `:` — `agent:ro`, `agent:fork`, `agent:/guest`, `agent:exclude=x` — is
-refused: a set reference is a bare name, and modes, guest paths and exclusions
-belong to the path declarations *inside* the set.
+reclassified. A `set:` entry is a reference and a lookup: `set:NAME`, or
+`set:ALIAS:NAME` where an alias is allowed — exactly two colons, so
+`set:agent:ro` is source `agent`'s set `ro`, never a modifier, and
+`set:agent:ro:fork` is malformed. A config file may also write a project-relative
+host (`./x`, `../x`, `a/b`), which expands against the captured project directory,
+and `..` is kept lexical rather than normalized. A valid bare word is **refused**
+in both routes — `mounts = ["agent"]` names neither the set nor the path — with a
+sentence that offers `set:NAME` for the set and `./NAME` (config) or an absolute
+path (`--mount`) for the path. Everything else goes to the path grammar and is
+refused as it always was (`~x`, `$X`, `a b`).
 
 **Everything is validated at load, whether or not anything selects it.** Unknown
 names, an invalid definition and a set-reference cycle are config errors, in an
@@ -2502,8 +2524,8 @@ and shorter tool lists per launch, not to opt out, because load validation runs
 regardless.
 
 **Declarations are inert; selection is what mounts.** A `[mount_sets]` table (an
-empty one included) and an empty set select nothing, and a sets-only file prints
-no `==> Mounts:` section. Repeated paths, a set named twice and a shared
+empty one included) and an empty set select nothing — in every tier — and a
+sets-only file prints no `==> Mounts:` section. Repeated paths, a set named twice and a shared
 nested set all deduplicate to one bind per declaration. Differing declarations at
 one guest path are refused in every combination — default versus set, set versus
 set, and `--mount` versus a selected set, in either order — with both declared
@@ -2533,8 +2555,11 @@ that does not exist — its source is never stat'd, opened or canonicalized at l
 — so it cannot block an unrelated launch. Selecting it fails that launch in
 preflight, naming `mount_sets["NAME"][I] in "<file>"`, unless an already
 initialized `:fork` copy is reusable. A sets-only config is authority-bearing
-exactly like one with `mounts`, and is refused from the project and built-in
-tiers: a project cannot declare sets and cannot select a user name.
+exactly like one with `mounts`, in every tier: a set table loads in the user
+config, the project config and a sourced file, and selects nothing until a launch
+names it. Only the compiled-in catalog still refuses one, by presence. Project
+sites resolve through the same scope `--mount` does — `set:NAME` for the one file
+that declares it, `set:ALIAS:NAME` to name the holder outright.
 
 > **Added in 0.7.13.** ADR-0048 is the accepted design for named sets,
 > [ADR-0046](docs/adr/0046-verified-user-config-mounts.md) the verified-file rule
@@ -2566,9 +2591,12 @@ explicit --mount
   each referenced definition's declaration join in the order they appear in the
   file, so a referenced definition declared earlier is folded in earlier. Two
   different declarations at one guest path are refused, naming both sites.
-- **User config only.** A project or built-in tool that declares `mounts` — even
-  `mounts = []` — is a load error. A project tool cannot reach a user mount by
-  naming a user tool, by `*`, or transitively.
+- **A project tool's list resolves; a built-in one is refused.** A project
+  `[[tools]]` entry may declare `mounts` — even `mounts = []` — and its list is
+  answered through the project scope after every source has been read, so it may
+  select the project's own set, the user config's, or a source's by alias. A
+  built-in tool declaring one is still a load error. A project tool cannot reach
+  a user mount by naming a user tool, by `*`, or transitively.
 - **Presence grants nothing by itself.** Declaring a list is not access; a launch
   must select it. But presence *is* what makes the file authority-bearing, so
   `mounts = []` still requires `config.toml` to be your own regular file.
@@ -2583,7 +2611,8 @@ explicit --mount
   launched tool's own and inherited lists — while `--mount`, providers,
   credential requests, persistence and every config check keep working.
 - **One selector.** A tool list accepts exactly what the defaults list accepts:
-  `HOST[:GUEST][:MODE]…` and bare mount-set names.
+  `HOST[:GUEST][:MODE]…`, project-relative hosts, and `set:[ALIAS:]NAME` (an alias
+  only where the entry sits in the project config or on the command line).
 
 #### `tools` inherits mounts, including for the shell
 
@@ -2627,7 +2656,7 @@ name = "dsh"
 command = "dsh"
 args = ["web"]
 persist = [".dsh"]
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [[tools]]
 name = "pi"
@@ -2638,7 +2667,7 @@ args = []
 tools = ["claude", "codex"]
 credentials = ["antigravity"]
 persist = []
-mounts = ["agent", "~/.pi:fork"]
+mounts = ["set:agent", "~/.pi:fork"]
 
 [[tools]]
 name = "codex"
@@ -2649,7 +2678,7 @@ args = []
 credentials = ["openai"]
 persist = []
 env = { CODEX_HOME = "/agent-vm-state/codex" }
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [[tools]]
 name = "opencode"
@@ -2659,7 +2688,7 @@ command = "opencode"
 args = []
 credentials = ["openai", "opencode-static"]
 persist = []
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [[tools]]
 name = "claude"
@@ -2669,7 +2698,7 @@ command = "claude"
 args = ["--dangerously-skip-permissions"]
 credentials = ["anthropic"]
 persist = []
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [[tools]]
 name = "copilot"
@@ -2678,7 +2707,7 @@ command = "copilot"
 args = ["--allow-all-tools"]
 credentials = ["copilot"]
 persist = []
-mounts = ["agent"]
+mounts = ["set:agent"]
 
 [[tools]]
 name = "shell"
@@ -2698,7 +2727,7 @@ agent-vm pi                      # agent set + Pi fork + both tools' lists
 agent-vm claude                  # agent set only
 agent-vm shell                   # default_tools, so all of the above too
 agent-vm --no-config-mounts pi   # nothing automatic; Pi still gets its own tools' facts
-agent-vm --no-config-mounts --mount agent pi   # only the explicit set
+agent-vm --no-config-mounts --mount set:agent pi   # only the explicit set
 ```
 
 To stop the shell exposing them, add one field to the **full** shell definition
@@ -3268,7 +3297,9 @@ Adoption is ordered, and the project config always outranks what it sourced:
   deduplicate; differing ones are a load error naming both files.
 - **`[network]`**: `allow_egress` entries union in the same order; group booleans
   OR-union across the sources and an explicit project boolean overrides them.
-  `set:NAME` references stay the user config's alone until #738.
+  A `set:[ALIAS:]NAME` reference resolves through the project scope: a `use_egress`
+  choice, then the one source that declares the name, and `set:ALIAS:NAME` names
+  its source outright.
 - **`default_tools`**: each `allow = true` source's list contributes in
   `[[sources]]` order, after the project config's own list. A source entry names
   a tool that source declares; the effective grant is the union of every
@@ -3332,8 +3363,9 @@ When the project config sources nothing at the user path, the user row reads
 the verified default user config, a trusted source, the host-managed project
 config, or an approved `trust = false, allow = true` source. An `allow = false`
 source may declare them, but they stay inert after its pin check
-(ADR-0076, ADR-0077). `[mount_sets]` and `[egress_sets]` remain the default user config's
-alone until #738. See [Persisted grants](#persisted-grants-user-config) and
+(ADR-0076, ADR-0077). `[mount_sets]` and `[egress_sets]` are declarations in any
+config file a launch reads, the default user config included. See
+[Persisted grants](#persisted-grants-user-config) and
 [Config mounts](#config-mounts-user-config).
 
 ```toml
@@ -4977,8 +5009,8 @@ Narrowed by: credential rules; GitHub repos gregwebs/agent-vm
 ```
 
 **`VIA`** is the source that granted the row: the egress reference you wrote
-(`set:NAME`), the bare name of the declared tool whose own request granted it,
-or `-` when an entry granted it directly. A nested set counts toward the
+(`set:[ALIAS:]NAME`), the bare name of the declared tool whose own request granted
+it, or `-` when an entry granted it directly. A nested set counts toward the
 reference you wrote.
 
 **`SOURCE`** is one of `persisted grant` (your `[network]` table, or a group it
@@ -5201,7 +5233,7 @@ section has printed.
 > the entry is an error instead. Texts that were previously invalid (`tool:0`,
 > `tool:0443`, `tool:53`, `tool:65536`) can now resolve too, for a tool of that
 > name. Rewrite such entries as `tcp://tool:P` **before upgrading** to keep the
-> old meaning. See [Egress references](#egress-references-user-config).
+> old meaning. See [Egress references](#egress-references).
 >
 > **Reverted in 0.8.2.** `tool:NAME` was removed
 > ([ADR-0075](docs/adr/0075-explicit-tool-authorization.md)), so `tool:P`
@@ -5210,7 +5242,9 @@ section has printed.
 > a tool is now a load error naming its position.
 
 > **Upgrade note (0.7.32): `set:PORT` hostnames.** An `allow_egress` entry that starts with `set:` in any ASCII case — other than a `set://…` URL, which is still refused as an unsupported scheme — is now an **egress set reference**, not an allowance. Before 0.7.32, `set:8443` meant the hostname `set` on port 8443. The texts whose meaning changes are exactly every ASCII-case variant of `set:P` for canonical decimal `P` in 1–65535 except 53 and 853, and texts that were previously invalid (`set:0`, `set:0443`, `set:53`, `set:65536`) can now resolve too.
-> Unlike the `tool:` note above, this one **is fail-closed**: an existing entry names a set, and a file that does not declare one is refused. A trusted user file that declares no `[egress_sets]` refuses the entry as an unknown set; with no user file at all it is "no egress sets"; against an unsafe (symlinked or writable) tools-only file it is the egress-reference refusal. Nothing is silently re-granted — only a later edit that declares a set of that name can grant anything. Rewrite such entries as `tcp://set:P` to keep the old meaning. See [Egress sets](#egress-sets-user-config).
+> Unlike the `tool:` note above, this one **is fail-closed**: an existing entry names a set, and a file that does not declare one is refused. A trusted user file that declares no `[egress_sets]` refuses the entry as an unknown set; with no user file at all it was "no egress sets" (since 0.8.7 both cases are the one `no file this project reads …` refusal — see below); against an unsafe (symlinked or writable) tools-only file it is the egress-reference refusal. Nothing is silently re-granted — only a later edit that declares a set of that name can grant anything. Rewrite such entries as `tcp://set:P` to keep the old meaning. See [Egress sets](#egress-sets).
+>
+> **Updated in 0.8.7 (#738):** a `set:NAME` reference is resolved by the project scope — the project's own set, then a `use_egress` choice, then the one file that declares the name — and `set:ALIAS:NAME` names a holder outright. A bare name that reaches no file is now one refusal, `no file this project reads declares an egress set of that name`, with or without a user config file; the fail-closed property is unchanged. See [Egress sets](#egress-sets).
 >
 > **Also in 0.7.32: `egress_sets` is a reserved set name.** The new field is a top-level field, so it is reserved in **both** named-set tables. An existing `[mount_sets]` set called `egress_sets` is now refused at load — `mount_sets[0]: egress_sets is not a mount set; a top-level egress_sets must be written before the first table header (keys after [mount_sets] belong to it)` — and it is not a `set:` in `allow_egress` that also breaks, so the fix is local: rename the mount set. This fails closed; nothing is renamed or silently dropped on your behalf.
 
@@ -5264,12 +5298,14 @@ grants back.
 The same numeric and hostname grammar applies; an empty table grants nothing
 but still requires a verified file.
 
-A CLI `--allow-egress set:NAME` needs the same
-verified user file, because it resolves against that file's own `[[tools]]` or
-`[egress_sets]`; the entry stays a CLI grant for that launch only. A tools-only
-symlink works without one. See
-[Egress references](#egress-references-user-tools) and
-[Egress sets](#egress-sets-user-config).
+A CLI `--allow-egress set:[ALIAS:]NAME` resolves through the load's scope, so
+every file it reaches must pass its own read: the verified user config for
+`home`'s set, a source's route (or its pin, once approved) for that source's. A
+bare name that reaches no file is refused. The entry stays a CLI grant for that
+launch only, and a tools-only symlinked config still loads when no reference
+names it. See
+[Egress references](#egress-references) and
+[Egress sets](#egress-sets).
 
 The config must be a regular file, **not a symlink**, with one hard link, owned
 by you and not group/other-writable (`0600` or `0644` is fine). Its immediate
@@ -5394,7 +5430,7 @@ tag, and a launch with no sources at all still prints none. `==> list: agent-vm
 access egress` appears once, directly after the hostname lines, only when a line
 hid a name. Address, group, proxy, override and DNS lines are unchanged. See
 [Persisted grants](#persisted-grants-user-config) and
-[Egress references](#egress-references-user-tools), and
+[Egress references](#egress-references), and
 [Seeing what a session may reach](#seeing-what-a-session-may-reach) for the full
 table behind the pointer.
 
@@ -5475,6 +5511,11 @@ automatically. It is the one key that grants something no launch asked for:
   bare-name rank or `use_tools`. Only the project config may write a qualified
   entry; the user config's own list and a source's list stay bare, because a
   source grants only what it declares.
+- **`use_mounts`/`use_egress` are the same shape for a lookup.** They say which
+  source settles a bare `set:NAME` in a mount list or `[network]`, in the project
+  config **and** on `--mount`/`--allow-egress`. Unlike `use_tools`, they settle no
+  route: a set reference is a lookup any number of files may make, so settling one
+  takes nothing away from another file.
 - **A contributor must pass its own read.** A blocked contributor refuses the
   shell launch with its verdict rather than shrinking the grant, and a first
   launch from a source whose bytes are not approved needs the review described
@@ -5544,19 +5585,19 @@ Rules:
 `agent-vm access egress` shows every granted name, and `--allow-egress` includes
 only the ones a flag added.
 
-### Egress references (user config)
+### Egress references
 
 `set:NAME` is now the only egress reference. It grants the compiled closure of a
-user `[egress_sets]` entry — see [Egress sets](#egress-sets-user-config). The
+`[egress_sets]` entry — see [Egress sets](#egress-sets). The
 verified-read requirement, entry-level attribution, the closure budget and the
 "declaring grants nothing" rule are all unchanged.
 
-### Egress sets (user config)
+### Egress sets
 
 A **named egress set** is a list of allowances you write once and select by name.
-Declare it in `[egress_sets]` in your **user** file, and reference it with
-`set:NAME` in persisted `[network] allow_egress`, in `--allow-egress`, or inside
-another set:
+Declare it in `[egress_sets]` in any file the launch reads — your user file, the
+project config, or a file the project sources — and reference it with `set:NAME`
+in persisted `[network] allow_egress`, in `--allow-egress`, or inside another set:
 
 ```toml
 [[tools]]
@@ -5608,9 +5649,12 @@ user config.toml (one verified read)
 
 Rules:
 
-- **User tier only.** A project or built-in `[egress_sets]` is refused by
-  presence, empty table included: `egress_sets cannot be declared by the project
-  config; declare egress sets in the user config and select them with set:NAME`.
+- **Sets live in any file.** A project config and every sourced file may declare
+  `[egress_sets]`, and the built-in catalog still refuses one by presence, empty
+  table included: `egress_sets cannot be declared by the built-in config; declare
+  sets in a project or sourced config and select them with set:NAME`. A sourced
+  file's `set:NAME` resolves inside that file; the project config and the command
+  line may write `set:ALIAS:NAME`.
 - **Presence verifies the file.** A file that declares `[egress_sets]` is
   authority-bearing, so it must be a regular, singly-linked file owned by you in
   a directory you own. An empty table counts.
@@ -5621,9 +5665,12 @@ Rules:
   Numeric names (`8443`) are valid names. The `set:` prefix folds case; the name
   does not.
 - **Nesting and forward references.** A set may list literals and `set:NAME`, and
-  may name a set declared before or after it. Each name resolves against **the
-  same file's own `[egress_sets]`** — never the project tier, never the shipped
-  catalog. A tool is not a set member: launch the declared tool instead
+  may name a set declared before or after it. In a sourced file each name
+  resolves against **that file's own `[egress_sets]`**; in the project config a
+  bare name resolves to the project's own set first, then a `use_egress` choice,
+  then the one source that declares it, and a qualified `set:ALIAS:NAME` always
+  names its holder. The shipped catalog declares none. A tool is not a set
+  member: launch the declared tool instead
   ([Tool authorization](#tool-authorization-the-declaration-is-the-verb)).
 - **Cycles are config errors**, including a cycle in a set nothing references.
   The error names the entry that closes it:
@@ -5654,8 +5701,10 @@ Rules:
   (`==> Egress policy: all guest egress denied …`) until an entry says
   `set:allow_egress`. `allow_egress` is a key of `[network]`, so write it under
   that header — and write every top-level assignment before the first header.
-- **A mount set may not be called `egress_sets`**: the six top-level field names
-  are reserved set names in both tables.
+- **A mount set may not be called `egress_sets`**: the eleven top-level field
+  names are reserved set names in both tables. `use_mounts`/`use_egress` are
+  root-only as well, so a later assignment of either is refused by the placement
+  gate before it could name a set.
 
 Notices, for `[network] allow_egress = ["set:agents"]` on the config above:
 
@@ -5688,12 +5737,39 @@ A `set:` reference is named without its prefix — `agents (2)` — because it a
 reads as a name; a declared tool's grant keeps its own tag, `(tool fetcher)`, so it cannot be mistaken for a
 hostname.
 
+When one view shows **two files holding the same set name**, the label carries the
+holder: a source's set renders `alias:NAME` and the project's own renders the bare
+`NAME` (which is exactly what a bare reference resolves to). Every other view —
+one holder to a name, or a name only one file holds — keeps the bytes above.
+
 `agent-vm doctor` lists each persisted entry-level reference with its flattened
-closure (64 items, then `+N more`):
+closure (64 items, then `+N more`), under the file that wrote it:
 
 ```text
 persisted egress references in "/home/u/.config/agent-vm/config.toml" [network]:
   set:agents -> tcp://api.openai.com:443, tcp://api.anthropic.com:443, git.corp.example, tcp://registry.corp.example:8443, 10.0.0.5/32
+```
+
+A reference the project config wrote and a user set answered prints under the
+project's own header, with the holder named beside the spelling — the edit is in
+the project file, the set is not:
+
+```text
+persisted egress references in "/path/to/project/config.toml" [network]:
+  set:home:corp (user config "/home/u/.config/agent-vm/config.toml") -> tcp://git.home.example:443
+```
+
+A reference **two files wrote** prints under each author, in that file's own
+first-use order, and the holder is named when it is not the author. The second
+`corp` identity here is authored by `team`'s own `[network]` and again by the
+project:
+
+```text
+persisted egress references in "/home/u/team.toml" [network]:
+  set:corp -> tcp://git.team.example:443
+persisted egress references in "/path/to/project/config.toml" [network]:
+  set:team:corp (source team "/home/u/team.toml") -> tcp://git.team.example:443
+  set:home:corp (user config "/home/u/.config/agent-vm/config.toml") -> tcp://git.home.example:443
 ```
 
 Upgrading is where this can surprise you: see the
@@ -5904,7 +5980,9 @@ prefix are buffered, then blocked. Conclusively binary first flights pass
 unchanged, and a server-first banner relays before the handler waits for client
 bytes. This narrows what numeric grants carry; it never widens a hostname rule.
 
-Project `[network]` can never grant authority. Verified user-tier grants merge
+A project `[network]` is authority too: the project config adopts its own
+allowances and group booleans through its own verified read, a source's only
+when `allow = true` and its pin is approved (ADR-0076). Adopted grants merge
 with launch flags as described in [Persisted grants](#persisted-grants-user-config).
 
 ## Troubleshooting

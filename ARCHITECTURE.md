@@ -47,16 +47,16 @@ crates/agent-vm/src/
 ├── egress_grammar.rs       # shared scheme/target/port grammar and allowance errors
 ├── egress_policy.rs        # allowance dispatch + launch egress authority (default-deny)
 ├── egress_hostname.rs      # hostname allowance acceptance, port scope, Domain rule assembly
-├── egress_reference.rs     # set:NAME → a user `[egress_sets]` closure; one proved
-│                           #   prefix claim, one namespace (ADR-0059, #511, ADR-0075)
+├── egress_reference.rs     # set:[ALIAS:]NAME → a config file's `[egress_sets]` closure; one
+│                           #   proved prefix claim, one namespace across holders (ADR-0059, #511, ADR-0080)
 │   └── sets.rs             #   the egress-set graph: names, references, cycles, budgeted closures
 ├── dns_name.rs             # shared ASCII DNS label byte kernel (credential + egress)
 ├── network.rs              # published ports, proxy notice, launch Plan, LivePolicyPlan (ADR-0066)
 ├── network_requests.rs     # tool requests: parse, coverage report (never authority)
 ├── mount.rs                # --mount grammar and volume wiring
-├── config_mounts.rs        # user-tier `mounts` + `[mount_sets]`: schema, `~/` expansion, load-time claim
+├── config_mounts.rs        # every tier's `mounts` + `[mount_sets]`: schema, `~/` and `./` hosts, load-time claim
 │   └── sets.rs             #   the set graph: names, references, cycles, indexed bounded closures
-├── mount_selection.rs      # one launch's declarations: verified user defaults, then argv (paths or names)
+├── mount_selection.rs      # one launch's declarations: adopted config defaults, then argv (paths or `set:` lookups)
 ├── config_authority.rs     # ADR-0040 verified read: one gate for [network], mounts,
 │                           #   mount_sets and egress_sets (four presence triggers)
 ├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
@@ -162,9 +162,9 @@ A launch is one pass, and the ordering is load-bearing:
    `msb`/the runtime. What it guarantees is that no later stage reads a catalog
    entry at multiple sites, and that a `Direct` target reads none at all.
 4. Still inside `run::launch`, in order: image selection, the network plan,
-   the launch's mount selection (`mount_selection::select`: the verified user
-   config's `mounts` defaults unless `--no-config-mounts`, then argv `--mount`,
-   whose bare names select a user `[mount_sets]` entry),
+   the launch's mount selection (`mount_selection::select`: the adopted
+   config `mounts` defaults unless `--no-config-mounts`, then argv `--mount`,
+   whose `set:` references resolve through the load's `LaunchScope`),
    `git_metadata::discover` (the automatic Git metadata mounts for a linked
    worktree at the launch directory; it reads `.git`, `commondir` and two `HEAD`s
    and writes nothing, so it stays on the near side of the fork boundary —
@@ -204,7 +204,9 @@ and two files declaring one name leave the bare name in conflict. The top-level
 `default_tools` decides what `agent-vm shell` provisions automatically (and what
 a direct command gets when a config wrote the key), and the project's
 `use_tools` settles which source a bare default name means (ADR-0079).
-Neither key is a reference namespace. Each
+Neither key is a reference namespace. A project `use_mounts`/`use_egress` list
+settles a bare `set:[ALIAS:]NAME` lookup instead — in the project config and on
+both flags, because a lookup takes no route away from another file. Each
 launch winner's closure is resolved over the definitions that share its
 **declaring file** (#395), so a project `helper` that names `pi` gets the
 project's `pi` whichever file owns the bare name — and a name that only another file
@@ -360,18 +362,20 @@ table.
 ### Extra and forked mounts: `ro`, `rw`, `fork`, `follow-links`
 
 **Four declaration inputs, one seam.** `--mount` is not the only way a launch
-can ask for a mount: a verified user config's top-level `mounts` selects
+can ask for a mount: a config file's top-level `mounts` selects
 [mounts for every launch](docs/adr/0046-verified-user-config-mounts.md), its
-`[mount_sets]` table names reusable lists that either input may select by name
-([ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md)),
+`[mount_sets]` table names reusable lists that any selecting entry may name
+([ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md),
+[ADR-0080](docs/adr/0080-sets-are-inert-declarations-in-every-tier.md)),
 and a linked worktree at the launch directory contributes its Git metadata
 directly ([ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md)).
 `mount_selection::select` is the only place that decides *which sources* one
-launch requests — the user config's defaults unless `--no-config-mounts`, then
-argv in order, each entry classified as a path or an exact set name — and it does
+launch requests — the adopted defaults unless `--no-config-mounts`, then argv in
+order, each entry classified as a path or a `set:[ALIAS:]NAME` lookup through
+the load's scope — and it does
 no I/O, so an unselected declaration (or an unused set's missing source) can name
 a path that does not exist without blocking a launch, `doctor` or `--help`.
-`--no-config-mounts` removes the defaults only: an explicit `--mount NAME` still
+`--no-config-mounts` removes the defaults only: an explicit `--mount set:NAME` still
 selects its set, and every load-time check still runs. Everything after it is
 shared: `mount::prepare` receives one ordered `MountRequests` whose elements carry
 their origin, applies one claim rule (identical declarations at one guest path

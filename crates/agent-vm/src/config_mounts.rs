@@ -19,7 +19,7 @@
 //!   selects nothing.
 //! * **Declarations are inert.** A definition mounts nothing. Only the defaults
 //!   list, a *selected* tool's own list (plus the lists its transitive
-//!   same-file `tools` closure declares) and an explicit `--mount NAME` select
+//!   same-file `tools` closure declares) and an explicit `--mount set:NAME` select
 //!   filesystem access. A tool list is therefore a selection source only for a
 //!   launch of that tool; a `[mount_sets]` definition is never one.
 //! * **The whole graph is validated at load.** Every declared set's transitive
@@ -67,8 +67,8 @@ mod sets;
 #[cfg(test)]
 pub(crate) use sets::MAX_MOUNT_SET_EXPANSION_WORK;
 pub(crate) use sets::{
-    MountExpansionWork, UserMounts, merge_adopted_mounts, merge_tool_mounts,
-    parse_declared_tool_mounts,
+    DeclaredMounts, MountExpansionWork, MountSetTable, UserMounts, merge_adopted_mounts,
+    merge_tool_mounts,
 };
 // The walk's colour kernel and its two types are the only part of the mount-set
 // graph the egress-set graph reuses (#511): "is this edge a cycle, a descent or
@@ -76,9 +76,11 @@ pub(crate) use sets::{
 // better than two that could drift.
 pub(crate) use sets::{VisitDecision, VisitState, visit_decision};
 
+pub(crate) use crate::set_reference::ReferencePolicy;
+
 use crate::{
     config::quoted_str,
-    config_authority::{AdoptedAuthority, AuthorizedConfig},
+    config_authority::AuthorizedConfig,
     mount::{
         ExtraMount, HostSyntax, MountRequest, MountSpecError, MountSpecErrorKind, expanded_entry,
         parse_mount_spec, same_declaration,
@@ -92,7 +94,7 @@ verus! {
 ///
 /// Deliberately **not** `ToolName`'s alphabet: a leading `-` would read as a flag
 /// to an outer script, `/` and `:` would make a name look like a path or a
-/// modifier, and reserving launch-verb words would forbid `--mount pi` selecting
+/// modifier, and reserving launch-verb words would forbid `--mount set:pi` selecting
 /// the set a user named `pi`.
 pub open spec fn mount_set_name_first_byte_ok(byte: u8) -> bool {
     (b'a' <= byte && byte <= b'z')
@@ -394,9 +396,21 @@ pub(crate) struct MountValues<'a> {
 pub(crate) enum MountSelector {
     /// An ordinary `HOST[:GUEST][:MODE]...` declaration.
     Direct(ExtraMount),
-    /// A reference to the user-defined set of this name. Selected only when this
-    /// entry is; the definition itself mounts nothing.
-    Set(MountSetName),
+    /// A `set:NAME` / `set:ALIAS:NAME` reference. Selected only when this entry
+    /// is; the definition itself mounts nothing.
+    Set(crate::set_reference::SetReference),
+}
+
+/// A bare word, refused with the two spellings that work (G1).
+///
+/// `name` is the *validated* set name, so the suggestion can only ever be
+/// `set:` + a name some file could declare. `modified` is "the entry carried a
+/// `:` after the name" — `agent:ro` — which the sentence answers with the
+/// modes-go-on-members clause instead of pretending a mode is a qualified lookup.
+#[derive(Clone, Debug)]
+pub(crate) struct BareWord {
+    pub(crate) name: MountSetName,
+    pub(crate) modified: bool,
 }
 
 /// Why one entry was not a usable selector.
@@ -408,64 +422,88 @@ pub(crate) enum MountSelector {
 #[derive(Debug)]
 pub(crate) enum SelectorError {
     Direct(MountSpecError),
-    /// A valid set name followed by `:` — `agent:ro`, `agent:fork`,
-    /// `agent:/guest`. Modes, guest paths and exclusions belong to the path
-    /// declarations *inside* a set, so this is refused rather than reinterpreted.
-    SetModifier,
+    /// A valid bare name with no `set:` prefix. Once relative paths are legal the
+    /// same text has two candidate meanings, so it has neither (G1).
+    BareWord(BareWord),
+    /// `set:` followed by something that is not one name or an alias plus a name
+    /// — `set:a:b:c`, `set::b`, `set:a:`, or a name outside the name grammar.
+    MalformedReference,
 }
 
 impl SelectorError {
     /// The `--mount` rendering. A historic grammar refusal keeps its exact bytes;
-    /// the set-reference refusal is new text, so it can only add.
+    /// the two new refusals can only add.
     pub(crate) fn into_cli(self, entry: &str) -> anyhow::Error {
         match self {
             Self::Direct(error) => error.into_cli(),
-            Self::SetModifier => anyhow::anyhow!(
-                "--mount value {entry:?}: a mount-set name is a bare name; modes, a guest path \
-                 or exclusions belong to the paths declared inside the set"
+            Self::BareWord(word) => {
+                let modes = if word.modified {
+                    " (modes go on its members)"
+                } else {
+                    ""
+                };
+                anyhow::anyhow!(
+                    "--mount value {entry:?}: a bare word is not a mount declaration; write set:{} \
+                     for the set{modes}, or an absolute path such as {:?}",
+                    word.name.as_str(),
+                    format!("$PWD/{entry}")
+                )
+            }
+            Self::MalformedReference => anyhow::anyhow!(
+                "--mount value {entry:?}: a mount-set reference is set:NAME or set:ALIAS:NAME"
             ),
         }
     }
 }
 
 verus! {
-/// The three measured facts the selector classification needs.
+/// The four measured facts the selector classification needs.
 ///
-/// Named fields rather than three adjacent booleans: two of them (`path` and
-/// `name`) are both "this host segment looks like something we know", and a call
-/// site that transposed them would turn a set lookup into a path lookup.
+/// Named fields rather than four adjacent booleans: several of them are "this
+/// entry looks like something we know", and a call site that transposed two would
+/// turn a set lookup into a path lookup or, worse, a relative path into a set.
 #[derive(Clone, Copy, Debug)]
 pub struct SelectorFacts {
     /// The trimmed host segment starts with `/` or `~/`.
-    pub path_spelling: bool,
-    /// The trimmed host segment satisfies decision A1.
+    pub absolute_or_home: bool,
+    /// The whole entry is a `set:` reference claim (`set://` excluded).
+    pub set_claim: bool,
+    /// The trimmed host segment is a project-relative spelling (G1).
+    pub relative_path: bool,
+    /// The trimmed host segment satisfies decision A1 *and* the entry does not
+    /// begin `set:`, so `set://x` is not a name.
     pub name_spelling: bool,
-    /// The entry has at least one `:` after the host segment.
-    pub has_modifier: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
-pub enum SelectorKind { Path, Set, ModifiedName, Other }
+pub enum SelectorKind { Path, Set, BareWord, Other }
 
 /// ADR-0018 kernel: which grammar one entry belongs to.
 ///
-/// Total over the three facts, with path spelling taking precedence, so an
-/// absolute (or `~/`) host can never be reclassified as a set name — the
-/// compatibility rule that keeps every working `--mount /abs:...` a path. A valid
-/// bare name is a set; the same name with a `:` is a refused modifier, whichever
-/// name it is; anything else goes to the direct parser, which refuses relative
-/// host spellings itself.
+/// Total over the four facts, in this precedence: an absolute or `~/` host is
+/// always a path (the compatibility rule that keeps every working `--mount
+/// /abs:...` a path, G12); a claimed `set:` is always a reference (two colons mean
+/// alias plus name, G9); a project-relative spelling is a path; a bare valid name
+/// is refused with the migration (G1); anything else goes to the direct parser,
+/// which refuses what it always refused.
 pub fn selector_kind(f: SelectorFacts) -> (k: SelectorKind)
     ensures
-        f.path_spelling ==> k == SelectorKind::Path,
-        (!f.path_spelling && f.name_spelling && !f.has_modifier) ==> k == SelectorKind::Set,
-        (!f.path_spelling && f.name_spelling && f.has_modifier) ==> k == SelectorKind::ModifiedName,
-        (!f.path_spelling && !f.name_spelling) ==> k == SelectorKind::Other,
+        f.absolute_or_home ==> k == SelectorKind::Path,
+        (!f.absolute_or_home && f.set_claim) ==> k == SelectorKind::Set,
+        (!f.absolute_or_home && !f.set_claim && f.relative_path) ==> k == SelectorKind::Path,
+        (!f.absolute_or_home && !f.set_claim && !f.relative_path && f.name_spelling)
+            ==> k == SelectorKind::BareWord,
+        (!f.absolute_or_home && !f.set_claim && !f.relative_path && !f.name_spelling)
+            ==> k == SelectorKind::Other,
 {
-    if f.path_spelling {
+    if f.absolute_or_home {
+        SelectorKind::Path
+    } else if f.set_claim {
+        SelectorKind::Set
+    } else if f.relative_path {
         SelectorKind::Path
     } else if f.name_spelling {
-        if f.has_modifier { SelectorKind::ModifiedName } else { SelectorKind::Set }
+        SelectorKind::BareWord
     } else {
         SelectorKind::Other
     }
@@ -484,22 +522,42 @@ pub(crate) fn parse_selector(
     text: &str,
     syntax: HostSyntax<'_>,
 ) -> Result<MountSelector, SelectorError> {
-    let host = text.split(':').next().unwrap_or_default().trim();
+    // Surrounding whitespace is not part of a selector: the shared parser trims
+    // every segment, so the classification and the `set:` claim must measure the
+    // same bytes it will.
+    let trimmed = text.trim();
+    let host = trimmed.split(':').next().unwrap_or_default().trim();
     let name = MountSetName::parse(host).ok();
     let kind = selector_kind(SelectorFacts {
-        path_spelling: host.starts_with('/') || host.starts_with("~/"),
-        name_spelling: name.is_some(),
-        has_modifier: text.contains(':'),
+        absolute_or_home: host.starts_with('/') || host.starts_with("~/"),
+        set_claim: crate::egress_reference::set_reference_claim(trimmed.as_bytes()),
+        relative_path: crate::mount::relative_spelling_bytes(host.as_bytes()),
+        name_spelling: name.is_some() && !crate::set_reference::set_prefix(trimmed.as_bytes()),
     });
     match kind {
-        SelectorKind::Set => match name {
-            Some(name) => Ok(MountSelector::Set(name)),
-            // Unreachable: the kernel only says `Set` for a measured name.
+        SelectorKind::Set => {
+            // The claim is ASCII and at least four bytes, so this slice exists;
+            // an empty body is `Malformed` below, never a lookup.
+            let body = trimmed
+                .get(crate::set_reference::SET_PREFIX_LEN..)
+                .unwrap_or_default();
+            let reference = crate::set_reference::SetReference::parse_body(body)
+                .map_err(|_| SelectorError::MalformedReference)?;
+            // The *name* rule belongs to the namespace this entry is looked up in,
+            // and a mount list can only reach `[mount_sets]`.
+            MountSetName::parse(reference.name()).map_err(|_| SelectorError::MalformedReference)?;
+            Ok(MountSelector::Set(reference))
+        }
+        SelectorKind::BareWord => match name {
+            Some(name) => Err(SelectorError::BareWord(BareWord {
+                name,
+                modified: trimmed.contains(':'),
+            })),
+            // Unreachable: the kernel only says `BareWord` for a measured name.
             // Falling through to the path grammar keeps a wrong kernel
             // fail-closed instead of accepting text nothing validated.
             None => parse_direct(text, syntax),
         },
-        SelectorKind::ModifiedName => Err(SelectorError::SetModifier),
         SelectorKind::Path | SelectorKind::Other => parse_direct(text, syntax),
     }
 }
@@ -527,12 +585,15 @@ pub(crate) fn from_verified_value(
     authorized: &AuthorizedConfig<'_>,
     values: MountValues<'_>,
     home: Option<&Path>,
+    project_root: Option<&Path>,
+    policy: ReferencePolicy,
     work: &mut MountExpansionWork,
 ) -> Result<UserMounts, UserMountsError> {
     UserMounts::parse(
         authorized.file().to_path_buf(),
         values,
-        host_syntax(home),
+        host_syntax(home, project_root),
+        policy,
         work,
     )
 }
@@ -549,7 +610,12 @@ pub(crate) fn from_verified_value_with_work(
     values: MountValues<'_>,
     home: Option<&Path>,
 ) -> (Result<UserMounts, UserMountsError>, usize) {
-    UserMounts::parse_with_work(authorized.file().to_path_buf(), values, host_syntax(home))
+    UserMounts::parse_with_work(
+        authorized.file().to_path_buf(),
+        values,
+        host_syntax(home, None),
+        ReferencePolicy::SameFile,
+    )
 }
 
 /// [`from_verified_value`] with a counter of its own, for a single-file test that
@@ -560,33 +626,77 @@ pub(crate) fn from_verified_value_fresh(
     values: MountValues<'_>,
     home: Option<&Path>,
 ) -> Result<UserMounts, UserMountsError> {
-    from_verified_value(authorized, values, home, &mut MountExpansionWork::fresh())
-}
-
-/// Parse a **verified** file's top-level `mounts` into a resolved list, for
-/// adoption by the project config or an `allow = true` source (ADR-0076 R4.2).
-///
-/// The [`AdoptedAuthority`] token is what makes "this list was declared by a file
-/// whose authority was established" a compile-time property: no pathname alone can
-/// reach this parser.
-pub(crate) fn from_adopted_defaults(
-    authority: &AdoptedAuthority<'_>,
-    defaults: &toml::Value,
-    home: Option<&Path>,
-) -> Result<ResolvedMountList, UserMountsError> {
-    UserMounts::parse_top_level_defaults(
-        authority.file().to_path_buf(),
-        defaults,
-        host_syntax(home),
+    from_verified_value(
+        authorized,
+        values,
+        home,
+        None,
+        ReferencePolicy::SameFile,
+        &mut MountExpansionWork::fresh(),
     )
 }
 
-/// The host grammar one verified file's entries are parsed with: `~/` expands
-/// against the `$HOME` its path was discovered from, never a fresh environment
-/// read, and `None` means the host has no UTF-8 home.
-pub(crate) fn host_syntax(home: Option<&Path>) -> HostSyntax<'_> {
-    HostSyntax::AbsoluteOrHome {
+/// [`from_verified_value_fresh`] with the captured project directory, for the
+/// `./`/relative host-path rows (#738).
+#[cfg(test)]
+pub(crate) fn from_verified_value_fresh_with_project(
+    authorized: &AuthorizedConfig<'_>,
+    values: MountValues<'_>,
+    home: Option<&Path>,
+    project_root: &Path,
+) -> Result<UserMounts, UserMountsError> {
+    from_verified_value(
+        authorized,
+        values,
+        home,
+        Some(project_root),
+        ReferencePolicy::SameFile,
+        &mut MountExpansionWork::fresh(),
+    )
+}
+
+/// Parse a **declared** file's whole mount configuration — its `[mount_sets]`,
+/// its top-level `mounts` when the project adopts it, and each tool's own list —
+/// with no authority token and a **same-file** reference policy (#738 P3, AC1/AC3).
+///
+/// The token is absent on purpose: declaring sets or mounts grants nothing, and the
+/// authority that matters is the file's own verified or pinned read, which happened
+/// before this parse. Every `set:` reference here resolves inside this one file and
+/// every qualified spelling is refused, because a sourced file cannot know the alias
+/// a project gave it.
+///
+/// `defaults` is `None` for an `allow = false` source: `record_inert` has already
+/// dropped its top-level `mounts`, so a reference written there is inert rather than
+/// refused (ADR-0076 Decision 3).
+pub(crate) fn from_declared_value(
+    file: &Path,
+    values: MountValues<'_>,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+    work: &mut MountExpansionWork,
+) -> Result<UserMounts, UserMountsError> {
+    UserMounts::parse(
+        file.to_path_buf(),
+        values,
+        host_syntax(home, project_root),
+        ReferencePolicy::SameFile,
+        work,
+    )
+}
+
+/// The host grammar one verified config file's entries are parsed with.
+///
+/// `~/` expands against the `$HOME` the file's path was discovered from, never a
+/// fresh environment read, and `./`/relative spellings expand against the
+/// **captured** `ProjectDir` (#738). Either `None` means that spelling is refused:
+/// a host with no UTF-8 home, or a load with no captured checkout.
+pub(crate) fn host_syntax<'a>(
+    home: Option<&'a Path>,
+    project_root: Option<&'a Path>,
+) -> HostSyntax<'a> {
+    HostSyntax::Config {
         home: home.and_then(Path::to_str),
+        project: project_root.and_then(Path::to_str),
     }
 }
 
@@ -649,10 +759,42 @@ pub(crate) enum UserMountsError {
     SetNotArray { definition: usize },
     /// One entry of the `definition`th set is not a string.
     SetNotString { definition: usize, index: usize },
-    /// A set name was written with a `:` — modes, a guest path or an exclusion.
-    SetReferenceModified {
+    /// A bare word where a mount declaration belongs. Both remedies are named
+    /// (G1), and the mode clause appears only when the entry carried one.
+    BareWord {
         site: EntrySite,
         declaration: String,
+        name: String,
+        modified: bool,
+    },
+    /// `set:` followed by something that is not `NAME` or `ALIAS:NAME`.
+    MalformedSetReference {
+        site: EntrySite,
+        declaration: String,
+    },
+    /// A qualified reference inside a sourced file: a file cannot know which alias
+    /// a project gave it (AC3, G9).
+    QualifiedReference {
+        site: EntrySite,
+        declaration: String,
+    },
+    /// The resolver's own answer (#738): an undeclared alias, an absent file, a
+    /// holder's verdict, an unknown name or a conflict. One renderer, shared with
+    /// the CLI, so a project list and `--mount` cannot word the same refusal
+    /// differently.
+    Scope {
+        site: EntrySite,
+        /// Boxed: the resolver's error carries a reference, its alias inventory
+        /// and a candidate list, none of which belongs in every `Result` this
+        /// module returns.
+        error: Box<crate::set_scope::SetScopeError>,
+    },
+    /// A leaf collides with one another file contributed, so the sentence names
+    /// that file as well as both sites (#738 G4).
+    ForeignConflict {
+        site: EntrySite,
+        other_file: std::path::PathBuf,
+        other_site: EntrySite,
     },
     /// A reference names no declared set. Never a path lookup fallback.
     UnknownSet {
@@ -693,6 +835,25 @@ impl UserMountsError {
             kind,
             declaration: text.to_string(),
             expanded,
+        }
+    }
+
+    /// The one binder for a selector refusal, shared by the defaults, set and tool
+    /// lists, so the three sites cannot disagree about which sentence a bare word
+    /// or a malformed reference gets.
+    fn selector(site: EntrySite, error: SelectorError, text: &str, syntax: HostSyntax<'_>) -> Self {
+        match error {
+            SelectorError::Direct(error) => Self::entry(site, &error, text, syntax),
+            SelectorError::BareWord(word) => Self::BareWord {
+                site,
+                declaration: text.to_string(),
+                name: word.name.as_str().to_owned(),
+                modified: word.modified,
+            },
+            SelectorError::MalformedReference => Self::MalformedSetReference {
+                site,
+                declaration: text.to_string(),
+            },
         }
     }
 
@@ -799,6 +960,17 @@ impl fmt::Display for UserMountsError {
                 f,
                 "{site}: claims the same guest path as {other} with a different declaration"
             ),
+            Self::ForeignConflict {
+                site,
+                other_file,
+                other_site,
+            } => write!(
+                f,
+                "{site} conflicts with {}: {other_site}: both declare the same guest path; remove \
+                 or align one of them",
+                crate::one_line::quoted_path(other_file)
+            ),
+            Self::Scope { site, error } => write!(f, "{site}: {error}"),
             Self::SetsNotTable => {
                 f.write_str("mount_sets: must be a table of named arrays of mount declarations")
             }
@@ -820,10 +992,34 @@ impl fmt::Display for UserMountsError {
             Self::SetNotString { definition, index } => {
                 write!(f, "mount_sets[{definition}][{index}]: must be a string")
             }
-            Self::SetReferenceModified { site, declaration } => write!(
+            Self::BareWord {
+                site,
+                declaration,
+                name,
+                modified,
+            } => {
+                let modes = if *modified {
+                    " (modes go on its members)"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "{site} {}: a bare word is not a mount declaration; write set:{name} for the \
+                     set{modes}, or {} for the path",
+                    quoted_str(declaration),
+                    quoted_str(&format!("./{declaration}"))
+                )
+            }
+            Self::MalformedSetReference { site, declaration } => write!(
                 f,
-                "{site} {}: a mount-set reference is a bare name; modes, a guest path and \
-                 exclusions belong to the paths declared inside the set",
+                "{site} {}: a mount-set reference is set:NAME or set:ALIAS:NAME",
+                quoted_str(declaration)
+            ),
+            Self::QualifiedReference { site, declaration } => write!(
+                f,
+                "{site} {}: a qualified set reference is for the project config and the command \
+                 line; inside a sourced file write set:NAME, which resolves in this file only",
                 quoted_str(declaration)
             ),
             Self::UnknownSet { site, declaration } => write!(
@@ -859,6 +1055,7 @@ mod tests {
     // module only.
     use super::*;
     use crate::config_authority::{AuthorityTriggers, verify};
+    use crate::config_mounts::from_verified_value_fresh_with_project;
     use crate::host_paths::read_bounded_regular_file_noting_symlink;
     use crate::mount::{MountPolicy, Spelling};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -1019,9 +1216,98 @@ mod tests {
     /// other relative spelling is refused. The oracle is `starts_with` plus
     /// `format!`, not the kernel's own predicate.
     ///
-    /// `["ref"]` is deliberately **not** in the refusal table (decision R3): a
-    /// valid bare name is now a set reference, so it has its own row in
-    /// `reclassified_bare_default_is_unknown_reference`.
+    /// #738 splits the old refusal in two. A `.`-led or slash-bearing spelling is
+    /// a project-relative path, so with no captured project root it is
+    /// `ProjectUnavailable`; a `~`-led, `$`-led or bare word stays the host
+    /// refusal, whose sentence now names the project spelling it would accept.
+    /// G1: a bare word is refused at every parsed site, naming both ways to say
+    /// it — the `set:` spelling and the project-relative path — and the mode
+    /// clause appears only when the entry carried a `:` after the name.
+    ///
+    /// The suggestion is built from the *validated* name, never from the whole
+    /// entry: `set:agent:ro` would be a qualified lookup, so the entry text is
+    /// only ever the quoted refusal subject and the path spelling.
+    #[test]
+    fn a_bare_mount_word_is_refused_with_the_migration() {
+        for (site, rendered) in refusal_at_every_site("/h", "agent") {
+            assert_eq!(
+                rendered,
+                format!(
+                    "{}a bare word is not a mount declaration; write set:agent for the \
+                     set, or \"./agent\" for the path",
+                    at(site, "agent")
+                ),
+                "{site}"
+            );
+        }
+        for (site, rendered) in refusal_at_every_site("/h", "agent:ro") {
+            assert_eq!(
+                rendered,
+                format!(
+                    "{}a bare word is not a mount declaration; write set:agent for the set \
+                     (modes go on its members), or \"./agent:ro\" for the path",
+                    at(site, "agent:ro")
+                ),
+                "{site}"
+            );
+        }
+        // A bare word carrying a control byte a sentence must escape is escaped in
+        // both places it appears: the entry and the path spelling.
+        const SENTINEL: &str = "s3cr3t\tSENTINEL";
+        let first = &refusal_at_every_site("/h", SENTINEL)[0];
+        let rendered = &first.1;
+        assert!(!rendered.contains('\t'), "{rendered}");
+        assert!(rendered.contains(&quoted_str(SENTINEL)), "{rendered}");
+    }
+
+    /// #738: `.`-led and slash-bearing config hosts expand against the captured
+    /// `ProjectDir`, the mirror guest follows the expanded host, `..` stays
+    /// lexical, and a grammar with no captured project refuses them instead of
+    /// guessing.
+    #[test]
+    fn relative_host_paths_expand_against_the_captured_project() {
+        let root = Path::new("/checkout");
+        let cases = [
+            ("./data:/d:ro", "/checkout/data", "/d"),
+            ("./x", "/checkout/x", "/checkout/x"),
+            ("a/b:/g", "/checkout/a/b", "/g"),
+            ("../x:/g", "/checkout/../x", "/g"),
+        ];
+        for (entry, host, guest) in cases {
+            let text = format!("[\"{entry}\"]");
+            let list = value(&text);
+            let mounts = with_authorized(|authorized, _| {
+                from_verified_value_fresh_with_project(
+                    authorized,
+                    MountValues {
+                        defaults: Some(&list),
+                        sets: None,
+                        tools: &[],
+                    },
+                    Some(Path::new("/h")),
+                    root,
+                )
+            })
+            .unwrap_or_else(|error| panic!("{entry}: {error}"));
+            let request = mounts
+                .defaults()
+                .expect("defaults")
+                .requests()
+                .next()
+                .expect("one leaf");
+            assert_eq!(request.mount.host.as_path(), Path::new(host), "{entry}");
+            assert_eq!(request.mount.guest.display().to_string(), guest, "{entry}");
+        }
+        // No captured project: the spelling is refused for the missing base.
+        assert_eq!(
+            rendered(parse("[\"./data\"]", Some(Path::new("/h")))),
+            at("mounts[0]", "./data")
+                + "a ./ or relative host path needs the project directory as a UTF-8 path"
+        );
+    }
+
+    /// `["ref"]` is still not here: a valid bare name is a *migration* refusal
+    /// (G1), with its own sentence and test.
     #[test]
     fn home_expansion_cases() {
         let plain = Path::new("/h");
@@ -1044,18 +1330,14 @@ mod tests {
                 "{text}"
             );
         }
-        let refused = "host path must be absolute or start with ~/ (environment variables and \
-                       other relative paths are not expanded)";
+        let refused = "host path must be absolute, start with ~/, or be a project-relative path \
+                       that starts with . or contains / (environment variables are not expanded)";
         for (text, entry) in [
             (r#"["~"]"#, "~"),
             (r#"["~user/ref"]"#, "~user/ref"),
             (r#"["$HOME/ref"]"#, "$HOME/ref"),
             (r#"["${HOME}/ref"]"#, "${HOME}/ref"),
-            (r#"["./ref"]"#, "./ref"),
-            (r#"["."]"#, "."),
-            (r#"[".."]"#, ".."),
-            (r#"["..."]"#, "..."),
-            (r#"["../ref"]"#, "../ref"),
+            (r#"["a b"]"#, "a b"),
         ] {
             assert_eq!(
                 rendered(parse(text, Some(plain))),
@@ -1063,10 +1345,27 @@ mod tests {
                 "{text}"
             );
         }
+        // A project-relative spelling needs the captured directory, and this
+        // fixture has none, so the sentence says which base is missing.
+        let no_project = "a ./ or relative host path needs the project directory as a UTF-8 path";
+        for (text, entry) in [
+            (r#"["./ref"]"#, "./ref"),
+            (r#"["."]"#, "."),
+            (r#"[".."]"#, ".."),
+            (r#"["..."]"#, "..."),
+            (r#"["../ref"]"#, "../ref"),
+            (r#"["a/b"]"#, "a/b"),
+        ] {
+            assert_eq!(
+                rendered(parse(text, Some(plain))),
+                format!("{}{no_project}", at("mounts[0]", entry)),
+                "{text}"
+            );
+        }
         // The index is part of the sentence, not a fixed `[0]`.
         assert_eq!(
             rendered(parse(r#"["/abs", "./rel"]"#, Some(plain))),
-            format!("{}{refused}", at("mounts[1]", "./rel"))
+            format!("{}{no_project}", at("mounts[1]", "./rel"))
         );
         // No UTF-8 home rejects only the `~/` spellings.
         assert_eq!(
@@ -1547,8 +1846,9 @@ mod tests {
                 }
             });
         }
-        // A name with a `:` is refused identically from either site; only the
-        // site's coordinates differ.
+        // A bare word with a `:` is refused identically from either site; only the
+        // site's coordinates differ. Inverted in #738: this row pinned the
+        // `SetModifier` sentence, and the same text is now the migration refusal.
         let value = tool_value(r#"["agent:ro"]"#);
         with_authorized(|authorized, _| {
             assert_eq!(
@@ -1563,8 +1863,8 @@ mod tests {
                 )
                 .unwrap_err()
                 .to_string(),
-                "mounts[0] \"agent:ro\": a mount-set reference is a bare name; modes, a guest path and \
-                 exclusions belong to the paths declared inside the set"
+                "mounts[0] \"agent:ro\": a bare word is not a mount declaration; write \
+                 set:agent for the set (modes go on its members), or \"./agent:ro\" for the path"
             );
             let tools = [ToolMountValue {
                 declaration: 2,
@@ -1582,8 +1882,8 @@ mod tests {
                 )
                 .unwrap_err()
                 .to_string(),
-                "tools[2].mounts[0] \"agent:ro\": a mount-set reference is a bare name; modes, a \
-                 guest path and exclusions belong to the paths declared inside the set"
+                "tools[2].mounts[0] \"agent:ro\": a bare word is not a mount declaration; write \
+                 set:agent for the set (modes go on its members), or \"./agent:ro\" for the path"
             );
         });
     }
@@ -1604,9 +1904,13 @@ mod tests {
                 r#"["/a", 7]"#.to_string(),
                 "tools[1].mounts[1]: must be a string".to_string(),
             ),
+            // #738: a `./` spelling is a project-relative path, so this fixture
+            // (which has no captured root) refuses it for the missing base. The
+            // entry is still quoted and byte-escaped by the sentence.
             (
                 format!("[\"./{SENTINEL}\"]"),
-                at("tools[1].mounts[0]", &format!("./{SENTINEL}")) + "host path must be absolute",
+                at("tools[1].mounts[0]", &format!("./{SENTINEL}"))
+                    + "a ./ or relative host path needs the project directory as a UTF-8 path",
             ),
             (
                 format!("[\"/a:/g:{SENTINEL}\"]"),
@@ -1620,11 +1924,23 @@ mod tests {
                     &format!("/a:/g:exclude={SENTINEL}/../x"),
                 ) + "exclude must be a non-empty relative path of normal components",
             ),
-            // A sentinel that *is* a valid mount-set name reaches the set
-            // grammar, not the path grammar: one selector decides both sites.
+            // A sentinel that *is* a valid mount-set name reaches the bare-word
+            // refusal, not the path grammar: one selector decides both sites, and
+            // the sentence names the escaped entry and the escaped spelling that
+            // would work (G1). Inverted in #738 from "unknown mount set name",
+            // which the `set:` row below keeps.
             (
                 format!("[\"/a\", \"{SENTINEL}\"]"),
-                at("tools[1].mounts[1]", SENTINEL) + "unknown mount set name",
+                at("tools[1].mounts[1]", SENTINEL)
+                    + &format!(
+                        "a bare word is not a mount declaration; write set:{SENTINEL} for the \
+                         set, or {} for the path",
+                        quoted_str(&format!("./{SENTINEL}"))
+                    ),
+            ),
+            (
+                format!("[\"/a\", \"set:{SENTINEL}\"]"),
+                at("tools[1].mounts[1]", &format!("set:{SENTINEL}")) + "unknown mount set name",
             ),
         ];
         let value = |text: &str| -> toml::Value {

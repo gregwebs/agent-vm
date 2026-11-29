@@ -88,6 +88,8 @@ mod secret_store;
 mod secrets;
 mod session;
 mod session_control;
+mod set_reference;
+mod set_scope;
 mod setup;
 mod shell;
 #[cfg(test)]
@@ -589,8 +591,8 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
                 target,
                 images,
                 user_network,
-                user_tools,
                 user_mounts,
+                set_scopes,
                 resources,
                 trusted_sources,
                 args,
@@ -601,8 +603,8 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
                         target,
                         &images,
                         user_network.as_deref(),
-                        user_tools.as_ref(),
                         user_mounts.as_ref(),
+                        &set_scopes,
                         credential_preflight,
                         resources,
                         trusted_sources.to_vec(),

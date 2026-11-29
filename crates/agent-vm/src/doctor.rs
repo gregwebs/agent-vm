@@ -1350,35 +1350,63 @@ fn launch_refusal_note(trust: &crate::config_authority::ReferenceTrust) -> Optio
     })
 }
 
-/// The persisted egress references of one `[network]` table and what each
-/// grants (ADR-0059): `set:NAME` only, since #735 removed `tool:NAME`.
+/// The persisted egress references, attributed to the file that wrote each one
+/// (#738 B4.3).
 ///
-/// Empty when the table has none, so `doctor` output for every config written
-/// before #506 is byte-identical. Each expansion is listed because this is
+/// `network.files()` is the `[network]` tables that contributed, in merge order,
+/// and each file prints the references it authored in its own first-use order:
+/// the spelling it wrote, and — when the set lives in another file — the holder's
+/// `describe`, so a project reference to a user set is not read as the project's
+/// own. A row two files wrote prints under each, because each of them is a place
+/// the reader can delete it.
+///
+/// Empty when no table named a reference, so `doctor` output for every config
+/// written before #506 is byte-identical. Each expansion is listed because this is
 /// *user-authored* authority, not ADR-0039's bounded repository metadata — but
 /// bounded per reference, because one declaration can name 64 requests and a
-/// set's closure is already deduplicated by value. A set reference's expansion is
-/// its whole nested closure, which is what makes the entry-level attribution
-/// enough: what `set:NAME` nests is visible here.
+/// set's closure is already deduplicated by value.
+///
+/// `doctor` never shows a CLI row: it has no argv, and CLI provenance lives in the
+/// CLI's own `ResolvedAllowances`.
 fn describe_egress_references(network: &crate::user_network::UserNetwork) -> String {
     const MAX_SHOWN: usize = 64;
     let mut out = String::new();
-    for (reference, expansion) in network.allowances().expansions() {
-        let mut grants: Vec<String> = expansion
-            .iter()
-            .take(MAX_SHOWN)
-            .map(ToString::to_string)
-            .collect();
-        if expansion.len() > MAX_SHOWN {
-            grants.push(format!("+{} more", expansion.len() - MAX_SHOWN));
+    for file in network.files() {
+        let mut block = String::new();
+        for row in network.allowances().references() {
+            let Some((_, spelling)) = row
+                .authors()
+                .iter()
+                .find(|(author, _)| author.as_ref() == file.as_path())
+            else {
+                continue;
+            };
+            let mut grants: Vec<String> = row
+                .expansion()
+                .iter()
+                .take(MAX_SHOWN)
+                .map(ToString::to_string)
+                .collect();
+            if row.expansion().len() > MAX_SHOWN {
+                grants.push(format!("+{} more", row.expansion().len() - MAX_SHOWN));
+            }
+            // A holder that is the author needs no aside: the spelling is its own
+            // words. A set resolved from another file names that file, because the
+            // reader has to be able to find what they must delete.
+            let described = if row.identity().file() == file.as_path() {
+                spelling.to_string()
+            } else {
+                format!("{} ({})", spelling, row.describe())
+            };
+            block.push_str(&format!("  {described} -> {}\n", grants.join(", ")));
         }
-        if out.is_empty() {
+        if !block.is_empty() {
             out.push_str(&format!(
                 "persisted egress references in \"{}\" [network]:\n",
-                crate::one_line::path(network.reference_file())
+                crate::one_line::path(file)
             ));
+            out.push_str(&block);
         }
-        out.push_str(&format!("  {reference} -> {}\n", grants.join(", ")));
     }
     out
 }
@@ -4442,6 +4470,106 @@ substituted."#;
         assert!(!text.contains("egress references"), "{text}");
     }
 
+    /// #738 B4.3: a reference the **project** wrote and a **user** set answered
+    /// prints under the project's header with the holder named beside it, because
+    /// the reader's edit is in the project file and the set is not. One author,
+    /// two files: P3's two-author block is the wider case.
+    ///
+    /// The bytes below are the renderer's, recorded rather than predicted (G17).
+    #[test]
+    fn doctor_attributes_a_project_reference_to_the_user_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let user = dir.path().join("config.toml");
+        write_config(
+            &user,
+            "[egress_sets]\ncorp = [\"tcp://git.home.example:443\"]\n",
+        );
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let project = dir.path().join("project.toml");
+        write_config(&project, "[network]\nallow_egress = [\"set:home:corp\"]\n");
+        let report = config_report(Some(&user), &project);
+        let (text, failure, _) = describe_config(report);
+        assert!(failure.is_none(), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "persisted egress references in \"{}\" [network]:\n  set:home:corp (user config \"{}\") -> tcp://git.home.example:443",
+                crate::one_line::path(&project),
+                crate::one_line::path(&user)
+            )),
+            "{text}"
+        );
+    }
+
+    /// #738 B4.3 (G17): the **two-author** block. A reference set reached from
+    /// two files prints under each author's header, in that file's own first-use
+    /// order, with the holder named when the set lives elsewhere. The bytes below
+    /// are the renderer's, recorded rather than predicted.
+    #[test]
+    fn doctor_attributes_each_reference_to_the_file_that_wrote_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let checkout = base.join("checkout");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
+        let config = crate::project_config::path(&home, &project);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            config.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let user = home.join(".config/agent-vm/config.toml");
+        write_config(
+            &user,
+            "[egress_sets]\ncorp = [\"tcp://git.home.example:443\"]\n",
+        );
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let team = base.join("team.toml");
+        write_config(
+            &team,
+            "[network]\nallow_egress = [\"set:corp\"]\n\
+             [egress_sets]\ncorp = [\"tcp://git.team.example:443\"]\n",
+        );
+        write_config(
+            &config,
+            format!(
+                "[[sources]]\nname = \"home\"\npath = {:?}\ntrust = true\nallow = true\n\
+                 [[sources]]\nname = \"team\"\npath = {:?}\ntrust = true\nallow = true\n\
+                 [network]\nallow_egress = [\"set:home:corp\", \"set:team:corp\"]\n",
+                user.display().to_string(),
+                team.display().to_string()
+            )
+            .as_str(),
+        );
+        let report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
+            home.clone(),
+            &project,
+        ))
+        .expect("the three-file fixture loads");
+        let (text, failure, _) = describe_config(report);
+        assert!(failure.is_none(), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "persisted egress references in \"{}\" [network]:\n  set:corp -> tcp://git.team.example:443\n\
+                 persisted egress references in \"{}\" [network]:\n\
+                 \x20 set:team:corp (source team \"{}\") -> tcp://git.team.example:443\n\
+                 \x20 set:home:corp (user config \"{}\") -> tcp://git.home.example:443",
+                crate::one_line::path(&team),
+                crate::one_line::path(&config),
+                crate::one_line::path(&team),
+                crate::one_line::path(&user),
+            )),
+            "{text}"
+        );
+    }
+
     /// A35 (i) and (iii): a persisted `set:` reference prints its flattened
     /// closure as one line, and an unreferenced set prints nothing at all.
     #[test]
@@ -5321,6 +5449,7 @@ credentials:
                     },
                 }),
                 home: Some(self.home.clone()),
+                project_root: Some(self.project.path().to_path_buf()),
             };
             crate::config::approve_all_pinned(&paths);
             crate::config::load(&paths).expect("fixture config loads")

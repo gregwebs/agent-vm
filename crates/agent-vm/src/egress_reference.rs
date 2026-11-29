@@ -1,10 +1,12 @@
 //! ADR-0059/#511/#735: the `set:NAME` egress reference, and the one namespace it
 //! resolves against.
 //!
-//! `set:NAME` grants a user-config `[egress_sets]` entry's compiled closure. It is
-//! a *reference*, not a grant: the authority it confers is whatever the user's own
-//! `config.toml` already declares, so once an entry is written it changes only
-//! when that file is edited, and never because a repository declared something.
+//! `set:NAME` grants a `[egress_sets]` entry's compiled closure (#738: in any
+//! config file the launch reads). It is a *reference*, not a grant: the authority
+//! it confers is whatever a file the user entrusted already declares, so a set
+//! changes only when its own file is edited — and a sourced file's `set:NAME`
+//! resolves inside that file alone, so a checkout cannot name another file's
+//! set.
 //!
 //! #735 (ADR-0075) removed the `tool:NAME` reference: a tool's own
 //! `network_requests` are granted when a launch selects it, so nothing
@@ -19,13 +21,14 @@
 //! `tcp://tool:P` **before** upgrading, and why ADR-0059 records the break in
 //! full.
 //!
-//! **Scope is one table: the user file's own `[[tools]]`.** Not the project
-//! tier, even when the project's same-named definition is the verb being
-//! launched; not the shipped built-in catalog; not the appended `shell`
-//! fallback (ADR-0059). [`EgressNamespace`] is the whole namespace — that file's
-//! validated tools and its compiled `[egress_sets]` — built once in
-//! `config::read_file_tier`'s user arm, *before* the cross-tier merge, and it
-//! keeps only tools whose origin file is the file the trust verdict measured.
+//! **Same-file resolution is the default.** A sourced file — the default user
+//! config included — resolves `set:NAME` against its own compiled
+//! `[egress_sets]` and refuses a qualified spelling; the project config's
+//! `[network]` and both CLI flags resolve through the load's one
+//! [`crate::set_scope::LaunchScope`], which may name any holder with
+//! `set:ALIAS:NAME`. [`EgressNamespace`] is one file's namespace — its compiled
+//! sets, the file, and (for a sourced file) the verdict its read captured —
+//! built once per read, before the cross-tier merge.
 //!
 //! #511 adds `set:NAME`, a reference to a list the same file declares in its own
 //! `[egress_sets]` table. It is the same kind of thing — a name for allowances
@@ -57,13 +60,13 @@
 
 mod sets;
 
-use crate::config_authority::{AuthorizedConfig, ReferenceTrust, UntrustedConfig};
+use crate::config_authority::{AuthorizedConfig, ReferenceTrust};
 use crate::egress_grammar::AllowanceError;
 use crate::egress_hostname::HostnameAllowance;
 use crate::egress_policy::Allowance;
 use crate::network_requests::NetworkRequests;
 use microsandbox_network::policy::DomainName;
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::Path};
 use vstd::prelude::*;
 
 verus! {
@@ -96,35 +99,41 @@ pub fn set_reference_claim(s: &[u8]) -> (claimed: bool)
 /// The four claimed bytes of `set:`, ASCII by the claim.
 const SET_PREFIX_LEN: usize = 4;
 
-const MALFORMED_SET: &str = "an egress reference must be set:NAME with a valid egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])";
-const UNKNOWN_SET: &str = "an egress reference must name a set declared in the user config's own [egress_sets]; project and built-in configs cannot declare sets";
-const NO_USER_SETS: &str = "an egress reference resolves only against the user config's own [egress_sets], and no user config file was found";
+const MALFORMED_SET: &str = "an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])";
 const UNEXPANDABLE: &str = "a declared network request could not be expanded as an exact hostname allowance (internal error; please report it)";
 
-/// One `set:NAME` reference. The name is byte-exact: the prefix is
-/// case-insensitive, the name it holds is not.
+/// One `set:NAME` or `set:ALIAS:NAME` reference. The name is byte-exact: the
+/// prefix is case-insensitive, the name it holds is not.
 ///
-/// A set's name is minted only by [`sets::EgressSetName::parse`], over the same
-/// rule `[mount_sets]` uses, so a reference can only name a set some file could
-/// declare — and [`Display`] is safe to render.
+/// The name is minted only by [`sets::EgressSetName::parse`], over the same rule
+/// `[mount_sets]` uses, so a reference can only name a set some file could
+/// declare — and [`Display`] is safe to render. The alias, when present, was
+/// validated by the shared reference grammar (G9).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EgressReference(sets::EgressSetName);
+pub(crate) struct EgressReference {
+    /// The written shape, kept so a diagnostic can name the whole reference.
+    written: crate::set_reference::SetReference,
+    name: sets::EgressSetName,
+}
 
 impl EgressReference {
-    /// How a collapsed launch line names this reference: the set's own name (#631).
+    /// How a collapsed launch line names this reference when no view has two
+    /// holders: the set's own name (#631). Test-only now — a rendered view reads
+    /// [`ReferenceLabels`], which is where the two-holder rule lives.
+    #[cfg(test)]
     pub(crate) fn notice_label(&self) -> String {
-        self.0.as_str().to_owned()
+        self.name.as_str().to_owned()
     }
 
     /// The set it names.
     pub(in crate::egress_reference) fn set_name(&self) -> &sets::EgressSetName {
-        &self.0
+        &self.name
     }
 }
 
 impl fmt::Display for EgressReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "set:{}", self.0.as_str())
+        self.written.fmt(f)
     }
 }
 
@@ -148,15 +157,32 @@ impl AllowanceEntry {
     /// parsed as an ordinary allowance text: `tool:443` is the hostname `tool` on
     /// port 443, and `tool:codex` fails as a malformed port.
     pub(crate) fn parse(text: &str) -> Result<Self, EntryError> {
+        Self::parse_in_file(text, crate::set_reference::ReferencePolicy::Project)
+    }
+
+    /// [`Self::parse`] under a file's reference policy.
+    ///
+    /// A **sourced** file may not write a qualified reference (AC3): it cannot
+    /// know which alias a project gave it, so `<alias>:NAME` is refused at parse,
+    /// before any resolution could look it up elsewhere.
+    pub(crate) fn parse_in_file(
+        text: &str,
+        policy: crate::set_reference::ReferencePolicy,
+    ) -> Result<Self, EntryError> {
         if set_reference_claim(text.as_bytes()) {
             // R3: the name is accepted iff a mount set could be called it, so a
             // name no set can have is a *syntax* error, never "unknown set".
-            let name = text
+            let body = text
                 .get(SET_PREFIX_LEN..)
                 .ok_or(EntryError::MalformedSetReference)?;
-            let name =
-                sets::EgressSetName::parse(name).map_err(|_| EntryError::MalformedSetReference)?;
-            return Ok(Self::Reference(EgressReference(name)));
+            let written = crate::set_reference::SetReference::parse_body(body)
+                .map_err(|_| EntryError::MalformedSetReference)?;
+            if written.is_qualified() && policy == crate::set_reference::ReferencePolicy::SameFile {
+                return Err(EntryError::QualifiedInSourcedFile);
+            }
+            let name = sets::EgressSetName::parse(written.name())
+                .map_err(|_| EntryError::MalformedSetReference)?;
+            return Ok(Self::Reference(EgressReference { written, name }));
         }
         Allowance::parse(text)
             .map(Self::Literal)
@@ -174,15 +200,17 @@ pub(crate) enum EntryError {
     /// The unchanged allowance error, rendered by its own `Display`.
     Allowance(AllowanceError),
     MalformedSetReference,
-    /// #511: no set of that name in the user file's own `[egress_sets]`.
-    UnknownSet,
-    /// #511: there is no user config file, so there are no sets to resolve.
-    NoUserSets,
-    /// The user file did not pass ADR-0040's read, as a reference needs it to.
-    Untrusted {
-        file: PathBuf,
-        refusal: UntrustedConfig,
-    },
+    /// A qualified reference inside a sourced file (AC3, G9). Value-free: the
+    /// sentence names no entry and no name. A *parse* refusal, so it stays here
+    /// rather than in the resolver: no lookup is attempted.
+    QualifiedInSourcedFile,
+    /// The resolver's own answer (#738): one renderer for both flags, value-free
+    /// for egress. The lookup, the alias inventory, the conflict and the verdict
+    /// all live in `set_scope`, so no surface can answer differently.
+    ///
+    /// Boxed: a refusal carries a reference and its candidates, which must not
+    /// be paid for by every `[network]` entry that resolves.
+    Scope(Box<crate::set_scope::SetScopeError>),
 }
 
 impl fmt::Display for EntryError {
@@ -190,15 +218,11 @@ impl fmt::Display for EntryError {
         match self {
             Self::Allowance(error) => error.fmt(f),
             Self::MalformedSetReference => f.write_str(MALFORMED_SET),
-            Self::UnknownSet => f.write_str(UNKNOWN_SET),
-            Self::NoUserSets => f.write_str(NO_USER_SETS),
-            Self::Untrusted { file, refusal } => {
-                write!(
-                    f,
-                    "config: {}: {refusal}",
-                    crate::one_line::quoted_path(file)
-                )
-            }
+            Self::Scope(error) => error.fmt(f),
+            Self::QualifiedInSourcedFile => f.write_str(
+                "a qualified set reference is for the project config and the command line; \
+                 inside a sourced file write set:NAME, which resolves in this file only",
+            ),
         }
     }
 }
@@ -240,30 +264,46 @@ pub(crate) struct EntryFailure {
 pub(crate) fn parse_sets(
     _authorized: &AuthorizedConfig<'_>,
     value: &toml::Value,
+    policy: crate::set_reference::ReferencePolicy,
 ) -> Result<ParsedEgressSets, EgressSetError> {
-    sets::parse(value)
+    sets::parse(value, policy)
+}
+
+/// Parse `[egress_sets]` from a **declared** file: a `trust = false` source whose
+/// exact bytes a content policy approved (#738 P3).
+///
+/// No token on purpose: a set declaration grants nothing, and the read that
+/// approved these bytes was the authority. The parse is the same one the verified
+/// path takes, so the two cannot disagree about names, entries or the local walk.
+pub(crate) fn parse_declared_sets(
+    value: &toml::Value,
+    policy: crate::set_reference::ReferencePolicy,
+) -> Result<ParsedEgressSets, EgressSetError> {
+    sets::parse(value, policy)
 }
 
 pub(crate) use sets::{EgressSetError, ParsedEgressSets};
 
-/// The only namespace an egress reference resolves against (ADR-0059): the
-/// `[egress_sets]` one verified user file compiles.
+/// One file's validated `[egress_sets]` namespace, as the resolver's table (#738).
 ///
-/// Built once, in `config::build_tier`'s user arm, from that tier's own
-/// `[egress_sets]` — before the cross-tier merge, before the defaults catalog,
-/// and from the same read as `trust`. There is no other constructor outside
-/// tests, so no second source of sets can exist, and a set can never be resolved
-/// against another file's name.
-///
-/// Owned data: [`resolve`] performs no I/O, so resolution can neither re-read the
-/// file nor re-measure its directory (A31, A32).
+/// Built once per read, from that tier's own `[egress_sets]`, before the cross-tier
+/// merge and from the same read as `trust`. Owned data: [`resolve`] performs no
+/// I/O, so resolution can neither re-read the file nor re-measure its directory
+/// (A31, A32).
 ///
 /// #735 removed the `[[tools]] network_requests` map: a `tool`'s requests are
 /// granted when a launch selects it, not by an egress reference
-/// (ADR-0075). What is left is the set graph and the verdict for it.
+/// (ADR-0075). What is left is the set graph, the file it came from and the
+/// verdict for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EgressNamespace {
-    trust: ReferenceTrust,
+    /// The read's verdict for a **sourced** file. `None` for the project, whose
+    /// verified read is its own gate and whose sets are declared by the project
+    /// tier itself.
+    trust: Option<ReferenceTrust>,
+    /// The file that declared these sets: every set's identity, and the author of
+    /// every reference the file writes.
+    file: std::path::PathBuf,
     /// Every declared set's closure, compiled here and nowhere else.
     ///
     /// Boxed because a namespace is carried by `cli::Dispatch`'s launch arm, and
@@ -281,26 +321,196 @@ impl EgressNamespace {
         trust: ReferenceTrust,
         egress_sets: Option<ParsedEgressSets>,
     ) -> Result<Self, EgressSetError> {
+        let file = trust.file().to_path_buf();
         let sets = match egress_sets {
             None => sets::EgressSets::default(),
             Some(parsed) => sets::compile(parsed)?,
         };
         Ok(Self {
-            trust,
+            trust: Some(trust),
+            file,
             sets: Box::new(sets),
         })
     }
+
+    /// Compile the **project** config's egress sets against the load's scopes
+    /// (#738 P3).
+    ///
+    /// No verdict travels with this table: the project tier's read is its gate,
+    /// and the sources a foreign leaf names carry their own captured verdicts,
+    /// which `SourceScope` consults before reading a table (G9).
+    pub(crate) fn project(
+        file: &Path,
+        egress_sets: Option<ParsedEgressSets>,
+        scope: &crate::set_scope::SourceScope<Self>,
+    ) -> Result<Self, EgressSetError> {
+        let sets = match egress_sets {
+            None => sets::EgressSets::default(),
+            Some(parsed) => sets::compile_with(parsed, scope)?,
+        };
+        Ok(Self {
+            trust: None,
+            file: file.to_path_buf(),
+            sets: Box::new(sets),
+        })
+    }
+
+    /// Compile a **declared** file's egress sets, with no verdict of its own: the
+    /// read that approved its exact bytes was the gate (#738 P3). Every reference
+    /// in it resolved inside itself at parse, so no scope is consulted.
+    pub(crate) fn declared(
+        file: &Path,
+        egress_sets: Option<ParsedEgressSets>,
+    ) -> Result<Self, EgressSetError> {
+        let sets = match egress_sets {
+            None => sets::EgressSets::default(),
+            Some(parsed) => sets::compile(parsed)?,
+        };
+        Ok(Self {
+            trust: None,
+            file: file.to_path_buf(),
+            sets: Box::new(sets),
+        })
+    }
+
+    /// An empty namespace for `file`: what a read with no `[egress_sets]` answers.
+    ///
+    /// A holder must exist for every read source even when it declares no set,
+    /// because its verdict and its alias are what a qualified reference asks for
+    /// (A1).
+    pub(crate) fn empty_for(file: &Path) -> Self {
+        Self {
+            trust: None,
+            file: file.to_path_buf(),
+            sets: Box::new(sets::EgressSets::default()),
+        }
+    }
+
+    /// The file whose `[egress_sets]` this is: the identity of every set it
+    /// declares, and the author of every reference it writes.
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
+impl crate::set_scope::SetTable for EgressNamespace {
+    type Closure = std::sync::Arc<[Allowance]>;
+
+    fn declares(&self, name: &str) -> bool {
+        sets::EgressSetName::parse(name)
+            .ok()
+            .is_some_and(|name| self.sets.closure(&name).is_some())
+    }
+
+    /// The already-compiled closure, as a shared handle: a lookup is one refcount
+    /// bump, never a payload copy (#738 B4.4).
+    fn closure(&self, name: &str) -> Option<std::sync::Arc<[Allowance]>> {
+        sets::EgressSetName::parse(name)
+            .ok()
+            .and_then(|name| self.sets.closure(&name))
+    }
+}
+
+/// Where one entry's `set:` reference resolves (#738, B3.2).
+///
+/// A **sourced** file — the default user config included — resolves inside itself
+/// and has no access to a project's scope; the project config's own `[network]`
+/// and both CLI flags resolve through the load's [`LaunchScope`].
+pub(crate) enum ReferenceScope<'a> {
+    /// The file's own namespace, under the alias the project gave it.
+    SameFile {
+        namespace: &'a EgressNamespace,
+        alias: &'a crate::config_sources::SourceAlias,
+    },
+    /// The project config's `[network]`, or `--allow-egress`: the one scope.
+    Project {
+        scope: &'a crate::set_scope::LaunchScope<EgressNamespace>,
+        file: &'a Path,
+    },
+}
+
+impl ReferenceScope<'_> {
+    fn resolve(&self, reference: &EgressReference) -> Result<ResolvedScope, EntryError> {
+        match self {
+            Self::SameFile { namespace, alias } => {
+                use crate::set_scope::SetTable as _;
+                // R21: the file before its contents, unchanged for a sourced
+                // `[network]` (the verdict was captured by its own read). A
+                // project table has no such verdict — its read was the gate — so
+                // this only refuses for a sourced file, where `trust` is present.
+                if let Some(trust) = &namespace.trust {
+                    trust.require().map_err(|refusal| {
+                        EntryError::Scope(Box::new(crate::set_scope::SetScopeError::Untrusted {
+                            file: namespace.file().to_path_buf(),
+                            refusal,
+                        }))
+                    })?;
+                }
+                let closure = namespace
+                    .closure(reference.set_name().as_str())
+                    .ok_or_else(|| {
+                        EntryError::Scope(Box::new(crate::set_scope::SetScopeError::Unknown {
+                            key: crate::set_scope::SetKey::Egress,
+                            reference: reference.written.clone(),
+                        }))
+                    })?;
+                Ok(ResolvedScope {
+                    identity: crate::set_scope::SetIdentity::new(
+                        namespace.file(),
+                        reference.set_name().as_str(),
+                    ),
+                    holder: crate::set_scope::Holder::Source((*alias).clone()),
+                    // A sourced file is always its own holder, so its rows print
+                    // the spelling alone; the wording is kept for the one view
+                    // that shows two holders (#738 B4.2).
+                    describe: format!(
+                        "source {} {}",
+                        alias.as_str(),
+                        crate::one_line::quoted_path(namespace.file())
+                    ),
+                    closure,
+                })
+            }
+            Self::Project { scope, .. } => {
+                let resolved = scope
+                    .resolve(&reference.written)
+                    .map_err(|error| EntryError::Scope(Box::new(error)))?;
+                Ok(ResolvedScope {
+                    identity: resolved.identity,
+                    holder: resolved.holder,
+                    describe: resolved.describe,
+                    closure: resolved.closure,
+                })
+            }
+        }
+    }
+
+    /// The file that *wrote* the reference this entry carries.
+    fn author(&self) -> &Path {
+        match self {
+            Self::SameFile { namespace, .. } => namespace.file(),
+            Self::Project { file, .. } => file,
+        }
+    }
+}
+
+/// One resolved reference, before the row it becomes is registered.
+struct ResolvedScope {
+    identity: crate::set_scope::SetIdentity,
+    holder: crate::set_scope::Holder,
+    describe: String,
+    closure: std::sync::Arc<[Allowance]>,
 }
 
 /// Turn every entry into the allowances it grants, or refuse the first bad one.
 ///
-/// Entry order is preserved: user entries before CLI entries, as the union has
-/// always been. Deduplication is by canonical value, so a duplicate reference
+/// Entry order is preserved: persisted entries before CLI entries, as the union
+/// has always been. Deduplication is by canonical value, so a duplicate reference
 /// grants once and an allowance reached both directly and through a reference is
 /// one entry attributed to all of them.
 pub(crate) fn resolve(
     entries: Vec<AllowanceEntry>,
-    user_sets: Option<&EgressNamespace>,
+    scope: Option<ReferenceScope<'_>>,
 ) -> Result<ResolvedAllowances, EntryFailure> {
     let mut resolved = ResolvedAllowances::default();
     for (index, entry) in entries.into_iter().enumerate() {
@@ -308,53 +518,39 @@ pub(crate) fn resolve(
         match entry {
             AllowanceEntry::Literal(allowance) => resolved.insert(allowance, true, None),
             AllowanceEntry::Reference(reference) => {
-                // R12/R11 before R9 before R10: a reference in an untrusted file
-                // is refused for the file, not for its contents, because the
-                // contents are what the refusal is about.
-                let Some(namespace) = user_sets else {
-                    return Err(fail(EntryError::NoUserSets));
+                let Some(scope) = scope.as_ref() else {
+                    return Err(fail(EntryError::Scope(Box::new(
+                        crate::set_scope::SetScopeError::Unknown {
+                            key: crate::set_scope::SetKey::Egress,
+                            reference: reference.written.clone(),
+                        },
+                    ))));
                 };
-                // R21: the file before its contents.
-                namespace
-                    .trust
-                    .require()
-                    .map_err(untrusted(&namespace.trust))
-                    .map_err(fail)?;
-                // R23: a repeated reference already granted everything it can
-                // grant, so re-applying its expansion would only re-insert
-                // allowances the first occurrence put there.
-                if resolved.reference_index(&reference).is_some() {
+                let named = scope.resolve(&reference).map_err(fail)?;
+                // R23 at the identity-aware branch: a reference whose set was
+                // already granted contributes nothing but its author, and the
+                // skip happens before the row, the expansion or any allowance is
+                // cloned.
+                if let Some(slot) = resolved.reference_index(&named.identity) {
+                    resolved.record_author(slot, scope.author(), reference);
                     continue;
                 }
-                // R20: the closure the file's own `[egress_sets]` compiled. A
-                // copy per entry, because the rows are stored by value; the
-                // repeat skip above is what keeps that one copy per reference.
-                let expansion = namespace
-                    .sets
-                    .closure(reference.set_name())
-                    .map(<[_]>::to_vec)
-                    .ok_or(EntryError::UnknownSet)
-                    .map_err(fail)?;
-                let slot = resolved.push_reference(reference, expansion);
-                // Cloned once per entry, not once per allowance: `insert` mutates
-                // the same struct the expansion is stored in.
-                let expansion = resolved.references[slot].1.clone();
-                for allowance in expansion {
+                let slot = resolved.push_reference(ReferenceRow {
+                    identity: named.identity,
+                    holder: named.holder,
+                    describe: named.describe,
+                    first: reference.clone(),
+                    authors: vec![(std::sync::Arc::from(scope.author()), reference)],
+                    expansion: named.closure,
+                });
+                let expansion = std::sync::Arc::clone(&resolved.references[slot].expansion);
+                for allowance in expansion.iter().cloned() {
                     resolved.insert(allowance, false, Some(slot));
                 }
             }
         }
     }
     Ok(resolved)
-}
-
-/// Attribute a refusal to the file whose verdict carried it, once, for both
-/// reference kinds.
-fn untrusted(trust: &ReferenceTrust) -> impl Fn(UntrustedConfig) -> EntryError + '_ {
-    move |refusal| EntryError::Untrusted {
-        file: trust.file().to_owned(),
-        refusal,
-    }
 }
 
 /// Render an authorized tool's own declarations as exact allowances.
@@ -390,7 +586,59 @@ struct SourcedAllowance {
     via: Vec<usize>,
 }
 
-/// Allowances in first-occurrence order, plus each reference's expansion.
+/// One resolved egress reference (G10): what it *is*, who holds it, the spelling
+/// first used, every persisted author and its own spelling, and what it grants.
+///
+/// Identity is [`SetIdentity`] — the declaring file and the exact name — so
+/// `set:corp` and `set:home:corp` reaching one file are one row, while the same
+/// name in two files is two. The spelling is provenance, never equality: `first`
+/// is what a notice prints, which is what keeps single-file bytes in place, and
+/// `authors` is what `doctor` attributes each file's own words through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReferenceRow {
+    identity: crate::set_scope::SetIdentity,
+    holder: crate::set_scope::Holder,
+    /// `describe_origin`'s wording for the holder, so `doctor` prints the same
+    /// sentence a refusal would.
+    describe: String,
+    /// The first use's spelling, in the order the load folded its files.
+    first: EgressReference,
+    /// `(file, spelling)` in first-use order. A row written by two files prints
+    /// under each of them in `doctor`; a CLI row lives in the CLI's own
+    /// `ResolvedAllowances`, so persisted and CLI provenance never merge.
+    authors: Vec<(std::sync::Arc<Path>, EgressReference)>,
+    expansion: std::sync::Arc<[Allowance]>,
+}
+
+impl fmt::Display for ReferenceRow {
+    /// The first-use spelling: what a single-holder view has always printed, and
+    /// the closest thing to "the reference" a row has.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.first.fmt(f)
+    }
+}
+
+impl ReferenceRow {
+    pub(crate) fn identity(&self) -> &crate::set_scope::SetIdentity {
+        &self.identity
+    }
+
+    /// How this row's holder is described, in `describe_origin`'s wording.
+    pub(crate) fn describe(&self) -> &str {
+        &self.describe
+    }
+
+    /// Every persisted author and its own spelling, in first-use order.
+    pub(crate) fn authors(&self) -> &[(std::sync::Arc<Path>, EgressReference)] {
+        &self.authors
+    }
+
+    pub(crate) fn expansion(&self) -> &[Allowance] {
+        &self.expansion
+    }
+}
+
+/// Allowances in first-occurrence order, plus each reference's row.
 ///
 /// Private fields and no other constructor public to the crate: an allowance in
 /// one of these either came from `Allowance::parse` on a literal or from
@@ -398,9 +646,11 @@ struct SourcedAllowance {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedAllowances {
     entries: Vec<SourcedAllowance>,
-    /// One row per distinct reference, in first-use order, with its expansion in
-    /// request order.
-    references: Vec<(EgressReference, Vec<Allowance>)>,
+    /// One row per distinct identity, in first-use order.
+    references: Vec<ReferenceRow>,
+    /// Identity to row, so a repeated reference is skipped in constant time
+    /// rather than by a linear scan (#738 B4.1).
+    index: std::collections::HashMap<crate::set_scope::SetIdentity, usize>,
     /// How many times [`Self::insert`] was called, deduplicated calls included.
     ///
     /// The bound R23 promises — one tier's *insert* work is bounded by its distinct
@@ -408,13 +658,6 @@ pub(crate) struct ResolvedAllowances {
     /// because `insert` folds both repeated values and repeated provenance. So the
     /// work itself is counted, and equality ignores it: a work measure is not part
     /// of the value.
-    ///
-    /// It bounds `insert` calls and nothing else. [`Self::reference_index`] is a
-    /// linear scan over the rows seen so far, so a repeat costs one probe *per
-    /// repeat* rather than constant time, and a selected empty set costs one scan
-    /// and no inserts at all. Total resolver cost is file-bounded, not
-    /// reference-count-bounded; indexing those rows is a follow-up beside the
-    /// pre-existing scan in `insert`.
     insertions: usize,
 }
 
@@ -432,7 +675,7 @@ impl Eq for ResolvedAllowances {}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EntryOrigin<'a> {
     pub(crate) direct: bool,
-    pub(crate) via: Vec<&'a EgressReference>,
+    pub(crate) via: Vec<&'a ReferenceRow>,
 }
 
 impl ResolvedAllowances {
@@ -463,19 +706,42 @@ impl ResolvedAllowances {
 
     /// Fold another resolved set of allowances into this one (ADR-0076 R4.3).
     ///
-    /// Appends `other`'s reference rows, remapping their indices, and re-inserts
-    /// each of its sourced allowances so deduplication and `set:NAME` provenance
-    /// both survive a union. First occurrence keeps its position, so the union's
+    /// Rows merge by **identity**, not by position: a reference two files both
+    /// wrote is one row with two authors, and `via` is remapped through that map
+    /// rather than by offset. First occurrence keeps its position, so the union's
     /// order is the adoption order the caller folded in.
     pub(crate) fn extend_from(&mut self, other: &ResolvedAllowances) {
-        let offset = self.references.len();
-        self.references.extend(other.references.iter().cloned());
+        let mut map: Vec<usize> = Vec::with_capacity(other.references.len());
+        for row in &other.references {
+            match self.index.get(&row.identity).copied() {
+                Some(slot) => {
+                    map.push(slot);
+                    for (file, spelling) in &row.authors {
+                        let known = self.references[slot]
+                            .authors
+                            .iter()
+                            .any(|(seen, written)| seen == file && written == spelling);
+                        if !known {
+                            self.references[slot]
+                                .authors
+                                .push((std::sync::Arc::clone(file), spelling.clone()));
+                        }
+                    }
+                }
+                None => {
+                    let slot = self.references.len();
+                    self.index.insert(row.identity.clone(), slot);
+                    self.references.push(row.clone());
+                    map.push(slot);
+                }
+            }
+        }
         for entry in &other.entries {
             self.insertions += 1;
             let via = entry
                 .via
                 .iter()
-                .map(|index| index + offset)
+                .map(|index| map[*index])
                 .collect::<Vec<_>>();
             let allowance = entry.allowance.clone();
             match self
@@ -500,24 +766,31 @@ impl ResolvedAllowances {
         }
     }
 
-    /// The row already registered for `reference`, if it has one.
-    ///
-    /// A linear scan over the rows so far, not an index: rows are bounded by the
-    /// file's distinct references, so this is a probe whose cost is the repeat
-    /// count times the row count. It bounds *applications* (R23), not resolver
-    /// CPU; see [`Self::insertions`]. An index is a follow-up.
-    fn reference_index(&self, reference: &EgressReference) -> Option<usize> {
-        self.references
-            .iter()
-            .position(|(existing, _)| existing == reference)
+    /// The row already registered for `identity`, if it has one.
+    fn reference_index(&self, identity: &crate::set_scope::SetIdentity) -> Option<usize> {
+        self.index.get(identity).copied()
     }
 
-    /// Register one reference's expansion. Called only when
-    /// [`Self::reference_index`] found no row, so the expansion it stores was
-    /// computed exactly once per resolution.
-    fn push_reference(&mut self, reference: EgressReference, expansion: Vec<Allowance>) -> usize {
-        self.references.push((reference, expansion));
-        self.references.len() - 1
+    /// Register one reference's row. Called only when [`Self::reference_index`]
+    /// found no row for the identity.
+    fn push_reference(&mut self, row: ReferenceRow) -> usize {
+        let slot = self.references.len();
+        self.index.insert(row.identity.clone(), slot);
+        self.references.push(row);
+        slot
+    }
+
+    /// Record that `file` wrote `spelling` for an already-registered row.
+    fn record_author(&mut self, slot: usize, file: &Path, spelling: EgressReference) {
+        let row = &mut self.references[slot];
+        if row
+            .authors
+            .iter()
+            .any(|(seen, written)| seen.as_ref() == file && *written == spelling)
+        {
+            return;
+        }
+        row.authors.push((std::sync::Arc::from(file), spelling));
     }
 
     pub(crate) fn allowances(&self) -> impl Iterator<Item = &Allowance> {
@@ -543,7 +816,7 @@ impl ResolvedAllowances {
         for (_, grant) in self.hostname_grants(name) {
             origin.direct |= grant.direct;
             for reference in grant.via {
-                if !origin.via.contains(&reference) {
+                if !origin.via.iter().any(|seen| same_row(seen, reference)) {
                     origin.via.push(reference);
                 }
             }
@@ -569,7 +842,7 @@ impl ResolvedAllowances {
                         via: entry
                             .via
                             .iter()
-                            .map(|index| &self.references[*index].0)
+                            .map(|index| &self.references[*index])
                             .collect(),
                     },
                 )),
@@ -583,8 +856,8 @@ impl ResolvedAllowances {
         for entry in self.entries.iter().filter(|entry| wanted(&entry.allowance)) {
             origin.direct |= entry.direct;
             for index in &entry.via {
-                let reference = &self.references[*index].0;
-                if !origin.via.contains(&reference) {
+                let reference = &self.references[*index];
+                if !origin.via.iter().any(|seen| same_row(seen, reference)) {
                     origin.via.push(reference);
                 }
             }
@@ -593,8 +866,8 @@ impl ResolvedAllowances {
     }
 
     /// Every distinct reference that granted something, in first-use order.
-    pub(crate) fn references(&self) -> impl ExactSizeIterator<Item = &EgressReference> {
-        self.references.iter().map(|(reference, _)| reference)
+    pub(crate) fn references(&self) -> impl ExactSizeIterator<Item = &ReferenceRow> {
+        self.references.iter()
     }
 
     /// Every distinct reference whose **own expansion** contains a hostname, in
@@ -605,22 +878,93 @@ impl ResolvedAllowances {
     /// does not belong in it: `set:num` naming `10.0.0.1` is not why a hostname
     /// allowance exists (R26, G4). Narrower than [`Self::references`], which is
     /// what notices and `doctor` want.
-    pub(crate) fn hostname_references(&self) -> impl Iterator<Item = &EgressReference> {
-        self.references
-            .iter()
-            .filter(|(_, expansion)| {
-                expansion
-                    .iter()
-                    .any(|allowance| matches!(allowance, Allowance::Hostname(_)))
-            })
-            .map(|(reference, _)| reference)
+    pub(crate) fn hostname_references(&self) -> impl Iterator<Item = &ReferenceRow> {
+        self.references.iter().filter(|row| {
+            row.expansion
+                .iter()
+                .any(|allowance| matches!(allowance, Allowance::Hostname(_)))
+        })
     }
 
-    /// Each reference with the exact allowances it expanded to, for `doctor`.
-    pub(crate) fn expansions(&self) -> impl Iterator<Item = (&EgressReference, &[Allowance])> {
+    /// Each reference with the exact allowances it expanded to. Test-only: the
+    /// views read a row's own expansion, and the only other caller was the merged
+    /// table's reference-file guess, which identity-keyed attribution replaced.
+    #[cfg(test)]
+    pub(crate) fn expansions(&self) -> impl Iterator<Item = (&ReferenceRow, &[Allowance])> {
         self.references
             .iter()
-            .map(|(reference, expansion)| (reference, expansion.as_slice()))
+            .map(|row| (row, row.expansion.as_ref()))
+    }
+}
+
+/// Two rows are the same reference when their identities are, whatever their
+/// spellings: one set reached by two spellings is one row (G10).
+fn same_row(a: &ReferenceRow, b: &ReferenceRow) -> bool {
+    a.identity == b.identity
+}
+
+/// The one label policy both the launch notice and the proxy refusal read (B4.2).
+///
+/// Built once per view from the rows the view can name:
+/// * a name exactly one identity in the view holds renders as it always has —
+///   `NAME` in a notice, `set:NAME` in a refusal — so every single-holder launch
+///   is byte-identical;
+/// * a name two identities hold renders `ALIAS:NAME` for a source and bare `NAME`
+///   for the project. Bare `NAME` is exactly what resolves to the project's set,
+///   and `project:` would not work as a label because a source may be aliased
+///   `project` (G15).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReferenceLabels {
+    labels: std::collections::HashMap<crate::set_scope::SetIdentity, (String, String)>,
+}
+
+impl ReferenceLabels {
+    pub(crate) fn new<'a>(incoming: impl IntoIterator<Item = &'a ReferenceRow>) -> Self {
+        // Deduplicated by identity first: a caller may hand the same row twice
+        // (the proxy refusal chains the view's order with the saved tier's own
+        // list), and counting it twice would invent a collision.
+        let mut rows: Vec<&ReferenceRow> = Vec::new();
+        for row in incoming {
+            if !rows.iter().any(|seen| seen.identity == row.identity) {
+                rows.push(row);
+            }
+        }
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for row in &rows {
+            *counts.entry(row.identity.name()).or_default() += 1;
+        }
+        let mut labels = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let shared = counts.get(row.identity.name()).copied().unwrap_or(0) > 1;
+            let (notice, listing) = match (&row.holder, shared) {
+                (_, false) => (row.identity.name().to_owned(), row.first.to_string()),
+                (crate::set_scope::Holder::Source(alias), true) => (
+                    format!("{}:{}", alias.as_str(), row.identity.name()),
+                    format!("set:{}:{}", alias.as_str(), row.identity.name()),
+                ),
+                (crate::set_scope::Holder::Project, true) => (
+                    row.identity.name().to_owned(),
+                    row.identity.name().to_owned(),
+                ),
+            };
+            labels.insert(row.identity.clone(), (notice, listing));
+        }
+        Self { labels }
+    }
+
+    /// The notice's label for one row.
+    pub(crate) fn notice<'a>(&'a self, row: &'a ReferenceRow) -> &'a str {
+        self.labels
+            .get(&row.identity)
+            .map_or(row.identity.name(), |(notice, _)| notice.as_str())
+    }
+
+    /// The refusal's label for one row: always the `set:` spelling for a unique
+    /// name, so the pre-#738 bytes come back unchanged.
+    pub(crate) fn listing(&self, row: &ReferenceRow) -> &str {
+        self.labels
+            .get(&row.identity)
+            .map_or_else(|| "", |(_, listing)| listing.as_str())
     }
 }
 
@@ -628,14 +972,11 @@ impl ResolvedAllowances {
 ///
 /// One place, because the notice tag, the proxy refusal and `doctor` must word
 /// the same set identically.
-pub(crate) fn render_list(references: &[&EgressReference]) -> String {
-    let rendered: Vec<String> = references
-        .iter()
-        .map(|reference| reference.to_string())
-        .collect();
+pub(crate) fn render_list(labels: &ReferenceLabels, references: &[&ReferenceRow]) -> String {
+    let rendered: Vec<&str> = references.iter().map(|row| labels.listing(row)).collect();
     match rendered.split_last() {
         None => String::new(),
-        Some((last, [])) => last.clone(),
+        Some((last, [])) => (*last).to_owned(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
 }

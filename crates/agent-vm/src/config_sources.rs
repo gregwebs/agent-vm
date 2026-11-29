@@ -318,6 +318,57 @@ impl DeclaredSources {
     }
 }
 
+/// The project's declared source aliases, with the one the default user file
+/// answers to.
+///
+/// One value rather than two arguments, because every lookup has to ask both
+/// questions in one order (#738, G9): an alias equal to the default user's is the
+/// user namespace whatever else is true, and only then is an alias "some other
+/// file". Splitting them across two parameters would let a call site check the list
+/// first and answer `set:home:x` with "home declares no sets".
+///
+/// `present` is false only for a declared file that does not exist — in practice
+/// the default user config, which a project may source without having one. An
+/// alias is still declared, so a reference to it is "that source has no file", not
+/// "no such source".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasScope {
+    aliases: Vec<DeclaredAlias>,
+    default_user: Option<SourceAlias>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclaredAlias {
+    pub(crate) alias: SourceAlias,
+    pub(crate) present: bool,
+    pub(crate) path: PathBuf,
+}
+
+impl AliasScope {
+    pub(crate) fn new(aliases: Vec<DeclaredAlias>, default_user: Option<SourceAlias>) -> Self {
+        Self {
+            aliases,
+            default_user,
+        }
+    }
+
+    /// The alias the default user file answers to, derived from the reads (A1):
+    /// never `SourceAlias::home()` and never the first-initialised variable.
+    pub(crate) fn default_user(&self) -> Option<&SourceAlias> {
+        self.default_user.as_ref()
+    }
+
+    /// The declaration of `alias`, when the project declares it.
+    pub(crate) fn declared(&self, alias: &SourceAlias) -> Option<&DeclaredAlias> {
+        self.aliases.iter().find(|entry| &entry.alias == alias)
+    }
+
+    /// Every declared alias, in declaration order, for the refusal that names them.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &SourceAlias> + '_ {
+        self.aliases.iter().map(|entry| &entry.alias)
+    }
+}
+
 /// The aliases and paths already declared, by the index that declared them.
 ///
 /// Two maps, so a new entry costs one lookup each instead of a rescan of every
