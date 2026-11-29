@@ -226,7 +226,7 @@ list and the guest state it provisions share one source of truth.
 user file --------> parse + validate --+--> retained definitions ---> launch
 project file -----> parse + validate --+    (every definition,         verbs
 sourced files ----> verified read -----+     hidden losers too)          ^
-nothing declared? -> shell fallback ---+                                 |
+no project shell? -> shell fallback ---+                                 |
                      |                                                   |
                      v                                                   |
    bind references by exact (declaring file, name)                        |
@@ -700,11 +700,15 @@ satisfies none of those.
 
 `launch_target.rs` is a **snapshot adapter**, not a second pipeline and not an
 authorization layer: its only decisiveness is that `Direct` holds no
-`CatalogEntry` at all, so no catalog command, default args, environment,
+`CatalogEntry` at all, so no selected tool's command, default args, environment,
 credential requirement, network request, transitive tool or `persist`
-declaration can be read for it. The credential resolver and network policy
-remain the authority; `Direct` simply requests an empty name set, which makes
-their decisions empty (ADR-0017). `GuestInvocation` carries the program, argv,
+declaration can be read for it. That is not the same as no grant: no selected
+tool does not mean no authority, because a readable `default_tools` hands a
+direct launch its whole authored closure through `CatalogGrant::from_defaults`
+(ADR-0079) — env, mounts, persist paths, requested services, credential
+provisioning and the closure's declared egress. Without that key the grant is
+empty. The credential resolver and network policy remain the authority over
+both. `GuestInvocation` carries the program, argv,
 display text and a `ProgramGuard`; `AgentShellLine` branches in
 `program_guard()` and in `GuestInput` (who owns streamed rather than reserved
 stdin, #399), and the `GuestInput::DiscardWhenNotTerminal` rendering is

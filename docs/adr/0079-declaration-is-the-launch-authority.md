@@ -23,8 +23,8 @@ trigger is `default_tools`),
 
 Amended in **0.8.8** by
 [ADR-0083](0083-no-compiled-in-runtime-tools.md): the compiled-in catalog this
-record's §3, §8, §10 and *Accepted limits* describe is removed, so a launch verb
-exists only where a declaration does.
+record's §2, §3, §8, §10 and *Accepted limits* describe is removed, so a launch
+verb exists only where a declaration does.
 
 ## Context
 

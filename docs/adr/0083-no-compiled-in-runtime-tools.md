@@ -24,8 +24,8 @@ the unmet-request report),
 longer describes a launch path),
 [ADR-0076](0076-sources-tables-trust-and-allow.md) Decision 4 (the compiled-in
 defaults apply to nothing) and
-[ADR-0079](0079-declaration-is-the-launch-authority.md) Decisions 3, 8 and its
-*Accepted limits*.
+[ADR-0079](0079-declaration-is-the-launch-authority.md) Decisions 2, 3, 8, 10
+and its *Accepted limits*.
 
 Retires nothing here: [ADR-0039](0039-non-authoritative-tool-network-requests.md)'s
 report renderer and `RequestTier::BuiltIn` become unreachable, and
@@ -67,12 +67,18 @@ time.
    `shell` block is also the **one runtime definition**: it is cut out of the
    same text and decoded alone, so one file still serves the printer and the
    fallback, and a semantic error in a print-only agent template cannot break
-   either.
+   the runtime shell or `doctor`'s fallback row. The printer reads the same text
+   differently: it decodes every block, so it refuses a declaration it cannot
+   decode. That is deliberate and pinned by
+   `an_invalid_agent_template_cannot_break_the_shell_fallback`; the printer is
+   not a semantic validator, so a declaration the catalog would refuse still
+   prints.
 
 3. **An unconfigured template name is refused with the fix.** `agent-vm claude`
    (any template name but `shell`) exits 2 with the two commands that declare it:
-   the new-file form, and the append form with the name's `tools` closure. One
-   fixed message; it never stats the user config to choose a half.
+   the new-file form, and the block-only append of the name with its `tools`
+   closure, trimmed to the names the file lacks. One fixed message; it never
+   stats the user config to choose a half.
 
 4. **`default_tools` may name only declared tools.** The rule is unchanged — an
    entry resolves inside its declaring file — but where a shipped name used to
@@ -120,8 +126,10 @@ time.
   behavior were corrected with it: the migration guide, the prompt, `doctor`'s
   hint and the templates themselves. `>` is labelled for a file that does not
   exist yet, because an image-only or `[network]`-only file is a supported input
-  and `>` would erase it; the append form keeps the file and puts a
-  `default_tools` line above its tables.
+  and `>` would erase it. The append form adds **named blocks only** and says to
+  name just what the file lacks: a top-level key appended after a table header
+  belongs to that table, so `default_tools` is a separate, optional edit above
+  the first one, never part of the append.
 - **The generated file is ordinary authority**: a verified read (ADR-0040's
   trigger, since `default_tools` is authority-bearing), and egress granted per
   ADR-0059/ADR-0079. A first run after pasting therefore reaches more than
@@ -133,8 +141,13 @@ time.
   different report, which still prints.
 - **`doctor` and `--help` list one verb until a file exists**, and `doctor` names
   the reason and the command.
-- **`uses_defaults` and the `BuiltIn` rank arms are dead weight, not dead code**
-  to the compiler. Collapsing them is follow-up work (#783), so this change does
+- **`declares_no_tools` is a report flag, not a launch path.** It survives as
+  the `ConfigReport` boolean `doctor` reads to print its note; `uses_defaults`
+  itself was removed with the catalog it selected. The `BuiltIn` rank arms are
+  dead weight, not dead code, to the compiler. Their cleanup is separate from
+  the unmet-report retirement
+  ([#783](https://github.com/gregwebs/agent-vm/issues/783), which removes the
+  report renderer and its `RequestTier::BuiltIn` producer), so this change does
   not churn the mutation rows that pin them.
 
 ## Alternatives rejected

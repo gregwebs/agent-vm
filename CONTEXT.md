@@ -459,8 +459,9 @@ definition from every **tool config tier** — user, project and each source —
 a union of whole definitions. Since 0.8.8 there is no compiled-in catalog to fall
 back to (#750, [ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)): no
 readable declaration means the synthesized `shell` fallback and `run`/`--` only,
-so `default-tools.toml` is **print-only templates**. It is **not** the config
-files themselves.
+so `default-tools.toml` is **templates**: printed for a config, and read at
+runtime only for the one `shell` block the fallback is cut from (ADR-0083). It
+is **not** the config files themselves.
 
 _Avoid_: bare "catalog" when the distinction matters — say **Launch catalog**
 for the resolved tools plus each one's provisioning set plus the built-in

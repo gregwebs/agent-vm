@@ -1021,7 +1021,7 @@ impl LaunchCatalog {
 /// value the printer must refuse but that no fallback launch reads — break a
 /// launch, `--help` or `doctor` that has no config at all. Syntax is still the
 /// constant's own: the file is a compile-time input whose shape the tests pin
-/// (`builtin_shell_text_is_the_files_only_shell_block`).
+/// (`an_invalid_agent_template_cannot_break_the_shell_fallback`).
 fn builtin_shell_text() -> Result<&'static str> {
     shell_block(DEFAULT_TOOLS_TOML)
 }
@@ -2404,13 +2404,11 @@ pub(crate) fn load_with_content_approval(
     let network = UserNetwork::merge(adopted_networks, project_network);
     let mounts = config_mounts::merge_adopted_mounts(mount_contributions, user_sets_mounts)?;
 
-    // A source's declarations reach the catalog only when it is `allow`ed; the
-    // count below is what decides whether *any* readable tier declares a tool
-    // (the fact `doctor` renders, #750).
-    let any_allowed_source_configures_tools = reads
-        .iter()
-        .any(|read| read.attributes.allow && !read.contents.tools.is_empty());
-
+    // `allow` gates a source's **top-level adoption** — its `network`, `mounts`
+    // and `default_tools` — not its declarations: every source's `[[tools]]`
+    // blocks reach the catalog as launch verbs (#749, ADR-0076). `declares_no_tools`
+    // is therefore read off the retained collections, the same fact `doctor`
+    // renders (#750).
     let mut source_tools: Vec<Vec<Tool>> = Vec::new();
     let mut user_contents = TierContents::empty();
     let mut reports: Vec<SourceReport> = Vec::with_capacity(reads.len());
@@ -2455,7 +2453,6 @@ pub(crate) fn load_with_content_approval(
     // way, and no shipped definition is swapped in behind a declaration.
     let declares_no_tools = user_contents.tools.is_empty()
         && project_contents.tools.is_empty()
-        && !any_allowed_source_configures_tools
         && source_tools.iter().all(Vec::is_empty);
     let (resolved, conflicts) = catalog_names(CatalogInputs {
         user: user_contents.tools,

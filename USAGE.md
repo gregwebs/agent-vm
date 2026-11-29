@@ -157,7 +157,8 @@ One breaking change for a first run, from
 [#750](https://github.com/gregwebs/agent-vm/issues/750). The shipped definitions
 in [`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml)
 are **templates** now: `agent-vm tools print` renders them, and nothing in them
-launches until a config file declares it.
+launches until a config file declares it — except the `shell` block, which the
+runtime also reads as its synthesized fallback.
 
 **1. The compiled-in catalog is gone.** With no readable `[[tools]]` declaration
 there are no agent verbs. The bare `shell` fallback and `run`/`--` remain, so
@@ -169,9 +170,10 @@ it, because clap's "unrecognized subcommand" reads as a typo.
 the declaring file; a shipped name that file does not declare is now a config
 error rather than a reference into a catalog that no longer exists.
 
-**3. `setup` on a broken config verifies no tool.** It still establishes the boot
-image (and says so), warns that the configuration could not be read, and then
-fails with that config error in its own words rather than reporting success.
+**3. `setup` on a broken config verifies no tool.** It still acquires and boots
+the image (and says so), warns that the configuration could not be read, and
+then fails with that config error in its own words rather than reporting
+success. It establishes no project default: the eligible use after the fix does.
 
 **The migration is one command**, on a machine that has no
 `~/.config/agent-vm/config.toml` yet:
@@ -183,7 +185,9 @@ agent-vm tools print > ~/.config/agent-vm/config.toml
 
 `>` is for a file that does not exist yet. To add tools to a file that already
 holds settings — an image reference, `[network]` — append only the names it
-lacks with `>>`, and put a `default_tools = [...]` line above its tables:
+lacks with `>>` (drop `claude` from the example if the file declares it), and
+put a `default_tools = [...]` line above its tables; if it already has that
+line, edit it there rather than adding a second one:
 
 ```bash
 agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
@@ -393,10 +397,14 @@ executable but `--version` failed.
 throwaway VM — the
 same trust as running any agent-vm command in a directory: the commands come
 from your own host-managed config, never from the repository.
-A broken config warns and falls back: verification uses the shipped default
-tools and the image already selected by `--image`/`AGENT_VM_IMAGE_TAG` (or the
-default boot image), so a config typo never blocks the acquire/boot/verify
-recovery path.
+A broken config verifies **no** tool: `setup` warns, skips verification, and
+still acquires and boots the image its settings select, so a config typo never
+blocks the acquire/boot half. A configuration that cannot be loaded at all
+leaves no configured tier readable, so the image comes from
+`--image`/`AGENT_VM_IMAGE_TAG` or is the default; one whose catalog cannot be
+built keeps its configured image. Either selection stays provisional and
+establishes no project default, and the run then fails with the config error
+instead of reporting success.
 
 `agent-vm` keeps its sandbox registry under a private `MSB_HOME` —
 `~/.local/state/agent-vm/msb-home` on Linux, `~/.agent-vm-msb` on macOS
@@ -3794,7 +3802,8 @@ They are defined once, embedded into the binary and never written to disk, and
 `agent-vm tools print` renders them as your config
 (see [Generating your tool config](#generating-your-tool-config)). Nothing in
 them launches until a file declares it (ADR-0083): the templates are the source
-of the paste, not a catalog the launcher carries.
+of the paste, not a catalog the launcher carries. The one exception is the
+`shell` block, which the runtime also cuts out as the synthesized fallback.
 **`codex` and `opencode` have empty `args` on purpose** — their non-interactive
 configuration is persisted as files, not a flag; do not add one.
 
@@ -3963,9 +3972,10 @@ without *requiring* any of them: the starter names every shipped template but
 `shell`, and the bare shell route is the one that receives the grant. `agent-vm
 shell` still works for a user with no Anthropic or Copilot login, and an in-guest
 `copilot` works too. The grant belongs to the route, not to the name: a `shell`
-you declare is `home:shell` and provisions only its own `tools` closure, and
-`tools = ["*"]` is refused. A config that writes no `default_tools` gives a shell
-launch nothing to provision.
+you declare in your user file or a source is `home:shell`/`<alias>:shell` and
+provisions only its own `tools` closure, while a **project** `shell` claims the
+bare route and receives the same grant, and `tools = ["*"]` is refused. A config
+that writes no `default_tools` gives a shell launch nothing to provision.
 
 If you declare your own `codex` or `shell` tool in
 `~/.config/agent-vm/config.toml` or this project's config, your definition wins
@@ -3980,8 +3990,9 @@ closure declares it, or codex will start in the guest as signed out.
 as user-config TOML; `agent-vm tools print NAME...` writes only those tools, in
 the order given. The output comes from the binary, never from a config file, so
 it works with a broken or absent config, always matches the installed release,
-and is the only thing that makes a tool launchable: agent-vm launches only
-declared tools (ADR-0083).
+and is the only way to make a shipped agent launchable: agent-vm launches only
+declared tools (ADR-0083). The embedded `shell` fallback is the one **tool**
+affordance that needs no declaration and no print.
 
 The output is a **complete `tools` section**, not an increment: it goes where
 your `tools` declarations go. Every declaration is a launch verb, so the pasted
@@ -4007,8 +4018,9 @@ A named subset (`agent-vm tools print pi`) emits **blocks only**, because it mus
 land in a file that already has its own top-level header — a second
 `default_tools` assignment would make the document invalid TOML. That is the
 form for a file you already have: append it with `>>`, naming only what the file
-lacks, and its other settings (`image`, `[network]`, another tool) stay as they
-are.
+lacks (`claude` in the command below, if a block of the file's own already
+declares it), and its other settings (`image`, `[network]`, another tool) stay as
+they are.
 
 ```bash
 agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
@@ -4017,9 +4029,10 @@ agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
 If you also want `agent-vm shell` to provision those tools, add the header
 yourself: a top-level `default_tools = [...]` line belongs **above** the file's
 first `[table]` or `[[tools]]` header, because TOML reads a top-level key after
-a table header as one of that table's. The no-argument output's own header line
-is already in that position, which is why `>` is the simpler form for a file
-with nothing in it.
+a table header as one of that table's. A file that already has the line gets an
+edit, not a second assignment: a repeated top-level key is invalid TOML. The
+no-argument output's own header line is already in that position, which is why
+`>` is the simpler form for a file with nothing in it.
 
 Use one, not both: `>` writes the whole file, `>>` appends to one already there.
 What an existing `tools` declaration needs first depends on its TOML form. An
@@ -4051,6 +4064,10 @@ list to update.
 - An unknown or repeated name fails with nothing on stdout. Unknown-name
   errors list the built-in names; repeated-name errors identify the repeated
   name.
+- The commands write the **user** config. A project config whose `sources` list
+  omits the implicit `home` entry — `sources = []` sources nothing — never
+  reads that file, so a config generated there declares nothing for that
+  project (see [Sources](#sources)).
 
 ### Errors and recovery
 

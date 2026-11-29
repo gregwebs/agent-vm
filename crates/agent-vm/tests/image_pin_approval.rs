@@ -4658,9 +4658,9 @@ fn a_bare_refresh_refuses_an_unreadable_config_but_a_proven_target_works() {
 /// tiers, so `setup` selects exactly as before — only establishment is withheld.
 ///
 /// Since #750 a broken configuration also fails the run (#750 Finding 5): the
-/// boot image is still established, but `setup` reports the config failure in its
-/// own words and exits nonzero instead of claiming success for a configuration it
-/// never read.
+/// boot image is still prepared and booted, but `setup` reports the config
+/// failure in its own words and exits nonzero instead of claiming success for a
+/// configuration it never read.
 #[test]
 fn an_unreadable_config_never_establishes_a_project_default() {
     let fixtures = [

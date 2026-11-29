@@ -138,9 +138,10 @@ herdr_agent = "pi"
 # same closure as the other facets, so a `pi` launch grants all eleven. Repeating
 # them here would be a second copy of another definition's list.
 #
-# `api.openai.com` is still nobody's declaration here, and deliberately so: only
-# Pi's built-in `openai` provider reaches it, and only with a user-configured key
-# (ADR-0039).
+# `api.openai.com` is Codex's and OpenCode's declaration, not Pi's: a `pi`
+# launch reaches it through the `codex` edge, and only Pi's built-in `openai`
+# provider dials it, only with a user-configured key (ADR-0039). Repeating it
+# here would be a second copy of another definition's list.
 #
 # `pi.dev` is provider-catalog refresh, not inference: `/model` fetches
 # `/api/models/providers/<id>` per provider, at most once per 4 h per provider,

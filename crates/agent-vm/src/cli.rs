@@ -29,11 +29,12 @@
 //! subcommands exist. But its *failure* is carried as data: `doctor`,
 //! `clipboard`, `_intercept-hook` and `tools print` must keep working
 //! (`clipboard`/`_intercept-hook` run inside the guest, where a project config is
-//! present; `tools print` reports the binary's own catalog, which no file can
-//! change), and any unknown verb must be able to surface the config error rather
-//! than clap's "unrecognized subcommand", which would send the user hunting for a
-//! typo in the verb instead of in their TOML. On the broken path we therefore
-//! register no tool subcommands and enable `allow_external_subcommands`.
+//! present; `tools print` renders the binary's own template definitions, which no
+//! file can change), and any unknown verb must be able to surface the config
+//! error rather than clap's "unrecognized subcommand", which would send the user
+//! hunting for a typo in the verb instead of in their TOML. On the broken path we
+//! therefore register no tool subcommands and enable
+//! `allow_external_subcommands`.
 //!
 //! # Security
 //!
@@ -177,7 +178,9 @@ fn route_is_image_import_tokens(argv: &[&[u8]]) -> (out: bool)
 pub(crate) const TOP_AFTER_HELP: &str = "\
 Getting started:
   agent-vm tools print > ~/.config/agent-vm/config.toml
-                       write a new starter tool config (`mkdir -p` the directory first)
+                       write a starter tool config in a new file (`mkdir -p` first)
+  agent-vm tools print NAME... >> ~/.config/agent-vm/config.toml
+                       add named blocks to an existing config, keeping its settings
   agent-vm setup       fetch and verify the boot image (run once first)
   cd ~/your-project
   agent-vm <tool>      launch one of the tools listed above
@@ -272,8 +275,8 @@ pub(crate) enum Cmd {
 /// `catalog` keeps the *deferred* config failure, and the policy over it is
 /// deliberately asymmetric: `doctor` diagnoses it, `clipboard`/`_intercept-hook`
 /// ignore it (they run inside the guest), `image build`/`import` ignore it,
-/// `tools print` ignores it (its output is the *binary's* catalog), and
-/// `image show` treats it as fatal — a report about a selection cannot be
+/// `tools print` ignores it (its output is the *binary's* template definitions),
+/// and `image show` treats it as fatal — a report about a selection cannot be
 /// trusted when the configuration that would have produced it is broken.
 pub(crate) enum Dispatch {
     Builtin {

@@ -79,7 +79,8 @@ git submodule update --init --recursive vendor/microsandbox
 # build from source
 cargo build --release
 
-# Write the starter tool config: this is what makes a tool launchable
+# Write the starter tool config: this is what makes a tool launchable. `>` is
+# for a file that does not exist yet, as here.
 mkdir -p ~/.config/agent-vm
 agent-vm tools print > ~/.config/agent-vm/config.toml
 
@@ -90,6 +91,11 @@ agent-vm setup            # acquisition plus boot/tool verification
 cd ~/your-project
 agent-vm --allow-internet-egress claude
 ```
+
+A config that already exists keeps its settings — an image reference, a
+`[network]` table — when you append only the tools it lacks, and a
+`default_tools = [...]` line belongs above its first table. See
+[Generating your tool config](USAGE.md#generating-your-tool-config).
 
 Run a guest executable directly — no catalog entry, defaults, environment or
 credential provisioning, except the `default_tools` grant a config file wrote,
