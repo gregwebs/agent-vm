@@ -98,6 +98,10 @@ secret ls                           list the service names agent-vm has stored, 
 secret rm SERVICE                   remove one stored value
 access [--session ID] [--all]       show what the project's sandboxes refused,
                                     live and from the project refusal log
+config show                         print this project's effective configuration
+                                    with source pins, image, mounts and network
+config rm                           remove this project's config and reset its
+                                    source pin approvals
 ```
 
 The launch verbs are the tools your configuration **declares**: every
@@ -202,6 +206,22 @@ plus `models.opencode.ai`
 That is narrower than the quick start's `--allow-internet-egress` and it is
 granted, not reported. A config that declares no `default_tools` provisions
 nothing on a shell launch; a direct command gets the authored list only.
+
+### Changed in 0.8.9: `config` is reserved
+
+`agent-vm config` is a built-in now (#739), so `config` can no longer be a tool
+name. Before this release a `[[tools]]` block named `config` launched like any
+other verb; now that config is refused at load:
+
+```text
+config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show and rm in this release). Rename this tool (for example `config-tool`) and launch it by the new name.
+```
+
+Rename the tool and update every `default_tools`, `tools = [...]` and launch that
+named it. This is deliberate: `agent-vm config rm` must not be shadowed by a tool
+that could be reached instead, and the built-in must work when the very
+configuration it manages cannot load. See
+[Managing the project config](#managing-the-project-config-agent-vm-config).
 
 ### Changed in 0.8.6: `allow_tools` is gone, and the declaration is the verb
 
@@ -612,7 +632,8 @@ host's existing retained default, and running that command is the consent.
 host-managed config, so that reference wins over the project default and retained
 default at the next selection. It does not establish, adopt, move, or approve a
 default. To let the default tier select again, remove or change the project
-config's root `image` with your editor; `agent-vm config` (#739) is not shipped.
+config's root `image` with your editor, or remove the whole project config with
+`agent-vm config rm` (`agent-vm config edit` ships in a later release).
 
 - A pull adopts only a host record that **exists**. With none, it re-verifies
   the project's own default and adopts no bookmark, so a launcher upgrade whose
@@ -3195,8 +3216,10 @@ backwards-compatible auto-loading is kept (see [Legacy in-repo
 `.agent-vm/config.toml`](#legacy-in-repo-agent-vmconfigtoml)). `image set-default`
 may create the invoking project's verified `projects/<project-id>/config.toml`;
 it creates no other project's config. Interactive source approval may write pins
-only beside an existing project config; the `agent-vm config` subcommand does not
-exist yet.
+only beside an existing project config. `agent-vm config show` reports the
+effective configuration and `agent-vm config rm` removes the config and its
+source pins; `config edit`, `config diff` and `config approve` ship in later
+releases. `config` is therefore a reserved name.
 
 Both tiers are optional (an absent file is reported as `absent`; a present but
 empty one as `found, 0 tools`). With no `$HOME` at all, **both** are unavailable
@@ -3264,10 +3287,53 @@ of a sourced file: the review deliberately shows its text and the protected
 project store retains an exact snapshot.
 
 `agent-vm config edit`, `agent-vm config diff` and `agent-vm config approve`
-do not exist until #739. Until then, edit the printed project-config path
-directly; the latter two names appear only as future refusal advice. To *share*
-a team catalog, have the project config [source](#sources) it instead of copying
-definitions.
+ship in later releases; this release ships `config show` and `config rm` (see
+[Managing the project config](#managing-the-project-config-agent-vm-config)).
+Until then, edit the printed project-config path directly; the `diff`/`approve`
+names appear only as future refusal advice. To *share* a team catalog, have the
+project config [source](#sources) it instead of copying definitions.
+
+### Managing the project config (agent-vm config)
+
+`agent-vm config` is a built-in that reads and writes this project's
+`projects/<project-id>/config.toml` **without a runtime**: it works with no msb
+installed, no cached image and an `AGENT_VM_STATE_DIR` that does not exist, and it
+works while the configuration is broken or has unapproved source pins.
+
+- `agent-vm config show` prints the effective configuration: the resolved
+  `[[sources]]` with `trust`, `allow` and `pin=approved sha256:<hex>`, the
+  authorized image, `default_tools`, the project's `use_tools`/`use_mounts`/
+  `use_egress` choices, the effective top-level `mounts`, and `[network]` with the
+  **complete** resolved `allow_egress` set. It is read-only and offline, never
+  prints a CLI or environment override, and exits 0. A load or catalog error
+  prints the header and the error and exits 1; a pending source's error names
+  `agent-vm config diff` and `agent-vm config approve`.
+- `agent-vm config rm` removes this project's `config.toml` and resets its source
+  pins: `pins.json` and every stored `pin-*.toml` snapshot are deleted. The
+  project store directory, `config.lock` and `pins.lock` stay — they are
+  permanent coordination inodes — and image approvals and `allowances.json` are
+  untouched, because they are not project configuration. It asks no question,
+  matching `secret rm`. Nothing stored exits 0 with `nothing was removed` and
+  creates nothing; a refused write exits 1 with nothing removed, and an
+  unreadable or untrusted pin store refuses before anything is removed.
+
+Removal is a revocation barrier, not an unlink. Under `config.lock`, `rm` first
+writes the pin store's removal marker — a `rotating` record whose manifest still
+names the old generation — and only then unlinks `config.toml`, then `pins.json`
+and the snapshots, finalizing a new generation under `pins.lock` while
+`config.lock` is still held. From the marker on, every approval in that store is
+unreadable and no review can record one: a review of the removed config that was
+already in flight is refused, and a plain load reports the store as an
+interrupted removal instead of a healthy one. A crash at any point therefore
+leaves no usable approval, and re-running `agent-vm config rm` finishes the
+removal. While the marker is live, `image set-default` refuses to publish a
+replacement config, naming this command.
+
+Exit status: 0 for a printed report or a completed removal (including "nothing
+was removed"), 1 for a refusal or a failed reset, 2 for a usage error.
+
+`agent-vm config edit`, `config diff` and `config approve` are not in this
+release.
 
 ### Sources
 
@@ -3396,12 +3462,13 @@ non-launch invocations, never write source pin state. The prompt refuses rather
 than truncating a large review; approving reloads once, so a still-unapproved
 hash is a fresh refusal rather than a second question.
 
-The refusal names `agent-vm config diff` and `agent-vm config approve`, but
-those commands are not available until #739. Use an eligible terminal launch
-for approval today. The review is exact config text, not a redacted secret view:
-never place secrets in a sourced config. No resolved credential is fetched,
-interpolated or printed by this process, and pending or snapshot bytes do not
-enter diagnostics or logs.
+The refusal names `agent-vm config diff` and `agent-vm config approve`. The
+`agent-vm config` verb exists now — this release ships `config show` and
+`config rm` — but `diff` and `approve` are parts B and C of #739, so an eligible
+terminal launch is how you approve until they land. The review is exact config
+text, not a redacted secret view: never place secrets in a sourced config. No
+resolved credential is fetched, interpolated or printed by this process, and
+pending or snapshot bytes do not enter diagnostics or logs.
 
 `agent-vm doctor` lists what the project config sources and where the boot image
 came from:

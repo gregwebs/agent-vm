@@ -81,6 +81,9 @@ crates/agent-vm/src/
 ├── image_publish.rs        # staging, native publication, requested-reference rollback
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
+├── config_cmd.rs           # `config` verb group: pre-runtime `show` and `rm` (#739)
+│   ├── show.rs             #   the effective configuration, read-only
+│   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
 ├── access_cmd.rs           # the `access` report and allow/allowances/revoke (ADR-0064, ADR-0066)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
@@ -1434,8 +1437,8 @@ that `ProjectDir`: session state takes its 12-hex prefix, approvals take the ful
 digest as `ProjectId`. A second capture is a visible edit, because
 `ProjectDir::capture` is a clippy `disallowed-methods` entry allowed only at the
 eleven entry points (launch, `setup`, `image pull`, `image set-default`,
-`image build`, `image import`, `image show`, `image pins`, `doctor`, `clipboard`
-and `access`).
+`image build`, `image import`, `image show`, `image pins`, `doctor`, `clipboard`,
+`access`, and `config`).
 
 **Candidate-scoped consent.** `ValidatedCandidate` can only be minted from a
 complete native acquisition; `Approval` binds that candidate's digest and the

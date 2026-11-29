@@ -606,7 +606,15 @@ _Avoid_: include, import, `:trust` suffix.
 
 ## Project config store
 
-The host-managed `$HOME/.config/agent-vm/projects/<project-id>/` directory holding one project's `config.toml` and permanent **config coordination lock** (ADR-0078).
+The host-managed `$HOME/.config/agent-vm/projects/<project-id>/` directory holding one project's `config.toml`, its permanent **config coordination lock**, and its **source pin store**: `pins.json` (the approved content digests), the `pin-<store-id>-<sha256>.toml` snapshots those digests name, `pins.lock` (whose 144-byte header records the store generation and whether a removal or reset is staged), and the removal generation `config rm` advances. `config rm` removes `config.toml`, `pins.json` and the snapshots; the directory and both locks stay (ADR-0078 decision 7).
+
+## Source pin store
+
+The part of the **project config store** that records content approvals: `pins.json`, its snapshots, and the permanent `pins.lock` the **source pin lock** names. It is not the image pin store, and it never holds an OCI digest.
+
+## Source pin lock
+
+The permanent `pins.lock` inode in the project config store that serializes source approval, reset and removal (ADR-0077). It is not the **config coordination lock**: `config rm` is the one protocol that holds both, config's first.
 
 ## Config coordination lock
 

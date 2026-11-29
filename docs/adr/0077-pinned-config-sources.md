@@ -121,8 +121,10 @@ hash is the baseline selected under the shared lock. These are separate choices:
 retention decides approval; `active` decides comparison.
 
 The refusal advises `agent-vm config diff` and `agent-vm config approve` for a
-future non-interactive workflow. Those subcommands do **not** exist until #739;
-the advice is not an available command today.
+non-interactive workflow. #739 part A ships the `agent-vm config` verb with `show`
+and `rm`, not those two subcommands: they are parts B and C, so until they land the
+advice names a workflow this release does not yet offer and an eligible launch's
+review prompt is the way to approve.
 
 ## Decision 4: review text is not secret-safe input
 

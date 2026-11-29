@@ -251,15 +251,19 @@ the commands that treat it as fatal do so exactly as before.
   0.8.7: `[mount_sets]` and `[egress_sets]` were refused until #738 made every
   tier's set tables inert declarations — see
   [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).)
-- **#735/#736/#738/#739** are not implemented here: `allow_tools`,
-  pins/`pins.json`, inert sets in sourced files, mount/egress set changes, and
-  the `agent-vm config` subcommand. #737's narrow `image set-default` writer is
-  [ADR-0078](0078-project-config-writer.md). The legacy note names `agent-vm config edit` before it exists
-  because #733's acceptance criteria require that wording. `sources` and
+- **#735/#736/#738/#739** are not implemented here. #737's narrow `image
+  set-default` writer is [ADR-0078](0078-project-config-writer.md). `sources` and
   `:trust` arrive with #734 (ADR-0074). **Amended in 0.8.6 by
   [ADR-0079](0079-declaration-is-the-launch-authority.md):** #735 landed, and
   #749 replaced its `allow_tools` with declaration authority, `default_tools`
   and `use_tools`; `allow_tools` is now refused rather than unimplemented.
+  **Amended in 0.8.9:** #738 made every tier's set tables inert declarations, and
+  #739 part A ships the `agent-vm config` verb itself with `show` (the resolved
+  configuration) and `rm` (removal of the config, its pins and snapshots). Its
+  `edit`, `diff` and `approve` subcommands are parts B and C of #739; until they
+  land, a `trust = false` source is approved by answering an eligible launch's
+  review prompt, and the refusal that names those commands is advice for the part
+  that will provide them.
   **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier
   ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 
