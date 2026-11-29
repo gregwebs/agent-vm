@@ -102,6 +102,40 @@ output="$(SWEEP_NOW=1795698000 run_script --sweep)"
 assert_contains "$output" 'dry run: would POST'
 assert_not_contains "$(<"$LOG")" 'POST '
 
+# Supersession is a no-write condition: a newer own branch run replaces this
+# attempt, so retrying it could cancel the replacement through CI concurrency.
+setup_case
+jq '.total_count = 2 | .workflow_runs += [(.workflow_runs[0] | .id = 999 | .run_number = 1065)]' \
+    "$CAPTURED/branch-runs-45821272486.json" >"$WORK/newer-own.json"
+route repos/gregwebs/agent-vm/actions/workflows/335704163/runs "$WORK/newer-own.json"
+output="$(run_script 45821272486 --attempt 1 --rerun)"
+assert_contains "$output" 'superseded'
+assert_not_contains "$(<"$LOG")" 'POST '
+
+# An eleven-row sweep proves the Rust selector's cap reaches the shell: it must
+# judge the ten highest ids at an equal timestamp and never fetch row one.
+setup_case
+mkdir -p "$WORK/eleven"
+for id in {1..11}; do
+    jq --argjson id "$id" '.id = $id | .run_number = $id | .updated_at = "2026-11-26T12:00:00Z"' \
+        "$WORK/live-a1.json" >"$WORK/eleven/$id-run.json"
+    jq --argjson id "$id" '.id = $id | .run_number = $id | .updated_at = "2026-11-26T12:00:00Z"' \
+        "$CAPTURED/run-45821272486-attempt-1.json" >"$WORK/eleven/$id-attempt.json"
+    jq --argjson id "$id" '.jobs[] |= (.run_id = $id)' "$CAPTURED/jobs-45821272486-attempt-1.json" >"$WORK/eleven/$id-jobs.json"
+    if ((id > 1)); then
+        route "repos/gregwebs/agent-vm/actions/runs/$id" "$WORK/eleven/$id-run.json"
+        route "repos/gregwebs/agent-vm/actions/runs/$id/attempts/1" "$WORK/eleven/$id-attempt.json"
+        route "repos/gregwebs/agent-vm/actions/runs/$id/attempts/1/jobs" "$WORK/eleven/$id-jobs.json"
+    fi
+done
+jq -s '{total_count:length,workflow_runs:.}' "$WORK"/eleven/*-run.json >"$WORK/eleven-page.json"
+route repos/gregwebs/agent-vm/actions/workflows/ci.yml/runs "$WORK/eleven-page.json"
+route repos/gregwebs/agent-vm/actions/workflows/335704163/runs "$WORK/eleven-page.json"
+output="$(SWEEP_NOW=1795698000 run_script --sweep)"
+[[ "$(grep -c '^judged:' <<<"$output")" == 10 ]] || fail 'eleven-row sweep did not judge exactly ten runs'
+assert_not_contains "$(<"$LOG")" 'POST '
+if grep -Eq '/runs/1($|/)' "$LOG"; then fail 'eleven-row sweep fetched the over-limit run'; fi
+
 # S14 refuses malformed pages; S15 proves jq extraction errors rather than silently succeeding.
 setup_case
 route repos/gregwebs/agent-vm/actions/workflows/ci.yml/runs "$REPO_ROOT/crates/harness/tests/data/ci-retry/synthetic/page-workflow-runs-null.json"

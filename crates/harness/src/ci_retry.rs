@@ -717,42 +717,340 @@ mod tests {
         );
     }
 
-    // U1--U5/U9--U11: selection's clock is an input, so window boundaries and
-    // the fixed cap are deterministic even when the API page shifts later.
+    fn sweep_run(id: u64, updated_at: &str) -> Value {
+        json!({"id":id,"run_number":id,"run_attempt":1,"status":"completed","conclusion":"failure","path":CI_WORKFLOW_PATH,"workflow_id":1,"head_branch":"main","updated_at":updated_at,"head_repository":{"full_name":"gregwebs/agent-vm"}})
+    }
+
+    fn select_page(page: Value, now: u64) -> Value {
+        let path =
+            std::env::temp_dir().join(format!("ci-retry-select-{}-{now}.json", std::process::id()));
+        fs::write(&path, page.to_string()).unwrap();
+        let result = run(CiRetryArgs {
+            mode: Mode::Select(SelectArgs {
+                repository: "gregwebs/agent-vm".to_owned(),
+                runs: path.clone(),
+                now,
+            }),
+        });
+        let _ = fs::remove_file(path);
+        serde_json::from_str(&result.unwrap()).unwrap()
+    }
+
+    // U1--U5/U9--U11 must call the public command: reimplementing the filter
+    // here would let the production selector drift unnoticed.
     #[test]
-    fn selection_window_and_cap_u1_u11() {
-        let (total, runs) = parse_page(&fixture("failed-runs-page.json"), "runs").unwrap();
-        bind_page(total, &runs, "runs").unwrap();
-        let selected: Vec<_> = runs
-            .into_iter()
-            // `page_as_of` is the derived-fixture transform from the plan:
-            // later captures must not become a future-clock error in U1.
-            .filter(|run| run.updated_at <= 1795633200)
-            .filter(|run| {
-                run.path == CI_WORKFLOW_PATH
-                    && run.repository == "gregwebs/agent-vm"
-                    && run.status == "completed"
-                    && run.conclusion.as_deref() == Some("failure")
-                    && run.attempt < MAX_ATTEMPTS
-                    && age(run.updated_at, 1795633200).unwrap().is_some()
-            })
-            .collect();
+    fn select_arm_enforces_window_filters_and_cap_u1_u11() {
+        let now = parse_timestamp("2026-11-26T13:00:00Z").unwrap();
+        let mut at_cap = sweep_run(3, "2026-11-26T12:00:00Z");
+        at_cap["run_attempt"] = json!(MAX_ATTEMPTS);
+        let mut wrong_path = sweep_run(4, "2026-11-26T12:00:00Z");
+        wrong_path["path"] = json!(".github/workflows/verus.yml");
+        let mut foreign = sweep_run(5, "2026-11-26T12:00:00Z");
+        foreign["head_repository"]["full_name"] = json!("fork/agent-vm");
+        let mut successful = sweep_run(6, "2026-11-26T12:00:00Z");
+        successful["conclusion"] = json!("success");
+        let selected = select_page(
+            json!({"total_count":6,"workflow_runs":[
+                sweep_run(1, "2026-11-26T11:00:00Z"),
+                sweep_run(2, "2026-11-26T13:05:00Z"), at_cap, wrong_path, foreign, successful
+            ]}),
+            now,
+        );
         assert_eq!(
-            selected
-                .iter()
-                .map(|run| (run.id, run.attempt))
-                .collect::<Vec<_>>(),
-            vec![(45666053444, 2)]
+            selected["judge"],
+            json!([{"run_id":2,"attempt":1},{"run_id":1,"attempt":1}])
+        );
+        assert_eq!(
+            selected["dropped"],
+            json!([
+                {"run_id":3,"drop":"at-cap"}, {"run_id":4,"drop":"not-ci"},
+                {"run_id":5,"drop":"foreign-head"}, {"run_id":6,"drop":"not-failed"}
+            ])
+        );
+
+        let eleven: Vec<Value> = (1..=11)
+            .map(|id| sweep_run(id, "2026-11-26T12:00:00Z"))
+            .collect();
+        let selected = select_page(json!({"total_count":11,"workflow_runs":eleven}), now);
+        assert_eq!(
+            selected["judge"],
+            json!([
+                {"run_id":11,"attempt":1},{"run_id":10,"attempt":1},{"run_id":9,"attempt":1},{"run_id":8,"attempt":1},{"run_id":7,"attempt":1},
+                {"run_id":6,"attempt":1},{"run_id":5,"attempt":1},{"run_id":4,"attempt":1},{"run_id":3,"attempt":1},{"run_id":2,"attempt":1}
+            ])
+        );
+        assert_eq!(
+            selected["dropped"],
+            json!([{"run_id":1,"drop":"over-limit"}])
+        );
+    }
+
+    fn branch_run(id: u64, number: u64, repository: &str) -> Run {
+        Run {
+            id,
+            number,
+            attempt: 1,
+            status: "completed".to_owned(),
+            conclusion: Some("failure".to_owned()),
+            workflow_id: 1,
+            path: CI_WORKFLOW_PATH.to_owned(),
+            repository: repository.to_owned(),
+            branch: Some("main".to_owned()),
+            updated_at: 0,
+        }
+    }
+
+    // A false clearance here can rerun a stale CI run and cancel its replacement.
+    #[test]
+    fn supersession_maximum_and_page_coverage_t17() {
+        let judged = branch_run(10, 10, "gregwebs/agent-vm");
+        let own_11 = branch_run(11, 11, "gregwebs/agent-vm");
+        let own_12 = branch_run(12, 12, "gregwebs/agent-vm");
+        let fork_99 = branch_run(99, 99, "fork/agent-vm");
+        let check = |page| supersession("gregwebs/agent-vm", &judged, &page);
+        let result = check(BranchPage {
+            total: 3,
+            runs: vec![judged.clone(), own_11.clone(), own_12.clone()],
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.0, "superseded");
+        assert!(result.1.contains("12"));
+        let shuffled = check(BranchPage {
+            total: 3,
+            runs: vec![own_11, judged.clone(), own_12],
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(shuffled.0, "superseded");
+        assert!(shuffled.1.contains("12"));
+        assert!(
+            check(BranchPage {
+                total: 2,
+                runs: vec![judged.clone(), fork_99.clone()]
+            })
+            .unwrap()
+            .is_none()
         );
         assert!(
-            age(1795638538 - SWEEP_WINDOW_SECS, 1795638538)
-                .unwrap()
-                .is_some()
+            check(BranchPage {
+                total: 3,
+                runs: vec![fork_99.clone(), judged.clone()]
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            check(BranchPage {
+                total: 3,
+                runs: vec![fork_99.clone()]
+            })
+            .unwrap()
+            .unwrap()
+            .0,
+            "supersession-unknown"
         );
         assert!(
-            age(1795638538 - SWEEP_WINDOW_SECS, 1795638539)
+            check(BranchPage {
+                total: 1,
+                runs: vec![fork_99]
+            })
+            .is_err()
+        );
+    }
+
+    fn judge_values(
+        live: Value,
+        attempt: Value,
+        jobs: Value,
+        branch: Value,
+    ) -> Result<Value, String> {
+        let root = std::env::temp_dir().join(format!("ci-retry-judge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (name, value) in [
+            ("run", live),
+            ("attempt", attempt),
+            ("jobs", jobs),
+            ("branch", branch),
+        ] {
+            fs::write(root.join(name), value.to_string()).unwrap();
+        }
+        let result = judge_command(JudgeArgs {
+            repository: "gregwebs/agent-vm".to_owned(),
+            run_id: 45821272486,
+            attempt: 1,
+            run: root.join("run"),
+            attempt_run: root.join("attempt"),
+            jobs: root.join("jobs"),
+            branch_runs: root.join("branch"),
+            replay: false,
+        })
+        .and_then(|value| serde_json::from_str(&value).map_err(|error| error.to_string()));
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    // B3: malformed or mismatched API evidence is an error, never a benign skip.
+    #[test]
+    fn bindings_fail_closed_t16() {
+        let live = fixture("run-45821272486-attempt-1.json");
+        let attempt = live.clone();
+        let jobs = fixture("jobs-45821272486-attempt-1.json");
+        let branch = fixture("branch-runs-45821272486.json");
+        let cases: Vec<(Value, Value, Value, Value)> = vec![
+            (
+                {
+                    let mut value = live.clone();
+                    value["id"] = json!(1);
+                    value
+                },
+                attempt.clone(),
+                jobs.clone(),
+                branch.clone(),
+            ),
+            (
+                live.clone(),
+                {
+                    let mut value = attempt.clone();
+                    value["run_attempt"] = json!(2);
+                    value
+                },
+                jobs.clone(),
+                branch.clone(),
+            ),
+            (
+                live.clone(),
+                attempt.clone(),
+                {
+                    let mut value = jobs.clone();
+                    value["jobs"][1]["id"] = value["jobs"][0]["id"].clone();
+                    value
+                },
+                branch.clone(),
+            ),
+            (
+                live.clone(),
+                attempt.clone(),
+                {
+                    let mut value = jobs.clone();
+                    value["jobs"][0]["status"] = json!("queued");
+                    value
+                },
+                branch.clone(),
+            ),
+            (
+                live.clone(),
+                attempt.clone(),
+                {
+                    let mut value = jobs.clone();
+                    value["jobs"][0]["conclusion"] = json!("neutral");
+                    value
+                },
+                branch.clone(),
+            ),
+            (
+                {
+                    let mut value = live.clone();
+                    value["head_branch"] = Value::Null;
+                    value
+                },
+                attempt.clone(),
+                jobs.clone(),
+                branch.clone(),
+            ),
+            (live.clone(), attempt.clone(), jobs.clone(), {
+                let mut value = branch.clone();
+                value["workflow_runs"][0]["head_branch"] = Value::Null;
+                value
+            }),
+            (
+                live.clone(),
+                attempt.clone(),
+                {
+                    let mut value = jobs.clone();
+                    value["total_count"] = json!(9);
+                    value
+                },
+                branch.clone(),
+            ),
+            (json!({}), attempt.clone(), jobs.clone(), branch.clone()),
+        ];
+        for (live, attempt, jobs, branch) in cases {
+            assert!(judge_values(live, attempt, jobs, branch).is_err());
+        }
+        let not_ci = judge_values(
+            {
+                let mut value = live.clone();
+                value["path"] = json!(".github/workflows/verus.yml");
+                value
+            },
+            {
+                let mut value = attempt.clone();
+                value["path"] = json!(".github/workflows/verus.yml");
+                value
+            },
+            jobs.clone(),
+            branch.clone(),
+        )
+        .unwrap();
+        assert_eq!(not_ci["skip"], "not-ci");
+        let foreign = judge_values(
+            {
+                let mut value = live.clone();
+                value["head_repository"]["full_name"] = json!("fork/agent-vm");
+                value
+            },
+            {
+                let mut value = attempt.clone();
+                value["head_repository"]["full_name"] = json!("fork/agent-vm");
+                value
+            },
+            jobs,
+            branch,
+        )
+        .unwrap();
+        assert_eq!(foreign["skip"], "foreign-head");
+    }
+
+    fn aggregate(value: &mut Value) -> &mut Value {
+        value["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|job| job["name"] == AGGREGATE_JOB)
+            .unwrap()
+    }
+
+    #[test]
+    fn aggregate_shape_edges_t15() {
+        let jobs = fixture("jobs-45821272486-attempt-1.json");
+        let mut abandoned = jobs.clone();
+        aggregate(&mut abandoned)["conclusion"] = json!("cancelled");
+        aggregate(&mut abandoned)["steps"] = json!([]);
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &shape(
+                    (45821272486, 1),
+                    &parse_jobs(&abandoned, (45821272486, 1)).unwrap()
+                )
                 .unwrap()
-                .is_none()
+            )
+            .unwrap()["skip"],
+            "shape:aggregate-abandoned"
+        );
+        let mut success = jobs;
+        aggregate(&mut success)["conclusion"] = json!("success");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &shape(
+                    (45821272486, 1),
+                    &parse_jobs(&success, (45821272486, 1)).unwrap()
+                )
+                .unwrap()
+            )
+            .unwrap()["skip"],
+            "shape:aggregate-not-failed"
         );
     }
 }
