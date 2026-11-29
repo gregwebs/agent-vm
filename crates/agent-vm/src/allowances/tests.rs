@@ -3227,7 +3227,11 @@ fn refusal_record(ip: &str, port: u16) -> microsandbox::logs::NetworkLogRecord {
 fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String) {
     let refusals = live_refusals();
     let mut dirty = false;
-    assert!(refusals.ingest(&refusal_record(ip, port), &mut dirty, 1_760_000_000_000));
+    assert!(
+        refusals
+            .ingest(&refusal_record(ip, port), &mut dirty, 1_760_000_000_000)
+            .is_some()
+    );
     let snapshot = refusals.snapshot();
     let id = snapshot
         .entries

@@ -4927,11 +4927,18 @@ were missed (count unknown)`), and when whole sessions were evicted to keep the
 log bounded. A missed rotation cannot be counted — the records are gone — so the
 footer says so instead of inventing a number.
 
-**One hint.** The first refusal in a session prints once on stderr:
+**One hint.** The first refusal in a session prints once on stderr, naming what
+was refused:
 
 ```text
-==> The sandbox refused a guest network request; run `agent-vm access` to see refusals (shown once per session)
+==> The sandbox refused a guest network request for cdn.example; run `agent-vm access` to see refusals (shown once per session)
 ```
+
+The name is the destination an allowance would mention — the DNS name the guest
+asked for, or the name in its SNI or `Host` header — and the address the guest
+used stands in when the record carried no usable name. A name is printed only in
+its DNS shape, so a guest cannot make the line say anything else; when nothing can
+be named, the line is printed without a destination.
 
 On a direct launch whose terminal the launcher relays (`agent-vm run …` /
 `agent-vm -- …` resolved to a terminal), the launcher also asks about the refusal

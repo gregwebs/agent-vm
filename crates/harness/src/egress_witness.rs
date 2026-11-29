@@ -55,9 +55,12 @@ pub const PA2_MARKERS: [&str; 4] = [
 /// The same bound as `PA2_WAIT:-120` in the probe script: one number for both
 /// halves, so a stuck half fails the case instead of the harness deadline.
 pub const PA2_WAIT_SECONDS: u64 = 120;
-/// ADR-0064's hint, which the launch log must carry exactly once.
-pub const RF1_HINT: &str = "==> The sandbox refused a guest network request; run `agent-vm access` \
-to see refusals (shown once per session)";
+/// ADR-0064's hint, which the launch log must carry exactly once: the sentence,
+/// then the destination the first refusal named, then [`RF1_HINT_TAIL`].
+pub const RF1_HINT: &str = "==> The sandbox refused a guest network request";
+/// What the line closes with, so a hint that lost its wording is a failure rather
+/// than a line that still starts with the sentence.
+const RF1_HINT_TAIL: &str = "; run `agent-vm access` to see refusals (shown once per session)";
 
 /// What a witness needs from its launch. Owned rather than borrowed so the
 /// thread can outlive the borrow that started it, and shared only where the
@@ -627,9 +630,24 @@ pub fn check_refusal_feed(
     after_text: &str,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    let hints = text.lines().filter(|line| *line == RF1_HINT).count();
-    if hints != 1 {
-        failures.push(format!("the hint must appear exactly once, saw {hints}"));
+    let hints: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with(RF1_HINT) && line.ends_with(RF1_HINT_TAIL))
+        .collect();
+    if hints.len() != 1 {
+        failures.push(format!(
+            "the hint must appear exactly once, saw {}",
+            hints.len()
+        ));
+    }
+    // The line names what the guest was refused, so an operator who reads it knows
+    // what to look up: one of the two destinations the fixture tries.
+    if let [hint] = hints[..] {
+        let named = &hint[RF1_HINT.len()..hint.len() - RF1_HINT_TAIL.len()];
+        let named = named.strip_prefix(" for ");
+        if !named.is_some_and(|named| ["203.0.113.10:443", "blocked.example"].contains(&named)) {
+            failures.push(format!("the hint must name what was refused: {hint:?}"));
+        }
     }
     if live_status != 0 || after_status != 0 {
         failures.push(format!("access exited {live_status}/{after_status}"));
@@ -997,6 +1015,12 @@ mod tests {
         }
     }
 
+    /// The hint line as the launcher writes it: the sentence, the destination it
+    /// named, and the tail.
+    fn hint_line(named: &str) -> String {
+        format!("{RF1_HINT} for {named}{RF1_HINT_TAIL}")
+    }
+
     #[test]
     fn a_table_row_is_the_eight_hex_id_and_nothing_else() {
         let text = "\
@@ -1065,7 +1089,7 @@ not-a-row
         let after = "\
 1a2b3c4d 203.0.113.10:443     1 2s ago ab ended
 2b3c4d5e blocked.example:443  1 2s ago ab ended";
-        let text = format!("{RF1_HINT}\nCASE RF1 BEGIN\n");
+        let text = format!("{}\nCASE RF1 BEGIN\n", hint_line("blocked.example"));
         assert_eq!(
             check_refusal_feed(&command("ipv4"), 0, &text, 0, live, 0, after),
             Vec::<String>::new()
@@ -1082,7 +1106,7 @@ not-a-row
         let failures = check_refusal_feed(
             &command("ipv4"),
             0,
-            &format!("{text}{RF1_HINT}\n"),
+            &format!("{text}{}\n", hint_line("203.0.113.10:443")),
             1,
             "no rows",
             0,

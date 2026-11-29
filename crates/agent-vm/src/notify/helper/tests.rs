@@ -250,7 +250,9 @@ async fn grant(allowances: &LiveAllowances, refusals: &LiveRefusals, ip: &str) {
 fn ingest(refusals: &LiveRefusals, ip: &str, revision: u64) {
     let mut dirty = false;
     assert!(
-        refusals.ingest(&record(ip, revision), &mut dirty, 0),
+        refusals
+            .ingest(&record(ip, revision), &mut dirty, 0)
+            .is_some(),
         "every record here changes the entry"
     );
 }

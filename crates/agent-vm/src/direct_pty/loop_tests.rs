@@ -228,7 +228,11 @@ impl Harness {
             }),
         };
         let mut dirty = false;
-        assert!(self.refusals.ingest(&record, &mut dirty, 1_760_000_000_000));
+        assert!(
+            self.refusals
+                .ingest(&record, &mut dirty, 1_760_000_000_000)
+                .is_some()
+        );
     }
 
     /// A TLS hostname refusal: `grantable_destination` accepts it, and the launch's
@@ -255,7 +259,11 @@ impl Harness {
             }),
         };
         let mut dirty = false;
-        assert!(self.refusals.ingest(&record, &mut dirty, 1_760_000_000_000));
+        assert!(
+            self.refusals
+                .ingest(&record, &mut dirty, 1_760_000_000_000)
+                .is_some()
+        );
     }
 
     fn pump(&mut self) -> Vec<u8> {

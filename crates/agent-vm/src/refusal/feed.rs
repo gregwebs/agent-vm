@@ -134,19 +134,25 @@ impl LiveRefusals {
     }
 
     /// Fold one record in and publish the result, if it changed anything.
-    pub(crate) fn ingest(&self, record: &NetworkLogRecord, dirty: &mut bool, now_ms: i64) -> bool {
+    ///
+    /// The entry that moved comes back so the caller can name its destination in
+    /// the once-per-session hint; `None` is a record that changed nothing.
+    pub(crate) fn ingest(
+        &self,
+        record: &NetworkLogRecord,
+        dirty: &mut bool,
+        now_ms: i64,
+    ) -> Option<Box<super::RefusalEntry>> {
         let mut state = self.lock();
         state.session.beat(now_ms);
-        let Some(update) = state.session.ingest(record) else {
-            return false;
-        };
-        let refused = update.entry.is_some();
+        let update = state.session.ingest(record)?;
+        let entry = update.entry.clone();
         // Sent while the lock is held: `broadcast::Sender::send` never blocks, and
         // sending outside it would let a subscriber take a snapshot that already
         // contains the entry and then receive it again as an update.
         let _ = state.updates.send(update);
         *dirty = true;
-        refused
+        entry
     }
 
     fn mark_gap(&self, dirty: &mut bool) {
@@ -189,10 +195,15 @@ impl LiveRefusals {
 /// would let a refusal first read at teardown print a second line.
 pub(crate) struct Hint {
     fired: AtomicBool,
-    /// The line this hint carries. ADR-0064's refusal hint is [`HINT`]; the
-    /// notifications-off line is [`crate::notify::NOTIFICATIONS_OFF`] and is
-    /// delivered by exactly the same machinery (#501 slice 4 R6).
-    line: &'static str,
+    /// What this hint says. ADR-0064's refusal hint is [`Line::Refusal`], rendered
+    /// by [`hint_line`]; the notifications-off line is a fixed sentence
+    /// ([`crate::notify::NOTIFICATIONS_OFF`]) and is delivered by exactly the same
+    /// machinery (#501 slice 4 R6).
+    line: Line,
+    /// What the first refusal named, for the line that names it. Written once, by
+    /// [`Self::fire`], before the hint is owed to any reader: a reader that can see
+    /// the line owes its text also sees this.
+    destination: Mutex<Option<String>>,
     /// Where the line goes. Production is stderr; a test captures it, so the
     /// once-ness can be counted rather than inferred from a flag.
     sink: HintSink,
@@ -202,6 +213,15 @@ pub(crate) struct Hint {
     /// to exactly one of the two surfaces: whichever of `redirect` and `fire` takes
     /// this lock first decides, and the other observes it.
     relay: Mutex<Option<Arc<RelayHint>>>,
+}
+
+/// A hint's text: one sentence, or one sentence that names its destination.
+enum Line {
+    /// A line that stands as written (the notifications-off hint).
+    Fixed(&'static str),
+    /// ADR-0064's line, which names the refused destination when the first
+    /// refusal said what it was ([`hint_line`]).
+    Refusal,
 }
 
 enum HintSink {
@@ -263,9 +283,10 @@ impl HintRelay {
         bytes
     }
 
-    /// The line this route delivers.
-    pub(crate) fn line(&self) -> &'static str {
-        self.hint.line
+    /// The line this route delivers, now that a fired hint knows the destination
+    /// it names.
+    pub(crate) fn line(&self) -> String {
+        self.hint.line()
     }
 
     /// Resolves once, when the hint fires to this relay. Cancel-safe: the flag is
@@ -321,9 +342,23 @@ impl HintRelay {
     }
 }
 
-/// The hint's text. No guest text, because a name the guest chose must never be
-/// able to forge a launcher line.
-pub(crate) const HINT: &str = "==> The sandbox refused a guest network request; run `agent-vm access` to see refusals (shown once per session)";
+/// ADR-0064's line, naming the refused destination when the first refusal said
+/// what it was.
+///
+/// The destination is [`super::Destination::hint_target`]'s rendering: a DNS
+/// name or an address, ASCII and bounded by construction. So this line carries no
+/// guest punctuation — a newline cannot forge a launcher line out of it and a `;`
+/// cannot add a sentence to it — and the framing below (`\r{line}\r\n`) can trust
+/// one byte per char.
+pub(crate) fn hint_line(destination: Option<&str>) -> String {
+    let mut line = String::from("==> The sandbox refused a guest network request");
+    if let Some(destination) = destination {
+        line.push_str(" for ");
+        line.push_str(destination);
+    }
+    line.push_str("; run `agent-vm access` to see refusals (shown once per session)");
+    line
+}
 
 impl Default for Hint {
     fn default() -> Self {
@@ -332,21 +367,25 @@ impl Default for Hint {
 }
 
 impl Hint {
-    fn with_line(line: &'static str) -> Self {
+    fn with_line(line: Line) -> Self {
         // The terminal framing below (`\r{line}\r\n`) assumes one byte per char.
-        // Both lines are constants in this crate; `notify::tests::
-        // the_notifications_off_line_is_terminal_safe` pins the second one.
-        assert!(line.is_ascii(), "a hint line must be ASCII");
+        // A fixed line is a constant in this crate (`notify::tests::
+        // the_notifications_off_line_is_terminal_safe` pins it), and a named
+        // destination is ASCII by construction ([`hint_line`]).
+        if let Line::Fixed(text) = line {
+            assert!(text.is_ascii(), "a hint line must be ASCII");
+        }
         Self {
             fired: AtomicBool::new(false),
             line,
+            destination: Mutex::new(None),
             sink: HintSink::Stderr,
             relay: Mutex::new(None),
         }
     }
 
     pub(crate) fn new() -> Self {
-        Self::with_line(HINT)
+        Self::with_line(Line::Refusal)
     }
 
     /// The session's second hint: macOS notifications are off (#501 slice 4 R6).
@@ -357,33 +396,48 @@ impl Hint {
     ///
     /// `LiveSession` builds it, and the driver fires it.
     pub(crate) fn notifications_off() -> Self {
-        Self::with_line(crate::notify::NOTIFICATIONS_OFF)
+        Self::with_line(Line::Fixed(crate::notify::NOTIFICATIONS_OFF))
     }
 
     /// A hint that records what it would have printed.
     #[cfg(test)]
     pub(crate) fn capture() -> (Self, Arc<Mutex<Vec<String>>>) {
-        Self::capture_line(HINT)
+        Self::capture_line(Line::Refusal)
     }
 
     /// The same, for the notifications-off line.
     #[cfg(test)]
     pub(crate) fn capture_notifications_off() -> (Self, Arc<Mutex<Vec<String>>>) {
-        Self::capture_line(crate::notify::NOTIFICATIONS_OFF)
+        Self::capture_line(Line::Fixed(crate::notify::NOTIFICATIONS_OFF))
     }
 
     #[cfg(test)]
-    fn capture_line(line: &'static str) -> (Self, Arc<Mutex<Vec<String>>>) {
+    fn capture_line(line: Line) -> (Self, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 fired: AtomicBool::new(false),
                 line,
+                destination: Mutex::new(None),
                 sink: HintSink::Capture(Arc::clone(&lines)),
                 relay: Mutex::new(None),
             },
             lines,
         )
+    }
+
+    /// The line this hint carries. A destination is only known once the hint
+    /// fires, so an unfired line reads with nothing named.
+    pub(crate) fn line(&self) -> String {
+        match self.line {
+            Line::Fixed(text) => text.to_owned(),
+            Line::Refusal => hint_line(
+                self.destination
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_deref(),
+            ),
+        }
     }
 
     /// Route a not-yet-fired hint to the PTY relay (#501 slice 3 R26).
@@ -406,16 +460,19 @@ impl Hint {
         }
     }
 
-    /// Deliver the hint at most once. Detached, so a stalled stderr delays no
-    /// teardown; the delivery handle is dropped, so nothing waits for it either.
+    /// Deliver the hint at most once, naming `destination` when the hint names
+    /// one. Detached, so a stalled stderr delays no teardown; the delivery handle
+    /// is dropped, so nothing waits for it either.
     ///
     /// The route lock is taken before the once-flag, so a hint firing while
     /// `redirect` runs is either routed or printed, never both and never neither.
+    /// The destination is written after the once-flag and before the line is owed
+    /// anywhere, so whoever may write the line also sees what it names.
     ///
     /// `pub(crate)` so the notification driver can fire the session's
     /// notifications-off hint (#501 slice 4 R6); the once-flag is the only gate,
     /// so repeated denials are already no-ops.
-    pub(crate) fn fire(&self) {
+    pub(crate) fn fire(&self, destination: Option<String>) {
         let route = self
             .relay
             .lock()
@@ -423,25 +480,41 @@ impl Hint {
         if self.fired.swap(true, Ordering::SeqCst) {
             return;
         }
+        match self.line {
+            // A fixed line names nothing; a destination here is a caller's error.
+            Line::Fixed(_) => debug_assert!(destination.is_none(), "a fixed hint names nothing"),
+            Line::Refusal => {
+                *self
+                    .destination
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = destination;
+            }
+        }
         if let Some(relay) = route.as_ref() {
             relay.owe();
             return;
         }
         drop(route);
         match &self.sink {
-            HintSink::Stderr => write_hint_to_stderr(self.line),
+            HintSink::Stderr => write_hint_to_stderr(&self.line()),
             #[cfg(test)]
             HintSink::Capture(lines) => lines
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(self.line.to_owned()),
+                .push(self.line()),
         }
     }
 
     /// Fire as the follower would, for a test that drives the relay directly.
     #[cfg(test)]
     pub(crate) fn fire_for_test(&self) {
-        self.fire();
+        self.fire(None);
+    }
+
+    /// The same, naming a destination as a refusal record would.
+    #[cfg(test)]
+    pub(crate) fn fire_naming_for_test(&self, destination: &str) {
+        self.fire(Some(destination.to_owned()));
     }
 
     #[cfg(test)]
@@ -456,7 +529,7 @@ impl Hint {
 /// redirected hint was still owed at session end. Framed on a terminal so a line the
 /// guest is mid-way through cannot swallow it.
 ///
-/// The line is a `&'static str` chosen in this module or in [`crate::notify`];
+/// The line is [`hint_line`]'s or a constant in [`crate::notify`];
 /// `notify::tests::the_notifications_off_line_is_terminal_safe` asserts the
 /// property the framing relies on.
 pub(crate) fn write_hint_to_stderr(line: &str) {
@@ -752,8 +825,8 @@ pub(crate) fn accept(
         live.mark_gap(dirty);
         return;
     };
-    if live.ingest(&record, dirty, now_ms()) {
-        hint.fire();
+    if let Some(entry) = live.ingest(&record, dirty, now_ms()) {
+        hint.fire(entry.key.destination.hint_target());
     }
 }
 
