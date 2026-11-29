@@ -633,6 +633,20 @@ A refused publication because the snapshot's route, lock, file identity, bytes,
 or absence no longer matches the under-lock state, or because the final route or
 destination authority boundary changed.
 
+## Project config revision
+
+The `(device, inode)` and byte digest of the verified project config an approval
+review read. A commit re-reads it under `pins.lock` and refuses if the file is
+absent or different, so approvals cannot outlive a replaced config (ADR-0085).
+_Not the same as_ a **generation**: the generation fences the source pin store.
+
+## Expected digest
+
+The `sha256:<hex>` half of one `agent-vm config approve --expect
+SOURCE=sha256:HEX` binding. Approval requires an expected digest for every
+declared `trust = false` source, each equal to the digest the same inspection
+hashed; a missing or different one refuses the whole batch (ADR-0085).
+
 ## Image reference versus approval
 
 A reference selects an OCI name such as a tag or digest; an **image approval** separately binds that canonical reference, project, platform, and measured child digest.

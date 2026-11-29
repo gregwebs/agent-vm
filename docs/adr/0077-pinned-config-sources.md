@@ -120,11 +120,14 @@ with the recorded active hash, rather than a snapshot mtime, because the active
 hash is the baseline selected under the shared lock. These are separate choices:
 retention decides approval; `active` decides comparison.
 
-The refusal advises `agent-vm config diff` and `agent-vm config approve` for a
-non-interactive workflow. #739 part A ships the `agent-vm config` verb with `show`
-and `rm`, not those two subcommands: they are parts B and C, so until they land the
-advice names a workflow this release does not yet offer and an eligible launch's
-review prompt is the way to approve.
+The refusal advises `agent-vm config diff` and `agent-vm config approve`.
+**Amended in 0.8.10 by [ADR-0085](0085-config-diff-and-approve-consent.md):** both
+ship. `config diff` prints the same review without a terminal and exits 1 when it
+prints a diff; `config approve` asks on the same foreground terminal the launch
+gate uses, and `config approve --expect SOURCE=sha256:HEX` is the non-interactive
+approval bound to the digest `diff` printed. Every entry point commits through one
+`review_and_commit`, which records exactly the reviewed set and fences on the
+project config revision it read.
 
 ## Decision 4: review text is not secret-safe input
 
@@ -219,5 +222,7 @@ its exact `config.toml`, `pins.json` and route remain fail-closed.
   and administrative commands fail closed without creating pin state.
 - `doctor` reports an approved source as `pin=approved sha256:<hex>` in its
   existing source row. It does not claim that the active snapshot is available.
-- Users must keep secrets out of sourced configuration and use the direct
-  project-config path until #739 provides the advertised batch commands.
+- Users must keep secrets out of sourced configuration, and use the direct
+  project-config path to edit it until #739 part C ships `config edit`.
+  **Amended in 0.8.10:** `config diff` and `config approve` (ADR-0085) now provide
+  the advertised batch workflow.
