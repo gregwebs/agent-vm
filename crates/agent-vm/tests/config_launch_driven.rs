@@ -2482,6 +2482,31 @@ fn a_hinted_launch_reexecs_once_with_the_label_and_keeps_its_pid() {
             .any(|token| token == "HERDR_AGENT=pi"),
         "the re-exec must label the launcher's own exec environment: {exec_env:?}"
     );
+    // Exactly one pair. The append relies on the decision having seen
+    // `HERDR_AGENT` **absent**, and nothing in the re-exec itself dedupes: a
+    // second pair would shadow the appended one, so herdr would still see no
+    // label, the second image would re-exec again, and the launch would fail on
+    // the harness timeout instead of here.
+    // Exactly one pair per image that opted in — not merely the right final
+    // value. The append relies on the decision having seen `HERDR_AGENT`
+    // **absent**, and `exec_with_pane_hint` does not dedupe: a second pair leaves
+    // the appended one shadowed, so herdr would still see no label, the second
+    // image would re-exec again, and the launch would fail on the harness timeout
+    // instead of here. Both counts are per environment block, which the log
+    // concatenates: one `HERDR_ENV=1` per block, so it counts the blocks.
+    let opt_ins = exec_env
+        .split_whitespace()
+        .filter(|token| *token == "HERDR_ENV=1")
+        .count();
+    assert!(opt_ins > 0, "the opt-in reached the images: {exec_env:?}");
+    assert_eq!(
+        exec_env
+            .split_whitespace()
+            .filter(|token| token.starts_with("HERDR_AGENT="))
+            .count(),
+        opt_ins,
+        "one HERDR_AGENT pair per opted-in image, none duplicated: {exec_env:?}"
+    );
 }
 
 /// **A10 (#762).** Both opt-outs leave the launcher's own exec image alone.
@@ -2513,6 +2538,19 @@ fn an_empty_or_absent_herdr_opt_in_never_relabels_the_launcher() {
     assert!(
         !tokens.contains(&"HERDR_AGENT=pi"),
         "an empty HERDR_AGENT must not be replaced by the hint: {exec_env:?}"
+    );
+    // The empty override stays one pair per image, never a pair plus a hint: the
+    // re-exec never ran, so each exec image is the one the shell started.
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|token| **token == "HERDR_AGENT=")
+            .count(),
+        tokens
+            .iter()
+            .filter(|token| **token == "HERDR_ENV=1")
+            .count(),
+        "the empty override is one HERDR_AGENT pair per opted-in image: {exec_env:?}"
     );
 
     // Outside herdr: `base_command` clears the environment, so this launch has
