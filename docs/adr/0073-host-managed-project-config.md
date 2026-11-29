@@ -250,7 +250,7 @@ the commands that treat it as fatal do so exactly as before.
   `mounts` and `[network]` through this ADR's verified read. Amended again in
   0.8.7: `[mount_sets]` and `[egress_sets]` were refused until #738 made every
   tier's set tables inert declarations — see
-  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
+  [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).)
 - **#735/#736/#738/#739** are not implemented here: `allow_tools`,
   pins/`pins.json`, inert sets in sourced files, mount/egress set changes, and
   the `agent-vm config` subcommand. #737's narrow `image set-default` writer is
@@ -261,7 +261,7 @@ the commands that treat it as fatal do so exactly as before.
   #749 replaced its `allow_tools` with declaration authority, `default_tools`
   and `use_tools`; `allow_tools` is now refused rather than unimplemented.
   **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier
-  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
+  ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 
 ## Alternatives rejected
 

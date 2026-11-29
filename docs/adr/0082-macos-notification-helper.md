@@ -1,9 +1,13 @@
-# ADR-0073: A macOS notification helper for refused egress
+# ADR-0082: A macOS notification helper for refused egress
 
 ## Status
 
 Accepted and implemented in **0.7.80**
-([#501](https://github.com/gregwebs/agent-vm/issues/501) slice 4). Annotates
+([#501](https://github.com/gregwebs/agent-vm/issues/501) slice 4). Renumbered from
+0073 by [#780](https://github.com/gregwebs/agent-vm/issues/780): that number had
+been [the host-managed project config](0073-host-managed-project-config.md)
+fourteen hours earlier, and `ADR-0073` already meant it in nine other ADRs and
+thirty-two source and test files this document never meant. Annotates
 [ADR-0064](0064-read-only-refusal-feed.md) (its hint seam carries a second line)
 and [ADR-0069](0069-in-terminal-access-prompt.md) (the prompt's transitions feed
 the banner's grace, and an answer is a submitted line). Builds on

@@ -4984,7 +4984,7 @@ you when the terminal does not have your attention.
   `cargo run` is in that group: the helper is only ever found beside
   `<bundle>/bin/agent-vm`, never borrowed from another build.
 
-See [ADR-0073](docs/adr/0073-macos-notification-helper.md).
+See [ADR-0082](docs/adr/0082-macos-notification-helper.md).
 
 ## Seeing what a session may reach
 

@@ -18,7 +18,7 @@ downstream of the reference — the closure budget, the canonicalization, the
 attribution — is unchanged. Everything
 below about `set:NAME` — resolution against the user file's own `[egress_sets]`
 (until 0.8.7, when any file's may hold the name —
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)), the verified
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)), the verified
 read, entry-level attribution and the closure budget — still holds.
 
 **Amended in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**
@@ -27,7 +27,7 @@ entry is needed or accepted), and a declared `default_tools` contributor grants
 its requests to the shell affordance and to an authored direct route.
 
 **Amended in 0.8.7 by
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):** a
 reference is `set:[ALIAS:]NAME`, and it may name a set held by any file the
 launch reads. `set:NAME` resolves project-local first, then through the
 project's `use_egress`, then against the one file that declares the name, and a
@@ -51,7 +51,7 @@ exact `tcp://HOST:PORT` hostname allowance; `set:NAME` grants the closure of a
 `[egress_sets]` entry — its literals, its `tool:` expansions and its nested
 sets, compiled once at load. (In 0.7.32 that entry was the user config's only;
 since 0.8.7 it may be in any file the launch reads —
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).)
 
 `tool:NAME` resolves **only** against tools declared in the user config file.
 Never the project tier, even when the project's definition is the launchable
@@ -191,7 +191,7 @@ reference's expansion (user-authored authority, so it is listed, not bounded lik
 ADR-0039's repository metadata). Since 0.8.7 the block prints under **each file
 that wrote a row**, naming the holder when it is not the author, and a row two
 files wrote prints under each
-([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
+([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 
 ## Implementation notes (#511)
 

@@ -81,6 +81,11 @@ if [[ "$guard_only" == false ]]; then
     bash "$REPO_ROOT/script/test/standard-release-pin-test.sh"
     bash "$REPO_ROOT/script/test/no-image-source-dependency.sh"
     bash "$REPO_ROOT/script/test/no-image-source-dependency-test.sh"
+    # #780: two PRs took 0080 and both landed green, because nothing looked at
+    # the ADR number space. The guard also contradicts a file whose title names a
+    # different number than its file name does.
+    bash "$REPO_ROOT/script/test/adr-number-uniqueness.sh"
+    bash "$REPO_ROOT/script/test/adr-number-uniqueness-test.sh"
     bash "$REPO_ROOT/script/test/chrome-example-contract.sh"
     bash "$REPO_ROOT/script/test/chrome-example-contract-test.sh"
     # #400's native driver and guest probe: the boot-free controls prove the
@@ -163,6 +168,8 @@ syntax_check=(
     script/test/standard-release-pin-test.sh
     script/test/no-image-source-dependency.sh
     script/test/no-image-source-dependency-test.sh
+    script/test/adr-number-uniqueness.sh
+    script/test/adr-number-uniqueness-test.sh
     script/test/chrome-example-contract.sh
     script/test/chrome-example-contract-test.sh
     script/test/e2e-release-contract.sh
@@ -237,6 +244,8 @@ shellcheck_files=(
     script/test/standard-release-pin-test.sh
     script/test/no-image-source-dependency.sh
     script/test/no-image-source-dependency-test.sh
+    script/test/adr-number-uniqueness.sh
+    script/test/adr-number-uniqueness-test.sh
     script/test/chrome-example-contract.sh
     script/test/chrome-example-contract-test.sh
     script/test/e2e-release-contract.sh
