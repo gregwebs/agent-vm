@@ -279,6 +279,8 @@ Guest user:
           persistently with a truthy `AGENT_VM_ROOT` (1|true|yes|on).
 
 Getting started:
+  agent-vm tools print > ~/.config/agent-vm/config.toml
+                       write a new starter tool config (`mkdir -p` the directory first)
   agent-vm setup       fetch and verify the boot image (run once first)
   cd ~/your-project
   agent-vm <tool>      launch one of the tools listed above

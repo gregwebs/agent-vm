@@ -161,7 +161,9 @@ use crate::credential_provider::{CredentialProvider, ProviderSet};
 use crate::secret_store::ServiceName;
 
 pub(crate) mod builtin_print;
-pub(crate) use builtin_print::{builtin_tools_toml, unconfigured_template_refusal};
+pub(crate) use builtin_print::{
+    builtin_tools_toml, starter_guidance, unconfigured_template_refusal,
+};
 
 /// Ceiling on a config file read. A project config is possibly untrusted
 /// input, so a huge or special file must not be able to hang or exhaust

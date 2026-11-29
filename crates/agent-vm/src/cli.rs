@@ -176,6 +176,8 @@ fn route_is_image_import_tokens(argv: &[&[u8]]) -> (out: bool)
 // would be wrong for a user who does not have it.
 pub(crate) const TOP_AFTER_HELP: &str = "\
 Getting started:
+  agent-vm tools print > ~/.config/agent-vm/config.toml
+                       write a new starter tool config (`mkdir -p` the directory first)
   agent-vm setup       fetch and verify the boot image (run once first)
   cd ~/your-project
   agent-vm <tool>      launch one of the tools listed above

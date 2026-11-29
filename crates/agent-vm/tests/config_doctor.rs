@@ -238,11 +238,17 @@ fn reports_defaults_and_preserves_the_pre_existing_sections() {
         !stdout.contains("2. "),
         "the fallback is the only verb: {stdout}"
     );
+    // Finding 9: the two commands, with `>` labelled for a new file, because an
+    // image-only config also reaches this note and `>` would erase its settings.
     assert!(
         stdout.contains(
             "note: no config file declares a tool, so only the `shell` fallback and\n\
-             `agent-vm run` launch; write the starter with\n\
-             `agent-vm tools print > ~/.config/agent-vm/config.toml`."
+             `agent-vm run` launch.\n\
+             Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
+             mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
+             Or append to a file that exists, keeping everything else it sets:\n  \
+             agent-vm tools print >> ~/.config/agent-vm/config.toml\n  \
+             A `default_tools = [...]` line belongs above that file's [table] sections."
         ),
         "{stdout}"
     );

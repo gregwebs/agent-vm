@@ -1301,9 +1301,10 @@ fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Opti
             if declares_no_tools {
                 out.push_str(
                     "note: no config file declares a tool, so only the `shell` fallback and\n\
-                     `agent-vm run` launch; write the starter with\n\
-                     `agent-vm tools print > ~/.config/agent-vm/config.toml`.\n",
+                     `agent-vm run` launch.\n",
                 );
+                out.push_str(&crate::config::starter_guidance(&[]));
+                out.push('\n');
             }
             out.push_str(&describe_default_tools(&catalog));
             (None, Some(catalog))
@@ -2693,8 +2694,12 @@ note: the bare `shell` verb is the built-in fallback, because no project entry
 claims that route; a `shell` you declared stays reachable as its
 `<alias>:shell` spelling.
 note: no config file declares a tool, so only the `shell` fallback and
-`agent-vm run` launch; write the starter with
-`agent-vm tools print > ~/.config/agent-vm/config.toml`.
+`agent-vm run` launch.
+Write a new file (`>` is for a file that does not exist yet; create its directory first):
+  mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml
+Or append to a file that exists, keeping everything else it sets:
+  agent-vm tools print >> ~/.config/agent-vm/config.toml
+  A `default_tools = [...]` line belongs above that file's [table] sections.
 
 ==> boot image
 AGENT_VM_IMAGE_TAG: <unset>
@@ -4693,12 +4698,15 @@ substituted."#;
             ),
             "{text}"
         );
+        // Finding 9: the hint *is* the refusal's guidance, not a second copy of
+        // it, and its `>` is labelled for a file that does not exist yet — an
+        // image-only config also reaches this note, and `>` would truncate it.
         assert!(
-            text.contains(
+            text.contains(&format!(
                 "note: no config file declares a tool, so only the `shell` fallback and\n\
-                 `agent-vm run` launch; write the starter with\n\
-                 `agent-vm tools print > ~/.config/agent-vm/config.toml`."
-            ),
+                 `agent-vm run` launch.\n{}",
+                crate::config::starter_guidance(&[])
+            )),
             "{text}"
         );
     }

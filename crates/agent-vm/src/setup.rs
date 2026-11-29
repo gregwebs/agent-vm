@@ -291,10 +291,8 @@ async fn verify_image(
     // could not be built — leaves nothing to probe, so the boot is still made
     // (setup's job is the image) and the user is told how to get tools to check.
     if target_count == 0 {
-        println!(
-            "==> No declared tools to check; write them with \
-             `agent-vm tools print > ~/.config/agent-vm/config.toml`"
-        );
+        println!("==> No declared tools to check.");
+        println!("{}", crate::config::starter_guidance(&[]));
     } else {
         println!("==> Checking in-VM agent versions");
     }

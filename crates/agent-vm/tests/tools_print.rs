@@ -150,12 +150,6 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// #749 needs no separate authorization line: pasting the printed declarations
-/// makes each one a launch verb, so the paste test adds nothing above them.
-fn allow_line(_printed: &str) -> String {
-    String::new()
-}
-
 /// The tool names a printed document declares. The no-argument starter also
 /// carries the `default_tools` header (#749); a named subset is blocks only.
 fn printed_names(document: &str) -> Vec<String> {
@@ -347,8 +341,8 @@ fn pasted_output_is_the_same_verb_list() {
     let pasted_harness = Harness::new();
     let printed = stdout_of(&pasted_harness.run(&["tools", "print"]));
     // #749: the printed declarations are the launch verbs, so the paste needs no
-    // line above them.
-    pasted_harness.write_user_config(&format!("{}{printed}", allow_line(&printed)));
+    // line above them; #750: the file itself is what makes them launchable.
+    pasted_harness.write_user_config(&printed);
 
     let with_paste = pasted_harness.run(&["-h"]);
     assert_success(&with_paste);
@@ -470,11 +464,7 @@ fn the_documented_edit_keeps_a_config_that_already_says_tools_empty() {
         .filter(|line| line.trim() != "tools = []")
         .map(|line| format!("{line}\n"))
         .collect();
-    std::fs::write(
-        &config,
-        format!("{printed}\n{kept}{}", allow_line(&printed)),
-    )
-    .unwrap();
+    std::fs::write(&config, format!("{printed}\n{kept}")).unwrap();
 
     let merged = harness.run(&["-h"]);
     assert_success(&merged);

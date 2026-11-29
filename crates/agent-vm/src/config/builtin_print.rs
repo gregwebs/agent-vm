@@ -152,12 +152,8 @@ pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
         }
     }
     let mut text = format!(
-        "{verb:?} is not configured: agent-vm launches only tools a config file declares.\n\
-         Write a new starter file (create the directory first):\n  \
-         mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
-         Or add it to an existing file (only the names it lacks):\n  \
-         agent-vm tools print {} >> ~/.config/agent-vm/config.toml",
-        names.join(" ")
+        "{verb:?} is not configured: agent-vm launches only tools a config file declares.\n{}",
+        starter_guidance(&names)
     );
     if names.len() > 1 {
         text.push_str(&format!(
@@ -172,8 +168,33 @@ pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
     Some(text)
 }
 
+/// The two ways to put declarations in place, as both the refusal and `doctor`
+/// spell them (#750, Finding 9). `>` is a new file only: on a file that exists it
+/// truncates, and an image-only or `[network]`-only file is a supported input
+/// that would lose its settings. Appending keeps them, and a header key goes
+/// above the file's tables, because TOML reads a top-level key after a `[table]`
+/// header as one of that table's.
+///
+/// One helper, so the two surfaces cannot tell a reader different things about
+/// the same file. Neither stats the user config: the labels describe both cases
+/// at once, as decided for Q2.
+pub(crate) fn starter_guidance(names: &[&str]) -> String {
+    let names = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", names.join(" "))
+    };
+    format!(
+        "Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
+         mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
+         Or append to a file that exists, keeping everything else it sets:\n  \
+         agent-vm tools print{names} >> ~/.config/agent-vm/config.toml\n  \
+         A `default_tools = [...]` line belongs above that file's [table] sections."
+    )
+}
+
 /// The three facts a reader of a pasted block needs and cannot see in the TOML:
-/// that declaring any `[[tools]]` replaces the shipped catalog, that every
+/// that nothing below is active until a config file declares it, that every
 /// declaration is a launch verb (#749), and that a `tools` list resolves only
 /// within its own file. All three are also why the source's rationale comments
 /// are pointed at rather than reproduced.
@@ -184,7 +205,8 @@ fn header() -> String {
     // would be false for both.
     format!(
         "# Built-in tool definitions of agent-vm {}, printed by `agent-vm tools print`.\n\
-         # Declaring any [[tools]] in a config file replaces the whole built-in catalog.\n\
+         # agent-vm launches only declared tools: nothing below is active until a config\n\
+         # file declares it.\n\
          # Every declared tool is a launch verb: run it by name, or as <source>:<name> for a sourced one.\n\
          # A tool's `tools` list may name only tools declared in the same file.\n\
          # Rationale comments: crates/agent-vm/src/default-tools.toml.\n",
@@ -604,11 +626,13 @@ mod tests {
         assert_eq!(
             unconfigured_template_refusal("pi").unwrap(),
             "\"pi\" is not configured: agent-vm launches only tools a config file declares.\n\
-             Write a new starter file (create the directory first):\n  \
+             Write a new file (`>` is for a file that does not exist yet; create its \
+             directory first):\n  \
              mkdir -p ~/.config/agent-vm && agent-vm tools print \
              > ~/.config/agent-vm/config.toml\n\
-             Or add it to an existing file (only the names it lacks):\n  \
+             Or append to a file that exists, keeping everything else it sets:\n  \
              agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml\n  \
+             A `default_tools = [...]` line belongs above that file's [table] sections.\n  \
              `pi` needs `claude` and `codex` in the same file: a `tools` list resolves \
              only there."
         );
@@ -617,11 +641,13 @@ mod tests {
             unconfigured_template_refusal("claude").unwrap(),
             "\"claude\" is not configured: agent-vm launches only tools a config file \
              declares.\n\
-             Write a new starter file (create the directory first):\n  \
+             Write a new file (`>` is for a file that does not exist yet; create its \
+             directory first):\n  \
              mkdir -p ~/.config/agent-vm && agent-vm tools print \
              > ~/.config/agent-vm/config.toml\n\
-             Or add it to an existing file (only the names it lacks):\n  \
-             agent-vm tools print claude >> ~/.config/agent-vm/config.toml"
+             Or append to a file that exists, keeping everything else it sets:\n  \
+             agent-vm tools print claude >> ~/.config/agent-vm/config.toml\n  \
+             A `default_tools = [...]` line belongs above that file's [table] sections."
         );
     }
 
@@ -680,7 +706,8 @@ command = "b"
     fn expected_header() -> String {
         format!(
             "# Built-in tool definitions of agent-vm {}, printed by `agent-vm tools print`.\n\
-             # Declaring any [[tools]] in a config file replaces the whole built-in catalog.\n\
+             # agent-vm launches only declared tools: nothing below is active until a config\n\
+             # file declares it.\n\
              # Every declared tool is a launch verb: run it by name, or as \
              <source>:<name> for a sourced one.\n\
              # A tool's `tools` list may name only tools declared in the same file.\n\
@@ -711,11 +738,18 @@ command = "b"
 
     /// #749 E9: the complete starter carries the `default_tools` header and names
     /// no retired grammar — not `allow_tools`, not a `tools = ["*"]` list.
+    ///
+    /// #750 AC3/AC4: the header key is the first content line, so a reader sees the
+    /// grant before any block, and neither output claims a catalog is replaced.
     #[test]
     fn the_starter_carries_the_defaults_header_and_no_retired_grammar() {
         let printed = builtin_tools_toml(&[]).unwrap();
         assert!(!printed.contains("allow_tools"), "{printed}");
         assert!(!printed.contains("\"*\""), "{printed}");
+        assert!(
+            !printed.contains("replaces the whole built-in catalog"),
+            "{printed}"
+        );
         let document: toml::Table = toml::from_str(&printed).expect("the starter is TOML");
         assert_eq!(
             document
@@ -728,6 +762,11 @@ command = "b"
                     .collect::<Vec<_>>()
             )
         );
+        assert_eq!(
+            content_line(&printed),
+            "default_tools = [\"dsh\", \"pi\", \"codex\", \"opencode\", \"claude\", \"copilot\"]",
+            "the header key is the first thing a paste declares: {printed}"
+        );
         // The shell block is printed with no `tools` line at all: its grants come
         // from the header above, not from an omitted-list wildcard.
         let shell_block = printed
@@ -735,11 +774,66 @@ command = "b"
             .nth(1)
             .expect("the shell block is printed");
         assert!(!shell_block.contains("tools ="), "{shell_block}");
-        // A named subset is append-only: no second copy of the top-level key.
+        // A named subset is append-only: no second copy of the top-level key, and
+        // the file's first content line is a block the caller can `>>`.
         let subset = builtin_tools_toml(&["codex".to_owned()]).unwrap();
         assert!(!subset.contains("default_tools"), "{subset}");
+        assert!(
+            !subset.contains("replaces the whole built-in catalog"),
+            "{subset}"
+        );
+        assert_eq!(content_line(&subset), "[[tools]]", "{subset}");
         let replaced: toml::Table = toml::from_str(&subset).expect("the subset is TOML");
         assert_eq!(replaced.keys().collect::<Vec<_>>(), ["tools"]);
+    }
+
+    /// The first line that is neither blank nor a comment: what a reader sees, and
+    /// what a `>>` makes effective, without the printer's own banner in the way.
+    fn content_line(text: &str) -> &str {
+        text.lines()
+            .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .expect("the output has more than comments")
+    }
+
+    /// Finding 9: both commands, and `>` labelled for a file that does not exist.
+    /// The refusal and `doctor` print this same text, so neither can offer the
+    /// truncating form to a reader who already has a config file.
+    #[test]
+    fn the_guidance_labels_the_truncating_form_for_new_files_only() {
+        let guidance = starter_guidance(&["pi", "claude"]);
+        assert!(
+            guidance.contains(
+                "Write a new file (`>` is for a file that does not exist yet; create its directory \
+                 first):"
+            ),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains("mkdir -p ~/.config/agent-vm && agent-vm tools print >"),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains("Or append to a file that exists, keeping everything else it sets:"),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains("agent-vm tools print pi claude >> ~/.config/agent-vm/config.toml"),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains(
+                "A `default_tools = [...]` line belongs above that file's [table] sections."
+            ),
+            "{guidance}"
+        );
+        // No name and no command the reader cannot run: the empty list prints the
+        // whole starter, which is what `doctor`'s note needs.
+        assert!(
+            starter_guidance(&[])
+                .contains("agent-vm tools print >> ~/.config/agent-vm/config.toml"),
+            "{}",
+            starter_guidance(&[])
+        );
     }
 
     #[test]
