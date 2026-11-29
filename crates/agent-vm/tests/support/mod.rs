@@ -237,6 +237,28 @@ pub fn authorized_tools_beside(contents: &str, _user_config: &Path) -> String {
     contents.to_owned()
 }
 
+/// #750: write `agent-vm tools print`'s no-argument output to `home`'s user
+/// config.
+///
+/// The real binary renders it, so every seeded test also exercises the
+/// generator, and the file a test launches against is the file a user reaches.
+/// Seeding is **opt-in per site**: the shared harness stays unseeded so the
+/// no-config behavior keeps its own witnesses. Call it before the test's own
+/// `write_user` — a later write replaces this file.
+pub fn write_starter_user_config(bin: &Path, home: &Path) {
+    let mut cmd = Command::new(bin);
+    cmd.args(["tools", "print"]).env("HOME", home);
+    let out = run_with_timeout(cmd, Duration::from_secs(20));
+    assert!(
+        out.status.success(),
+        "`agent-vm tools print` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = home.join(".config/agent-vm/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).expect("create the user config directory");
+    std::fs::write(&path, &out.stdout).expect("write the starter user config");
+}
+
 #[cfg(test)]
 mod tests {
     use super::assert_off_tmpfs;

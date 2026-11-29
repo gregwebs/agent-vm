@@ -221,22 +221,41 @@ fn reports_defaults_and_preserves_the_pre_existing_sections() {
         stdout.contains(&format!("{} (absent)", h.project_config().display())),
         "{stdout}"
     );
-    assert!(stdout.contains("resolved: built-in defaults"), "{stdout}");
-
-    let dsh = stdout.find("1. dsh").expect("dsh row");
-    let pi = stdout.find("2. pi").expect("pi row");
-    let codex = stdout.find("3. codex").expect("codex row");
-    let opencode = stdout.find("4. opencode").expect("opencode row");
-    let claude = stdout.find("5. claude").expect("claude row");
-    let copilot = stdout.find("6. copilot").expect("copilot row");
-    let shell = stdout.find("7. shell").expect("shell row");
+    // #750: no config declares a tool, so the one row is the `shell` fallback,
+    // the label says so, and the hint names the command that writes a config.
     assert!(
-        dsh < pi
-            && pi < codex
-            && codex < opencode
-            && opencode < claude
-            && claude < copilot
-            && copilot < shell,
+        stdout.contains("resolved: no tools declared; launch-verb order"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "1. shell -> \"bash\"; args=2; credentials=none; provisions=none; persist=0; \
+             source=built-in; interactive_shell=true"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("2. "),
+        "the fallback is the only verb: {stdout}"
+    );
+    // Finding 9 and the Major: the two commands, with `>` labelled for a new
+    // file, because an image-only config also reaches this note and `>` would
+    // erase its settings; and never the starter as an append, whose top-level
+    // `default_tools` would land in the file's last table.
+    assert!(
+        stdout.contains(
+            "note: no config file declares a tool, so only the `shell` fallback and\n\
+             `agent-vm run` launch.\n\
+             Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
+             mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
+             Or append blocks to a file that exists, keeping everything else it sets:\n  \
+             agent-vm tools print dsh pi codex opencode claude copilot >> ~/.config/agent-vm/config.toml\n  \
+             Name only tools the file does not declare: a second declaration of a name is\n  \
+             refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+             separate, optional edit, and when you write it the line goes above the\n  \
+             file's first [table] section.\n  \
+             A project config whose `sources` list omits `home` never reads this file."
+        ),
         "{stdout}"
     );
 
@@ -263,7 +282,7 @@ fn reports_defaults_and_preserves_the_pre_existing_sections() {
 }
 
 #[test]
-fn found_empty_tier_is_distinct_from_absent_and_still_uses_defaults() {
+fn found_empty_tier_is_distinct_from_absent_and_leaves_only_the_fallback() {
     let h = Harness::new();
     h.write_user("");
 
@@ -279,7 +298,11 @@ fn found_empty_tier_is_distinct_from_absent_and_still_uses_defaults() {
         stdout.contains(&format!("{} (absent)", h.project_config().display())),
         "{stdout}"
     );
-    assert!(stdout.contains("1. dsh"), "{stdout}");
+    assert!(
+        stdout.contains("resolved: no tools declared; launch-verb order\n  1. shell -> "),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("1. dsh"), "{stdout}");
 }
 
 #[test]
@@ -825,7 +848,10 @@ fn an_in_repo_project_config_is_never_loaded() {
         )),
         "{stdout}"
     );
-    assert!(stdout.contains("resolved: built-in defaults"), "{stdout}");
+    assert!(
+        stdout.contains("resolved: no tools declared; launch-verb order"),
+        "{stdout}"
+    );
     // Not merely unlisted: no such verb exists.
     let verb = h
         .base_command()
@@ -1216,6 +1242,10 @@ credentials:
 #[test]
 fn a_replaced_provider_is_reported_as_not_read_and_authorized_from_yaml() {
     let h = Harness::new();
+    // Nothing but a declaration requests a provider since #750, so the launch
+    // view needs the starter: pi and claude declare anthropic, and the bare
+    // `shell` fallback receives it through the starter's `default_tools`.
+    support::write_starter_user_config(&agent_vm_bin(), &h.home_root);
     h.write_credentials(ANTHROPIC_AUTHORIZATION);
 
     let out = h.run_doctor();
@@ -3245,17 +3275,21 @@ fn doctor_lists_every_declared_tool_with_its_launch_label() {
     assert!(!stdout.contains("inert"), "{stdout}");
 }
 
-/// The defaults-only header still introduces the numbered list directly.
+/// The no-config header still introduces the numbered list directly, and the
+/// notes come after it rather than splitting it from its one row.
 #[test]
-fn the_defaults_header_still_introduces_the_numbered_list() {
+fn the_no_config_header_still_introduces_the_numbered_list() {
     let h = Harness::new();
     let out = h.run_doctor();
     assert_success(&out);
     let stdout = stdout_of(&out);
     assert!(
-        stdout.contains("resolved: built-in defaults; launch-verb order\n  1. dsh"),
+        stdout.contains("resolved: no tools declared; launch-verb order\n  1. shell -> "),
         "{stdout}"
     );
+    let row = stdout.find("  1. shell -> ").expect("the fallback row");
+    let note = stdout.find("note: the bare `shell` verb").expect("note");
+    assert!(row < note, "{stdout}");
 }
 
 /// #736 V36: what doctor does around the pin state it reports.

@@ -274,8 +274,8 @@ here. Use a dedicated serial native host, no concurrent agent-vm/msb VMs, compat
 managed runtime policy and no matching GHCR/loopback credentials in the OS keyring.
 Never edit operator policy/keychain to make a test pass.
 
-Every launcher the run is pointed at must report `--version` at or above 0.8.7:
-0.8.7 is this branch's minimum contract, and
+Every launcher the run is pointed at must report `--version` at or above 0.8.8:
+0.8.8 is this branch's minimum contract, and
 `candidate_reads_host_managed_config` refuses anything older before the first
 row. 0.8.1 brought the host-managed project tier, flat `sources` and the
 project-first image precedence; 0.8.2 brought explicit tool authorization
@@ -286,11 +286,15 @@ project-first image precedence; 0.8.2 brought explicit tool authorization
 word a refusal, added `./` host paths and `use_mounts`/`use_egress`, and made
 `[mount_sets]`/`[egress_sets]` legal declarations in every tier (a sourced file
 resolves `set:NAME` inside itself; a project nests other files' sets with
-`set:ALIAS:NAME`). It is the complete #738 dialect. An older
+`set:ALIAS:NAME`), which is the complete #738 dialect; 0.8.8 removed the
+compiled-in tool catalog, so a no-config launch lists only the `shell` fallback
+and an unconfigured template verb is refused with the `tools print` commands
+(ADR-0083). An older
 candidate reads a fixture from the wrong path, launches a `[[tools]]` block this
 branch treats as inert, accepts unapproved sourced bytes, rejects every seeded
-project config as a schema error, exercises the old host-record setter, or reads a
-bare set name as a set — and passes the rows for the wrong reason. The floor is a
+project config as a schema error, exercises the old host-record setter, reads a
+bare set name as a set, or executes shipped tools a fixture never declared — and
+passes the rows for the wrong reason. The floor is a
 version string, so `candidate_reads_the_738_mount_grammar` also asks the binary
 itself: a bare mount word must be refused with the migration, and the same list
 written with `set:NAME` must load and print the user row. This floor does not
@@ -591,13 +595,20 @@ Never change operator DNS, firewall, policy or keychain to make a test pass.
 The harness creates private HOME/state/cache and retains `summary.tsv`,
 per-case logs and `owned.jsonl` under its printed owned work root. Preserve
 commands, candidate/runtime identity and release-asset hashes alongside them.
-Smoke includes NR1/NR2 (actual default Pi `--version`, unmet/all-covered built-in
-request stderr) and NR3 (default shell marker, no request inheritance), alongside
-LC1/HC1/I1 positive controls and D1/L1 denials. NR rows record native diagnostics,
-not packet enforcement or provider-login success. Retain raw NR logs/version
-labels and complete cleanup receipts. For #328, missing native prerequisites
-are V7 **NOT RUN**, which blocks merge/release acceptance until exact-candidate
-external evidence is supplied. Copilot inventory remains pending #340; see
+Smoke includes the three default rows: NR1 (no config, so `pi` exits 2 with the
+commands that declare it), NR2 (the candidate's own `tools print` written to a
+private `$HOME`, so `pi --version` launches) and NR3 (no config: the default
+shell marker under default deny), alongside LC1/HC1/I1 positive controls and
+D1/L1 denials. Since 0.8.8 no launch prints a tool network-request report
+(ADR-0083), so each of the three fails on any `==> Tool network requests` line.
+NR rows record native diagnostics, not packet enforcement or provider-login
+success. Retain raw NR logs/version labels and complete cleanup receipts. The
+#328 report evidence (unmet/all-covered compiled-in Pi requests) is
+[historical](../docs/default-tool-network-requests.md#historical-328-evidence):
+a post-0.8.8 candidate cannot reproduce it, and it is not a live row. For #328,
+missing native prerequisites are V7 **NOT RUN**, which blocks merge/release
+acceptance until exact-candidate external evidence is supplied. Copilot
+inventory remains pending #340; see
 [endpoint evidence](docs/default-tool-network-requests.md).
 
 Cleanup is bounded and identity-checked; inspect reported survivors before

@@ -27,6 +27,10 @@ the own-only rule is gone and one visited mask serves all six. The `"*"`
 wildcard and `shell`'s implicit one are retired, an omitted list is `[]` for
 every tool, and automatic provisioning belongs to `default_tools`.
 
+Amended in **0.8.8** by [ADR-0083](0083-no-compiled-in-runtime-tools.md): nothing is provisioned by way of a compiled-in
+catalog. A shell launch provisions exactly what `default_tools` names, and a
+config that names nothing provisions nothing on that route.
+
 ## Context
 
 #81/#82 preserved a deliberate asymmetry: `Anthropic`/`OpenAi` capture ran on

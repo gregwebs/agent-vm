@@ -113,7 +113,72 @@
     "policy": {
       "default_egress": "deny",
       "default_ingress": "allow",
-      "rules": []
+      "rules": [
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "api.openai.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "auth.openai.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "chatgpt.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "models.opencode.ai"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        }
+      ]
     },
     "dns": {
       "rebind_protection": true,

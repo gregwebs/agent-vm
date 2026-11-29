@@ -4075,17 +4075,11 @@ mod tests {
             .to_path_buf()
     }
 
-    /// The seven compiled-in `default-tools.toml` tools, for the argv tests
-    /// below. Parsed via the same validated path as user input.
+    /// The tools of the printed starter, for the argv tests below. Parsed via the
+    /// same validated path as user input, from `agent-vm tools print`'s own
+    /// output (#750).
     fn default_catalog() -> crate::config::LaunchCatalog {
-        let dir = tempfile::tempdir().unwrap();
-        crate::config::load(&crate::config::ConfigPaths::for_test(
-            Some(dir.path().join("no-user-config.toml")),
-            dir.path().join("no-project-config.toml"),
-        ))
-        .expect("the embedded default catalog parses")
-        .into_launch_catalog()
-        .expect("the default catalog resolves")
+        crate::config::starter_launch_catalog().expect("the printed starter resolves")
     }
 
     fn tool<'a>(catalog: &'a crate::config::LaunchCatalog, name: &str) -> &'a Tool {

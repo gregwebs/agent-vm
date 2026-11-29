@@ -21,6 +21,9 @@ the first `allow = true` source in `[[sources]]` order that declares an `image`,
 which is the implicit `home` source (the user config) only when the project
 config declares no earlier allowed source with one. A non-default fallback is
 provenance `source <alias> (allow = true)`.
+Its `setup` scope is amended in **0.8.8** by [ADR-0083](0083-no-compiled-in-runtime-tools.md): there are no shipped
+defaults to verify, and a config that cannot be built verifies nothing and fails
+the run in its own words.
 Supersedes [ADR-0003](0003-project-tooling-layers.md),
 [ADR-0019](0019-tool-free-base-and-per-tool-layers.md) and
 [ADR-0028](0028-explicit-image-flag-beats-the-other-environment-variable.md).
@@ -71,9 +74,12 @@ the contributor gitlink and launcher recommendation, without a runtime source de
   guest command, its default argv, credential providers, available tools,
   persist paths and env — nothing about how the image is built.
 - **`setup` verifies exactly the declared tools, and treats every one as
-  required on any image.** The scope is the resolved configuration catalog (the
-  shipped defaults only when both tiers declare zero tools, otherwise the
-  declared tools); an undeclared command is not checked at all. The synthesized
+  required on any image.** **Amended in 0.8.8 by [ADR-0083](0083-no-compiled-in-runtime-tools.md):** the scope is the
+  resolved configuration catalog — the declared tools, never shipped defaults,
+  which no longer exist as a catalog. A config that declares no tool (an
+  image-only user file included) leaves zero targets and is not a failure; a
+  config that cannot be built leaves zero targets and **is** one, reported with
+  its own error after the boot; an undeclared command is not checked at all. The synthesized
   `shell` fallback is a launch affordance, not a declaration, so it is not a
   verification target. There is no per-command or per-image severity downgrade:
   a declared command is fatal on the default boot image and on any image the

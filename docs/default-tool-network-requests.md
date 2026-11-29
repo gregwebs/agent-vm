@@ -13,16 +13,24 @@ deferred to [#340](https://github.com/gregwebs/agent-vm/issues/340).
 ## Contract and scope
 
 These are potential **TLS over TCP 443** needs: exact lowercase names, not URLs,
-wildcards, CDN aliases or an allowlist. They never grant egress authority,
-provision credentials, authorize DNS, or enable TLS interception. Grants remain
-user decisions. Coverage is syntactic, not proof of connectivity or login; see
-[USAGE](../USAGE.md#tool-network-requests) and
+wildcards, CDN aliases or an allowlist. As written here they are an **inventory**,
+not authority: the file is `agent-vm tools print`'s source, and nothing in it
+launches or grants anything until a config file declares it (#750, ADR-0083).
+Once a tool is declared, its `network_requests` **are** authority for that
+launch: each name becomes an exact `tcp://HOST:PORT` allowance (ADR-0059,
+ADR-0079). They provision no credentials, and they open nothing beyond that
+connection: the allowance authorizes a DNS lookup of the named host only — not
+arbitrary DNS — and puts the launched port on the TLS interception list, which
+is host-wide once any name is allowed ([USAGE](../USAGE.md#dns-and-launch-behavior),
+[ports](../USAGE.md#ports--egress)). Coverage is syntactic, not proof of
+connectivity or login; see [USAGE](../USAGE.md#tool-network-requests) and
 [TLS client requirements](../USAGE.md#tls-client-requirements).
 
 ```text
-catalog requests ──► bounded diagnostics ◄── protected user/CLI grants
-                         │                          │
-                    launch continues           network policy
+config declaration ──► exact hostname allowances (authority)
+        │
+        └─► these names, folded, are what `agent-vm shell`
+            receives through the starter's `default_tools`
 ```
 
 The baseline includes provider inference, post-login account validation/refresh,
@@ -35,26 +43,44 @@ claim that each session contacts every name.
 Excluded: host-browser sign-in, installers/updaters, arbitrary WebFetch/Git/MCP
 servers, optional plugins/telemetry and user-configured providers/proxies.
 No env/argv disables those features here. Empty metadata does not mean offline.
-Custom catalogs replace defaults wholesale; `tools` provisioning never inherits
-requests. Doctor and launch diagnostics show at most eight entries; consult the
-source for the full set if future declarations overflow.
+A `tools` closure **does** fold requests: `pi` declares `tools = ["claude",
+"codex"]`, so a `pi` launch grants 11 destinations while `pi`'s own list names
+five. The starter's `default_tools` folds the same way, which is what makes a
+bare `shell` launch grant all 12. Doctor shows at most eight entries; consult
+the source for the full set if future declarations overflow.
 
-## Restricted built-in example
+## The starter's twelve destinations
 
-With already-provisioned Claude auth and no grants (`agent-vm claude`), launch
-continues after this informational block; destinations remain denied:
+Under the printed starter, `agent-vm shell` (and a project `shell` that carries
+the same `default_tools`) takes exactly these, each TCP/443:
 
 ```text
-==> Tool network requests (built-in defaults): 3 of 3 not covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access and the launch continues
-==>   unmet: api.anthropic.com
-==>   unmet: mcp-proxy.anthropic.com
-==>   unmet: platform.claude.com
-==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names
+cloudcode-pa.googleapis.com           oauth2.googleapis.com
+api.anthropic.com                     pi.dev
+mcp-proxy.anthropic.com               platform.claude.com
+api.openai.com                        auth.openai.com
+chatgpt.com                           models.opencode.ai
+daily-cloudcode-pa.googleapis.com     daily-cloudcode-pa.sandbox.googleapis.com
 ```
 
-An API:443-only hostname allowance leaves two unmet. API:8443-only leaves all
-three unmet; a public internet grant prints one all-three-covered header. None
-of these reports proves authentication, resolution or TLS compatibility.
+`home:shell` does not inherit them: the grant belongs to the bare shell route.
+`dsh` and `copilot` declare no requests, so they add nothing to the union.
+
+## Reports a launch no longer prints
+
+Since 0.8.8 no launch prints a **tool** network-request report. A declared tool's
+requests are granted, so there is nothing unmet to report; and with no
+declaration there is no tool whose requests could be reported (ADR-0083). The
+report renderer and its `built-in defaults` tier string are retired by
+[#783](https://github.com/gregwebs/agent-vm/issues/783). To see a declared tool's
+list, run `agent-vm doctor`.
+
+The report that **does** print is about an **image's** declared hosts
+([USAGE](../USAGE.md#image-network-requests)): it is read from OCI labels before
+boot, it grants nothing, and it never fails a launch. The image report's coverage
+rule is the same lookup-free check the tool report used, so a covered host is
+suppressed in a first report and a covered addition in a change report. None of
+that proves authentication, resolution or TLS compatibility.
 
 ## Evidence matrix
 
@@ -73,15 +99,15 @@ implementations or maintained primary documentation below.
 | OpenCode 1.18.34 | `auth.openai.com` | OpenAI OAuth issuer/refresh | D |
 | OpenCode 1.18.34 | `chatgpt.com` | OpenAI subscription inference | D |
 | OpenCode 1.18.34 | `models.opencode.ai` | Credential-free provider-catalog refresh | D |
-| Pi 0.87.1 + bridge 0.8.0 | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | Explicit shipped Claude bridge baseline under the same provisioned auth conditions, not all Pi adapters or a provisioning union | A, A1, E |
+| Pi 0.87.1 + bridge 0.8.0 | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | Explicit shipped Claude bridge baseline under the same provisioned auth conditions, not all Pi adapters or a provisioning union. `claude` declares these three; a `pi` launch folds them in through its `tools` closure, so Pi's own list omits them | A, A1, E |
 | Pi 1.4.0 (host) / 1.3.0 (image) | `pi.dev` | Provider-catalog refresh for `/model`: one JSON GET per provider per 4 h, cached catalog kept on failure; credential-free and not inference | G |
-| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `chatgpt.com` | ChatGPT subscription inference (`/backend-api/codex/responses`) carrying the provisioned placeholder | F |
-| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `auth.openai.com` | Placeholder OAuth refresh on a 401, answered host-side by `_intercept_hook`; already-provisioned baseline | F |
+| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `chatgpt.com` | ChatGPT subscription inference (`/backend-api/codex/responses`) carrying the provisioned placeholder. `codex` declares it; a `pi` launch folds it in through `tools` | F |
+| Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `auth.openai.com` | Placeholder OAuth refresh on a 401, answered host-side by `_intercept_hook`; already-provisioned baseline. Declared by `codex`, folded into `pi` the same way | F |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com` | Antigravity inference and quota; the default endpoint plus its two fallbacks, carrying the provisioned placeholder bearer | H |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `oauth2.googleapis.com` | Google token refresh when the provisioned credential's `expires` is within five minutes; answered host-side by `_intercept_hook` with placeholders after rotating the host login | H |
 | Copilot 1.0.90 | omitted | **Incomplete evidence**, not absence of provider traffic; #340 | C |
 | dsh | omitted | Dormant multi-provider adapter, no configured/required provider, no universal inference name; browser UI ingress is not egress | Embedded catalog |
-| shell | omitted | General command shell, no universal provider destination despite wildcard provisioning | Embedded catalog |
+| shell | omitted | General command shell, no universal provider destination. A bare shell still grants the requests of whatever `default_tools` names, because that grant folds their closures | Embedded catalog |
 
 API-key and subscription modes need different subsets. OpenCode may retire its
 OpenAI default when only other static providers are wired. Self-update defaults
@@ -303,14 +329,32 @@ expectation tests together. No online CI equality/probe is added.
 
 Requests stay independent of `ProxySecret::hosts`: those hosts authorize credential
 substitution, not a traffic inventory. Claude's current overlap is independently
-evidenced, not an equality invariant. Pi is explicit, not inherited; OpenCode's
-credential-free catalog is a counterexample to deriving requests from credentials.
+evidenced, not an equality invariant. Every name above is an explicit
+declaration in some `[[tools]]` block, never a derivation: Pi's own five are its
+block's, and the six more it reaches arrive only through its declared `tools`
+closure. OpenCode's credential-free catalog is a counterexample to deriving
+requests from credentials at all.
 
-Native NR1/NR2 exercise genuine default Pi version stderr (unmet/covered) over
-all five declared names; NR3 runs a default shell marker with no request block.
-They prove diagnostics and
-continued execution, not inference/login or packet enforcement. They must pass
+Since 0.8.8 the native rows assert the post-#750 contract, because no launch can
+print the report they used to compare: a declaration is authority (ADR-0079) and
+nothing shipped is declared. NR1 runs `pi` with no config and requires exit 2
+plus both printed commands; NR2 writes the candidate's own `tools print` to a
+private `$HOME` and requires a `pi --version` launch; NR3 keeps the no-config
+shell marker under default deny. All three fail on any `==> Tool network
+requests` line. They prove the refusal, the declaration and continued execution —
+not inference, login or packet enforcement. They must pass
 with paired LC1/HC1/I1 positives and D1/L1 denials, cleanup receipts and no default
 image adoption against the exact candidate/native assets. Missing prerequisites
 are **NOT RUN and block merge/release acceptance**, not host-only substitute
 passes. See [the native harness procedure](../CONTRIBUTING.md#default-deny-egress-harness).
+
+### Historical #328 evidence
+
+The 0.8.7-and-earlier NR1/NR2 rows compared Pi's `--version` stderr: all five
+compiled-in requests reported unmet, or all covered under
+`--allow-internet-egress`. That was [#328](https://github.com/gregwebs/agent-vm/issues/328)
+evidence for requests no launch could grant, and it cannot be reproduced now —
+there is no compiled-in request left to report ([ADR-0039](adr/0039-non-authoritative-tool-network-requests.md)).
+Those recorded outputs stay as dated #328 evidence;
+[#783](https://github.com/gregwebs/agent-vm/issues/783) retires the renderer
+that produced them. Do not cite them as a live gate.

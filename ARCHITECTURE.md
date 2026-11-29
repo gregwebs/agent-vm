@@ -210,12 +210,12 @@ both flags, because a lookup takes no route away from another file. Each
 launch winner's closure is resolved over the definitions that share its
 **declaring file** (#395), so a project `helper` that names `pi` gets the
 project's `pi` whichever file owns the bare name — and a name that only another file
-declares is a config error. When no readable tier declares a tool it falls back
-to the seven compiled-in
-defaults embedded from `default-tools.toml`; the synthesized `shell`
-fallback is resolved from a scope holding only that one shipped definition, so
-under a custom catalog it provisions nothing of its own and receives only the
-effective `default_tools` grant. The resolved catalog is what the
+declares is a config error. No readable declaration means no agent verb: since
+0.8.8 there is no compiled-in catalog to fall back to (#750, ADR-0083), so the
+catalog is the synthesized `shell` fallback plus `run`/`--`. The fallback is
+resolved from a scope holding only that one shipped definition, so it provisions
+nothing of its own and receives only the effective `default_tools` grant. The
+resolved catalog is what the
 CLI builds its launch verbs from (#82), and `run::launch` reads back each
 entry's provisioning set — the credential providers *and*, since #83, the
 `persist` paths that become guest-HOME links (`guest_home.rs`) — so the verb
@@ -225,7 +225,8 @@ list and the guest state it provisions share one source of truth.
 ```
 user file --------> parse + validate --+--> retained definitions ---> launch
 project file -----> parse + validate --+    (every definition,         verbs
-both empty? -> embedded defaults ------+     hidden losers too)          ^
+sourced files ----> verified read -----+     hidden losers too)          ^
+no project shell? -> shell fallback ---+                                 |
                      |                                                   |
                      v                                                   |
    bind references by exact (declaring file, name)                        |
@@ -333,8 +334,9 @@ separate mounts:
   [ADR-0021](docs/adr/0021-project-scoped-pi-home-and-wrapper-parity.md)).
 - Codex instead gets `CODEX_HOME=/agent-vm-state/codex`, because
   `<install-prefix>/.codex/packages/…` contains the codex binary itself and a
-  symlink there would shadow it. That variable is declared by the `codex` (and
-  `shell`) tool's own config `env`, not set on every launch
+  symlink there would shadow it. That variable is declared by the `codex`
+  template's own config `env`, not set on every launch — a `pi` launch inherits
+  the pair through `pi`'s `tools = ["claude", "codex"]` closure
   ([agent-vm #119](https://github.com/gregwebs/agent-vm/issues/119),
   [ADR-0016](docs/adr/0016-tool-declared-guest-env.md)).
 
@@ -698,11 +700,15 @@ satisfies none of those.
 
 `launch_target.rs` is a **snapshot adapter**, not a second pipeline and not an
 authorization layer: its only decisiveness is that `Direct` holds no
-`CatalogEntry` at all, so no catalog command, default args, environment,
+`CatalogEntry` at all, so no selected tool's command, default args, environment,
 credential requirement, network request, transitive tool or `persist`
-declaration can be read for it. The credential resolver and network policy
-remain the authority; `Direct` simply requests an empty name set, which makes
-their decisions empty (ADR-0017). `GuestInvocation` carries the program, argv,
+declaration can be read for it. That is not the same as no grant: no selected
+tool does not mean no authority, because a readable `default_tools` hands a
+direct launch its whole authored closure through `CatalogGrant::from_defaults`
+(ADR-0079) — env, mounts, persist paths, requested services, credential
+provisioning and the closure's declared egress. Without that key the grant is
+empty. The credential resolver and network policy remain the authority over
+both. `GuestInvocation` carries the program, argv,
 display text and a `ProgramGuard`; `AgentShellLine` branches in
 `program_guard()` and in `GuestInput` (who owns streamed rather than reserved
 stdin, #399), and the `GuestInput::DiscardWhenNotTerminal` rendering is

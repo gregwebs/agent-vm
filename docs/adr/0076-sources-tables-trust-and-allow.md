@@ -197,8 +197,10 @@ declaration order is the priority order.
   (Until 0.8.6 the key was `allow_tools`, whose Step A–D list inheritance this
   bullet recorded.)
 
-The compiled-in defaults apply iff no readable tier — user config, project
-config, or any source — declares a tool. An `allow = false` source's declarations
+**Amended in 0.8.8 by [ADR-0083](0083-no-compiled-in-runtime-tools.md):** the compiled-in defaults apply to nothing.
+No readable declaration from any tier — user config, project config, or any
+source — means the synthesized `shell` fallback and `run`/`--`, so the adoption
+order above is complete on its own. An `allow = false` source's declarations
 still count: a declaration is a launch verb.
 
 ## Decision 5: the project config adopts its own authority fields

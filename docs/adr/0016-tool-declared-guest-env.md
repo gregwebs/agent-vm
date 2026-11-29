@@ -9,6 +9,10 @@ Amended in **0.8.6** by [ADR-0079](0079-declaration-is-the-launch-authority.md):
 `codex`, inherits `CODEX_HOME`), and `shell`'s provisioning comes from
 `default_tools` rather than an omitted wildcard.
 
+Amended in **0.8.8** by [ADR-0083](0083-no-compiled-in-runtime-tools.md): `shell` no longer declares `CODEX_HOME` at all.
+The pair reaches a shell launch through a `default_tools` that names `codex`, and
+`pi` through its `tools` closure — the two paths the 0.8.6 amendment created.
+
 ## Context
 
 Before #119 `CODEX_HOME=/agent-vm-state/codex` was a generic constant (`credential_provider::GENERIC_GUEST_ENV`) applied to *every* launch. It names codex-the-tool's config dir, not a credential subsystem, so it belonged on the resolved tool. #82 gave us `config::Tool`, so #119 moves it there.

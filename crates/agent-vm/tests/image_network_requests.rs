@@ -557,12 +557,17 @@ fn the_image_line_extractor_sees_every_block() {
 fn a1_first_launch_reports_the_first_form_before_the_runtime_and_records_it() {
     let mut h = Harness::new(Mode::LaunchSeam);
     h.use_launch_runtime();
+    // #750: `codex` is a launch verb only through the printed starter, and that
+    // declaration *grants* its own `network_requests`. The image-label oracle
+    // must therefore use a destination the launch does not hold, or the label
+    // would be covered instead of reported.
+    support::write_starter_user_config(&PathBuf::from(env!("CARGO_BIN_EXE_agent-vm")), &h.home);
     let server = Server::new();
     let image = h.labeled(
         "a1",
         &[
             ("image.base", "deb.debian.org"),
-            ("agent.codex", "api.openai.com"),
+            ("agent.codex", "telemetry.example"),
             ("agent.pi", "pi.dev"),
         ],
     );
@@ -573,20 +578,18 @@ fn a1_first_launch_reports_the_first_form_before_the_runtime_and_records_it() {
     let out = h.launch_with(&tag, "codex", &[]);
     assert!(!out.status.success(), "the fake runtime never boots");
     let text = stderr(&out);
-    // The tool report is above the image report, byte for byte.
-    let tool = text
-        .find("==> Tool network requests (built-in defaults)")
-        .unwrap_or_else(|| panic!("no tool report:\n{text}"));
-    let image_at = text
-        .find("==> Image network requests")
-        .unwrap_or_else(|| panic!("no image report:\n{text}"));
-    assert!(tool < image_at, "the image report follows the tool report");
+    // No tool report: `codex`'s requests are granted by its declaration, so
+    // nothing is unmet (#750). Only the image labels are reported.
+    assert!(
+        !text.contains("==> Tool network requests"),
+        "a declared launch reports no unmet request:\n{text}"
+    );
     assert_eq!(
         image_lines(&out),
         [
             vec![
                 report_line(&tag, "for every launch deb.debian.org"),
-                report_line(&tag, "for codex api.openai.com"),
+                report_line(&tag, "for codex telemetry.example"),
                 report_line(&tag, "for pi pi.dev"),
             ],
             trailer(),
@@ -614,7 +617,7 @@ fn a1_first_launch_reports_the_first_form_before_the_runtime_and_records_it() {
     );
     assert_eq!(
         h.recorded("agent.codex").as_deref(),
-        Some(&["api.openai.com".to_owned()][..])
+        Some(&["telemetry.example".to_owned()][..])
     );
 }
 

@@ -12,8 +12,8 @@
 //! vanish from the builder and from its own expectation in the same edit.
 //!
 //! Two host-side diagnostics live here as well, because they need
-//! `build_command`: the default-request report oracle and its mutants (block B
-//! of `self_test`).
+//! `build_command`: the default rows' oracle and its mutants (block B of
+//! `self_test`).
 
 use std::{
     collections::BTreeMap,
@@ -1324,6 +1324,18 @@ pub fn build_command(
         argv.extend(case.flags.iter().map(|flag| (*flag).to_owned()));
         argv.push(case.tool.to_owned());
         argv.extend(trailing.iter().map(|argument| (*argument).to_owned()));
+        // #750: with no config there is no agent verb to invoke, so the one
+        // declared row reads the starter `prepare_declared_request_home` writes
+        // from the candidate's own `tools print`. The no-config rows keep the
+        // plain home, where `prepare_default_request_project` proved there is none.
+        if case.case == "NR2" {
+            let declared = work.join("home-declared");
+            for (name, value) in &mut env {
+                if name == "HOME" {
+                    *value = declared.to_string_lossy().into_owned();
+                }
+            }
+        }
         return Command {
             case: case.case.to_owned(),
             variant: case.variant.to_owned(),
@@ -1796,23 +1808,22 @@ pub fn print_plan(work: &Path, binary: &str, lan: &str, smoke: bool) -> String {
     lines.join("\n")
 }
 
-// --- Default-request diagnostics (self-test block B) ------------------------
+// --- The default rows (self-test block B) ----------------------------------
 
 pub const POLICY_NOTICE: &str = "==> Egress policy: all guest egress denied (opt in with --allow-internet-egress, --allow-egress, --allow-lan or --allow-host)";
 pub const DNS_NOTICE: &str = "==> Egress DNS: queries denied (NXDOMAIN when forwarder is available; use IP or hostname allowances)";
-const UNMET_HEADER: &str = "==> Tool network requests (built-in defaults): 5 of 5 not covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access and the launch continues";
-const GRANT_HINT: &str = "==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names";
-const COVERED_HEADER: &str = "==> Tool network requests (built-in defaults): all 5 covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access";
-const UNMET_NAMES: [&str; 5] = [
-    "api.anthropic.com",
-    "auth.openai.com",
-    "chatgpt.com",
-    "mcp-proxy.anthropic.com",
-    "platform.claude.com",
-];
+/// NR1's refusal, line for line, as the CLI prints it: the headline, the new-file
+/// command, the append that names `pi`'s closure, and no bare `>>` of the starter.
+const REFUSAL_HEADLINE: &str =
+    "\"pi\" is not configured: agent-vm launches only tools a config file declares.";
+const STARTER_COMMAND: &str =
+    "mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml";
+const APPEND_COMMAND: &str =
+    "agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml";
+/// The report header #750 retired: no launch may print it (ADR-0083).
+const RETIRED_REPORT_PREFIX: &str = "==> Tool network requests";
 
-/// The project a default-request case runs in: it must have no tool catalog of
-/// its own, or the report would be about the catalog instead of the defaults.
+/// The project a default row runs in: it must have no tool catalog of its own.
 pub fn prepare_default_request_project(work: &Path) -> Result<PathBuf, String> {
     let project = work.join("requests");
     std::fs::create_dir_all(&project).map_err(|error| error.to_string())?;
@@ -1828,6 +1839,35 @@ pub fn prepare_default_request_project(work: &Path) -> Result<PathBuf, String> {
         }
     }
     Ok(project)
+}
+
+/// NR2's private home, holding the **candidate's own** starter print as its user
+/// config (#750). Asking the binary keeps the harness free of a template copy: a
+/// row whose declaration drifted from the printer would print a different file.
+///
+/// A separate `$HOME` from the no-config rows, so their guard above stays exact.
+pub fn prepare_declared_request_home(work: &Path, binary: &str) -> Result<PathBuf, String> {
+    let home = work.join("home-declared");
+    let directory = home.join(".config/agent-vm");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let output = std::process::Command::new(binary)
+        .args(["tools", "print"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .current_dir(work)
+        .output()
+        .map_err(|error| format!("{binary} tools print: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{binary} tools print failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    std::fs::write(directory.join("config.toml"), &output.stdout)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    Ok(home)
 }
 
 fn version_character(character: char) -> bool {
@@ -1862,77 +1902,56 @@ fn is_semantic_version(line: &str) -> bool {
     true
 }
 
-/// Host-only diagnostic oracle; coverage is not provider connectivity.
+/// Host-only oracle for the three default rows, post-#750 (ADR-0083).
 ///
-/// The report is one contiguous block whose header count and listed names are
-/// two sides of one claim, so both are compared in full rather than counted.
+/// The report they used to compare is unreachable from a launch: a declaration
+/// grants its own requests, and nothing shipped is declared. What is left is the
+/// behaviour around it — an undeclared template verb is refused with the commands
+/// that declare it (NR1), a declared `pi` launches (NR2), the no-config `shell`
+/// still starts under default deny (NR3) — and, in **every** row, that no tool
+/// network-request report printed.
 pub fn check_default_request_diagnostics(case: &Case, status: i32, text: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    if status != 0 {
-        failures.push(format!("default-request launch status {status}"));
-    }
     let lines: Vec<&str> = text.lines().collect();
-    if case.case == "NR3" {
-        if !lines.contains(&"AGENT_VM_328_SHELL_STARTED") {
-            failures.push("shell marker missing".to_owned());
-        }
-    } else if !lines.iter().any(|line| is_semantic_version(line)) {
-        failures.push("Pi semantic version missing".to_owned());
+    // A refusal exits 2 before any runtime; a launch exits 0.
+    let expected = if case.case == "NR1" { 2 } else { 0 };
+    if status != expected {
+        failures.push(format!(
+            "default launch status {status}, expected {expected}"
+        ));
     }
-    if matches!(case.case, "NR1" | "NR3") {
-        for notice in [POLICY_NOTICE, DNS_NOTICE] {
-            if !lines.contains(&notice) {
-                failures.push("default-deny notice missing".to_owned());
+    match case.case {
+        "NR1" => {
+            // The fix is the whole point of the refusal: both commands, and the
+            // named append rather than the starter's top-level key after a table.
+            for needle in [REFUSAL_HEADLINE, STARTER_COMMAND, APPEND_COMMAND] {
+                if !lines.iter().any(|line| line.contains(needle)) {
+                    failures.push(format!("refusal does not print {needle:?}"));
+                }
             }
         }
-    }
-    let mut expected: Vec<String> = Vec::new();
-    if case.case == "NR1" {
-        expected.push(UNMET_HEADER.to_owned());
-        for name in UNMET_NAMES {
-            expected.push(format!("==>   unmet: {name}"));
+        "NR2" => {
+            if !lines.iter().any(|line| is_semantic_version(line)) {
+                failures.push("Pi semantic version missing".to_owned());
+            }
         }
-        expected.push(GRANT_HINT.to_owned());
-    } else if case.case == "NR2" {
-        expected.push(COVERED_HEADER.to_owned());
+        "NR3" => {
+            if !lines.contains(&"AGENT_VM_328_SHELL_STARTED") {
+                failures.push("shell marker missing".to_owned());
+            }
+            for notice in [POLICY_NOTICE, DNS_NOTICE] {
+                if !lines.contains(&notice) {
+                    failures.push("default-deny notice missing".to_owned());
+                }
+            }
+        }
+        other => failures.push(format!("{other} is not a default row")),
     }
-    let observed: Vec<String> = lines
+    if lines
         .iter()
-        .filter(|line| {
-            line.starts_with("==> Tool network requests")
-                || line.starts_with("==>   unmet:")
-                || line.starts_with("==>   to grant:")
-                || line.starts_with("==>   … and")
-        })
-        .map(|line| (*line).to_owned())
-        .collect();
-    if observed != expected {
-        failures.push("default-request report framing/order/names mismatch".to_owned());
-    }
-    if !expected.is_empty() {
-        let start = lines
-            .iter()
-            .position(|line| *line == expected[0])
-            .map(|index| index as isize)
-            .unwrap_or(-1);
-        if start < 0
-            || lines[start as usize..]
-                .iter()
-                .take(expected.len())
-                .map(|line| (*line).to_owned())
-                .collect::<Vec<String>>()
-                != expected
-        {
-            failures.push("default-request block is not contiguous".to_owned());
-        }
-        for (index, line) in lines.iter().enumerate() {
-            let notice = line.starts_with("==> Egress policy:")
-                || line.starts_with("==> Egress DNS:")
-                || line.starts_with("==> Guest egress proxy:");
-            if notice && index as isize > start {
-                failures.push("network notice after request report".to_owned());
-            }
-        }
+        .any(|line| line.starts_with(RETIRED_REPORT_PREFIX))
+    {
+        failures.push("a tool network-request report printed: #750 retired it".to_owned());
     }
     failures
 }
@@ -1967,22 +1986,30 @@ fn default_request_self_test_against(work: &Path) -> Result<(), String> {
         crate::project_config_path::project_config_path(&work.join("home"), &project)?;
     require(
         !project_config.exists(),
-        "the default-request project must have no catalog of its own",
+        "the default rows' project must have no catalog of its own",
     )?;
+    // NR2's private home, with a stand-in for what
+    // `prepare_declared_request_home` writes from the candidate's own print: the
+    // self-test never launches, so only the wiring is checked here.
+    let declared = work.join("home-declared/.config/agent-vm");
+    std::fs::create_dir_all(&declared).map_err(|error| error.to_string())?;
+    std::fs::write(
+        declared.join("config.toml"),
+        "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\n",
+    )
+    .map_err(|error| error.to_string())?;
     let deny = format!("{POLICY_NOTICE}\n{DNS_NOTICE}\n");
-    let mut unmet = format!("{UNMET_HEADER}\n");
-    for name in UNMET_NAMES {
-        unmet.push_str(&format!("==>   unmet: {name}\n"));
-    }
-    unmet.push_str(&format!("{GRANT_HINT}\n"));
-    let covered = format!("{COVERED_HEADER}\n");
+    let refusal = format!(
+        "error: {REFUSAL_HEADLINE}\n  {STARTER_COMMAND}\n  {APPEND_COMMAND}\n\n\
+         Usage: agent-vm [OPTIONS] <COMMAND>\n"
+    );
     let triples = [
         (
             Case {
                 tool: "pi",
                 ..case("NR1")
             },
-            format!("{deny}{unmet}0.87.1\n"),
+            refusal,
             ["--version"].as_slice(),
         ),
         (
@@ -1991,7 +2018,7 @@ fn default_request_self_test_against(work: &Path) -> Result<(), String> {
                 flags: &["--allow-internet-egress"],
                 ..case("NR2")
             },
-            format!("{covered}0.87.1\n"),
+            "0.87.1\n".to_owned(),
             ["--version"].as_slice(),
         ),
         (
@@ -2013,7 +2040,29 @@ fn default_request_self_test_against(work: &Path) -> Result<(), String> {
         );
         require(
             command.cwd == project.to_string_lossy(),
-            "the default-request case must run in the isolated project",
+            "a default row must run in the isolated project",
+        )?;
+        let home = command
+            .env
+            .iter()
+            .find(|(name, _)| name == "HOME")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let expected_home = if case.case == "NR2" {
+            work.join("home-declared")
+        } else {
+            work.join("home")
+        };
+        require(
+            home == expected_home.to_string_lossy(),
+            "NR2 is the declared row and the others are the no-config rows",
+        )?;
+        require(
+            Path::new(&home)
+                .join(".config/agent-vm/config.toml")
+                .exists()
+                == (case.case == "NR2"),
+            "only the declared row reads a user config",
         )?;
         let mut expected_argv = vec![
             "/candidate".to_owned(),
@@ -2031,115 +2080,75 @@ fn default_request_self_test_against(work: &Path) -> Result<(), String> {
         require(
             command.expected_attempts.is_empty()
                 && command.controls.as_ref().is_some_and(Vec::is_empty),
-            "a default-request case declares no attempts and no controls",
+            "a default row declares no attempts and no controls",
+        )?;
+        // A refusal exits 2 before any runtime; a launch exits 0.
+        let status = if case.case == "NR1" { 2 } else { 0 };
+        require(
+            check_default_request_diagnostics(&case, status, &text).is_empty(),
+            "the reference text must pass",
+        )?;
+        let padded = format!("==>   unrelated credential note\n{text}==>   unrelated note\n");
+        require(
+            check_default_request_diagnostics(&case, status, &padded).is_empty(),
+            "unrelated notes outside the checked lines must be ignored",
         )?;
         require(
-            check_default_request_diagnostics(&case, 0, &text).is_empty(),
-            "the reference report must pass",
+            !check_default_request_diagnostics(&case, status + 1, &text).is_empty(),
+            "a wrong launch status must fail",
         )?;
-        let padded =
-            format!("==>   unrelated credential note\n{text}==>   unrelated launch note\n");
-        require(
-            check_default_request_diagnostics(&case, 0, &padded).is_empty(),
-            "unrelated notes outside the block must be ignored",
-        )?;
-        require(
-            !check_default_request_diagnostics(&case, 1, &text).is_empty(),
-            "a non-zero launch status must fail the report",
-        )?;
-        let stripped = text
-            .replace("0.87.1", "")
-            .replace("AGENT_VM_328_SHELL_STARTED", "");
-        require(
-            !check_default_request_diagnostics(&case, 0, &stripped).is_empty(),
-            "a missing version or shell marker must fail the report",
-        )?;
-        if case.case != "NR3" {
-            for (old, new) in [
-                ("built-in defaults", "project config"),
-                ("Tool network requests", "missing report"),
-            ] {
-                let mutated = text.replace(old, new);
-                require(mutated != text, "a no-op mutation would assert nothing")?;
-                require(
-                    !check_default_request_diagnostics(&case, 0, &mutated).is_empty(),
-                    "a rewritten report header must fail",
-                )?;
-            }
-            // The header count and the listed names are two sides of one claim,
-            // so they are mutated one at a time: the former global `5` -> `4`
-            // replace moved both digits of `5 of 5` and left the header agreeing
-            // with its own list, which pinned neither side.
-            if case.case == "NR1" {
-                for new in [": 4 of 5 not covered", ": 5 of 4 not covered"] {
-                    let mutated = text.replace(": 5 of 5 not covered", new);
-                    require(
-                        mutated != text,
-                        "the count mutation must change a real count",
-                    )?;
-                    require(
-                        !check_default_request_diagnostics(&case, 0, &mutated).is_empty(),
-                        "a header count that disagrees with its list must fail",
-                    )?;
-                }
-                // Header count intact while the *last* name goes missing: a
-                // length-blind (zip or prefix) block comparison would wave it
-                // through.
-                let mutated = text.replace("==>   unmet: platform.claude.com\n", "");
-                require(mutated != text, "the list mutant must drop a real name")?;
-                require(
-                    !check_default_request_diagnostics(&case, 0, &mutated).is_empty(),
-                    "a dropped unmet name must fail",
-                )?;
-            } else {
-                // NR2 reports no list, so its whole report is the header.
-                let mutated = text.replace("all 5 covered", "all 4 covered");
-                require(mutated != text, "the NR2 count mutation must bite")?;
-                require(
-                    !check_default_request_diagnostics(&case, 0, &mutated).is_empty(),
-                    "a covered count that disagrees with the defaults must fail",
-                )?;
-            }
-        }
+        // A zero status is the refusal's wrong answer, and it is the one a
+        // launcher that fell back to the old compiled-in catalog would give.
         if case.case == "NR1" {
             require(
-                !check_default_request_diagnostics(&case, 0, &format!("{unmet}{deny}0.87.1\n"))
-                    .is_empty(),
-                "the report must precede the network notices",
+                !check_default_request_diagnostics(&case, 0, &text).is_empty(),
+                "NR1 must fail a status that did not refuse",
             )?;
-            // Sorted order is the contract; swap the first two *adjacent* names
-            // so the mutation cannot collapse to a no-op.
-            let reordered = text.replace(
-                "==>   unmet: api.anthropic.com\n==>   unmet: auth.openai.com",
-                "==>   unmet: auth.openai.com\n==>   unmet: api.anthropic.com",
-            );
-            require(
-                reordered != text,
-                "the reordering mutation must move real lines",
-            )?;
-            require(
-                !check_default_request_diagnostics(&case, 0, &reordered).is_empty(),
-                "an unsorted name list must fail",
-            )?;
+        }
+        // The retired report is a failure in every row, even a plausible one.
+        let reported =
+            format!("{text}{RETIRED_REPORT_PREFIX} (built-in defaults): all 5 covered\n");
+        require(
+            !check_default_request_diagnostics(&case, status, &reported).is_empty(),
+            "a tool network-request report must fail: #750 retired it",
+        )?;
+        if case.case == "NR1" {
+            // The fix is the refusal's whole content, so each half of it is
+            // mutated on its own — and the append that would break an existing
+            // file is the specific regression the named form replaced.
             for (old, new) in [
-                ("platform.claude.com", "api.invalid.example"),
-                ("==>   to grant:", "wrong hint:"),
-                (unmet.as_str(), ""),
-                (deny.as_str(), ""),
+                (
+                    APPEND_COMMAND,
+                    "agent-vm tools print >> ~/.config/agent-vm/config.toml",
+                ),
+                (STARTER_COMMAND, "agent-vm tools print"),
+                (REFUSAL_HEADLINE, "unrecognized subcommand"),
             ] {
                 let mutated = text.replace(old, new);
                 require(mutated != text, "a no-op mutation would assert nothing")?;
                 require(
-                    !check_default_request_diagnostics(&case, 0, &mutated).is_empty(),
-                    "a wrong name, hint, or a missing block must fail",
+                    !check_default_request_diagnostics(&case, status, &mutated).is_empty(),
+                    "a refusal missing its fix must fail",
                 )?;
             }
+        } else {
+            let stripped = text
+                .replace("0.87.1", "")
+                .replace("AGENT_VM_328_SHELL_STARTED", "");
+            require(
+                stripped != text,
+                "the stripping mutation must change the text",
+            )?;
+            require(
+                !check_default_request_diagnostics(&case, status, &stripped).is_empty(),
+                "a missing version or shell marker must fail",
+            )?;
         }
         if case.case == "NR3" {
+            let without_notice = text.replace(&deny, "");
             require(
-                !check_default_request_diagnostics(&case, 0, &format!("{text}{covered}"))
-                    .is_empty(),
-                "a shell case must not carry the tool-request report",
+                !check_default_request_diagnostics(&case, status, &without_notice).is_empty(),
+                "a shell row must keep its default-deny notices",
             )?;
         }
     }

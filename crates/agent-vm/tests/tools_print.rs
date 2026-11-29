@@ -150,12 +150,6 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// #749 needs no separate authorization line: pasting the printed declarations
-/// makes each one a launch verb, so the paste test adds nothing above them.
-fn allow_line(_printed: &str) -> String {
-    String::new()
-}
-
 /// The tool names a printed document declares. The no-argument starter also
 /// carries the `default_tools` header (#749); a named subset is blocks only.
 fn printed_names(document: &str) -> Vec<String> {
@@ -202,6 +196,28 @@ fn command_rows(help: &str) -> Vec<(String, String)> {
     rows
 }
 
+/// The catalog verbs `-h` offers, in order: the `Commands:` rows minus the fixed
+/// built-ins, which no config file can add or remove.
+fn catalog_verbs(help: &str) -> Vec<String> {
+    const BUILTINS: [&str; 10] = [
+        "setup",
+        "msb",
+        "clipboard",
+        "doctor",
+        "secret",
+        "image",
+        "tools",
+        "access",
+        "run",
+        "help",
+    ];
+    command_rows(help)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .filter(|verb| !BUILTINS.contains(&verb.as_str()))
+        .collect()
+}
+
 fn declared_names(config: &toml::Table) -> Vec<String> {
     config["tools"]
         .as_array()
@@ -214,6 +230,68 @@ fn declared_names(config: &toml::Table) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+/// The `>>` command a guidance text prints, as the argv it names: the tools after
+/// `print` and before `>>`, minus the ones the file already declares — which is
+/// what the sentence beside the command tells the reader to do. The destination
+/// must be this harness's own user config, so `~` needs no substitution: `HOME`
+/// is the harness.
+fn append_advice(advice: &str, config: &Path) -> Vec<String> {
+    let line = advice
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("agent-vm tools print ") && line.contains(" >> "))
+        .unwrap_or_else(|| panic!("the guidance prints an append command: {advice}"));
+    let (command, destination) = line.split_once(" >> ").expect("the append names a file");
+    assert_eq!(
+        destination, "~/.config/agent-vm/config.toml",
+        "the printed destination is the file this test edits"
+    );
+    assert!(
+        advice.contains("Name only tools the file does not declare"),
+        "the omission rule is part of the procedure: {advice}"
+    );
+    let text = std::fs::read_to_string(config).unwrap();
+    let declared: Vec<String> = toml::from_str::<toml::Table>(&text)
+        .expect("the fixture is TOML")
+        .get("tools")
+        .and_then(toml::Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(toml::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    command
+        .strip_prefix("agent-vm tools print ")
+        .expect("the command starts with the verb")
+        .split_whitespace()
+        .filter(|name| !declared.iter().any(|declared| declared == name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Apply a printed `>>` command: run the printer with those names and append its
+/// stdout to the file, which is what `>>` is.
+fn append_printed(harness: &Harness, names: &[String], config: &Path) {
+    assert!(
+        !names.is_empty(),
+        "the advice must name something to append"
+    );
+    let mut args: Vec<&str> = vec!["tools", "print"];
+    args.extend(names.iter().map(String::as_str));
+    let out = harness.run(&args);
+    assert_success(&out);
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(config)
+        .expect("the fixture exists")
+        .write_all(stdout_of(&out).as_bytes())
+        .expect("the append lands");
 }
 
 #[test]
@@ -316,34 +394,106 @@ fn named_tools_print_in_the_requested_order() {
     assert_eq!(printed_names(&stdout_of(&out)), ["shell", "codex"]);
 }
 
-/// A1 from the user's side: the paste is not merely valid TOML, it produces the
-/// same verb list a launch would have offered without any config file.
+/// A1 from the user's side: the paste is not merely valid TOML, it is what turns
+/// the six agents into launch verbs. With no config file the only catalog verb is
+/// the `shell` fallback (#750); the paste adds the six agents, the declared
+/// `home:shell`, and keeps the bare `shell` affordance.
 #[test]
 fn pasted_output_is_the_same_verb_list() {
     let pasted_harness = Harness::new();
     let printed = stdout_of(&pasted_harness.run(&["tools", "print"]));
     // #749: the printed declarations are the launch verbs, so the paste needs no
-    // line above them.
-    pasted_harness.write_user_config(&format!("{}{printed}", allow_line(&printed)));
+    // line above them; #750: the file itself is what makes them launchable.
+    pasted_harness.write_user_config(&printed);
 
     let with_paste = pasted_harness.run(&["-h"]);
     assert_success(&with_paste);
     let defaults_harness = Harness::new();
     let with_defaults = defaults_harness.run(&["-h"]);
     assert_success(&with_defaults);
-    // #749 E3: the pasted `shell` declaration is qualified, so the paste adds
-    // exactly that one verb beside the shipped fallback the no-config catalog
-    // offers. Every other verb and description is identical.
-    let pasted = command_rows(&stdout_of(&with_paste));
-    assert!(
-        pasted.iter().any(|(verb, _)| verb == "home:shell"),
-        "the paste keeps the declaration as its qualified spelling: {pasted:?}"
+    // #749 E3: the pasted `shell` declaration is qualified, so the bare `shell`
+    // is still the fallback beside it.
+    assert_eq!(
+        catalog_verbs(&stdout_of(&with_paste)),
+        [
+            "dsh",
+            "pi",
+            "codex",
+            "opencode",
+            "claude",
+            "copilot",
+            "home:shell",
+            "shell"
+        ]
     );
-    let declarative: Vec<(String, String)> = pasted
-        .into_iter()
-        .filter(|(verb, _)| verb != "home:shell")
-        .collect();
-    assert_eq!(declarative, command_rows(&stdout_of(&with_defaults)));
+    assert_eq!(catalog_verbs(&stdout_of(&with_defaults)), ["shell"]);
+}
+
+/// **AC2, from the user's side.** With no config, `agent-vm pi` exits 2 with the
+/// two commands that declare it, and reaches neither the runtime nor any state —
+/// the isolated `HOME` here has no config, no approval and a decoy `msb`, so a
+/// launch or an approval prompt would be visible.
+#[test]
+fn an_unconfigured_template_verb_is_refused_without_launching() {
+    let harness = Harness::new();
+    for (verb, append) in [
+        ("pi", "pi claude codex"),
+        ("claude", "claude"),
+        ("dsh", "dsh"),
+    ] {
+        let out = harness.run(&[verb]);
+        assert_eq!(out.status.code(), Some(2), "{verb}: {}", stderr_of(&out));
+        assert!(
+            stdout_of(&out).is_empty(),
+            "{verb}: a refusal writes nothing to stdout: {}",
+            stdout_of(&out)
+        );
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains(&format!(
+                "\"{verb}\" is not configured: agent-vm launches only tools a config file \
+                 declares."
+            )),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                 > ~/.config/agent-vm/config.toml"
+            ),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "agent-vm tools print {append} >> ~/.config/agent-vm/config.toml"
+            )),
+            "{verb}: {stderr}"
+        );
+    }
+}
+
+/// Help, version and invalid argv are never launches and never approval
+/// prompts: each exits on its own status with no runtime call, no state dir and
+/// nothing written to `$HOME`. The isolated harness above makes every one of
+/// those observably false if it happened.
+#[test]
+fn help_version_and_invalid_argv_never_launch() {
+    let harness = Harness::new();
+    for (argv, status) in [
+        (vec!["--help"], Some(0)),
+        (vec!["--version"], Some(0)),
+        (vec!["nope"], Some(2)),
+        (vec!["--no-such-option"], Some(2)),
+    ] {
+        let out = harness.run(&argv);
+        assert_eq!(out.status.code(), status, "{argv:?}: {}", stderr_of(&out));
+        assert!(
+            !stdout_of(&out).contains("==> Launching")
+                && !stderr_of(&out).contains("==> Launching"),
+            "{argv:?}: {}",
+            stderr_of(&out)
+        );
+    }
 }
 
 /// The state USAGE warns about, edited the way it says to edit it: a file that
@@ -376,23 +526,24 @@ fn the_documented_edit_keeps_a_config_that_already_says_tools_empty() {
         .filter(|line| line.trim() != "tools = []")
         .map(|line| format!("{line}\n"))
         .collect();
-    std::fs::write(
-        &config,
-        format!("{printed}\n{kept}{}", allow_line(&printed)),
-    )
-    .unwrap();
+    std::fs::write(&config, format!("{printed}\n{kept}")).unwrap();
 
     let merged = harness.run(&["-h"]);
     assert_success(&merged);
-    let defaults_harness = Harness::new();
-    let with_defaults = defaults_harness.run(&["-h"]);
-    assert_success(&with_defaults);
-    // #749 E3: the same single qualified `home:shell` verb the paste adds.
-    let merged_rows: Vec<(String, String)> = command_rows(&stdout_of(&merged))
-        .into_iter()
-        .filter(|(verb, _)| verb != "home:shell")
-        .collect();
-    assert_eq!(merged_rows, command_rows(&stdout_of(&with_defaults)));
+    assert_eq!(
+        catalog_verbs(&stdout_of(&merged)),
+        [
+            "dsh",
+            "pi",
+            "codex",
+            "opencode",
+            "claude",
+            "copilot",
+            "home:shell",
+            "shell"
+        ],
+        "the documented edit produces the starter's verb list"
+    );
 
     // `-h` equality proves the catalog loads; it cannot tell the documented edit
     // from an overwrite that drops everything else, so pin the rest of the file.
@@ -488,6 +639,122 @@ fn appending_the_names_a_config_lacks_keeps_the_tools_it_declares() {
     );
 }
 
+/// The Major: the advice is a procedure, and this runs the procedure. A file
+/// holding a valid `[network]` table and no tools is supported, `doctor` reaches the
+/// "no tools declared" note for it, and the printed `>>` line is what a reader does
+/// next. The no-argument starter must never be offered there: its top-level
+/// `default_tools` header would land inside `[network]`, and the next run would
+/// refuse the whole file.
+#[test]
+fn the_existing_file_advice_keeps_a_file_that_ends_in_a_table() {
+    let harness = Harness::new();
+    let config = harness.user_config();
+    harness.write_user_config("[network]\nallow_lan = true\n");
+
+    let doctor = harness.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(0), "{}", stderr_of(&doctor));
+    let advice = stdout_of(&doctor);
+    assert!(
+        advice.contains("note: no config file declares a tool"),
+        "doctor must reach the state the advice is for: {advice}"
+    );
+    assert!(
+        !advice.contains("agent-vm tools print >>"),
+        "the starter is never an append: {advice}"
+    );
+
+    append_printed(&harness, &append_advice(&advice, &config), &config);
+
+    let edited = std::fs::read_to_string(&config).unwrap();
+    let parsed: toml::Table = toml::from_str(&edited)
+        .unwrap_or_else(|error| panic!("the followed advice must stay TOML: {error}\n{edited}"));
+    assert_eq!(
+        parsed
+            .get("network")
+            .and_then(|network| network.get("allow_lan"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "the followed advice must keep the file's own settings: {edited}"
+    );
+    // `default_tools` is the separate edit: the append adds blocks and no header.
+    assert!(
+        !parsed.contains_key("default_tools"),
+        "an append cannot carry a top-level key: {edited}"
+    );
+    assert_eq!(
+        declared_names(&parsed),
+        ["dsh", "pi", "codex", "opencode", "claude", "copilot"],
+        "the example names every starter tool and nothing else: {edited}"
+    );
+
+    let after = harness.run(&["doctor"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stdout_of(&after));
+    // The six declarations plus the fallback the binary always offers; no
+    // `home:shell`, because the append declared no shell of its own.
+    assert!(
+        stdout_of(&after).contains("resolved: declared tools"),
+        "{}",
+        stdout_of(&after)
+    );
+    assert!(
+        !stdout_of(&after).contains("home:shell"),
+        "{}",
+        stdout_of(&after)
+    );
+}
+
+/// AC2's second half: the append example for `pi` names `pi claude codex`, and a
+/// file that already declares `claude` must not copy that verbatim. The advice says
+/// which names to leave out; following that sentence is the procedure this runs.
+#[test]
+fn the_existing_file_advice_leaves_out_a_name_the_file_declares() {
+    let harness = Harness::new();
+    let config = harness.user_config();
+    harness.write_user_config("[[tools]]\nname = \"claude\"\ncommand = \"claude\"\n");
+
+    let refused = harness.run(&["pi"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
+    let advice = stderr_of(&refused);
+    assert!(
+        advice.contains("agent-vm tools print pi claude codex >>"),
+        "the append example carries the closure: {advice}"
+    );
+
+    let names = append_advice(&advice, &config);
+    assert_eq!(names, ["pi", "codex"], "the file already declares `claude`");
+    append_printed(&harness, &names, &config);
+
+    let edited = std::fs::read_to_string(&config).unwrap();
+    let parsed: toml::Table = toml::from_str(&edited)
+        .unwrap_or_else(|error| panic!("the followed advice must stay TOML: {error}\n{edited}"));
+    assert_eq!(declared_names(&parsed), ["claude", "pi", "codex"]);
+    let after = harness.run(&["doctor"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stdout_of(&after));
+    assert!(
+        stdout_of(&after).contains("resolved: declared tools"),
+        "the appended closure resolves: {}",
+        stdout_of(&after)
+    );
+
+    // Why the omission sentence is load-bearing: the same command with the name the
+    // file already declares is a config error the next run refuses.
+    let verbatim = Harness::new();
+    let verbatim_config = verbatim.user_config();
+    verbatim.write_user_config("[[tools]]\nname = \"claude\"\ncommand = \"claude\"\n");
+    append_printed(
+        &verbatim,
+        &["pi".to_owned(), "claude".to_owned(), "codex".to_owned()],
+        &verbatim_config,
+    );
+    let broken = verbatim.run(&["doctor"]);
+    assert_eq!(broken.status.code(), Some(1), "{}", stdout_of(&broken));
+    assert!(
+        stdout_of(&broken).contains("duplicate tool name"),
+        "{}",
+        stdout_of(&broken)
+    );
+}
+
 /// R8: the sub-help is where a reader learns the default and the request order, so
 /// it is pinned rather than left to the short summary clap derives from it.
 #[test]
@@ -504,6 +771,7 @@ fn the_sub_help_states_the_default_the_order_and_the_target_file() {
         "With no NAME, prints every built-in tool and a `default_tools` header",
         "Named tools print in the order given",
         "adopting this starter opts a direct command in too",
+        "edit the one the file already has rather than writing a second",
         "~/.config/agent-vm/config.toml",
     ] {
         assert!(help.contains(expected), "{expected:?} missing from: {help}");

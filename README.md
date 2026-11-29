@@ -79,6 +79,11 @@ git submodule update --init --recursive vendor/microsandbox
 # build from source
 cargo build --release
 
+# Write the starter tool config: this is what makes a tool launchable. `>` is
+# for a file that does not exist yet, as here.
+mkdir -p ~/.config/agent-vm
+agent-vm tools print > ~/.config/agent-vm/config.toml
+
 # Acquire the selected OCI image; optionally verify it in a guest
 agent-vm image pull       # acquisition only, no guest
 agent-vm setup            # acquisition plus boot/tool verification
@@ -87,10 +92,16 @@ cd ~/your-project
 agent-vm --allow-internet-egress claude
 ```
 
+A config that already exists keeps its settings — an image reference, a
+`[network]` table — when you append only the tools it lacks, and a
+`default_tools = [...]` line belongs above its first table. See
+[Generating your tool config](USAGE.md#generating-your-tool-config).
+
 Run a guest executable directly — no catalog entry, defaults, environment or
-credential provisioning. Piped stdin is forwarded to the program and host EOF
-closes it; `-t`/`-T` choose a PTY or streaming I/O explicitly, and a host
-`SIGINT`/`SIGTERM` is forwarded with a five-second grace before the launcher
+credential provisioning, except the `default_tools` grant a config file wrote,
+which a direct command receives too. Piped stdin is forwarded to the program and
+host EOF closes it; `-t`/`-T` choose a PTY or streaming I/O explicitly, and a
+host `SIGINT`/`SIGTERM` is forwarded with a five-second grace before the launcher
 stops waiting:
 
 ```sh

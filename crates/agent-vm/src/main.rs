@@ -2378,11 +2378,11 @@ mod tests {
     fn reexec_hint_requires_exact_opt_in_and_absent_override() {
         use std::os::unix::ffi::OsStrExt as _;
 
-        // The validated hint comes from the shipped catalog's own accessors, not
+        // The validated hint comes from the starter's own accessors, not
         // from `default_tools()` or a second `parse`.
-        let mut catalog = config::default_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a shipped verb");
-        let hint = pi.tool().herdr_agent().expect("shipped `pi` declares one");
+        let mut catalog = config::starter_launch_catalog().unwrap();
+        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         assert_eq!(hint.as_str(), "pi");
 
         let one = std::ffi::OsStr::new("1");
@@ -2448,12 +2448,14 @@ mod tests {
             .map(|hint| hint.as_str().to_owned())
         };
 
-        // The shipped catalog: one tool hint, no hint on any other route.
-        let empty = tempfile::tempdir().unwrap();
-        let shipped = config::ConfigPaths::for_test(
-            Some(empty.path().join("no-user.toml")),
-            empty.path().join("no-project.toml"),
-        );
+        // The printed starter: one tool hint, no hint on any other route. `pi`
+        // must be *declared* for this witness to pass, which is why the file is
+        // the paste a first-run user writes (#750).
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("config.toml");
+        std::fs::write(&user, config::builtin_tools_toml(&[]).unwrap()).unwrap();
+        let shipped =
+            config::ConfigPaths::for_test(Some(user), home.path().join("no-project.toml"));
         for (argv, expected) in [
             (vec!["agent-vm", "pi"], Some("pi".to_string())),
             (vec!["agent-vm", "run", "pi"], None),
@@ -2778,9 +2780,9 @@ mod tests {
                              re-exec with HERDR_AGENT failed: ";
         const SENTINEL: &str = "AVM_ARGV_SENTINEL_762";
 
-        let mut catalog = config::default_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a shipped verb");
-        let hint = pi.tool().herdr_agent().expect("shipped `pi` declares one");
+        let mut catalog = config::starter_launch_catalog().unwrap();
+        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
 
         let dir = tempfile::tempdir().unwrap();
         // An absolute path below a fresh tempdir: no component of it can exist, so
@@ -2873,9 +2875,9 @@ mod tests {
         let Ok(missing) = std::env::var(PANE_HINT_CLOSED_STDERR) else {
             return;
         };
-        let mut catalog = config::default_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a shipped verb");
-        let hint = pi.tool().herdr_agent().expect("shipped `pi` declares one");
+        let mut catalog = config::starter_launch_catalog().unwrap();
+        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         exec_with_pane_hint(
             hint,
             Ok(std::path::PathBuf::from(missing)),

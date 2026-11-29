@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(invocation.program(), "claude");
         assert_eq!(invocation.argv(), ["x", "x", ""]);
         assert_eq!(invocation.guard(), ProgramGuard::Direct);
-        let catalog = crate::config::default_launch_catalog().unwrap();
+        let catalog = crate::config::starter_launch_catalog().unwrap();
         let tool = catalog
             .as_slice()
             .iter()
@@ -490,14 +490,18 @@ mod tests {
 
     #[test]
     fn tool_lowering_preserves_catalog_inputs() {
-        let mut catalog = crate::config::default_launch_catalog().unwrap();
-        let names: Vec<_> = catalog
+        let mut catalog = crate::config::starter_launch_catalog().unwrap();
+        // By **launch label**, not by tool name: the starter declares `home:shell`
+        // *and* keeps the bare `shell` fallback, so a name-keyed lookup finds only
+        // the fallback and never lowers the `home:shell` declaration.
+        let labels: Vec<String> = catalog
             .as_slice()
             .iter()
-            .map(|entry| entry.tool().name().to_owned())
+            .map(|entry| entry.label().to_owned())
             .collect();
-        for name in names {
-            let entry = catalog.take_entry(&name).unwrap();
+        assert_eq!(labels.len(), 8, "seven declarations plus the fallback");
+        for label in labels {
+            let entry = catalog.take_entry(&label).unwrap();
             let tool = entry.tool();
             let provisioned = entry.provisioned();
             let required = tool.credential_providers();
@@ -505,7 +509,6 @@ mod tests {
             let mounts = entry.mounts().clone();
             let env = entry.guest_env().clone();
             let requests = entry.network_requests().clone();
-            let tier = RequestTier::from(tool.origin());
             let command = tool.command().to_owned();
             let argv = crate::run::inner_argv(tool, vec!["x".into(), "x".into()]);
             let names = entry.requested_names().clone();
@@ -527,17 +530,23 @@ mod tests {
             assert_eq!(grant.persist(), persist);
             assert_eq!(grant.mounts(), &mounts);
             assert_eq!(grant.guest_env(), &env);
-            // The shipped catalog is the compiled-in defaults, so its requests
-            // stay non-authoritative metadata (ADR-0036/ADR-0039).
-            let ToolEgress::UnmetOnly {
-                requests: granted,
-                tier: granted_tier,
-            } = grant.tool_egress().expect("shipped tools declare requests")
+            // Every starter entry is a configuration file's own, so its folded
+            // requests are authority. The form is `Some(Authorized)` even when the
+            // set is empty (`dsh`, `copilot`, `home:shell`): an empty grant is not
+            // the same thing as no tool egress at all.
+            let ToolEgress::Authorized {
+                requests: granted, ..
+            } = grant
+                .tool_egress()
+                .expect("a tool launch carries its egress")
             else {
-                panic!("a compiled-in default must never be authorized egress")
+                panic!("a declared starter entry must be authorized egress ({label})")
             };
-            assert_eq!(*granted, requests);
-            assert_eq!(*granted_tier, tier);
+            assert_eq!(*granted, requests, "{label}");
+            assert!(
+                grant.tool_egress().unwrap().unmet().is_none(),
+                "an authorized entry has no unmet-report inputs ({label})"
+            );
             assert_eq!(invocation.program(), command);
             assert_eq!(invocation.argv(), argv);
             assert_eq!(invocation.guard(), ProgramGuard::ImageContract);

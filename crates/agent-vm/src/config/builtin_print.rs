@@ -31,7 +31,13 @@ use super::{DEFAULT_TOOLS_TOML, RawTool, builtin_raw_config, quoted_str};
 /// must land under a file that already has its own top-level header, so repeating
 /// `default_tools` there would make the document invalid TOML.
 pub(crate) fn builtin_tools_toml(names: &[String]) -> Result<String> {
-    let raw = builtin_raw_config(DEFAULT_TOOLS_TOML)?;
+    printed_from(DEFAULT_TOOLS_TOML, names)
+}
+
+/// [`builtin_tools_toml`] over an arbitrary document, so a test can prove the
+/// printer refuses a declaration its own runtime path never decodes (#750).
+pub(crate) fn printed_from(text: &str, names: &[String]) -> Result<String> {
+    let raw = builtin_raw_config(text)?;
     let selected = select(&raw.tools, names)?;
     let defaults = names.is_empty().then(|| default_tool_names(&raw.tools));
     Ok(render(&selected, defaults.as_deref()))
@@ -93,8 +99,113 @@ fn select<'a>(tools: &'a [RawTool], names: &[String]) -> Result<Vec<&'a RawTool>
     Ok(selected)
 }
 
+/// The refusal for a verb that names one of the shipped templates no config file
+/// declares (#750, AC2), or `None` when `verb` is not such a name.
+///
+/// `shell` is never refused: it is the fallback, so it is always launchable. The
+/// matched name and its transitive `tools` closure are read from the constant as
+/// **untyped** TOML — names and edges only, no per-field validation — so the
+/// same semantic error in a template that the printer refuses cannot break this
+/// path either (Finding 1).
+///
+/// Nothing but a compile-time name is ever echoed, so this is safe on the
+/// scrub-sensitive parse path, and it never stats the user's config: one fixed
+/// message, as decided for Q2.
+pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
+    // `shell` is the synthesized fallback, so it is never unconfigured.
+    if verb == super::SHELL_TOOL_NAME {
+        return None;
+    }
+    let document: toml::Table = toml::from_str(DEFAULT_TOOLS_TOML).ok()?;
+    let templates = document.get("tools")?.as_array()?;
+    fn name_of(tool: &toml::Value) -> Option<&str> {
+        tool.get("name").and_then(toml::Value::as_str)
+    }
+    if !templates.iter().any(|tool| name_of(tool) == Some(verb)) {
+        return None;
+    }
+    // The verb, then its transitive raw `tools` closure in template order: `pi`
+    // needs `claude` and `codex` in the same file, because a `tools` list
+    // resolves only there.
+    let mut names: Vec<&str> = Vec::new();
+    let mut pending: Vec<&str> = vec![verb];
+    while let Some(name) = pending.pop() {
+        if names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+        let edges = templates
+            .iter()
+            .find(|tool| name_of(tool) == Some(name))
+            .and_then(|tool| tool.get("tools"))
+            .and_then(toml::Value::as_array);
+        // Reversed, so the list's own order is the order they are visited.
+        for edge in edges
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            pending.push(edge);
+        }
+    }
+    let mut text = format!(
+        "{verb:?} is not configured: agent-vm launches only tools a config file declares.\n{}",
+        starter_guidance(&names)
+    );
+    if names.len() > 1 {
+        text.push_str(&format!(
+            "\n  `{verb}` needs {} in the same file: a `tools` list resolves only there.",
+            names[1..]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ));
+    }
+    Some(text)
+}
+
+/// The two ways to put declarations in place, as the refusal, `doctor` and
+/// `setup` spell them (#750, Finding 9, S1). `>` is a new file only: on a file
+/// that exists it truncates, and an image-only or `[network]`-only file is a
+/// supported input that would lose its settings.
+///
+/// `>>` offers **blocks only**, because TOML reads a top-level key after a
+/// `[table]` header as one of that table's, and the no-argument output starts
+/// with one. So `default_tools` is a separate, optional edit above the first
+/// table — never an append — and the named command lists only what the file
+/// lacks: a repeated declaration is refused, and the file may already declare
+/// a refused verb's own dependency.
+///
+/// One helper, so the three surfaces cannot tell a reader different things about
+/// the same file. `names` is what the caller knows is missing; empty means it
+/// knows nothing, so the example names every starter tool — the same content the
+/// no-argument output would declare, as blocks. None of them stats the user
+/// config: the labels describe both cases at once, as decided for Q2.
+pub(crate) fn starter_guidance(names: &[&str]) -> String {
+    let names = if names.is_empty() {
+        "dsh pi codex opencode claude copilot".to_owned()
+    } else {
+        names.join(" ")
+    };
+    format!(
+        "Write a new file (`>` is for a file that does not exist yet; create its directory first):\n  \
+         mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml\n\
+         Or append blocks to a file that exists, keeping everything else it sets:\n  \
+         agent-vm tools print {names} >> ~/.config/agent-vm/config.toml\n  \
+         Name only tools the file does not declare: a second declaration of a name is\n  \
+         refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+         separate, optional edit, and when you write it the line goes above the\n  \
+         file's first [table] section.\n  \
+         A project config whose `sources` list omits `home` never reads this file."
+    )
+}
+
 /// The three facts a reader of a pasted block needs and cannot see in the TOML:
-/// that declaring any `[[tools]]` replaces the shipped catalog, that every
+/// that nothing below is active until a config file declares it, that every
 /// declaration is a launch verb (#749), and that a `tools` list resolves only
 /// within its own file. All three are also why the source's rationale comments
 /// are pointed at rather than reproduced.
@@ -105,7 +216,8 @@ fn header() -> String {
     // would be false for both.
     format!(
         "# Built-in tool definitions of agent-vm {}, printed by `agent-vm tools print`.\n\
-         # Declaring any [[tools]] in a config file replaces the whole built-in catalog.\n\
+         # agent-vm launches only declared tools: nothing below is active until a config\n\
+         # file declares it.\n\
          # Every declared tool is a launch verb: run it by name, or as <source>:<name> for a sourced one.\n\
          # A tool's `tools` list may name only tools declared in the same file.\n\
          # Rationale comments: crates/agent-vm/src/default-tools.toml.\n",
@@ -253,9 +365,8 @@ fn basic_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        ConfigPaths, PaneAgentHint, RawConfig, Tool, default_launch_catalog, default_tools, load,
-    };
+    use crate::config::{ConfigPaths, PaneAgentHint, RawConfig, Tool, default_tools, load};
+    use crate::credential_provider::CredentialProvider;
     use proptest::prelude::*;
 
     /// The printed block pasted into a **user** config — the tier a paste lands in,
@@ -296,18 +407,20 @@ mod tests {
         }
     }
 
-    /// The whole contract: the no-argument output pasted as a user file *is* the
-    /// shipped catalog, down to the per-entry provisioning a launch folds. The
-    /// `shell` entry is the trap — its omitted `tools` is `[]` like every other
-    /// tool's, so the paste round-trips only because omission and `[]` agree.
+    /// The whole contract: the no-argument output pasted as a user file declares
+    /// exactly the shipped definitions, down to the per-entry provisioning a
+    /// launch folds, and its `default_tools` header reaches the bare `shell`
+    /// affordance. The `shell` entry is the trap — its omitted `tools` is `[]`
+    /// like every other tool's, so the paste round-trips only because omission
+    /// and `[]` agree.
     #[test]
     fn printed_catalog_round_trips_as_a_user_config() {
         let printed = builtin_tools_toml(&[]).unwrap();
         let shipped = default_tools().unwrap();
         let report = load_as_user(&printed);
         assert!(
-            !report.uses_defaults(),
-            "a paste must declare the catalog, not fall back to the shipped one"
+            !report.declares_no_tools(),
+            "a paste must declare tools, not leave only the fallback"
         );
         assert!(report.conflicts().is_empty());
 
@@ -340,59 +453,63 @@ mod tests {
         let pasted_launch = report
             .into_launch_catalog()
             .expect("the pasted catalog resolves");
-        let shipped_launch = default_launch_catalog().unwrap();
         // #749 E3: a *user*-pasted `shell` stays qualified as `home:shell`, so the
-        // bare verb is the shipped fallback appended after the declarations. The
-        // pasted catalog therefore has one entry more, and the affordance that
-        // receives the starter's `default_tools` header is that fallback.
+        // bare verb is the synthesized fallback appended after the declarations.
+        // The paste therefore offers one entry more than it declares, and the
+        // affordance that receives the starter's `default_tools` header is that
+        // fallback.
         assert!(pasted_launch.has_shell_fallback());
-        assert!(!shipped_launch.has_shell_fallback());
-        assert_eq!(
-            pasted_launch.as_slice().len(),
-            shipped_launch.as_slice().len() + 1
-        );
-        let declarations = pasted_launch.as_slice().len() - 1;
-        // The agent declarations, pairwise. `shell` is last in both and is
-        // compared below, because the affordance is a different entry on each side.
-        let agents = declarations - 1;
+        assert_eq!(pasted_launch.as_slice().len(), shipped.len() + 1);
+        assert_eq!(pasted_launch.declarations().len(), shipped.len());
         for (pasted, shipped) in pasted_launch
             .as_slice()
             .iter()
-            .take(agents)
-            .zip(shipped_launch.as_slice())
+            .take(shipped.len())
+            .zip(&shipped)
         {
-            assert_eq!(pasted.tool().name(), shipped.tool().name());
-            assert_eq!(
-                pasted.provisioned(),
-                shipped.provisioned(),
-                "{}",
-                shipped.tool().name()
-            );
-            assert_eq!(
-                pasted.requested_names(),
-                shipped.requested_names(),
-                "{}",
-                shipped.tool().name()
-            );
-            assert_eq!(
-                pasted.persist(),
-                shipped.persist(),
-                "{}",
-                shipped.tool().name()
+            assert_eq!(pasted.tool().name(), shipped.name());
+            // A declaration is authority, so unlike the pre-#750 catalog its own
+            // requests are granted egress rather than reported as unmet.
+            assert!(
+                pasted.is_authorized_egress(),
+                "{} is a declaration",
+                shipped.name()
             );
         }
-        // The qualified declaration keeps its own facets; the fallback is the
-        // affordance and so carries the starter's `default_tools` grant exactly as
-        // the shipped catalog's own shell entry does.
-        let pasted_shell = &pasted_launch.as_slice()[agents];
+        // The qualified declaration keeps its own facets.
+        let pasted_shell = &pasted_launch.as_slice()[shipped.len() - 1];
         assert_eq!(pasted_shell.label(), "home:shell");
         assert!(pasted_shell.persist().is_empty());
-        let fallback = &pasted_launch.as_slice()[declarations];
-        let shipped_shell = &shipped_launch.as_slice()[agents];
-        assert_eq!(fallback.tool().name(), shipped_shell.tool().name());
-        assert_eq!(fallback.persist(), shipped_shell.persist());
-        assert_eq!(fallback.provisioned(), shipped_shell.provisioned());
-        assert_eq!(fallback.requested_names(), shipped_shell.requested_names());
+        // The fallback carries the starter's `default_tools` grant: the union over
+        // the six names the printed header declares, spelled out rather than read
+        // back from the printer under test.
+        let fallback = &pasted_launch.as_slice()[shipped.len()];
+        assert_eq!(fallback.tool().name(), "shell");
+        assert_eq!(
+            fallback.provisioned().iter().collect::<Vec<_>>(),
+            [
+                CredentialProvider::Anthropic,
+                CredentialProvider::OpenAi,
+                CredentialProvider::OpencodeStatic,
+                CredentialProvider::Copilot,
+                CredentialProvider::Antigravity,
+            ],
+            "the starter's grant provisions five providers without requiring one"
+        );
+        assert_eq!(
+            fallback
+                .persist()
+                .iter()
+                .map(|path| path.as_path().display().to_string())
+                .collect::<Vec<_>>(),
+            [".dsh"],
+            "`dsh` is the one starter tool that declares persist"
+        );
+        assert_eq!(
+            fallback.guest_env().keys().collect::<Vec<_>>(),
+            ["CODEX_HOME"],
+            "`codex` is the one starter tool that declares env"
+        );
     }
 
     #[test]
@@ -469,6 +586,101 @@ mod tests {
         );
     }
 
+    /// **AC2.** Every template name but `shell` is refused when no config declares
+    /// it, in the printer's own words: the new-file command and the append
+    /// command, both literal.
+    #[test]
+    fn an_unconfigured_template_verb_is_refused_with_both_commands() {
+        for verb in ["dsh", "pi", "codex", "opencode", "claude", "copilot"] {
+            let refusal = unconfigured_template_refusal(verb)
+                .unwrap_or_else(|| panic!("{verb} is a shipped template"));
+            assert!(
+                refusal.starts_with(&format!(
+                    "\"{verb}\" is not configured: agent-vm launches only tools a config file \
+                     declares.\n"
+                )),
+                "{refusal}"
+            );
+            // Both commands, spelled out: the new file with its directory, and the
+            // block-only append that keeps an existing file's other settings.
+            assert!(
+                refusal.contains(
+                    "mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                     > ~/.config/agent-vm/config.toml"
+                ),
+                "{refusal}"
+            );
+            let append = format!("agent-vm tools print {verb}");
+            assert!(refusal.contains(&append), "{refusal}");
+            assert!(
+                refusal.contains(">> ~/.config/agent-vm/config.toml"),
+                "{refusal}"
+            );
+            // The no-argument starter carries a top-level key, which `>>` would
+            // hand to the last table: it is never offered as an append.
+            assert!(
+                !refusal.contains("tools print >> ~/.config/agent-vm/config.toml"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("`default_tools = [...]` is a\n  separate, optional edit"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(
+                    "A project config whose `sources` list omits `home` never reads this file."
+                ),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// `shell` is the fallback, so it is never unconfigured; a name that is not a
+    /// template, or a spelling that only resembles one, gets clap's own error and
+    /// no advice about a tool that does not exist.
+    #[test]
+    fn only_an_exact_template_name_is_refused() {
+        for verb in ["shell", "nope", "", "pi ", " pi", "PI", "claude\n"] {
+            assert!(unconfigured_template_refusal(verb).is_none(), "{verb:?}");
+        }
+    }
+
+    /// `pi` names `claude` and `codex`, so the append command carries its
+    /// closure: `tools print pi` alone would print a dangling reference. The
+    /// whole text is pinned, so neither half can drift silently.
+    #[test]
+    fn the_refusal_of_a_template_with_a_closure_lists_the_closure() {
+        let guidance = "Write a new file (`>` is for a file that does not exist yet; create its \
+                        directory first):\n  \
+                        mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                        > ~/.config/agent-vm/config.toml\n\
+                        Or append blocks to a file that exists, keeping everything else it sets:\n  \
+                        agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml\n  \
+                        Name only tools the file does not declare: a second declaration of a name is\n  \
+                        refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+                        separate, optional edit, and when you write it the line goes above the\n  \
+                        file's first [table] section.\n  \
+                        A project config whose `sources` list omits `home` never reads this file.";
+        assert_eq!(
+            unconfigured_template_refusal("pi").unwrap(),
+            format!(
+                "\"pi\" is not configured: agent-vm launches only tools a config file \
+                 declares.\n{guidance}\n  \
+                 `pi` needs `claude` and `codex` in the same file: a `tools` list resolves \
+                 only there."
+            )
+        );
+        // A template with no closure prints one name and no closure sentence.
+        let guidance = guidance.replace("pi claude codex", "claude");
+        assert_eq!(
+            unconfigured_template_refusal("claude").unwrap(),
+            format!(
+                "\"claude\" is not configured: agent-vm launches only tools a config file \
+                 declares.\n{guidance}"
+            )
+        );
+    }
+
     /// argv reaches a diagnostic here, so it must not be able to inject terminal
     /// control sequences.
     #[test]
@@ -524,7 +736,8 @@ command = "b"
     fn expected_header() -> String {
         format!(
             "# Built-in tool definitions of agent-vm {}, printed by `agent-vm tools print`.\n\
-             # Declaring any [[tools]] in a config file replaces the whole built-in catalog.\n\
+             # agent-vm launches only declared tools: nothing below is active until a config\n\
+             # file declares it.\n\
              # Every declared tool is a launch verb: run it by name, or as \
              <source>:<name> for a sourced one.\n\
              # A tool's `tools` list may name only tools declared in the same file.\n\
@@ -555,11 +768,18 @@ command = "b"
 
     /// #749 E9: the complete starter carries the `default_tools` header and names
     /// no retired grammar — not `allow_tools`, not a `tools = ["*"]` list.
+    ///
+    /// #750 AC3/AC4: the header key is the first content line, so a reader sees the
+    /// grant before any block, and neither output claims a catalog is replaced.
     #[test]
     fn the_starter_carries_the_defaults_header_and_no_retired_grammar() {
         let printed = builtin_tools_toml(&[]).unwrap();
         assert!(!printed.contains("allow_tools"), "{printed}");
         assert!(!printed.contains("\"*\""), "{printed}");
+        assert!(
+            !printed.contains("replaces the whole built-in catalog"),
+            "{printed}"
+        );
         let document: toml::Table = toml::from_str(&printed).expect("the starter is TOML");
         assert_eq!(
             document
@@ -572,6 +792,11 @@ command = "b"
                     .collect::<Vec<_>>()
             )
         );
+        assert_eq!(
+            content_line(&printed),
+            "default_tools = [\"dsh\", \"pi\", \"codex\", \"opencode\", \"claude\", \"copilot\"]",
+            "the header key is the first thing a paste declares: {printed}"
+        );
         // The shell block is printed with no `tools` line at all: its grants come
         // from the header above, not from an omitted-list wildcard.
         let shell_block = printed
@@ -579,11 +804,71 @@ command = "b"
             .nth(1)
             .expect("the shell block is printed");
         assert!(!shell_block.contains("tools ="), "{shell_block}");
-        // A named subset is append-only: no second copy of the top-level key.
+        // A named subset is append-only: no second copy of the top-level key, and
+        // the file's first content line is a block the caller can `>>`.
         let subset = builtin_tools_toml(&["codex".to_owned()]).unwrap();
         assert!(!subset.contains("default_tools"), "{subset}");
+        assert!(
+            !subset.contains("replaces the whole built-in catalog"),
+            "{subset}"
+        );
+        assert_eq!(content_line(&subset), "[[tools]]", "{subset}");
         let replaced: toml::Table = toml::from_str(&subset).expect("the subset is TOML");
         assert_eq!(replaced.keys().collect::<Vec<_>>(), ["tools"]);
+    }
+
+    /// The first line that is neither blank nor a comment: what a reader sees, and
+    /// what a `>>` makes effective, without the printer's own banner in the way.
+    fn content_line(text: &str) -> &str {
+        text.lines()
+            .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .expect("the output has more than comments")
+    }
+
+    /// Finding 9: both commands, and `>` labelled for a file that does not exist.
+    /// The refusal, `doctor` and `setup` print this same text, so none of them can
+    /// offer the truncating form to a reader who already has a config file, or the
+    /// no-argument starter as an append.
+    #[test]
+    fn the_guidance_labels_the_truncating_form_for_new_files_only() {
+        let guidance = starter_guidance(&["pi", "claude"]);
+        assert!(
+            guidance.contains(
+                "Write a new file (`>` is for a file that does not exist yet; create its directory \
+                 first):"
+            ),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains("mkdir -p ~/.config/agent-vm && agent-vm tools print >"),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains(
+                "Or append blocks to a file that exists, keeping everything else it sets:"
+            ),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains("agent-vm tools print pi claude >> ~/.config/agent-vm/config.toml"),
+            "{guidance}"
+        );
+        assert!(
+            guidance.contains(
+                "`default_tools = [...]` is a\n  separate, optional edit, and when you write it \
+                 the line goes above the\n  file's first [table] section."
+            ),
+            "{guidance}"
+        );
+        // A caller that knows no missing name still gets a concrete, block-only
+        // example: the placeholder form would be unreadable, and the starter is
+        // the one output `>>` must never be given.
+        let unnamed = starter_guidance(&[]);
+        assert!(
+            unnamed.contains("agent-vm tools print dsh pi codex opencode claude copilot >>"),
+            "{unnamed}"
+        );
+        assert!(!unnamed.contains("tools print >>"), "{unnamed}");
     }
 
     #[test]

@@ -2702,15 +2702,14 @@ fn mounts_after_a_network_header_is_refused_with_a_hint() {
     );
 }
 
-/// The seven shipped tools plus the `shell` fallback: a `mounts`-only user file
-/// declares no tools, so the default catalog stands.
-const SHIPPED_TOOLS: [&str; 7] = [
-    "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell",
-];
+/// The agent templates, which a `mounts`-only user file must not resurrect.
+const SHIPPED_AGENTS: [&str; 6] = ["dsh", "pi", "codex", "opencode", "claude", "copilot"];
 
-/// A config that only selects mounts must not disturb the default catalog.
+/// A config that only selects mounts declares no tool, so the catalog is the
+/// `shell` fallback alone: the mounts still resolve, and no template becomes a
+/// verb (#750).
 #[test]
-fn a_mounts_only_user_config_keeps_the_shipped_tools() {
+fn a_mounts_only_user_config_offers_only_the_shell_fallback() {
     let h = Harness::new();
     seed_source(&h, "a");
     h.write_user("mounts = [\"~/a:ro\"]\n");
@@ -2718,20 +2717,32 @@ fn a_mounts_only_user_config_keeps_the_shipped_tools() {
     let help = h.help();
     assert!(help.status.success(), "{}", stderr_of(&help));
     let help_text = String::from_utf8_lossy(&help.stdout).into_owned();
-    for tool in SHIPPED_TOOLS {
+    assert!(
+        help_text.contains("\n  shell "),
+        "the fallback must still be a verb:\n{help_text}"
+    );
+    for agent in SHIPPED_AGENTS {
         assert!(
-            help_text.contains(&format!("\n  {tool} ")),
-            "the mounts-only config changed the help catalog, {tool:?} missing:\n{help_text}"
+            !help_text.contains(&format!("\n  {agent} ")),
+            "a mounts-only config must not add {agent:?}:\n{help_text}"
         );
     }
 
     let doctor = h.doctor();
     assert!(doctor.status.success(), "{}", stderr_of(&doctor));
     let doctor_text = String::from_utf8_lossy(&doctor.stdout).into_owned();
-    for tool in SHIPPED_TOOLS {
+    assert!(
+        doctor_text.contains("resolved: no tools declared; launch-verb order"),
+        "{doctor_text}"
+    );
+    assert!(
+        doctor_text.contains("1. shell -> "),
+        "doctor resolves the fallback:\n{doctor_text}"
+    );
+    for agent in SHIPPED_AGENTS {
         assert!(
-            doctor_text.contains(&format!("{tool} -> ")),
-            "doctor must resolve the shipped {tool:?}:\n{doctor_text}"
+            !doctor_text.contains(&format!("{agent} -> ")),
+            "doctor must not resolve the unconfigured {agent:?}:\n{doctor_text}"
         );
     }
 }

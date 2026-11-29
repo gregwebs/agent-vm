@@ -23,10 +23,19 @@ group) and Node 18+. macOS and Windows aren't supported yet.
 ## Quick start
 
 ```bash
+mkdir -p ~/.config/agent-vm
+agent-vm tools print > ~/.config/agent-vm/config.toml   # makes the tools launchable
 agent-vm setup            # acquire the selected image, verify configured tools
 cd ~/your-project
 agent-vm claude           # or codex / opencode / copilot / pi / shell
 ```
+
+Since 0.8.8 agent-vm launches only tools a config file declares: without one you
+get `shell` and `run`, not the agents. The `tools print` line above writes the
+starter, and `>` is the new-file form. On a machine that already has
+`~/.config/agent-vm/config.toml`, append only the names it lacks with `>>`
+instead — see
+[Generating your tool config](https://github.com/gregwebs/agent-vm/blob/main/USAGE.md#generating-your-tool-config).
 
 The compiled immutable standard-image recommendation is retained after successful
 first acquisition; launcher upgrades preserve existing selections. Default launches

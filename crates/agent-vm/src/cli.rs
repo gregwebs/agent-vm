@@ -29,11 +29,12 @@
 //! subcommands exist. But its *failure* is carried as data: `doctor`,
 //! `clipboard`, `_intercept-hook` and `tools print` must keep working
 //! (`clipboard`/`_intercept-hook` run inside the guest, where a project config is
-//! present; `tools print` reports the binary's own catalog, which no file can
-//! change), and any unknown verb must be able to surface the config error rather
-//! than clap's "unrecognized subcommand", which would send the user hunting for a
-//! typo in the verb instead of in their TOML. On the broken path we therefore
-//! register no tool subcommands and enable `allow_external_subcommands`.
+//! present; `tools print` renders the binary's own template definitions, which no
+//! file can change), and any unknown verb must be able to surface the config
+//! error rather than clap's "unrecognized subcommand", which would send the user
+//! hunting for a typo in the verb instead of in their TOML. On the broken path we
+//! therefore register no tool subcommands and enable
+//! `allow_external_subcommands`.
 //!
 //! # Security
 //!
@@ -176,6 +177,10 @@ fn route_is_image_import_tokens(argv: &[&[u8]]) -> (out: bool)
 // would be wrong for a user who does not have it.
 pub(crate) const TOP_AFTER_HELP: &str = "\
 Getting started:
+  agent-vm tools print > ~/.config/agent-vm/config.toml
+                       write a starter tool config in a new file (`mkdir -p` first)
+  agent-vm tools print NAME... >> ~/.config/agent-vm/config.toml
+                       add named blocks to an existing config, keeping its settings
   agent-vm setup       fetch and verify the boot image (run once first)
   cd ~/your-project
   agent-vm <tool>      launch one of the tools listed above
@@ -270,8 +275,8 @@ pub(crate) enum Cmd {
 /// `catalog` keeps the *deferred* config failure, and the policy over it is
 /// deliberately asymmetric: `doctor` diagnoses it, `clipboard`/`_intercept-hook`
 /// ignore it (they run inside the guest), `image build`/`import` ignore it,
-/// `tools print` ignores it (its output is the *binary's* catalog), and
-/// `image show` treats it as fatal — a report about a selection cannot be
+/// `tools print` ignores it (its output is the *binary's* template definitions),
+/// and `image show` treats it as fatal — a report about a selection cannot be
 /// trusted when the configuration that would have produced it is broken.
 pub(crate) enum Dispatch {
     Builtin {
@@ -737,6 +742,22 @@ fn parse_raw_argv(argv: Vec<OsString>, catalog: &Catalog) -> RawArgv {
                 // caller applies the same policy to every route.
                 if direct_route {
                     return RawArgv::Error(anyhow::Error::new(error));
+                }
+                // A template name no config declares is the one "unknown verb"
+                // that has a concrete fix, so it is answered with the command that
+                // declares it (#750). Scoped to an unresolved **top-level** verb:
+                // `InvalidSubcommand` also arises from a nested lookup
+                // (`agent-vm help image claude`), where the advice would be about
+                // a tool the config already declares.
+                if error.kind() == clap::error::ErrorKind::InvalidSubcommand
+                    && let Catalog::Ready(_) = catalog
+                    && let Some(name) = invalid_subcommand(&error)
+                    && unresolved_template_verb(&argv, &name)
+                    && let Some(refusal) = crate::config::unconfigured_template_refusal(&name)
+                {
+                    return RawArgv::Error(anyhow::Error::new(
+                        command.error(clap::error::ErrorKind::InvalidSubcommand, refusal),
+                    ));
                 }
                 // On the broken path `allow_external_subcommands` absorbs every
                 // unknown verb, so the only `InvalidSubcommand` clap can raise is
@@ -1343,6 +1364,61 @@ fn launch_route_hint(argv: &[OsString]) -> LaunchRouteHint {
         };
     }
     LaunchRouteHint::Other
+}
+
+/// The clap token the user wrote as the top-level verb: `agent-vm <verb>`, and
+/// `agent-vm help <verb>` with nothing after it. `false` for every other shape.
+///
+/// `InvalidSubcommand` names a token clap tried to read as a subcommand, but not
+/// at which depth: `agent-vm help image claude` fails with the same kind and the
+/// same `claude`, and there `claude` is a nested lookup. The two accepted shapes
+/// are spelled out rather than guessed, so the refusal cannot fire on a
+/// subcommand path; option values are skipped with the same table the route hint
+/// uses, so `--image claude` never reads as a verb.
+fn unresolved_template_verb(argv: &[OsString], name: &str) -> bool {
+    let options = launch_option_table();
+    let mut index = 1;
+    while index < argv.len() {
+        let Some(token) = argv[index].to_str() else {
+            return false;
+        };
+        if token == "--" {
+            return false;
+        }
+        if let Some(body) = token.strip_prefix("--") {
+            let (long, value_attached) = match body.split_once('=') {
+                Some((long, _)) => (long, true),
+                None => (body, false),
+            };
+            index += match options.iter().find(|option| option.long == long) {
+                Some(option) => consumed(option.shape, value_attached),
+                None => 1,
+            };
+            continue;
+        }
+        if token.len() > 1 && token.starts_with('-') {
+            let mut characters = token.chars();
+            characters.next();
+            let short = characters.next().unwrap_or('-');
+            index += match options.iter().find(|option| option.short == Some(short)) {
+                Some(option) => consumed(option.shape, characters.next().is_some()),
+                None => 1,
+            };
+            continue;
+        }
+        // The first positional token is the verb clap resolved or refused.
+        if token == name {
+            return true;
+        }
+        // And the `help <name>` spelling, exactly: clap validates that argument
+        // against this same top-level command, so it is the same refusal. Any
+        // further token makes it a subcommand path (`help image claude`), which
+        // this is not.
+        return token == "help"
+            && argv.get(index + 1).and_then(|token| token.to_str()) == Some(name)
+            && argv.len() == index + 2;
+    }
+    false
 }
 
 /// How many argv tokens one launch option consumes.
@@ -2179,17 +2255,11 @@ mod tests {
         .expect("the fixture config parses")
     }
 
-    /// The embedded default catalog, loaded via explicit non-existent paths so
-    /// the test never depends on the developer's `$HOME` or cwd.
+    /// The catalog a user reaches after `agent-vm tools print >
+    /// ~/.config/agent-vm/config.toml`, so a fixture does not depend on the
+    /// developer's `$HOME` or cwd (#750).
     fn default_catalog() -> LaunchCatalog {
-        let dir = tempfile::tempdir().unwrap();
-        crate::config::load(&ConfigPaths::for_test(
-            Some(dir.path().join("no-user-config.toml")),
-            dir.path().join("no-project-config.toml"),
-        ))
-        .expect("the embedded default catalog parses")
-        .into_launch_catalog()
-        .expect("the default catalog resolves")
+        crate::config::starter_launch_catalog().expect("the printed starter resolves")
     }
 
     fn subcommand_names(command: &clap::Command) -> Vec<String> {
@@ -2223,7 +2293,14 @@ mod tests {
             .collect();
         expected.extend(
             [
-                "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell",
+                "dsh",
+                "pi",
+                "codex",
+                "opencode",
+                "claude",
+                "copilot",
+                "home:shell",
+                "shell",
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -2992,7 +3069,7 @@ mod tests {
     fn help_describes_tool_mount_inheritance_and_automatic_opt_out() {
         let _env = clear_launch_env();
         let catalog =
-            crate::config::Catalog::Ready(crate::config::default_launch_catalog().unwrap());
+            crate::config::Catalog::Ready(crate::config::starter_launch_catalog().unwrap());
         let mut command = crate::cli::build_command(&catalog);
         let mut buffer = Vec::new();
         command
@@ -3401,6 +3478,253 @@ mod tests {
             .try_get_matches_from(["agent-vm", "codex"])
             .expect_err("codex is not registered");
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    // -- T10a: an unconfigured template verb is refused with the commands --
+
+    /// The two commands the refusal must spell out. `append` is the name list the
+    /// append line carries — `pi`'s closure included, or the appended fragment
+    /// would not load.
+    fn assert_starter_refusal(text: &str, verb: &str, append: &str) {
+        assert!(
+            text.contains(&format!(
+                "\"{verb}\" is not configured: agent-vm launches only tools a config file \
+                 declares."
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "mkdir -p ~/.config/agent-vm && agent-vm tools print > \
+                 ~/.config/agent-vm/config.toml"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "agent-vm tools print {append} >> ~/.config/agent-vm/config.toml"
+            )),
+            "{text}"
+        );
+    }
+
+    /// The parse path's two outcomes, so a test can tell a refusal we made from
+    /// clap's own error: `parse_from` exits the process on the latter.
+    fn refused_by_us(argv: &[&str], catalog: &Catalog) -> String {
+        let argv: Vec<OsString> = argv.iter().map(Into::into).collect();
+        match parse_raw_argv(argv, catalog) {
+            RawArgv::Error(error) => {
+                let clap = error
+                    .downcast_ref::<clap::Error>()
+                    .expect("the refusal is a clap usage error");
+                assert_eq!(clap.kind(), clap::error::ErrorKind::InvalidSubcommand);
+                format!("{error:#}")
+            }
+            RawArgv::Clap(_) => panic!("clap's own error, not our refusal"),
+            RawArgv::Matches(_) => panic!("parsed, not refused"),
+        }
+    }
+
+    fn claps_own(argv: &[&str], catalog: &Catalog) -> String {
+        let argv: Vec<OsString> = argv.iter().map(Into::into).collect();
+        match parse_raw_argv(argv, catalog) {
+            RawArgv::Clap(error) => format!("{error:#}"),
+            RawArgv::Error(_) => panic!("refused by us, not by clap"),
+            RawArgv::Matches(_) => panic!("parsed, not refused"),
+        }
+    }
+
+    fn ready(body: &str) -> Catalog {
+        Catalog::Ready(report_from(body).into_launch_catalog().unwrap())
+    }
+
+    /// AC2: every template name no config declares is answered with the two
+    /// commands that declare it, at exit 2 — the status every unknown verb has.
+    #[test]
+    fn every_unconfigured_template_verb_is_refused_with_the_starter_commands() {
+        let _env = crate::test_env::guard();
+        let catalog = ready("");
+        for (verb, append) in [
+            ("dsh", "dsh"),
+            // `pi`'s `tools` list is part of what it needs: `tools print pi` alone
+            // would print a dangling reference.
+            ("pi", "pi claude codex"),
+            ("codex", "codex"),
+            ("opencode", "opencode"),
+            ("claude", "claude"),
+            ("copilot", "copilot"),
+        ] {
+            let argv = ["agent-vm", verb];
+            assert_starter_refusal(&refused_by_us(&argv, &catalog), verb, append);
+        }
+
+        // The same name is launchable once a config declares it, and then only the
+        // *other* templates are refused — the refusal reads the catalog, not the
+        // argv.
+        let catalog = ready(
+            "[[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
+        );
+        assert!(matches!(
+            parse_raw_argv(argv_of(&["agent-vm", "claude"]), &catalog),
+            RawArgv::Matches(_)
+        ));
+        assert_starter_refusal(
+            &refused_by_us(&["agent-vm", "codex"], &catalog),
+            "codex",
+            "codex",
+        );
+    }
+
+    /// A name that is not a template keeps clap's own unrecognized-subcommand:
+    /// there is no command to name, and advice about a tool that does not exist
+    /// would be worse than the plain error.
+    #[test]
+    fn a_verb_that_is_not_a_template_keeps_claps_own_error() {
+        let _env = crate::test_env::guard();
+        let catalog = ready("");
+        let text = claps_own(&["agent-vm", "claudeish"], &catalog);
+        assert!(
+            text.contains("unrecognized subcommand 'claudeish'"),
+            "{text}"
+        );
+        assert!(!text.contains("tools print"), "{text}");
+        // And `shell` is the fallback, so it is not a refusal either.
+        assert!(matches!(
+            parse_from(["agent-vm", "shell"], Ok(report_from(""))),
+            Ok(Dispatch::Launch { .. })
+        ));
+    }
+
+    /// The `help <tool>` spelling is the same refusal, because clap validates
+    /// that argument against this same command; a **nested** lookup is not, and
+    /// there the refusal must not fire: "run `agent-vm tools print`" would be
+    /// advice about a tool that is already configured.
+    #[test]
+    fn only_the_top_level_and_help_spellings_are_refused() {
+        let _env = crate::test_env::guard();
+        let catalog = ready("");
+        assert_starter_refusal(
+            &refused_by_us(&["agent-vm", "help", "claude"], &catalog),
+            "claude",
+            "claude",
+        );
+        for argv in [
+            vec!["agent-vm", "help", "image", "claude"],
+            vec!["agent-vm", "help", "claude", "extra"],
+            vec!["agent-vm", "image", "show", "claude"],
+        ] {
+            let text = claps_own(&argv, &catalog);
+            assert!(!text.contains("not configured"), "{argv:?}: {text}");
+        }
+        // An option value is never a verb, so a launch that *names* a template in
+        // a value is not refused.
+        let argv = ["agent-vm", "--image", "claude", "shell"];
+        let argv: Vec<OsString> = argv.iter().map(Into::into).collect();
+        assert!(matches!(
+            parse_raw_argv(argv, &catalog),
+            RawArgv::Error(_) | RawArgv::Matches(_)
+        ));
+    }
+
+    /// The scratch paths keep their own answers: the `secret` subtree is scrubbed
+    /// by a whitelist of kinds (so a template name there can never be echoed),
+    /// the direct route runs the program, and a broken catalog reports the config
+    /// error first (ADR-0015 D1).
+    #[test]
+    fn the_scrub_direct_and_broken_paths_win_over_the_refusal() {
+        let _env = crate::test_env::guard();
+        let catalog = ready("");
+        let argv: Vec<OsString> = ["agent-vm", "secret", "claude"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        match parse_raw_argv(argv, &catalog) {
+            RawArgv::Error(error) => {
+                let text = format!("{error:#}");
+                assert!(text.contains(SECRET_ARGV_ERROR), "{text}");
+                assert!(!text.contains("not configured"), "{text}");
+            }
+            _ => panic!("the secret subtree must keep its own error"),
+        }
+        for argv in [
+            vec!["agent-vm", "run", "claude"],
+            vec!["agent-vm", "--", "claude"],
+        ] {
+            let argv: Vec<OsString> = argv.iter().map(Into::into).collect();
+            assert!(
+                matches!(parse_raw_argv(argv, &catalog), RawArgv::Matches(_)),
+                "a direct launch of `claude` is a program, not a verb"
+            );
+        }
+        // A broken catalog's own error, exactly as before, with no advice.
+        let broken = parse_from(["agent-vm", "claude"], Err(anyhow!("config: broken")))
+            .err()
+            .unwrap();
+        let text = format!("{broken:#}");
+        assert!(text.contains("config: broken"), "{text}");
+        assert!(!text.contains("not configured"), "{text}");
+    }
+
+    /// A bare name two sources declare is a **registered** hidden verb, so the
+    /// refusal never sees it: the conflict's own message names both candidates
+    /// and the spellings that reach them.
+    #[test]
+    fn a_conflicted_bare_name_reports_the_conflict_not_the_starter() {
+        let _env = crate::test_env::guard();
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let checkout = base.join("checkout");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
+        let tool = |command: &str| {
+            format!(
+                "[[tools]]\nname = \"claude\"\ncommand = \"{command}\"\ncredentials = [\"anthropic\"]\n"
+            )
+        };
+        let first = base.join("first.toml");
+        let second = base.join("second.toml");
+        std::fs::write(&first, tool("first-claude")).unwrap();
+        std::fs::write(&second, tool("second-claude")).unwrap();
+        let config = crate::project_config::path(&home, &project);
+        let store = config.parent().unwrap();
+        std::fs::create_dir_all(store).unwrap();
+        std::fs::set_permissions(store, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[[sources]]\nname = \"aa\"\npath = {first:?}\ntrust = true\nallow = true\n\
+                 [[sources]]\nname = \"bb\"\npath = {second:?}\ntrust = true\nallow = true\n"
+            ),
+        )
+        .unwrap();
+        let report = crate::config::load(&ConfigPaths::for_test_captured(home.clone(), &project))
+            .expect("the sources load");
+        let catalog = Catalog::Ready(report.into_launch_catalog().unwrap());
+        let Catalog::Ready(ready) = &catalog else {
+            unreachable!("just built")
+        };
+        let conflict = ready
+            .name_conflicts()
+            .first()
+            .expect("the fixture conflicts");
+        assert_eq!(conflict.name(), "claude");
+        // The bare name parsed: it is a registered (hidden) verb, so the dispatch
+        // — not the parser — owns the answer, and that answer names both
+        // candidates and their qualified spellings.
+        let argv: Vec<OsString> = ["agent-vm", "claude"].iter().map(Into::into).collect();
+        assert!(
+            matches!(parse_raw_argv(argv, &catalog), RawArgv::Matches(_)),
+            "a conflicted bare name must parse, so its own refusal is reported"
+        );
+        let refusal = conflict.refusal().to_string();
+        assert!(
+            refusal.contains("aa:claude") && refusal.contains("bb:claude"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("not configured"), "{refusal}");
     }
 
     // -- T10b: a broken config never degrades into clap's unrecognized ------
