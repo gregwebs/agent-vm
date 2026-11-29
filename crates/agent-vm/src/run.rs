@@ -548,8 +548,9 @@ pub struct Args {
 
     /// Maximum vCPU count for the sandbox.
     ///
-    /// This reserves capacity only: a session keeps 1 online vCPU until CPU
-    /// scaling lands (#647).
+    /// The session boots with 1 online vCPU and the live CPU commitment then
+    /// follows sustained guest saturation, one vCPU at a time between that floor
+    /// and this ceiling (ADR-0070).
     #[arg(
         long,
         env = "AGENT_VM_CPUS",
