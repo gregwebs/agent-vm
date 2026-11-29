@@ -721,13 +721,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("security-was-run");
         let fake = dir.path().join("security");
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &fake,
-            format!("#!/bin/sh\ntouch '{}'\nexit 44\n", marker.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\nexit 44\n", marker.display()),
+        );
         env.set_var("HOME", dir.path());
         env.set_var("AGENT_VM_TEST_SECURITY", &fake);
         env.set_var("USER", "agentvm-test-user");

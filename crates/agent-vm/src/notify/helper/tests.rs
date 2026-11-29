@@ -1007,11 +1007,8 @@ fn exists(pid: u32) -> bool {
 /// A real child that ignores its `serve` argument and sleeps, so nothing but the
 /// guard can end it.
 fn sleeping_helper(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let script = root.join("agent-vm-notifier");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").expect("a script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .expect("an executable");
+    crate::test_fixtures::write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
     script
 }
 
@@ -1614,8 +1611,6 @@ async fn a_truncated_final_line_is_dropped_at_eof() {
 /// `cancelling_the_driver_…`) run the production driver over the same backend,
 /// on a real clock: their timers (2 s acknowledgement, 30 s idle) are real ones.
 mod child_contract {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use serde_json::{Value, json};
 
     use super::*;
@@ -1671,9 +1666,7 @@ mod child_contract {
                 harness = quoted(&harness_binary()),
                 scenario = quoted(&dir.join("scenario.json")),
             );
-            std::fs::write(&wrapper, script).expect("a wrapper script");
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                .expect("an executable wrapper");
+            crate::test_fixtures::write_executable(&wrapper, &script);
             Self { root, wrapper }
         }
 

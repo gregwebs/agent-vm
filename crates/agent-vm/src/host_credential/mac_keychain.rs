@@ -238,7 +238,8 @@ mod tests {
     use crate::host_credential::{HOOK_KEYCHAIN_NOMINAL_COST, Parsed};
 
     /// A fake `security`: logs its argv to `<dir>/security.log`, then runs
-    /// `body`.
+    /// `body`. Its executable bytes are written from a child so concurrent test
+    /// forks cannot inherit a writable descriptor and make this fixture `ETXTBSY`.
     ///
     /// Each argument is logged wrapped in `<>` so the log keeps the argument
     /// boundaries. `"$*"` joins with spaces, which makes `-s Claude
@@ -248,17 +249,14 @@ mod tests {
     fn fake_security(dir: &Path, body: &str) -> std::path::PathBuf {
         let log = dir.join("security.log");
         let script = dir.join("security");
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do printf '<%s>' \"$a\"; done >> '{log}'\n\
                  printf '\\n' >> '{log}'\n{body}\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         script
     }
 
@@ -833,13 +831,10 @@ mod tests {
         // argv the reader builds stays the production shape. Created here because
         // cases 3, 7 and 8 read through it.
         let wrapper = dir.path().join("security");
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &wrapper,
-            format!("#!/bin/sh\nexec {SECURITY_BIN} \"$@\" '{keychain_path}'\n"),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\nexec {SECURITY_BIN} \"$@\" '{keychain_path}'\n"),
+        );
         env.set_var("AGENT_VM_TEST_SECURITY", &wrapper);
         env.set_var("USER", "agentvm-test-user");
 

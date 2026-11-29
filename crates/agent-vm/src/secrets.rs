@@ -2394,14 +2394,12 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let security = bin.path().join("security");
         let keychain_expiry = 9_999_999_999_000i64;
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &security,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' '{{\"claudeAiOauth\":{{\"accessToken\":\"KEYCHAIN_FRESH\",\"expiresAt\":{keychain_expiry},\"scopes\":[\"user:inference\"],\"subscriptionType\":\"pro\"}}}}'\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         env.set_var("HOME", home.path());
         env.set_var("AGENT_VM_TEST_SECURITY", &security);
         env.set_var("USER", "agentvm-test-user");
@@ -2447,7 +2445,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn capture_keeps_a_fresher_file_over_the_keychain() {
-        use std::os::unix::fs::PermissionsExt as _;
         let mut env = crate::test_env::guard();
         let home = tempfile::tempdir().unwrap();
         let claude = home.path().join(".claude");
@@ -2462,15 +2459,13 @@ mod tests {
         .unwrap();
         let bin = tempfile::tempdir().unwrap();
         let security = bin.path().join("security");
-        std::fs::write(
+        crate::test_fixtures::write_executable(
             &security,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' '{{\"claudeAiOauth\":{{\"accessToken\":\"KEYCHAIN_STALE\",\"expiresAt\":{}}}}}'\n",
                 2_000
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         env.set_var("HOME", home.path());
         env.set_var("AGENT_VM_TEST_SECURITY", &security);
         env.set_var("USER", "agentvm-test-user");
@@ -2501,7 +2496,6 @@ mod tests {
     /// reason the test exists — not because `gh` happens to be absent here.
     #[test]
     fn github_egress_no_longer_captures_copilot() {
-        use std::os::unix::fs::PermissionsExt as _;
         let mut env = crate::test_env::guard();
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".cache/claude-vm")).unwrap();
@@ -2515,8 +2509,7 @@ mod tests {
         // A fake `gh auth token` so the GitHub-egress capture is decisive.
         let bin = tempfile::tempdir().unwrap();
         let fake_gh = bin.path().join("gh");
-        std::fs::write(&fake_gh, "#!/bin/sh\necho gho_fake_gh_token\n").unwrap();
-        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fixtures::write_executable(&fake_gh, "#!/bin/sh\necho gho_fake_gh_token\n");
         env.set_var("HOME", home.path());
         // Prepend (do not replace) so a concurrent test that spawns `git` still
         // resolves it; the fake `gh` still wins the lookup.
