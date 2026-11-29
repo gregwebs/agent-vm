@@ -1522,7 +1522,7 @@ impl Driver {
         self.denied = true;
         // Nothing owed can still be posted, so no operation may stay in flight.
         self.pending = None;
-        self.notifications_off.fire();
+        self.notifications_off.fire(None);
     }
 
     /// `auth` says whether the permission dialog is still up.

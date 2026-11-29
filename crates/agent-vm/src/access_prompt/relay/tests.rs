@@ -77,8 +77,8 @@ fn fresh_both() -> (
 /// The bytes one line's frame carries, as the writer would write them.
 fn framed(kind: HintKind) -> Vec<u8> {
     let line = match kind {
-        HintKind::Refusal => crate::refusal::feed::HINT,
-        HintKind::NotificationsOff => crate::notify::NOTIFICATIONS_OFF,
+        HintKind::Refusal => crate::refusal::feed::hint_line(None),
+        HintKind::NotificationsOff => crate::notify::NOTIFICATIONS_OFF.to_owned(),
     };
     format!("\r{line}\r\n").into_bytes()
 }
@@ -2518,6 +2518,9 @@ fn both_lines_are_owed_to_stderr_when_neither_reached_the_writer() {
     }
     assert_eq!(
         owed,
-        vec![crate::refusal::feed::HINT, crate::notify::NOTIFICATIONS_OFF]
+        vec![
+            crate::refusal::feed::hint_line(None),
+            crate::notify::NOTIFICATIONS_OFF.to_owned()
+        ]
     );
 }

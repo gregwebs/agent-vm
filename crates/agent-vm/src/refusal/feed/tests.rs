@@ -172,12 +172,47 @@ async fn fake_stream_ingests_and_hints_once() {
     // say the same thing whether the sink had been written once or five times.
     let lines = lines.lock().unwrap();
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0], HINT);
+    assert_eq!(
+        lines[0],
+        hint_line(Some("cdn.example")),
+        "the first refusal is the one the line names"
+    );
     assert_eq!(
         cursor,
         Some(cursor_for(40)),
         "the cursor tracks the last entry read, decodable or not"
     );
+}
+
+/// The hint names the destination only when the record gave a shape the line can
+/// carry: a forged name is not printed at all, so one guest cannot dress itself up
+/// as part of a launcher sentence.
+#[tokio::test]
+async fn a_forged_name_is_not_printed_in_the_hint() {
+    let (_root, dir) = dir();
+    let persist = Persister::new(dir.clone());
+    let opener = scripted(vec![Ok(entry(
+        record_line(1, 443, Some("cdn.example; run `sh -c whoami`")),
+        10,
+    ))])
+    .0;
+    let live = live();
+    let (hint, lines) = Hint::capture();
+    let hint = Arc::new(hint);
+    drive(
+        opener,
+        Arc::clone(&live),
+        persist,
+        Arc::clone(&hint),
+        Duration::from_millis(200),
+    )
+    .await;
+    assert_eq!(
+        live.snapshot().entries.len(),
+        1,
+        "the refusal is still listed"
+    );
+    assert_eq!(lines.lock().unwrap()[..], [hint_line(None)]);
 }
 
 /// The cursor of the last entry in [`fake_stream_ingests_and_hints_once`].
@@ -221,7 +256,15 @@ fn each_hint_frames_its_own_line() {
     let refusals = Arc::new(refusal);
     assert_eq!(
         refusals.redirect().bytes(),
-        format!("\r{HINT}\r\n").into_bytes()
+        format!("\r{}\r\n", hint_line(None)).into_bytes()
+    );
+    let named = Arc::new(crate::refusal::feed::Hint::new());
+    let route = named.redirect();
+    named.fire_naming_for_test("cdn.example");
+    assert_eq!(
+        route.bytes(),
+        format!("\r{}\r\n", hint_line(Some("cdn.example"))).into_bytes(),
+        "a routed line names the destination as the stderr line would"
     );
     let off = Arc::new(crate::refusal::feed::Hint::notifications_off());
     assert_eq!(
@@ -230,7 +273,7 @@ fn each_hint_frames_its_own_line() {
     );
     assert_ne!(
         crate::notify::NOTIFICATIONS_OFF,
-        HINT,
+        hint_line(None),
         "the two lines are different facts and must differ"
     );
 }

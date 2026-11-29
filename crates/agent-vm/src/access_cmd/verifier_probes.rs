@@ -386,7 +386,7 @@ async fn parked_refusal(live: &LiveSession, ip: &str, port: u16) -> String {
     };
     let feed = live.refusals().expect("a live refusal feed");
     let mut dirty = false;
-    assert!(feed.ingest(&record, &mut dirty, now_ms));
+    assert!(feed.ingest(&record, &mut dirty, now_ms).is_some());
     feed.snapshot().entries[0].id.clone()
 }
 

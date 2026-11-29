@@ -129,7 +129,7 @@ impl Harness {
         let changed = self
             .live
             .ingest(&record(offset + 1, port), &mut dirty, BASE_MS);
-        assert!(changed, "a new destination is a change");
+        assert!(changed.is_some(), "a new destination is a change");
         assert!(dirty, "a new destination dirties the record");
         self.live.snapshot().rev
     }
@@ -727,6 +727,7 @@ async fn finish_tells_a_connected_subscriber_the_session_ended() {
             .as_ref()
             .expect("a session with a socket has a feed")
             .ingest(&record_now(443), &mut dirty, crate::refusal::feed::now_ms())
+            .is_some()
     );
     let Reply::Update { update, .. } = client.reply().await else {
         panic!("the refusal is an update");
@@ -2096,7 +2097,11 @@ async fn the_session_s_own_answer_is_not_refused_by_its_own_ending() {
     };
     refusal.site = microsandbox::logs::RefusalSite::TcpSyn;
     let mut dirty = false;
-    assert!(refusals.ingest(&record, &mut dirty, crate::refusal::feed::now_ms()));
+    assert!(
+        refusals
+            .ingest(&record, &mut dirty, crate::refusal::feed::now_ms())
+            .is_some()
+    );
     let entry_id = refusals.snapshot().entries[0].id.clone();
     live.allowances().end_mutations().await;
     let grant = live

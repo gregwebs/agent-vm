@@ -219,6 +219,36 @@ impl Destination {
             Self::Host { name, .. } | Self::DnsName { name } => name,
         }
     }
+
+    /// The destination as ADR-0064's once-per-session hint names it.
+    ///
+    /// A name is named only when it *is* a DNS name — [`crate::dns_name`]'s LDH
+    /// byte shape, bounded, lowercase, `[a-z0-9.-]` — and the address stands in
+    /// only where the record carried one and no usable name. So this is the one
+    /// rendering a launcher line takes: it cannot carry guest punctuation, which
+    /// means neither a newline that would forge a launcher line nor a `;` that
+    /// would append a sentence of the guest's choosing. `None` is a refusal with
+    /// nothing printable to name, and the line is then printed alone.
+    pub(crate) fn hint_target(&self) -> Option<String> {
+        match self {
+            Self::DnsName { name } | Self::Host { name, .. }
+                if crate::dns_name::ldh_host_bytes(name.as_bytes()) =>
+            {
+                Some(name.clone())
+            }
+            Self::Address {
+                ip: Some(ip),
+                port: Some(port),
+                ..
+            } => Some(format!("{ip}:{port}")),
+            Self::Address {
+                ip: Some(ip),
+                port: None,
+                ..
+            } => Some(ip.to_string()),
+            _ => None,
+        }
+    }
 }
 
 /// The coalescing key: one entry per kind, destination and — for a credential

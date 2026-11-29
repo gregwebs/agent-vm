@@ -167,7 +167,8 @@ others:
     ```
 
     Framed `\r…\r\n` on a terminal so a half-written guest line cannot swallow it.
-    No guest text appears in it. The row's action column says why nothing can be
+    No guest text appears in it (the amendment at the end names the refused
+    destination). The row's action column says why nothing can be
     done in this version: `no grant in this version; relaunch with
     --allow-egress` for a network denial, `can't be allowed: platform policy` for
     the platform floor, `can't be allowed here: credential policy` for a secret
@@ -257,3 +258,23 @@ record states are evidence for the latest sighting, like `site`. All three field
 are optional and `v` stays 1: a log written before them is read and rendered
 unchanged, and an older build reading a newer log drops the fields on its next
 write rather than refusing the file.
+
+_Amended: the hint names what was refused._ Decision 12's line now carries the
+destination the first refusal named:
+
+```text
+==> The sandbox refused a guest network request for cdn.example; run `agent-vm access` to see refusals (shown once per session)
+```
+
+The name is the destination an allowance would have to mention — the DNS name the
+guest asked for, or the name its SNI or `Host` header carried — and the address
+the guest used stands in when the record carried no usable name. That is not the
+guest text decision 12 forbade: a name is printed only when it *is* a DNS name
+(the LDH byte shape in `crates/agent-vm/src/dns_name.rs`, at most 253 bytes), and
+anything else a guest puts in an SNI field, a `Host` header or a DNS query
+makes the line fall back to the bare sentence. So no spelling the guest chooses
+can reach the line with a newline, a space, a `;` or a control byte, and the
+`\r…\r\n` frame still assumes one byte per char. When nothing can be named, the
+sentence alone is printed exactly as decision 12 wrote it. The once-per-session
+rule, the surfaces, the claim by an answered question and the notifications-off
+hint are unchanged.

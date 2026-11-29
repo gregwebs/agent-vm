@@ -305,7 +305,7 @@ where
     // after the writer's host restore, so a line the drained tail already wrote is
     // not repeated (the tail marks its lines delivered).
     for line in owed_lines {
-        write_hint_to_stderr(line);
+        write_hint_to_stderr(&line);
     }
     drop(runtime_exit);
     with_restore(outcome, restored)
@@ -2419,7 +2419,7 @@ mod tests {
             .read_to_end(&mut captured)
             .expect("read the capture");
         let expected = [
-            format!("\r{}\r\n", crate::refusal::feed::HINT).into_bytes(),
+            format!("\r{}\r\n", crate::refusal::feed::hint_line(None)).into_bytes(),
             format!("\r{}\r\n", crate::notify::NOTIFICATIONS_OFF).into_bytes(),
         ]
         .concat();

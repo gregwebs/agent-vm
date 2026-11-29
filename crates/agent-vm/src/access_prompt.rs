@@ -642,7 +642,7 @@ impl Prompt {
     /// Every end, from the epilogue: hand on any signal the loop has not drained,
     /// detach both hint routes and return the lines still owed to stderr (at most
     /// two, one per kind). Writes nothing itself.
-    pub(crate) fn abandon(&mut self) -> Vec<&'static str> {
+    pub(crate) fn abandon(&mut self) -> Vec<String> {
         self.drain_signals();
         let mut owed = Vec::new();
         for kind in relay::HintKind::ALL {

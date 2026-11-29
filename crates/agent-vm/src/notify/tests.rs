@@ -243,6 +243,7 @@ fn the_notifications_off_line_is_terminal_safe() {
     }
     assert!(NOTIFICATIONS_OFF.starts_with("==> "));
     assert!(NOTIFICATIONS_OFF.contains("agent-vm access"));
-    // The same property the refusal hint's byte constant asserts.
-    assert!(crate::refusal::feed::HINT.is_ascii());
+    // The same property the refusal hint asserts, in each of its two spellings.
+    assert!(crate::refusal::feed::hint_line(None).is_ascii());
+    assert!(crate::refusal::feed::hint_line(Some("cdn.example")).is_ascii());
 }

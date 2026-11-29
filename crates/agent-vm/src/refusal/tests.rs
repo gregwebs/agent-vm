@@ -602,6 +602,58 @@ fn records_before_the_session_started_are_ignored() {
     assert_eq!(session.snapshot().rev, 0);
 }
 
+/// ADR-0064's hint names what an allowance would name, in a shape that cannot be
+/// anything but a name or an address: a guest's `;`, space, newline or oversize is
+/// not printed at all, so no destination can add a sentence to the launcher's line.
+#[test]
+fn the_hint_names_a_destination_only_in_a_shape_a_guest_cannot_forge() {
+    let host = |name: &str| Destination::Host {
+        protocol: "tcp".to_owned(),
+        name: name.to_owned(),
+        port: Some(443),
+    };
+    assert_eq!(
+        host("cdn.example").hint_target().as_deref(),
+        Some("cdn.example")
+    );
+    assert_eq!(
+        Destination::DnsName {
+            name: "cdn.example".to_owned()
+        }
+        .hint_target()
+        .as_deref(),
+        Some("cdn.example")
+    );
+    let overlong = "a".repeat(MAX_NAME_BYTES + 1);
+    for forged in [
+        "cdn.example; run `sh -c whoami`".to_owned(),
+        "cdn.example\n==> forged".to_owned(),
+        "cdn.example \u{1b}[2J".to_owned(),
+        "CDN.example".to_owned(),
+        "cdn..example".to_owned(),
+        "cdn.example.".to_owned(),
+        overlong,
+    ] {
+        assert_eq!(host(&forged).hint_target(), None, "{forged:?}");
+    }
+    let address = |ip: Option<&str>, port: Option<u16>| Destination::Address {
+        protocol: "tcp".to_owned(),
+        ip: ip.map(|ip| ip.parse().unwrap()),
+        port,
+    };
+    assert_eq!(
+        address(Some("203.0.113.10"), Some(443))
+            .hint_target()
+            .as_deref(),
+        Some("203.0.113.10:443")
+    );
+    assert_eq!(
+        address(Some("203.0.113.10"), None).hint_target().as_deref(),
+        Some("203.0.113.10")
+    );
+    assert_eq!(address(None, Some(443)).hint_target(), None);
+}
+
 #[test]
 fn an_overlong_name_is_truncated_and_says_so() {
     let long = "a".repeat(MAX_NAME_BYTES + 10);
