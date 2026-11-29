@@ -4505,6 +4505,7 @@ fn ledger() -> Vec<Row> {
             TierAuthority::Source(None),
             FileTierKind::Source(entry.alias()),
             home,
+            project_root,
             work,
         )?;
         return Ok(SourceReadOutcome::Approved {
@@ -4531,6 +4532,183 @@ fn ledger() -> Vec<Row> {
         }"#,
             new: r#"        let _ = observed_lock_matches(expected.state, Some(lock.identity));"#,
             run: Run::AgentBin(r#"a_replaced_lock_inode_is_not_the_observed_lock"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739: removal compares the snapshot's raw bytes and identity, not
+            // just the presence of a name. A mutant that accepts any live file
+            // unlinks bytes the operator never reviewed.
+            name: r#"project-writer-remove-stale-snapshot-accepted"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"fn snapshot_matches_raw(snapshot: &ConfigFileStateRaw, live: &ConfigFileStateRaw) -> bool {
+    matches!("#,
+            new: r#"fn snapshot_matches_raw(snapshot: &ConfigFileStateRaw, live: &ConfigFileStateRaw) -> bool {
+    if true {
+        return true;
+    }
+    matches!("#,
+            run: Run::AgentBin(r#"removal_refuses_a_stale_snapshot_and_deletes_nothing"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739: the manifest unlink is the removal's destructive state change.
+            // A mutant that finalizes the marker without it reports a removed store
+            // whose approvals are still on disk.
+            name: r#"pin-removal-manifest-kept"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"    if had_manifest {
+        match rustix::fs::unlinkat(&dir.store_fd, OsStr::new(PINS_FILE), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => {}"#,
+            new: r#"    if had_manifest {
+        match Ok::<(), Errno>(()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => {}"#,
+            run: Run::AgentBin(
+                r#"config_pins::tests::the_removal_marker_alone_revokes_approvals_that_are_still_on_disk"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 C1: the marker is the revocation. A mutant that reads a
+            // `rotating` record with the previous manifest as a healthy store
+            // leaves every approval usable while the removal claims to have
+            // started, which is the defect both reviews found.
+            name: r#"pin-removal-marker-readable"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"                } else if prev == Some(current) {
+                    // Staged, not committed: the manifest still names the
+                    // generation the rotation is replacing. This is not a
+                    // readable store with a stale header; it is a change that
+                    // was announced and never finished, so it fails closed.
+                    Err(Problem::Damaged(Damage::InterruptedRotation))
+                } else {"#,
+            new: r#"                } else if prev == Some(current) {
+                    Ok(current)
+                } else {"#,
+            run: Run::AgentBin(
+                r#"config_pins::tests::the_removal_marker_alone_revokes_approvals_that_are_still_on_disk"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 finding 3: removal keeps `pins.lock`'s inode, so the store
+            // generation is the only thing that can fence a review observed before
+            // the removal. A mutant that drops the comparison lets that removal
+            // delete state it no longer reviewed.
+            name: r#"pin-removal-generation-fence-skipped"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"        if let PinObservation::Observed(expected) = observation
+            && observed_generation_is_stale(
+                expected,
+                live_manifest.or_else(|| header.and_then(|header| header.generation())),
+            )
+        {
+            return Err(WriteError::ResetConflict);
+        }"#,
+            new: r#"        if false
+            && let PinObservation::Observed(expected) = observation
+            && observed_generation_is_stale(
+                expected,
+                live_manifest.or_else(|| header.and_then(|header| header.generation())),
+            )
+        {
+            return Err(WriteError::ResetConflict);
+        }"#,
+            run: Run::AgentBin(r#"removal_refuses_a_store_a_peer_reset_after_the_observation"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 finding 3: an absent manifest is still marked. A mutant that
+            // treats it as "nothing to reset" skips the marker and the generation
+            // advance, and a first-use review in flight records approvals after
+            // `rm` succeeded.
+            name: r#"pin-removal-absent-store-unfenced"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"        let manifest = dir.read_manifest_force(true)?;"#,
+            new: r#"        let manifest = dir.read_manifest_force(true)?;
+        if manifest.is_none() {
+            return Ok(PinStart::NoStore);
+        }"#,
+            run: Run::AgentBin(
+                r#"config_cmd::rm::tests::an_absent_manifest_is_still_fenced_by_rm"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 C1: the marker is written *before* the config it announces is
+            // unlinked. A mutant that writes it after the unlink reopens the crash
+            // window both reviews found: approvals readable with no config left to
+            // justify them, and a retry that reports `Absent`.
+            name: r#"pin-removal-marker-after-unlink"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"        before_unlink()?;
+        rustix::fs::unlinkat(&store.fd, OsStr::new(CONFIG_FILE), AtFlags::empty()).map_err(
+            |error| {
+                anyhow!(
+                    "config: {}: removing {CONFIG_FILE} failed ({error}); nothing was removed",
+                    quoted_path(config),
+                )
+            },
+        )?;"#,
+            new: r#"        rustix::fs::unlinkat(&store.fd, OsStr::new(CONFIG_FILE), AtFlags::empty()).map_err(
+            |error| {
+                anyhow!(
+                    "config: {}: removing {CONFIG_FILE} failed ({error}); nothing was removed",
+                    quoted_path(config),
+                )
+            },
+        )?;
+        before_unlink()?;"#,
+            run: Run::AgentTest(
+                r#"config_rm_crash"#,
+                r#"a_crash_at_each_removal_state_change_leaves_the_announced_state"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 C1: a retried `config rm` that finds its marker and no config
+            // must finish the removal. A mutant that reports `Absent` is the defect:
+            // exit 0, "nothing was removed", approvals still staged.
+            name: r#"pin-removal-retry-reports-absent"#,
+            path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
+            old: r#"            if let Observation::Pending = observation {"#,
+            new: r#"            if let Some(Observation::Pending) = None::<Observation> {"#,
+            run: Run::AgentTest(
+                r#"config_rm_crash"#,
+                r#"a_crash_at_each_removal_state_change_leaves_the_announced_state"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 C2: `show` renders the resolved allowance, not only the entries
+            // the project wrote itself. A mutant that filters to direct entries
+            // prints `allow_egress: none` for a project whose only grant is a set.
+            name: r#"config-show-direct-allowance-filter"#,
+            path: r#"crates/agent-vm/src/config_cmd/show.rs"#,
+            old: r#"    let allowances: Vec<String> = network
+        .allowances()
+        .allowances()
+        .map(ToString::to_string)
+        .collect();"#,
+            new: r#"    let allowances: Vec<String> = network
+        .allowances()
+        .allowances()
+        .filter(|allowance| network.allowances().entry_origin(allowance).direct)
+        .map(ToString::to_string)
+        .collect();"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"show_renders_every_grant_of_a_set_that_expands_past_doctors_bound"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
@@ -4634,9 +4812,9 @@ fn ledger() -> Vec<Row> {
             // read-only bytes are replaced.
             name: r#"project-writer-readonly-config-written"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        if crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {"#,
-            new: r#"        if false && crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {"#,
-            run: Run::AgentBin(r#"a_read_only_config_is_refused_on_probe_and_at_publish"#),
+            old: r#"        if require_writable && crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {"#,
+            new: r#"        if false && require_writable && crate::config_authority::raw_mode_u32(facts.mode) & 0o200 == 0 {"#,
+            run: Run::AgentBin(r#"a_read_only_config_is_refused_on_the_read_and_at_publish"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
