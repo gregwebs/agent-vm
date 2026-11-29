@@ -595,13 +595,20 @@ Never change operator DNS, firewall, policy or keychain to make a test pass.
 The harness creates private HOME/state/cache and retains `summary.tsv`,
 per-case logs and `owned.jsonl` under its printed owned work root. Preserve
 commands, candidate/runtime identity and release-asset hashes alongside them.
-Smoke includes NR1/NR2 (actual default Pi `--version`, unmet/all-covered built-in
-request stderr) and NR3 (default shell marker, no request inheritance), alongside
-LC1/HC1/I1 positive controls and D1/L1 denials. NR rows record native diagnostics,
-not packet enforcement or provider-login success. Retain raw NR logs/version
-labels and complete cleanup receipts. For #328, missing native prerequisites
-are V7 **NOT RUN**, which blocks merge/release acceptance until exact-candidate
-external evidence is supplied. Copilot inventory remains pending #340; see
+Smoke includes the three default rows: NR1 (no config, so `pi` exits 2 with the
+commands that declare it), NR2 (the candidate's own `tools print` written to a
+private `$HOME`, so `pi --version` launches) and NR3 (no config: the default
+shell marker under default deny), alongside LC1/HC1/I1 positive controls and
+D1/L1 denials. Since 0.8.8 no launch prints a tool network-request report
+(ADR-0083), so each of the three fails on any `==> Tool network requests` line.
+NR rows record native diagnostics, not packet enforcement or provider-login
+success. Retain raw NR logs/version labels and complete cleanup receipts. The
+#328 report evidence (unmet/all-covered compiled-in Pi requests) is
+[historical](../docs/default-tool-network-requests.md#historical-328-evidence):
+a post-0.8.8 candidate cannot reproduce it, and it is not a live row. For #328,
+missing native prerequisites are V7 **NOT RUN**, which blocks merge/release
+acceptance until exact-candidate external evidence is supplied. Copilot
+inventory remains pending #340; see
 [endpoint evidence](docs/default-tool-network-requests.md).
 
 Cleanup is bounded and identity-checked; inspect reported survivors before

@@ -44,8 +44,8 @@ use crate::{
     egress_cases::{
         self as cases, ADMIN_GRACE, ALLOWANCE_CASES, BuildOptions, CLEANUP_BOUND, Case, Command,
         IMAGE, admin_command, append_owned, build_command, check_default_request_diagnostics,
-        control_links, fixture_command, health_command, prepare_default_request_project, run_admin,
-        selected_cases,
+        control_links, fixture_command, health_command, prepare_declared_request_home,
+        prepare_default_request_project, run_admin, selected_cases,
     },
     egress_fixtures::{
         self as fixtures, GateResult, HNC_STEP_C_REASON, HOSTNAME_PROXY_REFUSAL, OUTCOME_D,
@@ -196,6 +196,9 @@ pub fn orchestrate(request: &RunRequest) -> Result<i32, String> {
     }
     prepare_project(&work, &work.join("proj"))?;
     prepare_default_request_project(&work)?;
+    // #750: the declared default row reads a config file, and the harness asks the
+    // candidate for it rather than carrying a copy of the templates.
+    prepare_declared_request_home(&work, &request.binary)?;
     fs::write(
         work.join("floor.json"),
         "{\"deployment_profile\":\"multi-tenant\"}\n",

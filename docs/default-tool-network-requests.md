@@ -18,9 +18,12 @@ not authority: the file is `agent-vm tools print`'s source, and nothing in it
 launches or grants anything until a config file declares it (#750, ADR-0083).
 Once a tool is declared, its `network_requests` **are** authority for that
 launch: each name becomes an exact `tcp://HOST:PORT` allowance (ADR-0059,
-ADR-0079). They provision no credentials, authorize no DNS and enable no TLS
-interception. Coverage is syntactic, not proof of connectivity or login; see
-[USAGE](../USAGE.md#tool-network-requests) and
+ADR-0079). They provision no credentials, and they open nothing beyond that
+connection: the allowance authorizes a DNS lookup of the named host only — not
+arbitrary DNS — and puts the launched port on the TLS interception list, which
+is host-wide once any name is allowed ([USAGE](../USAGE.md#dns-and-launch-behavior),
+[ports](../USAGE.md#ports--egress)). Coverage is syntactic, not proof of
+connectivity or login; see [USAGE](../USAGE.md#tool-network-requests) and
 [TLS client requirements](../USAGE.md#tls-client-requirements).
 
 ```text
@@ -326,14 +329,32 @@ expectation tests together. No online CI equality/probe is added.
 
 Requests stay independent of `ProxySecret::hosts`: those hosts authorize credential
 substitution, not a traffic inventory. Claude's current overlap is independently
-evidenced, not an equality invariant. Pi is explicit, not inherited; OpenCode's
-credential-free catalog is a counterexample to deriving requests from credentials.
+evidenced, not an equality invariant. Every name above is an explicit
+declaration in some `[[tools]]` block, never a derivation: Pi's own five are its
+block's, and the six more it reaches arrive only through its declared `tools`
+closure. OpenCode's credential-free catalog is a counterexample to deriving
+requests from credentials at all.
 
-Native NR1/NR2 exercise genuine default Pi version stderr (unmet/covered) over
-all five declared names; NR3 runs a default shell marker with no request block.
-They prove diagnostics and
-continued execution, not inference/login or packet enforcement. They must pass
+Since 0.8.8 the native rows assert the post-#750 contract, because no launch can
+print the report they used to compare: a declaration is authority (ADR-0079) and
+nothing shipped is declared. NR1 runs `pi` with no config and requires exit 2
+plus both printed commands; NR2 writes the candidate's own `tools print` to a
+private `$HOME` and requires a `pi --version` launch; NR3 keeps the no-config
+shell marker under default deny. All three fail on any `==> Tool network
+requests` line. They prove the refusal, the declaration and continued execution —
+not inference, login or packet enforcement. They must pass
 with paired LC1/HC1/I1 positives and D1/L1 denials, cleanup receipts and no default
 image adoption against the exact candidate/native assets. Missing prerequisites
 are **NOT RUN and block merge/release acceptance**, not host-only substitute
 passes. See [the native harness procedure](../CONTRIBUTING.md#default-deny-egress-harness).
+
+### Historical #328 evidence
+
+The 0.8.7-and-earlier NR1/NR2 rows compared Pi's `--version` stderr: all five
+compiled-in requests reported unmet, or all covered under
+`--allow-internet-egress`. That was [#328](https://github.com/gregwebs/agent-vm/issues/328)
+evidence for requests no launch could grant, and it cannot be reproduced now —
+there is no compiled-in request left to report ([ADR-0039](adr/0039-non-authoritative-tool-network-requests.md)).
+Those recorded outputs stay as dated #328 evidence;
+[#783](https://github.com/gregwebs/agent-vm/issues/783) retires the renderer
+that produced them. Do not cite them as a live gate.
