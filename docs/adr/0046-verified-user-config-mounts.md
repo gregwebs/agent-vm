@@ -25,7 +25,7 @@ a `[[tools]]` declaration is the authority, so a project or sourced tool's
 one, and a declared `mounts` on the shell affordance merges with the effective
 `default_tools` grant under the same one-claim-set rule.
 
-**Amended in 0.8.7 by [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md):**
+**Amended in 0.8.7 by [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md):**
 set tables and top-level `mounts` belong to no one tier (only the compiled-in
 catalog still refuses them by presence), a set is selected as
 `set:[ALIAS:]NAME` rather than by a bare name, and a config mount host may be
@@ -81,7 +81,7 @@ every declared host path is bound into P2's guest
 
 > **At the time (0.7.4):** only `~/.config/agent-vm/config.toml` accepted a
 > top-level `mounts` array of strings, and the project tier refused the key
-> **including `mounts = []`**. **Since 0.8.7 (ADR-0080) the project and every
+> **including `mounts = []`**. **Since 0.8.7 (ADR-0081) the project and every
 > sourced file may declare one; only the built-in catalog still refuses it.**
 > Presence, not contents, is what asks for authority, and an empty list is the
 > cheapest thing to plant — which is why a project's list is adopted only from
@@ -166,7 +166,7 @@ against a known home and a known project directory:
 | `/abs/$HOME/x` | yes, literally | `/abs/$HOME/x` |
 | `/abs/ref/` | yes | unchanged, trailing `/` kept |
 | `~`, `~user/x`, `rel`, `$HOME/x`, `${HOME}/x` | **no** | — |
-| `./ref`, `../ref`, `a/b` | **yes since 0.8.7** ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)): expanded against the captured project directory, `..` kept lexical. They were refused at 0.7.4. | the declared text; `source_spelling` keeps it |
+| `./ref`, `../ref`, `a/b` | **yes since 0.8.7** ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)): expanded against the captured project directory, `..` kept lexical. They were refused at 0.7.4. | the declared text; `source_spelling` keeps it |
 
 A bare word (`rel`, or a set name) is refused since 0.8.7 with a migration
 sentence: `set:NAME` for a set, `./NAME` for a project path. At 0.7.4 a bare
@@ -353,7 +353,7 @@ fake-`msb` runs are never counted as that evidence.
 ## Amendment: named selectors and a namespace (#397 / ADR-0048)
 
 > **Superseded in part in 0.8.7 by
-> [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+> [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):** a
 > `mounts` entry is `set:[ALIAS:]NAME` or a path, never a bare set name; `./x`,
 > `../x` and `a/b` are accepted project-relative hosts in a config file; and the
 > project config may declare its own `mounts` and set tables. Only the built-in
@@ -376,7 +376,7 @@ they are recorded here as history rather than as current behaviour:
   word is refused with a migration sentence, and a set is selected as
   `set:NAME` or `set:ALIAS:NAME`.
 
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) states the current
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) states the current
 rule for both; nothing in this section overrides it.
 
 What this ADR's own rows keep saying:
@@ -384,7 +384,7 @@ What this ADR's own rows keep saying:
 | row | still true |
 |---|---|
 | `mounts` schema, `~/` expansion, guest normalization, intra-config claim | same, now over selectors: the defaults list is merged after every declared set's closure was validated |
-| project/built-in `mounts` refusal | at the time: same, and `[mount_sets]` is refused beside it. Since 0.8.7 only the built-in refusal stands ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)) |
+| project/built-in `mounts` refusal | at the time: same, and `[mount_sets]` is refused beside it. Since 0.8.7 only the built-in refusal stands ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)) |
 | no mount-source access at load | same, and it is what makes an unused set's missing source harmless |
 | config-vs-CLI claim, protections, fork identity | same kernel, same identity inputs; a set name, nesting, origin or traversal order enters none of them |
 
@@ -397,7 +397,7 @@ What is new, and recorded in ADR-0048 and USAGE rather than re-derived here:
   name`. Since 0.8.7 it is a **bare-word refusal** — write `set:ref` or `./ref`
   — and `~/`, `~user/x` and `$HOME/x` keep their bytes while `./x` and other
   lexical relative spellings became paths
-  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
+  ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 - Every declared set's transitive closure is validated at load (decision A2),
   with a global leaf-visit budget that turns a pathological config into a
   value-free error (decision R1). Both are maintainer decisions recorded in

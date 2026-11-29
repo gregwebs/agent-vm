@@ -31,7 +31,7 @@ narrowly add or replace the root `image` without changing these source
 declarations or their trust/allow semantics.
 
 Amended in **0.8.7** by
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738): the rule
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738): the rule
 this ADR tracked as R3 — that `set:NAME` was the default user config's alone,
 and that a `[mount_sets]`/`[egress_sets]` table was refused in the project config
 and every non-default source — is superseded. Sets are inert declarations in
@@ -186,7 +186,7 @@ declaration order is the priority order.
   canonical value, `set:` attributions preserved); group booleans OR-union across
   the sources and an explicit project boolean overrides them. `set:NAME` was the
   default user config's alone until #738; since 0.8.7
-  ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)) every tier's
+  ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)) every tier's
   `[network]` may carry a reference, a sourced file's resolves inside that file,
   and the project's resolves through the project scope.
 - **`default_tools`** — each `allow = true` source's list in order, after the
@@ -208,7 +208,7 @@ ADR-0073's verified project config now accepts top-level `mounts`
 hosts) and `[network]` (allowances, egress references and
 group booleans) through its own verification — it is the root of the project's
 trust, so nothing further gates them. **Superseded in 0.8.7 by
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):**
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):**
 `[mount_sets]` and `[egress_sets]` are no longer refused in the project config or
 in any non-default source. Both tables are inert declarations in every tier, a
 reference is `set:[ALIAS:]NAME`, and only the compiled-in catalog still refuses a
@@ -268,7 +268,7 @@ different files.
   bind over the link's spelling.
 - **`[mount_sets]` and `[egress_sets]` were default-user-config-only** until #738,
   which made them declarations in every tier — see
-  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).
+  [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).
 - **`allow_tools` becomes `default_tools` in #749**, which also owns launch-target
   tool authorization; #748 keeps the key isolated in `config_tool_refs`
   (formerly `config_allow_tools`) and `SourceEntry`. **Done in 0.8.6:** see

@@ -32,7 +32,7 @@ a source's tools are launch verbs from their own declaration, with no project
 `use_tools` choice settles which source a bare `default_tools` name means.
 
 **Amended in 0.8.7 by
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):** a
 `[mount_sets]`/`[egress_sets]` table is a declaration in every tier, a reference
 is `set:[ALIAS:]NAME`, and the Consequences bullet that promised the project's
 error first now yields to a source's read error and to a pending pin when the
@@ -116,7 +116,7 @@ user config path. That is ADR-0038's guarded file, and the user tier's authority
 namespaces (`user_network`, `user_mounts`, `user_tools` for `tool:NAME` /
 `set:NAME`) are single-namespace — a second trusted file needs
 `set:<alias>:NAME` qualification, which arrived in #738
-([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)).
+([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 
 Trust is a property of the **route**, not of the path spelling. Both the implicit
 entry and an explicit `<alias>:trust ~/.config/agent-vm/config.toml` are read from
@@ -294,7 +294,7 @@ the user config never hides the note.
 - Load order changes: the project config is read first, because it decides which
   files are read at all. A configuration with errors in both tiers now reports the
   project's error first. **Narrowed in 0.8.7 by
-  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738):** a
+  [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):** a
   project's own syntax and schema still report first, but a `set:` lookup binds
   after every source is read, so a source's read, parse or verify error — and a
   pending pin — now reports before a project lookup that would have failed.
@@ -316,7 +316,7 @@ the user config never hides the note.
   config file was found".** (ADR-0075 removed the `tool:NAME` half.) The wording
   is accurate in effect and imprecise in cause; #738's selector work owns it.
   **Closed in 0.8.7 by
-  [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md):** a bare name
+  [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md):** a bare name
   that reaches no holder is one `Unknown` refusal, `no file this project reads
   declares …`, and only a name that reaches a holder asks that holder's verdict.
   A qualified `set:ALIAS:NAME` names an absent holder's path instead.
@@ -326,7 +326,7 @@ the user config never hides the note.
   unconditional ADR-0040 verified read, the descriptor-identity self-source
   check, and the ADR-0038 guest-write guard over every trusted source route.
   (Source-qualified namespaces for `[mount_sets]`/`[egress_sets]` landed in #738;
-  see [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
+  see [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).)
 - **G6. A source's tools can request credentials and reuse a familiar verb name.**
   **Closed by [ADR-0079](0079-declaration-is-the-launch-authority.md)**, which
   succeeded ADR-0075's answer: a source's declaration *is* its launch verb, so a

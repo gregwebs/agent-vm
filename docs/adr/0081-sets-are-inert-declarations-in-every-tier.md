@@ -1,9 +1,12 @@
-# ADR-0080: Sets are inert declarations in every tier
+# ADR-0081: Sets are inert declarations in every tier
 
 ## Status
 
 Accepted for [#738](https://github.com/gregwebs/agent-vm/issues/738). Release:
-**0.8.7**. Supersedes the user-config-only set rules of
+**0.8.7**. Renumbered from 0080 by
+[#780](https://github.com/gregwebs/agent-vm/issues/780): that number was already
+[the guest's virtual-memory overcommit](0080-guest-allows-virtual-memory-overcommit.md),
+which landed 21 minutes earlier. Supersedes the user-config-only set rules of
 [ADR-0048](0048-named-mount-sets-and-tier-local-tool-references.md) and
 [ADR-0076](0076-sources-tables-trust-and-allow.md) (the rule the #738 plan
 tracked as R3); amends

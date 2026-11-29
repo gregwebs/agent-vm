@@ -48,7 +48,7 @@ crates/agent-vm/src/
 ├── egress_policy.rs        # allowance dispatch + launch egress authority (default-deny)
 ├── egress_hostname.rs      # hostname allowance acceptance, port scope, Domain rule assembly
 ├── egress_reference.rs     # set:[ALIAS:]NAME → a config file's `[egress_sets]` closure; one
-│                           #   proved prefix claim, one namespace across holders (ADR-0059, #511, ADR-0080)
+│                           #   proved prefix claim, one namespace across holders (ADR-0059, #511, ADR-0081)
 │   └── sets.rs             #   the egress-set graph: names, references, cycles, budgeted closures
 ├── dns_name.rs             # shared ASCII DNS label byte kernel (credential + egress)
 ├── network.rs              # published ports, proxy notice, launch Plan, LivePolicyPlan (ADR-0066)
@@ -366,7 +366,7 @@ can ask for a mount: a config file's top-level `mounts` selects
 [mounts for every launch](docs/adr/0046-verified-user-config-mounts.md), its
 `[mount_sets]` table names reusable lists that any selecting entry may name
 ([ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md),
-[ADR-0080](docs/adr/0080-sets-are-inert-declarations-in-every-tier.md)),
+[ADR-0081](docs/adr/0081-sets-are-inert-declarations-in-every-tier.md)),
 and a linked worktree at the launch directory contributes its Git metadata
 directly ([ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md)).
 `mount_selection::select` is the only place that decides *which sources* one

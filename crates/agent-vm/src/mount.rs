@@ -717,7 +717,7 @@ verus! {
 /// is a relative path and must stay "must be absolute" (ADR-0046 pins that), and
 /// argv has no project root to expand `./` against. A config file gets
 /// `HomeAndProject`, because a `mounts` entry may name `~/` (ADR-0046) and, since
-/// #738, a project-relative path (ADR-0080). `Home` is the same grammar without
+/// #738, a project-relative path (ADR-0081). `Home` is the same grammar without
 /// the project root: a `~/`-only caller with no captured checkout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
 pub enum ConfigExpansion { Disabled, Home, HomeAndProject }

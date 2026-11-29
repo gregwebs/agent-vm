@@ -74,7 +74,7 @@ preparation work belongs to the follow-up issue.
 ## Context
 
 > **Superseded in 0.8.7 by
-> [ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738).** The
+> [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738).** The
 > Context below is the 0.7.13 design and is kept as that record. Four of its rules
 > no longer hold: sets belong to no one tier (the user config, the project config
 > and every sourced file may declare them, and only the compiled-in catalog still
@@ -133,7 +133,7 @@ refused by the same sentence. Egress sets copy this rule from mount sets rather
 than inventing a second one.
 
 _Amended in 0.8.7 by
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md) (#738)._ The
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738)._ The
 reserved set of top-level field names is now the whole schema — eleven names,
 including `sources`, `default_tools`, `use_tools`, `use_mounts` and
 `use_egress` — not the six this ADR could name in 0.7.13. The rule and its
@@ -188,7 +188,7 @@ Project tool closures contain no mount declarations.
 One supported selection pattern: the top-level defaults list and a `set:`
 reference. A full user `[[tools]]` list is the other, and the two compose. (This
 file shipped the bare spellings in 0.7.13; since 0.8.7 a bare word is refused —
-[ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md).)
+[ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md).)
 
 ```toml
 # Before any table: optional defaults, including for project tools and shell.
@@ -244,7 +244,7 @@ tools or nested sets is deduplicated by the shared claim.
 > The config values and the `--mount` argv in this section are the 0.7.13 form,
 > where a bare set name was a reference. Since 0.8.7 a bare word is refused, so
 > the same rows are written `mounts = ["set:all-set"]` and `--mount set:all-set`
-> ([ADR-0080](0080-sets-are-inert-declarations-in-every-tier.md)). The rows are
+> ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)). The rows are
 > left exactly as run.
 
 The four named-set rows (CM-S1–S4) and the ten #394 rows (CM-N1…N5 with their
