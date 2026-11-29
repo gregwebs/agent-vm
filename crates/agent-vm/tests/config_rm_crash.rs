@@ -462,6 +462,10 @@ fn a_replacement_config_over_a_live_marker_is_refused_by_every_reader() {
             "{stage}: the read must fail closed and say how to finish it: {stderr}"
         );
         assert!(
+            stderr.contains("deletes this project's config file"),
+            "{stage}: the read must say the retry deletes the config it just asked for: {stderr}"
+        );
+        assert!(
             !stdout.contains("pin=approved"),
             "{stage}: a revoked approval was still reported: {stdout}"
         );

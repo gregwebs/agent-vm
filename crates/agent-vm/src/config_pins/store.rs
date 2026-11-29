@@ -149,7 +149,7 @@ impl Problem {
                 Damage::CorruptLockHeader.clause()
             ),
             Self::Damaged(Damage::InterruptedRotation) => format!(
-                "the source pin store could not be used ({}); an interrupted `agent-vm config rm` staged its removal and did not finish it, so no approval can be recorded or read across it — run `agent-vm config rm` in this project to finish the removal",
+                "the source pin store could not be used ({}); an interrupted `agent-vm config rm` staged its removal and did not finish it, so no approval can be recorded or read across it — run `agent-vm config rm` in this project to finish the removal; that command also deletes this project's config file, so copy it elsewhere first if you want to keep it",
                 Damage::InterruptedRotation.clause()
             ),
             Self::Damaged(damage) => format!(
@@ -409,7 +409,7 @@ impl WriteError {
                 "this project's source approvals were reset while you were reviewing; nothing was approved — rerun to review again".to_owned()
             }
             Self::InterruptedRotation => {
-                "a source pin removal or reset was staged and did not finish; nothing was approved — run `agent-vm config rm` in this project to finish it".to_owned()
+                "a source pin removal or reset was staged and did not finish; nothing was approved — run `agent-vm config rm` in this project to finish it; that command also deletes this project's config file, so copy it elsewhere first if you want to keep it".to_owned()
             }
             Self::EpochExhausted => {
                 "the source pin store reset_epoch reached u64::MAX and cannot be incremented; nothing was approved — quiesce every agent-vm process for this project, then restore the store's pins.json and its snapshots from a backup; keep `pins.lock`".to_owned()

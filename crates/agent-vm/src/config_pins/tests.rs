@@ -2112,6 +2112,28 @@ fn recovery_advice_keeps_the_lock_and_names_no_missing_command() {
     );
 }
 
+/// #739 F1: the advice names exactly one command, so it must also state that
+/// command's cost. A retried `config rm` deletes whatever `config.toml` is there
+/// — including one an operator wrote back to keep a config — so the sentence must
+/// not read as a free completion.
+#[test]
+fn recovery_advice_says_finishing_the_removal_deletes_the_config() {
+    for line in [
+        Problem::Damaged(Damage::InterruptedRotation).line(),
+        WriteError::InterruptedRotation.line(),
+    ] {
+        assert!(line.contains("agent-vm config rm"), "{line}");
+        assert!(
+            line.contains("deletes this project's config file"),
+            "the advice must say the retry deletes the config: {line}"
+        );
+        assert!(
+            line.contains("copy it elsewhere first"),
+            "the advice must say how to keep the config: {line}"
+        );
+    }
+}
+
 // ---- B6/B2: pending and snapshot bytes never reach a debug or error path ----
 //
 // The review deliberately prints exact configuration text and the store

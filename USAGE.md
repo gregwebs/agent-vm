@@ -3323,11 +3323,16 @@ names the old generation — and only then unlinks `config.toml`, then `pins.jso
 and the snapshots, finalizing a new generation under `pins.lock` while
 `config.lock` is still held. From the marker on, every approval in that store is
 unreadable and no review can record one: a review of the removed config that was
-already in flight is refused, and a plain load reports the store as an
-interrupted removal instead of a healthy one. A crash at any point therefore
-leaves no usable approval, and re-running `agent-vm config rm` finishes the
-removal. While the marker is live, `image set-default` refuses to publish a
-replacement config, naming this command.
+already in flight is refused. A read that opens the pin store reports it as an
+interrupted removal instead of a healthy one, and a read opens the pin store only
+when a source is pinned — so the marker is visible for as long as `config.toml`
+exists. With the config already unlinked, `config show` and `doctor` report the
+healthy configuration they see (no project config, the implicit home source,
+nothing pinned) and exit 0, because nothing makes them open the store. A crash at
+any point therefore leaves no usable approval, and re-running `agent-vm config rm`
+finishes the removal; that command deletes whatever `config.toml` is there, so
+copy the file elsewhere first if you want to keep it. While the marker is live,
+`image set-default` refuses to publish a replacement config, naming this command.
 
 Exit status: 0 for a printed report or a completed removal (including "nothing
 was removed"), 1 for a refusal or a failed reset, 2 for a usage error.

@@ -114,13 +114,18 @@ and approval remain separate authorities.
    While `config.lock` is still held, the pin store's half of the protocol runs in
    two steps. **Before** the unlink it stages the marker: a `rotating` record whose
    manifest still names the previous generation, written under `pins.lock`. That
-   state is `InterruptedRotation` to every reader, so from the marker on no approval
-   in the store can be read, compared or extended — including one a `config
-   approve` had already reviewed, and including one that a reader would have found
-   in the manifest bytes, which are still on disk. After the unlink it unlinks
-   `pins.json` through the verified store descriptor, finalizes a new generation,
-   and sweeps every snapshot. `pins.lock` keeps its inode and no directory is
-   removed.
+   state is `InterruptedRotation` to every reader that opens the pin store, so from
+   the marker on no approval in the store can be read, compared or extended —
+   including one a `config approve` had already reviewed, and including one that a
+   reader would have found in the manifest bytes, which are still on disk. A read
+   opens the pin store only when a source is pinned, so the marker is visible to
+   reads while `config.toml` exists; with the config already unlinked, `config
+   show` and `doctor` report a healthy configuration (no project config, nothing
+   pinned) and exit 0, and the retry still completes the marker it finds. `show`
+   does not open the store for its own sake: a damaged manifest must not block a
+   project that declares no pinned source. After the unlink it unlinks `pins.json`
+   through the verified store descriptor, finalizes a new generation, and sweeps
+   every snapshot. `pins.lock` keeps its inode and no directory is removed.
 
    Announcement precedes destruction because the reverse order is not a revocation:
    a marker written after the unlink leaves the crash window in which approvals are
@@ -156,9 +161,10 @@ and approval remain separate authorities.
   nothing was written; read it again and repeat`, `the project config store or its
   config.lock changed after it was read, so nothing was written`, or — when a
   removal marker is live — `a source pin removal is pending in this project, so
-  nothing was written; run `agent-vm config rm` to finish it`. Review the current
-  project config and repeat the command against the intended root `image`, or
-  finish the removal; the refused save changed nothing.
+  nothing was written; run `agent-vm config rm` to finish it, which also deletes
+  this project's config file`. Review the current project config and repeat the
+  command against the intended root `image`, or finish the removal; the refused
+  save changed nothing.
 - A resulting file can be valid TOML yet fail the configuration loader for an
   unrelated schema, source, or approval problem. A successful narrow write does
   not claim that the catalog loads.

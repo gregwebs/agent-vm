@@ -894,7 +894,7 @@ impl ConfigConflict {
                 "the project config store or its config.lock changed after it was read, so nothing was written"
             }
             Self::RemovalPending => {
-                "a source pin removal is pending in this project, so nothing was written; run `agent-vm config rm` to finish it"
+                "a source pin removal is pending in this project, so nothing was written; run `agent-vm config rm` to finish it, which also deletes this project's config file"
             }
         }
     }
@@ -2785,6 +2785,12 @@ mod tests {
                 .reason()
                 .contains("agent-vm config rm"),
             "the refusal names the command that finishes the removal"
+        );
+        assert!(
+            ConfigConflict::RemovalPending
+                .reason()
+                .contains("deletes this project's config file"),
+            "the refusal states what finishing the removal costs: the config it just refused"
         );
     }
 
