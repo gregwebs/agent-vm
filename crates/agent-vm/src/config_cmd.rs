@@ -5,15 +5,23 @@
 //! catalog the ordinary entry path carried and re-reads only what its verb needs.
 //! It never calls `msb_install`, credential preflight or the runtime.
 //!
-//! This release ships `show` and `rm`. `diff`, `approve` and `edit` land in the
-//! two follow-up PRs of the same issue, which is why the enum names only what
-//! exists: a registered verb this binary cannot run would be a lie in `--help`.
+//! This release ships `show`, `rm`, `diff` and `approve`. `edit` lands in the
+//! follow-up PR of the same issue, which is why the enum names only what exists:
+//! a registered verb this binary cannot run would be a lie in `--help`.
 
 use anyhow::{Result, anyhow};
 use clap::{Args as ClapArgs, Subcommand};
 
+use crate::config_pins::ContentHash;
+use crate::config_sources::SourceAlias;
+
+mod approve;
+mod diff;
 mod rm;
 mod show;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(ClapArgs)]
 pub(crate) struct Args {
@@ -23,6 +31,34 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum ConfigCmd {
+    /// Show how each pinned source differs from its approved version.
+    ///
+    /// Writes the review transcript to stdout and names the changed sources in a
+    /// final stderr line. `SOURCE` is the `name` of a `[[sources]]` entry; with
+    /// none, every `trust = false` source is reviewed. Read-only: no store is
+    /// created, no lock is taken and nothing is approved.
+    ///
+    /// Exit status: 0 when every `trust = false` source matches its approved
+    /// version (nothing is printed), 1 when a diff was printed, and 2 for a
+    /// read, size or output failure — the same contract as `diff(1)`.
+    Diff {
+        #[arg(value_name = "SOURCE", value_parser = parse_alias)]
+        sources: Vec<SourceAlias>,
+    },
+    /// Approve the current content of this project's pinned sources.
+    ///
+    /// With no `--expect`, shows each changed source and asks on this project's
+    /// interactive terminal; exactly the sources shown are approved. Without a
+    /// terminal the command refuses and writes nothing.
+    ///
+    /// `--expect SOURCE=sha256:HEX` is the non-interactive form: it approves only
+    /// when every declared `trust = false` source is named exactly once and the
+    /// digest on disk is the one given. Take the digests from `config diff`'s
+    /// `+++` lines. A missing, repeated or mismatched source refuses everything.
+    Approve {
+        #[arg(long, value_name = "SOURCE=sha256:HEX", value_parser = parse_expect)]
+        expect: Vec<Expectation>,
+    },
     /// Print this project's effective configuration.
     ///
     /// Shows the resolved `[[sources]]` with trust, allow and pin status, the
@@ -37,13 +73,42 @@ pub(crate) enum ConfigCmd {
     /// manifest and every stored snapshot). The project store directory and its
     /// lock files stay: they are permanent coordination inodes. Image approvals
     /// and `allowances.json` are untouched — they are not project configuration.
-    /// Not available in this release: `config edit`, `config diff` and
-    /// `config approve`.
     Rm,
+}
+
+/// One `--expect SOURCE=sha256:HEX` binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Expectation {
+    alias: SourceAlias,
+    digest: ContentHash,
+}
+
+fn parse_alias(raw: &str) -> Result<SourceAlias, String> {
+    SourceAlias::parse(raw).ok_or_else(|| {
+        format!(
+            "{raw:?} is not a source name: a name starts with a lowercase letter and is at most \
+             32 characters of lowercase ASCII letters, digits, `_` or `-`"
+        )
+    })
+}
+
+fn parse_expect(raw: &str) -> Result<Expectation, String> {
+    let (alias, digest) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("{raw:?} is not SOURCE=sha256:HEX; both halves are required"))?;
+    let alias = parse_alias(alias)?;
+    let digest = ContentHash::parse_prefixed(digest).ok_or_else(|| {
+        format!(
+            "{digest:?} is not a lowercase `sha256:` digest; take it from `agent-vm config diff`"
+        )
+    })?;
+    Ok(Expectation { alias, digest })
 }
 
 pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
     match args.cmd {
+        ConfigCmd::Diff { sources } => diff::run(project, sources),
+        ConfigCmd::Approve { expect } => approve::run(project, expect),
         ConfigCmd::Show => show::run(project),
         ConfigCmd::Rm => rm::run(project),
     }
@@ -62,4 +127,30 @@ fn paths(
         .map_err(|error| anyhow!("config {verb}: {error:#}"))?;
     crate::config::ConfigPaths::discover(project)
         .map_err(|error| anyhow!("config {verb}: {error:#}"))
+}
+
+/// Refuse coherently while a `config rm` marker is live.
+///
+/// A marker makes the pin store `InterruptedRotation` to every reader, but a
+/// config that was already unlinked leaves `inspect_pinned_sources` with nothing
+/// to inspect and nothing to open. Both `diff` and `approve` call this first, so
+/// they say "finish the removal" rather than "nothing is pinned" or "nothing to
+/// approve" over a half-removed store. Other damage is deliberately not fatal
+/// here: a project that declares no pinned source must still work (#739 finding
+/// 6), and `inspect_pinned_sources` reports the rest when a source needs it.
+fn refuse_live_removal(tier: &crate::project_config::ProjectTierPaths, verb: &str) -> Result<()> {
+    use crate::config_pins::PINS_FILE;
+    use crate::config_pins::store::{Damage, PinStore, Problem};
+
+    let pins = PinStore::new(tier.clone());
+    match pins.observe() {
+        Err(Problem::Damaged(Damage::InterruptedRotation)) => Err(anyhow!(
+            "config {verb}: {}: an interrupted `agent-vm config rm` staged its source pin removal \
+             and did not finish it, so no approval can be recorded or read across it — run \
+             `agent-vm config rm` in this project to finish the removal; that command also \
+             deletes this project's config file, so copy it elsewhere first if you want to keep it",
+            crate::one_line::quoted_path(&pins.store_dir().join(PINS_FILE)),
+        )),
+        _ => Ok(()),
+    }
 }

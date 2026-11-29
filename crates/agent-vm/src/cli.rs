@@ -252,7 +252,7 @@ pub(crate) enum Cmd {
     /// Show what the project's sandboxes refused, live and after they ended.
     Access(crate::access_cmd::Args),
 
-    /// Inspect or remove this project's configuration.
+    /// Inspect, review, approve or remove this project's configuration.
     Config(crate::config_cmd::Args),
 
     /// Internal: invoked by msb's interceptor hook for matched OAuth
@@ -5829,13 +5829,30 @@ mod tests {
     #[test]
     fn config_dispatches_on_a_broken_and_a_pending_catalog() {
         let _env = clear_launch_env();
-        for error in [pending_config_error(), anyhow!("config: broken")] {
-            match parse_from(argv_of(&["agent-vm", "config", "show"]), Err(error)).unwrap() {
-                Dispatch::Builtin {
-                    cmd: Cmd::Config(_),
-                    ..
-                } => {}
-                _ => panic!("`config show` must dispatch on a broken catalog"),
+        for pending in [true, false] {
+            for argv in [
+                vec!["agent-vm", "config", "show"],
+                vec!["agent-vm", "config", "diff"],
+                vec![
+                    "agent-vm",
+                    "config",
+                    "approve",
+                    "--expect",
+                    "repo=sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ],
+            ] {
+                let error = if pending {
+                    pending_config_error()
+                } else {
+                    anyhow!("config: broken")
+                };
+                match parse_from(argv_of(&argv), Err(error)).unwrap() {
+                    Dispatch::Builtin {
+                        cmd: Cmd::Config(_),
+                        ..
+                    } => {}
+                    _ => panic!("{argv:?} must dispatch on a broken catalog"),
+                }
             }
         }
         let usage = usage_error(parse_from(
@@ -5930,6 +5947,7 @@ mod tests {
             vec!["agent-vm", "config"],
             vec!["agent-vm", "config", "show"],
             vec!["agent-vm", "config", "rm"],
+            vec!["agent-vm", "config", "diff"],
             vec![
                 "agent-vm",
                 "config",

@@ -125,6 +125,54 @@ impl fmt::Display for ContentHash {
     }
 }
 
+/// The exact project config a review read: its descriptor identity and the
+/// digest of the bytes that were decoded.
+///
+/// A review is answered against one file, and the commit must not record an
+/// approval under a different one (#739 finding 1). `PinStore::update` takes
+/// this revision and re-reads the file under `pins.lock`, so a replacement
+/// between the answer and the commit refuses the whole batch instead of
+/// publishing approvals for bytes nobody reviewed. A path alone cannot do that:
+/// the writer replaces the file by rename, and a recreated path is a different
+/// revision even when it holds the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectRevision {
+    identity: crate::host_paths::FileIdentity,
+    digest: ContentHash,
+}
+
+impl ProjectRevision {
+    pub(crate) fn of(identity: crate::host_paths::FileIdentity, bytes: &[u8]) -> Self {
+        Self {
+            identity,
+            digest: ContentHash::of(bytes),
+        }
+    }
+
+    /// Re-read `path` the way the loader does and compare it with the reviewed
+    /// revision. Absent, symlinked, replaced or rewritten bytes all refuse: the
+    /// reviewed file is not the one a commit would approve under.
+    pub(crate) fn verify(&self, path: &Path) -> Result<(), store::WriteError> {
+        // Any failure to re-read the reviewed file — absent, symlinked,
+        // unreadable, or different bytes — is the same refusal: this commit
+        // cannot prove it is approving under the revision the operator read.
+        let Ok(Some(opened)) = crate::host_paths::open_regular_no_follow_checkpointed(path, || {})
+        else {
+            return Err(store::WriteError::ConfigReplaced);
+        };
+        if opened.identity() != self.identity {
+            return Err(store::WriteError::ConfigReplaced);
+        }
+        let Ok(bytes) = opened.read_bounded(crate::config::MAX_CONFIG_FILE_BYTES) else {
+            return Err(store::WriteError::ConfigReplaced);
+        };
+        if ContentHash::of(&bytes) != self.digest {
+            return Err(store::WriteError::ConfigReplaced);
+        }
+        Ok(())
+    }
+}
+
 /// 128 bits minted from the OS CSPRNG: the unforgeable half of a generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct StoreId([u8; 16]);
@@ -812,10 +860,18 @@ pub(crate) struct PinInspection {
     entries: Vec<InspectedSource>,
     pending: Vec<PendingSource>,
     all_declared_keys: BTreeSet<PinKey>,
+    /// Every declared `trust = false` alias and key, in file order, whether or
+    /// not this inspection selected it. `--expect` needs the whole set to
+    /// verify equality rather than a conjunction over the flags it was given
+    /// (#739 finding 5).
+    declared: Vec<(SourceAlias, PinKey)>,
+    /// The project config this inspection read, so a commit can fence on it.
+    revision: Option<ProjectRevision>,
 }
 
 #[allow(dead_code)] // #739's `config diff|approve` reads this
 impl PinInspection {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         project_config: PathBuf,
         store_dir: PathBuf,
@@ -823,6 +879,8 @@ impl PinInspection {
         entries: Vec<InspectedSource>,
         pending: Vec<PendingSource>,
         all_declared_keys: BTreeSet<PinKey>,
+        declared: Vec<(SourceAlias, PinKey)>,
+        revision: Option<ProjectRevision>,
     ) -> Self {
         Self {
             project_config,
@@ -831,6 +889,8 @@ impl PinInspection {
             entries,
             pending,
             all_declared_keys,
+            declared,
+            revision,
         }
     }
 
@@ -843,7 +903,28 @@ impl PinInspection {
             entries: Vec::new(),
             pending: Vec::new(),
             all_declared_keys: BTreeSet::new(),
+            declared: Vec::new(),
+            revision: None,
         }
+    }
+
+    /// The view the one review/commit path takes, with the revision this read
+    /// measured.
+    pub(crate) fn batch(&self) -> ReviewBatch<'_> {
+        ReviewBatch {
+            project_config: &self.project_config,
+            observed: self.observed,
+            revision: self.revision,
+            entries: &self.entries,
+            pending: &self.pending,
+            all_declared_keys: &self.all_declared_keys,
+        }
+    }
+
+    /// Every declared `trust = false` alias, in file order. `--expect` verifies
+    /// set equality against exactly this list.
+    pub(crate) fn declared(&self) -> &[(SourceAlias, PinKey)] {
+        &self.declared
     }
 
     pub(crate) fn project_config(&self) -> &Path {
@@ -868,6 +949,14 @@ impl PinInspection {
             .iter()
             .map(|entry| (&entry.alias, &entry.hash))
             .collect()
+    }
+
+    /// The digest this inspection read for `alias`, if it inspected it.
+    pub(crate) fn digest_of(&self, alias: &SourceAlias) -> Option<&ContentHash> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.alias == alias)
+            .map(|entry| &entry.hash)
     }
 
     pub(crate) fn entries(&self) -> &[InspectedSource] {
@@ -903,6 +992,8 @@ pub(crate) struct UnapprovedSources {
     /// The aliases of the sources `pending` holds, so the launch preflight can
     /// tell a verb the approval can make dispatchable from one it cannot.
     pending_aliases: BTreeSet<crate::config_sources::SourceAlias>,
+    /// The project config the load read, so a commit can fence on it.
+    revision: Option<ProjectRevision>,
 }
 
 #[allow(dead_code)] // `pins_cmd` reads these
@@ -915,6 +1006,7 @@ impl UnapprovedSources {
         entries: Vec<InspectedSource>,
         pending: Vec<PendingSource>,
         all_declared_keys: BTreeSet<PinKey>,
+        revision: Option<ProjectRevision>,
     ) -> Self {
         Self {
             project_config,
@@ -924,6 +1016,7 @@ impl UnapprovedSources {
             pending_aliases: pending.iter().map(|source| source.alias.clone()).collect(),
             pending,
             all_declared_keys,
+            revision,
         }
     }
 
@@ -960,6 +1053,32 @@ impl UnapprovedSources {
     pub(crate) fn verb_candidates(&self) -> crate::cli::VerbCandidates<'_> {
         crate::cli::VerbCandidates::Pending(&self.pending_aliases)
     }
+
+    /// The same view `config approve` and `config edit` take, so there is one
+    /// review and one commit rather than a second path for each command.
+    pub(crate) fn batch(&self) -> ReviewBatch<'_> {
+        ReviewBatch {
+            project_config: &self.project_config,
+            observed: self.observed,
+            revision: self.revision,
+            entries: &self.entries,
+            pending: &self.pending,
+            all_declared_keys: &self.all_declared_keys,
+        }
+    }
+}
+
+/// What one review shows and one commit records, borrowed from a load's refusal
+/// or an inspection. Every command that approves goes through this view and
+/// [`crate::pins_cmd::review_and_commit`], so no verb can grow a second commit
+/// path or forget to protect a declared key.
+pub(crate) struct ReviewBatch<'a> {
+    pub(crate) project_config: &'a Path,
+    pub(crate) observed: Option<ObservedStore>,
+    pub(crate) revision: Option<ProjectRevision>,
+    pub(crate) entries: &'a [InspectedSource],
+    pub(crate) pending: &'a [PendingSource],
+    pub(crate) all_declared_keys: &'a BTreeSet<PinKey>,
 }
 
 impl fmt::Display for UnapprovedSources {
@@ -997,22 +1116,19 @@ impl fmt::Display for UnapprovedSources {
             )?;
         }
         // The alternate path is an eligible *launch*: `doctor`, help and the
-        // built-ins print this refusal too, and none of them can prompt. The two
-        // batch command names are R8's, and they are named as a later release's
-        // because they do not ship in this one.
+        // built-ins print this refusal too, and none of them can prompt. The
+        // batch commands are the non-interactive workflow this release ships.
         if count == 1 {
             formatter.write_str(
                 "review the change with `agent-vm config diff` and approve it with \
-                 `agent-vm config approve` (a later release's workflow, not this version's); this \
-                 version approves only from an eligible launch — a tool verb, `run` or `--`, never \
-                 `doctor`, help or a built-in — run in this project's interactive terminal",
+                 `agent-vm config approve`, or run an eligible launch — a tool verb, `run` or `--` — \
+                 in this project's interactive terminal",
             )
         } else {
             formatter.write_str(
                 "review the changes with `agent-vm config diff` and approve them with \
-                 `agent-vm config approve` (a later release's workflow, not this version's); this \
-                 version approves only from an eligible launch — a tool verb, `run` or `--`, never \
-                 `doctor`, help or a built-in — run in this project's interactive terminal",
+                 `agent-vm config approve`, or run an eligible launch — a tool verb, `run` or `--` — \
+                 in this project's interactive terminal",
             )
         }
     }

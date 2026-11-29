@@ -256,7 +256,7 @@ fn a_typed_yes_approves_after_showing_the_review() {
     let state = empty_state();
     let mut terminal = Fake::answering(Answer::Approve);
     let (outcome, transcript) = run_with(&state, &mut terminal);
-    assert_eq!(outcome.unwrap(), Outcome::Approved);
+    assert!(matches!(outcome.unwrap(), Outcome::Approved(_)));
     assert!(transcript.starts_with(b"==> source /w/app/conf/agent-vm.toml: never approved\n"));
     assert!(
         transcript.windows(4).any(|window| window == &b"+a ="[..]),
@@ -311,8 +311,10 @@ fn an_oversized_review_never_asks_and_names_the_cap_and_the_advice() {
         )),
         "the cap is named: {refusal}"
     );
-    assert!(refusal.contains("`agent-vm config diff`"), "{refusal}");
-    assert!(refusal.contains("`agent-vm config approve`"), "{refusal}");
+    assert!(
+        refusal.contains("`agent-vm config approve --expect SOURCE=sha256:"),
+        "the shipped non-interactive form and the exact digest are named: {refusal}"
+    );
     assert!(!refusal.contains("[y/N]"), "{refusal}");
     assert!(terminal.calls.is_empty(), "the terminal is not touched");
 }

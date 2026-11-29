@@ -67,7 +67,7 @@ use crate::config_pins::{
     Approval, ContentHash, Current, DecodeFailure, EncodeFailure, KeyState, LOCK_FILE,
     LOCK_HEADER_RECORD_BYTES, LiveGeneration, MAX_APPROVED_PER_SOURCE, MAX_LOCK_HEADER_BYTES,
     MAX_PIN_STORE_BYTES, MAX_PINNED_KEYS, MAX_SNAPSHOT_BYTES, PIN_TMP_PREFIX, PINS_FILE, PinKey,
-    StoreId, Unavailable, is_snapshot_name, snapshot_name,
+    ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
 };
 use crate::host_paths::{
     FileIdentity, FlockWait, HostFileFacts, OpenedLock, ReadBoundedError,
@@ -369,6 +369,8 @@ pub(crate) enum WriteError {
     EpochExhausted,
     /// A peer evicted an approval this batch assumed.
     BatchStale,
+    /// The project config this review read was replaced after it was shown.
+    ConfigReplaced,
     /// The next state exceeds a store cap.
     Full,
     /// A snapshot's name is occupied by something that is not a snapshot file.
@@ -416,6 +418,9 @@ impl WriteError {
             }
             Self::BatchStale => {
                 "an approval this review assumed was removed by another process; nothing was approved — rerun to review again".to_owned()
+            }
+            Self::ConfigReplaced => {
+                "this project's config was replaced while you were reviewing; nothing was approved — run `agent-vm config diff` again to review the config that is live now".to_owned()
             }
             Self::Full => format!(
                 "the source pin store is full (limit {MAX_PINNED_KEYS} keys or {MAX_APPROVED_PER_SOURCE} approvals per key); nothing was approved"
@@ -876,7 +881,39 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(expected, batch, now_ms, COMMIT_LOCK_WAIT, |_| {}, |_| {})
+        self.update_within(
+            expected,
+            batch,
+            None,
+            now_ms,
+            COMMIT_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
+    }
+
+    /// [`Self::update`] with the project config revision the review read.
+    ///
+    /// The revision is re-read **under `pins.lock`**, so a config replaced
+    /// between the answer and this commit refuses the batch instead of recording
+    /// approvals for a file nobody reviewed (#739 finding 1). The pin store's own
+    /// generation fence cannot see `config.toml`; this is the missing half.
+    pub(crate) fn update_fenced(
+        &self,
+        expected: &ObservedStore,
+        batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
+        now_ms: i64,
+    ) -> Result<CommitOutcome, WriteError> {
+        self.update_within(
+            expected,
+            batch,
+            revision,
+            now_ms,
+            COMMIT_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
     }
 
     /// [`Self::update`] for the launch path's best-effort active-baseline
@@ -890,7 +927,15 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(expected, batch, now_ms, RECORD_LOCK_WAIT, |_| {}, |_| {})
+        self.update_within(
+            expected,
+            batch,
+            None,
+            now_ms,
+            RECORD_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
     }
 
     /// [`Self::update`] with the pre-publish checkpoint a test interleaves
@@ -908,6 +953,7 @@ impl PinStore {
         self.update_within(
             expected,
             batch,
+            None,
             now_ms,
             COMMIT_LOCK_WAIT,
             before_publish,
@@ -918,10 +964,12 @@ impl PinStore {
     /// [`Self::update`] with a caller-chosen lock budget, the observation seams
     /// the tests use, or both. Production passes no-ops, so there is still one
     /// commit path.
+    #[allow(clippy::too_many_arguments)]
     fn update_within(
         &self,
         expected: &ObservedStore,
         batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
         now_ms: i64,
         lock_wait: std::time::Duration,
         before_publish: impl FnOnce(&Path),
@@ -961,7 +1009,6 @@ impl PinStore {
         if !observed_lock_matches(expected.state, Some(lock.identity)) {
             return Err(WriteError::IncarnationChanged);
         }
-
         let header = dir.read_lock_header()?;
         // A rotation staged but not committed must never accept a stale review.
         if let Some(LockHeader::Rotating {
@@ -1016,6 +1063,14 @@ impl PinStore {
                 live
             }
         };
+        // The review read one `config.toml`; this commit may only record
+        // approvals under that same revision (#739 finding 1). Verified while
+        // `pins.lock` is held and **after** the removal marker and generation
+        // fences classified the store, so an interrupted `rm` keeps its own,
+        // more specific refusal. Nothing has been written yet.
+        if let Some(revision) = revision {
+            revision.verify(&self.route.config)?;
+        }
         // First-use and post-move-aside writers must stage the target before
         // writing snapshots, so a crash cannot publish mismatched names. A
         // `Rotating` record left by a returned error is unwound here; only a

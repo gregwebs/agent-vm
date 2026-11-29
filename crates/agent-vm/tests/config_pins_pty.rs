@@ -6,8 +6,9 @@
 //! "the prompt appears": they are that the diff is rendered against the
 //! *recorded* active digest (not the newest file on disk), that a decline writes
 //! nothing at all, that a source which changes between the question and the
-//! reload refuses without asking twice, and that no other command — built-in,
-//! help, `config …`, `doctor`, or a redirected stream — can reach a question.
+//! reload refuses without asking twice, and that no command other than an
+//! eligible launch or `config approve` — built-in, help, `config diff`, `doctor`,
+//! or a redirected stream — can reach a question.
 //!
 //! The child is given a pty on all three descriptors, a scratch `$HOME` and
 //! `AGENT_VM_STATE_DIR`, the project under `CARGO_TARGET_TMPDIR`, and a fake
@@ -584,9 +585,10 @@ fn the_review_escapes_terminal_control_characters() {
     assert_eq!(status.code(), Some(1));
 }
 
-/// V37/B3: no command that is not an eligible launch may ask the question,
-/// whatever the terminal is — including `config …`, `doctor`, help, version and
-/// the built-ins. Every row also leaves the store exactly as it was.
+/// V37/B3: no command that is not an eligible launch or `config approve` may ask
+/// the question, whatever the terminal is — including `config diff`, `doctor`,
+/// help, version and the built-ins. Every row also leaves the store exactly as
+/// it was.
 #[test]
 fn no_other_command_can_prompt() {
     let h = Harness::new();
@@ -602,7 +604,6 @@ fn no_other_command_can_prompt() {
         (vec!["help", "doctor"], 0),
         (vec!["doctor"], 1),
         (vec!["config", "diff"], 1),
-        (vec!["config", "approve"], 1),
         (vec!["tools", "print"], 0),
         (vec!["image", "show"], 1),
         (vec!["-tV", "shell"], 0),

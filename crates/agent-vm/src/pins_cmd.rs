@@ -58,12 +58,14 @@ use anyhow::{Result, anyhow};
 
 use crate::cli::LaunchRoute;
 use crate::config::{self, ConfigPaths, ConfigReport};
-use crate::config_pins::prompt::{ApprovalTerminal, Outcome, StdTerminal};
+use crate::config_pins::prompt::{ApprovalTerminal, Outcome, Reviewed, StdTerminal};
 use crate::config_pins::store::{
     ApprovalCandidate, CommitBatch, CommitOutcome, DiffRequest, ObservedStore, PinStore,
     ReceiptKind, WriteError,
 };
-use crate::config_pins::{ContentHash, InspectedStatus, PinKey, UnapprovedSources, diff};
+use crate::config_pins::{
+    ContentHash, InspectedStatus, PinKey, ReviewBatch, UnapprovedSources, diff,
+};
 
 /// What one interactive review decided.
 ///
@@ -156,9 +158,8 @@ pub(crate) fn gate_with(
     };
 
     let store = PinStore::new(project.clone());
-    let decided = approve_interactively_with(&store, &unapproved, terminal, render, now_ms)?;
+    let decided = review_and_commit(&store, &unapproved.batch(), terminal, render, now_ms)?;
     let project_config = unapproved.project_config().to_path_buf();
-    let subject = crate::one_line::quoted_path(&project_config);
     match decided {
         // One reload, and only after the commit point: the bytes the launch will
         // use are read from disk rather than taken from the approval.
@@ -166,18 +167,36 @@ pub(crate) fn gate_with(
         // A source that changed again between the review and the reload is
         // refused by that reload itself; prompting again in the same invocation
         // would ask a second question for one launch.
-        Interactive::Declined => Err(anyhow!(
+        declined => Err(anyhow!(
+            "{}",
+            refusal_for(&project_config, &declined, unapproved.pending().len())
+                .expect("a non-approved outcome has a refusal")
+        )),
+    }
+}
+
+/// The one sentence a non-approved review reports, so `config approve` and the
+/// launch gate cannot drift apart.
+pub(crate) fn refusal_for(
+    project_config: &std::path::Path,
+    decided: &Interactive,
+    pending_count: usize,
+) -> Option<String> {
+    let subject = crate::one_line::quoted_path(project_config);
+    match decided {
+        Interactive::Approved | Interactive::NothingLeft => None,
+        Interactive::Declined => Some(format!(
             "config: {subject}: the pinned source {} not approved; nothing was recorded",
-            if unapproved.pending().len() == 1 {
+            if pending_count == 1 {
                 "change was"
             } else {
                 "changes were"
             },
         )),
-        Interactive::NoAnswer => Err(anyhow!(
+        Interactive::NoAnswer => Some(format!(
             "config: {subject}: no answer was read (end of input); nothing was approved"
         )),
-        Interactive::Truncated(too_large) => Err(anyhow!(
+        Interactive::Truncated(too_large) => Some(format!(
             "config: {subject}: the review of {} is too large to approve interactively ({}); nothing was approved",
             crate::one_line::quoted_path(too_large.key.as_path()),
             too_large.cap.clause(),
@@ -185,29 +204,31 @@ pub(crate) fn gate_with(
     }
 }
 
-/// Review the pending candidates and, on `y`, commit exactly them.
+/// Review `batch` on `terminal`, commit exactly what was shown, and report what
+/// happened. The one review/commit path for the launch gate, `config approve`
+/// and `config edit`.
 ///
 /// The store is a parameter so a test can drive the real transaction with a
-/// commit-time fault injected; production always passes a store for the load's
+/// commit-time fault injected; production always passes a store for the review's
 /// own project.
-fn approve_interactively_with(
+pub(crate) fn review_and_commit(
     store: &PinStore,
-    unapproved: &UnapprovedSources,
+    batch: &ReviewBatch<'_>,
     terminal: &mut dyn ApprovalTerminal,
     render: &mut dyn Write,
     now_ms: i64,
 ) -> Result<Interactive> {
-    let project_config = crate::one_line::quoted_path(unapproved.project_config());
-    let observed = unapproved
-        .observed()
+    let project_config = crate::one_line::quoted_path(batch.project_config);
+    let observed = batch
+        .observed
         .ok_or_else(|| anyhow!("internal: a pending pinned source without a store observation"))?;
     // The keys and the candidates, never the digests the inspection's reason
     // named: another launch can activate a different approved digest before this
     // read, and the review must describe the baseline the locked manifest
     // records. A first-use key has no baseline and reviews against empty; a
     // baseline whose snapshot is genuinely gone is reported as unavailable.
-    let requests: Vec<DiffRequest<'_>> = unapproved
-        .pending()
+    let requests: Vec<DiffRequest<'_>> = batch
+        .pending
         .iter()
         .map(|source| DiffRequest {
             key: source.key(),
@@ -218,58 +239,92 @@ fn approve_interactively_with(
         .read_for_diff(&observed, &requests)
         .map_err(|problem| anyhow!("config: {project_config}: {}", problem.line()))?;
 
-    let outcome = crate::config_pins::prompt::run(unapproved.pending(), &state, terminal, render)?;
+    let outcome = crate::config_pins::prompt::run(batch.pending, &state, terminal, render)?;
     match outcome {
         Outcome::NothingToReview => Ok(Interactive::NothingLeft),
         Outcome::TooLarge(too_large) => Ok(Interactive::Truncated(too_large)),
         Outcome::Declined => Ok(Interactive::Declined),
         Outcome::NoAnswer => Ok(Interactive::NoAnswer),
-        Outcome::Approved => {
-            // One transaction: every reviewed candidate, plus the
-            // already-approved-but-inactive keys this load used, protected by
-            // every declared key so the commit can never evict a live one.
-            let committed = store
-                .update(&observed, &commit_batch(unapproved), now_ms)
-                .map_err(|error| anyhow!("config: {project_config}: {}", error.line()))?;
-            print_commit(render, unapproved, &committed).map_err(|error| {
-                // The commit point has passed, so this can never be reported as
-                // "nothing was approved".
-                anyhow!(
-                    "config: {project_config}: the pinned source approvals were recorded, but \
-                     their receipts could not be printed ({error})"
-                )
-            })?;
+        Outcome::Approved(reviewed) => {
+            commit_reviewed(store, batch, &reviewed, render, now_ms)?;
             Ok(Interactive::Approved)
         }
     }
 }
 
-/// The one batch an interactive approval commits.
-fn commit_batch(unapproved: &UnapprovedSources) -> CommitBatch {
+/// Commit one answered review, without asking anything.
+///
+/// `--expect` decides its batch from the inspection alone and calls this; the
+/// interactive path calls it with the set the operator was shown. Both commit
+/// through the same [`CommitBatch`] and the same revision fence.
+pub(crate) fn commit_reviewed(
+    store: &PinStore,
+    batch: &ReviewBatch<'_>,
+    reviewed: &Reviewed,
+    render: &mut dyn Write,
+    now_ms: i64,
+) -> Result<()> {
+    let project_config = crate::one_line::quoted_path(batch.project_config);
+    let observed = batch
+        .observed
+        .ok_or_else(|| anyhow!("internal: a pending pinned source without a store observation"))?;
+    // One transaction: the reviewed candidates and nothing else, the witnesses
+    // this review saw as already approved, the already-approved-but-inactive
+    // keys this load used, and every declared key protected so the commit can
+    // never evict a live one.
+    let committed = store
+        .update_fenced(
+            &observed,
+            &commit_batch(batch, reviewed),
+            batch.revision.as_ref(),
+            now_ms,
+        )
+        .map_err(|error| anyhow!("config: {project_config}: {}", error.line()))?;
+    print_commit(render, batch.entries, &committed).map_err(|error| {
+        // The commit point has passed, so this can never be reported as
+        // "nothing was approved".
+        anyhow!(
+            "config: {project_config}: the pinned source approvals were recorded, but \
+             their receipts could not be printed ({error})"
+        )
+    })
+}
+
+/// The one batch one review commits.
+///
+/// `approve` is exactly `reviewed.approved`: a candidate that was not shown has
+/// no consent, even when the inspection's pending list still names it. An
+/// already-approved digest goes into `activate`, which
+/// [`CommitBatch`]'s own state machine re-verifies under the lock instead of
+/// recording it as a fresh approval (#739 findings 1 and 2).
+fn commit_batch(batch: &ReviewBatch<'_>, reviewed: &Reviewed) -> CommitBatch {
+    let mut approve = Vec::with_capacity(reviewed.approved.len());
+    for (key, hash) in &reviewed.approved {
+        let Some(source) = batch
+            .pending
+            .iter()
+            .find(|source| source.key() == key && source.hash == *hash)
+        else {
+            continue;
+        };
+        approve.push(ApprovalCandidate {
+            key: key.clone(),
+            hash: *hash,
+            bytes: source.candidate().to_vec(),
+            activate: true,
+        });
+    }
+    let mut activate: Vec<(PinKey, ContentHash)> = reviewed.witnesses.clone();
+    // An approved digest that is not the key's active one becomes active
+    // through this launch (R6): no fresh consent, but the baseline moves.
+    activate.extend(batch.entries.iter().filter_map(|entry| match entry.status {
+        InspectedStatus::Approved { active: false } => Some((entry.key.clone(), entry.hash)),
+        InspectedStatus::Approved { active: true } | InspectedStatus::Pending(_) => None,
+    }));
     CommitBatch {
-        approve: unapproved
-            .pending()
-            .iter()
-            .map(|source| ApprovalCandidate {
-                key: source.key().clone(),
-                hash: source.hash,
-                bytes: source.candidate().to_vec(),
-                activate: true,
-            })
-            .collect(),
-        // An approved digest that is not the key's active one becomes active
-        // through this launch (R6): no fresh consent, but the baseline moves.
-        activate: unapproved
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.status {
-                InspectedStatus::Approved { active: false } => {
-                    Some((entry.key.clone(), entry.hash))
-                }
-                InspectedStatus::Approved { active: true } | InspectedStatus::Pending(_) => None,
-            })
-            .collect(),
-        retained_keys: unapproved.all_declared_keys().iter().cloned().collect(),
+        approve,
+        activate,
+        retained_keys: batch.all_declared_keys.iter().cloned().collect(),
     }
 }
 
@@ -279,7 +334,7 @@ fn commit_batch(unapproved: &UnapprovedSources) -> CommitBatch {
 /// written; the caller reports a failed write as "recorded, but not printed".
 fn print_commit(
     render: &mut dyn Write,
-    unapproved: &UnapprovedSources,
+    entries: &[crate::config_pins::InspectedSource],
     committed: &CommitOutcome,
 ) -> std::io::Result<()> {
     let mut transcript = String::new();
@@ -289,11 +344,7 @@ fn print_commit(
             ReceiptKind::AlreadyApproved => "already approved",
         };
         let path = diff::escape_review_line(receipt.key.as_str().as_bytes());
-        match unapproved
-            .entries()
-            .iter()
-            .find(|entry| entry.key == receipt.key)
-        {
+        match entries.iter().find(|entry| entry.key == receipt.key) {
             Some(entry) => transcript.push_str(&format!(
                 "==> {action} {} {path} {}\n",
                 entry.alias, receipt.hash
@@ -409,7 +460,7 @@ pub(crate) fn record_active_warning(error: &anyhow::Error, updates: &ActiveUpdat
 
 /// Epoch milliseconds, the store's only clock. A pre-epoch clock reads as `0`,
 /// which orders every approval before any later one.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)

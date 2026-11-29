@@ -155,10 +155,8 @@ fn refusal_text(project_config: &Path, source: &Path, current: &str) -> String {
         "config: {}: 1 pinned source is not approved for this project:\n\
          \x20 sources[0] repo {}: never approved (current sha256:{current})\n\
          review the change with `agent-vm config diff` and approve it with \
-         `agent-vm config approve` (a later release's workflow, not this version's); \
-         this version approves only from an eligible launch — a tool verb, `run` or \
-         `--`, never `doctor`, help or a built-in — run in this project's interactive \
-         terminal\n",
+         `agent-vm config approve`, or run an eligible launch — a tool verb, `run` \
+         or `--` — in this project's interactive terminal\n",
         quoted_path(project_config),
         quoted_path(source)
     )

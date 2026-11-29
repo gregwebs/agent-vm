@@ -628,3 +628,77 @@ fn a_project_with_nothing_is_not_marked() {
     );
     assert!(!h.state_dir.exists(), "rm created its state directory");
 }
+
+/// #739 finding 1/B: neither `config approve` nor `config diff` may read or
+/// write across a live removal marker.
+///
+/// `config rm` is paused after its marker is written and before the config is
+/// unlinked, so the config still exists and a naive `approve` would see an
+/// ordinary project. Both commands must refuse, name the unfinished removal,
+/// and leave the marker, manifest and snapshot bytes exactly as the paused
+/// removal left them.
+#[test]
+fn diff_and_approve_refuse_across_a_live_removal_marker() {
+    let h = Harness::new();
+    let (digest, _body) = approved_fixture(&h);
+    let mut gate = ConfigGate::new(&h.state_root);
+    let mut child = h.spawn_rm(&gate);
+    let (stage, checkpoint) = gate.expect(CHILD_BOUND);
+    assert_eq!(stage, "marked");
+    let before = StoreBytes::read(&h, &digest);
+    assert!(before.header_is_marker(), "the removal is announced");
+
+    let diff = h.run(&["config", "diff"]);
+    let stderr = stderr_of(&diff);
+    assert_eq!(diff.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("interrupted `agent-vm config rm`"),
+        "diff names the unfinished removal: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing to review") && !stderr.contains("differ from"),
+        "diff must not report an ordinary project: {stderr}"
+    );
+
+    let approve = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{digest}"),
+    ]);
+    let stderr = stderr_of(&approve);
+    assert_eq!(approve.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("interrupted `agent-vm config rm`"),
+        "approve names the unfinished removal: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was approved by this command")
+            && !stderr.contains("==> approved"),
+        "approve must not commit across the removal: {stderr}"
+    );
+
+    let after = StoreBytes::read(&h, &digest);
+    assert!(after.header_is_marker(), "both refusals wrote nothing");
+    assert_eq!(
+        after.manifest, before.manifest,
+        "the manifest bytes survived"
+    );
+    assert_eq!(
+        after.snapshot, before.snapshot,
+        "the snapshot bytes survived"
+    );
+    assert_eq!(
+        after.config, before.config,
+        "the config the removal announced is untouched"
+    );
+
+    checkpoint.reply("continue");
+    // The removal still passes through its later stages; answer each one so it
+    // finishes instead of blocking on a gate this test is no longer watching.
+    while let Some((_, checkpoint)) = gate.try_next(Duration::from_millis(500)) {
+        checkpoint.reply("continue");
+    }
+    let status = child.wait().expect("reap `config rm`");
+    assert!(status.success(), "the paused removal finishes");
+}

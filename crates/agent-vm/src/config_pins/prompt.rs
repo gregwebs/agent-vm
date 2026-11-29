@@ -51,6 +51,21 @@ pub(crate) enum Answer {
     NoAnswer,
 }
 
+/// The exact set one answered review covers.
+///
+/// The commit may insert **only** `approved`: those are the candidates the
+/// operator was shown. A candidate another writer approved between the
+/// inspection and the locked diff read is not shown (there is nothing to ask),
+/// so it is a `witnesses` entry instead: not approvable by this answer, but a
+/// digest whose survival the commit verifies under the write lock. A peer that
+/// evicts a witness between the answer and the commit refuses the whole batch
+/// (#739 finding 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reviewed {
+    pub(crate) approved: Vec<(super::PinKey, super::ContentHash)>,
+    pub(crate) witnesses: Vec<(super::PinKey, super::ContentHash)>,
+}
+
 /// The outcome of one interactive review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -60,7 +75,8 @@ pub(crate) enum Outcome {
     /// At least one diff crossed an interactive cap. No diff was printed, the
     /// question was never asked, and nothing was approved.
     TooLarge(TooLarge),
-    Approved,
+    /// The operator approved exactly this set.
+    Approved(Reviewed),
     Declined,
     NoAnswer,
 }
@@ -92,18 +108,7 @@ pub(crate) fn run(
     terminal: &mut dyn ApprovalTerminal,
     render: &mut dyn Write,
 ) -> io::Result<Outcome> {
-    let reviews: Vec<PendingReview<'_>> = pending
-        .iter()
-        .map(|source| PendingReview::of(source, state))
-        .filter(|review| {
-            // Approved while we were inspecting: the question is already
-            // answered, so asking it again would be a second prompt for one
-            // change.
-            !state
-                .current
-                .is_approved(review.key, &review.candidate_hash)
-        })
-        .collect();
+    let (reviews, witnesses) = reviews(pending, state);
     if reviews.is_empty() {
         return Ok(Outcome::NothingToReview);
     }
@@ -130,30 +135,65 @@ pub(crate) fn run(
     terminal.verify_foreground()?;
     terminal.discard_pending_input()?;
     Ok(match terminal.read_answer()? {
-        Answer::Approve => Outcome::Approved,
+        Answer::Approve => Outcome::Approved(Reviewed {
+            approved: reviews
+                .iter()
+                .map(|review| (review.key.clone(), review.candidate_hash))
+                .collect(),
+            witnesses,
+        }),
         Answer::Decline => Outcome::Declined,
         Answer::NoAnswer => Outcome::NoAnswer,
     })
 }
 
+/// Split the pending candidates into the ones a review shows and the ones the
+/// locked read already approved.
+///
+/// A candidate approved between the inspection and this read is the same change
+/// answered by another writer, so asking again would be a second prompt. It is
+/// kept as a witness: the commit re-verifies that approval under its lock, and a
+/// peer that evicts it refuses the batch rather than silently inserting the
+/// candidate the operator was never shown.
+pub(crate) fn reviews<'a>(
+    pending: &'a [PendingSource],
+    state: &'a DiffState,
+) -> (
+    Vec<PendingReview<'a>>,
+    Vec<(super::PinKey, super::ContentHash)>,
+) {
+    let mut shown = Vec::new();
+    let mut witnesses = Vec::new();
+    for source in pending {
+        let review = PendingReview::of(source, state);
+        if state
+            .current
+            .is_approved(review.key, &review.candidate_hash)
+        {
+            witnesses.push((review.key.clone(), review.candidate_hash));
+        } else {
+            shown.push(review);
+        }
+    }
+    (shown, witnesses)
+}
+
 /// The refusal an oversized review prints instead of itself.
 ///
 /// It names the source key and the exact candidate digest, so a reviewer knows
-/// which pending version could not be shown, and its advice is only what this
-/// release can do: make the review fit and run an eligible launch again. The
-/// non-interactive `agent-vm config diff`/`agent-vm config approve` workflow is
-/// named as a later release's, because it does not ship in this one.
+/// which pending version could not be shown. The advice is the non-interactive
+/// workflow this release ships: review the file another way, then bind the
+/// approval to the digest `config diff` printed.
 fn refusal(too_large: &TooLarge) -> String {
     format!(
         concat!(
             "==> this review is too large to approve interactively: {} for \"{}\" (current {}), so no part of it was shown.\n",
-            "Nothing was approved. Reduce the source so its whole review fits, then run an eligible launch\n",
-            "again (a tool verb, `run` or `--`) from this project's interactive terminal to review and\n",
-            "approve it. `agent-vm config diff` and `agent-vm config approve` will offer a non-interactive\n",
-            "review in a later release; they are not available in this one.\n"
+            "Nothing was approved. Review it with `agent-vm config diff` if it fits there, or\n",
+            "another way, then approve it with `agent-vm config approve --expect SOURCE={}`.\n"
         ),
         too_large.cap.clause(),
         escape_review_line(too_large.key.as_str().as_bytes()),
+        too_large.candidate,
         too_large.candidate
     )
 }

@@ -4689,6 +4689,94 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #739 finding 1: only the candidates the prompt returned may be
+            // inserted. A mutant that falls back to the inspection's pending list
+            // records and receipts a source the operator was never shown.
+            name: r#"config-approve-unreviewed-candidate-recorded"#,
+            path: r#"crates/agent-vm/src/pins_cmd.rs"#,
+            old: r#"        approve.push(ApprovalCandidate {
+            key: key.clone(),
+            hash: *hash,
+            bytes: source.candidate().to_vec(),
+            activate: true,
+        });
+    }"#,
+            new: r#"        approve.push(ApprovalCandidate {
+            key: key.clone(),
+            hash: *hash,
+            bytes: source.candidate().to_vec(),
+            activate: true,
+        });
+    }
+    for pending in batch.pending {
+        if !approve
+            .iter()
+            .any(|candidate| candidate.key == pending.key && candidate.hash == pending.hash)
+        {
+            approve.push(ApprovalCandidate {
+                key: pending.key().clone(),
+                hash: pending.hash,
+                bytes: pending.candidate().to_vec(),
+                activate: true,
+            });
+        }
+    }"#,
+            run: Run::AgentBin(r#"config_cmd::tests::the_commit_records_only_the_reviewed_set"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 finding 1: a candidate the prompt filtered as peer-approved is
+            // a witness the commit re-verifies. A mutant that drops the witnesses
+            // silently commits over an eviction the answer never covered.
+            name: r#"config-approve-witness-fence-skipped"#,
+            path: r#"crates/agent-vm/src/pins_cmd.rs"#,
+            old: r#"    let mut activate: Vec<(PinKey, ContentHash)> = reviewed.witnesses.clone();"#,
+            new: r#"    let mut activate: Vec<(PinKey, ContentHash)> = Vec::new();"#,
+            run: Run::AgentBin(
+                r#"config_cmd::tests::a_filtered_candidate_evicted_before_the_commit_refuses_and_writes_nothing"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 finding 1: the commit re-reads the project config revision it
+            // reviewed under `pins.lock`. A mutant that skips it records approvals
+            // for a config the operator never saw.
+            name: r#"config-approve-revision-fence-skipped"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"        if let Some(revision) = revision {
+            revision.verify(&self.route.config)?;
+        }"#,
+            new: r#"        if false && let Some(revision) = revision {
+            revision.verify(&self.route.config)?;
+        }"#,
+            run: Run::AgentBin(
+                r#"config_cmd::tests::a_project_config_replaced_during_the_review_refuses_and_writes_nothing"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #739 finding 5: the expectation kernel runs over every declared
+            // source, not the flags the caller supplied. A mutant that iterates
+            // the inspected subset accepts one of two pinned sources.
+            name: r#"config-approve-expect-subset-accepted"#,
+            path: r#"crates/agent-vm/src/config_cmd/approve.rs"#,
+            old: r#"    for (alias, _key) in inspection.declared() {"#,
+            new: r#"    for (alias, _key) in inspection
+        .entries()
+        .iter()
+        .map(|entry| (&entry.alias, &entry.key))
+    {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"approve_expect_requires_every_declared_pinned_source_exactly_once"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // #739 C2: `show` renders the resolved allowance, not only the entries
             // the project wrote itself. A mutant that filters to direct entries
             // prints `allow_egress: none` for a project whose only grant is a set.

@@ -11,7 +11,7 @@ mod config_authority;
 mod config_cmd;
 mod config_mounts;
 // Phases 1-5 use most of this module; the staged inspection and the
-// non-interactive entry points are #739's `config diff|approve`.
+// non-interactive entry points are `config diff|approve` (#739).
 mod config_gate;
 #[cfg_attr(not(test), allow(dead_code))]
 mod config_pins;
