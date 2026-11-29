@@ -578,11 +578,25 @@ fn action(
             revision,
             &error,
         ),
-        Some(Coverage::Recorded(record)) => format!(
-            "recorded project allowance {} ({}); not confirmed for this session",
-            escape(&record.destination().to_string()),
-            seen_at(record.recorded_ms())
-        ),
+        Some(Coverage::Recorded(record)) => {
+            let sentence = format!(
+                "recorded project allowance {} ({}); not confirmed for this session",
+                escape(&record.destination().to_string()),
+                seen_at(record.recorded_ms())
+            );
+            // The record is in place, so a session that can confirm a live change
+            // is one command from having it: a session grant applied now, with the
+            // record left for the next launch. A session that cannot confirm one
+            // keeps the sentence and names no command — a `--project` grant here
+            // would rewrite the record that already names the destination.
+            match (state.allow_offer(), RefusalId::parse(&entry.id)) {
+                (AllowOffer::SessionOrProject, Some(id)) => format!(
+                    "{sentence}; run `agent-vm access allow {id} --session {}`",
+                    session.as_str()
+                ),
+                _ => sentence,
+            }
+        }
         None => uncovered_action(entry, session, state),
     }
 }

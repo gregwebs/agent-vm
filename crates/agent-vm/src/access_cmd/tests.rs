@@ -1259,6 +1259,59 @@ async fn covered_row_says_recorded_not_confirmed() {
     assert!(!out.contains("; allowed"));
 }
 
+/// #745: a record in the store that this session has not applied is one command
+/// from a live grant, so a session that can confirm one names it. A session that
+/// cannot keeps the sentence and no command: `--project` would only rewrite the
+/// record that already names the destination.
+#[tokio::test]
+async fn a_recorded_row_offers_the_live_command_to_a_running_session() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_fixture(root.path(), None).await;
+    let id = ingest_denial(&live);
+    let sid = live.id().as_str().to_owned();
+    // The record exists; the live session's snapshot does not hold it, which is
+    // the state of every session that was running when a `--project` grant was
+    // recorded.
+    let view = crate::allowances::ProjectView::for_tests(
+        &["tcp://[203.0.113.10/32]:443"],
+        NOW - 60_000,
+        None,
+    );
+    let dir = session_dir(root.path());
+
+    let (status, out, err) = run_with(&dir, &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    let row = out
+        .lines()
+        .find(|line| line.starts_with(&id))
+        .unwrap_or_else(|| panic!("no row {id}: {out}"));
+    assert!(
+        row.contains("recorded project allowance tcp://[203.0.113.10/32]:443"),
+        "{row}"
+    );
+    assert!(
+        row.contains(&format!("run `agent-vm access allow {id} --session {sid}`")),
+        "a running session names the live command: {row}"
+    );
+    assert!(
+        !row.contains("--project"),
+        "the record already names it, so no second record is offered: {row}"
+    );
+
+    live.finish().await;
+    let (status, out, err) = run_with(&dir, &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    let row = out
+        .lines()
+        .find(|line| line.starts_with(&id))
+        .unwrap_or_else(|| panic!("no row {id}: {out}"));
+    assert!(row.contains("recorded project allowance"), "{row}");
+    assert!(
+        !row.contains("agent-vm access allow"),
+        "an ended session cannot apply it: {row}"
+    );
+}
+
 /// One store problem is one `warning:` line, and it changes no row: the table
 /// is what the log says either way.
 #[tokio::test]
