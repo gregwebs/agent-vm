@@ -59,9 +59,11 @@
 //! share one walk: it opens `$HOME`, `.config`, `agent-vm`, `projects/` and
 //! `projects/<id>/` step by step from the descriptor above, measures each one by
 //! `fstat` on the descriptor it just opened, and classifies only a genuine absence
-//! as missing. There is deliberately no path classifier followed by a second,
-//! unbound walk: the directory that gets written into is the directory that was
-//! measured, and [`ProjectConfigStore::save`] continues from the same walk.
+//! as missing: a name a peer created between a failed open and its no-follow
+//! classification is re-opened once, not refused as a non-directory. There is
+//! deliberately no path classifier followed by a second, unbound walk: the
+//! directory that gets written into is the directory that was measured, and
+//! [`ProjectConfigStore::save`] continues from the same walk.
 //!
 //! An `ENOENT` from a link-following open has two meanings, and only one of them is
 //! a slot a save may create: the name is absent, or the name exists and only its
@@ -572,7 +574,7 @@ impl ProjectConfigStore {
         };
         for step in route_steps(&self.project_id)? {
             let path = walk.deepest().path.join(&step.name);
-            match open_child(walk.deepest(), &step, config)? {
+            match open_child(walk.deepest(), &step, seams, config)? {
                 Some(fd) => {
                     let level = level_with_facts(step.level, fd, path, config)?;
                     if let Some(swap) = seams.after_open_level {
@@ -894,34 +896,61 @@ impl RouteWalk {
 /// classified rather than trusted: it means the name is absent **or** that the name
 /// exists and only its target is missing, and only the first is a slot a save may
 /// create.
-fn open_child(parent: &DirLevel, step: &RouteStep, config: &Path) -> Result<Option<OwnedFd>> {
+fn open_child(
+    parent: &DirLevel,
+    step: &RouteStep,
+    seams: &Seams<'_>,
+    config: &Path,
+) -> Result<Option<OwnedFd>> {
+    match rustix::fs::openat(
+        &parent.fd,
+        &step.name,
+        child_open_flags(step),
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => {
+            if let Some(peer) = seams.after_missing_child_open {
+                peer(&parent.path.join(&step.name));
+            }
+            classify_missing_child(parent, step, config)
+        }
+        Err(Errno::LOOP) | Err(Errno::NOTDIR) => Err(refuse_child(parent, step, config)),
+        Err(error) => Err(opening_child_error(error, parent, step, config)),
+    }
+}
+
+fn child_open_flags(step: &RouteStep) -> OFlags {
     let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     if step.no_follow {
         flags |= OFlags::NOFOLLOW;
     }
-    match rustix::fs::openat(&parent.fd, &step.name, flags, Mode::empty()) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(Errno::NOENT) => classify_missing_child(parent, step, config),
-        Err(Errno::LOOP) | Err(Errno::NOTDIR) => Err(refuse_child(parent, step, config)),
-        Err(error) => Err(anyhow!(error)).with_context(|| {
-            format!(
-                "config: {}: opening {} at {}",
-                quoted_path(config),
-                step.level.label(),
-                quoted_path(&parent.path.join(&step.name))
-            )
-        }),
-    }
+    flags
+}
+
+fn opening_child_error(
+    error: Errno,
+    parent: &DirLevel,
+    step: &RouteStep,
+    config: &Path,
+) -> anyhow::Error {
+    anyhow!(error).context(format!(
+        "config: {}: opening {} at {}",
+        quoted_path(config),
+        step.level.label(),
+        quoted_path(&parent.path.join(&step.name))
+    ))
 }
 
 /// Decide what an `ENOENT` from [`open_child`] means, by a no-follow `stat` of the
 /// name itself.
 ///
-/// An absent name is the only answer a save may create. A name that exists is a
-/// route that cannot be descended — a *dangling* link at `.config` or `agent-vm`
-/// resolves to nothing, so the open reports the target's absence while `mkdirat` on
-/// the name would report `EEXIST` after acquisition — and the refusal says which of
-/// the two shapes it is.
+/// An absent name is the only answer a save may create. A name that exists may
+/// instead be a route a peer created after the failed open, so it is opened once
+/// more. That bounded retry adopts the peer's verified directory without letting a
+/// peer that repeatedly replaces the name keep this walk spinning. A still-dangling
+/// link remains the deliberate refusal: `mkdirat` would report `EEXIST` after
+/// acquisition rather than creating that name.
 fn classify_missing_child(
     parent: &DirLevel,
     step: &RouteStep,
@@ -930,22 +959,32 @@ fn classify_missing_child(
     let path = parent.path.join(&step.name);
     match rustix::fs::statat(&parent.fd, &step.name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => Ok(None),
-        Ok(entry) => {
-            let refusal = if FileType::from_raw_mode(entry.st_mode) == FileType::Symlink {
-                format!(
+        Ok(entry) => match rustix::fs::openat(
+            &parent.fd,
+            &step.name,
+            child_open_flags(step),
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(fd)),
+            // The original ENOENT can mean a dangling link. Preserve that diagnosis
+            // when the no-follow classification still sees one and its target is
+            // still absent; a link a peer made live instead reaches the successful
+            // open above and is verified like every other admitted alias.
+            Err(Errno::NOENT) if FileType::from_raw_mode(entry.st_mode) == FileType::Symlink => {
+                Err(anyhow!(
                     "config: {}: the project config store refuses {} reached through a symbolic link whose target does not exist",
                     quoted_path(config),
                     step.level.label(),
-                )
-            } else {
-                format!(
-                    "config: {}: {} is not a directory, so the project config cannot be created inside it",
-                    quoted_path(config),
-                    quoted_path(&path),
-                )
-            };
-            Err(anyhow!(refusal))
-        }
+                ))
+            }
+            Err(Errno::NOENT) => Err(anyhow!(
+                "config: {}: {} disappeared after a peer created it",
+                quoted_path(config),
+                quoted_path(&path),
+            )),
+            Err(Errno::LOOP) | Err(Errno::NOTDIR) => Err(refuse_child(parent, step, config)),
+            Err(error) => Err(opening_child_error(error, parent, step, config)),
+        },
         Err(error) => Err(anyhow!(error)).with_context(|| {
             format!(
                 "config: {}: stating {} at {}",
@@ -1000,7 +1039,7 @@ fn create_child(
         Err(Errno::EXIST) => {
             // A peer created it while this walk was deciding. Re-open and verify the
             // winner; never `chmod` a directory this walk did not create.
-            let fd = open_child(parent, step, config)?.ok_or_else(|| {
+            let fd = open_child(parent, step, seams, config)?.ok_or_else(|| {
                 anyhow!(
                     "config: {}: {} disappeared after a peer created it",
                     quoted_path(config),
@@ -1035,7 +1074,7 @@ fn create_child(
                 quoted_path(path)
             )
         })?;
-    let fd = open_child(parent, step, config)?.ok_or_else(|| {
+    let fd = open_child(parent, step, seams, config)?.ok_or_else(|| {
         anyhow!(
             "config: {}: {} disappeared after it was created",
             quoted_path(config),
@@ -1390,6 +1429,9 @@ struct Seams<'a> {
     create_mode: Option<Mode>,
     /// The lock budget, so a contention test need not wait the production budget.
     lock_wait: Option<Duration>,
+    /// Runs after `openat(..., DIRECTORY)` reports `ENOENT` and before the
+    /// no-follow `statat`, reproducing a peer's `mkdirat` in that exact interval.
+    after_missing_child_open: Option<&'a dyn Fn(&Path)>,
     /// Runs immediately before a directory is created, so a test can stage the peer
     /// that wins the `mkdirat` race.
     just_before_create: Option<&'a dyn Fn(&Path)>,
@@ -2415,6 +2457,156 @@ mod tests {
         assert_eq!(mode_of(&fixture.store_dir()), 0o755);
         assert_eq!(outcome, ConfigSave::Created);
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
+    }
+
+    #[test]
+    fn a_route_directory_created_after_a_missing_open_is_reopened() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let peer_directory = fixture.home.join(".config");
+        let fired = std::cell::Cell::new(0_u8);
+        let raced = store
+            .walk(
+                WalkMode::Create,
+                DIR_MODE,
+                &Seams {
+                    // The peer's mkdirat lands after this walk's failed openat of
+                    // `.config`, before its no-follow statat classifies that name.
+                    after_missing_child_open: Some(&|path: &Path| {
+                        if path.file_name() == Some(OsStr::new(".config")) {
+                            fired.set(fired.get() + 1);
+                            std::fs::create_dir(path).unwrap();
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                                .unwrap();
+                        }
+                    }),
+                    ..Seams::default()
+                },
+            )
+            .expect("a peer-created route directory must be reopened");
+        assert_eq!(fired.get(), 1, "the seam staged exactly one peer mkdirat");
+        let raced_config = raced
+            .levels
+            .iter()
+            .find(|level| level.level == Level::Config)
+            .expect("the walk reopened .config")
+            .identity();
+        assert_eq!(raced_config, identity_of(&peer_directory));
+
+        let peer_free = store
+            .walk(WalkMode::Open, DIR_MODE, &Seams::default())
+            .expect("the same route without the interleaving must open");
+        let peer_free_config = peer_free
+            .levels
+            .iter()
+            .find(|level| level.level == Level::Config)
+            .expect("the peer-free walk opened .config")
+            .identity();
+        assert_eq!(raced_config, peer_free_config);
+    }
+
+    #[test]
+    fn a_live_dotfile_alias_created_after_a_missing_open_is_reopened() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fired = std::cell::Cell::new(0_u8);
+
+        let raced = store
+            .walk(
+                WalkMode::Create,
+                DIR_MODE,
+                &Seams {
+                    // The peer's symlinkat lands in the same failed-openat to
+                    // no-follow-statat interval. `.config` is the route level that
+                    // admits an alias, so its live target must be reopened.
+                    after_missing_child_open: Some(&|path: &Path| {
+                        if path.file_name() == Some(OsStr::new(".config")) {
+                            fired.set(fired.get() + 1);
+                            std::os::unix::fs::symlink(target.path(), path).unwrap();
+                        }
+                    }),
+                    ..Seams::default()
+                },
+            )
+            .expect("a peer-created live dotfile alias must be reopened");
+        assert_eq!(fired.get(), 1, "the seam staged exactly one peer symlinkat");
+        assert_eq!(
+            raced
+                .levels
+                .iter()
+                .find(|level| level.level == Level::Config)
+                .expect("the walk reopened .config")
+                .identity(),
+            identity_of(target.path())
+        );
+    }
+
+    #[test]
+    fn a_regular_file_created_after_a_missing_open_is_still_refused() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let agent_vm = fixture.home.join(".config/agent-vm");
+        std::fs::create_dir_all(&agent_vm).unwrap();
+        let fired = std::cell::Cell::new(0_u8);
+
+        let error = store
+            .walk(
+                WalkMode::Create,
+                DIR_MODE,
+                &Seams {
+                    after_missing_child_open: Some(&|path: &Path| {
+                        if path.file_name() == Some(OsStr::new(crate::project_config::PROJECTS_DIR))
+                        {
+                            fired.set(fired.get() + 1);
+                            std::fs::write(path, b"not a directory").unwrap();
+                        }
+                    }),
+                    ..Seams::default()
+                },
+            )
+            .err()
+            .expect("a regular route entry remains a refusal");
+        assert_eq!(fired.get(), 1, "the seam staged exactly one peer file");
+        assert!(
+            format!("{error:#}").contains("is not a directory"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_forbidden_symlink_created_after_a_missing_open_is_still_refused() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let agent_vm = fixture.home.join(".config/agent-vm");
+        std::fs::create_dir_all(&agent_vm).unwrap();
+        let fired = std::cell::Cell::new(0_u8);
+        let target = tempfile::tempdir().unwrap();
+
+        let error = store
+            .walk(
+                WalkMode::Create,
+                DIR_MODE,
+                &Seams {
+                    after_missing_child_open: Some(&|path: &Path| {
+                        if path.file_name() == Some(OsStr::new(crate::project_config::PROJECTS_DIR))
+                        {
+                            fired.set(fired.get() + 1);
+                            std::os::unix::fs::symlink(target.path(), path).unwrap();
+                        }
+                    }),
+                    ..Seams::default()
+                },
+            )
+            .err()
+            .expect("a symlinked projects directory remains a refusal");
+        assert_eq!(fired.get(), 1, "the seam staged exactly one peer symlink");
+        assert!(
+            format!("{error:#}")
+                .contains("refuses the projects directory reached through a symbolic link"),
+            "{error:#}"
+        );
     }
 
     #[test]
