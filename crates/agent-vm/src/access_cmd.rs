@@ -424,15 +424,69 @@ fn session_state(
     SessionState::EndedUnclean
 }
 
+/// The most characters one padded cell may contribute to its column.
+///
+/// Every padded column carries text a forged log chooses: the ID, the
+/// destination, the name source, and the sites `reason()` names all arrive from
+/// `.sessions`. Padding to the longest cell would otherwise let that text set the
+/// layout, and past 65 536 characters `{:<width$}` panics with "Formatting
+/// argument out of range" — losing the operator the whole table, good rows
+/// included (#744). A legitimate value is far shorter than this: a DNS name is
+/// at most 253 bytes, and the escaping that widens it is what a terminal shows
+/// anyway.
+///
+/// The **last** column is exempt. It is unpadded, so it widens nothing, and it is
+/// where a whole command has to stay readable and copyable.
+const MAX_CELL_CHARS: usize = 120;
+
+/// Appended to a cell cut at [`MAX_CELL_CHARS`], in the shape a cut guest name
+/// already uses.
+const CELL_TRUNCATED: &str = " [truncated]";
+
+/// `text` in at most [`MAX_CELL_CHARS`] characters, marked when it was cut.
+///
+/// Counted in `char`s, the unit the padding counts, so the result cannot be wider
+/// than the bound by being multi-byte; a cut can land inside an escape spelling
+/// (`\x1b` shown as `\x1`), which is still text and never a control byte.
+fn bounded_cell(text: &str) -> String {
+    if text.chars().count() <= MAX_CELL_CHARS {
+        return text.to_owned();
+    }
+    let keep = MAX_CELL_CHARS - CELL_TRUNCATED.chars().count();
+    let mut kept: String = text.chars().take(keep).collect();
+    kept.push_str(CELL_TRUNCATED);
+    kept
+}
+
 /// Rows padded to the widest cell, two spaces apart, the last column unpadded.
 ///
 /// Cells arrive escaped: padding counts `char`s of the escaped text, so a cell
 /// never widens a column the terminal cannot show.
+///
+/// Each padded cell is cut at [`MAX_CELL_CHARS`] first, so the widths — and the
+/// layout — are bounded by the renderer and not by the text.
 fn write_columns(
     out: &mut impl std::io::Write,
     headers: &[&str],
     rows: &[Vec<String>],
 ) -> Result<()> {
+    let bounded: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            let last = row.len().saturating_sub(1);
+            row.iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    if index == last {
+                        cell.clone()
+                    } else {
+                        bounded_cell(cell)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let rows = bounded.as_slice();
     let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
