@@ -175,6 +175,13 @@ others:
     violation, and `can't be allowed: built-in rule <site>` for any other engine
     rule.
 
+    > **Superseded for network denials by
+    > [#740](https://github.com/gregwebs/agent-vm/issues/740).** A network-denial
+    > row now names the per-row `agent-vm access allow <ID> --session <SID>
+    > [--project]` command that would change it, or the reason no command exists
+    > when no allowance can name the destination. The other three sentences
+    > stand.
+
 13. **Nothing here can fail a launch.** No directory, no lock, no socket path, no
     disk, no follower and no client may turn into a launch failure. Each degrades
     to a smaller feature, and the wording is exact rather than a promise of "a

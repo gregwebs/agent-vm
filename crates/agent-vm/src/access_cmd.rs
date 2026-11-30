@@ -1290,6 +1290,13 @@ async fn run_revoke(
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
     use crate::allowances::RevokeScope;
+    // `--session` is parsed here, before anything reads or writes the store. A
+    // value that is not an ID is an argument error, so it must cost nothing; a
+    // well-formed ID that names no session still costs the project record (R10,
+    // V7, below), which is a lookup miss and not this.
+    let Ok(wanted) = parse_session_flag(args.session.as_deref(), err)? else {
+        return Ok(1);
+    };
     let Ok(destination) = crate::egress_policy::Allowance::parse(&args.destination) else {
         writeln!(
             err,
@@ -1347,18 +1354,15 @@ async fn run_revoke(
             _ => " (no project record named it)",
         }
     };
-    let target: Option<Row> = match &args.session {
-        Some(text) => match sessions
-            .iter()
-            .find(|row| row.snapshot.info.id.as_str() == text)
-        {
+    let target: Option<Row> = match &wanted {
+        Some(text) => match sessions.iter().find(|row| row.snapshot.info.id == *text) {
             Some(row) => Some(row.clone()),
             None => {
                 print_siblings_before(out, sessions, None)?;
                 writeln!(
                     err,
                     "no session {} in this project's running sessions or refusal log{}",
-                    escape(text),
+                    escape(text.as_str()),
                     select_record_note(removed)
                 )
                 .context("writing the unknown-session message")?;
