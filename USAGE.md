@@ -1871,7 +1871,7 @@ Available launch options:
 | flag | what |
 |---|---|
 | `--memory N` | maximum VM memory in GiB: the resource ceiling (default 8). Boots with 512 MiB, then the **memory commitment** follows the guest's use automatically |
-| `--cpus N` | maximum vCPUs (default 2). Boots with 1, and stays at 1 until CPU scaling lands (#647) |
+| `--cpus N` | maximum vCPUs (default 2): the resource ceiling. Boots with 1 online vCPU, then the **CPU commitment** follows sustained guest saturation up to this ceiling |
 | `--dockerfile FILE` | build this Dockerfile and boot the result (context is the Dockerfile's parent directory; mutually exclusive with `--image`) |
 | `--image REF` | boot this image instead of the configured one (env `AGENT_VM_IMAGE_TAG`); see [Selecting the boot image](#selecting-the-boot-image) |
 | `--no-git` | skip gh/git auth injection (still respects `--repo`) |
