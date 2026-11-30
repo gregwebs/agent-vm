@@ -214,7 +214,7 @@ name. Before this release a `[[tools]]` block named `config` launched like any
 other verb; now that config is refused at load:
 
 ```text
-config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show and rm in this release). Rename this tool (for example `config-tool`) and launch it by the new name.
+config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show, diff, approve and rm). Rename this tool (for example `config-tool`) and launch it by the new name.
 ```
 
 Rename the tool and update every `default_tools`, `tools = [...]` and launch that
@@ -633,7 +633,7 @@ host-managed config, so that reference wins over the project default and retaine
 default at the next selection. It does not establish, adopt, move, or approve a
 default. To let the default tier select again, remove or change the project
 config's root `image` with your editor, or remove the whole project config with
-`agent-vm config rm` (`agent-vm config edit` ships in a later release).
+`agent-vm config rm` (`agent-vm config edit` follows in a later release).
 
 - A pull adopts only a host record that **exists**. With none, it re-verifies
   the project's own default and adopts no bookmark, so a launcher upgrade whose
@@ -3217,9 +3217,9 @@ backwards-compatible auto-loading is kept (see [Legacy in-repo
 may create the invoking project's verified `projects/<project-id>/config.toml`;
 it creates no other project's config. Interactive source approval may write pins
 only beside an existing project config. `agent-vm config show` reports the
-effective configuration and `agent-vm config rm` removes the config and its
-source pins; `config edit`, `config diff` and `config approve` ship in later
-releases. `config` is therefore a reserved name.
+effective configuration, `config diff` reviews it, `config approve` records the
+review, and `agent-vm config rm` removes the config and its source pins; `config
+edit` ships in a later release. `config` is therefore a reserved name.
 
 Both tiers are optional (an absent file is reported as `absent`; a present but
 empty one as `found, 0 tools`). With no `$HOME` at all, **both** are unavailable
@@ -3286,12 +3286,12 @@ Keep secrets out
 of a sourced file: the review deliberately shows its text and the protected
 project store retains an exact snapshot.
 
-`agent-vm config edit`, `agent-vm config diff` and `agent-vm config approve`
-ship in later releases; this release ships `config show` and `config rm` (see
+`agent-vm config diff` and `agent-vm config approve` review and record a pinned
+source without a launch (see
 [Managing the project config](#managing-the-project-config-agent-vm-config)).
-Until then, edit the printed project-config path directly; the `diff`/`approve`
-names appear only as future refusal advice. To *share* a team catalog, have the
-project config [source](#sources) it instead of copying definitions.
+`agent-vm config edit` follows in a later release; until then, edit the printed
+project-config path directly. To *share* a team catalog, have the project config
+[source](#sources) it instead of copying definitions.
 
 ### Managing the project config (agent-vm config)
 
@@ -3308,6 +3308,26 @@ works while the configuration is broken or has unapproved source pins.
   prints a CLI or environment override, and exits 0. A load or catalog error
   prints the header and the error and exits 1; a pending source's error names
   `agent-vm config diff` and `agent-vm config approve`.
+- `agent-vm config diff [SOURCE]...` prints the escaped review of every
+  `trust = false` source whose current bytes match no approved digest, exactly
+  the transcript the interactive prompt shows. `SOURCE` is a `[[sources]]`
+  `name`; with none, every pinned source is reviewed. It is read-only: it never
+  creates a store or a lock and never approves. The transcript goes to stdout
+  and a final stderr line names the changed aliases. Exit status is `diff(1)`'s:
+  **0** when every pinned source matches an approved digest (nothing is printed),
+  **1** when a diff was printed, **2** for a read, size or output failure.
+- `agent-vm config approve` shows the review and asks `[y/N]` on this project's
+  foreground terminal, then records exactly the sources it showed. With no
+  interactive terminal it refuses, writes nothing, and points at the
+  non-interactive form. An already-approved source needs no answer.
+- `agent-vm config approve --expect SOURCE=sha256:HEX ...` is the
+  non-interactive form: the flag value is the consent, bound to the digest
+  `config diff` printed on its `+++` line. It approves only when **every**
+  declared `trust = false` source is named exactly once and every inspected
+  digest equals the expected one; a missing, repeated or mismatched source
+  refuses the whole batch and writes nothing. A source named twice, or a
+  `trust = true` or undeclared name, is a usage error or a refusal before any
+  store work.
 - `agent-vm config rm` removes this project's `config.toml` and resets its source
   pins: `pins.json` and every stored `pin-*.toml` snapshot are deleted. The
   project store directory, `config.lock` and `pins.lock` stay — they are
@@ -3334,11 +3354,15 @@ finishes the removal; that command deletes whatever `config.toml` is there, so
 copy the file elsewhere first if you want to keep it. While the marker is live,
 `image set-default` refuses to publish a replacement config, naming this command.
 
-Exit status: 0 for a printed report or a completed removal (including "nothing
-was removed"), 1 for a refusal or a failed reset, 2 for a usage error.
+Exit status: `show` 0 for a printed report, `diff` 0/1/2 as above, `approve` 0
+when it records or finds nothing to do, 1 for a refusal or a store error, `rm` 0
+for a completed removal (including "nothing was removed") or 1 for a refusal or
+a failed reset; a usage error is 2 throughout.
 
-`agent-vm config edit`, `config diff` and `config approve` are not in this
-release.
+`approve` and `diff` also refuse while a `config rm` marker is live, naming the
+unfinished removal rather than reporting an ordinary project.
+
+`agent-vm config edit` is not in this release.
 
 ### Sources
 
@@ -3467,10 +3491,10 @@ non-launch invocations, never write source pin state. The prompt refuses rather
 than truncating a large review; approving reloads once, so a still-unapproved
 hash is a fresh refusal rather than a second question.
 
-The refusal names `agent-vm config diff` and `agent-vm config approve`. The
-`agent-vm config` verb exists now — this release ships `config show` and
-`config rm` — but `diff` and `approve` are parts B and C of #739, so an eligible
-terminal launch is how you approve until they land. The review is exact config
+The refusal names `agent-vm config diff` and `agent-vm config approve`. Both
+ship in this release: `diff` prints the same review without a terminal, and
+`approve --expect SOURCE=sha256:HEX` records the digest it printed. An eligible
+foreground launch remains the review-and-ask path. The review is exact config
 text, not a redacted secret view: never place secrets in a sourced config. No
 resolved credential is fetched, interpolated or printed by this process, and
 pending or snapshot bytes do not enter diagnostics or logs.
@@ -3578,11 +3602,11 @@ herdr_agent = "mytool"               # optional; herdr pane label for a launch o
   whitespace/control characters, no `/` (a name is not a path), not an
   all-dots spelling (`.`/`..`), no leading `-`, and not one of the reserved
   subcommands `image`, `setup`, `msb`, `clipboard`, `doctor`, `secret`, `tools`,
-  `_intercept-hook`, `run`, `help`. Names are case-sensitive. Naming a tool `claude`
-  is normal — that is the point. `config` is not reserved, so a ready catalog's
-  tool of that name still launches. `pull` and `upgrade` are no longer reserved
-  (they were removed as built-ins in 0.7.0), so a configured tool may use them.
-  `tools` is reserved since 0.7.30 (`agent-vm tools print`, #510).
+  `config`, `_intercept-hook`, `run`, `help`. Names are case-sensitive. Naming a
+  tool `claude` is normal — that is the point. `pull` and `upgrade` are no longer
+  reserved (they were removed as built-ins in 0.7.0), so a configured tool may use
+  them. `tools` is reserved since 0.7.30 (`agent-vm tools print`, #510); `config`
+  since 0.8.9 (`agent-vm config`, #739).
 - `command` — required, nonempty, NUL-free. The guest command name; it is
   never executed by `doctor`.
 - `args` — optional, the default argv prepended to the user's own args unless

@@ -1,6 +1,6 @@
 //! Create-or-replace a project's host-managed `config.toml` under
 //! `$HOME/.config/agent-vm/projects/<64-hex-id>/` (#737 `image set-default`,
-//! #739 `agent-vm config`).
+//! #739 `agent-vm config show|rm`).
 //!
 //! This module owns the *bytes-out* half of a project config write: a verified
 //! route, a permanent coordination inode, a raw snapshot, a

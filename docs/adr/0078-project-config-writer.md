@@ -11,9 +11,12 @@ Accepted for [#737](https://github.com/gregwebs/agent-vm/issues/737). Release:
 
 **Amended in 0.8.9 by #739 part A.** Decision 7 adds `config rm`'s
 compare-and-unlink, the removal protocol's lock edge, and its announce-then-destroy
-order; the "no source pin or source lock from inside config.lock" sentence in
-Decision 6 and the "'serialising approval through `config.lock`'" rejected
-alternative now have one named exception, `rm`, with its own order.
+order.
+
+**Amended in 0.8.15 by #739 part B (ADR-0085).** Decision 7's order is the rule for
+every commit that needs both locks, not an exception for `rm`: `config rm` and the
+approval commit both take `config.lock` then `pins.lock`, and neither holds
+`pins.lock` across an editor or a prompt.
 
 ## Context
 
@@ -147,8 +150,14 @@ and approval remain separate authorities.
    file that fails closed at its next read.
 
    The order is therefore `config.lock` → `pins.lock`, and `pins.lock` is never
-   held across an editor or a prompt. This is the one exception Decision 6's
-   "no source lock from inside `config.lock`" sentence allows: without it a peer
+   held across an editor or a prompt. `rm` is the first protocol to need both
+   locks, not the only one: **any commit that needs both takes `config.lock`
+   first, then `pins.lock`, and holds both across the work that must not be
+   interleaved.** ADR-0085's approval commit is the second — it records a review
+   under one project-config revision, so it holds the same pair from the final
+   revision verification through the `pins.json` rename. One order, so two such
+   commits can never wait on each other; a save takes `config.lock` alone and
+   never `pins.lock`, so it is never part of a cycle. Without `rm`'s edge a peer
    could publish a replacement config and approve it between the unlink and the
    pin reset, and `rm` would erase approvals for a config it did not remove.
 
@@ -201,16 +210,24 @@ and approval remain separate authorities.
 - **Replacing the project directory:** a concurrent or stale writer could publish
   into a detached directory; the permanent directory and lock preserve the
   coordination identity.
-- **Serialising approval through `config.lock`:** config publication writes no
-  approval. A combined protocol would need its own specified lock order.
-  `config rm` is that one specified protocol (Decision 7): config first, then
-  pins, config's lock held across both. Ordinary approval keeps publishing no
-  config and takes no `config.lock`.
+- **Leaving approval outside `config.lock`:** config publication writes no
+  approval, so approval needed no config lock while it verified nothing. It does
+  verify: the commit is bound to one project-config revision, and the pin key is
+  only the source path, so a replacement published after the check would inherit
+  the approval (ADR-0085). One specified order covers every such protocol —
+  config first, then pins, config's lock held across both (Decision 7) — so the
+  pair needs no second rule. A best-effort baseline recording still approves
+  nothing and keeps taking only `pins.lock`.
 
 ## Accepted limits
 
 - The final fence and `renameat` are separate operations. A same-user `chmod` or
-  rename can land in that gap.
+  rename can land in that gap. ADR-0085's approval commit narrows the gap
+  further by holding `config.lock` across it, which excludes every writer that
+  goes through agent-vm, but a same-user write that takes no lock still lands if
+  it starts after the final check: a measured 0.3–2.4 ms, signalled by the
+  staging temporary, so an aiming process enters it almost every time. The
+  approval fence therefore bounds the record, not who may edit a project config.
 - Alias ancestry is verified during the walk. If a parent is replaced later, the
   replacement is caught only when that level's own canonical-identity tie is
   checked.
@@ -230,7 +247,15 @@ and approval remain separate authorities.
 
 #739 inherits the verified writer's snapshot and compare-and-publish seam. Config
 publication writes no approval and ordinary approval writes no config; `config rm`
-is the only joint protocol, and its order is Decision 7's. #749 owns
+and the review commit are joint protocols, and both use Decision 7's order.
+**Amended in 0.8.15 by
+[ADR-0085](0085-config-diff-and-approve-consent.md):** `config diff` and
+`config approve` read the project config's revision and the commit re-verifies it,
+holding `config.lock` then `pins.lock` from the final verification through the
+`pins.json` rename, so an approval cannot be recorded for a config that a writer
+replaced — the pair stops the writer, and the second check catches a same-user
+write that has completed before it reads. Decision 7's order is therefore the order every commit that needs both locks
+uses, not `rm`'s alone. `config edit` is still part C. #749 owns
 `default_tools`, `use_tools`, and `RawConfig`; the writer preserves those keys
 byte-for-byte and adds neither fields nor a schema registry.
 

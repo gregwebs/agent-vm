@@ -41,9 +41,10 @@ pub(crate) const HOME_SOURCES_SEED: &str = concat!(
 /// The permanent coordination inode inside one project store that serializes
 /// `config.toml` writers (#737 `image set-default`, #739 `agent-vm config`).
 ///
-/// Separate from the pin store's `pins.lock`: the two stores never share a lock
-/// edge, so a peer holding `pins.lock` cannot block a config write and a config
-/// writer never takes a lock under `pins.lock` (ADR-0078).
+/// Separate from the pin store's `pins.lock`, and ordered before it wherever a
+/// commit needs both: a `config.lock` → `pins.lock` protocol (`config rm`, an
+/// approval commit) holds this lock first, so a config writer never takes a lock
+/// under `pins.lock` and no save can be part of a wait cycle (ADR-0078).
 pub(crate) const CONFIG_LOCK_FILE: &str = "config.lock";
 /// Where the project tier used to be read from, relative to the project.
 pub(crate) const LEGACY_RELATIVE: &str = ".agent-vm/config.toml";

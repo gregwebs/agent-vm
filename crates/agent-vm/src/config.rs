@@ -2029,6 +2029,7 @@ pub(crate) fn load_with_content_approval(
         // The verified project file's identity gates the self-source check and
         // authorizes its own top-level `mounts` and `[network]` (ADR-0076 R3).
         verified: project_verified,
+        revision: project_revision,
     } = match &paths.project {
         Some(project) => read_project_tier(
             project,
@@ -2230,6 +2231,7 @@ pub(crate) fn load_with_content_approval(
                 inspected,
                 pending,
                 all_declared_keys,
+                project_revision,
             ),
         ));
     }
@@ -2605,6 +2607,20 @@ pub(crate) fn inspect_pinned_sources(
     };
     let sources = declared_sources(paths, document.declared.sources.as_ref(), &project.config)?;
     let all_declared_keys = declared_pin_keys(sources.entries(), Some(&project.config))?;
+    let declared: Vec<(
+        crate::config_sources::SourceAlias,
+        crate::config_pins::PinKey,
+    )> = sources
+        .entries()
+        .iter()
+        .filter(|entry| !entry.is_trusted())
+        .filter_map(|entry| {
+            crate::config_pins::PinKey::for_source(entry.path())
+                .ok()
+                .map(|key| (entry.alias().clone(), key))
+        })
+        .collect();
+    let revision = document.revision;
 
     // Reject an unknown selection before opening any source file: a typo must
     // not look like an approval of something else.
@@ -2717,6 +2733,8 @@ pub(crate) fn inspect_pinned_sources(
         entries,
         pending,
         all_declared_keys,
+        declared,
+        Some(revision),
     ))
 }
 
@@ -3405,6 +3423,7 @@ fn read_project_tier(
     };
     let path = project.config.as_path();
     let verified = document.verified;
+    let revision = document.revision;
     let (report, contents) = build_tier(
         path,
         document.raw,
@@ -3419,6 +3438,7 @@ fn read_project_tier(
         contents,
         declared: document.declared,
         verified: Some(verified),
+        revision: Some(revision),
     })
 }
 
@@ -3432,6 +3452,7 @@ struct ProjectDocument {
     raw: RawConfig,
     declared: ProjectDeclarations,
     verified: config_authority::VerifiedProject,
+    revision: crate::config_pins::ProjectRevision,
 }
 
 fn read_project_document(
@@ -3474,6 +3495,7 @@ fn read_project_document(
     let bytes = opened
         .read_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|error| safe_anyhow_error("reading", path, &error))?;
+    let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
     let (text, document) = parse_toml_table(path, &bytes)?;
     refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
@@ -3493,6 +3515,7 @@ fn read_project_document(
         raw,
         declared,
         verified,
+        revision,
     }))
 }
 
@@ -3780,6 +3803,9 @@ struct ProjectRead {
     /// `Some` when the file existed and passed ADR-0073 [`verify_project`],
     /// carrying its descriptor identity for the real self-source check.
     verified: Option<config_authority::VerifiedProject>,
+    /// The identity and digest of the bytes this read decoded, for the review
+    /// commit's revision fence (#739 finding 1).
+    revision: Option<crate::config_pins::ProjectRevision>,
 }
 
 /// The project file's own sourcing and image fields. Both need the declared source
@@ -3798,6 +3824,7 @@ impl ProjectRead {
             contents,
             declared: ProjectDeclarations::default(),
             verified: None,
+            revision: None,
         }
     }
 
@@ -3808,6 +3835,7 @@ impl ProjectRead {
             contents,
             declared: ProjectDeclarations::default(),
             verified: None,
+            revision: None,
         }
     }
 }
@@ -6021,7 +6049,7 @@ impl ToolNameRejection {
             }
             Self::Config => {
                 "name `config` is reserved: `agent-vm config` manages this project's \
-                 configuration (show and rm in this release). Rename this tool (for example \
+                 configuration (show, diff, approve and rm). Rename this tool (for example \
                  `config-tool`) and launch it by the new name."
             }
             Self::Reserved => "name is reserved for an agent-vm subcommand; choose another name",
@@ -15998,10 +16026,8 @@ args = 7
         let expected = format!(
             "config: {}: 1 pinned source is not approved for this project:\n  sources[0] repo {}: \
              never approved (current {})\nreview the change with `agent-vm config diff` and \
-             approve it with `agent-vm config approve` (a later release's workflow, not this \
-             version's); this version approves only from an eligible launch — a tool verb, `run` \
-             or `--`, never `doctor`, help or a built-in — run in this project's interactive \
-             terminal",
+             approve it with `agent-vm config approve`, or run an eligible launch — a tool verb, \
+             `run` or `--` — in this project's interactive terminal",
             crate::one_line::quoted_path(f.project_config()),
             crate::one_line::quoted_path(&path),
             independent_sha256(body.as_bytes()),

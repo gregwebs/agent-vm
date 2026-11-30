@@ -67,7 +67,7 @@ use crate::config_pins::{
     Approval, ContentHash, Current, DecodeFailure, EncodeFailure, KeyState, LOCK_FILE,
     LOCK_HEADER_RECORD_BYTES, LiveGeneration, MAX_APPROVED_PER_SOURCE, MAX_LOCK_HEADER_BYTES,
     MAX_PIN_STORE_BYTES, MAX_PINNED_KEYS, MAX_SNAPSHOT_BYTES, PIN_TMP_PREFIX, PINS_FILE, PinKey,
-    StoreId, Unavailable, is_snapshot_name, snapshot_name,
+    ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
 };
 use crate::host_paths::{
     FileIdentity, FlockWait, HostFileFacts, OpenedLock, ReadBoundedError,
@@ -75,7 +75,7 @@ use crate::host_paths::{
     open_regular_no_follow_at_classified_checkpointed, open_verified_lock_at,
     open_verified_lock_if_present_at, opened_dir_facts,
 };
-use crate::project_config::{ProjectTierPaths, check_store_route};
+use crate::project_config::{CONFIG_LOCK_FILE, ProjectTierPaths, check_store_route};
 
 /// Attempts before a manifest that keeps being renamed is `Unsettled`.
 const READ_ATTEMPTS: u32 = 3;
@@ -360,6 +360,15 @@ pub(crate) enum WriteError {
     Unsettled,
     Displaced,
     LockBusy(String),
+    /// Another writer held `config.lock` past the wait. Kept apart from
+    /// [`Self::LockBusy`] because the lock, the remedy and the reporting store
+    /// differ: this one is the project config writer's, and the operator who
+    /// sees it is reviewing approvals, not pin state.
+    ConfigLockBusy(String),
+    /// `config.lock` could not be opened or created (a directory at the name,
+    /// `EACCES`, `ENOTDIR`). Kept apart from [`Self::Unreadable`] because the
+    /// failure is on the write path, and waiting will not help.
+    ConfigLockUnopenable(String),
     /// The reviewed incarnation is no longer the live one.
     IncarnationChanged,
     /// The store was reset or recreated after the review.
@@ -369,6 +378,8 @@ pub(crate) enum WriteError {
     EpochExhausted,
     /// A peer evicted an approval this batch assumed.
     BatchStale,
+    /// The project config this review read was replaced after it was shown.
+    ConfigReplaced,
     /// The next state exceeds a store cap.
     Full,
     /// A snapshot's name is occupied by something that is not a snapshot file.
@@ -402,6 +413,13 @@ impl WriteError {
             Self::LockBusy(error) => {
                 format!("the source pin store is busy ({error}); nothing was written")
             }
+            Self::ConfigLockBusy(error) => format!(
+                "this project's config is being written by another agent-vm process ({error}); nothing was recorded — wait for it, then rerun"
+            ),
+            Self::ConfigLockUnopenable(error) => format!(
+                "this project's config lock {} could not be opened or created ({error}); nothing was recorded — waiting will not help, so check that the project store directory is writable and that {} is a regular file this user owns",
+                CONFIG_LOCK_FILE, CONFIG_LOCK_FILE
+            ),
             Self::IncarnationChanged => {
                 "the source pin store incarnation changed while you were reviewing; nothing was approved — rerun to review again".to_owned()
             }
@@ -416,6 +434,9 @@ impl WriteError {
             }
             Self::BatchStale => {
                 "an approval this review assumed was removed by another process; nothing was approved — rerun to review again".to_owned()
+            }
+            Self::ConfigReplaced => {
+                "this project's config was replaced while you were reviewing; nothing was approved — run `agent-vm config diff` again to review the config that is live now".to_owned()
             }
             Self::Full => format!(
                 "the source pin store is full (limit {MAX_PINNED_KEYS} keys or {MAX_APPROVED_PER_SOURCE} approvals per key); nothing was approved"
@@ -876,7 +897,41 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(expected, batch, now_ms, COMMIT_LOCK_WAIT, |_| {}, |_| {})
+        self.update_within(
+            expected,
+            batch,
+            None,
+            now_ms,
+            COMMIT_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
+    }
+
+    /// [`Self::update`] with the project config revision the review read.
+    ///
+    /// The revision is re-read under `config.lock` and `pins.lock` — once before
+    /// any byte is staged, once as the final check before the manifest rename — so
+    /// a config replaced while the review was open, or between that check and the
+    /// rename, refuses the batch instead of recording approvals for a file nobody
+    /// reviewed (#739 finding 1). The pin store's own generation fence cannot see
+    /// `config.toml`; this is the missing half.
+    pub(crate) fn update_fenced(
+        &self,
+        expected: &ObservedStore,
+        batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
+        now_ms: i64,
+    ) -> Result<CommitOutcome, WriteError> {
+        self.update_within(
+            expected,
+            batch,
+            revision,
+            now_ms,
+            COMMIT_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
     }
 
     /// [`Self::update`] for the launch path's best-effort active-baseline
@@ -890,7 +945,15 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(expected, batch, now_ms, RECORD_LOCK_WAIT, |_| {}, |_| {})
+        self.update_within(
+            expected,
+            batch,
+            None,
+            now_ms,
+            RECORD_LOCK_WAIT,
+            |_| {},
+            |_| {},
+        )
     }
 
     /// [`Self::update`] with the pre-publish checkpoint a test interleaves
@@ -908,6 +971,7 @@ impl PinStore {
         self.update_within(
             expected,
             batch,
+            None,
             now_ms,
             COMMIT_LOCK_WAIT,
             before_publish,
@@ -918,10 +982,12 @@ impl PinStore {
     /// [`Self::update`] with a caller-chosen lock budget, the observation seams
     /// the tests use, or both. Production passes no-ops, so there is still one
     /// commit path.
+    #[allow(clippy::too_many_arguments)]
     fn update_within(
         &self,
         expected: &ObservedStore,
         batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
         now_ms: i64,
         lock_wait: std::time::Duration,
         before_publish: impl FnOnce(&Path),
@@ -936,6 +1002,18 @@ impl PinStore {
         if expected.store_dir_id != Some(dir.store_dir_id) {
             return Err(WriteError::IncarnationChanged);
         }
+        // A commit that records a review is also a *reader* of one revision of
+        // `config.toml`, so it must exclude the config writer for as long as the
+        // revision check has to stay true (#739 finding 1). `config.lock` is
+        // taken first and held through the manifest rename, the order `config rm`
+        // establishes (ADR-0078 decision 7): one order, so no pair of commits can
+        // wait on each other. A commit with no revision (the launch path's
+        // best-effort baseline recording) is not a review and takes only
+        // `pins.lock`.
+        let config_lock = match revision {
+            Some(_) => Some(open_config_lock(&dir, lock_wait)?),
+            None => None,
+        };
         let lock = open_verified_lock_at(
             &dir.store_fd,
             OsStr::new(LOCK_FILE),
@@ -961,7 +1039,6 @@ impl PinStore {
         if !observed_lock_matches(expected.state, Some(lock.identity)) {
             return Err(WriteError::IncarnationChanged);
         }
-
         let header = dir.read_lock_header()?;
         // A rotation staged but not committed must never accept a stale review.
         if let Some(LockHeader::Rotating {
@@ -1016,6 +1093,17 @@ impl PinStore {
                 live
             }
         };
+        // The review read one `config.toml`; this commit may only record
+        // approvals under that same revision (#739 finding 1). Verified while
+        // `pins.lock` is held and **after** the removal marker and generation
+        // fences classified the store, so an interrupted `rm` keeps its own,
+        // more specific refusal. Nothing has been written yet.
+        verify_revision(revision, &self.route.config)?;
+        // The review is complete and the store is classified: a test can hold this
+        // process exactly between the fence above and the publication below, which
+        // is where a peer would have to publish a replacement config.
+        crate::config_gate::checkpoint(crate::config_gate::Stage::RevisionVerified)
+            .map_err(|error| WriteError::Unreadable(error.to_string()))?;
         // First-use and post-move-aside writers must stage the target before
         // writing snapshots, so a crash cannot publish mismatched names. A
         // `Rotating` record left by a returned error is unwound here; only a
@@ -1139,12 +1227,21 @@ impl PinStore {
             }
         }
         before_publish(&dir.store_dir);
+        // The final revision check, immediately before the rename and inside both
+        // locks held since it: every byte of this commit is now staged, and the
+        // config a save could publish from here on is excluded by `config.lock`.
+        // A replacement that took neither lock (a same-user write, ADR-0078's
+        // accepted residual) is still caught here.
+        verify_revision(revision, &self.route.config)?;
         // Immediately before the rename, re-check that this writer still holds
-        // the live lock name. A lock replaced while the old inode is held lets a
+        // the live lock names. A lock replaced while the old inode is held lets a
         // second writer lock the replacement concurrently; without this check
         // both read the same manifest and each publishes a next one, and the
         // last rename silently loses the other's approval.
         dir.verify_anchored(Some(&lock))?;
+        if let Some(config_lock) = &config_lock {
+            dir.verify_config_lock_anchored(config_lock)?;
+        }
         if self.injected_publish_failure() {
             return Err(WriteError::Unreadable(
                 "renaming pins.json: No space left on device (os error 28) (injected)".to_owned(),
@@ -1162,6 +1259,9 @@ impl PinStore {
         }
         // COMMIT POINT: nothing before this point may leave a staged record.
         rollback.disarm();
+        // Released here, after the rename and before the finalization and sweep:
+        // the config writer waits no longer than the review's commit point.
+        drop(config_lock);
         after_publish(&dir.store_dir);
 
         // COMMIT POINT has passed. A finalization failure is reported as a
@@ -1768,6 +1868,43 @@ fn should_finalize(live_header: Option<LockHeader>) -> bool {
     !matches!(live_header, Some(LockHeader::Live(_)))
 }
 
+/// Re-read the reviewed project config and refuse unless it is still the file
+/// that review read.
+///
+/// One function so the early check (before any snapshot byte is written) and the
+/// final one (immediately before the manifest rename) cannot drift apart: both
+/// must hold, and both are the same fence (#739 finding 1).
+fn verify_revision(revision: Option<&ProjectRevision>, config: &Path) -> Result<(), WriteError> {
+    match revision {
+        Some(revision) => revision.verify(config),
+        None => Ok(()),
+    }
+}
+
+/// Take the project config writer's lock for a commit that records a review.
+///
+/// Verified through the same store descriptor as every other name this commit
+/// touches, and created when absent exactly as the first `save` bootstrap does:
+/// a writer that starts after this commit must find and contend on this inode
+/// rather than create a second one.
+fn open_config_lock(
+    dir: &VerifiedStoreDir,
+    wait: std::time::Duration,
+) -> Result<OpenedLock, WriteError> {
+    let path = dir.store_dir.join(CONFIG_LOCK_FILE);
+    let lock = open_verified_lock_at(&dir.store_fd, OsStr::new(CONFIG_LOCK_FILE), dir.euid, &path)
+        .map_err(|error| WriteError::ConfigLockUnopenable(error_line(&error)))?;
+    match crate::host_paths::flock_exclusive_within(&lock.file, wait, |_| {})
+        .map_err(|error| WriteError::ConfigLockBusy(error_line(&error)))?
+    {
+        FlockWait::Acquired => Ok(lock),
+        FlockWait::TimedOut => Err(WriteError::ConfigLockBusy(format!(
+            "timed out after {}s waiting for another agent-vm config writer",
+            wait.as_secs()
+        ))),
+    }
+}
+
 /// One opened and verified project store.
 struct VerifiedStoreDir {
     projects_fd: OwnedFd,
@@ -1949,6 +2086,33 @@ impl VerifiedStoreDir {
         self.read_manifest_inner()
     }
 
+    /// Re-verify the live `config.lock` name against the inode this commit holds,
+    /// immediately before the manifest rename.
+    ///
+    /// Nothing this protocol runs unlinks that inode, so this can only fail on a
+    /// same-user replacement; when it does, the held descriptor no longer excludes
+    /// a config writer and the commit must not publish.
+    fn verify_config_lock_anchored(&self, held: &OpenedLock) -> Result<(), Problem> {
+        let live = rustix::fs::statat(
+            &self.store_fd,
+            OsStr::new(CONFIG_LOCK_FILE),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|_| Problem::Displaced)?;
+        // `st_dev` is 32-bit on macOS and 64-bit on Linux; the cast is what the
+        // neighbouring fence uses, and clippy rejects a conversion that is a
+        // no-op on the platform it runs on.
+        let live_identity = FileIdentity {
+            dev: live.st_dev as u64,
+            ino: live.st_ino,
+        };
+        if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
+            || live_identity != held.identity
+        {
+            return Err(Problem::Displaced);
+        }
+        Ok(())
+    }
     fn read_manifest_force(&self, force: bool) -> Result<Option<ManifestState>, WriteError> {
         match self.read_manifest_inner() {
             Ok(None) => Ok(None),

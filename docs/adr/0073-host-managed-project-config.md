@@ -258,12 +258,13 @@ the commands that treat it as fatal do so exactly as before.
   #749 replaced its `allow_tools` with declaration authority, `default_tools`
   and `use_tools`; `allow_tools` is now refused rather than unimplemented.
   **Amended in 0.8.9:** #738 made every tier's set tables inert declarations, and
-  #739 part A ships the `agent-vm config` verb itself with `show` (the resolved
-  configuration) and `rm` (removal of the config, its pins and snapshots). Its
-  `edit`, `diff` and `approve` subcommands are parts B and C of #739; until they
-  land, a `trust = false` source is approved by answering an eligible launch's
-  review prompt, and the refusal that names those commands is advice for the part
-  that will provide them.
+  #739 ships the `agent-vm config` verb: part A added `show` (the resolved
+  configuration) and `rm` (removal of the config, its pins and snapshots); part B
+  adds `diff` (the read-only review, exit 1 when it prints) and `approve` (the
+  interactive review and the digest-bound `--expect` form), per
+  [ADR-0085](0085-config-diff-and-approve-consent.md). `edit` is part C; until it
+  lands, edit the printed project-config path directly. `trust = false` sources are
+  approved by `config approve` or by answering an eligible launch's review prompt.
   **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier
   ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 

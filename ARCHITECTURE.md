@@ -81,8 +81,10 @@ crates/agent-vm/src/
 ├── image_publish.rs        # staging, native publication, requested-reference rollback
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-├── config_cmd.rs           # `config` verb group: pre-runtime `show` and `rm` (#739)
+├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `rm` (#739)
 │   ├── show.rs             #   the effective configuration, read-only
+│   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
+│   ├── approve.rs          #   interactive review and `--expect`, one consent kernel
 │   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
 ├── access_cmd.rs           # the `access` report and allow/allowances/revoke (ADR-0064, ADR-0066)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
@@ -102,7 +104,8 @@ crates/agent-vm/src/
 │   ├── store.rs            #   verified pin-store reads, locks, generations and commits
 │   ├── diff.rs             #   bounded escaped review transcript
 │   └── prompt.rs           #   foreground-terminal approval input
-├── pins_cmd.rs             # launch-only review gate and best-effort active baseline
+├── pins_cmd.rs             # the one review/commit path: launch gate, `approve`, `--expect`
+│                           #   (`commit_reviewed`: exact reviewed set, revision-fenced)
 └── …                       # clipboard, setup, user, env_flag, …
 
 vendor/agent-vm-images/      # contributor-only pinned independent image sources
@@ -152,7 +155,13 @@ A launch is one pass, and the ordering is load-bearing:
    top-level `--`). Selection is parse time: argv and catalog reads only, no side
    effect. A typed pending-pin refusal then passes through `pins_cmd::gate`
    before `cli::parse_from`: only a real foreground launch route can review and
-   approve it; every other route keeps the refusal and writes nothing.
+   approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
+   the one commit `config approve` (interactive or `--expect`) also uses. Every
+   entry point inserts exactly the `(key, digest)` set the prompt returned, then
+   re-verifies the project-config revision it reviewed while holding
+   `config.lock` and `pins.lock` from that check through the `pins.json` rename,
+   so no replacement config can receive the approval. Every other route keeps
+   the refusal and writes nothing.
 1. `main()` captures the target's requested credential names, before any child or
    worker exists.
 2. `main()` resolves and version-verifies the bundled `msb`, then points

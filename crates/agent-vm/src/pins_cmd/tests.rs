@@ -241,10 +241,14 @@ fn a_pending_launch_in_an_eligible_terminal_prompts_once_and_continues() {
         after.iter().any(|name| name == "pins.lock"),
         "the commit created the lock: {after:?}"
     );
+    assert!(
+        after.iter().any(|name| name == "config.lock"),
+        "the commit took the config writer's lock: {after:?}"
+    );
     assert_eq!(
-        before.len() + 3,
+        before.len() + 4,
         after.len(),
-        "only the lock, the manifest and one snapshot were added: {before:?} -> {after:?}"
+        "only the two locks, the manifest and one snapshot were added: {before:?} -> {after:?}"
     );
     assert_eq!(
         after
@@ -363,28 +367,21 @@ fn a_truncated_review_refuses_with_the_cap_named_and_asks_nothing() {
         transcript.contains(&format!("current {candidate}")),
         "the exact candidate digest is named: {transcript}"
     );
-    // Advice that is true today: reduce the input and run an eligible launch
-    // again. The batch commands are named as future, not as available now.
+    // The advice is the non-interactive workflow this release ships, bound to
+    // the digest the refusal printed, and it never offers the escaped path as a
+    // flag value.
     assert!(
-        transcript.contains("Reduce the source so its whole review fits"),
+        transcript.contains("Review it with `agent-vm config diff`"),
         "{transcript}"
     );
     assert!(
-        transcript.contains("then run an eligible launch\nagain (a tool verb, `run` or `--`)"),
-        "the available remedy is a launch, not a command this release lacks: {transcript}"
+        transcript.contains(&format!(
+            "`agent-vm config approve --expect SOURCE={candidate}`"
+        )),
+        "the advice names the alias placeholder and the exact digest: {transcript}"
     );
     assert!(
-        transcript.contains("`agent-vm config diff`")
-            && transcript.contains("`agent-vm config approve`"),
-        "both future command names are kept: {transcript}"
-    );
-    assert!(
-        transcript.contains("in a later release")
-            && transcript.contains("not available in this one"),
-        "and are marked as not available in this release: {transcript}"
-    );
-    assert!(
-        !transcript.contains("--expect")
+        !transcript.contains("SOURCE=/")
             && !transcript.contains("give it the source's actual path"),
         "the escaped display is not offered as a flag value: {transcript}"
     );
@@ -527,9 +524,14 @@ fn a_committed_with_warning_receipt_is_printed_and_the_launch_continues() {
     store.faults.fail_finalize = true;
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
-    let decided =
-        approve_interactively_with(&store, &refusal, &mut terminal, &mut transcript, 1_000)
-            .expect("a post-commit warning is not an error");
+    let decided = review_and_commit(
+        &store,
+        &refusal.batch(),
+        &mut terminal,
+        &mut transcript,
+        1_000,
+    )
+    .expect("a post-commit warning is not an error");
     assert_eq!(decided, Interactive::Approved);
     let transcript = String::from_utf8(transcript).unwrap();
     assert!(transcript.contains("==> approved repo "), "{transcript}");
@@ -624,9 +626,9 @@ fn approve_for_test(fixture: &Fixture) {
         .expect("the rewritten source is pending");
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
-    approve_interactively_with(
+    review_and_commit(
         &fixture.pin_store(),
-        &refusal,
+        &refusal.batch(),
         &mut terminal,
         &mut transcript,
         2_000,
@@ -643,9 +645,9 @@ fn record_active_after_a_reset_writes_nothing() {
     let refusal = fixture.refusal();
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
-    approve_interactively_with(
+    review_and_commit(
         &fixture.pin_store(),
-        &refusal,
+        &refusal.batch(),
         &mut terminal,
         &mut transcript,
         1_000,
@@ -758,9 +760,9 @@ fn a_load_with_no_inactive_approval_records_nothing() {
     let refusal = fixture.refusal();
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
-    approve_interactively_with(
+    review_and_commit(
         &fixture.pin_store(),
-        &refusal,
+        &refusal.batch(),
         &mut terminal,
         &mut transcript,
         1_000,
@@ -791,9 +793,9 @@ fn a_held_lock_is_reported_as_a_failed_recording() {
     let refusal = fixture.refusal();
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
-    approve_interactively_with(
+    review_and_commit(
         &fixture.pin_store(),
-        &refusal,
+        &refusal.batch(),
         &mut terminal,
         &mut transcript,
         1_000,
@@ -884,7 +886,7 @@ fn a_commit_that_names_no_entry_is_still_printed() {
         },
     };
     let mut transcript = Vec::new();
-    print_commit(&mut transcript, &refusal, &committed).unwrap();
+    print_commit(&mut transcript, refusal.entries(), &committed).unwrap();
     let transcript = String::from_utf8(transcript).unwrap();
     assert!(
         transcript.contains("==> approved /tmp/not-inspected sha256:"),

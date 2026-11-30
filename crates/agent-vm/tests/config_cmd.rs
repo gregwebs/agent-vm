@@ -393,3 +393,249 @@ fn rm_then_show_uses_the_implicit_home_source() {
     );
     assert!(stdout.contains("sources: implicit\n"), "{stdout}");
 }
+
+/// One `trust = false` source under its own name, declared in the project.
+fn declared_source(h: &Harness, name: &str, file: &str, body: &[u8]) -> PathBuf {
+    let path = h.project_root.join(file);
+    write(&path, body);
+    h.write_project(format!("[[sources]]\nname = \"{name}\"\npath = \"./{file}\"\n").as_bytes());
+    path
+}
+
+/// #739 finding 9: a matching source has nothing to review, prints nothing and
+/// exits 0. The status is asserted separately from stdout because the contract is
+/// "0 means no difference", not "the command ran".
+#[test]
+fn diff_exits_zero_and_prints_nothing_when_every_source_matches() {
+    let h = Harness::new();
+    let source = declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    source_pins::approve(&h.home_root, &h.project_root, &source);
+    let out = h.run(&["config", "diff"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(out.stdout.is_empty(), "nothing to review prints no diff");
+    assert!(
+        stderr.contains("matches an approved version; nothing to review"),
+        "{stderr}"
+    );
+}
+
+/// #739 finding 9: a changed source prints its review and exits 1, and the final
+/// stderr line names the changed alias.
+#[test]
+fn diff_prints_the_review_and_exits_one_for_a_changed_source() {
+    let h = Harness::new();
+    let source = declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    let baseline = source_pins::approve(&h.home_root, &h.project_root, &source);
+    write(&source, b"image = \"example.com/a:1\"\nnew_key = true\n");
+    let current = source_pins::sha256_hex(&std::fs::read(&source).unwrap());
+
+    let out = h.run(&["config", "diff"]);
+    let stdout = stdout_of(&out);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let path = source.display().to_string();
+    assert!(
+        stdout.contains(&format!("--- {path}\t(last approved sha256:{baseline})\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("+++ {path}\t(current sha256:{current})\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+new_key = true\n"), "{stdout}");
+    assert!(
+        stderr.contains("1 pinned source(s) differ from the approved version: repo"),
+        "{stderr}"
+    );
+}
+
+/// `diff` never writes: the manifest, snapshot and lock header are byte-identical
+/// after a review of a changed source.
+#[test]
+fn diff_writes_nothing() {
+    let h = Harness::new();
+    let source = declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    let baseline = source_pins::approve(&h.home_root, &h.project_root, &source);
+    write(&source, b"image = \"example.com/a:2\"\n");
+    let store = h.store_dir();
+    let manifest = source_pins::manifest_bytes(&store).unwrap();
+    let snapshot = std::fs::read(source_pins::snapshot_path(&store, &baseline)).unwrap();
+    let lock = std::fs::read(store.join("pins.lock")).unwrap();
+
+    let out = h.run(&["config", "diff"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert_eq!(source_pins::manifest_bytes(&store).unwrap(), manifest);
+    assert_eq!(
+        std::fs::read(source_pins::snapshot_path(&store, &baseline)).unwrap(),
+        snapshot
+    );
+    assert_eq!(std::fs::read(store.join("pins.lock")).unwrap(), lock);
+}
+
+/// `approve` without `--expect` needs this project's interactive terminal; with
+/// no terminal it refuses and writes no store byte.
+#[test]
+fn approve_without_a_terminal_refuses_and_writes_nothing() {
+    let h = Harness::new();
+    declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    let out = h.run(&["config", "approve"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("no interactive terminal to review them on"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("agent-vm config approve --expect SOURCE=sha256:HEX"),
+        "{stderr}"
+    );
+    assert!(
+        source_pins::manifest_bytes(&h.store_dir()).is_none(),
+        "a refused approval wrote a manifest"
+    );
+    assert!(
+        source_pins::entries(&h.store_dir())
+            .iter()
+            .all(|entry| entry == "config.toml"),
+        "a refused approval created store state"
+    );
+}
+
+/// `--expect` records exactly the inspected digest, and the same `diff` that
+/// printed it then reports no difference.
+#[test]
+fn approve_expect_records_exactly_the_reviewed_digest() {
+    let h = Harness::new();
+    let source = declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    let digest = source_pins::sha256_hex(&std::fs::read(&source).unwrap());
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{digest}"),
+    ]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("==> approved repo "), "{stderr}");
+    let manifest = String::from_utf8(source_pins::manifest_bytes(&h.store_dir()).unwrap()).unwrap();
+    assert!(manifest.contains(&digest), "{manifest}");
+    assert!(
+        source_pins::entries(&h.store_dir())
+            .iter()
+            .any(|entry| entry.starts_with("pin-") && entry.ends_with(".toml")),
+        "the approved bytes are kept for the next review"
+    );
+    let diff = h.run(&["config", "diff"]);
+    assert_eq!(diff.status.code(), Some(0), "{}", stderr_of(&diff));
+    assert!(diff.stdout.is_empty(), "{}", stdout_of(&diff));
+}
+
+/// #739 finding 5: a stale digest refuses the whole batch and names both digests.
+#[test]
+fn approve_expect_mismatch_writes_nothing() {
+    let h = Harness::new();
+    declared_source(&h, "repo", "repo.toml", b"image = \"example.com/a:1\"\n");
+    let wrong = "0".repeat(64);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{wrong}"),
+    ]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is sha256:"),
+        "the actual digest is named: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("not sha256:{wrong}")),
+        "the expected digest is named: {stderr}"
+    );
+    assert!(stderr.contains("config diff"), "{stderr}");
+    assert!(source_pins::manifest_bytes(&h.store_dir()).is_none());
+}
+
+/// #739 finding 5: `--expect` verifies equality against every declared
+/// `trust = false` alias. A subset refuses even when the omitted source is
+/// already approved; a repeated alias is a usage error before any store work; a
+/// `trust = true` alias is not a pinned source.
+#[test]
+fn approve_expect_requires_every_declared_pinned_source_exactly_once() {
+    let h = Harness::new();
+    let a = h.project_root.join("a.toml");
+    let b = h.project_root.join("b.toml");
+    write(&a, b"# a\n");
+    write(&b, b"# b\n");
+    h.write_project(
+        b"[[sources]]\nname = \"a\"\npath = \"./a.toml\"\n\
+          [[sources]]\nname = \"b\"\npath = \"./b.toml\"\n",
+    );
+    let a_digest = source_pins::sha256_hex(b"# a\n");
+    let subset = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("a=sha256:{a_digest}"),
+    ]);
+    let stderr = stderr_of(&subset);
+    assert_eq!(subset.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the trust = false source b is not named by --expect"),
+        "{stderr}"
+    );
+    assert!(
+        source_pins::manifest_bytes(&h.store_dir()).is_none(),
+        "a subset wrote approvals"
+    );
+
+    let repeated = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("a=sha256:{a_digest}"),
+        "--expect",
+        &format!("a=sha256:{a_digest}"),
+    ]);
+    let stderr = stderr_of(&repeated);
+    assert_eq!(repeated.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("named more than once"), "{stderr}");
+    assert!(
+        source_pins::manifest_bytes(&h.store_dir()).is_none(),
+        "a usage error wrote approvals"
+    );
+
+    // A `trust = true` alias is not declared as pinned, so `--expect` refuses it
+    // before reading any source. The home source is the implicit trusted one.
+    h.write_project(
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\n\
+          [[sources]]\nname = \"a\"\npath = \"./a.toml\"\n",
+    );
+    let trusted = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("home=sha256:{a_digest}"),
+    ]);
+    let stderr = stderr_of(&trusted);
+    assert_eq!(trusted.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("no trust = false source is named home"),
+        "{stderr}"
+    );
+    assert!(source_pins::manifest_bytes(&h.store_dir()).is_none());
+}
+
+/// The third status: a read failure is trouble (2), not "a diff was printed"
+/// (1). Keeping it distinct is what makes `diff` scriptable.
+#[test]
+fn diff_reports_a_read_failure_as_status_two() {
+    let h = Harness::new();
+    h.write_project(b"image = [\n");
+    let out = h.run(&["config", "diff"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("error:"), "{stderr}");
+    assert!(out.stdout.is_empty(), "a failure prints no transcript");
+}
