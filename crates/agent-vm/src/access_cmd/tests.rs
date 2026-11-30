@@ -430,6 +430,39 @@ async fn every_untrusted_cell_is_escaped() {
     );
 }
 
+/// #744: a forged ID is text from a refused guest, so it must not set the
+/// table's layout or cost the viewer the whole table. 65 536 characters is where
+/// `{:<width$}` gives up with "Formatting argument out of range"; 162 is well
+/// before that and used to push every later column off the screen.
+#[tokio::test]
+async fn a_forged_id_cannot_widen_the_table_or_panic_it() {
+    for forged in ["f".repeat(162), "e".repeat(200_000)] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session_dir(root.path());
+        let mut wide = entry(&forged, address("203.0.113.10", 443), NOW - 1_000);
+        wide.last_site = "tcp-syn".into();
+        // A good row in the same table, which a panic used to take with it.
+        let good = entry("aaaaaaaa", address("198.51.100.8", 443), NOW - 500);
+        dir.write(&snapshot("0a1b2c3d", NOW - 5_000, vec![wide, good]), NOW)
+            .unwrap();
+
+        let (status, out, err) = run_logged(&dir, table_args()).await;
+        assert_eq!(status, 0, "{} wide: {out}{err}", forged.len());
+        assert!(out.contains("aaaaaaaa"), "the good row survives: {out}");
+        assert!(out.contains("[truncated]"), "a cut cell says so: {out}");
+        // The ID column is the renderer's, not the log's: every data line's ID
+        // cell is bounded, whatever the forged row holds.
+        for line in out.lines().skip(1) {
+            let id = line.split("  ").next().unwrap_or_default();
+            assert!(
+                id.chars().count() <= 120,
+                "{} chars of ID: {line}",
+                id.chars().count()
+            );
+        }
+    }
+}
+
 /// #598: `reason()` escapes the untrusted text it names exactly once, and both
 /// surfaces print that text, so `access allow`'s error and the table's ACTION
 /// cell must show the record's bytes alike. A backslash is the discriminating
@@ -1503,6 +1536,15 @@ fn allow_in_session(id: &str, project: bool, session: &str) -> AccessSubcommand 
     })
 }
 
+fn revoke_in_session(destination: &str, session: &str) -> AccessSubcommand {
+    AccessSubcommand::Revoke(RevokeArgs {
+        destination: destination.to_owned(),
+        project: false,
+        session_only: false,
+        session: Some(session.to_owned()),
+    })
+}
+
 /// C1: `allow` (session), `allow --project`, the table's applied row, the
 /// listing, and `revoke`, all in process against one live session.
 #[tokio::test]
@@ -2290,13 +2332,9 @@ async fn allow_names_the_session_that_holds_a_qualified_id() {
     assert_eq!(live_view(root.path()).allowances().len(), 0, "no record");
 }
 
-/// `allow`, `allowances` and `egress` share one `--session` rule
-/// ([`parse_session_flag`]), so all three answer a value that is not an ID with
+/// `allow`, `allowances`, `egress` and `revoke` share one `--session` rule
+/// ([`parse_session_flag`]), so all four answer a value that is not an ID with
 /// the same line, before they look anything up, and none of them acts on it.
-///
-/// `revoke` is deliberately absent: it still compares the flag as text and
-/// deletes the project record before it notices, which is a defect of its own
-/// (recorded in the PR 1 verification report, out of this change's scope).
 #[tokio::test]
 async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words() {
     let root = tempfile::tempdir().unwrap();
@@ -2311,7 +2349,7 @@ async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words(
     dir.write(&ended, NOW).unwrap();
     let view = live_view(root.path());
 
-    let verbs: [(&str, AccessSubcommand); 3] = [
+    let verbs: [(&str, AccessSubcommand); 4] = [
         (
             "allow",
             AccessSubcommand::Allow(AllowArgs {
@@ -2327,6 +2365,10 @@ async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words(
             }),
         ),
         ("egress", egress_request(Some("nothex"))),
+        (
+            "revoke",
+            revoke_in_session("tcp://[203.0.113.10/32]:443", "nothex"),
+        ),
     ];
     for (verb, command) in verbs {
         let (status, out, err) = run_command(root.path(), command, &view).await;
@@ -2338,6 +2380,54 @@ async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words(
         assert_eq!(out, "", "{verb}");
     }
     assert_eq!(live_view(root.path()).allowances().len(), 0, "no record");
+}
+
+/// #742: a `--session` that is not an ID is an argument error, so it costs
+/// nothing — not the project record `revoke` used to delete before noticing. A
+/// well-formed ID that names no session still costs the record (R10/V7): that is
+/// a lookup miss, and the difference is the point.
+#[tokio::test]
+async fn revoke_rejects_a_malformed_session_at_no_cost() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut ended = snapshot(
+        "00000001",
+        NOW - 20_000,
+        vec![entry("aaaaaaa1", address("203.0.113.10", 443), NOW - 1_000)],
+    );
+    ended.info.socket = false;
+    ended.ended_ms = Some(NOW - 500);
+    dir.write(&ended, NOW).unwrap();
+    let view = live_view(root.path());
+    let destination = "tcp://[203.0.113.10/32]:443";
+
+    // An ended session records the allowance for the next launch, so there is a
+    // record the malformed flag could cost.
+    let (status, out, err) = run_command(root.path(), allow("aaaaaaa1", true), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(live_view(root.path()).allowances().len(), 1, "the record");
+
+    let (status, out, err) =
+        run_command(root.path(), revoke_in_session(destination, "zz"), &view).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert_eq!(err, "`--session` takes an 8-hex session ID\n");
+    assert_eq!(out, "", "nothing was listed or revoked: {out}");
+    assert_eq!(
+        live_view(root.path()).allowances().len(),
+        1,
+        "an argument error must not cost the record"
+    );
+
+    // The lookup miss keeps its delete, and still says that it happened.
+    let (status, _, err) = run_command(
+        root.path(),
+        revoke_in_session(destination, "00000009"),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("the project record was deleted"), "{err}");
+    assert_eq!(live_view(root.path()).allowances().len(), 0);
 }
 
 /// Two entries of one ID cannot be resolved by any flag, so `allow` refuses
