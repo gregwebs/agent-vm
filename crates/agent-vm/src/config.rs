@@ -1932,8 +1932,9 @@ pub(crate) enum ToolField {
     Credentials,
     Tools,
     Persist,
-    // Appended last: `each_differing_field_is_reported_individually_in_fixed_order`
-    // and the multi-field ordering test depend on this sequence.
+    // Appended last: `whole_definition_merge_never_fills_user_omissions` pins the
+    // tail of this sequence, and `each_differing_field_is_reported_individually_in_fixed_order`
+    // pins each field's position individually.
     InteractiveShell,
     Env,
     NetworkRequests,
@@ -12331,7 +12332,12 @@ args = 7
             assert_eq!(conflicts[0].fields(), &[expected]);
         }
 
-        // New fields stay last so existing warning ordering does not change.
+        // New fields stay last so existing warning ordering does not change. This
+        // fixture cannot produce a `mounts` difference — a project tool may not
+        // declare mounts at all — so it pins `herdr_agent` after
+        // `network_requests` and nothing more. The `mounts` → `herdr_agent` tail is
+        // pinned by `whole_definition_merge_never_fills_user_omissions`, which is
+        // the test to keep honest when a field is added.
         let project_body = base
             .replace("interactive_shell = false", "interactive_shell = true")
             .replace("env = { A = \"1\" }", "env = { A = \"2\" }")
@@ -12352,7 +12358,8 @@ args = 7
                 ToolField::NetworkRequests,
                 ToolField::HerdrAgent
             ],
-            "herdr_agent must be reported last"
+            "herdr_agent is reported after network_requests; the mounts → herdr_agent tail is \
+             `whole_definition_merge_never_fills_user_omissions`'s, not this fixture's"
         );
         assert_eq!(ToolField::Env.as_str(), "env");
         assert_eq!(ToolField::HerdrAgent.as_str(), "herdr_agent");
