@@ -360,6 +360,15 @@ pub(crate) enum WriteError {
     Unsettled,
     Displaced,
     LockBusy(String),
+    /// Another writer held `config.lock` past the wait. Kept apart from
+    /// [`Self::LockBusy`] because the lock, the remedy and the reporting store
+    /// differ: this one is the project config writer's, and the operator who
+    /// sees it is reviewing approvals, not pin state.
+    ConfigLockBusy(String),
+    /// `config.lock` could not be opened or created (a directory at the name,
+    /// `EACCES`, `ENOTDIR`). Kept apart from [`Self::Unreadable`] because the
+    /// failure is on the write path, and waiting will not help.
+    ConfigLockUnopenable(String),
     /// The reviewed incarnation is no longer the live one.
     IncarnationChanged,
     /// The store was reset or recreated after the review.
@@ -404,6 +413,13 @@ impl WriteError {
             Self::LockBusy(error) => {
                 format!("the source pin store is busy ({error}); nothing was written")
             }
+            Self::ConfigLockBusy(error) => format!(
+                "this project's config is being written by another agent-vm process ({error}); nothing was recorded — wait for it, then rerun"
+            ),
+            Self::ConfigLockUnopenable(error) => format!(
+                "this project's config lock {} could not be opened or created ({error}); nothing was recorded — waiting will not help, so check that the project store directory is writable and that {} is a regular file this user owns",
+                CONFIG_LOCK_FILE, CONFIG_LOCK_FILE
+            ),
             Self::IncarnationChanged => {
                 "the source pin store incarnation changed while you were reviewing; nothing was approved — rerun to review again".to_owned()
             }
@@ -1877,13 +1893,13 @@ fn open_config_lock(
 ) -> Result<OpenedLock, WriteError> {
     let path = dir.store_dir.join(CONFIG_LOCK_FILE);
     let lock = open_verified_lock_at(&dir.store_fd, OsStr::new(CONFIG_LOCK_FILE), dir.euid, &path)
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        .map_err(|error| WriteError::ConfigLockUnopenable(error_line(&error)))?;
     match crate::host_paths::flock_exclusive_within(&lock.file, wait, |_| {})
-        .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+        .map_err(|error| WriteError::ConfigLockBusy(error_line(&error)))?
     {
         FlockWait::Acquired => Ok(lock),
-        FlockWait::TimedOut => Err(WriteError::LockBusy(format!(
-            "timed out after {}s waiting for another agent-vm config writer; nothing was recorded",
+        FlockWait::TimedOut => Err(WriteError::ConfigLockBusy(format!(
+            "timed out after {}s waiting for another agent-vm config writer",
             wait.as_secs()
         ))),
     }

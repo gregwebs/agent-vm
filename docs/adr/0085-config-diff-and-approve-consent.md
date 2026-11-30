@@ -64,20 +64,42 @@ refusals carry it into the review batch; `PinStore::update_fenced` re-reads
 `config.toml` and refuses with `ConfigReplaced` if the file is absent, symlinked,
 a different inode or different bytes.
 
-**What that guarantees, precisely:** an approval is recorded only if the
-`config.toml` the operator reviewed is still the live file at the moment of the
-commit, and no config writer can replace it from the final verification through
-the `pins.json` rename. The pin key is only the normalized source path, so an
-approval recorded under a replacement would be **inherited** by that replacement
-— the same path and digest with `allow = true` would make that source's image,
-mounts, network, defaults and tools live authority the operator never reviewed.
-That is why the fence is a lock protocol and not one read.
+**What that guarantees, precisely:** no config writer that goes through
+agent-vm can replace the file from the commit's first verification through the
+`pins.json` rename, because the commit holds that writer's own lock across both
+(measured: `image set-default` and `config rm` started inside the window block
+and finish after the rename). A same-user write that takes no lock is **not**
+excluded; it lands if it starts after the final check has read the file. That
+interval measures 0.3–2.4 ms in practice, and the commit's own staging temporary
+advertises its opening, so a watched store is entered on almost every attempt
+(11 of 12 measured) rather than by luck. Microseconds would have been the wrong
+word for it: this is aimable, not merely hittable.
+
+The pin key is only the normalized source path, so an approval recorded under a
+replacement would be **inherited** by that replacement — the same path and
+digest with `allow = true` would make that source's image, mounts, network,
+defaults and tools live authority the operator never reviewed. That is why the
+fence is a lock protocol and not one read.
+
+**What it does not bound.** The fence bounds the *record*, not the authority. The
+project config is never itself part of a review, so the same out-of-band
+`allow = true` reaches the same inheritance after any approval, with no window
+and no crashed removal needed; closing that would take binding approvals to the
+config's declarations, which this design does not do (ADR-0077 pins source
+content). A future round should not try to close "R' inherits" with another
+lock.
 
 **How it is enforced.** A commit that records a review takes `config.lock`
 first, then `pins.lock`, and holds both across the final revision verification
 and the manifest rename, releasing `config.lock` only after the commit point.
-The verification runs twice: once when the commit starts, so a refusal precedes
-every staged byte, and once immediately before the rename, under the held pair.
+The verification runs twice: once when the commit starts, so a refusal there
+precedes every staged byte, and once immediately before the rename, under the
+held pair. A refusal at the *final* check does not precede every staged byte: it
+has already taken `config.lock` (creating it when absent) and written the
+refused digest's snapshot. Neither is authority — a snapshot records bytes the
+operator was shown, and `pins.json` is what grants them — but the earlier claim
+was true only of the early refusal. The second check is load-bearing: 9 writes
+that had passed the first check were refused by it.
 The shared `pins_cmd::commit_reviewed` is the only commit, so the launch gate,
 interactive `config approve` and `--expect` cannot grow a weaker path. This is
 the order ADR-0078 Decision 7 establishes for `config rm`, and the only order any
@@ -85,8 +107,9 @@ commit needing both locks may use: a save takes `config.lock` alone and never
 `pins.lock`, so no pair of commits can wait on each other. Prompts stay outside
 both locks.
 
-The residual is ADR-0078's accepted one: a same-user write that takes neither
-lock can still land between the final verification and the rename.
+The residual is ADR-0078's accepted one, quantified above: a same-user write that
+takes neither lock can land after the final check, aimably, and no lock can
+exclude a process that takes none.
 
 ## Decision 4: `--expect` is a consent model, not a filter
 

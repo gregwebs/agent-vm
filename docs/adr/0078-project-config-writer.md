@@ -222,9 +222,12 @@ and approval remain separate authorities.
 ## Accepted limits
 
 - The final fence and `renameat` are separate operations. A same-user `chmod` or
-  rename can land in that gap. ADR-0085's approval commit narrows the same gap
-  for itself by holding `config.lock` across it, but a same-user write that takes
-  no lock can still land between its final revision check and its rename.
+  rename can land in that gap. ADR-0085's approval commit narrows the gap
+  further by holding `config.lock` across it, which excludes every writer that
+  goes through agent-vm, but a same-user write that takes no lock still lands if
+  it starts after the final check: a measured 0.3–2.4 ms, signalled by the
+  staging temporary, so an aiming process enters it almost every time. The
+  approval fence therefore bounds the record, not who may edit a project config.
 - Alias ancestry is verified during the walk. If a parent is replaced later, the
   replacement is caught only when that level's own canonical-identity tie is
   checked.
@@ -251,7 +254,7 @@ and the review commit are joint protocols, and both use Decision 7's order.
 holding `config.lock` then `pins.lock` from the final verification through the
 `pins.json` rename, so an approval cannot be recorded for a config that a writer
 replaced — the pair stops the writer, and the second check catches a same-user
-write. Decision 7's order is therefore the order every commit that needs both locks
+write that has completed before it reads. Decision 7's order is therefore the order every commit that needs both locks
 uses, not `rm`'s alone. `config edit` is still part C. #749 owns
 `default_tools`, `use_tools`, and `RawConfig`; the writer preserves those keys
 byte-for-byte and adds neither fields nor a schema registry.
