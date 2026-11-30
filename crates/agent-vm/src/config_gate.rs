@@ -33,6 +33,10 @@ pub(crate) enum Stage {
     /// An approval this process rendered and the operator answered is about to be
     /// recorded: the review is complete and the commit has not started.
     ApprovalPending,
+    /// The reviewed config revision was just verified under `config.lock` and
+    /// `pins.lock`, and nothing has been published: a replacement that lands now
+    /// is what the held pair and the final check are for.
+    RevisionVerified,
 }
 
 impl Stage {
@@ -43,6 +47,7 @@ impl Stage {
             Self::ConfigUnlinked => "config-unlinked",
             Self::ManifestUnlinked => "manifest-unlinked",
             Self::ApprovalPending => "approval-pending",
+            Self::RevisionVerified => "revision-verified",
         }
     }
 }

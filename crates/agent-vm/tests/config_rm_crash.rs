@@ -702,3 +702,129 @@ fn diff_and_approve_refuse_across_a_live_removal_marker() {
     let status = child.wait().expect("reap `config rm`");
     assert!(status.success(), "the paused removal finishes");
 }
+
+/// #739 finding 1, the window **after** the check: a project config replaced
+/// between the revision verification and the manifest rename.
+///
+/// The earlier row replaces the config *before* the commit starts, so it never
+/// exercised the interval the correctness review found: the pin key is only the
+/// source path, so an approval recorded against a live R' is inherited by R' even
+/// when R' declares the same source with `allow = true` and that file's image,
+/// mounts, network, defaults and tools become authority the operator never
+/// reviewed.
+///
+/// Two properties, both from the real binary:
+///
+/// 1. **the writer is excluded**: at the pause the commit holds `config.lock`
+///    *and* `pins.lock`, so no `ProjectConfigStore::save` can publish there. A
+///    mutant that drops the pair leaves `config.lock` free at this point.
+/// 2. **the replacement cannot be approved under**: the config published in the
+///    window is caught by the final revision check, so the approval is refused
+///    and a launch under R' gains nothing from the source.
+#[test]
+fn a_config_replaced_after_verification_refuses_and_records_no_approval() {
+    use std::os::fd::AsRawFd as _;
+
+    let h = Harness::new();
+    h.write_project();
+    write(
+        &h.source(),
+        b"image = \"localhost:1/repo:latest\"\n\
+          [[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    let digest = source_pins::sha256_hex(&std::fs::read(h.source()).expect("the source bytes"));
+
+    let mut gate = ConfigGate::new(&h.state_root);
+    let mut cmd = h.base_command();
+    gate.attach(&mut cmd);
+    cmd.args([
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{digest}"),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = cmd.spawn().expect("spawn `config approve`");
+
+    // The pause: the review is answered, the store is classified and the reviewed
+    // revision has been verified; nothing has been published.
+    let checkpoint = loop {
+        let (observed, checkpoint) = gate.expect(CHILD_BOUND);
+        if observed == "revision-verified" {
+            break checkpoint;
+        }
+        checkpoint.reply("continue");
+    };
+
+    // Property 1: the pair is held here, so the config writer cannot publish a
+    // replacement in this interval. A `flock` from this process is a real second
+    // holder: `flock` is per open file description, not per process.
+    for held in [h.config().with_file_name("config.lock"), h.pins_lock()] {
+        let peer = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&held)
+        {
+            Ok(peer) => peer,
+            Err(error) => panic!(
+                "{}: the paused commit never took it ({error})",
+                held.display()
+            ),
+        };
+        assert_eq!(
+            unsafe { libc::flock(peer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1,
+            "{} is not held by the paused commit",
+            held.display()
+        );
+    }
+
+    // Property 2: R' names the same source path and digest, and declares it
+    // `allow = true`, so the approval the review is about to record would make
+    // that source's authority live. A same-user write is the one replacement no
+    // lock can stop (ADR-0078's accepted residual), so the final revision check
+    // is what has to catch it.
+    let r_prime = b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n\
+                    trust = false\nallow = true\n";
+    write(&h.config(), r_prime);
+    checkpoint.reply("continue");
+
+    let refused = child.wait_with_output().expect("reap `config approve`");
+    let stderr = stderr_of(&refused);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "the approval was recorded under a config nobody reviewed: {stderr}"
+    );
+    assert!(
+        stderr.contains("this project's config was replaced"),
+        "the refusal names the replaced config: {stderr}"
+    );
+    assert!(
+        !h.manifest().exists(),
+        "a refused approval publishes no manifest"
+    );
+
+    // And a launch under R' gains nothing: the source is still unreviewed, so the
+    // load refuses before the authority-bearing tier is built, and neither the
+    // source's image nor its tool reaches the launch.
+    let show = h.run(&["config", "show"]);
+    let shown = stdout_of(&show) + &stderr_of(&show);
+    assert_eq!(show.status.code(), Some(1), "{shown}");
+    assert!(
+        shown.contains("not approved") || shown.contains("config approve"),
+        "R' is refused as an unapproved source: {shown}"
+    );
+    assert!(
+        !shown.contains("localhost:1/repo:latest"),
+        "R' adopted the source's image: {shown}"
+    );
+    let launched = h.run(&["lint"]);
+    let launch_notes = stdout_of(&launched) + &stderr_of(&launched);
+    assert_eq!(launched.status.code(), Some(1), "{launch_notes}");
+    assert!(
+        !launch_notes.contains("localhost:1/repo:latest"),
+        "a launch under R' gained the source's authority: {launch_notes}"
+    );
+}

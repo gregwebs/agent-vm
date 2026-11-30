@@ -241,10 +241,14 @@ fn a_pending_launch_in_an_eligible_terminal_prompts_once_and_continues() {
         after.iter().any(|name| name == "pins.lock"),
         "the commit created the lock: {after:?}"
     );
+    assert!(
+        after.iter().any(|name| name == "config.lock"),
+        "the commit took the config writer's lock: {after:?}"
+    );
     assert_eq!(
-        before.len() + 3,
+        before.len() + 4,
         after.len(),
-        "only the lock, the manifest and one snapshot were added: {before:?} -> {after:?}"
+        "only the two locks, the manifest and one snapshot were added: {before:?} -> {after:?}"
     );
     assert_eq!(
         after

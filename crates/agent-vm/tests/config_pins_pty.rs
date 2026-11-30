@@ -265,6 +265,7 @@ fn approving_a_changed_source_reviews_against_the_recorded_baseline() {
         "the receipt names the key and digest: {after}"
     );
     let mut expected = vec![
+        "config.lock".to_owned(),
         "config.toml".to_owned(),
         format!("pin-{}-{v1_hash}.toml", source_pins::STORE_ID),
         format!("pin-{}-{v2_hash}.toml", source_pins::STORE_ID),
