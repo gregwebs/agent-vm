@@ -17,6 +17,7 @@ use crate::config_sources::SourceAlias;
 
 mod approve;
 mod diff;
+mod editor;
 mod repos;
 mod rm;
 mod show;

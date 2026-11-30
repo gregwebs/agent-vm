@@ -124,10 +124,11 @@ use rustix::io::Errno;
 
 use crate::boot_image::ImageRef;
 use crate::config_authority::{DirFacts, authority_dir_refusal, raw_mode_u32};
+use crate::config_pins::ProjectRevision;
 use crate::host_paths::{
     FileIdentity, FinalComponent, FlockWait, HostFileFacts, OpenNoFollowOutcome, OpenedDirFacts,
-    OpenedLock, ReadBoundedError, atomic_write_at_with_prefix_and_pre_rename, current_euid,
-    flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
+    OpenedLock, ReadBoundedError, atomic_write_at_with_prefix_pre_rename_and_identity,
+    current_euid, flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
     open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
 use crate::one_line::quoted_path;
@@ -528,10 +529,16 @@ impl ProjectConfigStore {
         if crate::config_pins::store::removal_pending(&store.fd) {
             return Ok(ConfigSave::Refused(ConfigConflict::RemovalPending));
         }
-        if let ConfigFileState::Present { bytes, .. } = &live
+        if let ConfigFileState::Present { identity, bytes } = &live
             && bytes.as_bytes() == new_bytes
         {
-            return Ok(ConfigSave::Unchanged);
+            // The under-lock verified bytes and the identity they were read from:
+            // no temporary was created, so this is the same evidence a staged
+            // publication carries, taken from the read that decided not to write.
+            return Ok(ConfigSave::Unchanged(ProjectRevision::of(
+                *identity,
+                bytes.as_bytes(),
+            )));
         }
         let veto: std::cell::Cell<Option<ConfigConflict>> = std::cell::Cell::new(None);
         let published = self.write_config(store, new_bytes, seams, || {
@@ -566,10 +573,16 @@ impl ProjectConfigStore {
             }
         });
         match published {
-            Ok(()) => Ok(match live {
-                ConfigFileState::Absent => ConfigSave::Created,
-                ConfigFileState::Present { .. } => ConfigSave::Replaced,
-            }),
+            Ok(identity) => {
+                // Built before the writer returned and only reported now, after the
+                // rename succeeded: the digest is of the exact bytes that were
+                // written and the identity is the staged descriptor's.
+                let revision = ProjectRevision::of(identity, new_bytes);
+                Ok(match live {
+                    ConfigFileState::Absent => ConfigSave::Created(revision),
+                    ConfigFileState::Present { .. } => ConfigSave::Replaced(revision),
+                })
+            }
             // A conflict the final check observed is a typed answer, not an error:
             // #739 keeps the edited bytes and re-snapshots on it.
             Err(error) => match veto.get() {
@@ -582,14 +595,16 @@ impl ProjectConfigStore {
     /// Publish the replacement through the one `host_paths` writer core.
     ///
     /// Under `#[cfg(test)]` a seam substitutes one failing step of that same
-    /// algorithm, so the state a fault leaves behind is production's state.
+    /// algorithm, so the state a fault leaves behind is production's state. The
+    /// identity returned is the staged temporary's, measured before the rename and
+    /// therefore the inode now live at `config.toml`.
     fn write_config(
         &self,
         store: &DirLevel,
         data: &[u8],
         seams: &Seams<'_>,
         before_rename: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<FileIdentity> {
         let config = self.config_path();
         let name = OsStr::new(CONFIG_FILE);
         #[cfg(test)]
@@ -605,7 +620,7 @@ impl ProjectConfigStore {
             );
         }
         let _ = seams;
-        atomic_write_at_with_prefix_and_pre_rename(
+        atomic_write_at_with_prefix_pre_rename_and_identity(
             &store.fd,
             TEMP_PREFIX,
             name,
@@ -878,15 +893,31 @@ pub(crate) enum ConfigRemove {
 /// What a save did to `config.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigSave {
-    /// The file was absent and now holds the new bytes.
-    Created,
+    /// The file was absent and now holds the new bytes. The revision is the one the
+    /// staged descriptor and the written bytes carry.
+    Created(ProjectRevision),
     /// The file was replaced by a descriptor-relative rename of a `0600` temporary.
-    Replaced,
+    Replaced(ProjectRevision),
     /// The live bytes already equalled the new bytes: no temporary, no rename. Reached
-    /// only after the snapshot was found still live under the lock.
-    Unchanged,
+    /// only after the snapshot was found still live under the lock, so the revision is
+    /// the under-lock read's own.
+    Unchanged(ProjectRevision),
     /// Nothing was written, and the base is no longer live.
     Refused(ConfigConflict),
+}
+
+impl ConfigSave {
+    /// The published revision, or `None` for a refusal. Every success variant names
+    /// the exact `(device, inode)` and byte digest a caller may validate or approve.
+    #[allow(dead_code)] // `image set-default` ignores it; `config edit` reads it
+    pub(crate) fn revision(&self) -> Option<ProjectRevision> {
+        match self {
+            Self::Created(revision) | Self::Replaced(revision) | Self::Unchanged(revision) => {
+                Some(*revision)
+            }
+            Self::Refused(_) => None,
+        }
+    }
 }
 
 /// The two ways a base can stop being live, as values rather than messages: a
@@ -2584,10 +2615,10 @@ mod tests {
             "the snapshot is a read, so it creates nothing either: the store exists only \
              after the verified publish transition"
         );
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
@@ -2623,10 +2654,10 @@ mod tests {
 
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.bytes(), Some(OLD));
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
@@ -2762,9 +2793,8 @@ mod tests {
             .join()
             .unwrap()
             .unwrap();
-        assert_eq!(
-            save,
-            ConfigSave::Created,
+        assert!(
+            matches!(save, ConfigSave::Created(_)),
             "the peer published after the removal"
         );
         assert_eq!(
@@ -2827,10 +2857,10 @@ mod tests {
         let snapshot = store.snapshot().unwrap();
         let before = snapshot_state(&fixture);
 
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, OLD.as_bytes()).unwrap(),
-            ConfigSave::Unchanged
-        );
+            ConfigSave::Unchanged(_)
+        ));
         assert_untouched(&fixture, (&before.0, before.1, before.2));
     }
 
@@ -2865,7 +2895,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(mode_of(&fixture.store_dir()), 0o700);
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
@@ -2891,7 +2921,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(
             mode_of(store.config_path().parent().unwrap()),
             0o700,
@@ -2930,7 +2960,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode_of(&fixture.store_dir()), 0o755);
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
 
@@ -3179,7 +3209,7 @@ mod tests {
             store
                 .snapshot()
                 .and_then(|snapshot| store.save(&snapshot, NEW.as_bytes()))
-                .map(|saved| saved == ConfigSave::Created),
+                .map(|saved| matches!(saved, ConfigSave::Created(_))),
         ] {
             let error = error.expect_err("a dangling alias must refuse");
             assert!(
@@ -3512,10 +3542,10 @@ mod tests {
         let first = store.snapshot().unwrap();
         let second = store.snapshot().unwrap();
 
-        assert_eq!(
+        assert!(matches!(
             store.save(&first, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
         assert_eq!(
             store
                 .save(&second, "image = \"example.com/second:5\"\n".as_bytes())
@@ -3553,7 +3583,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Replaced);
+        assert!(matches!(outcome, ConfigSave::Replaced(_)));
         assert_eq!(
             contended.get(),
             2,
@@ -3614,10 +3644,10 @@ mod tests {
         );
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.bytes(), None);
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(
@@ -3713,10 +3743,10 @@ mod tests {
         );
 
         // The bootstrap is the save's, and it happens exactly once.
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
         assert_eq!(
             entries(&fixture.store_dir()),
             vec![CONFIG_LOCK_FILE.to_owned(), CONFIG_FILE.to_owned()]
@@ -3764,7 +3794,7 @@ mod tests {
         let outcome = snapshot.map(|snapshot| store.save(&snapshot, NEW.as_bytes()));
         std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(outcome.unwrap().unwrap(), ConfigSave::Replaced);
+        assert!(matches!(outcome.unwrap().unwrap(), ConfigSave::Replaced(_)));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
 
@@ -3824,10 +3854,10 @@ mod tests {
 
         let store = fixture.store();
         let snapshot = store.snapshot().unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         let through_alias = real_config.join("agent-vm/projects");
         assert_eq!(
@@ -3956,10 +3986,10 @@ mod tests {
         fixture.with_config(OLD);
         let store = fixture.store();
         let snapshot = store.snapshot().unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
         assert!(no_temporaries(&fixture.store_dir()));
@@ -4013,9 +4043,11 @@ mod tests {
         );
         assert_stage(&error, stage, errno);
         assert_untouched(&fixture, (&before.0, before.1, before.2));
-        assert_eq!(
-            store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced,
+        assert!(
+            matches!(
+                store.save(&snapshot, NEW.as_bytes()).unwrap(),
+                ConfigSave::Replaced(_)
+            ),
             "{fault:?}: the healthy update control replaces the file"
         );
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
@@ -4053,9 +4085,11 @@ mod tests {
             "{fault:?}: only the coordination lock survives a failed create: {:?}",
             entries(&fixture.store_dir())
         );
-        assert_eq!(
-            store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created,
+        assert!(
+            matches!(
+                store.save(&snapshot, NEW.as_bytes()).unwrap(),
+                ConfigSave::Created(_)
+            ),
             "{fault:?}: the healthy create control creates the file"
         );
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
@@ -5021,12 +5055,12 @@ mod tests {
 
             // Even handed the identical bytes, the writer publishes nothing: no rename,
             // so no new inode, mode or mtime.
-            assert_eq!(
+            assert!(matches!(
                 store
                     .save(&snapshot, snapshot.bytes().unwrap().as_bytes())
                     .unwrap(),
-                ConfigSave::Unchanged
-            );
+                ConfigSave::Unchanged(_)
+            ));
             assert_eq!(
                 std::fs::read(fixture.config()).unwrap(),
                 "image = \"example.com/app:new\"\ntools = []\n".as_bytes()
@@ -5060,10 +5094,10 @@ mod tests {
             bytes,
             "image = \"example.com/app:new\"\nallow_tools = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n".as_bytes()
         );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             // The saved bytes keep the retired key verbatim, and the image is the
@@ -5116,10 +5150,10 @@ mod tests {
                     "allow_tools = [\"probe\"]\n\nimage = {NEW:?}\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n"
                 )
             );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             let error = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
@@ -5149,10 +5183,10 @@ mod tests {
             bytes,
             "tools = []\n\nimage = \"example.com/app:new\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n".as_bytes()
         );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             let report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
@@ -5173,10 +5207,10 @@ mod tests {
 
             let plan = plan_image_edit(snapshot.bytes().map(str::as_bytes), &image(NEW)).unwrap();
             assert!(matches!(plan, ImageEditPlan::Create { .. }), "{plan:?}");
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Created
-            );
+                ConfigSave::Created(_)
+            ));
             let report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
                 fixture.home.clone(),
                 &fixture.project,
