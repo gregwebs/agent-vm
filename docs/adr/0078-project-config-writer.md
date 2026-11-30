@@ -230,7 +230,7 @@ and approval remain separate authorities.
 
 #739 inherits the verified writer's snapshot and compare-and-publish seam. Config
 publication writes no approval and ordinary approval writes no config; `config rm`
-is the only joint protocol, and its order is Decision 7's. **Amended in 0.8.10 by
+is the only joint protocol, and its order is Decision 7's. **Amended in 0.8.15 by
 [ADR-0085](0085-config-diff-and-approve-consent.md):** `config diff` and
 `config approve` read the project config's revision and re-verify it under the pin
 store's lock before committing, so an approval cannot outlive a replacement. That

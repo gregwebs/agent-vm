@@ -121,7 +121,7 @@ hash is the baseline selected under the shared lock. These are separate choices:
 retention decides approval; `active` decides comparison.
 
 The refusal advises `agent-vm config diff` and `agent-vm config approve`.
-**Amended in 0.8.10 by [ADR-0085](0085-config-diff-and-approve-consent.md):** both
+**Amended in 0.8.15 by [ADR-0085](0085-config-diff-and-approve-consent.md):** both
 ship. `config diff` prints the same review without a terminal and exits 1 when it
 prints a diff; `config approve` asks on the same foreground terminal the launch
 gate uses, and `config approve --expect SOURCE=sha256:HEX` is the non-interactive
@@ -224,5 +224,5 @@ its exact `config.toml`, `pins.json` and route remain fail-closed.
   existing source row. It does not claim that the active snapshot is available.
 - Users must keep secrets out of sourced configuration, and use the direct
   project-config path to edit it until #739 part C ships `config edit`.
-  **Amended in 0.8.10:** `config diff` and `config approve` (ADR-0085) now provide
+  **Amended in 0.8.15:** `config diff` and `config approve` (ADR-0085) now provide
   the advertised batch workflow.

@@ -3,7 +3,7 @@
 ## Status
 
 Accepted for [#739](https://github.com/gregwebs/agent-vm/issues/739) part B.
-Release: **0.8.10**. Amends
+Release: **0.8.15**. Amends
 [ADR-0077](0077-pinned-config-sources.md) Decision 3 (the review entry points and
 the non-interactive approval) and
 [ADR-0078](0078-project-config-writer.md)'s follow-on work (the project-config
