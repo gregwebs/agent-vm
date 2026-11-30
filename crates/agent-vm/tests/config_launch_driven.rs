@@ -573,7 +573,8 @@ impl Harness {
             .unwrap_or_default()
     }
 
-    /// Whether the fake `msb` was probed for the header-credential capability.
+    /// Every `KEY=VALUE` the fake `msb` inherited in its environment, over all
+    /// invocations, one per line. Empty when it was never invoked.
     fn msb_environ(&self) -> String {
         std::fs::read_to_string(self.fake_msb.with_file_name("msb-environ.log")).unwrap_or_default()
     }
