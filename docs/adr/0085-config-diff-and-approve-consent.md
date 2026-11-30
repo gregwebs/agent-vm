@@ -61,15 +61,32 @@ already-answered half has been withdrawn.
 The verified project read records a `ProjectRevision`: the opened file's
 `(device, inode)` and the digest of the bytes it decoded. Inspections and pin
 refusals carry it into the review batch; `PinStore::update_fenced` re-reads
-`config.toml` **while `pins.lock` is held** and refuses with `ConfigReplaced` if
-the file is absent, symlinked, a different inode or different bytes. Verification
-runs before any snapshot or manifest byte is written.
+`config.toml` and refuses with `ConfigReplaced` if the file is absent, symlinked,
+a different inode or different bytes.
 
-This takes no `config.lock` and adds no lock edge. ADR-0078 Decision 7 keeps
-`config.lock` → `pins.lock` for `config rm` alone; an ordinary approval still
-takes only `pins.lock`. The fence is a read of the config under the pin lock, not
-a second writer, so it cannot deadlock with a save that holds `config.lock` and
-never takes `pins.lock`.
+**What that guarantees, precisely:** an approval is recorded only if the
+`config.toml` the operator reviewed is still the live file at the moment of the
+commit, and no config writer can replace it from the final verification through
+the `pins.json` rename. The pin key is only the normalized source path, so an
+approval recorded under a replacement would be **inherited** by that replacement
+— the same path and digest with `allow = true` would make that source's image,
+mounts, network, defaults and tools live authority the operator never reviewed.
+That is why the fence is a lock protocol and not one read.
+
+**How it is enforced.** A commit that records a review takes `config.lock`
+first, then `pins.lock`, and holds both across the final revision verification
+and the manifest rename, releasing `config.lock` only after the commit point.
+The verification runs twice: once when the commit starts, so a refusal precedes
+every staged byte, and once immediately before the rename, under the held pair.
+The shared `pins_cmd::commit_reviewed` is the only commit, so the launch gate,
+interactive `config approve` and `--expect` cannot grow a weaker path. This is
+the order ADR-0078 Decision 7 establishes for `config rm`, and the only order any
+commit needing both locks may use: a save takes `config.lock` alone and never
+`pins.lock`, so no pair of commits can wait on each other. Prompts stay outside
+both locks.
+
+The residual is ADR-0078's accepted one: a same-user write that takes neither
+lock can still land between the final verification and the rename.
 
 ## Decision 4: `--expect` is a consent model, not a filter
 
@@ -102,9 +119,10 @@ fenced by the store's generation check and by Decision 3's revision.
   prompt filtered can be re-inserted by an answer that never showed it.
 - **Fence on the config path.** The writer replaces by rename and a recreated path
   is a different file; identity plus digest is the reviewed revision.
-- **Hold `config.lock` across the pin commit.** It would close a race Decision 3
-  already narrows under the pin lock, at the cost of a second nesting edge for
-  every approval. ADR-0078 already names `rm`'s single joint protocol.
+- **Verify the revision once, under `pins.lock` only.** That leaves the window the
+  correctness review found: a writer could publish a replacement between the one
+  check and the manifest rename, and the approval would be published under it.
+  The pair and the second check are the fix, not a caveat to document.
 - **A blind `--all`, or a conjunction over the flags supplied.** Both approve
   filesystem state or a subset rather than the exact set the operator read.
 - **Truncate a large diff.** A partial transcript is not a review; both commands
@@ -118,8 +136,8 @@ fenced by the store's generation check and by Decision 3's revision.
 - `diff` and `approve` are the first non-launch entry points that commit pin
   state. `pins_cmd::gate` still owns the launch route; the built-ins never prompt
   before dispatch.
-- Three mutation rows guard the new boundaries: an unreviewed candidate recorded,
-  a skipped revision fence, and a `--expect` subset accepted. Each is hand-killed
-  with `--only`.
+- Four mutation rows guard the new boundaries: an unreviewed candidate recorded,
+  a skipped revision fence, a dropped `config.lock` pair, and a `--expect` subset
+  accepted. Each is hand-killed with `--only`.
 - The exit-status contract moves help, USAGE and every status assertion together:
   `diff` prints a diff and exits 1, and exits 2 on trouble.

@@ -127,7 +127,9 @@ prints a diff; `config approve` asks on the same foreground terminal the launch
 gate uses, and `config approve --expect SOURCE=sha256:HEX` is the non-interactive
 approval bound to the digest `diff` printed. Every entry point commits through one
 `review_and_commit`, which records exactly the reviewed set and fences on the
-project config revision it read.
+project config revision it read, holding `config.lock` then `pins.lock` from the
+final revision check through the `pins.json` rename so no replacement config can
+receive that approval (ADR-0085 Decision 3).
 
 ## Decision 4: review text is not secret-safe input
 

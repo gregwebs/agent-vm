@@ -6049,7 +6049,7 @@ impl ToolNameRejection {
             }
             Self::Config => {
                 "name `config` is reserved: `agent-vm config` manages this project's \
-                 configuration (show and rm in this release). Rename this tool (for example \
+                 configuration (show, diff, approve and rm). Rename this tool (for example \
                  `config-tool`) and launch it by the new name."
             }
             Self::Reserved => "name is reserved for an agent-vm subcommand; choose another name",

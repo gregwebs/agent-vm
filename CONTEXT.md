@@ -636,8 +636,11 @@ destination authority boundary changed.
 ## Project config revision
 
 The `(device, inode)` and byte digest of the verified project config an approval
-review read. A commit re-reads it under `pins.lock` and refuses if the file is
-absent or different, so approvals cannot outlive a replaced config (ADR-0085).
+review read. A commit re-reads it twice — when it starts and as the final check
+before the pin manifest rename — while holding `config.lock` then `pins.lock`
+from that final check through the rename, and refuses if the file is absent or
+different. So an approval is recorded only for the config the operator reviewed,
+and a config writer cannot publish a replacement into that interval (ADR-0085).
 _Not the same as_ a **generation**: the generation fences the source pin store.
 
 ## Expected digest

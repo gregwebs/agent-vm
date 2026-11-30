@@ -214,7 +214,7 @@ name. Before this release a `[[tools]]` block named `config` launched like any
 other verb; now that config is refused at load:
 
 ```text
-config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show and rm in this release). Rename this tool (for example `config-tool`) and launch it by the new name.
+config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show, diff, approve and rm). Rename this tool (for example `config-tool`) and launch it by the new name.
 ```
 
 Rename the tool and update every `default_tools`, `tools = [...]` and launch that
@@ -3217,9 +3217,9 @@ backwards-compatible auto-loading is kept (see [Legacy in-repo
 may create the invoking project's verified `projects/<project-id>/config.toml`;
 it creates no other project's config. Interactive source approval may write pins
 only beside an existing project config. `agent-vm config show` reports the
-effective configuration and `agent-vm config rm` removes the config and its
-source pins; `config edit`, `config diff` and `config approve` ship in later
-releases. `config` is therefore a reserved name.
+effective configuration, `config diff` reviews it, `config approve` records the
+review, and `agent-vm config rm` removes the config and its source pins; `config
+edit` ships in a later release. `config` is therefore a reserved name.
 
 Both tiers are optional (an absent file is reported as `absent`; a present but
 empty one as `found, 0 tools`). With no `$HOME` at all, **both** are unavailable
@@ -3602,11 +3602,11 @@ herdr_agent = "mytool"               # optional; herdr pane label for a launch o
   whitespace/control characters, no `/` (a name is not a path), not an
   all-dots spelling (`.`/`..`), no leading `-`, and not one of the reserved
   subcommands `image`, `setup`, `msb`, `clipboard`, `doctor`, `secret`, `tools`,
-  `_intercept-hook`, `run`, `help`. Names are case-sensitive. Naming a tool `claude`
-  is normal — that is the point. `config` is not reserved, so a ready catalog's
-  tool of that name still launches. `pull` and `upgrade` are no longer reserved
-  (they were removed as built-ins in 0.7.0), so a configured tool may use them.
-  `tools` is reserved since 0.7.30 (`agent-vm tools print`, #510).
+  `config`, `_intercept-hook`, `run`, `help`. Names are case-sensitive. Naming a
+  tool `claude` is normal — that is the point. `pull` and `upgrade` are no longer
+  reserved (they were removed as built-ins in 0.7.0), so a configured tool may use
+  them. `tools` is reserved since 0.7.30 (`agent-vm tools print`, #510); `config`
+  since 0.8.9 (`agent-vm config`, #739).
 - `command` — required, nonempty, NUL-free. The guest command name; it is
   never executed by `doctor`.
 - `args` — optional, the default argv prepended to the user's own args unless
