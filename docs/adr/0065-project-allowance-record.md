@@ -23,6 +23,10 @@ Every network-denial row says `no grant in this version`. The next question is
 the natural one — *can this destination be allowed for this project, permanently,
 without widening every launch?*
 
+> **Superseded by [#740](https://github.com/gregwebs/agent-vm/issues/740).** A
+> network-denial row now names the `agent-vm access allow` command that would
+> change it, not a reason nothing can be done.
+
 Three things had to be settled together, because each constrains the others:
 
 1. **Where the authority lives, and whose it is.** A grant that belongs to a
