@@ -528,6 +528,18 @@ fn print_table(
     allowances: &crate::allowances::ProjectView,
     live: &std::collections::BTreeMap<String, crate::allowances::SessionAllowancesSnapshot>,
 ) -> Result<()> {
+    // An ID recorded twice in one session cannot be named by any command:
+    // `run_allow` refuses it as a damaged log. The renderer holds the session's
+    // whole entry list here, so it can ask the question `run_allow` will ask
+    // before it prints a command (#743).
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut doubled: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    for (row, entry) in entries {
+        let key = (row.snapshot.info.id.as_str(), entry.id.as_str());
+        if !seen.insert(key) {
+            doubled.insert(key);
+        }
+    }
     let rows: Vec<[String; 8]> = entries
         .iter()
         .map(|(row, entry)| {
@@ -545,6 +557,7 @@ fn print_table(
                     row.state,
                     allowances,
                     live.get(row.snapshot.info.id.as_str()),
+                    doubled.contains(&(row.snapshot.info.id.as_str(), entry.id.as_str())),
                 ),
             ]
         })
@@ -600,6 +613,7 @@ fn action(
     state: SessionState,
     allowances: &crate::allowances::ProjectView,
     live: Option<&crate::allowances::SessionAllowancesSnapshot>,
+    doubled: bool,
 ) -> String {
     use crate::allowances::{AllowanceScope, Coverage};
     match allowances.covers_in_session(entry, live) {
@@ -643,6 +657,9 @@ fn action(
             // record left for the next launch. A session that cannot confirm one
             // keeps the sentence and names no command — a `--project` grant here
             // would rewrite the record that already names the destination.
+            if doubled {
+                return format!("{sentence}; {DOUBLED_NO_COMMAND}");
+            }
             match (state.allow_offer(), RefusalId::parse(&entry.id)) {
                 (AllowOffer::SessionOrProject, Some(id)) => format!(
                     "{sentence}; run `agent-vm access allow {id} --session {}`",
@@ -651,9 +668,17 @@ fn action(
                 _ => sentence,
             }
         }
-        None => uncovered_action(entry, session, state),
+        None => uncovered_action(entry, session, state, doubled),
     }
 }
+
+/// Why a row whose ID a single session records twice names no command.
+///
+/// A session assigns each ID once, so a second entry is damage; `run_allow`
+/// refuses it ("appears in more than one entry of …; the refusal log is
+/// damaged"), and a printed command would only exit 1 (#743).
+const DOUBLED_NO_COMMAND: &str = "the ID is recorded twice in this session, so no command can name it; the refusal log is \
+     damaged";
 
 /// Why no allowance covers this row, and which command would create one.
 ///
@@ -669,7 +694,15 @@ fn action(
 /// interpolated into a command ([`RefusalId`]). The documented upgrade path admits
 /// launchers that leave `.sessions` writable to their guests, so a forged record
 /// must not be able to write a command word (AC5).
-fn uncovered_action(entry: &RefusalEntry, session: &SessionId, state: SessionState) -> String {
+///
+/// A `doubled` row is the one case the entry list alone can answer: a session that
+/// recorded its ID twice names no command, because `run_allow` refuses it.
+fn uncovered_action(
+    entry: &RefusalEntry,
+    session: &SessionId,
+    state: SessionState,
+    doubled: bool,
+) -> String {
     match crate::allowances::grantable_destination(entry) {
         Ok(_) => {}
         // A platform rule or another kind of refusal: the refusal's own sentence
@@ -679,6 +712,11 @@ fn uncovered_action(entry: &RefusalEntry, session: &SessionId, state: SessionSta
         // site this release will not turn into a rule — says so instead of
         // printing a command `access allow` would reject.
         Err(reason) => return reason.line(),
+    }
+    // A grantable destination whose row cannot be named is the damage case: the
+    // command below would exit 1, so the cell says why instead.
+    if doubled {
+        return DOUBLED_NO_COMMAND.to_owned();
     }
     let Some(id) = RefusalId::parse(&entry.id) else {
         return "cannot build allow command: malformed refusal ID".to_owned();

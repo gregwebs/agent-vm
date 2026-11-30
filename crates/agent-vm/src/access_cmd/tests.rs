@@ -2507,6 +2507,65 @@ async fn a_damaged_log_is_refused_and_never_advises_a_named_session() {
     assert_eq!(live_view(root.path()).allowances().len(), 0, "no record");
 }
 
+/// #743: the ACTION cell never names a command `access allow` would refuse, and a
+/// session recording one ID twice is the case only the entry list can answer — the
+/// renderer sees the row's own entry, while `run_allow` decides from the matched
+/// entries. Both rows say why; the ID that session recorded once keeps its command.
+#[tokio::test]
+async fn a_doubly_recorded_id_names_no_command_and_says_why() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut damaged = snapshot(
+        "00000001",
+        NOW - 20_000,
+        vec![
+            entry("deadbeee", address("203.0.113.12", 443), NOW - 1_000),
+            entry("deadbeee", address("203.0.113.13", 443), NOW - 2_000),
+            entry("deadbeef", address("203.0.113.10", 443), NOW - 1_000),
+        ],
+    );
+    damaged.info.socket = false;
+    damaged.ended_ms = Some(NOW - 500);
+    dir.write(&damaged, NOW).unwrap();
+
+    let (status, out, err) = run_logged(&dir, table_args()).await;
+    assert_eq!(status, 0, "{err}");
+    let doubled: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("deadbeee"))
+        .collect();
+    assert_eq!(doubled.len(), 2, "both entries are listed: {out}");
+    for row in &doubled {
+        assert!(
+            row.contains("the ID is recorded twice in this session"),
+            "{row}"
+        );
+        assert!(
+            !row.contains("agent-vm access allow"),
+            "a command here would exit 1: {row}"
+        );
+    }
+    // The ID this session recorded once is untouched.
+    let single = out
+        .lines()
+        .find(|line| line.starts_with("deadbeef"))
+        .unwrap_or_else(|| panic!("no row deadbeef: {out}"));
+    assert!(
+        single.contains("run `agent-vm access allow deadbeef --session 00000001 --project`"),
+        "{single}"
+    );
+
+    // The reason is the one the command itself gives, not a second story.
+    let (status, _, err) = run_command(
+        root.path(),
+        allow_in_session("deadbeee", true, "00000001"),
+        &live_view(root.path()),
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("the refusal log is damaged"), "{err}");
+}
+
 /// A refusal older than the window is still shown when `--session` names it, and
 /// a session that has ended is offered `--project` only.
 #[tokio::test]
