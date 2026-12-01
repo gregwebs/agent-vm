@@ -170,10 +170,7 @@ async fn forward_github_api(
         //  * A non-JSON content type is refused, so a body encoding
         //    GitHub accepts but `serde_json` doesn't can't be judged on
         //    a parse failure of a different grammar.
-        let content_type_is_json = headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("content-type")
-                && v.to_ascii_lowercase().starts_with("application/json")
-        });
+        let content_type_is_json = is_single_json_content_type(headers);
         if method.eq_ignore_ascii_case("POST") && query_string.is_empty() && content_type_is_json {
             match crate::github_graphql::graphql_access(&body, allowed_repos) {
                 crate::github_graphql::GraphqlAccess::Authenticated => GithubAccess::Authenticated,
@@ -303,6 +300,21 @@ async fn forward_github_api(
         &headers,
         &body_bytes,
     )
+}
+
+fn is_single_json_content_type(headers: &[(String, String)]) -> bool {
+    let mut ct_values = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let Some(first) = ct_values.next() else {
+        return false;
+    };
+    if ct_values.next().is_some() {
+        return false;
+    }
+    let media_type = first.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
 }
 
 struct GithubTarget {
@@ -1670,5 +1682,48 @@ mod tests {
             "chain: {chain}"
         );
         assert!(chain.contains("broken flush"), "chain: {chain}");
+    }
+
+    #[test]
+    fn graphql_content_type_requires_single_application_json_media_type() {
+        for valid in [
+            vec![("Content-Type".into(), "application/json".into())],
+            vec![(
+                "content-type".into(),
+                "application/json; charset=utf-8".into(),
+            )],
+            vec![("CONTENT-TYPE".into(), "Application/JSON".into())],
+            vec![(
+                "Content-Type".into(),
+                " application/json ; charset=utf-8 ".into(),
+            )],
+        ] {
+            assert!(
+                is_single_json_content_type(&valid),
+                "expected valid json content-type: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            vec![],
+            vec![("Accept".into(), "application/json".into())],
+            vec![("Content-Type".into(), "application/json-evil".into())],
+            vec![("Content-Type".into(), "application/json, text/plain".into())],
+            vec![("Content-Type".into(), "text/plain".into())],
+            vec![("Content-Type".into(), "application/graphql".into())],
+            vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Type".into(), "text/plain".into()),
+            ],
+            vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+        ] {
+            assert!(
+                !is_single_json_content_type(&invalid),
+                "expected invalid json content-type: {invalid:?}"
+            );
+        }
     }
 }

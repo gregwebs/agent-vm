@@ -11,26 +11,27 @@
 //!
 //! Policy mirrors the REST one: a query gets the user's token iff
 //! every piece of repository-scoped data it can return is scoped to
-//! an allow-listed repo; anything else is forwarded anonymously (the
-//! Authorization header is dropped — GitHub's GraphQL endpoint then
-//! 401s, exactly what a third party without a token gets).
+//! an allow-listed repo; anything else is **Denied** (HTTP 403 from
+//! `intercept_hook` — no host token is read).
 //!
 //! Concretely, a request is **Authenticated** only when the document
 //! parses and every operation satisfies:
 //!
 //! * `query` root fields limited to: `repository(owner:, name:)` with
-//!   the resolved slug in the allow-list; `viewer` restricted to
+//!   the resolved slug in the allow-list; `viewer`/`user` restricted to
 //!   identity scalars (the same information REST `/user` exposes,
 //!   which the path policy already forwards authenticated); `search`
-//!   whose `query:` argument is scoped by allow-listed `repo:`
-//!   qualifiers; `rateLimit` and schema introspection.
+//!   whose `type:` is in [`ALLOWED_SEARCH_TYPES`] and whose `query:`
+//!   argument is positively scoped by allow-listed `repo:` qualifiers;
+//!   `rateLimit` and schema introspection.
 //! * Inside a scoped subtree, a field with **no selection set** is
-//!   free: GraphQL requires object-valued fields to carry one, so a
+//!   free (except [`CREDENTIAL_SCALARS`], which are denied everywhere):
+//!   GraphQL requires object-valued fields to carry one, so a
 //!   leaf is necessarily a scalar or enum and cannot smuggle a
 //!   `Repository` or `User`. Composite fields must be classified —
-//!   see [`REPO_YIELDING_FIELDS`], [`ACTOR_YIELDING_FIELDS`] and
-//!   [`COMPOSITE_ALLOWED_FIELDS`] — and anything unrecognised is
-//!   refused.
+//!   see [`REPO_YIELDING_FIELDS`], [`CROSS_REPO_REFERENCE_FIELDS`],
+//!   [`ACTOR_YIELDING_FIELDS`] and [`COMPOSITE_ALLOWED_FIELDS`] — and
+//!   anything unrecognised is refused.
 //! * `mutation` and `subscription` operations are denied. Mutation
 //!   inputs use opaque node IDs that cannot be soundly mapped back to an
 //!   allow-listed repository, so authenticating them would let an agent
@@ -46,7 +47,7 @@
 //! mutation payloads to a full `viewer`. A name denylist cannot be
 //! made complete against a schema this size, and each omission is a
 //! silent leak. The allowlist inverts the failure mode: an omission
-//! makes some query go anonymous, which is visible and recoverable.
+//! denies the query, which is visible and recoverable.
 //!
 //! This deliberately reduces compatibility with `gh` workflows that
 //! mutate through GraphQL. REST mutations for an allow-listed repository
@@ -54,8 +55,8 @@
 //! repository-scoped mutation design.
 //!
 //! Anything the parser doesn't understand — malformed JSON, GraphQL
-//! syntax we don't model, variables that aren't plain strings —
-//! resolves to **Anonymous**, never to Authenticated.
+//! block strings (`"""`), syntax we don't model, variables that aren't
+//! plain strings — resolves to **Denied**, never to Authenticated.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -221,13 +222,16 @@ const CONNECTION_FIELDS: &[&str] = &[
 ///
 /// **This is an allowlist, and that is the point.** In GraphQL a field
 /// returning an object type MUST carry a selection set, and a field
-/// with no selection set is necessarily a scalar or enum. So scalars
-/// are free — they cannot smuggle a `Repository` or a `User` — and
-/// every field that *could* is either named here, or named in the two
-/// lists above, or rejected. A denylist of "dangerous field names"
-/// cannot be made complete against a schema this large; this inverts
-/// it, and the cost of an omission is that a query goes anonymous
-/// (visible, recoverable) rather than that it leaks (silent).
+/// with no selection set is necessarily a scalar or enum. Non-credential
+/// scalars (anything outside [`CREDENTIAL_SCALARS`]) are free — they
+/// cannot smuggle a `Repository` or a `User` — and every composite
+/// field that *could* is either named here, or classified in
+/// [`REPO_YIELDING_FIELDS`], [`CROSS_REPO_REFERENCE_FIELDS`], or
+/// [`ACTOR_YIELDING_FIELDS`], or rejected. A denylist of "dangerous
+/// field names" cannot be made complete against a schema this large;
+/// this inverts it, and the cost of an omission is
+/// [`GraphqlAccess::Denied`] (visible, recoverable) rather than a
+/// silent leak.
 const COMPOSITE_ALLOWED_FIELDS: &[&str] = &[
     // connections
     "nodes",
@@ -248,7 +252,6 @@ const COMPOSITE_ALLOWED_FIELDS: &[&str] = &[
     "reviewThreads",
     "commits",
     "files",
-    "closingIssuesReferences",
     "reactionGroups",
     "reactions",
     "labels",
@@ -267,7 +270,6 @@ const COMPOSITE_ALLOWED_FIELDS: &[&str] = &[
     "tree",
     "entries",
     "blob",
-    "associatedPullRequests",
     "statusCheckRollup",
     "contexts",
     "checkSuites",
@@ -312,14 +314,9 @@ const COMPOSITE_ALLOWED_FIELDS: &[&str] = &[
     "projectItems",
     "projects",
     "projectsV2",
-    "fieldValueByName",
     "latestRelease",
     "issueType",
-    "subIssues",
     "subIssuesSummary",
-    "blockedBy",
-    "blocking",
-    "closedByPullRequestsReferences",
     "issueTemplates",
     "pullRequestTemplates",
     "contactLinks",
@@ -340,12 +337,32 @@ const COMPOSITE_ALLOWED_FIELDS: &[&str] = &[
     "subscriptionType",
 ];
 
+/// Fields on an allow-listed repository's issues, PRs, commits, or
+/// project items that can return `Issue` / `PullRequest` / `Repository`
+/// nodes from *other* repositories (e.g. `fieldValueByName`'s
+/// `ProjectV2ItemFieldPullRequestValue.pullRequests`).
+/// Routed to `validate_restricted_subtree` (non-restricted scalar leaves
+/// on the field itself only — no `nodes` / `pullRequests` / `body` /
+/// `comments` / `commits` / `baseRef` / `tree` traversal).
+const CROSS_REPO_REFERENCE_FIELDS: &[&str] = &[
+    "subIssues",
+    "blockedBy",
+    "blocking",
+    "closingIssuesReferences",
+    "closedByPullRequestsReferences",
+    "associatedPullRequests",
+    "fieldValueByName",
+];
+
+/// Content scalars that can appear on cross-repo `Issue` / `PullRequest`
+/// objects reached via `parent` (`Issue.parent`) in a restricted subtree.
+const RESTRICTED_CONTENT_SCALARS: &[&str] = &["title", "titleHTML", "body", "bodyText", "bodyHTML"];
+
 /// Scalars that are credentials or capability handles rather than
-/// display data. The "a leaf is only a scalar" reasoning is true but
-/// insufficient for these: `Repository.tempCloneToken` is documented as
-/// a "temporary authentication token for cloning this repository", so
-/// letting it out of an *unscoped* repo subtree hands over clone access
-/// to a repo that is not on the allow-list.
+/// display data. `Repository.tempCloneToken` is a live temporary
+/// authentication token, and `tarballUrl`/`zipballUrl` carry signed
+/// archive URLs, so they are denied unconditionally in both
+/// [`validate_generic`] and [`validate_restricted_subtree`].
 const CREDENTIAL_SCALARS: &[&str] = &["tempCloneToken", "tarballUrl", "zipballUrl"];
 
 /// Node handles are withheld from an unscoped repository subtree along
@@ -386,17 +403,20 @@ fn evaluate(body: &[u8], allowed: &[String]) -> GraphqlAccess {
     let Some(query) = json.get("query").and_then(|q| q.as_str()) else {
         return deny("GraphQL request body has no string `query`");
     };
-    // `variables` may be absent or null; non-string values only matter
-    // if something we must resolve references them (then: denied).
-    let variables: HashMap<String, String> = json
-        .get("variables")
-        .and_then(|v| v.as_object())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let variables: HashMap<String, Option<String>> = match json.get("variables") {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)))
+            .collect(),
+        Some(_) => return deny("GraphQL `variables` must be a JSON object or null"),
+    };
+    if let Some(op_name) = json.get("operationName")
+        && !op_name.is_null()
+        && !op_name.is_string()
+    {
+        return deny("GraphQL `operationName` must be a string or null");
+    }
 
     let Some(doc) = parse_document(query) else {
         return deny("GraphQL document could not be parsed");
@@ -404,11 +424,12 @@ fn evaluate(body: &[u8], allowed: &[String]) -> GraphqlAccess {
     if doc.ops.is_empty() {
         return deny("GraphQL document defines no operation");
     }
-    let fragments: HashMap<&str, &Vec<Sel>> = doc
-        .fragments
-        .iter()
-        .map(|f| (f.name.as_str(), &f.sel))
-        .collect();
+    let mut fragments: HashMap<&str, &Vec<Sel>> = HashMap::new();
+    for f in &doc.fragments {
+        if fragments.insert(f.name.as_str(), &f.sel).is_some() {
+            return deny("GraphQL document defines duplicate fragment names");
+        }
+    }
 
     // Every operation must pass — gh sends one, but a crafted body
     // could batch a benign op with a leaking one.
@@ -421,8 +442,9 @@ fn evaluate(body: &[u8], allowed: &[String]) -> GraphqlAccess {
             reason: RefCell::new(None),
             budget: Cell::new(VALIDATION_BUDGET),
         };
+        let mut visiting = HashSet::new();
         let ok = match op.kind {
-            OpKind::Query => validate_query_root(&op.sel, &ctx, 0),
+            OpKind::Query => validate_query_root(&op.sel, &ctx, 0, &mut visiting),
             OpKind::Mutation => {
                 ctx.deny("mutations are not permitted without repository-scoped inputs");
                 false
@@ -456,8 +478,8 @@ const VALIDATION_BUDGET: u32 = 20_000;
 
 struct Ctx<'a> {
     allowed: &'a [String],
-    variables: &'a HashMap<String, String>,
-    defaults: &'a HashMap<String, String>,
+    variables: &'a HashMap<String, Option<String>>,
+    defaults: &'a HashMap<String, Val>,
     fragments: &'a HashMap<&'a str, &'a Vec<Sel>>,
     /// Why the first rejection happened, so the guest gets told which
     /// field cost it the token instead of GitHub's misleading
@@ -492,15 +514,33 @@ impl Ctx<'_> {
         true
     }
 
-    fn resolve(&self, v: &Val) -> Option<String> {
+    fn resolve_str(&self, v: &Val) -> Option<String> {
         match v {
             Val::Str(s) => Some(s.clone()),
-            Val::Var(name) => self
-                .variables
-                .get(name)
-                .or_else(|| self.defaults.get(name))
-                .cloned(),
-            Val::Other => None,
+            Val::Var(name) => match self.variables.get(name) {
+                Some(Some(s)) => Some(s.clone()),
+                Some(None) => None, // explicit null or non-string overrides default
+                None => match self.defaults.get(name) {
+                    Some(Val::Str(s)) => Some(s.clone()),
+                    _ => None,
+                },
+            },
+            Val::Name(_) | Val::Other => None,
+        }
+    }
+
+    fn resolve_enum(&self, v: &Val) -> Option<String> {
+        match v {
+            Val::Name(s) => Some(s.clone()),
+            Val::Var(name) => match self.variables.get(name) {
+                Some(Some(s)) => Some(s.clone()),
+                Some(None) => None, // explicit null or non-string overrides default
+                None => match self.defaults.get(name) {
+                    Some(Val::Name(s)) => Some(s.clone()),
+                    _ => None,
+                },
+            },
+            Val::Str(_) | Val::Other => None,
         }
     }
 
@@ -521,110 +561,188 @@ fn repository_is_scoped(field: &Field, ctx: &Ctx) -> bool {
     let (Some(owner), Some(name)) = (arg(field, "owner"), arg(field, "name")) else {
         return false;
     };
-    match (ctx.resolve(owner), ctx.resolve(name)) {
+    match (ctx.resolve_str(owner), ctx.resolve_str(name)) {
         (Some(o), Some(n)) => ctx.slug_allowed(&o, &n),
         _ => false,
     }
 }
 
-/// `search(query: …)` is allowed only when the search string is
-/// positively scoped by `repo:` qualifiers that are all allow-listed.
-///
-/// Quoting is rejected outright. GitHub treats a fully-quoted token as
-/// a literal phrase rather than a qualifier, so `"repo:owner/name"`
-/// reads as scoped to a naive parser while being a completely
-/// unscoped, token-authenticated search to GitHub — and `NOT
-/// "repo:owner/name"` makes the phrase filter vacuous on top. Boolean
-/// operators and negated qualifiers reject for the same reason.
+/// `SearchType` enum values that can be soundly scoped by a `repo:`
+/// qualifier in `search(query:)`. `USER` returns `User`/`Organization`
+/// nodes across arbitrary repositories and ignores `repo:` scoping.
+const ALLOWED_SEARCH_TYPES: &[&str] = &["ISSUE", "ISSUE_ADVANCED", "REPOSITORY", "DISCUSSION"];
+
+enum SearchToken {
+    /// Standalone `"..."` literal phrase; never an operator or scope qualifier.
+    QuotedPhrase,
+    /// Unquoted bare word or boolean operator.
+    Bare(String),
+    /// Unquoted `qualifier:value`, where `value` may have been quoted
+    /// (e.g. `label:"help wanted"`).
+    Qualifier {
+        raw_qualifier: String,
+        value: String,
+        value_was_quoted: bool,
+    },
+}
+
+fn is_valid_qualifier_syntax(lower_q: &str) -> bool {
+    let rest = lower_q.strip_prefix('-').unwrap_or(lower_q);
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// `search(query: …, type: …)` is allowed only when `type:` resolves to
+/// an allowed `SearchType` and `query:` is positively scoped by
+/// unquoted `repo:` qualifiers that are all allow-listed, with no
+/// unquoted boolean operators (`AND`/`OR`/`NOT`), unquoted parentheses,
+/// backslash escapes, or malformed quote/qualifier punctuation.
 fn search_args_ok(field: &Field, ctx: &Ctx) -> bool {
-    let Some(q) = arg(field, "query").and_then(|v| ctx.resolve(v)) else {
+    let Some(search_type) = arg(field, "type").and_then(|v| ctx.resolve_enum(v)) else {
         return false;
     };
-    let Some(tokens) = split_search_query(&q) else {
-        return false; // unbalanced quote: we can't tell what GitHub sees
+    if !ALLOWED_SEARCH_TYPES.contains(&search_type.as_str()) {
+        return false;
+    }
+    let Some(q) = arg(field, "query").and_then(|v| ctx.resolve_str(v)) else {
+        return false;
+    };
+    let Some(tokens) = parse_search_query(&q) else {
+        return false;
     };
     let mut saw_repo = false;
-    for (token, was_quoted) in tokens {
-        let lower = token.to_ascii_lowercase();
-        // `OR` widens; a quoted operator is just a search term.
-        if !was_quoted && matches!(lower.as_str(), "or") {
-            return false;
-        }
-        let (qualifier, value) = match lower.split_once(':') {
-            Some((q, v)) => (q, v),
-            // A bare term is ANDed with the repo: scope and can only
-            // narrow it — including a negated one.
-            None => continue,
-        };
-        // A fully quoted token is a literal phrase to GitHub, not a
-        // qualifier: `"repo:o/n"` scopes nothing while looking scoped.
-        if was_quoted {
-            continue;
-        }
-        let bare = qualifier.strip_prefix('-').unwrap_or(qualifier);
-        if SCOPE_QUALIFIERS.contains(&bare) {
-            // Only a positive `repo:` naming an allow-listed repo is
-            // acceptable; `org:`/`user:`/`owner:` and any negated form
-            // widen or invert the scope.
-            if qualifier != "repo" {
-                return false;
+    for token in tokens {
+        match token {
+            SearchToken::QuotedPhrase => continue,
+            SearchToken::Bare(word) => {
+                if word.eq_ignore_ascii_case("and")
+                    || word.eq_ignore_ascii_case("or")
+                    || word.eq_ignore_ascii_case("not")
+                {
+                    return false;
+                }
             }
-            if !ctx.allowed.iter().any(|a| a.eq_ignore_ascii_case(value)) {
-                return false;
+            SearchToken::Qualifier {
+                raw_qualifier,
+                value,
+                value_was_quoted,
+            } => {
+                let lower_q = raw_qualifier.to_ascii_lowercase();
+                let stripped = lower_q.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+                if SCOPE_QUALIFIERS.contains(&stripped) {
+                    if lower_q != "repo"
+                        || value_was_quoted
+                        || !ctx.allowed.iter().any(|a| a.eq_ignore_ascii_case(&value))
+                    {
+                        return false;
+                    }
+                    saw_repo = true;
+                } else if !is_valid_qualifier_syntax(&lower_q) {
+                    return false;
+                }
             }
-            saw_repo = true;
         }
-        // Every other qualifier only narrows within the repo: scope
-        // (GitHub ANDs them), so it needs no allowlist.
     }
     saw_repo
 }
 
-/// Split a GitHub search query into tokens, tracking whether each was
-/// quoted. Returns `None` on an unbalanced quote.
-///
-/// Quote-awareness matters in both directions: `label:"help wanted"` is
-/// one qualifier (gh generates it from `--label`), while a *fully*
-/// quoted `"repo:o/n"` is a literal phrase that scopes nothing.
-fn split_search_query(q: &str) -> Option<Vec<(String, bool)>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut quoted_at_start = false;
-    let mut saw_quote = false;
-    for ch in q.chars() {
-        match ch {
-            '"' => {
-                if !in_quotes && cur.is_empty() {
-                    quoted_at_start = true;
-                }
-                saw_quote = true;
-                in_quotes = !in_quotes;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    out.push((std::mem::take(&mut cur), quoted_at_start && saw_quote));
-                }
-                quoted_at_start = false;
-                saw_quote = false;
-            }
-            c => cur.push(c),
-        }
-    }
-    if in_quotes {
+/// Scan a `"..."` segment starting at its opening `"` and ending at
+/// whitespace or EOF, rejecting unclosed quotes and `\` escapes.
+fn scan_quoted_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    if chars.next() != Some('"') {
         return None;
     }
-    if !cur.is_empty() {
-        out.push((cur, quoted_at_start && saw_quote));
+    let mut value = String::new();
+    loop {
+        match chars.next()? {
+            '"' => break,
+            '\\' => return None,
+            c => value.push(c),
+        }
     }
-    Some(out)
+    if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Parse a GitHub search query into strongly typed tokens, rejecting
+/// unbalanced quotes, unquoted `(` / `)`, backslash escapes, and
+/// malformed quote placement (anything other than `"..."` or `qualifier:"..."`).
+fn parse_search_query(q: &str) -> Option<Vec<SearchToken>> {
+    let mut out = Vec::new();
+    let mut chars = q.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else {
+            return Some(out);
+        };
+        if first == '"' {
+            scan_quoted_value(&mut chars)?;
+            out.push(SearchToken::QuotedPhrase);
+            continue;
+        }
+
+        let mut prefix = String::new();
+        let mut saw_colon = false;
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            chars.next();
+            match ch {
+                '(' | ')' | '\\' | '"' => return None,
+                ':' => {
+                    saw_colon = true;
+                    break;
+                }
+                _ => prefix.push(ch),
+            }
+        }
+
+        if !saw_colon {
+            out.push(SearchToken::Bare(prefix));
+            continue;
+        }
+
+        if chars.peek() == Some(&'"') {
+            let value = scan_quoted_value(&mut chars)?;
+            out.push(SearchToken::Qualifier {
+                raw_qualifier: prefix,
+                value,
+                value_was_quoted: true,
+            });
+        } else {
+            let mut value = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                match ch {
+                    '(' | ')' | '"' | '\\' => return None,
+                    c => value.push(c),
+                }
+            }
+            out.push(SearchToken::Qualifier {
+                raw_qualifier: prefix,
+                value,
+                value_was_quoted: false,
+            });
+        }
+    }
 }
 
 /// Selection set of a field we will not walk into: every member must
-/// be a scalar leaf (no sub-selection). Used for a repo-yielding field
-/// that isn't argument-scoped, so `repository { nameWithOwner }` keeps
-/// working while `repository { object { ... on Blob { text } } }` and
-/// `forks { nodes { … } }` do not.
+/// be a non-restricted scalar leaf (no sub-selection). Used for
+/// unscoped repo-yielding fields and [`CROSS_REPO_REFERENCE_FIELDS`],
+/// so `repository { nameWithOwner }` and `subIssues { totalCount }`
+/// keep working while credentials, node IDs, cross-repo issue/PR
+/// content scalars, and composite traversals fail closed.
 fn validate_restricted_subtree(
     sel: &[Sel],
     ctx: &Ctx,
@@ -636,17 +754,16 @@ fn validate_restricted_subtree(
     }
     sel.iter().all(|s| match s {
         Sel::Field(f) => {
+            if CREDENTIAL_SCALARS.contains(&f.name.as_str())
+                || NODE_ID_SCALARS.contains(&f.name.as_str())
+                || RESTRICTED_CONTENT_SCALARS.contains(&f.name.as_str())
+            {
+                return ctx.deny(format!(
+                    "`{}` is a restricted scalar and is not readable outside an allow-listed repository",
+                    f.name
+                ));
+            }
             if f.sel.is_empty() {
-                // A leaf is a scalar — but not every scalar is display
-                // data. See CREDENTIAL_SCALARS.
-                if CREDENTIAL_SCALARS.contains(&f.name.as_str())
-                    || NODE_ID_SCALARS.contains(&f.name.as_str())
-                {
-                    return ctx.deny(format!(
-                        "`{}` is a credential or node handle and is not readable for a repository outside the allow-list",
-                        f.name
-                    ));
-                }
                 true
             } else if ACTOR_YIELDING_FIELDS.contains(&f.name.as_str()) {
                 // `parent { owner { login } }` — identity only, and we
@@ -714,23 +831,26 @@ fn validate_actor_subtree(
             }
         }
         Sel::Inline(inner) => validate_actor_subtree(inner, ctx, depth, visiting),
-        Sel::Spread(name) => match ctx.fragments.get(name.as_str()) {
-            Some(frag) if visiting.insert(name.clone()) => {
-                let ok = validate_actor_subtree(frag, ctx, depth + 1, visiting);
-                visiting.remove(name);
-                ok
+        Sel::Spread(name) => {
+            let Some(frag) = ctx.fragments.get(name.as_str()) else {
+                return ctx.deny(format!("fragment `{name}` is undefined"));
+            };
+            if !visiting.insert(name.clone()) {
+                return ctx.deny(format!("fragment `{name}` is cyclic"));
             }
-            _ => false,
-        },
+            let ok = validate_actor_subtree(frag, ctx, depth + 1, visiting);
+            visiting.remove(name);
+            ok
+        }
     })
 }
 
 /// Walk a selection set inside an already-scoped subtree.
 ///
-/// Scalar leaves pass unconditionally (a field with no selection set
-/// cannot be an object). Composite fields must be classified: repo-
-/// yielding, actor-yielding, or explicitly allow-listed. Anything else
-/// rejects.
+/// Scalar leaves pass unconditionally except [`CREDENTIAL_SCALARS`]
+/// (which are denied everywhere). Composite fields must be classified:
+/// repo-yielding, cross-repo-reference, actor-yielding, or explicitly
+/// allow-listed. Anything else rejects.
 fn validate_generic(sel: &[Sel], ctx: &Ctx, depth: usize, visiting: &mut HashSet<String>) -> bool {
     if !ctx.spend() || depth > MAX_FRAGMENT_DEPTH {
         return false;
@@ -738,24 +858,37 @@ fn validate_generic(sel: &[Sel], ctx: &Ctx, depth: usize, visiting: &mut HashSet
     for s in sel {
         match s {
             Sel::Field(f) => {
+                if CREDENTIAL_SCALARS.contains(&f.name.as_str()) {
+                    return ctx.deny(format!(
+                        "`{}` is a credential scalar and is never readable",
+                        f.name
+                    ));
+                }
                 let repo_yielding = REPO_YIELDING_FIELDS.contains(&f.name.as_str());
+                let cross_repo_ref = CROSS_REPO_REFERENCE_FIELDS.contains(&f.name.as_str());
                 let actor_yielding = ACTOR_YIELDING_FIELDS.contains(&f.name.as_str());
 
                 if f.name == "search" && !search_args_ok(f, ctx) {
                     return ctx.deny(
-                        "`search` must be scoped by a repo: qualifier naming an allow-listed repository",
+                        "`search` must use an allowed `type:` and be scoped by a `repo:` qualifier naming an allow-listed repository",
                     );
                 }
                 if repo_yielding {
-                    // Argument-scoped to an allow-listed repo: walk it
-                    // like any other allowed subtree. Otherwise it may
-                    // only expose scalars.
-                    let ok = if repository_is_scoped(f, ctx) {
+                    // Only `repository(owner:, name:)` itself can re-scope
+                    // to an allow-listed repo; every other repo-yielding
+                    // field is restricted.
+                    let ok = if f.name == "repository" && repository_is_scoped(f, ctx) {
                         validate_generic(&f.sel, ctx, depth, visiting)
                     } else {
                         validate_restricted_subtree(&f.sel, ctx, depth, visiting)
                     };
                     if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if cross_repo_ref {
+                    if !validate_restricted_subtree(&f.sel, ctx, depth, visiting) {
                         return false;
                     }
                     continue;
@@ -797,10 +930,10 @@ fn validate_generic(sel: &[Sel], ctx: &Ctx, depth: usize, visiting: &mut HashSet
 
 fn validate_fragment(name: &str, ctx: &Ctx, depth: usize, visiting: &mut HashSet<String>) -> bool {
     let Some(sel) = ctx.fragments.get(name) else {
-        return false; // spread of an undefined fragment: refuse
+        return ctx.deny(format!("fragment `{name}` is undefined"));
     };
     if !visiting.insert(name.to_string()) {
-        return false; // cycle
+        return ctx.deny(format!("fragment `{name}` is cyclic"));
     }
     let ok = validate_generic(sel, ctx, depth + 1, visiting);
     visiting.remove(name);
@@ -808,31 +941,40 @@ fn validate_fragment(name: &str, ctx: &Ctx, depth: usize, visiting: &mut HashSet
 }
 
 /// Root selections of a `query` operation: whitelist of entry points.
-fn validate_query_root(sel: &[Sel], ctx: &Ctx, depth: usize) -> bool {
-    if depth > MAX_FRAGMENT_DEPTH || sel.is_empty() {
+fn validate_query_root(
+    sel: &[Sel],
+    ctx: &Ctx,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    if !ctx.spend() || depth > MAX_FRAGMENT_DEPTH || sel.is_empty() {
         return false;
     }
     for s in sel {
         match s {
             Sel::Field(f) => {
-                let mut visiting = HashSet::new();
                 let ok = match f.name.as_str() {
                     "repository" => {
                         repository_is_scoped(f, ctx)
-                            && validate_generic(&f.sel, ctx, depth, &mut visiting)
+                            && validate_generic(&f.sel, ctx, depth, visiting)
                     }
                     // `viewer` and `user(login:)` expose the same
                     // identity surface REST `/user` already forwards
                     // authenticated; gh needs `user` for --assignee.
                     "viewer" | "user" => {
-                        validate_actor_subtree(&f.sel, ctx, depth, &mut visiting)
+                        validate_actor_subtree(&f.sel, ctx, depth, visiting)
                     }
                     "search" => {
-                        search_args_ok(f, ctx)
-                            && validate_generic(&f.sel, ctx, depth, &mut visiting)
+                        if !search_args_ok(f, ctx) {
+                            ctx.deny(
+                                "`search` must use an allowed `type:` and be scoped by a `repo:` qualifier naming an allow-listed repository",
+                            )
+                        } else {
+                            validate_generic(&f.sel, ctx, depth, visiting)
+                        }
                     }
                     "rateLimit" | "__typename" | "__schema" | "__type" => {
-                        validate_generic(&f.sel, ctx, depth, &mut visiting)
+                        validate_generic(&f.sel, ctx, depth, visiting)
                     }
                     other => ctx.deny(format!(
                         "`{other}` is not a permitted query root; scope the query with repository(owner:, name:)"
@@ -846,14 +988,19 @@ fn validate_query_root(sel: &[Sel], ctx: &Ctx, depth: usize) -> bool {
             // on Query): apply the root rules to its selections.
             Sel::Spread(name) => {
                 let Some(frag_sel) = ctx.fragments.get(name.as_str()) else {
-                    return false;
+                    return ctx.deny(format!("fragment `{name}` is undefined"));
                 };
-                if !validate_query_root(frag_sel, ctx, depth + 1) {
+                if !visiting.insert(name.clone()) {
+                    return ctx.deny(format!("fragment `{name}` is cyclic"));
+                }
+                let ok = validate_query_root(frag_sel, ctx, depth + 1, visiting);
+                visiting.remove(name);
+                if !ok {
                     return false;
                 }
             }
             Sel::Inline(inner) => {
-                if !validate_query_root(inner, ctx, depth + 1) {
+                if !validate_query_root(inner, ctx, depth + 1, visiting) {
                     return false;
                 }
             }
@@ -877,10 +1024,10 @@ enum OpKind {
 
 struct Op {
     kind: OpKind,
-    /// String-literal defaults from the operation's variable
-    /// definitions (`$owner: String = "x"`), used as resolution
-    /// fallback when the request's `variables` omits one.
-    var_defaults: HashMap<String, String>,
+    /// String-literal and name/enum-literal defaults from the
+    /// operation's variable definitions, used as resolution fallback
+    /// when the request's `variables` omits a variable.
+    var_defaults: HashMap<String, Val>,
     sel: Vec<Sel>,
 }
 
@@ -903,11 +1050,13 @@ struct Field {
     sel: Vec<Sel>,
 }
 
+#[derive(Clone)]
 enum Val {
     Str(String),
+    /// Unquoted GraphQL name literal (enum value, `true`, `false`, `null`).
+    Name(String),
     Var(String),
-    /// Numbers, booleans, enums, null, lists, input objects — nothing
-    /// the policy resolves through.
+    /// Numbers, lists, input objects — nothing the policy resolves through.
     Other,
 }
 
@@ -923,6 +1072,56 @@ enum Tok {
     Spread,
 }
 
+fn is_disallowed_control(ch: char) -> bool {
+    let c = ch as u32;
+    (c < 0x20 && c != 0x09) || c == 0x7F
+}
+
+fn lex_number(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => {
+            i += 1;
+            while matches!(b.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if !matches!(b.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(b.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(b.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(b.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    // Spec lookahead: IntValue / FloatValue cannot be followed by NameStart, Digit, or `.`
+    if let Some(&next) = b.get(i)
+        && (next.is_ascii_alphanumeric() || next == b'_' || next == b'.')
+    {
+        return None;
+    }
+    Some(i)
+}
+
 /// Tokenize a GraphQL document. Returns `None` on anything malformed
 /// — the caller then refuses authentication rather than guessing.
 fn lex(src: &str) -> Option<Vec<Tok>> {
@@ -932,34 +1131,39 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
     while i < b.len() {
         let c = b[i];
         match c {
-            // Insignificant: whitespace, commas, BOM handled by u8 skip.
+            // Insignificant: GraphQL whitespace (`\t`, `\r`, `\n`, `' '`) and commas.
+            // UTF-8 BOM (`0xEF 0xBB 0xBF`) is not skipped and fails closed at `_ => return None`.
             b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
             b'#' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    let ch = src[i..].chars().next()?;
+                    if is_disallowed_control(ch) {
+                        return None;
+                    }
+                    i += ch.len_utf8();
                 }
             }
             b'"' => {
                 if b[i..].starts_with(b"\"\"\"") {
-                    // Block string: scan to closing """.
-                    let rest = &src[i + 3..];
-                    let end = rest.find("\"\"\"")?;
-                    toks.push(Tok::Str(rest[..end].to_string()));
-                    i += 3 + end + 3;
-                } else {
-                    let (s, consumed) = lex_string(&src[i + 1..])?;
-                    toks.push(Tok::Str(s));
-                    i += 1 + consumed;
+                    // Reject block strings outright rather than modelling `\"""`
+                    // escapes, `\\"""`, CRLF folding, and `BlockStringValue()`
+                    // indentation stripping, where any subtle divergence from
+                    // GitHub's GraphQL lexer would desynchronize ASTs.
+                    return None;
                 }
+                let (s, consumed) = lex_string(&src[i + 1..])?;
+                toks.push(Tok::Str(s));
+                i += 1 + consumed;
             }
             b'$' => {
                 let start = i + 1;
                 let mut j = start;
+                if j >= b.len() || !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
+                    return None;
+                }
+                j += 1;
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
                     j += 1;
-                }
-                if j == start {
-                    return None;
                 }
                 toks.push(Tok::Var(src[start..j].to_string()));
                 i = j;
@@ -977,14 +1181,9 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                 i += 1;
             }
             b'-' | b'0'..=b'9' => {
-                let mut j = i + 1;
-                while j < b.len()
-                    && (b[j].is_ascii_digit() || matches!(b[j], b'.' | b'e' | b'E' | b'+' | b'-'))
-                {
-                    j += 1;
-                }
+                let end = lex_number(b, i)?;
                 toks.push(Tok::Num);
-                i = j;
+                i = end;
             }
             _ if c.is_ascii_alphabetic() || c == b'_' => {
                 let mut j = i + 1;
@@ -1036,9 +1235,13 @@ fn lex_string(rest: &str) -> Option<(String, usize)> {
                 }
                 i += 2;
             }
+            b'\n' | b'\r' => return None,
             _ => {
                 // Multi-byte UTF-8: copy the whole scalar.
                 let ch = rest[i..].chars().next()?;
+                if is_disallowed_control(ch) {
+                    return None;
+                }
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -1070,6 +1273,8 @@ fn parse_document(src: &str) -> Option<Doc> {
         ops: Vec::new(),
         fragments: Vec::new(),
     };
+    let mut saw_shorthand = false;
+    let mut op_names: HashSet<Option<String>> = HashSet::new();
     while !p.at_end() {
         match p.peek()? {
             Tok::Name(n) if n == "fragment" => {
@@ -1089,8 +1294,13 @@ fn parse_document(src: &str) -> Option<Doc> {
                 };
                 p.pos += 1;
                 // Optional operation name.
-                if let Some(Tok::Name(_)) = p.peek() {
-                    p.pos += 1;
+                let op_name = if let Some(Tok::Name(_)) = p.peek() {
+                    Some(p.name()?)
+                } else {
+                    None
+                };
+                if !op_names.insert(op_name) {
+                    return None;
                 }
                 let var_defaults = if p.peek() == Some(&Tok::Punct('(')) {
                     p.variable_definitions()?
@@ -1107,6 +1317,10 @@ fn parse_document(src: &str) -> Option<Doc> {
             }
             // Query shorthand: bare selection set.
             Tok::Punct('{') => {
+                saw_shorthand = true;
+                if !op_names.insert(None) {
+                    return None;
+                }
                 let sel = p.selection_set()?;
                 doc.ops.push(Op {
                     kind: OpKind::Query,
@@ -1116,6 +1330,12 @@ fn parse_document(src: &str) -> Option<Doc> {
             }
             _ => return None,
         }
+    }
+    if saw_shorthand && (doc.ops.len() > 1 || !doc.fragments.is_empty()) {
+        return None;
+    }
+    if doc.ops.len() > 1 && op_names.contains(&None) {
+        return None;
     }
     Some(doc)
 }
@@ -1158,15 +1378,19 @@ impl Parser {
         }
     }
 
-    /// `( $name: Type = default … )` — collect string-literal defaults.
-    fn variable_definitions(&mut self) -> Option<HashMap<String, String>> {
+    /// `( $name: Type = default … )` — collect string-literal and enum/name defaults.
+    fn variable_definitions(&mut self) -> Option<HashMap<String, Val>> {
         self.expect_punct('(')?;
         let mut defaults = HashMap::new();
+        let mut seen = HashSet::new();
         loop {
             match self.next()? {
                 Tok::Punct(')') => return Some(defaults),
                 Tok::Var(name) => {
                     let name = name.clone();
+                    if !seen.insert(name.clone()) {
+                        return None;
+                    }
                     self.expect_punct(':')?;
                     // Type: Name with arbitrary [ ] ! nesting.
                     while let Tok::Name(_) | Tok::Punct('[') | Tok::Punct(']') | Tok::Punct('!') =
@@ -1176,8 +1400,9 @@ impl Parser {
                     }
                     if self.peek() == Some(&Tok::Punct('=')) {
                         self.pos += 1;
-                        if let Val::Str(s) = self.value()? {
-                            defaults.insert(name, s);
+                        let val = self.value()?;
+                        if matches!(val, Val::Str(_) | Val::Name(_)) {
+                            defaults.insert(name, val);
                         }
                     }
                     // Directives on variable definitions are legal.
@@ -1205,6 +1430,9 @@ impl Parser {
             match self.peek()? {
                 Tok::Punct('}') => {
                     self.pos += 1;
+                    if sels.is_empty() {
+                        return None;
+                    }
                     return Some(sels);
                 }
                 Tok::Spread => {
@@ -1298,7 +1526,7 @@ impl Parser {
             Tok::Str(s) => Some(Val::Str(s.clone())),
             Tok::Var(v) => Some(Val::Var(v.clone())),
             Tok::Num => Some(Val::Other),
-            Tok::Name(_) => Some(Val::Other), // enum / true / false / null
+            Tok::Name(n) => Some(Val::Name(n.clone())), // enum / true / false / null
             Tok::Punct('[') => loop {
                 if self.peek()? == &Tok::Punct(']') {
                     self.pos += 1;
@@ -2043,5 +2271,475 @@ mod tests {
             )),
             DENIED
         );
+    }
+
+    // ── Issue #799 regressions & adjacent hardening ───────────────
+
+    #[test]
+    fn block_strings_are_rejected_outright() {
+        // Exact #799 `\"""` parser-desync PoC.
+        let poc = r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") {
+            issues(after: """\""" , before: """ ) { nodes { title } }
+            pwn: repository(owner: "victim", name: "private") {
+                object(expression: "HEAD:.env") { ... on Blob { text } }
+            }
+            # """ ) { nodes { title } }
+        } }"#;
+        assert_eq!(access(poc, serde_json::json!({})), DENIED);
+
+        // Even a benign block string is refused rather than risking
+        // BlockStringValue() / CRLF / quote-escape differentials.
+        let benign =
+            r#"query { repository(owner: """wirenboard""", name: """wb-agent-tools""") { name } }"#;
+        assert_eq!(access(benign, serde_json::json!({})), DENIED);
+
+        let default_block = r#"query($o: String = """wirenboard""", $n: String = "wb-agent-tools") {
+            repository(owner: $o, name: $n) { name }
+        }"#;
+        assert_eq!(access(default_block, serde_json::json!({})), DENIED);
+    }
+
+    #[test]
+    fn comments_stop_on_cr_and_reject_disallowed_control_chars() {
+        let cr_desync = "query { repository(owner: \"wirenboard\", name: \"wb-agent-tools\") {\n\
+            name # comment\r } pwn: repository(owner: \"victim\", name: \"private\") {\n\
+            object(expression: \"HEAD:.env\") { ... on Blob { text } } } # \n }";
+        assert_eq!(access(cr_desync, serde_json::json!({})), DENIED);
+
+        let cr_inner_desync = "query { repository(owner: \"wirenboard\", name: \"wb-agent-tools\") {\n\
+            name # comment\r tempCloneToken # \n } }";
+        assert_eq!(access(cr_inner_desync, serde_json::json!({})), DENIED);
+
+        let ctrl_comment = "query { viewer { login } } # bad\x00comment\n";
+        assert_eq!(access(ctrl_comment, serde_json::json!({})), DENIED);
+    }
+
+    #[test]
+    fn lexer_and_parser_strictness_rejects_malformed_inputs() {
+        // UTF-8 BOM is rejected fail-closed.
+        assert_eq!(
+            access("\u{FEFF}query { viewer { login } }", serde_json::json!({})),
+            DENIED
+        );
+
+        // Unescaped newline, CR, or NUL inside single-line strings.
+        for bad_str in [
+            "query { repository(owner: \"wirenboard\n\", name: \"wb-agent-tools\") { name } }",
+            "query { repository(owner: \"wirenboard\r\", name: \"wb-agent-tools\") { name } }",
+            "query { repository(owner: \"wirenboard\0\", name: \"wb-agent-tools\") { name } }",
+        ] {
+            assert_eq!(access(bad_str, serde_json::json!({})), DENIED, "{bad_str}");
+        }
+
+        // Strict GraphQL IntValue / FloatValue + lookahead.
+        for bad_num in ["123foo", "--1", "1..2", "1.", "1e+", "01", "-"] {
+            let q = format!(
+                "query {{ repository(owner: \"wirenboard\", name: \"wb-agent-tools\") {{ issues(first: {bad_num}) {{ totalCount }} }} }}"
+            );
+            assert_eq!(access(&q, serde_json::json!({})), DENIED, "{bad_num}");
+        }
+        for good_num in ["10", "-1", "0", "1.5e-2", "-0.0E+2"] {
+            let q = format!(
+                "query {{ repository(owner: \"wirenboard\", name: \"wb-agent-tools\") {{ issues(first: {good_num}) {{ totalCount }} }} }}"
+            );
+            assert_eq!(access(&q, serde_json::json!({})), AUTH, "{good_num}");
+        }
+
+        // Empty selection set.
+        assert_eq!(
+            access(
+                r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") { object {} } }"#,
+                serde_json::json!({})
+            ),
+            DENIED
+        );
+
+        // Duplicate fragment names.
+        let dup_frag = r#"
+            query { repository(owner: "wirenboard", name: "wb-agent-tools") { ...F } }
+            fragment F on Repository { object(expression: "HEAD:.env") { ... on Blob { text } } }
+            fragment F on Repository { name }
+        "#;
+        assert_eq!(access(dup_frag, serde_json::json!({})), DENIED);
+
+        // Duplicate variable definitions.
+        let dup_var = r#"query($owner: String = "wirenboard", $owner: String = "victim", $name: String = "wb-agent-tools") {
+            repository(owner: $owner, name: $name) { name }
+        }"#;
+        assert_eq!(access(dup_var, serde_json::json!({})), DENIED);
+
+        // GraphQL `Variable : $ Name` forbids leading digits on variable names.
+        for bad_var in [
+            "query($1: String = \"wirenboard\") { viewer { login } }",
+            "query($123: String = \"wirenboard\") { repository(owner: $123, name: \"wb-agent-tools\") { name } }",
+        ] {
+            assert_eq!(access(bad_var, serde_json::json!({})), DENIED, "{bad_var}");
+        }
+        assert_eq!(
+            access(
+                "query($_v1: String = \"wirenboard\") { repository(owner: $_v1, name: \"wb-agent-tools\") { name } }",
+                serde_json::json!({})
+            ),
+            AUTH
+        );
+
+        // Multi-operation strictness (shorthand, duplicate names, unnamed in multi-op).
+        for bad_multi in [
+            "{ viewer { login } } { viewer { login } }",
+            "{ viewer { login } } fragment F on Query { viewer { login } }",
+            "fragment F on Query { viewer { login } } { viewer { login } }",
+            "query A { viewer { login } } query A { viewer { login } }",
+            "query A { viewer { login } } query { viewer { login } }",
+            "query { viewer { login } } query A { viewer { login } }",
+            "query { viewer { login } } query { viewer { login } }",
+        ] {
+            assert_eq!(
+                access(bad_multi, serde_json::json!({})),
+                DENIED,
+                "{bad_multi}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_envelope_rejects_bad_variables_operation_name_and_null_override() {
+        for raw in [
+            br#"{"query":"query { viewer { login } }","variables":"bad"}"#.as_slice(),
+            br#"{"query":"query { viewer { login } }","variables":[]}"#.as_slice(),
+            br#"{"query":"query { viewer { login } }","variables":42}"#.as_slice(),
+            br#"{"query":"query { viewer { login } }","operationName":123}"#.as_slice(),
+            br#"{"query":"query { viewer { login } }","operationName":true}"#.as_slice(),
+        ] {
+            assert_eq!(v(graphql_access(raw, &al())), DENIED);
+        }
+
+        // Valid null / string operationName and null variables remain AUTH.
+        for raw in [
+            br#"{"query":"query Op { viewer { login } }","variables":null,"operationName":null}"#
+                .as_slice(),
+            br#"{"query":"query Op { viewer { login } }","operationName":"Op"}"#.as_slice(),
+        ] {
+            assert_eq!(v(graphql_access(raw, &al())), AUTH);
+        }
+
+        // Explicit null or non-string variable must NOT fall back to default.
+        let q = r#"query($o: String = "wirenboard", $n: String = "wb-agent-tools") {
+            repository(owner: $o, name: $n) { name }
+        }"#;
+        assert_eq!(access(q, serde_json::json!({})), AUTH);
+        assert_eq!(access(q, serde_json::json!({"o": null})), DENIED);
+        assert_eq!(access(q, serde_json::json!({"o": 123})), DENIED);
+
+        // GraphQL `null` default in variable definitions also fails closed.
+        assert_eq!(
+            access(
+                r#"query($o: String = null) { repository(owner: $o, name: "wb-agent-tools") { name } }"#,
+                serde_json::json!({})
+            ),
+            DENIED
+        );
+        assert_eq!(
+            access(
+                r#"query($t: SearchType = null) { search(query: "repo:wirenboard/wb-agent-tools", type: $t, first: 10) { nodes { ... on Issue { title } } } }"#,
+                serde_json::json!({})
+            ),
+            DENIED
+        );
+    }
+
+    #[test]
+    fn root_fragment_expansion_and_cycles_are_bounded() {
+        let mut doc = String::from("query { ...F0 }\n");
+        for i in 0..30 {
+            doc.push_str(&format!(
+                "fragment F{i} on Query {{ ...F{} ...F{} }}\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        doc.push_str("fragment F30 on Query { viewer { login } }\n");
+        let start = std::time::Instant::now();
+        assert_eq!(access(&doc, serde_json::json!({})), DENIED);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "root expansion validation took {:?}",
+            start.elapsed()
+        );
+
+        let cyclic = r#"
+            query { ...A }
+            fragment A on Query { ...B }
+            fragment B on Query { ...A }
+        "#;
+        assert_eq!(access(cyclic, serde_json::json!({})), DENIED);
+
+        // Undefined and cyclic fragments inside actor and generic subtrees
+        // emit explicit reasons via ctx.deny rather than bare booleans.
+        for (q, expected) in [
+            ("query { viewer { ...Missing } }", "undefined"),
+            (
+                "query { viewer { ...A } } fragment A on User { ...B } fragment B on User { ...A }",
+                "cyclic",
+            ),
+            (
+                r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") { ...Missing } }"#,
+                "undefined",
+            ),
+            (
+                r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") { ...A } } fragment A on Repository { ...B } fragment B on Repository { ...A }"#,
+                "cyclic",
+            ),
+        ] {
+            let msg = why(q, serde_json::json!({}));
+            assert!(
+                msg.contains(expected),
+                "expected `{expected}` in denial for {q}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_type_validation_blocks_user_omitted_and_unresolved_types() {
+        let user_search = r#"query {
+            search(query: "repo:wirenboard/wb-agent-tools", type: USER, first: 10) {
+                nodes { ... on User { issues(first: 10) { nodes { title body } } } }
+            }
+        }"#;
+        assert_eq!(access(user_search, serde_json::json!({})), DENIED);
+
+        let missing_type = r#"query {
+            search(query: "repo:wirenboard/wb-agent-tools", first: 10) {
+                nodes { ... on Issue { title } }
+            }
+        }"#;
+        assert_eq!(access(missing_type, serde_json::json!({})), DENIED);
+
+        let string_type = r#"query {
+            search(query: "repo:wirenboard/wb-agent-tools", type: "ISSUE", first: 10) {
+                nodes { ... on Issue { title } }
+            }
+        }"#;
+        assert_eq!(access(string_type, serde_json::json!({})), DENIED);
+
+        let var_type = r#"query($t: SearchType!) {
+            search(query: "repo:wirenboard/wb-agent-tools", type: $t, first: 10) {
+                nodes { ... on Issue { title } }
+            }
+        }"#;
+        assert_eq!(access(var_type, serde_json::json!({})), DENIED);
+        assert_eq!(access(var_type, serde_json::json!({"t": null})), DENIED);
+        assert_eq!(access(var_type, serde_json::json!({"t": "USER"})), DENIED);
+        assert_eq!(access(var_type, serde_json::json!({"t": "ISSUE"})), AUTH);
+
+        let default_type = r#"query($t: SearchType = ISSUE) {
+            search(query: "repo:wirenboard/wb-agent-tools", type: $t, first: 10) {
+                nodes { ... on Issue { title } }
+            }
+        }"#;
+        assert_eq!(access(default_type, serde_json::json!({})), AUTH);
+        assert_eq!(access(default_type, serde_json::json!({"t": null})), DENIED);
+
+        for allowed_t in ["ISSUE", "ISSUE_ADVANCED", "REPOSITORY", "DISCUSSION"] {
+            let q = format!(
+                r#"query {{ search(query: "repo:wirenboard/wb-agent-tools", type: {allowed_t}, first: 10) {{
+                    nodes {{ ... on Issue {{ title }} }}
+                }} }}"#
+            );
+            assert_eq!(access(&q, serde_json::json!({})), AUTH, "{allowed_t}");
+        }
+
+        // Enum literal cannot satisfy a string argument (owner:/name:).
+        let enum_owner =
+            r#"query { repository(owner: wirenboard, name: "wb-agent-tools") { name } }"#;
+        assert_eq!(access(enum_owner, serde_json::json!({})), DENIED);
+    }
+
+    #[test]
+    fn search_query_scoping_rejects_bypasses_and_preserves_valid_queries() {
+        let q = r#"query($q: String!) { search(query: $q, type: ISSUE, first: 10) {
+            nodes { ... on Issue { number title } } } }"#;
+        for probe in [
+            "NOT repo:wirenboard/wb-agent-tools",
+            "not repo:wirenboard/wb-agent-tools",
+            "repo:wirenboard/wb-agent-tools AND is:pr",
+            "repo:wirenboard/wb-agent-tools OR is:pr",
+            "(org:victim) repo:wirenboard/wb-agent-tools",
+            "(repo:wirenboard/wb-agent-tools)",
+            "repo:wirenboard/wb-agent-tools)",
+            "NOT(repo:wirenboard/wb-agent-tools)",
+            "+repo:wirenboard/wb-agent-tools",
+            "--repo:wirenboard/wb-agent-tools",
+            "!org:victim repo:wirenboard/wb-agent-tools",
+            "foo,org:victim repo:wirenboard/wb-agent-tools",
+            "repo:\"wirenboard/wb-agent-tools\"",
+            "\"repo\":wirenboard/wb-agent-tools",
+            "\"foo\\\" repo:wirenboard/wb-agent-tools \\\"bar\"",
+            "label:\"foo\\\" OR org:victim \" repo:wirenboard/wb-agent-tools",
+            "NOT\"x\" repo:wirenboard/wb-agent-tools",
+            "repo:wirenboard/wb-agent-tools\u{00A0}org:victim",
+            "repo:wirenboard/wb-agent-tools repo:victim/private",
+        ] {
+            assert_eq!(
+                access(q, serde_json::json!({ "q": probe })),
+                DENIED,
+                "search query {probe:?} must not authenticate"
+            );
+        }
+
+        let q_adv = r#"query($q: String!) { search(query: $q, type: ISSUE_ADVANCED, first: 10) {
+            nodes { ... on Issue { number title } } } }"#;
+        assert_eq!(
+            access(
+                q_adv,
+                serde_json::json!({ "q": "repo:wirenboard/wb-agent-tools OR org:victim" })
+            ),
+            DENIED
+        );
+        assert_eq!(
+            access(
+                q_adv,
+                serde_json::json!({ "q": "repo:wirenboard/wb-agent-tools state:open" })
+            ),
+            AUTH
+        );
+
+        for ok in [
+            "repo:wirenboard/wb-agent-tools label:\"help wanted\" state:open",
+            "repo:wirenboard/wb-agent-tools label:\"bug (ui)\"",
+            "repo:wirenboard/wb-agent-tools \"NOT OR (org:victim)\"",
+            "repo:wirenboard/wb-agent-tools -label:wip error: cannot find topic:cli path:api",
+        ] {
+            assert_eq!(
+                access(q, serde_json::json!({ "q": ok })),
+                AUTH,
+                "valid search query {ok:?} should authenticate"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_scalars_are_denied_everywhere_even_on_allowed_repo() {
+        for scalar in ["tempCloneToken", "tarballUrl", "zipballUrl"] {
+            let direct = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ {scalar} }} }}"#
+            );
+            let msg = why(&direct, serde_json::json!({}));
+            assert!(
+                msg.contains(scalar),
+                "denial for {scalar} should name it: {msg}"
+            );
+
+            let aliased = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ x: {scalar} }} }}"#
+            );
+            assert_eq!(access(&aliased, serde_json::json!({})), DENIED, "{scalar}");
+
+            let inline = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ ... on Repository {{ {scalar} }} }} }}"#
+            );
+            assert_eq!(access(&inline, serde_json::json!({})), DENIED, "{scalar}");
+
+            let frag = format!(
+                "query {{ repository(owner: \"wirenboard\", name: \"wb-agent-tools\") {{ ...F }} }}\nfragment F on Repository {{ {scalar} }}"
+            );
+            assert_eq!(access(&frag, serde_json::json!({})), DENIED, "{scalar}");
+        }
+
+        let release_archive = r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") {
+            release(tagName: "v1.0.0") { tarballUrl zipballUrl }
+        } }"#;
+        assert_eq!(access(release_archive, serde_json::json!({})), DENIED);
+
+        let via_search = r#"query { search(query: "repo:wirenboard/wb-agent-tools", type: REPOSITORY, first: 1) {
+            nodes { ... on Repository { tempCloneToken } }
+        } }"#;
+        assert_eq!(access(via_search, serde_json::json!({})), DENIED);
+    }
+
+    #[test]
+    fn cross_repo_reference_fields_and_issue_parent_are_restricted() {
+        // 6 issue/PR/commit cross-repo reference fields.
+        for field_expr in [
+            "issue(number: 1) { subIssues(first: 10) { nodes { body } } }",
+            "issue(number: 1) { subIssues(first: 10) { edges { node { title } } } }",
+            "issue(number: 1) { blockedBy(first: 10) { nodes { comments(first: 5) { nodes { body } } } } }",
+            "issue(number: 1) { blocking(first: 10) { nodes { body } } }",
+            "pullRequest(number: 1) { closingIssuesReferences(first: 10) { nodes { body } } }",
+            "issue(number: 1) { closedByPullRequestsReferences(first: 10) { nodes { baseRef { target { ... on Commit { tree { entries { object { ... on Blob { text } } } } } } } } } }",
+            "defaultBranchRef { target { ... on Commit { associatedPullRequests(first: 10) { nodes { body } } } } }",
+            "issue(number: 1) { subIssues(owner: \"wirenboard\", name: \"wb-agent-tools\", first: 10) { nodes { body } } }",
+        ] {
+            let q = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ {field_expr} }} }}"#
+            );
+            assert_eq!(
+                access(&q, serde_json::json!({})),
+                DENIED,
+                "{field_expr} must be denied"
+            );
+        }
+
+        // Scalar totalCount on cross-repo connections remains allowed.
+        for count_expr in [
+            "issue(number: 1) { subIssues(first: 10) { totalCount } }",
+            "issue(number: 1) { blockedBy(first: 10) { totalCount } }",
+            "pullRequest(number: 1) { closingIssuesReferences(first: 10) { totalCount } }",
+        ] {
+            let q = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ {count_expr} }} }}"#
+            );
+            assert_eq!(
+                access(&q, serde_json::json!({})),
+                AUTH,
+                "{count_expr} should authenticate"
+            );
+        }
+
+        // ProjectV2 fieldValueByName traversal vs scalar status leaf.
+        for proj_denied in [
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "Linked pull requests") { ... on ProjectV2ItemFieldPullRequestValue { pullRequests(first: 10) { nodes { title body } } } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "Milestone") { ... on ProjectV2ItemFieldMilestoneValue { milestone { title } } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "Labels") { ... on ProjectV2ItemFieldLabelValue { labels(first: 5) { nodes { name } } } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "Repo") { ... on ProjectV2ItemFieldRepositoryValue { repository { object(expression: "HEAD:.env") { ... on Blob { text } } } } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "X") { ... on ProjectV2ItemFieldTextValue { title } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { fieldValues(first: 10) { nodes { ... on ProjectV2ItemFieldTextValue { text } } } } } }"#,
+            r#"issue(number: 1) { projectItems(first: 10) { nodes { content { ... on Issue { title } } } } }"#,
+        ] {
+            let q = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{ {proj_denied} }} }}"#
+            );
+            assert_eq!(access(&q, serde_json::json!({})), DENIED, "{proj_denied}");
+        }
+
+        let proj_ok = r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") {
+            issue(number: 1) { projectItems(first: 10) { nodes {
+                project { title }
+                fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+            } } }
+        } }"#;
+        assert_eq!(access(proj_ok, serde_json::json!({})), AUTH);
+
+        // Issue.parent restricted content scalars vs Repository.parent metadata.
+        for scalar in ["title", "titleHTML", "body", "bodyText", "bodyHTML"] {
+            let q = format!(
+                r#"query {{ repository(owner: "wirenboard", name: "wb-agent-tools") {{
+                    issue(number: 1) {{ parent {{ {scalar} }} }}
+                }} }}"#
+            );
+            assert_eq!(access(&q, serde_json::json!({})), DENIED, "{scalar}");
+        }
+
+        // Inline/named fragments and nested defaultBranchRef traversal stay restricted.
+        for nested_denied in [
+            r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") { issue(number: 1) { parent { ... on Issue { title } } } } }"#,
+            "query { repository(owner: \"wirenboard\", name: \"wb-agent-tools\") { issue(number: 1) { subIssues(first: 10) { ...F } } } }\nfragment F on IssueConnection { nodes { body } }",
+            r#"query { repository(owner: "wirenboard", name: "wb-agent-tools") { parent { defaultBranchRef { target { ... on Commit { oid } } } } } }"#,
+        ] {
+            assert_eq!(
+                access(nested_denied, serde_json::json!({})),
+                DENIED,
+                "{nested_denied}"
+            );
+        }
     }
 }
