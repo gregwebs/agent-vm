@@ -41,6 +41,7 @@ mod embedded_runtime;
 mod env_flag;
 mod git_metadata;
 mod github_graphql;
+mod github_repos;
 mod guest_home;
 mod guest_paths;
 mod host_cli;

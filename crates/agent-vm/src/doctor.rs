@@ -345,6 +345,10 @@ fn run_to(
             crate::allowances::doctor_section(project.as_ref().ok());
         write_line(out, &allowance_section)?;
         write_line(out, "")?;
+        let (github_repos_section, github_repos_failure) =
+            crate::github_repos::doctor_section(project.as_ref().ok());
+        write_line(out, &github_repos_section)?;
+        write_line(out, "")?;
         write_line(out, &config_section)?;
         if !launch.is_empty() {
             write_line(out, "")?;
@@ -404,6 +408,9 @@ fn run_to(
             return Err(error);
         }
         if let Some(error) = allowance_failure {
+            return Err(error);
+        }
+        if let Some(error) = github_repos_failure {
             return Err(error);
         }
         return Ok(());
@@ -2684,6 +2691,9 @@ substituted.
 
 ==> project allowances
 file: <fixture>/home/.config/agent-vm/allowances.json (absent; nothing recorded)
+
+==> project github repos
+file: <fixture>/home/.config/agent-vm/projects/<project-id>/github-repos.json (absent; nothing approved)
 
 ==> tool configuration
 user:    <fixture>/home/.config/agent-vm/config.toml (absent)

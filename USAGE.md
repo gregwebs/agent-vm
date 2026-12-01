@@ -1874,8 +1874,8 @@ Available launch options:
 | `--cpus N` | maximum vCPUs (default 2): the resource ceiling. Boots with 1 online vCPU, then the **CPU commitment** follows sustained guest saturation up to this ceiling |
 | `--dockerfile FILE` | build this Dockerfile and boot the result (context is the Dockerfile's parent directory; mutually exclusive with `--image`) |
 | `--image REF` | boot this image instead of the configured one (env `AGENT_VM_IMAGE_TAG`); see [Selecting the boot image](#selecting-the-boot-image) |
-| `--no-git` | skip gh/git auth injection (still respects `--repo`) |
-| `--repo OWNER/NAME` | add to the GitHub allow-list (repeatable) |
+| `--no-git` | skip git metadata scanning and gh/git auth injection (still respects `--repo`) |
+| `--repo OWNER/REPO` | add an explicit repository to the GitHub allow-list for this launch without modifying stored approvals (repeatable) |
 | `--allow-missing-credentials` | warn and launch when a requested YAML credential is missing or unreadable (including a SecretSpec read that is unavailable or missing), instead of refusing — see [Authorizing a stored value for injection](#authorizing-a-stored-value-for-injection). Never covers a built-in provider's own missing host credential, or a SecretSpec value agent-vm rejects |
 | `--mount set:[ALIAS:]NAME\|HOST[:GUEST][:MODE]...` | `set:NAME` selects that [mount set](#named-mount-sets), and `set:ALIAS:NAME` selects a set another declared file holds — exactly and case-sensitively, never a relative path, a directory or a tool. A bare word is refused: write `set:NAME` for the set or `./NAME` for the project-relative path (config files only). Otherwise an extra live bind or project-scoped `:fork`. Directory binds default to writable; a regular file needs an explicit `:ro`. Modes: `:ro`, `:rw`, `:fork`, `:follow-links`, and fork-only repeatable `:exclude=REL`; see [Extra and forked mounts](#extra-and-forked-mounts). A live bind that would expose a host Pi credential file is refused — see [Host Pi credential files are never mounted](#host-pi-credential-files-are-never-mounted). Capacity is host-specific. |
 | `--allow-internet-egress`, `--allow-lan`, `--allow-host`, `--allow-egress`, `--publish`, `--auto-publish` | see [Ports & egress](#ports--egress); egress is denied by default |
@@ -2875,7 +2875,8 @@ project's directory (say `projects/<project-id>/sub`) is still allowed, and
 Every launch also refuses a regular `config.toml` or `allowances.json` with
 more than one hard link (or any link count other than one), even without network
 settings — and, since 0.8.0, every measured
-`projects/<project-id>/config.toml`. Review the file's launch-authorizing
+`projects/<project-id>/config.toml`, `pins.json`, and (since 0.8.17)
+`github-repos.json`. Review the file's launch-authorizing
 contents, then remove its other names before launching. Non-launch verbs still
 work. Because every project is measured, an unrelated project's uninspectable
 route or hard-linked config also blocks launches: that is deliberate, because
@@ -3330,12 +3331,25 @@ works while the configuration is broken or has unapproved source pins.
   store work.
 - `agent-vm config rm` removes this project's `config.toml` and resets its source
   pins: `pins.json` and every stored `pin-*.toml` snapshot are deleted. The
-  project store directory, `config.lock` and `pins.lock` stay — they are
-  permanent coordination inodes — and image approvals and `allowances.json` are
-  untouched, because they are not project configuration. It asks no question,
-  matching `secret rm`. Nothing stored exits 0 with `nothing was removed` and
+  project store directory, `config.lock`, `pins.lock`, and `github-repos.lock` stay — they are
+  permanent coordination inodes — and image approvals, `allowances.json`, and
+  `github-repos.json` (use `agent-vm config repos revoke --all`) are untouched,
+  because they are not project configuration. It asks no question, matching
+  `secret rm`. Nothing stored exits 0 with `nothing was removed` and
   creates nothing; a refused write exits 1 with nothing removed, and an
   unreadable or untrusted pin store refuses before anything is removed.
+- `agent-vm config repos [show]` inspects this project's host-managed GitHub
+  repository approvals (`~/.config/agent-vm/projects/<project-id>/github-repos.json`)
+  and compares them against `.git/config` / `.gitmodules` candidates in the
+  current project directory (read-only).
+- `agent-vm config repos approve [--expect OWNER/REPO]...` approves detected
+  repositories interactively on a foreground terminal, or non-interactively when
+  `--expect OWNER/REPO` is supplied. Newly discovered repositories in
+  `.git/config`, `.gitmodules`, or mounted scan roots never auto-approve on
+  launch: interactive launches prompt `[y/N]`, and non-interactive launches fail
+  closed before VM creation.
+- `agent-vm config repos revoke [--all | OWNER/REPO...]` revokes specific
+  approved repositories or unlinks `github-repos.json` (`--all`).
 
 Removal is a revocation barrier, not an unlink. Under `config.lock`, `rm` first
 writes the pin store's removal marker — a `rotating` record whose manifest still
@@ -6257,6 +6271,8 @@ with launch flags as described in [Persisted grants](#persisted-grants-user-conf
   - Equal demand holds send no builder call at all, so a hold leaves the seed
     saved. Joining an aborted monitor does not roll a completed write back, and
     nothing cleans it up automatically.
-- **GitHub 403 from the proxy** — repo isn't in the allow-list.
-  Pass `--repo OWNER/NAME` or run from a project with the right
-  remote.
+- **GitHub 403 from the proxy or unapproved repository refusal** — repo isn't
+  in the launch allow-list or has not yet been host-approved in
+  `github-repos.json`. Approve detected repos with
+  `agent-vm config repos approve --expect OWNER/REPO`, pass `--repo OWNER/REPO`
+  for a single-launch grant, or pass `--no-git` to skip metadata scanning.

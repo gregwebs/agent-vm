@@ -886,7 +886,7 @@ struct Measured {
 
 /// `PATH_MAX` plus `"gitdir: "` and one line ending: the pointer file cannot be
 /// a path the host could resolve, so a longer one is malformed rather than large.
-const MAX_POINTER_BYTES: u64 = 4096 + 64;
+pub(crate) const MAX_POINTER_BYTES: u64 = 4096 + 64;
 /// A bounded `HEAD` read; the kernel sees at most [`MAX_HEADREF_BYTES`] of it,
 /// which is what Git's `validate_headref` reads.
 const MAX_HEAD_BYTES: u64 = 4096;
@@ -1159,6 +1159,12 @@ fn pointer_span(bytes: &[u8], prefix: &[u8]) -> Option<Span> {
     pointer_path_span(bytes, prefix)
 }
 
+/// Extract the path payload from a one-line git pointer file (`gitdir: ` or `commondir`).
+pub(crate) fn parse_pointer_bytes<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a Path> {
+    let span = pointer_span(bytes, prefix)?;
+    Some(Path::new(OsStr::from_bytes(&bytes[span.start..span.end])))
+}
+
 /// `a` is `b` itself or a component-wise ancestor of it, over the raw bytes —
 /// the same proved predicate the protected-file guards use.
 fn byte_contains(a: &Path, b: &Path) -> bool {
@@ -1173,7 +1179,7 @@ fn byte_contains(a: &Path, b: &Path) -> bool {
 /// ignored); relative input starts from the base's own components. `.` is a
 /// no-op, `a//b` and a trailing `/` never reach the kernel, and `..` above `/` is
 /// **refused** rather than clamped, which is what makes layout D a refusal.
-fn resolve_lexically(base: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_lexically(base: &Path, path: &Path) -> Option<PathBuf> {
     if !base.is_absolute() {
         return None;
     }

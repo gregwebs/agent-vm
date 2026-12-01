@@ -599,6 +599,7 @@ fn project_store_file_links(entry: &Path, scan: StoreScan<'_>) -> Result<StoreFi
             &[
                 crate::project_config::CONFIG_FILE,
                 crate::config_pins::PINS_FILE,
+                crate::github_repos::GITHUB_REPOS_FILE,
             ],
             |path| fs::symlink_metadata(path),
         )?;

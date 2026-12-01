@@ -179,6 +179,21 @@ impl ProjectConfigStore {
         &self.route.config
     }
 
+    /// Ensure `$HOME/.config/agent-vm/projects/<project-id>/` exists through a
+    /// single verified `WalkMode::Create` descriptor walk, without creating
+    /// `config.toml` or `config.lock`.
+    pub(crate) fn ensure_store_dir_for(&self, subject: &Path) -> Result<()> {
+        let seams = Seams::default();
+        let walk = self.walk_for(WalkMode::Create, DIR_MODE, &seams, subject)?;
+        if walk.store().is_none() {
+            anyhow::bail!(
+                "{}: the project store directory could not be created",
+                quoted_path(subject),
+            );
+        }
+        Ok(())
+    }
+
     /// Read-only: would there be bytes to compute a replacement from? Creates no
     /// directory, no lock and no file, so it runs before acquisition and says
     /// nothing about whether a later save may bootstrap.
@@ -728,8 +743,18 @@ impl ProjectConfigStore {
     /// The one descriptor walk, serving the read-only probe and the
     /// create-if-missing snapshot.
     fn walk(&self, mode: WalkMode, create_mode: Mode, seams: &Seams<'_>) -> Result<RouteWalk> {
+        self.walk_for(mode, create_mode, seams, self.config_path())
+    }
+
+    fn walk_for(
+        &self,
+        mode: WalkMode,
+        create_mode: Mode,
+        seams: &Seams<'_>,
+        subject: &Path,
+    ) -> Result<RouteWalk> {
         let (home, root, root_id) = self.anchor()?;
-        let config = self.config_path();
+        let config = subject;
         let euid = current_euid();
         // The canonical spelling of `$HOME` anchors everything below it: every level
         // is opened relative to the descriptor above, and every alias answer is
