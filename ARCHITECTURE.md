@@ -2128,6 +2128,12 @@ pasteboard means shelling out to whichever of `xclip` / `wl-copy` / `wl-paste`
 / `pbcopy` / `pbpaste` exists — a host-environment dependency. Without the
 flag the command is pure stdio and works headless.
 
+**Guest-state and `--sys` safety.** Because `<state>/clipboard.txt` is writable
+by the guest, all reads and writes go exclusively through `GuestStateDir`
+(`O_NOFOLLOW` descriptor-anchored opens, regular-file verification, and the
+`MAX_GUEST_STATE_FILE_BYTES` cap), and `--sys` spawns resolved executable paths
+from `PATH` rather than bare command names.
+
 ### `agent-vm-ccusage`
 
 `bin/agent-vm-ccusage` unions the host's `~/.claude` session history with every

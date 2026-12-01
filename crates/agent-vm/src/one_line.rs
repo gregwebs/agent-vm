@@ -18,7 +18,7 @@
 //! #419 converted the two producers its ticket named. `host_paths` renders every
 //! descriptor-anchored read and write, and `credential_yaml` renders `file_error`
 //! and the file-mode warning. Their messages now hold a [`Line`], not a `String`,
-//! so the escaped bytes are fixed at construction. `clipboard`, `embedded_runtime`,
+//! so the escaped bytes are fixed at construction. `embedded_runtime`,
 //! `mount`, `msb_install`, `run` and others still interpolate `Path::display()`
 //! into an error context, which escapes nothing at all;
 //! `every_module_stays_within_its_display_baseline` records each remaining count
@@ -720,6 +720,7 @@ mod tests {
     /// `ALLOWED_DISPLAY` symlink target the converted-module test names, so its
     /// count is recorded in [`BASELINE`] instead.
     const CONVERTED: &[&str] = &[
+        "clipboard.rs",
         "session.rs",
         "protected_config_dir.rs",
         "network.rs",
@@ -742,7 +743,6 @@ mod tests {
     /// `display()` bytes are stored and never printed; they count because the
     /// ratchet measures the call, not a guess about its reader.
     const BASELINE: &[(&str, usize, &str)] = &[
-        ("clipboard.rs", 1, "#419 recorded; conversion unowned"),
         (
             "cpu_evidence/native.rs",
             16,
