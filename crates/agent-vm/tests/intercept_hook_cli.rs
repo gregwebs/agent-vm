@@ -274,6 +274,218 @@ fn hidden_hook_denies_off_list_github_before_any_authenticated_forward() {
 }
 
 #[test]
+fn hidden_hook_denies_graphql_bypasses_and_bad_content_type_before_reading_token() {
+    let run_graphql_req = |method: &str, target: &str, content_types: &[&str], query: &str| {
+        let state_parent = tempfile::tempdir().expect("create isolated hook state parent");
+        let state = state_parent.path().join("project");
+        let body = serde_json::to_vec(&serde_json::json!({ "query": query })).unwrap();
+        let mut request = format!("{method} {target} HTTP/1.1\r\nHost: api.github.com\r\n");
+        for ct in content_types {
+            request.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let mut raw = request.into_bytes();
+        raw.extend_from_slice(&body);
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
+        command
+            .args([
+                "_intercept-hook",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--allowed-repo",
+                "allowed/repo",
+            ])
+            .env("MSB_INTERCEPT_SNI", "api.github.com");
+        let output = run_hook_bounded(command, &raw);
+        let gh_token = state_parent.path().join("project.secrets").join("gh");
+        assert!(
+            !gh_token.exists(),
+            "denied graphql request must not touch host secrets path"
+        );
+        output
+    };
+
+    let cases: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { issues(after: """\""" , before: """ ) { nodes { title } } pwn: repository(owner: "victim", name: "private") { object(expression: "HEAD:.env") { ... on Blob { text } } } # """ ) { nodes { title } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { search(query: "NOT repo:allowed/repo", type: ISSUE, first: 10) { nodes { ... on Issue { title } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { search(query: "repo:allowed/repo", type: USER, first: 10) { nodes { ... on User { issues(first: 5) { nodes { title } } } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { tempCloneToken } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { issue(number: 1) { subIssues(first: 10) { nodes { body } } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { issue(number: 1) { projectItems(first: 10) { nodes { fieldValueByName(name: "Linked pull requests") { ... on ProjectV2ItemFieldPullRequestValue { pullRequests(first: 10) { nodes { body } } } } } } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { issue(number: 1) { parent { titleHTML } } } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &[],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json, text/plain"],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json-evil"],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+        (
+            "POST",
+            "/graphql",
+            &["application/json", "application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+        (
+            "POST",
+            "/graphql?query=x",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+        (
+            "GET",
+            "/graphql",
+            &["application/json"],
+            r#"query { repository(owner: "allowed", name: "repo") { name } }"#,
+        ),
+    ];
+
+    for (method, target, content_types, query) in cases {
+        let output = run_graphql_req(method, target, content_types, query);
+        assert!(
+            output.status.success(),
+            "hook exited non-zero for {method} {target} {content_types:?} / {query}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "expected 403 for {method} {target} {content_types:?} / {query}, got:\n{response}"
+        );
+        assert!(
+            response.contains("\"message\""),
+            "expected JSON error body for {method} {target} {content_types:?} / {query}, got:\n{response}"
+        );
+        let lower = response.to_ascii_lowercase();
+        assert!(!lower.contains("authorization:"));
+        assert!(!lower.contains("bearer"));
+    }
+
+    // Even when <state>.secrets/gh exists, a denied GraphQL request still returns 403 without leaking it.
+    let state_parent = tempfile::tempdir().expect("create isolated hook state parent");
+    let state = state_parent.path().join("project");
+    let secrets = state_parent.path().join("project.secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let canary = "GH_REAL_CANARY_799";
+    fs::write(secrets.join("gh"), canary).unwrap();
+    let body = serde_json::to_vec(
+        &serde_json::json!({ "query": r#"query { repository(owner: "allowed", name: "repo") { tempCloneToken } }"# }),
+    )
+    .unwrap();
+    let req = format!(
+        "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(&body);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
+    cmd.args([
+        "_intercept-hook",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--allowed-repo",
+        "allowed/repo",
+    ])
+    .env("MSB_INTERCEPT_SNI", "api.github.com");
+    let output = run_hook_bounded(cmd, &raw);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.starts_with("HTTP/1.1 403"), "{stdout}");
+    assert!(!stdout.contains(canary));
+    assert!(!stderr.contains(canary));
+}
+
+#[test]
+fn hidden_hook_allows_valid_graphql_past_policy_gate_to_token_lookup() {
+    let state_parent = tempfile::tempdir().expect("create isolated hook state parent");
+    let state = state_parent.path().join("project");
+    let body = serde_json::to_vec(
+        &serde_json::json!({ "query": r#"query { repository(owner: "allowed", name: "repo") { name } }"# }),
+    )
+    .unwrap();
+    let req = format!(
+        "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(&body);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
+    command
+        .args([
+            "_intercept-hook",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--allowed-repo",
+            "allowed/repo",
+        ])
+        .env("MSB_INTERCEPT_SNI", "api.github.com");
+    let output = run_hook_bounded(command, &raw);
+    assert!(
+        output.status.success(),
+        "expected hook to exit 0 with synthesized 502 on missing <state>.secrets/gh: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("HTTP/1.1 502"),
+        "expected 502 (past GraphQL 403 gate to token lookup), got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("agent-vm github forwarder failed"),
+        "expected forwarder error body, got:\n{stdout}"
+    );
+}
+
+#[test]
 fn hidden_hook_rejects_invalid_oauth_before_host_cli_lock_or_token_file() {
     let home = tempfile::tempdir().unwrap();
     let state_parent = tempfile::tempdir().unwrap();
