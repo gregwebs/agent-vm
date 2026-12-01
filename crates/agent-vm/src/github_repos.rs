@@ -131,6 +131,26 @@ pub(crate) fn is_repo_byte(b: u8) -> (ok: bool)
     is_owner_byte(b) || b == 0x2eu8
 }
 
+proof fn lemma_only_slash_candidate(bytes: Seq<u8>, slash: int)
+    requires
+        0 < slash < bytes.len(),
+        bytes[slash] == 0x2fu8,
+        forall|k: int| 0 <= k < slash ==> bytes[k] != 0x2fu8,
+        !slug_valid_at_spec(bytes, slash),
+    ensures
+        forall|s: int| !slug_valid_at_spec(bytes, s),
+{
+    assert forall|s: int| !slug_valid_at_spec(bytes, s) by {
+        if 0 < s && s < bytes.len() {
+            if s < slash {
+                assert(bytes[s] != 0x2fu8);
+            } else if s > slash {
+                assert(!is_owner_byte_spec(bytes[slash]));
+            }
+        }
+    };
+}
+
 #[allow(clippy::len_zero)]
 pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
     ensures
@@ -148,12 +168,12 @@ pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
     {
         if !is_owner_byte(bytes[i]) {
             assert forall|s: int| !slug_valid_at_spec(bytes@, s) by {
-                if s < i {
-                    assert(bytes@[s] != 0x2fu8);
-                } else if s == i {
-                    assert(bytes@[s] != 0x2fu8);
-                } else if s < bytes@.len() {
-                    assert(!is_owner_byte_spec(bytes@[i as int]));
+                if 0 < s && s < bytes@.len() {
+                    if s <= i {
+                        assert(bytes@[s] != 0x2fu8);
+                    } else {
+                        assert(!is_owner_byte_spec(bytes@[i as int]));
+                    }
                 }
             };
             return false;
@@ -168,10 +188,13 @@ pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
                 } else if i == 0 {
                     assert(bytes@[0] == 0x2fu8);
                     assert(!is_owner_byte_spec(0x2fu8));
+                } else if s < i {
+                    assert(bytes@[s] != 0x2fu8);
+                } else if s == i {
+                    assert(s > MAX_OWNER_BYTES);
                 } else {
-                    if s < i {
-                        assert(bytes@[s] != 0x2fu8);
-                    }
+                    assert(bytes@[i as int] == 0x2fu8);
+                    assert(!is_owner_byte_spec(0x2fu8));
                 }
             }
         };
@@ -180,14 +203,11 @@ pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
     let slash = i;
     let repo_len = bytes.len() - slash - 1;
     if repo_len == 0 || repo_len > MAX_REPO_NAME_BYTES {
-        assert forall|s: int| !slug_valid_at_spec(bytes@, s) by {
-            if s < slash {
-                assert(bytes@[s] != 0x2fu8);
-            } else if s > slash && s < bytes@.len() {
-                assert(bytes@[slash as int] == 0x2fu8);
-                assert(!is_owner_byte_spec(0x2fu8));
-            }
-        };
+        proof {
+            assert((bytes@.len() - slash - 1) == repo_len as int);
+            assert(!slug_valid_at_spec(bytes@, slash as int));
+            lemma_only_slash_candidate(bytes@, slash as int);
+        }
         return false;
     }
     let mut j: usize = slash + 1;
@@ -200,53 +220,49 @@ pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
         decreases bytes.len() - j,
     {
         if !is_repo_byte(bytes[j]) {
-            assert forall|s: int| !slug_valid_at_spec(bytes@, s) by {
-                if s < slash {
-                    assert(bytes@[s] != 0x2fu8);
-                } else if s > slash && s < bytes@.len() {
-                    assert(!is_owner_byte_spec(0x2fu8));
-                } else if s == slash {
-                    assert(!is_repo_byte_spec(bytes@[j as int]));
-                }
-            };
+            proof {
+                assert(!is_repo_byte_spec(bytes@[j as int]));
+                assert(!slug_valid_at_spec(bytes@, slash as int));
+                lemma_only_slash_candidate(bytes@, slash as int);
+            }
             return false;
         }
         j += 1;
     }
     if repo_len == 1 && bytes[slash + 1] == 0x2eu8 {
-        assert forall|s: int| !slug_valid_at_spec(bytes@, s) by {
-            if s < slash {
-                assert(bytes@[s] != 0x2fu8);
-            } else if s > slash && s < bytes@.len() {
-                assert(!is_owner_byte_spec(0x2fu8));
-            } else if s == slash {
-                let tail = bytes@.subrange(slash + 1, bytes@.len() as int);
-                assert(tail.len() == 1 && tail[0] == 0x2eu8);
-                assert(is_dot_or_dotdot_spec(tail));
-            }
-        };
+        proof {
+            let tail = bytes@.subrange(slash + 1, bytes@.len() as int);
+            assert(tail.len() == 1 && tail[0] == 0x2eu8);
+            assert(is_dot_or_dotdot_spec(tail));
+            assert(!slug_valid_at_spec(bytes@, slash as int));
+            lemma_only_slash_candidate(bytes@, slash as int);
+        }
         return false;
     }
     if repo_len == 2 && bytes[slash + 1] == 0x2eu8 && bytes[slash + 2] == 0x2eu8 {
-        assert forall|s: int| !slug_valid_at_spec(bytes@, s) by {
-            if s < slash {
-                assert(bytes@[s] != 0x2fu8);
-            } else if s > slash && s < bytes@.len() {
-                assert(!is_owner_byte_spec(0x2fu8));
-            } else if s == slash {
-                let tail = bytes@.subrange(slash + 1, bytes@.len() as int);
-                assert(tail.len() == 2 && tail[0] == 0x2eu8 && tail[1] == 0x2eu8);
-                assert(is_dot_or_dotdot_spec(tail));
-            }
-        };
+        proof {
+            let tail = bytes@.subrange(slash + 1, bytes@.len() as int);
+            assert(tail.len() == 2 && tail[0] == 0x2eu8 && tail[1] == 0x2eu8);
+            assert(is_dot_or_dotdot_spec(tail));
+            assert(!slug_valid_at_spec(bytes@, slash as int));
+            lemma_only_slash_candidate(bytes@, slash as int);
+        }
         return false;
     }
     proof {
         let head = bytes@.subrange(0, slash as int);
         assert(head[0] == bytes@[0]);
         assert(is_owner_byte_spec(bytes@[0]));
+        assert(head[0] != 0x2eu8);
         assert(!is_dot_or_dotdot_spec(head));
         let tail = bytes@.subrange(slash + 1, bytes@.len() as int);
+        assert(tail.len() == repo_len as int);
+        if tail.len() == 1 {
+            assert(tail[0] == bytes@[slash + 1]);
+        } else if tail.len() == 2 {
+            assert(tail[0] == bytes@[slash + 1]);
+            assert(tail[1] == bytes@[slash + 2]);
+        }
         assert(!is_dot_or_dotdot_spec(tail));
         assert(slug_valid_at_spec(bytes@, slash as int));
     }
