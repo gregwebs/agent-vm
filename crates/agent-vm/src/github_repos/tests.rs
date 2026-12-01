@@ -883,6 +883,7 @@ fn differential_git_cli_vs_pure_rust_parser() {
         let gm = repo.join(".gitmodules");
         if gm.is_file() {
             let out = Command::new("git")
+                .current_dir(repo)
                 .args([
                     "config",
                     "-f",
@@ -894,6 +895,10 @@ fn differential_git_cli_vs_pure_rust_parser() {
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()
                 .unwrap();
+            assert!(
+                out.status.success() || out.status.code() == Some(1),
+                "git config -f failed: {out:?}"
+            );
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some(url) = line.split_ascii_whitespace().nth(1)
                     && let Some(s) = parse_github_slug(url)

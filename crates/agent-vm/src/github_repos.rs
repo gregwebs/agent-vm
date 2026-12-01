@@ -68,7 +68,7 @@ pub(crate) struct RepoGateFacts {
 }
 
 #[allow(clippy::manual_range_contains)]
-pub open spec fn is_owner_byte_spec(b: u8) -> bool {
+pub(crate) open spec fn is_owner_byte_spec(b: u8) -> bool {
     (0x41u8 <= b && b <= 0x5au8)
         || (0x61u8 <= b && b <= 0x7au8)
         || (0x30u8 <= b && b <= 0x39u8)
@@ -76,16 +76,16 @@ pub open spec fn is_owner_byte_spec(b: u8) -> bool {
         || b == 0x5fu8
 }
 
-pub open spec fn is_repo_byte_spec(b: u8) -> bool {
+pub(crate) open spec fn is_repo_byte_spec(b: u8) -> bool {
     is_owner_byte_spec(b) || b == 0x2eu8
 }
 
-pub open spec fn is_dot_or_dotdot_spec(seg: Seq<u8>) -> bool {
+pub(crate) open spec fn is_dot_or_dotdot_spec(seg: Seq<u8>) -> bool {
     (seg.len() == 1 && seg[0] == 0x2eu8)
         || (seg.len() == 2 && seg[0] == 0x2eu8 && seg[1] == 0x2eu8)
 }
 
-pub open spec fn slug_valid_at_spec(b: Seq<u8>, slash: int) -> bool {
+pub(crate) open spec fn slug_valid_at_spec(b: Seq<u8>, slash: int) -> bool {
     0 < slash && slash < b.len()
         && slash <= MAX_OWNER_BYTES
         && (b.len() - slash - 1) > 0
@@ -97,13 +97,13 @@ pub open spec fn slug_valid_at_spec(b: Seq<u8>, slash: int) -> bool {
         && !is_dot_or_dotdot_spec(b.subrange(slash + 1, b.len() as int))
 }
 
-pub open spec fn repo_slug_bytes_valid_spec(b: Seq<u8>) -> bool {
+pub(crate) open spec fn repo_slug_bytes_valid_spec(b: Seq<u8>) -> bool {
     1 <= b.len() && b.len() <= MAX_REPO_SLUG_BYTES
         && exists|slash: int| slug_valid_at_spec(b, slash)
 }
 
 #[allow(clippy::manual_range_contains)]
-pub open spec fn ascii_fold_spec(b: u8) -> u8 {
+pub(crate) open spec fn ascii_fold_spec(b: u8) -> u8 {
     if 0x41u8 <= b && b <= 0x5au8 {
         (b + 32) as u8
     } else {

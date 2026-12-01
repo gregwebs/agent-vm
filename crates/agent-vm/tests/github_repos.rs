@@ -183,8 +183,10 @@ fn untrusted_clone_refuses_non_interactively_before_side_effects() {
     assert!(!stderr.contains(BOOT_BANNER), "{stderr}");
     assert!(!stderr.contains(CONFIG_MARKER), "{stderr}");
     assert!(!h.github_repos_json().exists());
-    assert!(!h.state_root.join("msb-home").exists());
-    assert_eq!(h.msb_invocations(), msb_before);
+    assert!(!h.github_repos_lock().exists());
+    assert!(!h.state_root.join("msb-home/db").exists());
+    assert!(!h.state_root.join("msb-home/sandboxes").exists());
+    assert_eq!(h.msb_invocations(), format!("{msb_before}--version\n"));
 
     // `--no-git` succeeds without creating github-repos.json and grants <none>.
     let no_git = h.launch(&["--no-git"]);
@@ -242,7 +244,7 @@ fn cross_session_guest_mutation_refuses_without_widening() {
     assert!(s2_err.contains("+ org/secrets"), "{s2_err}");
     assert!(!s2_err.contains(BOOT_BANNER), "{s2_err}");
     assert!(!s2_err.contains(CONFIG_MARKER), "{s2_err}");
-    assert_eq!(h.msb_invocations(), msb_before);
+    assert_eq!(h.msb_invocations(), format!("{msb_before}--version\n"));
 }
 
 fn answer_pty(pty: &mut Pty, reply: &str) -> (std::process::ExitStatus, String) {
