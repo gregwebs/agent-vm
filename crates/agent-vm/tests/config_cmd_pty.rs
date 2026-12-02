@@ -39,6 +39,9 @@ struct Harness {
     _home: tempfile::TempDir,
     _state: tempfile::TempDir,
     _project: tempfile::TempDir,
+    /// `config edit`'s scratch root and the fixtures it runs.
+    _tmp: tempfile::TempDir,
+    fixtures: tempfile::TempDir,
     home_root: PathBuf,
     project_root: PathBuf,
     state_root: PathBuf,
@@ -49,6 +52,8 @@ impl Harness {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let state = tempfile::tempdir_in("/tmp").unwrap();
         let project = support::project_tempdir();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let fixtures = tempfile::tempdir_in("/tmp").unwrap();
         let home_root = home.path().canonicalize().unwrap();
         let state_root = state.path().canonicalize().unwrap();
         let project_root = project.path().canonicalize().unwrap();
@@ -56,6 +61,8 @@ impl Harness {
             _home: home,
             _state: state,
             _project: project,
+            _tmp: tmp,
+            fixtures,
             home_root,
             project_root,
             state_root,
@@ -89,6 +96,7 @@ impl Harness {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.home_root)
             .env("AGENT_VM_STATE_DIR", &self.state_root)
+            .env("TMPDIR", self._tmp.path())
             .env("MSB_PATH", "/nonexistent/msb")
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .current_dir(&self.project_root);
@@ -190,4 +198,1100 @@ fn approve_decline_records_nothing() {
         "a decline created pin state: {:?}",
         source_pins::entries(&h.store_dir())
     );
+}
+
+// ===========================================================================
+// `config edit` under a real terminal (#739 part C)
+// ===========================================================================
+
+#[path = "support/fixture_executable.rs"]
+mod fixture_executable;
+
+/// A fixture executable with the exact bytes given.
+fn script(h: &Harness, name: &str, body: &str) -> PathBuf {
+    let path = h.fixtures.path().join(name);
+    fixture_executable::write_executable(&path, body);
+    path
+}
+
+fn body_file(h: &Harness, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = h.fixtures.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+impl Harness {
+    /// Spawn `config edit` on a fresh controlling pty, with `$EDITOR` set to
+    /// `editor` and the extra environment applied.
+    fn spawn_edit(&self, editor: &Path, env: &[(&str, &str)]) -> Pty {
+        let mut cmd = self.base_command();
+        cmd.args(["config", "edit"])
+            .env("EDITOR", editor)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        Pty::spawn_controlling(
+            &mut cmd,
+            PROMPT,
+            PtyStdio {
+                stdout: PtyOutput::Terminal,
+                stderr: PtyOutput::Terminal,
+            },
+        )
+        .expect("spawn `config edit` under a pty")
+    }
+
+    fn manifest(&self) -> Option<Vec<u8>> {
+        source_pins::manifest_bytes(&self.store_dir())
+    }
+}
+
+fn wait_for(pty: &mut Pty, needle: &str, deadline: Duration) -> String {
+    pty.wait_for_text(needle, deadline)
+}
+
+/// Send exactly one reply and read to the child's exit.
+fn answer_once(pty: &mut Pty, reply: &str, deadline: Duration) -> (std::process::ExitStatus, String) {
+    pty.write_all(reply.as_bytes());
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, deadline)
+        .unwrap_or_else(|error| panic!("the child did not exit: {error}\n{output:?}"));
+    (status, String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Send `signal` to the child's process group, which `spawn_controlling` made
+/// its own group.
+fn signal_group(pty: &Pty, signal: libc::c_int) {
+    let pid = pty.id().expect("a live child") as libc::pid_t;
+    // SAFETY: `kill` only names a process group this test started.
+    let rc = unsafe { libc::kill(-pid, signal) };
+    assert_eq!(rc, 0, "kill(-{pid}, {signal}): {}", std::io::Error::last_os_error());
+}
+
+/// The parent side of `AGENT_VM_TEST_CONFIG_GATE`.
+struct ConfigGate {
+    path: PathBuf,
+    received: std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConfigGate {
+    fn new(dir: &Path) -> Self {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("pty-cg-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let acceptor = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        if sender.send(stream).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        Self {
+            path,
+            received,
+            stop,
+            acceptor: Some(acceptor),
+        }
+    }
+
+    fn attach(&self, command: &mut Command) {
+        command.env("AGENT_VM_TEST_CONFIG_GATE", &self.path);
+    }
+
+    fn wait_for(&mut self, wanted: &str, within: Duration) -> std::os::unix::net::UnixStream {
+        loop {
+            let stream = self
+                .received
+                .recv_timeout(within)
+                .unwrap_or_else(|_| panic!("no checkpoint arrived within {within:?}"));
+            let mut line = String::new();
+            {
+                use std::io::BufRead as _;
+                std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .expect("read a config-gate stage");
+            }
+            if line.trim() == wanted {
+                return stream;
+            }
+            release(stream);
+        }
+    }
+}
+
+impl Drop for ConfigGate {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Release one stage and continue.
+fn pass(gate: &mut ConfigGate, stage: &str) {
+    let stream = gate.wait_for(stage, INTERACTION);
+    release(stream);
+}
+
+fn release(mut stream: std::os::unix::net::UnixStream) {
+    use std::io::Write as _;
+    writeln!(stream, "continue").unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+#[test]
+fn edit_reviews_a_new_pinned_source_before_any_approval() {
+    let h = Harness::new();
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    let digest = source_pins::sha256_hex(source);
+    let new_config = h.fixtures.path().join("new-config.toml");
+    std::fs::write(
+        &new_config,
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    )
+    .unwrap();
+    let editor = script(
+        &h,
+        "add-source",
+        "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_BODY\" \"$last\"\n",
+    );
+    let mut pty = h.spawn_edit(
+        &editor,
+        &[("AGENT_VM_BODY", new_config.to_str().unwrap())],
+    );
+    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    // The review is before consent: the previous source is shown, the candidate
+    // digest is named, and nothing is recorded yet.
+    assert!(printed.contains("==> source"), "{printed}");
+    assert!(printed.contains(&format!("current sha256:{digest}")), "{printed}");
+    assert!(
+        String::from_utf8_lossy(&std::fs::read(h.project_config()).unwrap())
+            .contains("name = \"repo\""),
+        "the config is live before the question"
+    );
+    assert!(h.manifest().is_none(), "no pin state before the answer");
+
+    let (status, after) = answer_once(&mut pty, "y\r", INTERACTION);
+    assert_eq!(status.code(), Some(0), "{printed}{after}");
+    let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest")).into_owned();
+    assert!(manifest.contains(&digest), "{manifest}");
+    assert!(
+        source_pins::entries(&h.store_dir())
+            .iter()
+            .any(|entry| entry.starts_with("pin-") && entry.ends_with(".toml")),
+        "the approved bytes are kept"
+    );
+}
+
+#[test]
+fn edit_reviews_a_modified_source_naming_both_digests() {
+    let h = Harness::new();
+    let old = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    let new = b"[[tools]]\nname = \"lint\"\ncommand = \"/usr/bin/true\"\n";
+    write(&h.source(), old);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    pins.approve_bytes(&h.source(), old).write();
+    std::fs::write(&h.source(), new).unwrap();
+    let old_digest = source_pins::sha256_hex(old);
+    let new_digest = source_pins::sha256_hex(new);
+
+    let editor = script(&h, "noop", "#!/bin/sh\nexit 0\n");
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    assert!(printed.contains(&format!("last approved sha256:{old_digest}")), "{printed}");
+    assert!(printed.contains(&format!("current sha256:{new_digest}")), "{printed}");
+    let (status, after) = answer_once(&mut pty, "y\r", INTERACTION);
+    assert_eq!(status.code(), Some(0), "{printed}{after}");
+    let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest")).into_owned();
+    assert!(manifest.contains(&new_digest), "{manifest}");
+    assert!(
+        manifest.matches(&old_digest).count() >= 1,
+        "the old digest stays as an approved-but-inactive version: {manifest}"
+    );
+}
+
+#[test]
+fn a_declined_approval_then_a_reedit_is_a_fresh_question_and_a_separate_save() {
+    let h = Harness::new();
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let first = b"[[tools]]\nname = \"one\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), first);
+    let first_body = body_file(
+        &h,
+        "first.toml",
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let second_body = body_file(
+        &h,
+        "second.toml",
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\ntrust = false\n",
+    );
+    let counter = h.fixtures.path().join("count");
+    let editor = script(
+        &h,
+        "two-step",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {first:?} \"$last\"; else cp {second:?} \"$last\"; fi\n",
+            count = counter,
+            first = first_body,
+            second = second_body,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    assert!(printed.contains("==> source"), "{printed}");
+    // Decline: the re-edit question follows, and nothing was recorded in between.
+    pty.write_all(b"n\r");
+    let after_decline = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(
+        after_decline.contains("no source was approved in this run"),
+        "{after_decline}"
+    );
+    assert!(
+        h.manifest().is_none(),
+        "no commit happened between the decline and the re-edit question"
+    );
+    // The re-edit question takes a fresh answer, and the second save is reviewed
+    // and approved separately. The needle is the review's own heading, not the
+    // trailing `[y/N] ` the re-edit question already printed.
+    pty.write_all(b"y\r");
+    let second_prompt = wait_for(&mut pty, "Approve 1 pinned source change", INTERACTION);
+    assert!(second_prompt.contains("==> source"), "{second_prompt}");
+    let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
+    assert_eq!(status.code(), Some(0), "{after_decline}{second_prompt}{tail}");
+    let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest after the second save")).into_owned();
+    assert!(
+        manifest.contains(&source_pins::sha256_hex(first)),
+        "the second save approved the source's bytes: {manifest}"
+    );
+    assert!(
+        std::fs::read_to_string(&counter).unwrap().trim() == "2",
+        "both editors ran"
+    );
+}
+
+#[test]
+fn a_saved_but_unloadable_config_offers_a_fresh_snapshot() {
+    let h = Harness::new();
+    let broken = body_file(
+        &h,
+        "nope.toml",
+        b"image = \"nope:image\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let good = body_file(
+        &h,
+        "good.toml",
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let seen_second = h.fixtures.path().join("seen-second.toml");
+    let counter = h.fixtures.path().join("count");
+    let editor = script(
+        &h,
+        "unloadable-then-good",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {broken:?} \"$last\"; else cp \"$last\" {seen:?}; cp {good:?} \"$last\"; fi\n",
+            count = counter,
+            broken = broken,
+            good = good,
+            seen = seen_second,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("saved "), "{printed}");
+    assert!(printed.contains("does not load"), "{printed}");
+    pty.write_all(b"y\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(0), "{printed}{tail}");
+    assert!(tail.contains("saved "), "{tail}");
+    // The retry re-read the store, so the second editor's input was the broken
+    // bytes the first pass published, not the bytes from before the first editor.
+    let second_input = std::fs::read(&seen_second).expect("the second editor recorded its input");
+    assert!(
+        String::from_utf8_lossy(&second_input).contains("nope:image"),
+        "the retry's snapshot is the just-saved file: {:?}",
+        String::from_utf8_lossy(&second_input)
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        std::fs::read(&good).unwrap()
+    );
+}
+
+/// Wait for the child's exit, returning its status and everything it printed.
+fn wait_for_exit_text(pty: &mut Pty, deadline: Duration) -> (std::process::ExitStatus, String) {
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, deadline)
+        .unwrap_or_else(|error| panic!("the child did not exit: {error}"));
+    (status, String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Wait for `path` to exist, or fail with the child's output.
+fn wait_for_file(path: &Path, pty: Option<&mut Pty>, what: &str) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < INTERACTION,
+            "{what} never appeared ({} elapsed)",
+            start.elapsed().as_secs_f32()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = pty;
+}
+
+/// `true` only when the child is currently stopped (e.g. by `SIGTTOU`), which is
+/// the observation a bounded wait cannot make.
+fn stopped_now(pid: i32) -> bool {
+    let mut status = 0;
+    // SAFETY: `waitpid` with WNOHANG|WUNTRACED only reports; it reaps nothing
+    // that has not exited.
+    let rc = unsafe {
+        libc::waitpid(
+            pid as libc::pid_t,
+            &mut status,
+            libc::WNOHANG | libc::WUNTRACED,
+        )
+    };
+    rc == pid && libc::WIFSTOPPED(status)
+}
+
+/// The identity the live config has, for "nothing was published" assertions.
+fn live_identity(h: &Harness) -> (u64, u64, Vec<u8>) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(h.project_config()).unwrap();
+    (
+        metadata.dev(),
+        metadata.ino(),
+        std::fs::read(h.project_config()).unwrap(),
+    )
+}
+
+#[test]
+fn a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let before = live_identity(&h);
+    let changed = body_file(
+        &h,
+        "changed.toml",
+        b"image = \"example.com/changed:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let started = h.fixtures.path().join("started");
+    let got = h.fixtures.path().join("got-int");
+    let editor = script(
+        &h,
+        "handled-int",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp {body:?} \"$last\"\ntrap ': > {got:?}; exit 0' INT\n: > {started:?}\nwhile [ ! -e {got:?} ]; do sleep 0.02; done\nexit 0\n",
+            body = changed,
+            got = got,
+            started = started,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
+    // The editor handles the delivered group SIGINT and exits 0; the parent must
+    // still refuse to publish, which is the whole point of catching it.
+    signal_group(&pty, libc::SIGINT);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
+    assert!(output.contains("nothing was saved"), "{output}");
+    assert!(got.exists(), "the editor observed the signal");
+    assert_eq!(live_identity(&h), before, "nothing was published");
+    // The changed bytes survive in the kept directory.
+    let kept: Vec<PathBuf> = std::fs::read_dir(h._tmp.path())
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("agent-vm-config-")
+                .then(|| entry.path())
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].join("config.toml").exists());
+
+    // A fresh invocation with an editor that does nothing succeeds: the veto was
+    // about that delivery, not about the file.
+    let noop = script(&h, "noop-again", "#!/bin/sh\nexit 0\n");
+    let mut second = h.spawn_edit(&noop, &[]);
+    let (status, output) = wait_for_exit_text(&mut second, INTERACTION);
+    assert_eq!(status.code(), Some(0), "{output}");
+}
+
+#[test]
+fn a_signal_between_the_guard_and_the_spawn_still_vetoes() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let before = live_identity(&h);
+    let changed = body_file(
+        &h,
+        "changed-window.toml",
+        b"image = \"example.com/window:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let editor = script(
+        &h,
+        "window",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp {body:?} \"$last\"\nexit 0\n",
+            body = changed
+        ),
+    );
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &editor)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let mut pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .unwrap();
+    let mut gate = gate;
+    // The guard is installed and no editor has been spawned.
+    let checkpoint = gate.wait_for("editor-guard-installed", INTERACTION);
+    signal_group(&pty, libc::SIGINT);
+    release(checkpoint);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
+    assert_eq!(live_identity(&h), before, "the window's signal vetoed publication");
+}
+
+#[test]
+fn a_default_disposition_editor_killed_by_the_signal_is_reported_by_signal() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let before = live_identity(&h);
+    let started = h.fixtures.path().join("started-default");
+    let editor = script(
+        &h,
+        "default-death",
+        &format!(
+            "#!/bin/sh\n: > {started:?}\nexec sleep 30\n",
+            started = started
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    // The editor must have started: the guard is installed just before that, and
+    // a signal before it would be a different (unguarded) window.
+    wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
+    signal_group(&pty, libc::SIGINT);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("the editor died of SIGINT"),
+        "the status names the signal, not an exit code: {output}"
+    );
+    assert_eq!(live_identity(&h), before, "nothing was published");
+}
+
+#[test]
+fn sigquit_vetoes_publication_and_the_disposition_is_restored() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let before = live_identity(&h);
+    let changed = body_file(
+        &h,
+        "quit.toml",
+        b"image = \"example.com/quit:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let started = h.fixtures.path().join("started-quit");
+    let got = h.fixtures.path().join("got-quit");
+    let editor = script(
+        &h,
+        "handled-quit",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp {body:?} \"$last\"\ntrap ': > {got:?}; exit 0' QUIT\n: > {started:?}\nwhile [ ! -e {got:?} ]; do sleep 0.02; done\nexit 0\n",
+            body = changed,
+            got = got,
+            started = started,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
+    signal_group(&pty, libc::SIGQUIT);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("the editor was interrupted by SIGQUIT"), "{output}");
+    assert_eq!(live_identity(&h), before);
+}
+
+#[test]
+fn the_second_editor_of_one_invocation_is_still_guarded() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    let pending = body_file(
+        &h,
+        "pending.toml",
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let changed = body_file(
+        &h,
+        "second.toml",
+        b"image = \"example.com/second:1\"\n[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let started = h.fixtures.path().join("started-2");
+    let got = h.fixtures.path().join("got-2");
+    let counter = h.fixtures.path().join("count-2");
+    let editor = script(
+        &h,
+        "two-editors",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {pending:?} \"$last\"; else cp {changed:?} \"$last\"; trap ': > {got:?}; exit 0' INT; : > {started:?}; while [ ! -e {got:?} ]; do sleep 0.02; done; fi\nexit 0\n",
+            count = counter,
+            pending = pending,
+            changed = changed,
+            got = got,
+            started = started,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    wait_for(&mut pty, "[y/N] ", INTERACTION);
+    pty.write_all(b"n\r");
+    wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    pty.write_all(b"y\r");
+    wait_for_file(&started, Some(&mut pty), "the second editor's ready marker");
+    signal_group(&pty, libc::SIGINT);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
+    assert!(
+        output.contains("nothing more was saved"),
+        "a retry after a publish says nothing more was saved: {output}"
+    );
+    assert!(got.exists(), "the second editor observed the signal");
+}
+
+#[test]
+fn an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\ntools = [\"nope\"]\n";
+    write(&h.source(), source);
+    let digest = source_pins::sha256_hex(source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let noop = script(&h, "noop", "#!/bin/sh\nexit 0\n");
+    let mut pty = h.spawn_edit(&noop, &[]);
+    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    assert!(printed.contains(&format!("current sha256:{digest}")), "{printed}");
+    let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
+    assert_eq!(status.code(), Some(1), "{printed}{tail}");
+    assert!(
+        tail.contains("names no tool in this configuration file"),
+        "the catalog failure after the approval is the reported reason: {tail}"
+    );
+    let manifest = String::from_utf8_lossy(&h.manifest().expect("the approval was recorded")).into_owned();
+    assert!(manifest.contains(&digest), "pins recorded: {manifest}");
+}
+
+#[test]
+fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    let digest = source_pins::sha256_hex(source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let noop = script(&h, "noop-reload", "#!/bin/sh\nexit 0\n");
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &noop)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let mut pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .unwrap();
+    let mut gate = gate;
+    pass(&mut gate, "editor-guard-installed");
+    pass(&mut gate, "saved-advisory-checked");
+    wait_for(&mut pty, "[y/N] ", INTERACTION);
+    // The answer must be written only after the input flush, or it is the queued
+    // input the flush is there to discard.
+    pass(&mut gate, "question-rendered");
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"y\r");
+    let checkpoint = gate.wait_for("approval-recorded", INTERACTION);
+    // A peer publishes a replacement after the commit and before the reload.
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\ntrust = false\n# peer\n",
+    );
+    release(checkpoint);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("the config changed after it was saved"),
+        "{output}"
+    );
+    assert!(
+        output.contains("the approval this run recorded stands"),
+        "{output}"
+    );
+    let manifest = String::from_utf8_lossy(&h.manifest().expect("the original approval was recorded")).into_owned();
+    assert!(manifest.contains(&digest), "{manifest}");
+}
+
+#[test]
+fn losing_the_foreground_after_the_question_is_refused_before_the_flush() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    // A tiny C helper, started by the editor so it is in this session with the
+    // pty as its controlling terminal: it waits for a marker, becomes its own
+    // process group, and takes the foreground.
+    let helper_src = h.fixtures.path().join("foreground.c");
+    std::fs::write(
+        &helper_src,
+        r#"#include <unistd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+
+/* A report is written under a temporary name and renamed into place, so the test
+   observing the name sees the whole content and never a truncation. */
+static void report(const char *path, const char *text) {
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+    rename(tmp, path);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 64;
+    while (access(argv[1], F_OK) != 0) usleep(20000);
+    /* A non-interactive shell redirects a background job's stdin from /dev/null,
+       so the terminal is reached through the controlling terminal, not fd 0. */
+    int tty = open("/dev/tty", O_RDWR);
+    if (tty < 0) { report(argv[2], "no controlling terminal\n"); return 74; }
+    /* Taking the foreground from a background group raises SIGTTOU; ignoring it
+       is what lets the call happen instead of stopping this helper. */
+    signal(SIGTTOU, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    setpgid(0, 0);
+    if (tcsetpgrp(tty, getpgrp()) != 0) {
+        char text[64];
+        snprintf(text, sizeof text, "failed %d\n", errno);
+        report(argv[2], text);
+        return 75;
+    }
+    report(argv[2], "took\n");
+    sleep(5);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let helper = h.fixtures.path().join("foreground");
+    let compiled = std::process::Command::new("cc")
+        .arg("-O0")
+        .arg("-o")
+        .arg(&helper)
+        .arg(&helper_src)
+        .status()
+        .expect("a C compiler is required by this project's build");
+    assert!(compiled.success(), "compiling the foreground helper");
+    let marker = h.fixtures.path().join("steal");
+    let took = h.fixtures.path().join("took");
+    let started = h.fixtures.path().join("helper-started");
+    let editor = script(
+        &h,
+        "steal-foreground",
+        &format!(
+            "#!/bin/sh\n{helper:?} {marker:?} {took:?} &\n: > {started:?}\nexit 0\n",
+            helper = helper,
+            marker = marker,
+            took = took,
+        ),
+    );
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &editor)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let mut pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .unwrap();
+    let pid = pty.id().expect("a live child") as i32;
+    let mut gate = gate;
+    pass(&mut gate, "editor-guard-installed");
+    pass(&mut gate, "saved-advisory-checked");
+    let checkpoint = gate.wait_for("question-rendered", INTERACTION);
+    assert!(started.exists(), "the editor started the helper");
+    std::fs::write(&marker, b"go").unwrap();
+    wait_for_file(&took, None, "the helper taking the foreground");
+    assert_eq!(
+        std::fs::read_to_string(&took).unwrap(),
+        "took\n",
+        "the helper took the terminal's foreground group"
+    );
+    release(checkpoint);
+    let mut output = Vec::new();
+    match pty.wait_for_exit(&mut output, INTERACTION) {
+        Ok(status) => {
+            let text = String::from_utf8_lossy(&output);
+            assert_eq!(status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("is not the terminal's foreground process group"),
+                "the explicit foreground sentence is printed: {text}"
+            );
+            assert!(
+                !text.contains("no answer was read"),
+                "no answer was read is a different outcome: {text}"
+            );
+        }
+        Err(error) => {
+            // The mutant stops at the flush with `SIGTTOU`; that is the oracle,
+            // not a timeout to be excused.
+            assert!(
+                !stopped_now(pid),
+                "the child reached the input flush while backgrounded ({error})"
+            );
+            panic!("the child neither refused nor stopped: {error}");
+        }
+    }
+    assert!(!stopped_now(pid), "the flush was never entered");
+    assert!(h.manifest().is_none(), "nothing was recorded");
+}
+
+#[test]
+fn queued_input_before_the_flush_cannot_answer_the_question() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let noop = script(&h, "noop-queued", "#!/bin/sh\nexit 0\n");
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &noop)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let mut pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .unwrap();
+    let mut gate = gate;
+    pass(&mut gate, "editor-guard-installed");
+    pass(&mut gate, "saved-advisory-checked");
+    let rendered = gate.wait_for("question-rendered", INTERACTION);
+    // Typed before the input flush: this `y` must not answer the question.
+    pty.write_all(b"y\r");
+    release(rendered);
+    let discarded = gate.wait_for("input-discarded", INTERACTION);
+    // Exactly one fresh answer, sent only after the flush completed.
+    pty.write_all(b"n\r");
+    release(discarded);
+    let declined = wait_for(&mut pty, "no source was approved", INTERACTION);
+    assert!(
+        h.manifest().is_none(),
+        "the prequeued `y` was flushed, so no approval was recorded: {declined}"
+    );
+    // Declining offers a re-edit; answer it `n` so this run ends. The gate pauses
+    // the second question at the same two boundaries.
+    wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    pass(&mut gate, "question-rendered");
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"n\r");
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{declined}{output}");
+}
+
+#[test]
+fn no_exclusive_lock_is_held_while_the_question_waits() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    // Seed `config.lock` with a real save first (the no-op branch below never
+    // calls the mutating writer, so nothing else would create it), and `pins.lock`
+    // with the oracle, so "absent" cannot be mistaken for "free".
+    let seed_body = body_file(
+        &h,
+        "seed.toml",
+        b"# seeded\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let seed_editor = script(
+        &h,
+        "seed-lock",
+        &format!("#!/bin/sh\nfor last; do :; done\ncp {seed_body:?} \"$last\"\n"),
+    );
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    {
+        let mut cmd = h.base_command();
+        cmd.args(["config", "edit"]).env("EDITOR", &seed_editor);
+        let out = support::run_with_timeout(cmd, Duration::from_secs(60));
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    pins.approve_bytes(&h.source(), source);
+    pins.write();
+    let other = h.project_root.join("conf/second.toml");
+    write(&other, b"[[tools]]\nname = \"two\"\ncommand = \"/bin/true\"\n");
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n[[sources]]\nname = \"second\"\npath = \"./conf/second.toml\"\n",
+    );
+    let noop = script(&h, "noop-lock", "#!/bin/sh\nexit 0\n");
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &noop)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let mut pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .unwrap();
+    let mut gate = gate;
+    pass(&mut gate, "editor-guard-installed");
+    pass(&mut gate, "saved-advisory-checked");
+    let checkpoint = gate.wait_for("question-rendered", INTERACTION);
+    let config_lock = h.store_dir().join("config.lock");
+    let pins_lock = h.store_dir().join("pins.lock");
+    assert!(config_lock.exists() && pins_lock.exists());
+    for lock in [&config_lock, &pins_lock] {
+        let file = std::fs::OpenOptions::new().read(true).open(lock).unwrap();
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `flock` only takes a descriptor this test owns.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            rc,
+            0,
+            "{}: a lock is held across the question",
+            lock.display()
+        );
+        // SAFETY: as above.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    release(checkpoint);
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"n\r");
+    let declined = wait_for(&mut pty, "no source was approved", INTERACTION);
+    wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    pass(&mut gate, "question-rendered");
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"n\r");
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{declined}{output}");
+}
+
+/// A peer replaces the saved file with **the same bytes in a new inode** while the
+/// re-edit question waits. The digest still matches the revision this run
+/// published; the identity does not, and the retry must refuse rather than start an
+/// editor on the operator's file that is now the peer's.
+#[test]
+fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
+    let h = Harness::new();
+    // Live but unloadable: that is what offers the re-edit question after a save.
+    let unloadable = body_file(
+        &h,
+        "nope-identity.toml",
+        b"image = \"nope:image\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let counter = h.fixtures.path().join("count-identity");
+    let editor = script(
+        &h,
+        "identity-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {body:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            body = unloadable,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("saved "), "{printed}");
+
+    let bytes = std::fs::read(h.project_config()).expect("the save is live");
+    let peer = h.fixtures.path().join("peer-rename.toml");
+    std::fs::write(&peer, &bytes).unwrap();
+    std::fs::rename(&peer, h.project_config()).unwrap();
+    let peer_identity = live_identity(&h);
+
+    pty.write_all(b"y\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{printed}{tail}");
+    assert!(
+        tail.contains("the config was replaced while you were editing"),
+        "the refusal names the replacement: {tail}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "no second editor was started on the peer's file: {tail}"
+    );
+    let after = live_identity(&h);
+    assert_eq!(
+        (after.0, after.1),
+        (peer_identity.0, peer_identity.1),
+        "the peer's inode is untouched"
+    );
+    assert_eq!(after.2, bytes);
+}
+
+/// The headless advice must be followable: the row **executes** it — approve on a
+/// foreground terminal, then read the same project again — rather than asserting
+/// the sentence.
+#[test]
+fn the_headless_advice_is_executed_by_approving_on_a_terminal() {
+    for approved_alongside in [false, true] {
+        let h = Harness::new();
+        let first = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+        write(&h.project_root.join("conf/first.toml"), first);
+        write(
+            &h.project_root.join("conf/second.toml"),
+            b"[[tools]]\nname = \"two\"\ncommand = \"/bin/true\"\n",
+        );
+        let declared = if approved_alongside {
+            b"[[sources]]\nname = \"first\"\npath = \"./conf/first.toml\"\n[[sources]]\nname = \"second\"\npath = \"./conf/second.toml\"\n".to_vec()
+        } else {
+            b"[[sources]]\nname = \"first\"\npath = \"./conf/first.toml\"\n".to_vec()
+        };
+        write(&h.project_config(), &declared);
+        if approved_alongside {
+            let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+            pins.approve_bytes(&h.project_root.join("conf/first.toml"), first)
+                .write();
+        }
+        // The editor changes nothing, so the run saves nothing new and stops at
+        // the pending source with no terminal to ask on.
+        let noop = script(&h, "noop-headless", "#!/bin/sh\nexit 0\n");
+        let mut cmd = h.base_command();
+        cmd.args(["config", "edit"])
+            .env("EDITOR", &noop)
+            .stdin(Stdio::null());
+        let out = support::run_with_timeout(cmd, Duration::from_secs(60));
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("no source was approved in this run")
+                && stderr.contains("agent-vm config approve")
+                && stderr.contains("foreground terminal"),
+            "the printed advice is the procedure this row executes: {stderr}"
+        );
+
+        // Executed, verbatim: `agent-vm config approve` on a foreground terminal.
+        let (mut approve, printed) = review(&h);
+        let (status, tail) = answer(&mut approve, "y\r");
+        assert_eq!(status.code(), Some(0), "{printed}{tail}");
+
+        // And the project now reads: a verb that refuses a pending source is the
+        // observation, not the advice's wording.
+        let mut show = h.base_command();
+        show.args(["config", "show"]);
+        let out = support::run_with_timeout(show, Duration::from_secs(60));
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{shown}");
+        assert!(shown.contains("first"), "{shown}");
+        if approved_alongside {
+            assert!(shown.contains("second"), "{shown}");
+        }
+    }
 }

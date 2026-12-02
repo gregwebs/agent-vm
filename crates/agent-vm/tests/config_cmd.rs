@@ -42,9 +42,14 @@ struct Harness {
     _home: tempfile::TempDir,
     _state: tempfile::TempDir,
     _project: tempfile::TempDir,
+    /// `config edit`'s scratch root: a private `$TMPDIR` the test can inspect.
+    _tmp: tempfile::TempDir,
+    /// Editor fixtures and the files they record.
+    fixtures: tempfile::TempDir,
     home_root: PathBuf,
     project_root: PathBuf,
     state_dir: PathBuf,
+    tmp_root: PathBuf,
 }
 
 impl Harness {
@@ -52,17 +57,23 @@ impl Harness {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let state = tempfile::tempdir_in("/tmp").unwrap();
         let project = support::project_tempdir();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let fixtures = tempfile::tempdir_in("/tmp").unwrap();
         let home_root = home.path().canonicalize().unwrap();
         let state_root = state.path().canonicalize().unwrap();
         let project_root = project.path().canonicalize().unwrap();
+        let tmp_root = tmp.path().canonicalize().unwrap();
         let state_dir = state_root.join("must-not-be-created");
         Self {
             _home: home,
             _state: state,
             _project: project,
+            _tmp: tmp,
+            fixtures,
             home_root,
             project_root,
             state_dir,
+            tmp_root,
         }
     }
 
@@ -92,6 +103,7 @@ impl Harness {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.home_root)
             .env("AGENT_VM_STATE_DIR", &self.state_dir)
+            .env("TMPDIR", &self.tmp_root)
             // These verbs must work with no runtime at all.
             .env("MSB_PATH", "/nonexistent/msb")
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
@@ -638,4 +650,876 @@ fn diff_reports_a_read_failure_as_status_two() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("error:"), "{stderr}");
     assert!(out.stdout.is_empty(), "a failure prints no transcript");
+}
+
+// ===========================================================================
+// `config edit` (#739 part C)
+// ===========================================================================
+
+#[path = "support/fixture_executable.rs"]
+mod fixture_executable;
+
+/// The one editor fixture. It records exactly what it was handed and does only
+/// what its environment asks, so every row asserts the procedure rather than a
+/// message: the argv the binary spawned, the bytes the operator would have seen,
+/// the scratch directory's mode, and whether a store existed at that moment.
+const EDITOR_FIXTURE: &str = r#"#!/bin/sh
+out="$AGENT_VM_FIXTURE_OUT"
+for last; do : ; done
+{
+  printf 'argc=%s\n' "$#"
+  for arg; do printf 'arg=%s\n' "$arg"; done
+} > "$out.argv"
+cp "$last" "$out.seen" 2>/dev/null || true
+d=$(dirname "$last")
+{ stat -f %Lp "$d" 2>/dev/null || stat -c %a "$d"; } > "$out.dirmode" 2>/dev/null || true
+if [ -n "$AGENT_VM_PROBE" ]; then
+  if [ -e "$AGENT_VM_PROBE" ]; then printf 'present\n' > "$out.probe"; else printf 'absent\n' > "$out.probe"; fi
+fi
+if [ -n "$AGENT_VM_EDIT_BODY" ]; then cp "$AGENT_VM_EDIT_BODY" "$last"; fi
+if [ -n "$AGENT_VM_EDIT_ACTION" ]; then
+  case "$AGENT_VM_EDIT_ACTION" in
+    fifo) rm -f "$last"; mkfifo "$last" ;;
+    symlink) rm -f "$last"; ln -s "$AGENT_VM_EDIT_BODY" "$last" ;;
+    directory) rm -f "$last"; mkdir "$last" ;;
+    hardlink) ln "$last" "$last.second" ;;
+    oversized) { head -c 1100000 /dev/zero | tr '\0' 'x'; } > "$last" ;;
+    remove) rm -f "$last" ;;
+    lock-probe)
+      if command -v flock >/dev/null 2>&1; then
+        flock -n "$AGENT_VM_LOCK_A" -c true 2>/dev/null && printf 'free\n' > "$out.lock_a" || printf 'held\n' > "$out.lock_a"
+        flock -n "$AGENT_VM_LOCK_B" -c true 2>/dev/null && printf 'free\n' > "$out.lock_b" || printf 'held\n' > "$out.lock_b"
+      fi
+      ;;
+  esac
+fi
+if [ -n "$AGENT_VM_WAIT_FOR" ]; then
+  : > "$out.started"
+  while [ ! -e "$AGENT_VM_WAIT_FOR" ]; do sleep 0.02; done
+fi
+if [ -n "$AGENT_VM_EDIT_EXIT" ]; then exit "$AGENT_VM_EDIT_EXIT"; fi
+exit 0
+"#;
+
+/// One editor fixture instance: its program and where it records.
+struct Fixture {
+    program: PathBuf,
+    out: PathBuf,
+    body: PathBuf,
+}
+
+impl Fixture {
+    fn new(h: &Harness, name: &str) -> Self {
+        let program = h.fixtures.path().join(format!("editor-{name}"));
+        fixture_executable::write_executable(&program, EDITOR_FIXTURE);
+        let out = h.fixtures.path().join(format!("out-{name}"));
+        let body = h.fixtures.path().join(format!("body-{name}.toml"));
+        Self { program, out, body }
+    }
+
+    fn body(self, bytes: &[u8]) -> Self {
+        std::fs::write(&self.body, bytes).unwrap();
+        self
+    }
+
+    fn argv(&self) -> Vec<String> {
+        std::fs::read_to_string(self.out.with_extension("argv"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix("arg="))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn seen(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.out.with_extension("seen")).ok()
+    }
+
+    fn dirmode(&self) -> Option<u32> {
+        std::fs::read_to_string(self.out.with_extension("dirmode"))
+            .ok()
+            .and_then(|text| u32::from_str_radix(text.trim(), 8).ok())
+    }
+
+    fn probe(&self) -> Option<String> {
+        std::fs::read_to_string(self.out.with_extension("probe")).ok()
+    }
+
+    fn receipt(&self, extension: &str) -> PathBuf {
+        self.out.with_extension(extension)
+    }
+
+    /// Run one `config edit` with this fixture as `$EDITOR` and the given
+    /// environment additions.
+    fn edit(&self, h: &Harness, env: &[(&str, &str)]) -> Output {
+        let mut cmd = h.base_command();
+        cmd.args(["config", "edit"]);
+        cmd.env("EDITOR", &self.program);
+        cmd.env("AGENT_VM_FIXTURE_OUT", &self.out);
+        if self.body.exists() {
+            cmd.env("AGENT_VM_EDIT_BODY", &self.body);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        run_with_timeout(cmd, Duration::from_secs(60))
+    }
+}
+
+/// The harness's own scratch TMPDIR, where `config edit` puts the edited copy.
+fn scratch_dirs(h: &Harness) -> Vec<PathBuf> {
+    std::fs::read_dir(&h.tmp_root)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("agent-vm-config-")
+                .then(|| entry.path())
+        })
+        .collect()
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn identity_of(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// The seed, spelled here independently of the product constant: the literal an
+/// operator gets from `config edit` on a project with no config at all.
+const SEED_LITERAL: &str = "[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+
+#[test]
+fn edit_seeds_a_private_copy_and_publishes_exactly_what_the_editor_wrote() {
+    let h = Harness::new();
+    let fixture = Fixture::new(&h, "seed").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(
+        &h,
+        &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("saved "), "{}", stderr_of(&out));
+
+    // The editor was handed exactly one argument: the buffer, inside a fresh
+    // directory whose mode is owner-only.
+    let argv = fixture.argv();
+    assert_eq!(argv.len(), 1, "the buffer is appended once: {argv:?}");
+    let buffer = PathBuf::from(&argv[0]);
+    assert_eq!(buffer.file_name().unwrap(), "config.toml");
+    assert_eq!(fixture.dirmode(), Some(0o700), "the scratch directory is 0700");
+    // The seed, and nothing else, is what the operator would have seen.
+    assert_eq!(fixture.seen().as_deref(), Some(SEED_LITERAL.as_bytes()));
+    // The store did not exist before the editor ran: the copy is seeded from the
+    // seed, never from a file the editor could have been shown instead.
+    assert_eq!(fixture.probe().as_deref(), Some("absent\n"));
+
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+    assert_eq!(mode_of(&h.project_config()), 0o600);
+    assert!(
+        scratch_dirs(&h).is_empty(),
+        "a fully successful run deletes the edited copy: {:?}",
+        scratch_dirs(&h)
+    );
+    assert!(!h.state_dir.exists(), "config edit is pre-runtime");
+}
+
+#[test]
+fn edit_prefers_visual_and_treats_an_empty_value_as_unset() {
+    let h = Harness::new();
+    let visual = Fixture::new(&h, "visual")
+        .body(b"image = \"example.com/visual:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n");
+    let editor = Fixture::new(&h, "editor").body(SEED_LITERAL.as_bytes());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("VISUAL", &visual.program)
+        .env("EDITOR", &editor.program)
+        .env("AGENT_VM_FIXTURE_OUT", &visual.out)
+        .env("AGENT_VM_EDIT_BODY", &visual.body);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(
+        std::fs::read(h.project_config())
+            .unwrap()
+            .starts_with(b"image = \"example.com/visual:1\""),
+        "the $VISUAL bytes were published"
+    );
+    assert!(
+        !editor.receipt("argv").exists(),
+        "the $EDITOR fixture never ran"
+    );
+
+    // An empty `$VISUAL` is unset, so `$EDITOR` is used.
+    let visual = Fixture::new(&h, "visual-empty").body(b"unreachable = 1\n");
+    let editor = Fixture::new(&h, "editor-fallback").body(SEED_LITERAL.as_bytes());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("VISUAL", "")
+        .env("EDITOR", &editor.program)
+        .env("AGENT_VM_FIXTURE_OUT", &editor.out)
+        .env("AGENT_VM_EDIT_BODY", &editor.body);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(!visual.receipt("argv").exists(), "the blank $VISUAL never ran");
+    assert!(editor.receipt("argv").exists(), "the fallback editor ran");
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        SEED_LITERAL.as_bytes(),
+        "the fallback editor's bytes were published"
+    );
+}
+
+#[test]
+fn a_failing_editor_keeps_its_bytes_and_writes_nothing() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap());
+    let changed = b"image = \"example.com/changed:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "failing")
+        .body(changed)
+        .edit(&h, &[("AGENT_VM_EDIT_EXIT", "3")]);
+    assert_eq!(fixture.status.code(), Some(1), "{}", stderr_of(&fixture));
+    let stderr = stderr_of(&fixture);
+    assert!(stderr.contains("the editor exited 3"), "{stderr}");
+    // The exact kept bytes are the changed ones, at the printed directory.
+    let kept: Vec<PathBuf> = scratch_dirs(&h);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(stderr.contains(&kept[0].to_string_lossy().replace("/private/tmp", "/tmp"))
+        || stderr.contains(&kept[0].canonicalize().unwrap().to_string_lossy().to_string()),
+        "the kept directory is named: {stderr}");
+    assert!(
+        kept[0].join("config.toml").exists(),
+        "the changed bytes are still in the kept copy"
+    );
+    // Nothing was published.
+    assert_eq!(
+        (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap()),
+        before
+    );
+}
+
+#[test]
+fn a_static_refusal_publishes_nothing_and_keeps_the_edited_copy() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap());
+    let fixture = Fixture::new(&h, "static").body(b"[[sources]\nname = \"x\"\n");
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("nothing was written"), "{stderr}");
+    assert!(stderr.contains("invalid TOML"), "{stderr}");
+    assert!(
+        !stderr.contains("[y/N]"),
+        "no terminal means no retry question: {stderr}"
+    );
+    // The editor was handed the live bytes, and the kept copy holds what it wrote.
+    assert_eq!(fixture.seen().as_deref(), Some(SEED_LITERAL.as_bytes()));
+    // The live file kept identity and bytes.
+    assert_eq!(
+        (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap()),
+        before
+    );
+    let kept = scratch_dirs(&h);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        std::fs::read(kept[0].join("config.toml")).unwrap(),
+        b"[[sources]\nname = \"x\"\n"
+    );
+}
+
+#[test]
+fn a_candidate_that_cannot_load_is_saved_and_reported_as_live() {
+    let h = Harness::new();
+    let body = b"image = \"nope:image\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "nope").body(body);
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("saved "), "{stderr}");
+    assert!(stderr.contains("but it does not load"), "{stderr}");
+    assert!(
+        stderr.contains("names a source alias that sources does not declare"),
+        "the loader's reason is named: {stderr}"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
+}
+
+#[test]
+fn a_dangling_tool_reference_loads_but_does_not_catalogue() {
+    let h = Harness::new();
+    let body = b"[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"nope\"]\n";
+    let fixture = Fixture::new(&h, "dangling").body(body);
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("saved "), "{stderr}");
+    assert!(stderr.contains("does not load"), "{stderr}");
+    assert!(
+        stderr.contains("names no tool in this configuration file"),
+        "the catalog's own reason is reported: {stderr}"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
+}
+
+#[test]
+fn a_missing_trusted_source_is_saved_and_reports_that_launches_refuse() {
+    let h = Harness::new();
+    let body = b"[[sources]]\nname = \"repo\"\npath = \"./conf/absent.toml\"\ntrust = true\n";
+    let fixture = Fixture::new(&h, "missing-source").body(body);
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("does not load"), "{}", stderr_of(&out));
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
+}
+
+#[test]
+fn an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = identity_of(&h.project_config());
+    let fixture = Fixture::new(&h, "unchanged").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        identity_of(&h.project_config()),
+        before,
+        "an unchanged buffer must not rename the file"
+    );
+    assert!(
+        !h.store_dir().join("config.lock").exists(),
+        "the no-op branch never calls the mutating writer, which would bootstrap config.lock"
+    );
+
+    // The same, with a pending pinned source: the bytes are unchanged, so the
+    // inode is untouched, and the run reports the headless advice.
+    let pending = Harness::new();
+    write(
+        &pending.project_root.join("conf/agent-vm.toml"),
+        b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    let body = b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n";
+    pending.write_project(body);
+    let before = identity_of(&pending.project_config());
+    let fixture = Fixture::new(&pending, "unchanged-pending").body(body);
+    let out = fixture.edit(&pending, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("no source was approved"), "{}", stderr_of(&out));
+    assert_eq!(identity_of(&pending.project_config()), before);
+}
+
+#[test]
+fn a_peer_save_before_ours_is_a_stale_refusal_and_the_peer_bytes_stay() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    // The fixture is a deliberate competing writer: it replaces the store file
+    // after the binary took its snapshot.
+    let mut cmd = h.base_command();
+    let peer = b"image = \"example.com/peer:9\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let peer_path = h.fixtures.path().join("peer.toml");
+    std::fs::write(&peer_path, peer).unwrap();
+    let ours = b"image = \"example.com/ours:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let ours_path = h.fixtures.path().join("ours.toml");
+    std::fs::write(&ours_path, ours).unwrap();
+    let program = h.fixtures.path().join("editor-peer");
+    fixture_executable::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp {:?} \"$AGENT_VM_PEER_PATH\"\ncp {:?} \"$last\"\n",
+            peer_path, ours_path
+        ),
+    );
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &program)
+        .env("AGENT_VM_PEER_PATH", h.project_config());
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("the config was not replaced"), "{stderr}");
+    assert!(stderr.contains("changed after it was read"), "{stderr}");
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), peer);
+    let kept = scratch_dirs(&h);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read(kept[0].join("config.toml")).unwrap(), ours);
+}
+
+#[test]
+fn a_broken_config_reaches_the_editor_verbatim_and_a_fixed_save_succeeds() {
+    let h = Harness::new();
+    let broken = b"[[sources]\nname = \"repo\"\npath = \"./x.toml\"\n";
+    h.write_project(broken);
+    let fixture = Fixture::new(&h, "broken").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(fixture.seen().as_deref(), Some(broken as &[u8]));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+}
+
+#[test]
+fn every_non_regular_or_oversized_edited_copy_is_refused_and_kept() {
+    for (action, expected) in [
+        ("symlink", "is a symbolic link"),
+        ("fifo", "is not a regular file"),
+        ("directory", "is not a regular file"),
+        ("hardlink", "has 2 names"),
+        ("oversized", "exceeds 1048576 byte(s)"),
+        ("remove", "is gone"),
+    ] {
+        let h = Harness::new();
+        h.write_project(SEED_LITERAL.as_bytes());
+        let before = std::fs::read(h.project_config()).unwrap();
+        let fixture = Fixture::new(&h, action).body(SEED_LITERAL.as_bytes());
+        let out = fixture.edit(&h, &[("AGENT_VM_EDIT_ACTION", action)]);
+        assert_eq!(out.status.code(), Some(1), "{action}: {}", stderr_of(&out));
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains(expected), "{action}: {stderr}");
+        assert_eq!(
+            std::fs::read(h.project_config()).unwrap(),
+            before,
+            "{action}: nothing was published"
+        );
+        assert_eq!(scratch_dirs(&h).len(), 1, "{action}: kept");
+    }
+}
+
+#[test]
+fn a_missing_home_unsafe_route_wrong_type_or_non_utf8_config_spawns_no_editor() {
+    // No `$HOME` at all: `ConfigPaths::discover` answers Ok with no project, so
+    // `edit` has its own branch.
+    let h = Harness::new();
+    let fixture = Fixture::new(&h, "nohome");
+    let mut cmd = Command::new(agent_vm_bin());
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_STATE_DIR", &h.state_dir)
+        .current_dir(&h.project_root)
+        .args(["config", "edit"]);
+    let out = run_with_timeout(cmd, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("$HOME is unset"), "{}", stderr_of(&out));
+    assert!(!fixture.receipt("argv").exists(), "no editor was spawned");
+
+    for (name, setup) in [
+        ("wrong-type", 0_u8),
+        ("non-utf8", 1),
+        ("read-only", 2),
+    ] {
+        let h = Harness::new();
+        std::fs::create_dir_all(h.store_dir()).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(h.store_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        match setup {
+            0 => std::fs::create_dir(h.project_config()).unwrap(),
+            1 => std::fs::write(h.project_config(), b"\xff\xfe[[sources]]\n").unwrap(),
+            _ => {
+                std::fs::write(h.project_config(), SEED_LITERAL.as_bytes()).unwrap();
+                std::fs::set_permissions(
+                    h.project_config(),
+                    std::fs::Permissions::from_mode(0o400),
+                )
+                .unwrap();
+            }
+        }
+        let fixture = Fixture::new(&h, name);
+        let out = fixture.edit(&h, &[]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr_of(&out));
+        assert!(
+            !fixture.receipt("argv").exists(),
+            "{name}: no editor was spawned: {}",
+            stderr_of(&out)
+        );
+    }
+}
+
+#[test]
+fn an_unsafe_store_route_spawns_no_editor() {
+    let h = Harness::new();
+    std::fs::create_dir_all(h.store_dir().parent().unwrap()).unwrap();
+    let elsewhere = h.fixtures.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, h.store_dir()).unwrap();
+    let fixture = Fixture::new(&h, "unsafe-route");
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(!fixture.receipt("argv").exists());
+    assert!(!elsewhere.join("config.toml").exists());
+}
+
+#[test]
+fn an_ordinary_writer_error_is_reported_apart_from_a_stale_refusal() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let store = h.store_dir();
+    let changed = b"image = \"example.com/x:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "writer-error").body(changed);
+    // The fixture makes the store directory unwritable: the publication then
+    // fails inside the writer, which is an `Err`, not a `Refused` base.
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body)
+        .env("AGENT_VM_EDIT_ACTION", "readonly-store")
+        .env("AGENT_VM_STORE_PATH", &store);
+    let program = h.fixtures.path().join("chmod-store");
+    fixture_executable::write_executable(
+        &program,
+        "#!/bin/sh\nfor last; do :; done\nchmod 0500 \"$AGENT_VM_STORE_PATH\"\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\"\n",
+    );
+    cmd.env("EDITOR", &program);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("the config was not replaced"), "{stderr}");
+    assert!(
+        !stderr.contains("changed after it was read"),
+        "an ordinary error is not reported as a stale base: {stderr}"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+}
+
+/// The parent side of `AGENT_VM_TEST_CONFIG_GATE` (`src/config_gate.rs`), the
+/// debug-only seam that pauses the real binary at one named boundary.
+struct ConfigGate {
+    path: PathBuf,
+    received: std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConfigGate {
+    fn new(dir: &Path) -> Self {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("cg-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let acceptor = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        if sender.send(stream).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        Self {
+            path,
+            received,
+            stop,
+            acceptor: Some(acceptor),
+        }
+    }
+
+    fn attach(&self, command: &mut Command) {
+        command.env("AGENT_VM_TEST_CONFIG_GATE", &self.path);
+    }
+
+    /// The next paused stage if one arrives within `within`.
+    fn try_next(&mut self, within: Duration) -> Option<(String, std::os::unix::net::UnixStream)> {
+        use std::io::BufRead as _;
+        let stream = self.received.recv_timeout(within).ok()?;
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read a config-gate stage");
+        Some((line.trim().to_owned(), stream))
+    }
+
+    /// The next paused stage, with the stream a reply must be written to.
+    fn expect(&mut self, within: Duration) -> (String, std::os::unix::net::UnixStream) {
+        use std::io::BufRead as _;
+        let stream = self
+            .received
+            .recv_timeout(within)
+            .unwrap_or_else(|_| panic!("no config-gate checkpoint arrived within {within:?}"));
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read a config-gate stage");
+        (line.trim().to_owned(), stream)
+    }
+}
+
+impl ConfigGate {
+    /// Continue through the earlier stages and stop at `wanted`.
+    fn wait_for(&mut self, wanted: &str, within: Duration) -> std::os::unix::net::UnixStream {
+        loop {
+            let (stage, stream) = self.expect(within);
+            if stage == wanted {
+                return stream;
+            }
+            release(stream);
+        }
+    }
+}
+
+impl Drop for ConfigGate {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn release(mut stream: std::os::unix::net::UnixStream) {
+    use std::io::Write as _;
+    writeln!(stream, "continue").unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+#[test]
+fn a_peer_replacement_after_the_advisory_check_is_a_conflict_not_a_load_failure() {
+    // Once with a pending pinned source, once with malformed bytes: neither may
+    // be attributed to the bytes this run published, and neither may start a
+    // review.
+    for (label, peer) in [
+        (
+            "pending",
+            b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n".to_vec(),
+        ),
+        ("malformed", b"[[sources]\nname = \"repo\"\n".to_vec()),
+    ] {
+        let h = Harness::new();
+        write(
+            &h.project_root.join("conf/agent-vm.toml"),
+            b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+        );
+        h.write_project(
+            b"image = \"example.com/mine:1\"\n[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+        );
+        let changed = b"image = \"example.com/mine:2\"\n[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n";
+        let fixture = Fixture::new(&h, label).body(changed);
+        let gate = ConfigGate::new(h.fixtures.path());
+        let mut cmd = h.base_command();
+        cmd.args(["config", "edit"])
+            .env("EDITOR", &fixture.program)
+            .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+            .env("AGENT_VM_EDIT_BODY", &fixture.body);
+        gate.attach(&mut cmd);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut gate = gate;
+        let checkpoint = gate.wait_for("saved-advisory-checked", Duration::from_secs(30));
+        std::fs::write(h.project_config(), &peer).unwrap();
+        release(checkpoint);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
+        assert!(
+            stderr.contains("the config changed after it was saved"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("does not load") && !stderr.contains("invalid TOML"),
+            "{label}: a peer's failure is never this run's: {stderr}"
+        );
+        assert!(
+            !h.store_dir().join("pins.json").exists(),
+            "{label}: no review ran, so no manifest exists"
+        );
+    }
+}
+
+#[test]
+fn an_intervening_removal_marker_refuses_before_any_editor() {
+    use std::io::Write as _;
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.project_root.join("conf/agent-vm.toml"), source);
+    h.write_project(b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n");
+    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    pins.approve_bytes(&h.project_root.join("conf/agent-vm.toml"), source)
+        .write();
+    let config_before = std::fs::read(h.project_config()).unwrap();
+
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut rm = h.base_command();
+    gate.attach(&mut rm);
+    rm.args(["config", "rm"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rm = rm.spawn().unwrap();
+    let mut gate = gate;
+    let (stage, checkpoint) = gate.expect(Duration::from_secs(30));
+    assert_eq!(stage, "marked");
+    // The marker is live and the removal is paused here.
+    let fixture = Fixture::new(&h, "removal");
+    let out = fixture.edit(&h, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
+        "{stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be spawned across a live marker"
+    );
+    // The store and the config are intact while the removal is paused.
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), config_before);
+    assert!(h.store_dir().join("pins.json").exists());
+    release(checkpoint);
+    // `rm` has two more state changes to reach; answering them is what makes
+    // this row about the marker rather than about a wedged child.
+    loop {
+        if rm.try_wait().unwrap().is_some() {
+            break;
+        }
+        if let Some((_, stream)) = gate.try_next(Duration::from_millis(200)) {
+            release(stream);
+        }
+    }
+}
+
+#[test]
+fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
+    let h = Harness::new();
+    // Seed both lock files so "absent" cannot be mistaken for "free": a first
+    // successful edit creates `config.lock`, and the oracle writes `pins.lock`.
+    let first = Fixture::new(&h, "lock-seed").body(SEED_LITERAL.as_bytes());
+    assert_eq!(first.edit(&h, &[]).status.code(), Some(0));
+    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    pins.write();
+    let config_lock = h.store_dir().join("config.lock");
+    let pins_lock = h.store_dir().join("pins.lock");
+    assert!(config_lock.exists() && pins_lock.exists());
+
+    let release_path = h.fixtures.path().join("release");
+    let fixture = Fixture::new(&h, "lock-probe");
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_WAIT_FOR", &release_path);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = fixture.receipt("started");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the editor never started: {}",
+            stderr_of(&child.wait_with_output().unwrap())
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for lock in [&config_lock, &pins_lock] {
+        let file = std::fs::OpenOptions::new().read(true).open(lock).unwrap();
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `flock` only takes a descriptor this test owns.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            rc,
+            0,
+            "{}: config edit holds an exclusive lock across the editor",
+            lock.display()
+        );
+        // SAFETY: as above; releasing a lock this test took.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    std::fs::write(&release_path, b"go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A `config rm` marker staged **after** the editor started, on a config that
+/// declares no pinned source: nothing in the run reads pins, so only the advisory
+/// re-check after the save can notice, and the message must state both what was
+/// written and the Part A sentence.
+#[test]
+fn a_marker_staged_during_the_run_is_reported_with_what_was_saved() {
+    let h = Harness::new();
+    // A pin store exists, so `config rm` has a marker to stage; the config this
+    // run edits declares only the implicit home source.
+    let approved = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.project_root.join("conf/agent-vm.toml"), approved);
+    h.write_project(SEED_LITERAL.as_bytes());
+    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    pins.approve_bytes(&h.project_root.join("conf/agent-vm.toml"), approved)
+        .write();
+    let gate = ConfigGate::new(h.fixtures.path());
+    let body = h.fixtures.path().join("marker-body.toml");
+    std::fs::write(&body, SEED_LITERAL.as_bytes()).unwrap();
+    let program = h.fixtures.path().join("editor-marker");
+    fixture_executable::write_executable(
+        &program,
+        "#!/bin/sh\nenv AGENT_VM_TEST_CONFIG_GATE=\"$AGENT_VM_MARKER_GATE\" \"$AGENT_VM_BIN\" \
+         config rm >/dev/null 2>&1 &\ni=0\nwhile [ \"$i\" -lt 1000 ]; do\n  grep -q \
+         'state=rotating' \"$AGENT_VM_STORE/pins.lock\" 2>/dev/null && break\n  i=$((i+1))\n  \
+         sleep 0.02\ndone\nfor last; do :; done\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\"\nexit 0\n",
+    );
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &program)
+        .env("AGENT_VM_EDIT_BODY", &body)
+        .env("AGENT_VM_BIN", agent_vm_bin())
+        .env("AGENT_VM_STORE", h.store_dir())
+        .env("AGENT_VM_MARKER_GATE", &gate.path);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("saved "),
+        "the message says what this run wrote: {stderr}"
+    );
+    assert!(
+        stderr.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
+        "the Part A sentence is present: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was written"),
+        "the file is live, so `nothing was written` would be false: {stderr}"
+    );
+    // The save that preceded the marker is what is on disk.
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        SEED_LITERAL.as_bytes()
+    );
+    // The paused removal is still waiting; let it finish so this row ends with a
+    // clean store rather than an abandoned child.
+    let mut gate = gate;
+    let (stage, stream) = gate.expect(Duration::from_secs(30));
+    assert_eq!(stage, "marked");
+    release(stream);
+    let start = std::time::Instant::now();
+    while h.project_config().exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the paused removal never finished"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
