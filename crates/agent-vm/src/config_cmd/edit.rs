@@ -1,0 +1,1139 @@
+//! `agent-vm config edit`: edit this project's config in `$VISUAL`/`$EDITOR`.
+//!
+//! # A surface over two existing transitions
+//!
+//! There is no second publication path and no second consent path. The flow is a
+//! surface over [`ProjectConfigStore::save`] and
+//! [`crate::pins_cmd::review_and_commit`], and every byte it validates or approves
+//! is the byte it published:
+//!
+//! 1. refuse a live removal marker, then take a read-only snapshot;
+//! 2. resolve the editor **before** any scratch exists, so a refusal creates
+//!    nothing;
+//! 3. copy the snapshot's bytes (or the seed, when the file is absent) into a
+//!    private scratch directory and run the editor on that copy;
+//! 4. read the copy back through one verified descriptor;
+//! 5. refuse statically what needs no store to judge
+//!    ([`crate::config::check_project_candidate`]);
+//! 6. publish only changed bytes, which returns the **published revision** `R`;
+//! 7. re-read with `R` as the expectation, so this run never reports or approves a
+//!    peer's bytes, then build the catalog;
+//! 8. if the only obstacle is a pending pinned source whose batch carries `R`,
+//!    review and commit it on a real foreground terminal, then reload once.
+//!
+//! # Three facts, reported separately
+//!
+//! What this run **wrote**, what its approval commit **recorded**, and what its
+//! last validation **observed** are independent. A receipt that failed to print
+//! does not undo a record; a `saved` sentence says what launches do *as of that
+//! read*, not what the next launch will find. A matching read is evidence about
+//! that read, which is why nothing here claims the file stays live.
+//!
+//! # The edited copy
+//!
+//! The operator's bytes are the artifact worth keeping, so every failure after the
+//! editor starts keeps the whole scratch directory and prints its path. Byte
+//! equality with the seed authorizes nothing: a real `vi` leaves a recovery swap
+//! while the named file still matches. The directory is deleted only when the
+//! editor never started or the whole run succeeded, and the one finalizer reports
+//! a failed deletion rather than swallowing it in a `Drop`.
+
+use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, anyhow};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+use super::{editor, paths, refuse_live_removal};
+use crate::config::{self, ConfigPaths, MAX_CONFIG_FILE_BYTES};
+use crate::config_pins::ProjectRevision;
+use crate::config_pins::prompt::{self, Answer, REEDIT_QUESTION};
+use crate::config_pins::store::PinStore;
+use crate::config_pins::UnapprovedSources;
+use crate::project::ProjectDir;
+use crate::project_config::{CONFIG_FILE, HOME_SOURCES_SEED};
+use crate::project_config_writer::{
+    ConfigSave, ConfigSnapshot, ProjectConfigStore,
+};
+
+pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
+    let paths = paths(&project, "edit")?;
+    let project = project.map_err(|error| anyhow!("config edit: {error:#}"))?;
+    let (Some(home), Some(tier)) = (paths.home.as_deref(), paths.project.as_ref()) else {
+        // `ConfigPaths::discover` answers `Ok` with no project when `$HOME` is
+        // unset, so this verb needs its own branch rather than a `paths` failure.
+        return Err(anyhow!(
+            "config edit: $HOME is unset, so there is no project config store to edit; set HOME \
+             to the home directory that holds this project's config"
+        ));
+    };
+    refuse_live_removal(tier, "edit")?;
+    let config_path = tier.config.clone();
+    let store = ProjectConfigStore::for_project(home, &project);
+    let mut err = std::io::stderr();
+
+    // The editor is resolved before any scratch exists: a refusal here must not
+    // have created a directory or a byte.
+    let visual = std::env::var_os("VISUAL");
+    let editor_variable = std::env::var_os("EDITOR");
+    let command = editor::editor_command(
+        visual.as_deref(),
+        editor_variable.as_deref(),
+        Some(&editor::StdTerminal),
+    )?;
+
+    let snapshot = store
+        .snapshot()
+        .context("reading this project's config store")?;
+    // One installation for the whole invocation: `signal-hook-registry` keeps its
+    // slot after `unregister`, so a second `register` for the same signal would
+    // not reinstall the OS handler. The per-attempt flags are reset instead, and
+    // the dispositions are restored once, on the way out.
+    let signals = EditorSignals::install()?;
+    let root = ScratchRoot::admit()?;
+    // The approval question needs a real foreground terminal, and so does the
+    // re-edit question; `detect()` is only the preflight, because each question
+    // re-verifies the foreground itself.
+    let mut terminal = crate::config_pins::prompt::StdTerminal::detect();
+
+    let base = snapshot;
+    // The revision a post-publish retry must find. `None` until this invocation
+    // publishes, because a pre-save retry keeps the original snapshot.
+    let mut cas: Option<ProjectRevision> = None;
+    let mut published_ever = false;
+    let mut asked: Option<ProjectRevision> = None;
+
+    loop {
+        // Which snapshot this attempt edits. A retry after a publication takes a
+        // fresh one and refuses any that is not the revision we published: a peer
+        // rename with identical bytes is still a different file, and adopting it
+        // would authorize overwriting their inode.
+        let attempt_base = match cas {
+            None => base.clone(),
+            Some(expected) => {
+                let fresh = store
+                    .snapshot()
+                    .context("re-reading this project's config store")?;
+                if fresh.revision() != Some(expected) {
+                    say(
+                        &mut err,
+                        format_args!(
+                            "config edit: {}: the config was replaced while you were editing, so \
+                             no editor was started on it",
+                            crate::one_line::quoted_path(&config_path)
+                        ),
+                    )?;
+                    return Ok(1);
+                }
+                fresh
+            }
+        };
+
+        let mut scratch = Scratch::create(&root)?;
+        let seed = match attempt_base.bytes() {
+            Some(bytes) => bytes.as_bytes().to_vec(),
+            None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+        };
+        let buffer = scratch.buffer_path();
+        scratch.seed(&seed)?;
+        scratch.verify_name()?;
+
+        signals.reset_attempt();
+        crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
+        match run_editor(&command, &buffer, &signals, &mut err, published_ever, &scratch) {
+            EditorOutcome::Edited(bytes) => {
+                // Hand-back: the name the editor was given must still be our
+                // directory, or the bytes we are about to read are not the ones
+                // it wrote.
+                scratch.verify_name()?;
+                match publish_and_report(
+                    &store,
+                    &paths,
+                    &config_path,
+                    &attempt_base,
+                    &bytes,
+                    &mut terminal,
+                    &mut err,
+                    &mut cas,
+                    &mut published_ever,
+                    &mut asked,
+                )? {
+                    Step::Done(status) => {
+                        if status == 0 {
+                            scratch.discard()?;
+                        }
+                        return Ok(status);
+                    }
+                    // A pre-save retry keeps the original snapshot; a post-save one
+                    // is handled by `cas` at the top of the loop.
+                    Step::Retry => continue,
+                }
+            }
+            EditorOutcome::Stop => return Ok(1),
+        }
+    }
+}
+
+/// What the run does after one editor attempt.
+enum Step {
+    /// The run is over with this exit status.
+    Done(i32),
+    /// Ask again: a fresh snapshot and a fresh editor.
+    Retry,
+}
+
+/// One attempt's editor result. Every `Stop` has already been reported and has
+/// kept the edited copy.
+enum EditorOutcome {
+    Edited(Vec<u8>),
+    Stop,
+}
+
+/// Run the editor on `buffer` and read the copy back.
+fn run_editor(
+    command: &editor::EditorCommand,
+    buffer: &Path,
+    signals: &EditorSignals,
+    err: &mut std::io::Stderr,
+    published_ever: bool,
+    buffer_holder: &Scratch,
+) -> EditorOutcome {
+    let argv = command.argv_with(buffer.as_os_str());
+    let mut child = match Command::new(&argv[0]).args(&argv[1..]).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = say(
+                err,
+                format_args!("config edit: running the editor failed: {error}"),
+            );
+            return EditorOutcome::Stop;
+        }
+    };
+    let status = loop {
+        match child.wait() {
+            Ok(status) => break status,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                // A failed wait is not proof the editor is gone, so it is killed
+                // and reaped before this process restores dispositions.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = say(
+                    err,
+                    format_args!("config edit: waiting for the editor failed: {error}"),
+                );
+                return EditorOutcome::Stop;
+            }
+        }
+    };
+    // The decision point: a recorded arrival, then the child's own status. A flag
+    // set during this attempt vetoes publication **even when the editor exited 0**,
+    // because this host's `vi` handles a delivered group `SIGINT` and exits 0 and
+    // the operator still asked to stop.
+    // A direct child's signalled wait status is its own evidence, and it is
+    // reported as the signal it died of even when this process also recorded a
+    // delivery: an exit code would state a cause nobody observed. The flags are
+    // consulted second, and they are what vetoes publication for an editor that
+    // handled the signal and exited 0.
+    if let Some(signal) = status.signal() {
+        let _ = say(
+            err,
+            format_args!(
+                "config edit: the editor died of {}; nothing{} was saved",
+                signal_name(signal),
+                if published_ever { " more" } else { "" }
+            ),
+        );
+        return EditorOutcome::Stop;
+    }
+    if let Some(signal) = signals.interrupted() {
+        let _ = say(
+            err,
+            format_args!(
+                "config edit: the editor was interrupted by {}; nothing{} was saved",
+                signal_name(signal),
+                if published_ever { " more" } else { "" }
+            ),
+        );
+        return EditorOutcome::Stop;
+    }
+    if !status.success() {
+        let _ = say(
+            err,
+            format_args!(
+                "config edit: the editor exited {}; nothing{} was saved",
+                status
+                    .code()
+                    .map_or_else(|| "on a signal".to_owned(), |code| code.to_string()),
+                if published_ever { " more" } else { "" }
+            ),
+        );
+        return EditorOutcome::Stop;
+    }
+    match buffer_holder.read_buffer() {
+        Ok(bytes) => EditorOutcome::Edited(bytes),
+        Err(error) => {
+            let _ = say(err, format_args!("config edit: {error:#}"));
+            EditorOutcome::Stop
+        }
+    }
+}
+
+/// Everything after a successful read-back: static check, publish, validate.
+#[allow(clippy::too_many_arguments)]
+fn publish_and_report(
+    store: &ProjectConfigStore,
+    paths: &ConfigPaths,
+    config_path: &Path,
+    base: &ConfigSnapshot,
+    bytes: &[u8],
+    terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
+    err: &mut std::io::Stderr,
+    cas: &mut Option<ProjectRevision>,
+    published_ever: &mut bool,
+    asked: &mut Option<ProjectRevision>,
+) -> Result<Step> {
+    // The static check runs before anything is published, and says so.
+    if let Err(refusal) = config::check_project_candidate(paths, bytes) {
+        say(
+            err,
+            format_args!(
+                "config edit: nothing was written: {refusal:#}\n{}",
+                no_retry_hint(terminal)
+            ),
+        )?;
+        return Ok(if offer_reedit(terminal, err)? {
+            Step::Retry
+        } else {
+            Step::Done(1)
+        });
+    }
+
+    // The no-op branch never calls the mutating writer: `save` can bootstrap
+    // `config.lock` before it reaches `Unchanged`, so "nothing was written" must
+    // not be inferred from an untouched inode. An unchanged **absent** file still
+    // calls `save`, because creating the config is what was asked for.
+    let unchanged = base
+        .bytes()
+        .is_some_and(|existing| existing.as_bytes() == bytes);
+    let published = if unchanged {
+        match base.revision() {
+            Some(revision) => Some(revision),
+            None => publish(store, base, bytes, err)?,
+        }
+    } else {
+        publish(store, base, bytes, err)?
+    };
+    let Some(revision) = published else {
+        // `publish` reported the refusal or error; the copy is kept by the caller.
+        return Ok(if offer_reedit(terminal, err)? {
+            Step::Retry
+        } else {
+            Step::Done(1)
+        });
+    };
+    *published_ever = true;
+    *cas = Some(revision);
+
+    // Early advisory check: a peer's replacement here is a conflict, reported as
+    // such. It is advisory only, because a replacement between it and the verified
+    // read below is still possible and that read is what must catch it. The
+    // removal marker is re-checked here so a config with no pinned sources cannot
+    // skip it by never reading pins.
+    match advisory(store, paths, &revision) {
+        Ok(()) => {}
+        Err(Advisory::Conflict(message)) => {
+            say(err, format_args!("{message}"))?;
+            return Ok(Step::Done(1));
+        }
+        // The file is live and the removal will delete it, so the message states
+        // what this run wrote as well as the Part A sentence: "nothing was
+        // written" would be false here.
+        Err(Advisory::Removal(error)) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; {error:#}",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            return Ok(Step::Done(1));
+        }
+        Err(Advisory::Error(error)) => return Err(error),
+    }
+    crate::config_gate::checkpoint(crate::config_gate::Stage::SavedAdvisoryChecked)?;
+
+    match validate(paths, &revision) {
+        Validation::Loads => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(Step::Done(0))
+        }
+        Validation::Conflict => {
+            say(
+                err,
+                format_args!(
+                    "config edit: {}: the config changed after it was saved, so this run validated \
+                     and approved nothing further",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(Step::Done(1))
+        }
+        Validation::Load(error) | Validation::Catalog(error) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}, but it does not load: {error:#}; launches will refuse as of \
+                     that read",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(if offer_reedit(terminal, err)? {
+                Step::Retry
+            } else {
+                Step::Done(1)
+            })
+        }
+        Validation::Pending(unapproved) => {
+            approve_then_reload(
+                paths,
+                config_path,
+                &revision,
+                unapproved,
+                terminal,
+                err,
+                asked,
+            )
+        }
+    }
+}
+
+/// Ask about a pending batch whose revision is the one this run published, commit
+/// exactly what was shown, and reload once.
+#[allow(clippy::too_many_arguments)]
+fn approve_then_reload(
+    paths: &ConfigPaths,
+    config_path: &Path,
+    revision: &ProjectRevision,
+    unapproved: Box<UnapprovedSources>,
+    terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
+    err: &mut std::io::Stderr,
+    asked: &mut Option<ProjectRevision>,
+) -> Result<Step> {
+    let Some(prompt_terminal) = terminal.as_mut() else {
+        say(
+            err,
+            format_args!(
+                "config: saved {}; no source was approved in this run — run `agent-vm config \
+                 approve` on a foreground terminal",
+                crate::one_line::quoted_path(config_path)
+            ),
+        )?;
+        return Ok(Step::Done(1));
+    };
+    // One question per published revision. A second pending result is reported,
+    // never asked twice.
+    if asked.as_ref() == Some(revision) {
+        say(
+            err,
+            format_args!(
+                "config: saved {}; a pinned source is still pending, and this run already asked \
+                 once — run `agent-vm config approve` on a foreground terminal",
+                crate::one_line::quoted_path(config_path)
+            ),
+        )?;
+        return Ok(Step::Done(1));
+    }
+    *asked = Some(*revision);
+
+    let pin_store = PinStore::new(
+        paths
+            .project
+            .clone()
+            .expect("a pending pinned source implies a project tier"),
+    );
+    let outcome = crate::pins_cmd::review_and_commit_typed(
+        &pin_store,
+        &unapproved.batch(),
+        prompt_terminal,
+        err,
+        crate::pins_cmd::now_ms(),
+    );
+    let recorded = match outcome {
+        crate::pins_cmd::ReviewedOutcome::Approved {
+            recorded,
+            receipt,
+        } => Some((recorded, receipt)),
+        crate::pins_cmd::ReviewedOutcome::NothingToReview => None,
+        crate::pins_cmd::ReviewedOutcome::Failed(error) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; no source was approved: {error:#}",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            return Ok(Step::Done(1));
+        }
+        crate::pins_cmd::ReviewedOutcome::TooLarge(too_large) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; the review of {} is too large to approve interactively ({}), \
+                     so no source was approved in this run — run `agent-vm config approve` on a \
+                     foreground terminal",
+                    crate::one_line::quoted_path(config_path),
+                    crate::one_line::quoted_path(too_large.key.as_path()),
+                    too_large.cap.clause(),
+                ),
+            )?;
+            return Ok(Step::Done(1));
+        }
+        crate::pins_cmd::ReviewedOutcome::Declined
+        | crate::pins_cmd::ReviewedOutcome::NoAnswer => {
+            // Nothing was recorded, so there is nothing to reload and nothing to
+            // report about the saved bytes beyond the state the operator chose.
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; no source was approved in this run — run `agent-vm config \
+                     approve` on a foreground terminal",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            return Ok(if offer_reedit(terminal, err)? {
+                Step::Retry
+            } else {
+                Step::Done(1)
+            });
+        }
+    };
+    crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalRecorded)?;
+    // Exactly one reload, through the same expectation: the bytes a launch will
+    // read are read from disk rather than taken from the approval, and a source
+    // that drifted after the commit refuses as pending again without a second
+    // question.
+    match validate(paths, revision) {
+        Validation::Loads => match recorded {
+            Some((count, None)) => {
+                say(
+                    err,
+                    format_args!(
+                        "config: saved {}; {count} source(s) were approved in this run",
+                        crate::one_line::quoted_path(config_path)
+                    ),
+                )?;
+                Ok(Step::Done(0))
+            }
+            Some((count, Some(receipt))) => {
+                say(
+                    err,
+                    format_args!(
+                        "config: saved {}; {count} source(s) were approved and recorded, but the \
+                         receipt could not be printed: {receipt:#}",
+                        crate::one_line::quoted_path(config_path)
+                    ),
+                )?;
+                Ok(Step::Done(1))
+            }
+            None => {
+                say(
+                    err,
+                    format_args!(
+                        "config: saved {}; nothing was left to approve",
+                        crate::one_line::quoted_path(config_path)
+                    ),
+                )?;
+                Ok(Step::Done(0))
+            }
+        },
+        Validation::Conflict => {
+            say(
+                err,
+                format_args!(
+                    "config edit: {}: the config changed after it was saved; the approval this run \
+                     recorded stands and a new one is needed for the current bytes",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(Step::Done(1))
+        }
+        Validation::Load(error) | Validation::Catalog(error) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}, but it does not load: {error:#}; the approvals this run \
+                     recorded stand, and launches will refuse as of that read",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(Step::Done(1))
+        }
+        Validation::Pending(unapproved) => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; a pinned source is still pending after this run's approval \
+                     ({} candidate(s)); no second question was asked — run `agent-vm config \
+                     approve` on a foreground terminal",
+                    crate::one_line::quoted_path(config_path),
+                    unapproved.pending().len()
+                ),
+            )?;
+            Ok(Step::Done(1))
+        }
+    }
+}
+
+/// Report a `save` refusal or error, in the shape the outcome table states.
+fn publish(
+    store: &ProjectConfigStore,
+    base: &ConfigSnapshot,
+    bytes: &[u8],
+    err: &mut std::io::Stderr,
+) -> Result<Option<ProjectRevision>> {
+    let config_path = store.config_path();
+    match store.save(base, bytes) {
+        Ok(ConfigSave::Created(revision))
+        | Ok(ConfigSave::Replaced(revision))
+        | Ok(ConfigSave::Unchanged(revision)) => Ok(Some(revision)),
+        Ok(ConfigSave::Refused(conflict)) => {
+            say(
+                err,
+                format_args!(
+                    "config: {}: the config was not replaced: {}; a coordination file or the store \
+                     directory may have been created by the attempt",
+                    crate::one_line::quoted_path(config_path),
+                    conflict.reason()
+                ),
+            )?;
+            Ok(None)
+        }
+        Err(error) => {
+            say(
+                err,
+                format_args!(
+                    "config: {}: the config was not replaced: {error:#}; a coordination file or the \
+                     store directory may have been created by the attempt",
+                    crate::one_line::quoted_path(config_path)
+                ),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// Why the early advisory check stopped the run.
+enum Advisory {
+    Conflict(String),
+    /// A `config rm` removal marker is live: the Part A sentence, reported after
+    /// what this run wrote.
+    Removal(anyhow::Error),
+    Error(anyhow::Error),
+}
+
+/// The advisory post-save check: the store still describes `revision`, and no
+/// `config rm` marker is live.
+fn advisory(
+    store: &ProjectConfigStore,
+    paths: &ConfigPaths,
+    revision: &ProjectRevision,
+) -> std::result::Result<(), Advisory> {
+    let fresh = store.snapshot().map_err(Advisory::Error)?;
+    if fresh.revision() != Some(*revision) {
+        return Err(Advisory::Conflict(format!(
+            "config edit: {}: the config changed after it was saved, so this run validated and \
+             approved nothing further",
+            crate::one_line::quoted_path(store.config_path())
+        )));
+    }
+    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        return Err(Advisory::Removal(error));
+    }
+    Ok(())
+}
+
+/// What one validation pass observed.
+enum Validation {
+    /// The published bytes load and their catalog builds.
+    Loads,
+    /// The typed pin refusal, carrying the revision it read.
+    Pending(Box<UnapprovedSources>),
+    /// The bytes read were not the published revision.
+    Conflict,
+    /// The load itself refused, for a reason other than pending pins.
+    Load(anyhow::Error),
+    /// The bytes load but the launch catalog does not build.
+    Catalog(anyhow::Error),
+}
+
+/// Load with `published` as the expected revision, then build the catalog — one
+/// helper for both passes, so the reload cannot skip the second half.
+fn validate(paths: &ConfigPaths, published: &ProjectRevision) -> Validation {
+    let report = match config::load_expecting(paths, Some(published)) {
+        Ok(report) => report,
+        Err(error) => {
+            return match error.downcast::<UnapprovedSources>() {
+                Ok(unapproved) if unapproved.batch().revision == Some(*published) => {
+                    Validation::Pending(Box::new(unapproved))
+                }
+                // A pending batch for any other revision cannot start a review:
+                // the operator was shown nothing about those bytes.
+                Ok(_) => Validation::Conflict,
+                Err(error) if error.downcast_ref::<config::RevisionConflict>().is_some() => {
+                    Validation::Conflict
+                }
+                Err(error) => Validation::Load(error),
+            };
+        }
+    };
+    if report.revision() != Some(published) {
+        return Validation::Conflict;
+    }
+    match report.into_launch_catalog() {
+        Ok(_) => Validation::Loads,
+        Err(error) => Validation::Catalog(error),
+    }
+}
+
+/// Offer the re-edit question, and answer whether the operator asked for another
+/// editor.
+fn offer_reedit(
+    terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
+    err: &mut std::io::Stderr,
+) -> Result<bool> {
+    let Some(terminal) = terminal.as_mut() else {
+        return Ok(false);
+    };
+    match prompt::ask(terminal, err, REEDIT_QUESTION) {
+        Ok(Answer::Approve) => Ok(true),
+        Ok(Answer::Decline | Answer::NoAnswer) => Ok(false),
+        Err(error) => {
+            say(
+                err,
+                format_args!("config edit: asking about another edit failed: {error}"),
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+/// The sentence a refusal adds when no question could be asked.
+fn no_retry_hint(terminal: &Option<crate::config_pins::prompt::StdTerminal>) -> &'static str {
+    if terminal.is_some() {
+        ""
+    } else {
+        " (no terminal on this run, so the edited copy was not offered for re-edit)"
+    }
+}
+
+fn say(err: &mut std::io::Stderr, text: std::fmt::Arguments<'_>) -> Result<()> {
+    writeln!(err, "{text}").context("writing `config edit` output")
+}
+
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGHUP => "SIGHUP",
+        _ => return format!("signal {signal}"),
+    };
+    name.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Scratch
+// ---------------------------------------------------------------------------
+
+/// The admitted directory a scratch directory is created in.
+///
+/// Admitted means the system sticky directory (`/tmp`: root-owned and sticky) or a
+/// directory this euid owns with no group or other write. A path that is merely
+/// "not the store" is not enough: on a `0777` non-sticky root a leaf can be
+/// replaced while our descriptor still reads the original, which is why the name
+/// handed to the editor is verified against the descriptor at hand-off and again
+/// at hand-back.
+struct ScratchRoot {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl ScratchRoot {
+    fn admit() -> Result<Self> {
+        let spelled = std::env::var_os("TMPDIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        let path = std::fs::canonicalize(&spelled).map_err(|error| {
+            anyhow!(
+                "config edit: resolving the temporary directory {} failed ({error}); set TMPDIR \
+                 to a private directory, or unset it to use /tmp",
+                crate::one_line::quoted_path(&spelled)
+            )
+        })?;
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            anyhow!(
+                "config edit: opening the temporary directory {} failed ({error})",
+                crate::one_line::quoted_path(&path)
+            )
+        })?;
+        let stat = rustix::fs::fstat(&fd).map_err(|error| anyhow!(error))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(anyhow!(
+                "config edit: {} is not a directory; set TMPDIR to one, or unset it to use /tmp",
+                crate::one_line::quoted_path(&path)
+            ));
+        }
+        let mode = crate::config_authority::raw_mode_u32(stat.st_mode);
+        let euid = crate::host_paths::current_euid();
+        let system_sticky = stat.st_uid == 0 && mode & 0o1000 != 0;
+        let ours = stat.st_uid == euid && mode & 0o022 == 0;
+        if !system_sticky && !ours {
+            return Err(anyhow!(
+                "config edit: {} is not a private or system sticky directory the edited copy may \
+                 live in (mode {mode:04o}); set TMPDIR to a directory only you can write to, or \
+                 unset it to use /tmp",
+                crate::one_line::quoted_path(&path)
+            ));
+        }
+        Ok(Self { fd, path })
+    }
+}
+
+/// One private scratch directory holding the edited copy.
+struct Scratch {
+    tempdir: Option<tempfile::TempDir>,
+    /// The directory's own descriptor: every read-back is `openat` from it.
+    dir: OwnedFd,
+    /// A copy of the admitted root's descriptor, for the name checks.
+    root: OwnedFd,
+    name: OsString,
+    path: PathBuf,
+    /// Whether the whole directory must survive this invocation.
+    keep: bool,
+}
+
+impl Scratch {
+    fn create(root: &ScratchRoot) -> Result<Self> {
+        let tempdir = tempfile::Builder::new()
+            .prefix("agent-vm-config-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&root.path)
+            .map_err(|error| {
+                anyhow!(
+                    "config edit: creating a private directory in {} failed ({error})",
+                    crate::one_line::quoted_path(&root.path)
+                )
+            })?;
+        let path = tempdir.path().to_path_buf();
+        let name = path
+            .file_name()
+            .map(OsStr::to_os_string)
+            .ok_or_else(|| anyhow!("config edit: the scratch directory has no name"))?;
+        let dir = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|error| anyhow!(error))?;
+        let stat = rustix::fs::fstat(&dir).map_err(|error| anyhow!(error))?;
+        // The builder's mode is subject to nothing but its own explicit request,
+        // which is why the default (`0777 & !umask`, measured `0755`) is replaced;
+        // it is still verified, not assumed.
+        let mode = crate::config_authority::raw_mode_u32(stat.st_mode);
+        if mode & 0o777 != 0o700 {
+            return Err(anyhow!(
+                "config edit: the scratch directory {} was created with mode {mode:04o}, not \
+                 owner-only; nothing was edited",
+                crate::one_line::quoted_path(&path)
+            ));
+        }
+        if stat.st_uid != crate::host_paths::current_euid() {
+            return Err(anyhow!(
+                "config edit: the scratch directory {} is not owned by this user; nothing was \
+                 edited",
+                crate::one_line::quoted_path(&path)
+            ));
+        }
+        let scratch = Self {
+            tempdir: Some(tempdir),
+            dir,
+            root: rustix::io::dup(&root.fd).map_err(|error| anyhow!(error))?,
+            name,
+            path,
+            keep: true,
+        };
+        scratch.verify_name()?;
+        Ok(scratch)
+    }
+
+    fn buffer_path(&self) -> PathBuf {
+        self.path.join(CONFIG_FILE)
+    }
+
+    /// Create and seed the buffer, `0600`, relative to the directory descriptor.
+    fn seed(&self, bytes: &[u8]) -> Result<()> {
+        let path = self.buffer_path();
+        let mode = Mode::from_raw_mode(0o600);
+        let fd = rustix::fs::openat(
+            &self.dir,
+            CONFIG_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(|error| {
+            anyhow!(
+                "config edit: creating {} failed ({error})",
+                crate::one_line::quoted_path(&path)
+            )
+        })?;
+        let mut file = std::fs::File::from(fd);
+        // A umask can only clear bits, so an exact `fchmod` is what makes `0600`
+        // true whatever the mask is; the editor then always has its own write bit.
+        rustix::fs::fchmod(&file, mode).map_err(|error| {
+            anyhow!(
+                "config edit: setting the mode of {} failed ({error})",
+                crate::one_line::quoted_path(&path)
+            )
+        })?;
+        file.write_all(bytes).context("seeding the edited copy")?;
+        file.flush().context("seeding the edited copy")?;
+        Ok(())
+    }
+
+    /// The path name handed to the editor must name the directory this process
+    /// created, at hand-off and again at hand-back.
+    fn verify_name(&self) -> Result<()> {
+        let named = rustix::fs::statat(&self.root, self.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(
+            |error| {
+                anyhow!(
+                    "config edit: {} no longer names the scratch directory ({error}); the edited \
+                     copy was not read",
+                    crate::one_line::quoted_path(&self.path)
+                )
+            },
+        )?;
+        let ours = rustix::fs::fstat(&self.dir).map_err(|error| anyhow!(error))?;
+        if (named.st_dev, named.st_ino) != (ours.st_dev, ours.st_ino) {
+            return Err(anyhow!(
+                "config edit: {} was replaced by another name after the scratch directory was \
+                 created; the edited copy was not read",
+                crate::one_line::quoted_path(&self.path)
+            ));
+        }
+        Ok(())
+    }
+
+    /// One verified descriptor, one bounded read: no second open, and a
+    /// replacement (an editor's atomic rename) is re-opened the same way.
+    fn read_buffer(&self) -> Result<Vec<u8>> {
+        let path = self.buffer_path();
+        let opened = match crate::host_paths::open_regular_no_follow_at_classified_checkpointed(
+            &self.dir,
+            OsStr::new(CONFIG_FILE),
+            &path,
+            || {},
+            || {},
+        )? {
+            crate::host_paths::OpenNoFollowOutcome::File(opened) => opened,
+            crate::host_paths::OpenNoFollowOutcome::Symlink => {
+                return Err(anyhow!(
+                    "config edit: the edited copy {} is a symbolic link, so it is not the file the \
+                     editor was given: {}",
+                    crate::one_line::quoted_path(&path),
+                    "the directory is kept"
+                ));
+            }
+            crate::host_paths::OpenNoFollowOutcome::NotRegular(kind) => {
+                return Err(anyhow!(
+                    "config edit: the edited copy {} is not a regular file ({kind:?}), so it is not \
+                     the file the editor was given; the directory is kept",
+                    crate::one_line::quoted_path(&path)
+                ));
+            }
+            crate::host_paths::OpenNoFollowOutcome::NotFound => {
+                return Err(anyhow!(
+                    "config edit: the edited copy {} is gone, so this directory does not hold your \
+                     bytes; the directory is kept",
+                    crate::one_line::quoted_path(&path)
+                ));
+            }
+        };
+        let facts = opened.facts();
+        if facts.uid != crate::host_paths::current_euid() {
+            return Err(anyhow!(
+                "config edit: the edited copy {} is owned by another user; the directory is kept",
+                crate::one_line::quoted_path(&path)
+            ));
+        }
+        if facts.nlink != 1 {
+            // A deliberately hard-linked buffer is an explicit compatibility
+            // limit: an editor that leaves a second name is not one whose final
+            // write is the file we read.
+            return Err(anyhow!(
+                "config edit: the edited copy {} has {} names; it must be one link, so the file \
+                 read is the file the editor wrote; the directory is kept",
+                crate::one_line::quoted_path(&path),
+                facts.nlink
+            ));
+        }
+        match opened.read_bounded_measured(MAX_CONFIG_FILE_BYTES) {
+            Ok((bytes, size_now)) if size_now == Some(facts.size) && bytes.len() as u64 == facts.size => {
+                Ok(bytes)
+            }
+            Ok(_) => Err(anyhow!(
+                "config edit: the edited copy {} changed while it was being read; the directory is \
+                 kept",
+                crate::one_line::quoted_path(&path)
+            )),
+            Err(crate::host_paths::ReadBoundedError::TooLarge) => Err(anyhow!(
+                "config edit: the edited copy {} exceeds {MAX_CONFIG_FILE_BYTES} byte(s), which this \
+                 store's readers refuse; the directory is kept",
+                crate::one_line::quoted_path(&path)
+            )),
+            Err(crate::host_paths::ReadBoundedError::Io(error)) => Err(error),
+        }
+    }
+
+    /// Delete the directory after a fully successful run, reporting a failed
+    /// deletion rather than letting `TempDir::drop` swallow it.
+    fn discard(&mut self) -> Result<()> {
+        self.keep = false;
+        Ok(())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let Some(tempdir) = self.tempdir.take() else {
+            return;
+        };
+        if self.keep {
+            // `keep` disarms the destructor, and the path is named here so every
+            // failure that keeps the directory prints it exactly once.
+            let _ = tempdir.keep();
+            let _ = writeln!(
+                std::io::stderr(),
+                "config edit: the edited copy is kept in {}",
+                crate::one_line::quoted_path(&self.path)
+            );
+            return;
+        }
+        match tempdir.close() {
+            Ok(()) => {}
+            Err(error) => {
+                // Named either way; the failure is reported instead of swallowed.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "config edit: cleaning up {} failed ({error}); the directory is still there",
+                    crate::one_line::quoted_path(&self.path)
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+/// A catching disposition for `SIGINT` and `SIGQUIT`, installed once per
+/// invocation, with one arrival flag per signal.
+///
+/// A parent that **ignores** a signal cannot observe it, and this host's
+/// `/usr/bin/vi` handles a delivered group `SIGINT` and exits 0 — so `SIG_IGN`
+/// would make "never publish an interrupted buffer" unimplementable. A catching
+/// handler is narrower in code and strictly stronger in contract: this process
+/// survives and records the delivery, and the editor still gets normal
+/// dispositions because a caught handler is reset to `SIG_DFL` across `exec`.
+///
+/// Only a delivery this process recorded during the attempt, or a direct child's
+/// signalled wait status, is observable. Not observable: a signal sent only to the
+/// child and handled there (it inherits the catcher between `fork` and `exec`), a
+/// key an editor consumes internally, a signal pending under a mask this process
+/// did not set, or anything after the wait ends.
+struct EditorSignals {
+    flags: Vec<(libc::c_int, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    registrations: Vec<signal_hook::SigId>,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl EditorSignals {
+    fn install() -> Result<Self> {
+        let mut guard = Self {
+            flags: Vec::new(),
+            registrations: Vec::new(),
+            previous: Vec::new(),
+        };
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: `sigaction` with a null `act` only reads the disposition into
+            // `old`, a live local of the right type.
+            let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+            if unsafe { libc::sigaction(signal, std::ptr::null(), old.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("reading the previous interrupt disposition");
+            }
+            guard.previous.push((signal, unsafe { old.assume_init() }));
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            match signal_hook::flag::register(signal, flag.clone()) {
+                Ok(id) => guard.registrations.push(id),
+                // A partial installation restores what it did install through
+                // `Drop`, and refuses rather than editing without a veto.
+                Err(error) => {
+                    return Err(error).context("installing the editor's signal handler");
+                }
+            }
+            guard.flags.push((signal, flag));
+        }
+        Ok(guard)
+    }
+
+    fn reset_attempt(&self) {
+        for (_, flag) in &self.flags {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn interrupted(&self) -> Option<libc::c_int> {
+        self.flags.iter().find_map(|(signal, flag)| {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(*signal)
+        })
+    }
+}
+
+impl Drop for EditorSignals {
+    fn drop(&mut self) {
+        for id in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+        // `unregister` leaves signal-hook's own action installed, which swallows
+        // the signal. Restoring the captured action is what puts the process back
+        // the way it was found.
+        for (signal, action) in &self.previous {
+            // SAFETY: `action` was captured from this process's own `sigaction`
+            // for this signal, and the pointer is valid for the call.
+            unsafe {
+                libc::sigaction(*signal, action, std::ptr::null_mut());
+            }
+        }
+    }
+}

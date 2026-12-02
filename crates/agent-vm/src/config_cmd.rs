@@ -17,6 +17,7 @@ use crate::config_sources::SourceAlias;
 
 mod approve;
 mod diff;
+mod edit;
 mod editor;
 mod repos;
 mod rm;
@@ -61,6 +62,20 @@ pub(crate) enum ConfigCmd {
         #[arg(long, value_name = "SOURCE=sha256:HEX", value_parser = parse_expect)]
         expect: Vec<Expectation>,
     },
+    /// Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`.
+    ///
+    /// The editor works on a private copy, never on the store. On exit the copy
+    /// is checked without a store (TOML, retired and misplaced keys, the
+    /// `[[sources]]` shape), published only if its bytes changed, and then loaded
+    /// and catalogued with the exact revision it published. A pinned source that
+    /// still needs approval is reviewed on this terminal; without one, the config
+    /// is saved and the command says how to approve.
+    ///
+    /// Exit status: 0 when the file is saved and loads, 1 when the editor failed,
+    /// nothing could be published, or the saved file does not load (the file is
+    /// live in that case), and 2 for a usage error. Every failure after the editor
+    /// starts keeps the edited copy and prints its directory.
+    Edit,
     /// Print this project's effective configuration.
     ///
     /// Shows the resolved `[[sources]]` with trust, allow and pin status, the
@@ -116,6 +131,7 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         ConfigCmd::Approve { expect } => approve::run(project, expect),
         ConfigCmd::Show => show::run(project),
         ConfigCmd::Rm => rm::run(project),
+        ConfigCmd::Edit => edit::run(project),
         ConfigCmd::Repos(repos_args) => repos::run(project, repos_args),
     }
 }
