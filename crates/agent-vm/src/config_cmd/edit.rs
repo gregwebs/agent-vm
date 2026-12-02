@@ -52,14 +52,12 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use super::{editor, paths, refuse_live_removal};
 use crate::config::{self, ConfigPaths, MAX_CONFIG_FILE_BYTES};
 use crate::config_pins::ProjectRevision;
+use crate::config_pins::UnapprovedSources;
 use crate::config_pins::prompt::{self, Answer, REEDIT_QUESTION};
 use crate::config_pins::store::PinStore;
-use crate::config_pins::UnapprovedSources;
 use crate::project::ProjectDir;
 use crate::project_config::{CONFIG_FILE, HOME_SOURCES_SEED};
-use crate::project_config_writer::{
-    ConfigSave, ConfigSnapshot, ProjectConfigStore,
-};
+use crate::project_config_writer::{ConfigSave, ConfigSnapshot, ProjectConfigStore};
 
 pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     let paths = paths(&project, "edit")?;
@@ -145,7 +143,14 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
 
         signals.reset_attempt();
         crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
-        match run_editor(&command, &buffer, &signals, &mut err, published_ever, &scratch) {
+        match run_editor(
+            &command,
+            &buffer,
+            &signals,
+            &mut err,
+            published_ever,
+            &scratch,
+        ) {
             EditorOutcome::Edited(bytes) => {
                 // Hand-back: the name the editor was given must still be our
                 // directory, or the bytes we are about to read are not the ones
@@ -405,17 +410,15 @@ fn publish_and_report(
                 Step::Done(1)
             })
         }
-        Validation::Pending(unapproved) => {
-            approve_then_reload(
-                paths,
-                config_path,
-                &revision,
-                unapproved,
-                terminal,
-                err,
-                asked,
-            )
-        }
+        Validation::Pending(unapproved) => approve_then_reload(
+            paths,
+            config_path,
+            &revision,
+            unapproved,
+            terminal,
+            err,
+            asked,
+        ),
     }
 }
 
@@ -471,10 +474,9 @@ fn approve_then_reload(
         crate::pins_cmd::now_ms(),
     );
     let recorded = match outcome {
-        crate::pins_cmd::ReviewedOutcome::Approved {
-            recorded,
-            receipt,
-        } => Some((recorded, receipt)),
+        crate::pins_cmd::ReviewedOutcome::Approved { recorded, receipt } => {
+            Some((recorded, receipt))
+        }
         crate::pins_cmd::ReviewedOutcome::NothingToReview => None,
         crate::pins_cmd::ReviewedOutcome::Failed(error) => {
             say(
@@ -500,8 +502,7 @@ fn approve_then_reload(
             )?;
             return Ok(Step::Done(1));
         }
-        crate::pins_cmd::ReviewedOutcome::Declined
-        | crate::pins_cmd::ReviewedOutcome::NoAnswer => {
+        crate::pins_cmd::ReviewedOutcome::Declined | crate::pins_cmd::ReviewedOutcome::NoAnswer => {
             // Nothing was recorded, so there is nothing to reload and nothing to
             // report about the saved bytes beyond the state the operator chose.
             say(
@@ -922,15 +923,18 @@ impl Scratch {
     /// The path name handed to the editor must name the directory this process
     /// created, at hand-off and again at hand-back.
     fn verify_name(&self) -> Result<()> {
-        let named = rustix::fs::statat(&self.root, self.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(
-            |error| {
-                anyhow!(
-                    "config edit: {} no longer names the scratch directory ({error}); the edited \
+        let named = rustix::fs::statat(
+            &self.root,
+            self.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| {
+            anyhow!(
+                "config edit: {} no longer names the scratch directory ({error}); the edited \
                      copy was not read",
-                    crate::one_line::quoted_path(&self.path)
-                )
-            },
-        )?;
+                crate::one_line::quoted_path(&self.path)
+            )
+        })?;
         let ours = rustix::fs::fstat(&self.dir).map_err(|error| anyhow!(error))?;
         if (named.st_dev, named.st_ino) != (ours.st_dev, ours.st_ino) {
             return Err(anyhow!(
@@ -996,7 +1000,9 @@ impl Scratch {
             ));
         }
         match opened.read_bounded_measured(MAX_CONFIG_FILE_BYTES) {
-            Ok((bytes, size_now)) if size_now == Some(facts.size) && bytes.len() as u64 == facts.size => {
+            Ok((bytes, size_now))
+                if size_now == Some(facts.size) && bytes.len() as u64 == facts.size =>
+            {
                 Ok(bytes)
             }
             Ok(_) => Err(anyhow!(

@@ -57,16 +57,15 @@ fn bounded<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'sta
     std::thread::spawn(move || {
         let _ = sender.send(body());
     });
-    receiver.recv_timeout(GUARD).unwrap_or_else(|_| {
-        panic!("{what} did not return within {GUARD:?}: the pty driver hung")
-    })
+    receiver
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|_| panic!("{what} did not return within {GUARD:?}: the pty driver hung"))
 }
 
 #[test]
 fn a_child_that_writes_past_the_buffer_and_never_exits_fails_the_wait() {
-    let (kind, message, drop_took) = bounded(
-        "the bounded wait and the drop that follows it",
-        || {
+    let (kind, message, drop_took) =
+        bounded("the bounded wait and the drop that follows it", || {
             let mut pty = Pty::spawn(&mut flooding_and_waiting(), b"").expect("spawn under a pty");
             let mut output = Vec::new();
             let error = pty
@@ -77,8 +76,7 @@ fn a_child_that_writes_past_the_buffer_and_never_exits_fails_the_wait() {
             let start = Instant::now();
             drop(pty);
             (kind, message, start.elapsed())
-        },
-    );
+        });
     assert_eq!(
         kind,
         std::io::ErrorKind::TimedOut,

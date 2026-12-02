@@ -258,9 +258,7 @@ pub(crate) fn review_and_commit(
     match review_and_commit_typed(store, batch, terminal, render, now_ms) {
         ReviewedOutcome::NothingToReview => Ok(Interactive::NothingLeft),
         ReviewedOutcome::TooLarge(too_large) => Ok(Interactive::Truncated(too_large)),
-        ReviewedOutcome::Approved {
-            receipt: None, ..
-        } => Ok(Interactive::Approved),
+        ReviewedOutcome::Approved { receipt: None, .. } => Ok(Interactive::Approved),
         ReviewedOutcome::Approved {
             receipt: Some(error),
             ..
@@ -302,7 +300,10 @@ pub(crate) fn review_and_commit_typed(
     let state = match store.read_for_diff(&observed, &requests) {
         Ok(state) => state,
         Err(problem) => {
-            return ReviewedOutcome::Failed(anyhow!("config: {project_config}: {}", problem.line()));
+            return ReviewedOutcome::Failed(anyhow!(
+                "config: {project_config}: {}",
+                problem.line()
+            ));
         }
     };
 
@@ -318,10 +319,9 @@ pub(crate) fn review_and_commit_typed(
         Outcome::Approved(reviewed) => {
             match commit_reviewed_typed(store, batch, &reviewed, render, now_ms) {
                 CommitDone::Failed(error) => ReviewedOutcome::Failed(error),
-                CommitDone::Recorded {
-                    recorded,
-                    receipt,
-                } => ReviewedOutcome::Approved { recorded, receipt },
+                CommitDone::Recorded { recorded, receipt } => {
+                    ReviewedOutcome::Approved { recorded, receipt }
+                }
             }
         }
     }
@@ -354,9 +354,7 @@ pub(crate) fn commit_reviewed(
 ) -> Result<()> {
     match commit_reviewed_typed(store, batch, reviewed, render, now_ms) {
         CommitDone::Failed(error) => Err(error),
-        CommitDone::Recorded {
-            receipt: None, ..
-        } => Ok(()),
+        CommitDone::Recorded { receipt: None, .. } => Ok(()),
         CommitDone::Recorded {
             receipt: Some(error),
             ..
@@ -383,12 +381,8 @@ pub(crate) fn commit_reviewed_typed(
     // keys this load used, and every declared key protected so the commit can
     // never evict a live one.
     let decision = commit_batch(batch, reviewed);
-    let committed = match store.update_fenced(
-        &observed,
-        &decision,
-        batch.revision.as_ref(),
-        now_ms,
-    ) {
+    let committed = match store.update_fenced(&observed, &decision, batch.revision.as_ref(), now_ms)
+    {
         Ok(committed) => committed,
         Err(error) => {
             return CommitDone::Failed(anyhow!("config: {project_config}: {}", error.line()));

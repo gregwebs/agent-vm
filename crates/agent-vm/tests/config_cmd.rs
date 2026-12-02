@@ -800,10 +800,7 @@ const SEED_LITERAL: &str = "[[sources]]\nname = \"home\"\npath = \"~/.config/age
 fn edit_seeds_a_private_copy_and_publishes_exactly_what_the_editor_wrote() {
     let h = Harness::new();
     let fixture = Fixture::new(&h, "seed").body(SEED_LITERAL.as_bytes());
-    let out = fixture.edit(
-        &h,
-        &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())],
-    );
+    let out = fixture.edit(&h, &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert!(stderr_of(&out).contains("saved "), "{}", stderr_of(&out));
 
@@ -813,14 +810,21 @@ fn edit_seeds_a_private_copy_and_publishes_exactly_what_the_editor_wrote() {
     assert_eq!(argv.len(), 1, "the buffer is appended once: {argv:?}");
     let buffer = PathBuf::from(&argv[0]);
     assert_eq!(buffer.file_name().unwrap(), "config.toml");
-    assert_eq!(fixture.dirmode(), Some(0o700), "the scratch directory is 0700");
+    assert_eq!(
+        fixture.dirmode(),
+        Some(0o700),
+        "the scratch directory is 0700"
+    );
     // The seed, and nothing else, is what the operator would have seen.
     assert_eq!(fixture.seen().as_deref(), Some(SEED_LITERAL.as_bytes()));
     // The store did not exist before the editor ran: the copy is seeded from the
     // seed, never from a file the editor could have been shown instead.
     assert_eq!(fixture.probe().as_deref(), Some("absent\n"));
 
-    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        SEED_LITERAL.as_bytes()
+    );
     assert_eq!(mode_of(&h.project_config()), 0o600);
     assert!(
         scratch_dirs(&h).is_empty(),
@@ -866,7 +870,10 @@ fn edit_prefers_visual_and_treats_an_empty_value_as_unset() {
         .env("AGENT_VM_EDIT_BODY", &editor.body);
     let out = run_with_timeout(cmd, Duration::from_secs(60));
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
-    assert!(!visual.receipt("argv").exists(), "the blank $VISUAL never ran");
+    assert!(
+        !visual.receipt("argv").exists(),
+        "the blank $VISUAL never ran"
+    );
     assert!(editor.receipt("argv").exists(), "the fallback editor ran");
     assert_eq!(
         std::fs::read(h.project_config()).unwrap(),
@@ -879,7 +886,10 @@ fn edit_prefers_visual_and_treats_an_empty_value_as_unset() {
 fn a_failing_editor_keeps_its_bytes_and_writes_nothing() {
     let h = Harness::new();
     h.write_project(SEED_LITERAL.as_bytes());
-    let before = (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap());
+    let before = (
+        identity_of(&h.project_config()),
+        std::fs::read(h.project_config()).unwrap(),
+    );
     let changed = b"image = \"example.com/changed:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
     let fixture = Fixture::new(&h, "failing")
         .body(changed)
@@ -890,16 +900,27 @@ fn a_failing_editor_keeps_its_bytes_and_writes_nothing() {
     // The exact kept bytes are the changed ones, at the printed directory.
     let kept: Vec<PathBuf> = scratch_dirs(&h);
     assert_eq!(kept.len(), 1, "{kept:?}");
-    assert!(stderr.contains(&kept[0].to_string_lossy().replace("/private/tmp", "/tmp"))
-        || stderr.contains(&kept[0].canonicalize().unwrap().to_string_lossy().to_string()),
-        "the kept directory is named: {stderr}");
+    assert!(
+        stderr.contains(&kept[0].to_string_lossy().replace("/private/tmp", "/tmp"))
+            || stderr.contains(
+                &kept[0]
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ),
+        "the kept directory is named: {stderr}"
+    );
     assert!(
         kept[0].join("config.toml").exists(),
         "the changed bytes are still in the kept copy"
     );
     // Nothing was published.
     assert_eq!(
-        (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap()),
+        (
+            identity_of(&h.project_config()),
+            std::fs::read(h.project_config()).unwrap()
+        ),
         before
     );
 }
@@ -908,7 +929,10 @@ fn a_failing_editor_keeps_its_bytes_and_writes_nothing() {
 fn a_static_refusal_publishes_nothing_and_keeps_the_edited_copy() {
     let h = Harness::new();
     h.write_project(SEED_LITERAL.as_bytes());
-    let before = (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap());
+    let before = (
+        identity_of(&h.project_config()),
+        std::fs::read(h.project_config()).unwrap(),
+    );
     let fixture = Fixture::new(&h, "static").body(b"[[sources]\nname = \"x\"\n");
     let out = fixture.edit(&h, &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
@@ -923,7 +947,10 @@ fn a_static_refusal_publishes_nothing_and_keeps_the_edited_copy() {
     assert_eq!(fixture.seen().as_deref(), Some(SEED_LITERAL.as_bytes()));
     // The live file kept identity and bytes.
     assert_eq!(
-        (identity_of(&h.project_config()), std::fs::read(h.project_config()).unwrap()),
+        (
+            identity_of(&h.project_config()),
+            std::fs::read(h.project_config()).unwrap()
+        ),
         before
     );
     let kept = scratch_dirs(&h);
@@ -975,7 +1002,11 @@ fn a_missing_trusted_source_is_saved_and_reports_that_launches_refuse() {
     let fixture = Fixture::new(&h, "missing-source").body(body);
     let out = fixture.edit(&h, &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
-    assert!(stderr_of(&out).contains("does not load"), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("does not load"),
+        "{}",
+        stderr_of(&out)
+    );
     assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
 }
 
@@ -1010,7 +1041,11 @@ fn an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called() {
     let fixture = Fixture::new(&pending, "unchanged-pending").body(body);
     let out = fixture.edit(&pending, &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
-    assert!(stderr_of(&out).contains("no source was approved"), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("no source was approved"),
+        "{}",
+        stderr_of(&out)
+    );
     assert_eq!(identity_of(&pending.project_config()), before);
 }
 
@@ -1058,7 +1093,10 @@ fn a_broken_config_reaches_the_editor_verbatim_and_a_fixed_save_succeeds() {
     let out = fixture.edit(&h, &[]);
     assert_eq!(fixture.seen().as_deref(), Some(broken as &[u8]));
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
-    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        SEED_LITERAL.as_bytes()
+    );
 }
 
 #[test]
@@ -1104,14 +1142,14 @@ fn a_missing_home_unsafe_route_wrong_type_or_non_utf8_config_spawns_no_editor() 
         .args(["config", "edit"]);
     let out = run_with_timeout(cmd, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
-    assert!(stderr_of(&out).contains("$HOME is unset"), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("$HOME is unset"),
+        "{}",
+        stderr_of(&out)
+    );
     assert!(!fixture.receipt("argv").exists(), "no editor was spawned");
 
-    for (name, setup) in [
-        ("wrong-type", 0_u8),
-        ("non-utf8", 1),
-        ("read-only", 2),
-    ] {
+    for (name, setup) in [("wrong-type", 0_u8), ("non-utf8", 1), ("read-only", 2)] {
         let h = Harness::new();
         std::fs::create_dir_all(h.store_dir()).unwrap();
         use std::os::unix::fs::PermissionsExt as _;
@@ -1185,7 +1223,10 @@ fn an_ordinary_writer_error_is_reported_apart_from_a_stale_refusal() {
         !stderr.contains("changed after it was read"),
         "an ordinary error is not reported as a stale base: {stderr}"
     );
-    assert_eq!(std::fs::read(h.project_config()).unwrap(), SEED_LITERAL.as_bytes());
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        SEED_LITERAL.as_bytes()
+    );
 }
 
 /// The parent side of `AGENT_VM_TEST_CONFIG_GATE` (`src/config_gate.rs`), the
@@ -1323,7 +1364,7 @@ fn a_peer_replacement_after_the_advisory_check_is_a_conflict_not_a_load_failure(
             .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
             .env("AGENT_VM_EDIT_BODY", &fixture.body);
         gate.attach(&mut cmd);
-        let mut child = cmd
+        let child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1352,7 +1393,6 @@ fn a_peer_replacement_after_the_advisory_check_is_a_conflict_not_a_load_failure(
 
 #[test]
 fn an_intervening_removal_marker_refuses_before_any_editor() {
-    use std::io::Write as _;
     let h = Harness::new();
     let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
     write(&h.project_root.join("conf/agent-vm.toml"), source);
@@ -1408,7 +1448,7 @@ fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
     // successful edit creates `config.lock`, and the oracle writes `pins.lock`.
     let first = Fixture::new(&h, "lock-seed").body(SEED_LITERAL.as_bytes());
     assert_eq!(first.edit(&h, &[]).status.code(), Some(0));
-    let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
+    let pins = source_pins::Pins::new(&h.home_root, &h.project_root);
     pins.write();
     let config_lock = h.store_dir().join("config.lock");
     let pins_lock = h.store_dir().join("pins.lock");
@@ -1421,7 +1461,7 @@ fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
         .env("EDITOR", &fixture.program)
         .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
         .env("AGENT_VM_WAIT_FOR", &release_path);
-    let mut child = cmd
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1452,7 +1492,12 @@ fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
     }
     std::fs::write(&release_path, b"go").unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A `config rm` marker staged **after** the editor started, on a config that
@@ -1540,6 +1585,9 @@ fn a_config_edit_usage_error_exits_two_and_touches_nothing() {
         !fixture.receipt("argv").exists(),
         "no editor may run for a usage error"
     );
-    assert!(scratch_dirs(&h).is_empty(), "and no scratch directory is created");
+    assert!(
+        scratch_dirs(&h).is_empty(),
+        "and no scratch directory is created"
+    );
     assert!(!h.project_config().exists());
 }

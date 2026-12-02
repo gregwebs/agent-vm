@@ -254,7 +254,11 @@ fn wait_for(pty: &mut Pty, needle: &str, deadline: Duration) -> String {
 }
 
 /// Send exactly one reply and read to the child's exit.
-fn answer_once(pty: &mut Pty, reply: &str, deadline: Duration) -> (std::process::ExitStatus, String) {
+fn answer_once(
+    pty: &mut Pty,
+    reply: &str,
+    deadline: Duration,
+) -> (std::process::ExitStatus, String) {
     pty.write_all(reply.as_bytes());
     let mut output = Vec::new();
     let status = pty
@@ -269,7 +273,12 @@ fn signal_group(pty: &Pty, signal: libc::c_int) {
     let pid = pty.id().expect("a live child") as libc::pid_t;
     // SAFETY: `kill` only names a process group this test started.
     let rc = unsafe { libc::kill(-pid, signal) };
-    assert_eq!(rc, 0, "kill(-{pid}, {signal}): {}", std::io::Error::last_os_error());
+    assert_eq!(
+        rc,
+        0,
+        "kill(-{pid}, {signal}): {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 /// The parent side of `AGENT_VM_TEST_CONFIG_GATE`.
@@ -386,15 +395,15 @@ fn edit_reviews_a_new_pinned_source_before_any_approval() {
         "add-source",
         "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_BODY\" \"$last\"\n",
     );
-    let mut pty = h.spawn_edit(
-        &editor,
-        &[("AGENT_VM_BODY", new_config.to_str().unwrap())],
-    );
+    let mut pty = h.spawn_edit(&editor, &[("AGENT_VM_BODY", new_config.to_str().unwrap())]);
     let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
     // The review is before consent: the previous source is shown, the candidate
     // digest is named, and nothing is recorded yet.
     assert!(printed.contains("==> source"), "{printed}");
-    assert!(printed.contains(&format!("current sha256:{digest}")), "{printed}");
+    assert!(
+        printed.contains(&format!("current sha256:{digest}")),
+        "{printed}"
+    );
     assert!(
         String::from_utf8_lossy(&std::fs::read(h.project_config()).unwrap())
             .contains("name = \"repo\""),
@@ -426,15 +435,21 @@ fn edit_reviews_a_modified_source_naming_both_digests() {
     );
     let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
     pins.approve_bytes(&h.source(), old).write();
-    std::fs::write(&h.source(), new).unwrap();
+    std::fs::write(h.source(), new).unwrap();
     let old_digest = source_pins::sha256_hex(old);
     let new_digest = source_pins::sha256_hex(new);
 
     let editor = script(&h, "noop", "#!/bin/sh\nexit 0\n");
     let mut pty = h.spawn_edit(&editor, &[]);
     let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
-    assert!(printed.contains(&format!("last approved sha256:{old_digest}")), "{printed}");
-    assert!(printed.contains(&format!("current sha256:{new_digest}")), "{printed}");
+    assert!(
+        printed.contains(&format!("last approved sha256:{old_digest}")),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!("current sha256:{new_digest}")),
+        "{printed}"
+    );
     let (status, after) = answer_once(&mut pty, "y\r", INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{after}");
     let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest")).into_owned();
@@ -496,8 +511,14 @@ fn a_declined_approval_then_a_reedit_is_a_fresh_question_and_a_separate_save() {
     let second_prompt = wait_for(&mut pty, "Approve 1 pinned source change", INTERACTION);
     assert!(second_prompt.contains("==> source"), "{second_prompt}");
     let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
-    assert_eq!(status.code(), Some(0), "{after_decline}{second_prompt}{tail}");
-    let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest after the second save")).into_owned();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{after_decline}{second_prompt}{tail}"
+    );
+    let manifest =
+        String::from_utf8_lossy(&h.manifest().expect("a manifest after the second save"))
+            .into_owned();
     assert!(
         manifest.contains(&source_pins::sha256_hex(first)),
         "the second save approved the source's bytes: {manifest}"
@@ -636,7 +657,10 @@ fn a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing() {
     signal_group(&pty, libc::SIGINT);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
-    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
+    assert!(
+        output.contains("the editor was interrupted by SIGINT"),
+        "{output}"
+    );
     assert!(output.contains("nothing was saved"), "{output}");
     assert!(got.exists(), "the editor observed the signal");
     assert_eq!(live_identity(&h), before, "nothing was published");
@@ -706,8 +730,15 @@ fn a_signal_between_the_guard_and_the_spawn_still_vetoes() {
     release(checkpoint);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
-    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
-    assert_eq!(live_identity(&h), before, "the window's signal vetoed publication");
+    assert!(
+        output.contains("the editor was interrupted by SIGINT"),
+        "{output}"
+    );
+    assert_eq!(
+        live_identity(&h),
+        before,
+        "the window's signal vetoed publication"
+    );
 }
 
 #[test]
@@ -767,7 +798,10 @@ fn sigquit_vetoes_publication_and_the_disposition_is_restored() {
     signal_group(&pty, libc::SIGQUIT);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
-    assert!(output.contains("the editor was interrupted by SIGQUIT"), "{output}");
+    assert!(
+        output.contains("the editor was interrupted by SIGQUIT"),
+        "{output}"
+    );
     assert_eq!(live_identity(&h), before);
 }
 
@@ -812,7 +846,10 @@ fn the_second_editor_of_one_invocation_is_still_guarded() {
     signal_group(&pty, libc::SIGINT);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
-    assert!(output.contains("the editor was interrupted by SIGINT"), "{output}");
+    assert!(
+        output.contains("the editor was interrupted by SIGINT"),
+        "{output}"
+    );
     assert!(
         output.contains("nothing more was saved"),
         "a retry after a publish says nothing more was saved: {output}"
@@ -833,14 +870,18 @@ fn an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one() {
     let noop = script(&h, "noop", "#!/bin/sh\nexit 0\n");
     let mut pty = h.spawn_edit(&noop, &[]);
     let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
-    assert!(printed.contains(&format!("current sha256:{digest}")), "{printed}");
+    assert!(
+        printed.contains(&format!("current sha256:{digest}")),
+        "{printed}"
+    );
     let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
         tail.contains("names no tool in this configuration file"),
         "the catalog failure after the approval is the reported reason: {tail}"
     );
-    let manifest = String::from_utf8_lossy(&h.manifest().expect("the approval was recorded")).into_owned();
+    let manifest =
+        String::from_utf8_lossy(&h.manifest().expect("the approval was recorded")).into_owned();
     assert!(manifest.contains(&digest), "pins recorded: {manifest}");
 }
 
@@ -898,7 +939,9 @@ fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
         output.contains("the approval this run recorded stands"),
         "{output}"
     );
-    let manifest = String::from_utf8_lossy(&h.manifest().expect("the original approval was recorded")).into_owned();
+    let manifest =
+        String::from_utf8_lossy(&h.manifest().expect("the original approval was recorded"))
+            .into_owned();
     assert!(manifest.contains(&digest), "{manifest}");
 }
 
@@ -1120,13 +1163,21 @@ fn no_exclusive_lock_is_held_while_the_question_waits() {
         let mut cmd = h.base_command();
         cmd.args(["config", "edit"]).env("EDITOR", &seed_editor);
         let out = support::run_with_timeout(cmd, Duration::from_secs(60));
-        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let mut pins = source_pins::Pins::new(&h.home_root, &h.project_root);
     pins.approve_bytes(&h.source(), source);
     pins.write();
     let other = h.project_root.join("conf/second.toml");
-    write(&other, b"[[tools]]\nname = \"two\"\ncommand = \"/bin/true\"\n");
+    write(
+        &other,
+        b"[[tools]]\nname = \"two\"\ncommand = \"/bin/true\"\n",
+    );
     write(
         &h.project_config(),
         b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n[[sources]]\nname = \"second\"\npath = \"./conf/second.toml\"\n",
