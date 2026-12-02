@@ -213,7 +213,11 @@ pub(crate) fn repo_slug_bytes_valid(bytes: &[u8]) -> (ok: bool)
     let mut j: usize = slash + 1;
     while j < bytes.len()
         invariant
+            0 < slash <= MAX_OWNER_BYTES,
             slash < j <= bytes.len(),
+            0 < repo_len <= MAX_REPO_NAME_BYTES,
+            repo_len == bytes.len() - slash - 1,
+            bytes.len() <= MAX_REPO_SLUG_BYTES,
             bytes@[slash as int] == 0x2fu8,
             forall|k: int| 0 <= k < slash ==> bytes@[k] != 0x2fu8 && is_owner_byte_spec(bytes@[k]),
             forall|k: int| slash + 1 <= k < j ==> is_repo_byte_spec(bytes@[k]),
