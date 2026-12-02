@@ -31,7 +31,7 @@ Sandbox resources:
 
 GitHub access:
       --no-git             Don't inject host gh/git credentials into the guest
-      --repo <OWNER/REPO>  Add a repo to the GitHub allow-list (repeatable)
+      --repo <OWNER/REPO>  Add a repo to the GitHub allow-list for this launch (repeatable)
 
 Credentials:
       --allow-missing-credentials  Launch even when a requested YAML credential is missing or

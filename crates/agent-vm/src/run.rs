@@ -572,16 +572,18 @@ pub struct Args {
     )]
     no_git: bool,
 
-    /// Add a repo to the GitHub allow-list (repeatable).
+    /// Add a repo to the GitHub allow-list for this launch (repeatable).
     ///
-    /// The cwd's `git remote -v` GitHub entries are always included;
-    /// use this to widen the allow-list for cross-repo work.
+    /// Detected `.git/config` and `.gitmodules` GitHub repositories require host
+    /// approval (`agent-vm config repos approve`) before launching; use this to
+    /// grant an explicit single-launch repo without storing it.
     #[arg(
         long = "repo",
         value_name = "OWNER/REPO",
+        value_parser = crate::github_repos::parse_cli_repo,
         help_heading = "GitHub access"
     )]
-    repo: Vec<String>,
+    repo: Vec<crate::github_repos::RepoSlug>,
 
     /// Launch even when a requested YAML credential is missing or unreadable.
     ///
@@ -1067,6 +1069,18 @@ pub(crate) async fn launch(
         })?;
     // Race-only check: a deterministic rejection never reaches here (ADR-0062 D2b).
     git_report.verify_prepared(&mount_plan)?;
+    // #801: host-managed GitHub repository gate runs before any MSB/session/
+    // credential/banner side effects so an unapproved repository refuses
+    // cleanly without creating state.
+    let authority_home = crate::config::host_home_dir()?;
+    let resolved_repos =
+        crate::github_repos::resolve_for_launch(crate::github_repos::LaunchRepoInputs {
+            no_git: args.no_git,
+            cli_repos: &args.repo,
+            project,
+            home: authority_home.as_deref(),
+            repo_scan_roots: &mount_plan.repo_scan_roots,
+        })?;
 
     // These checks open/create Microsandbox state, so they must remain after
     // the side-effect-free mount rejection boundary.
@@ -1239,35 +1253,15 @@ pub(crate) async fn launch(
         notices.emit(line)?;
     }
 
-    // Phase 6: build the per-launch GitHub repo allow-list from the
-    // cwd's `git remote -v` + its `.gitmodules` submodules + the
-    // same for any `--mount`ed dir, plus any `--repo` overrides.
-    // Used both to decide whether to bother capturing host gh auth
-    // (no repos → nothing to talk to) and to constrain
-    // api.github.com requests server-side via the intercept hook.
-    // --no-git suppresses *automatic* cwd-remote detection but does
-    // NOT discard explicit --repo arguments (review #11): a user
-    // who passes `--no-git --repo X` clearly wants the explicit
-    // allow-list. We do warn so they notice if they didn't mean to.
-    let mut allowed_repos: Vec<String> = Vec::new();
-    if !args.no_git {
-        allowed_repos.extend(detect_github_repos(
-            &session.project_dir,
-            mount_plan.repo_scan_roots.iter(),
-        ));
-    } else if !args.repo.is_empty() {
-        notices.emit(format!(
-            "==> --no-git skips cwd remote auto-detection, but --repo overrides are kept ({} entr{})",
-            args.repo.len(),
-            if args.repo.len() == 1 { "y" } else { "ies" },
-        ))?;
+    // Phase 6: emit any pure-Rust git metadata scan warnings and `--no-git`
+    // override notice, then hand the resolved allow-list to credential injection.
+    for warning in resolved_repos.warnings {
+        notices.emit(warning)?;
     }
-    for r in &args.repo {
-        let r = r.trim().to_string();
-        if !r.is_empty() && !allowed_repos.iter().any(|x| x.eq_ignore_ascii_case(&r)) {
-            allowed_repos.push(r);
-        }
+    if let Some(notice) = resolved_repos.no_git_override_notice {
+        notices.emit(notice)?;
     }
+    let allowed_repos = resolved_repos.allowed_repos;
     let use_github = !allowed_repos.is_empty();
     notices.emit(repo_scope_notice(&allowed_repos))?;
 
@@ -3339,224 +3333,6 @@ fn pid_alive(pid: u32) -> bool {
     // process exits is small compared to the cost of nuking an
     // unrelated process's sandbox.
     std::path::Path::new(&format!("/proc/{pid}")).exists()
-}
-
-/// Build the GitHub repo allow-list by scanning `project_dir` and
-/// each `extra_mount_dir` for:
-///   * every `git remote -v` URL that points at github.com,
-///   * every github.com URL listed in that dir's `.gitmodules`.
-///
-/// Matches main-branch claude-vm.sh:1463-1514 — without this,
-/// `git push` from inside a submodule (or a mounted sibling repo)
-/// would hit api.github.com anonymous and 401.
-///
-/// Failure modes (not a repo, no `.gitmodules`, non-github remote)
-/// just contribute nothing — caller passes `--repo` to widen.
-fn detect_github_repos<'a>(
-    project_dir: &Path,
-    extra_mount_roots: impl IntoIterator<Item = &'a mount::RepoScanRoot>,
-) -> Vec<String> {
-    let mut slugs: Vec<String> = Vec::new();
-    scan_dir_for_github_slugs(project_dir, &mut slugs);
-    let project_canon = project_dir.canonicalize().ok();
-    for root in extra_mount_roots {
-        if let (Some(project), Ok(mounted)) = (project_canon.as_ref(), root.host.canonicalize())
-            && &mounted == project
-        {
-            continue;
-        }
-        scan_dir_for_github_slugs(&root.host, &mut slugs);
-    }
-    slugs
-}
-
-/// Scan one directory: top-level remotes + one level of submodule
-/// URLs in `.gitmodules`. Submodule scanning is shallow (matches
-/// claude-vm.sh; recursing into each submodule's `.gitmodules`
-/// would balloon scope and add little value in practice). Fork seed
-/// omissions are physical content removal, so an excluded `.git` or
-/// `.gitmodules` is simply absent from the committed `data` and cannot
-/// contribute metadata; nothing here needs a logical exclusion filter.
-fn scan_dir_for_github_slugs(dir: &Path, out: &mut Vec<String>) {
-    for slug in parse_dir_remote_github_slugs(dir) {
-        push_slug_unique(out, slug);
-    }
-    for slug in parse_gitmodules_github_slugs(dir) {
-        push_slug_unique(out, slug);
-    }
-}
-
-fn push_slug_unique(out: &mut Vec<String>, slug: String) {
-    if !out.iter().any(|x| x.eq_ignore_ascii_case(&slug)) {
-        out.push(slug);
-    }
-}
-
-/// `git -C <dir> remote -v` → github slugs. Hardened against a
-/// hostile cwd that might define core.fsmonitor / aliases (review
-/// #6): the user may have just cloned a project they don't fully
-/// trust; running git in that repo before we've even built the
-/// sandbox would otherwise honour repo-local hooks — host RCE
-/// pre-sandbox. Disable the dangerous knobs and force
-/// safe.directory so we don't fail closed on a foreign-UID
-/// checkout. (Note: `-c include.path=` isn't valid git syntax;
-/// includeIf/include are only honored from files git already
-/// decides to read, which `-c` flags can't suppress in 2.x, so we
-/// rely on disabling the per-repo *execution* hooks below.)
-fn parse_dir_remote_github_slugs(dir: &Path) -> Vec<String> {
-    let out = std::process::Command::new("git")
-        .args(safe_git_config_flags())
-        .args(["-C"])
-        .arg(dir)
-        .args(["remote", "-v"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        // Refuse host-level git config so a $GIT_CONFIG_GLOBAL
-        // override (env injected by the user shell) can't sneak past
-        // the `-c` overrides above. The empty values turn into a
-        // non-existent path lookup, which git treats as missing.
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut slugs: Vec<String> = Vec::new();
-    for line in text.lines() {
-        // line format: "<name>\t<url> (<fetch|push>)"
-        let url = match line.split_ascii_whitespace().nth(1) {
-            Some(u) => u,
-            None => continue,
-        };
-        if let Some(slug) = parse_github_slug(url)
-            && !slugs.iter().any(|s| s.eq_ignore_ascii_case(&slug))
-        {
-            slugs.push(slug);
-        }
-    }
-    slugs
-}
-
-/// Parse `.gitmodules` (INI-style) via `git config -f` — using git
-/// itself avoids reinventing an INI parser AND inherits the same
-/// safe.directory / fsmonitor neutralization. `-f <path>` reads
-/// ONLY that file (no chdir into the repo), so repo-local hooks
-/// can't fire.
-fn parse_gitmodules_github_slugs(dir: &Path) -> Vec<String> {
-    let gitmodules = dir.join(".gitmodules");
-    // `symlink_metadata` (vs `is_file`/`metadata`) deliberately does
-    // NOT follow symlinks. A hostile checkout containing
-    // `.gitmodules -> ~/.config/git/config` (or any out-of-tree path)
-    // would otherwise route the parse at an unrelated host file —
-    // and any stale `submodule.*.url` entries leaking out of it
-    // would silently widen this launch's GitHub scope. The
-    // legitimate `.gitmodules` is always a regular file.
-    match std::fs::symlink_metadata(&gitmodules) {
-        Ok(m) if m.is_file() => {}
-        _ => return Vec::new(),
-    }
-    let out = std::process::Command::new("git")
-        .args(safe_git_config_flags())
-        .args(["config", "-f"])
-        .arg(&gitmodules)
-        .args(["--get-regexp", r"^submodule\..*\.url$"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut slugs: Vec<String> = Vec::new();
-    for line in text.lines() {
-        // line format: "submodule.<name>.url <url>"
-        let url = match line.split_ascii_whitespace().nth(1) {
-            Some(u) => u,
-            None => continue,
-        };
-        if let Some(slug) = parse_github_slug(url) {
-            slugs.push(slug);
-        }
-    }
-    slugs
-}
-
-/// `-c` flags reused by every git invocation we make on
-/// possibly-untrusted host paths. Keeps the hardening identical
-/// across remote/submodule scans.
-fn safe_git_config_flags() -> [&'static str; 12] {
-    [
-        // Disable repo-local config that runs binaries:
-        "-c",
-        "core.fsmonitor=",
-        "-c",
-        "core.fsmonitorHookVersion=",
-        // Editor/pager fall back to cat — nothing we run here
-        // needs them but a repo `core.pager = !bad-script` would
-        // otherwise fire on output paging.
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "core.editor=:",
-        // Trust the dir even if owned by another UID (we only read).
-        "-c",
-        "safe.directory=*",
-        // Don't fetch anything across this invocation.
-        "-c",
-        "protocol.allow=never",
-    ]
-}
-
-/// Pull `owner/repo` from a GitHub remote URL. Returns `None` for
-/// non-GitHub URLs. Strips a trailing `.git`. Handles both:
-/// - `https://github.com/owner/repo[.git]`
-/// - `git@github.com:owner/repo[.git]`
-/// - `ssh://git@github.com/owner/repo[.git]`
-fn parse_github_slug(url: &str) -> Option<String> {
-    let rest = if let Some(r) = url.strip_prefix("https://github.com/") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://github.com/") {
-        r
-    } else if let Some(r) = url.strip_prefix("git@github.com:") {
-        r
-    } else if let Some(r) = url.strip_prefix("ssh://git@github.com/") {
-        r
-    } else {
-        let r = url.strip_prefix("ssh://git@github.com:")?;
-        // some hosts include a port-style colon; strip until next /
-        r.split_once('/').map(|(_, p)| p)?
-    };
-    let trimmed = rest.trim_end_matches('/');
-    let mut parts = trimmed.split('/');
-    let owner = parts.next()?;
-    let repo_raw = parts.next()?;
-    if owner.is_empty() || repo_raw.is_empty() {
-        return None;
-    }
-    // Strip exactly ONE trailing `.git` (the git URL convention).
-    // `trim_end_matches` here would be greedy — `repo.git.git`
-    // would round-trip as `repo` and miss the actual repo name.
-    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
-    if repo.is_empty() {
-        return None;
-    }
-    // Reject path-traversal-shaped segments. A URL like
-    // `https://github.com/../attacker/repo` would otherwise yield
-    // the bogus slug `"../attacker"`, which the intercept hook's
-    // path-traversal guard already drops — but it still pollutes
-    // the `==> GitHub repo scope` summary and the `--allowed-repo`
-    // argv with junk that masks malicious .gitmodules entries.
-    if matches!(owner, "." | "..") || matches!(repo, "." | "..") {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
 }
 
 /// Bash snippet (one logical line) that removes **only** IPv6 `nameserver`
@@ -6507,96 +6283,6 @@ options ndots:2 timeout:1";
         assert!(!kept.iter().any(|l| deleted_by_sed(l)));
     }
 
-    // ── parse_github_slug ────────────────────────────────────────
-
-    #[test]
-    fn parse_github_slug_https_with_and_without_dot_git() {
-        assert_eq!(
-            parse_github_slug("https://github.com/wirenboard/agent-vm.git"),
-            Some("wirenboard/agent-vm".into())
-        );
-        assert_eq!(
-            parse_github_slug("https://github.com/wirenboard/agent-vm"),
-            Some("wirenboard/agent-vm".into())
-        );
-        // Extra path components beyond the repo are ignored.
-        assert_eq!(
-            parse_github_slug("https://github.com/wirenboard/agent-vm/tree/main"),
-            Some("wirenboard/agent-vm".into())
-        );
-        // http also works.
-        assert_eq!(
-            parse_github_slug("http://github.com/o/r.git"),
-            Some("o/r".into())
-        );
-    }
-
-    #[test]
-    fn parse_github_slug_scp_and_ssh_url_forms() {
-        // scp-like: git@github.com:owner/repo[.git]
-        assert_eq!(
-            parse_github_slug("git@github.com:wirenboard/agent-vm.git"),
-            Some("wirenboard/agent-vm".into())
-        );
-        assert_eq!(
-            parse_github_slug("git@github.com:wirenboard/agent-vm"),
-            Some("wirenboard/agent-vm".into())
-        );
-        // URL form with /
-        assert_eq!(
-            parse_github_slug("ssh://git@github.com/wirenboard/agent-vm.git"),
-            Some("wirenboard/agent-vm".into())
-        );
-        // URL form with port: ssh://git@github.com:22/owner/repo
-        assert_eq!(
-            parse_github_slug("ssh://git@github.com:22/wirenboard/agent-vm"),
-            Some("wirenboard/agent-vm".into())
-        );
-    }
-
-    #[test]
-    fn parse_github_slug_rejects_non_github_urls() {
-        assert_eq!(parse_github_slug("https://gitlab.com/o/r"), None);
-        assert_eq!(
-            parse_github_slug("https://example.com/github.com/o/r"),
-            None
-        );
-        assert_eq!(parse_github_slug(""), None);
-        assert_eq!(parse_github_slug("not a url"), None);
-    }
-
-    #[test]
-    fn parse_github_slug_handles_dot_git_only_once() {
-        // Regression: `trim_end_matches(".git")` (greedy) would strip
-        // both, yielding `o/repo` instead of `o/repo.git`. With
-        // `strip_suffix` we strip exactly one.
-        assert_eq!(
-            parse_github_slug("https://github.com/o/repo.git.git"),
-            Some("o/repo.git".into())
-        );
-    }
-
-    #[test]
-    fn parse_github_slug_rejects_empty_owner_or_repo() {
-        assert_eq!(parse_github_slug("https://github.com/"), None);
-        assert_eq!(parse_github_slug("https://github.com/owner"), None);
-        assert_eq!(parse_github_slug("https://github.com/owner/"), None);
-        assert_eq!(parse_github_slug("https://github.com//repo"), None);
-        // Only `.git` after the owner means an empty repo segment.
-        assert_eq!(parse_github_slug("https://github.com/owner/.git"), None);
-    }
-
-    #[test]
-    fn parse_github_slug_rejects_dot_and_dotdot_segments() {
-        // A submodule URL like `https://github.com/../attacker/repo`
-        // is shaped like a path-traversal — must not yield a slug.
-        assert_eq!(parse_github_slug("https://github.com/../attacker"), None);
-        assert_eq!(parse_github_slug("https://github.com/owner/.."), None);
-        assert_eq!(parse_github_slug("https://github.com/./repo"), None);
-        assert_eq!(parse_github_slug("https://github.com/owner/."), None);
-        assert_eq!(parse_github_slug("git@github.com:../attacker.git"), None);
-    }
-
     // ── guest-path predicates / resolve_project_guest_path ───────
 
     #[test]
@@ -6755,42 +6441,6 @@ options ndots:2 timeout:1";
         assert!(guest_path_is_safe(std::path::Path::new("/run-extra")));
     }
 
-    // ── detect_github_repos against the live worktree ─────────────
-    //
-    // Exercises the real `git` invocation on the worktree this test
-    // is built in. Skips itself cleanly if the workspace doesn't
-    // have a github origin (e.g. distro packagers building from a
-    // tarball), so it stays useful in the dev tree without being
-    // load-bearing for releases.
-
-    fn workspace_root() -> std::path::PathBuf {
-        // crates/agent-vm/ → workspace root is two levels up.
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("CARGO_MANIFEST_DIR has two parents")
-            .to_path_buf()
-    }
-
-    #[test]
-    fn detect_github_repos_includes_submodules() {
-        let root = workspace_root();
-        if !root.join(".gitmodules").is_file() {
-            eprintln!("skipping: no .gitmodules at {root:?}");
-            return;
-        }
-        let slugs = detect_github_repos(&root, std::iter::empty());
-        // The rewrite worktree vendors microsandbox as a submodule.
-        // If origin happens to be non-github (rare), we still expect
-        // the submodule slug.
-        assert!(
-            slugs
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case("gregwebs/microsandbox")),
-            "expected gregwebs/microsandbox in scope, got {slugs:?}"
-        );
-    }
-
     /// #507: the guest's Pi home is a `:fork`'s `data` directory when the host's
     /// `~/.pi` is forked there, so that — not `<state>/pi` — is where a
     /// placeholder has to be written. A writable non-fork bind at the same guest
@@ -6844,183 +6494,6 @@ options ndots:2 timeout:1";
         let readonly = format!("{}:{}:ro", source.path().display(), guest.display());
         let ro = mount::prepare(mount::parse_extra_mounts(&[readonly]).unwrap(), &context).unwrap();
         assert!(pi_home_host_root(&ro, &guest).is_none());
-    }
-
-    #[test]
-    fn github_scan_reads_prepared_fork_data_not_exclusions() {
-        // A fork's committed `data` is what detection scans. Seed omissions
-        // are physical content removal, so an omitted `.git`/`.gitmodules`
-        // simply cannot contribute slugs; nothing is logically filtered.
-        let source = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(source.path())
-            .status()
-            .unwrap();
-        std::process::Command::new("git")
-            .args([
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/example/visible.git",
-            ])
-            .current_dir(source.path())
-            .status()
-            .unwrap();
-        std::fs::write(
-            source.path().join(".gitmodules"),
-            "[submodule \"sub\"]\n path = sub\n url = https://github.com/example/submodule.git\n",
-        )
-        .unwrap();
-        let project = tempfile::tempdir().unwrap();
-
-        for (exclusions, expect_origin, expect_submodule) in [
-            (vec![], true, true),
-            (vec![".git"], false, true),
-            (vec![".git/config"], false, true),
-            (vec![".gitmodules"], true, false),
-        ] {
-            let store = tempfile::tempdir().unwrap();
-            let mut raw = format!("{}:/guest:fork", source.path().display());
-            for exclusion in &exclusions {
-                raw.push_str(&format!(":exclude={exclusion}"));
-            }
-            let plan = mount::prepare(
-                mount::parse_extra_mounts(&[raw]).unwrap(),
-                &mount::MountContext {
-                    mount_store: store.path().to_path_buf(),
-                    authority_home: Some(test_home()),
-                    account_home: None,
-                    host_home: Some(test_home()),
-                    core_guest_mounts: Vec::new(),
-                    core_host_sources: Vec::new(),
-                    persisted_home: crate::guest_home::PersistedHome::none(),
-                    stores: Vec::new(),
-                    trusted_sources: Vec::new(),
-                    project_store: None,
-                },
-            )
-            .unwrap();
-            let slugs = detect_github_repos(project.path(), plan.repo_scan_roots.iter());
-            assert_eq!(
-                slugs.iter().any(|slug| slug == "example/visible"),
-                expect_origin,
-                "origin slug (exclusions={exclusions:?}): {slugs:?}"
-            );
-            assert_eq!(
-                slugs.iter().any(|slug| slug == "example/submodule"),
-                expect_submodule,
-                "submodule slug (exclusions={exclusions:?}): {slugs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn github_scan_reuses_committed_data_after_source_mutation() {
-        let source = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(source.path())
-            .status()
-            .unwrap();
-        std::process::Command::new("git")
-            .args([
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/example/visible.git",
-            ])
-            .current_dir(source.path())
-            .status()
-            .unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let raw = format!("{}:/guest:fork", source.path().display());
-        let context = mount::MountContext {
-            mount_store: store.path().to_path_buf(),
-            authority_home: Some(test_home()),
-            account_home: None,
-            host_home: Some(test_home()),
-            core_guest_mounts: Vec::new(),
-            core_host_sources: Vec::new(),
-            persisted_home: crate::guest_home::PersistedHome::none(),
-            stores: Vec::new(),
-            trusted_sources: Vec::new(),
-            project_store: None,
-        };
-        let first = mount::prepare(
-            mount::parse_extra_mounts(std::slice::from_ref(&raw)).unwrap(),
-            &context,
-        )
-        .unwrap();
-        assert!(
-            detect_github_repos(project.path(), first.repo_scan_roots.iter())
-                .iter()
-                .any(|slug| slug == "example/visible")
-        );
-
-        // Remove the source and re-prepare: READY reuse still scans `data`.
-        std::fs::remove_dir_all(source.path()).unwrap();
-        let reused = mount::prepare(mount::parse_extra_mounts(&[raw]).unwrap(), &context).unwrap();
-        let slugs = detect_github_repos(project.path(), reused.repo_scan_roots.iter());
-        assert!(
-            slugs.iter().any(|slug| slug == "example/visible"),
-            "README reuse must still scan committed data: {slugs:?}"
-        );
-
-        // Mounting the project itself must not duplicate a slug.
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(project.path())
-            .status()
-            .unwrap();
-        std::process::Command::new("git")
-            .args([
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/example/visible.git",
-            ])
-            .current_dir(project.path())
-            .status()
-            .unwrap();
-        let self_store = tempfile::tempdir().unwrap();
-        let self_plan = mount::prepare(
-            mount::parse_extra_mounts(&[format!("{}:/proj:fork", project.path().display())])
-                .unwrap(),
-            &mount::MountContext {
-                mount_store: self_store.path().to_path_buf(),
-                authority_home: Some(test_home()),
-                account_home: None,
-                host_home: Some(test_home()),
-                core_guest_mounts: Vec::new(),
-                core_host_sources: Vec::new(),
-                persisted_home: crate::guest_home::PersistedHome::none(),
-                stores: Vec::new(),
-                trusted_sources: Vec::new(),
-                project_store: None,
-            },
-        )
-        .unwrap();
-        let slugs = detect_github_repos(project.path(), self_plan.repo_scan_roots.iter());
-        assert_eq!(
-            slugs
-                .iter()
-                .filter(|slug| *slug == "example/visible")
-                .count(),
-            1,
-            "mounting the project itself must not duplicate: {slugs:?}"
-        );
-    }
-
-    #[test]
-    fn parse_gitmodules_returns_empty_when_file_missing() {
-        let tmp =
-            std::env::temp_dir().join(format!("agent-vm-gitmodules-test-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let slugs = parse_gitmodules_github_slugs(&tmp);
-        std::fs::remove_dir_all(&tmp).ok();
-        assert!(slugs.is_empty(), "no .gitmodules → no slugs, got {slugs:?}");
     }
 
     // ── The production stream/failed-exec lifecycle, with injected failures ──

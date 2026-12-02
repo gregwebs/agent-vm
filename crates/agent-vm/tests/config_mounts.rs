@@ -279,11 +279,8 @@ impl Harness {
             .env("AGENT_VM_STATE_DIR", &self.state_root)
             .env("MSB_PATH", &self.fake_msb.path)
             .env("AGENT_VM_DEBUG_CONFIG", "1")
-            // The project root lives under this checkout's `target/tmp`, so tell
-            // git's discovery to stop before it can ascend to the repository:
-            // otherwise `run::detect_github_repos` would put this clone's remotes
-            // in the GitHub allow-list and the launch shape would depend on where
-            // the checkout lives.
+            // The project root lives under this checkout's `target/tmp`, so keep
+            // GIT_CEILING_DIRECTORIES set for test isolation.
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .current_dir(&self.project_root);
         cmd
@@ -1893,8 +1890,9 @@ fn config_follow_links_discovers_targets() {
 // ---------------------------------------------------------------------------
 
 /// A git checkout under `$HOME` whose `origin` is a GitHub remote. That remote
-/// is the only input [`run::detect_github_repos`] reads, so it is what makes a
-/// mounted root widen the launch's allow-list.
+/// is what [`github_repos::parse::scan_roots`] detects as a candidate for a
+/// mounted root, requiring explicit host approval before widening the launch's
+/// allow-list.
 fn seed_github_checkout(h: &Harness, name: &str, slug: &str) -> PathBuf {
     let path = seed_source(h, name);
     let git = |args: &[&str]| {
@@ -1936,6 +1934,24 @@ fn a_config_mount_widens_the_github_allow_list_like_its_cli_twin() {
     let checkout = seed_github_checkout(&h, "checkout", "example/visible");
 
     h.write_user("mounts = [\"~/checkout:ro\"]\n");
+    let unapproved = h.launch(&[], "shell", &[]);
+    assert!(!unapproved.status.success());
+    let unapproved_stderr = stderr_of(&unapproved);
+    assert!(
+        !unapproved_stderr.contains(CONFIG_MARKER),
+        "unapproved mounted repo must refuse before boot: {unapproved_stderr}"
+    );
+
+    let approve = run_with_timeout(
+        {
+            let mut cmd = h.base_command();
+            cmd.args(["config", "repos", "approve", "--expect", "example/visible"]);
+            cmd
+        },
+        Duration::from_secs(60),
+    );
+    assert!(approve.status.success(), "{}", stderr_of(&approve));
+
     let configured = stderr_of(&h.launch(&[], "shell", &[]));
     assert!(
         configured.contains(CONFIG_MARKER),
@@ -3574,6 +3590,15 @@ fn named_mount_sets_do_not_change_provisioning() {
 fn named_mount_sets_scan_repos_like_their_direct_twin() {
     let h = Harness::new();
     let checkout = seed_github_checkout(&h, "checkout", "example/visible");
+    let approve = run_with_timeout(
+        {
+            let mut cmd = h.base_command();
+            cmd.args(["config", "repos", "approve", "--expect", "example/visible"]);
+            cmd
+        },
+        Duration::from_secs(60),
+    );
+    assert!(approve.status.success(), "{}", stderr_of(&approve));
     h.write_user("mounts = [\"set:s\"]\n[mount_sets]\ns = [\"~/checkout:ro\"]\n");
     let configured = stderr_of(&h.launch(&[], "shell", &[]));
     assert_eq!(

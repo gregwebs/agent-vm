@@ -374,8 +374,21 @@ Every provider-owned facet is gated on one predicate: the launch's
 [ADR-0017](docs/adr/0017-tool-declared-provisioning.md).
 
 **GitHub egress is not a provider.** The `gh` token is gated by `--no-git` /
-detected repos, orthogonal to the launched tool; `credential_injection` keeps
-its own block and does not feed any provider's capture.
+detected and host-approved repos (**GitHub repository approval**), orthogonal to
+the launched tool; `credential_injection` keeps its own block and does not feed
+any provider's capture.
+
+### GitHub repository approval
+
+Host-managed authority governing which detected GitHub repositories may receive
+`gh` / smart-HTTP token scope on a launch. Repository-controlled `.git/config`
+and `.gitmodules` entries are **candidate discoveries** parsed in pure Rust
+without spawning `git` or following symlinks; **authority** lives solely in
+`~/.config/agent-vm/projects/<project-id>/github-repos.json` (plus
+`github-repos.lock`). Unapproved candidates never auto-approve: foreground
+terminal launches prompt `[y/N]`, non-interactive launches fail closed before VM
+creation, and explicit `--repo OWNER/REPO` flags grant single-launch scope
+without writing the store. See [ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md).
 
 _Avoid_ the `doctor_label` (`claude` / `codex` / `opencode` / `copilot`) as the
 provider's name: the label names the host CLI that owns the file, while the
@@ -785,7 +798,8 @@ discovery, session state and **image pins** all consume that one capture: an ext
 the process's working directory is called without any `chdir`, so a second read
 could name a second project mid-command. The identifier stored in approvals is
 the lowercase hex SHA-256 of the captured path's bytes, and the same id names the
-project's config directory under `~/.config/agent-vm/projects/` and its records
+project's config directory under `~/.config/agent-vm/projects/` (holding
+`config.toml`, `pins.json`, and `github-repos.json`) and its records
 in `image-pins.json`/`allowances.json`; the 12-hex name of the project's state
 directory under `$AGENT_VM_STATE_DIR` is that digest's prefix.
 

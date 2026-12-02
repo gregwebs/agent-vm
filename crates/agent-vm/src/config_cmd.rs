@@ -17,6 +17,7 @@ use crate::config_sources::SourceAlias;
 
 mod approve;
 mod diff;
+mod repos;
 mod rm;
 mod show;
 
@@ -71,9 +72,12 @@ pub(crate) enum ConfigCmd {
     ///
     /// Removes this project's `config.toml` and resets its source pins (the
     /// manifest and every stored snapshot). The project store directory and its
-    /// lock files stay: they are permanent coordination inodes. Image approvals
-    /// and `allowances.json` are untouched — they are not project configuration.
+    /// lock files stay: they are permanent coordination inodes. Image approvals,
+    /// `allowances.json`, and `github-repos.json` (use `agent-vm config repos
+    /// revoke --all`) are untouched — they are not project configuration.
     Rm,
+    /// Inspect, approve, or revoke host-managed GitHub repository approvals.
+    Repos(repos::ReposArgs),
 }
 
 /// One `--expect SOURCE=sha256:HEX` binding.
@@ -111,6 +115,7 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         ConfigCmd::Approve { expect } => approve::run(project, expect),
         ConfigCmd::Show => show::run(project),
         ConfigCmd::Rm => rm::run(project),
+        ConfigCmd::Repos(repos_args) => repos::run(project, repos_args),
     }
 }
 

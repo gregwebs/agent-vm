@@ -59,10 +59,11 @@ GitHub access:
           agent with.
 
       --repo <OWNER/REPO>
-          Add a repo to the GitHub allow-list (repeatable).
+          Add a repo to the GitHub allow-list for this launch (repeatable).
 
-          The cwd's `git remote -v` GitHub entries are always included; use this to widen the
-          allow-list for cross-repo work.
+          Detected `.git/config` and `.gitmodules` GitHub repositories require host approval
+          (`agent-vm config repos approve`) before launching; use this to grant an explicit
+          single-launch repo without storing it.
 
 Credentials:
       --allow-missing-credentials

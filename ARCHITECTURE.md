@@ -81,11 +81,16 @@ crates/agent-vm/src/
 ├── image_publish.rs        # staging, native publication, requested-reference rollback
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `rm` (#739)
+├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `rm`, `repos` (#739, #801)
 │   ├── show.rs             #   the effective configuration, read-only
 │   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
 │   ├── approve.rs          #   interactive review and `--expect`, one consent kernel
+│   ├── repos.rs            #   host-managed GitHub repo approval inspection, approval, revocation
 │   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
+├── github_repos.rs         # host-managed GitHub repo allow-list authority + Verus boundary kernels (ADR-0086)
+│   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
+│   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
+│   └── prompt.rs           #   foreground-terminal `[y/N]` approval prompt
 ├── access_cmd.rs           # the `access` report and allow/allowances/revoke (ADR-0064, ADR-0066)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
@@ -1945,9 +1950,16 @@ locking.
 
 ### GitHub scoping
 
-`gh`/`git` credentials are constrained to a per-launch repository allow-list,
-built from the cwd's `git remote -v`, its `.gitmodules`, and any `--repo`
-overrides.
+`gh`/`git` credentials are constrained to a per-launch repository allow-list.
+Candidate repositories are discovered without spawning `git` by
+`github_repos::parse` from `.git/config` (including linked worktree `commondir`
+and `config.worktree`), `.gitmodules`, and prepared `repo_scan_roots` using
+`O_NOFOLLOW` bounded reads. Discovered candidates are checked against the
+host-managed per-project store `~/.config/agent-vm/projects/<id>/github-repos.json`
+([ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md)): unapproved
+candidates prompt `[y/N]` on a foreground terminal or fail closed before VM
+creation, and explicit `--repo OWNER/REPO` overrides add single-launch scope
+without modifying the store.
 
 Allow-listed REST routes receive the bearer; off-list, malformed, and unknown
 REST routes get a synthesized 403. Off-list smart-HTTP alone may continue
@@ -2208,6 +2220,7 @@ directories the user never asked for. The state-root precedence is in
 | Explicit launch builds with `--dockerfile` (amends ADR-0035's "no launch builds an image") | [ADR-0061](docs/adr/0061-explicit-launch-builds.md) |
 | Launch builds skip an unchanged export (amends ADR-0061 §5) | [ADR-0071](docs/adr/0071-launch-builds-skip-an-unchanged-export.md) |
 | Project-config writer | [ADR-0078](docs/adr/0078-project-config-writer.md) |
+| Host-managed GitHub repository allow-list (#801) | [ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md) |
 
 ## Deliberate non-goals
 
