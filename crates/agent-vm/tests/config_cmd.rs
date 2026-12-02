@@ -952,7 +952,7 @@ fn a_candidate_that_cannot_load_is_saved_and_reported_as_live() {
 }
 
 #[test]
-fn a_dangling_tool_reference_loads_but_does_not_catalogue() {
+fn a_dangling_tool_reference_is_reported_and_the_catalog_is_built() {
     let h = Harness::new();
     let body = b"[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"nope\"]\n";
     let fixture = Fixture::new(&h, "dangling").body(body);
@@ -1522,4 +1522,24 @@ fn a_marker_staged_during_the_run_is_reported_with_what_was_saved() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// `edit` takes no arguments: anything else is clap's usage error, before any
+/// store, scratch directory or editor.
+#[test]
+fn a_config_edit_usage_error_exits_two_and_touches_nothing() {
+    let h = Harness::new();
+    let fixture = Fixture::new(&h, "usage");
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit", "--not-a-flag"]);
+    cmd.env("EDITOR", &fixture.program);
+    cmd.env("AGENT_VM_FIXTURE_OUT", &fixture.out);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may run for a usage error"
+    );
+    assert!(scratch_dirs(&h).is_empty(), "and no scratch directory is created");
+    assert!(!h.project_config().exists());
 }

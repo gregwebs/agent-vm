@@ -4989,10 +4989,10 @@ fn ledger() -> Vec<Row> {
             // save that publishes them replaces the inode, mode and mtime anyway.
             name: r#"project-writer-unchanged-renames"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        if let ConfigFileState::Present { bytes, .. } = &live
+            old: r#"        if let ConfigFileState::Present { identity, bytes } = &live
             && bytes.as_bytes() == new_bytes
         {"#,
-            new: r#"        if let ConfigFileState::Present { bytes, .. } = &live
+            new: r#"        if let ConfigFileState::Present { identity, bytes } = &live
             && false
             && bytes.as_bytes() == new_bytes
         {"#,
@@ -6071,6 +6071,77 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"a_cli_mount_set_resolves_through_the_project_scope"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // `config edit` (#739 part C). Each row removes one check the verb's own
+        // integration or PTY control names, so the control has to fail by that
+        // assertion: publication where it must refuse, an accepted unloadable
+        // catalog, a save after an interrupt, and a question read while this
+        // process lost the terminal's foreground.
+        Row {
+            // A static refusal publishes nothing. A mutant that skips the check
+            // writes the invalid bytes, so the row's "the live file is unchanged"
+            // assertion is what fails — not merely a non-zero exit.
+            name: r#"edit-skips-the-static-check"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Err(refusal) = config::check_project_candidate(paths, bytes) {"#,
+            new: r#"    if let Err(refusal) = config::check_project_candidate(paths, bytes)
+        .map(|_| ())
+        .or(Ok::<(), anyhow::Error>(()))
+    {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_static_refusal_publishes_nothing_and_keeps_the_edited_copy"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Both passes build the launch catalog. A mutant that accepts any
+            // `load` report publishes a config whose `ALIAS:tool` cannot resolve
+            // and exits 0.
+            name: r#"edit-accepts-an-unloadable-catalog"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    match report.into_launch_catalog() {"#,
+            new: r#"    match Ok::<(), anyhow::Error>(()) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_dangling_tool_reference_is_reported_and_the_catalog_is_built"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A delivery this process recorded vetoes publication even when the
+            // editor handled the signal and exited 0. The zero-exit row is the
+            // control: a signalled child would be rejected by the status gate and
+            // mask this mutant.
+            name: r#"edit-publishes-after-an-interrupt"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(signal) = signals.interrupted() {"#,
+            new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The foreground is verified again after the question is rendered. A
+            // mutant that goes straight to the input flush raises SIGTTOU and
+            // stops, which the row observes as a stopped child rather than as an
+            // unanswered read.
+            name: r#"edit-question-skips-the-foreground-recheck"#,
+            path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
+            old: r#"    terminal.verify_foreground()?;
+    terminal.discard_pending_input()?;"#,
+            new: r#"    terminal.discard_pending_input()?;"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"losing_the_foreground_after_the_question_is_refused_before_the_flush"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
