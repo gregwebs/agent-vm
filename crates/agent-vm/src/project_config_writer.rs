@@ -1,12 +1,16 @@
 //! Create-or-replace a project's host-managed `config.toml` under
 //! `$HOME/.config/agent-vm/projects/<64-hex-id>/` (#737 `image set-default`,
-//! #739 `agent-vm config show|rm`).
+//! #739 `agent-vm config show|rm|edit`).
 //!
 //! This module owns the *bytes-out* half of a project config write: a verified
 //! route, a permanent coordination inode, a raw snapshot, a
 //! compare-and-publish that refuses a base which is no longer live, and the pure
 //! editor that computes the exact bytes of a root `image` edit from the snapshot's
-//! bytes ([`plan_image_edit`]).
+//! bytes ([`plan_image_edit`]). A successful save also returns the **published
+//! revision**: the staged descriptor's identity and the digest of the bytes
+//! written, measured before the rename and handed back only after it succeeds, so
+//! a caller can validate and approve exactly what it published without a second
+//! pathname lookup.
 //!
 //! # The root `image` is spliced, never re-serialised (ADR-0078 D4)
 //!
@@ -104,9 +108,9 @@
 //! one syscall — a same-user in-place write landing between them is out of
 //! contract.
 
-// `image set-default` consumes the write path ([`ProjectConfigStore::existing_bytes`],
-// [`ProjectConfigStore::snapshot`], [`ProjectConfigStore::save`] and
-// [`plan_image_edit`]). The rest — the edit descriptions a caller reports from and
+// `image set-default` and `agent-vm config edit` consume the write path
+// ([`ProjectConfigStore::existing_bytes`], [`ProjectConfigStore::snapshot`],
+// [`ProjectConfigStore::save`] and [`plan_image_edit`]). The rest — the edit descriptions a caller reports from and
 // the interleaving seams — is test-only and marked so where it is declared; there is
 // no module-wide dead-code allowance, so a retired verb cannot hide here.
 

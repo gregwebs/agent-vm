@@ -627,7 +627,7 @@ The part of the **project config store** that records content approvals: `pins.j
 
 ## Source pin lock
 
-The permanent `pins.lock` inode in the project config store that serializes source approval, reset and removal (ADR-0077). It is not the **config coordination lock**: `config rm` is the one protocol that holds both, config's first.
+The permanent `pins.lock` inode in the project config store that serializes source approval, reset and removal (ADR-0077). It is not the **config coordination lock**: a commit that needs both holds the config lock first — `config rm`, and every approval commit (`config approve` and `config edit`'s review), which publishes a config and records its approval as one protocol.
 
 ## Config coordination lock
 
@@ -639,6 +639,26 @@ The read-only project-config base: identities only for the route levels that
 existed, the existing lock identity if any, and either file identity plus bytes
 or explicit file absence. It creates no directory, lock, or file; publication
 bootstraps and then requires a lock identity.
+
+## Config buffer
+
+The private copy of the project config that `agent-vm config edit` hands to the
+operator's editor: a `0600` `config.toml` inside a `0700` directory under an
+admitted temporary root. It is the operator's artifact — every failure after the
+editor starts keeps the whole directory and prints its path — and it is not a
+**config snapshot**: the snapshot is a read of the store, the buffer is what will
+be offered to the writer. Byte equality with the seed authorizes no cleanup, and
+swap or backup files beside it are never read as the buffer.
+
+## Saved-but-unloadable
+
+A project config that `config edit` published and that then fails to load or to
+catalogue: a dangling `ALIAS:tool`, a bad `ALIAS:image`, a missing trusted source,
+any other semantic failure. The file is **live** and launches refuse, so the
+message says "saved <path>, but it does not load" and exits 1; it is never
+"nothing was written". Distinct from a **static refusal**, which is decided
+without the store (TOML, retired and misplaced keys, `[[sources]]` shape) and
+publishes nothing.
 
 ## Stale config save
 

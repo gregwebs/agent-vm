@@ -814,9 +814,8 @@ fn tool_configuration_section(stdout: &str) -> String {
 fn legacy_note(path: &Path) -> String {
     format!(
         "note: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\n\
-         To use it, review it and source it from this project's config: edit the file\n\
-         `agent-vm doctor` names as its `project:` row with your own editor (this version\n\
-         has no `config edit` command).",
+         To use it, review its content and source it from this project's config: run\n\
+         `agent-vm config edit` and add a `[[sources]]` entry for it.",
         path.display()
     )
 }

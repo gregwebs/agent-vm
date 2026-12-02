@@ -75,9 +75,8 @@ remains. Because silence would look like a bug, `doctor`'s
 
 ```text
 note: <path> is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.
-To use it, review it and source it from this project's config: edit the file
-`agent-vm doctor` names as its `project:` row with your own editor (this version
-has no `config edit` command).
+To use it, review its content and source it from this project's config: run
+`agent-vm config edit` and add a `[[sources]]` entry for it.
 ```
 
 or, when `lstat` fails with anything but `NotFound`,
@@ -206,8 +205,9 @@ the commands that treat it as fatal do so exactly as before.
 ## Consequences
 
 - **Breaking (0.8.0).** A repository that shipped `.agent-vm/config.toml` loses
-  its verbs. `doctor` names the file and the fix. `USAGE.md` documents the manual
-  migration; #739 will ship `agent-vm config edit`.
+  its verbs. `doctor` names the file and the fix. `USAGE.md` documents the
+  migration, which 0.8.16 runs through `agent-vm config edit` (ADR-0085
+  Decision 6) instead of a hand-written file.
 - The project tier is now a **per-project, per-host** file. A config that was
   committed for a team no longer travels with the repository: team-shared tools
   belong in the user tier, or in a file each user sources (#734).

@@ -5,9 +5,10 @@
 //! catalog the ordinary entry path carried and re-reads only what its verb needs.
 //! It never calls `msb_install`, credential preflight or the runtime.
 //!
-//! This release ships `show`, `rm`, `diff` and `approve`. `edit` lands in the
-//! follow-up PR of the same issue, which is why the enum names only what exists:
-//! a registered verb this binary cannot run would be a lie in `--help`.
+//! This release ships `show`, `diff`, `approve`, `edit`, `rm` and `repos`.
+//! The enum names only what this binary runs: a registered verb it could not run
+//! would be a lie in `--help`. `edit` is a surface over the writer and the review
+//! commit, never a second publication or consent path (`config_cmd::edit`).
 
 use anyhow::{Result, anyhow};
 use clap::{Args as ClapArgs, Subcommand};

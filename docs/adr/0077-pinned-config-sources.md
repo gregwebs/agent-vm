@@ -227,4 +227,6 @@ its exact `config.toml`, `pins.json` and route remain fail-closed.
 - Users must keep secrets out of sourced configuration, and use the direct
   project-config path to edit it until #739 part C ships `config edit`.
   **Amended in 0.8.15:** `config diff` and `config approve` (ADR-0085) now provide
-  the advertised batch workflow.
+  the advertised batch workflow. **Amended in 0.8.16:** `config edit` ships
+  (ADR-0085 Decision 6), so the project config is edited through the same
+  publication and consent path rather than by hand.

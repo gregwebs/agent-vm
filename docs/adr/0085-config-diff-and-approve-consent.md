@@ -2,13 +2,13 @@
 
 ## Status
 
-Accepted for [#739](https://github.com/gregwebs/agent-vm/issues/739) part B.
-Release: **0.8.15**. Amends
+Accepted for [#739](https://github.com/gregwebs/agent-vm/issues/739) parts B and C.
+Release: **0.8.15** (`diff`, `approve`), **0.8.16** (`edit`). Amends
 [ADR-0077](0077-pinned-config-sources.md) Decision 3 (the review entry points and
 the non-interactive approval) and
 [ADR-0078](0078-project-config-writer.md)'s follow-on work (the project-config
 revision fence). Part A of #739 shipped `config show` and `config rm` in 0.8.9;
-part C (`config edit`) follows.
+part C shipped `config edit` in 0.8.16 (Decision 6).
 
 ## Context
 
@@ -130,11 +130,59 @@ the batch rather than gaining a new approval timestamp.
 
 ## Decision 5: a live removal marker refuses both commands
 
-`config rm`'s marker makes the pin store `InterruptedRotation`. `diff` and
-`approve` check it before inspecting, so a config already unlinked by a paused or
-crashed removal is reported as an unfinished removal that `config rm` can finish,
-not as "nothing is pinned" or "nothing to approve". The write side is already
-fenced by the store's generation check and by Decision 3's revision.
+`config rm`'s marker makes the pin store `InterruptedRotation`. `diff`,
+`approve` and `edit` check it before inspecting, so a config already unlinked by
+a paused or crashed removal is reported as an unfinished removal that `config rm`
+can finish, not as "nothing is pinned" or "nothing to approve". The write side is
+already fenced by the store's generation check and by Decision 3's revision.
+
+`edit` checks it **twice**: before the editor starts, and again after the save.
+The second check is what makes the guarantee hold for a config that pins no
+sources at all — such a run never reads the pin store, so the post-save check is
+its only opportunity to notice a removal staged while it ran. The message names
+what that run wrote as well as the removal, because the file is live.
+
+## Decision 6: `config edit` is not a new publication or consent path
+
+`config edit` is a surface over `ProjectConfigStore::save` and
+`commit_reviewed`. It adds no writer and no consent kernel, so the properties of
+Decision 3 apply to it unchanged: the approval commit inserts exactly what the
+prompt showed, and it re-verifies the project-config revision it reviewed while
+holding `config.lock` then `pins.lock`.
+
+What it does add is a **published revision** `R`: `save`'s success variants carry
+the `(device, inode)` and byte digest of the file the rename left behind, built
+from the staged descriptor before the rename. Validation, the advisory re-check,
+the approval decision and the single reload all compare against `R` — at the
+verified read, before any decoding — so a peer's replacement is reported as `the
+config changed after it was saved` and never as "your config does not load", and
+a pending batch from any other revision may not start a review. A configuration
+is therefore never approved, reported or blamed for bytes the operator was not
+shown.
+
+`edit` also splits its checks in two, deliberately:
+
+- a **static** check before publishing, over the buffer only: TOML, retired and
+  misplaced keys, the `[[sources]]` entry shape. It needs no store, so a file
+  that cannot even parse is refused with nothing written.
+- the **post-save** checks, which need the route, the authority token and the
+  pins: the typed decode, `ALIAS:*` resolution, set tables, trust and approval.
+  These run on the saved file, so their failure is "saved, but it does not load"
+  — a live config that refuses launches — never "nothing was written".
+
+The no-op branch is explicit: an unchanged existing file is validated against the
+revision of the original snapshot and never reaches the writer, because `save`
+can bootstrap `config.lock` on its way to `Unchanged`; an absent file whose
+buffer still equals the seed does call `save`, because creating the config is the
+acceptance criterion. A re-edit after a save takes a fresh snapshot and refuses
+one that differs from `R` in identity, digest or route, so a same-content peer
+rename can never authorize overwriting the peer's inode.
+
+The editor is an argv, not text for a shell: `$VISUAL`/`$EDITOR` are tokenized by
+an explicit grammar (no expansion, no pipeline) and the buffer is appended once,
+as the last argument. The measured alternative — a `sh -c` splice — omitted the
+buffer for `editor --wait # comment`, passed it twice for `"$@"` and `$1`, and
+merged it into a preceding backslash.
 
 ## Rejected alternatives
 
@@ -148,6 +196,15 @@ fenced by the store's generation check and by Decision 3's revision.
   The pair and the second check are the fix, not a caveat to document.
 - **A blind `--all`, or a conjunction over the flags supplied.** Both approve
   filesystem state or a subset rather than the exact set the operator read.
+- **Validate semantic references before publishing.** Resolving `ALIAS:tool`, an
+  `ALIAS:image`, a set table or a source's trust needs the store, the pins and
+  the route; putting those before the save would either hold the store open
+  across an editor or make an unloadable file look unwritten. The split stands:
+  syntax before the save, semantics after it, and the message says which.
+- **Edit the store file directly.** The operator's editor would then write the
+  published file with no snapshot, no revision and no chance to refuse a stale
+  base — and a crash inside the editor would leave a half-written config where
+  `save`'s rename is atomic.
 - **Truncate a large diff.** A partial transcript is not a review; both commands
   refuse as a whole and point at the digest-bound form.
 - **A second commit path for `config approve`.** Every entry point calls

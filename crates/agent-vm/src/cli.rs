@@ -252,7 +252,7 @@ pub(crate) enum Cmd {
     /// Show what the project's sandboxes refused, live and after they ended.
     Access(crate::access_cmd::Args),
 
-    /// Inspect, review, approve or remove this project's configuration.
+    /// Inspect, review, edit, approve or remove this project's configuration.
     Config(crate::config_cmd::Args),
 
     /// Internal: invoked by msb's interceptor hook for matched OAuth
@@ -3963,6 +3963,18 @@ mod tests {
             "help-run-columns-100.txt",
             &render(&["agent-vm", "help", "run"]),
             include_str!("../tests/fixtures/help-run-columns-100.txt"),
+        );
+        // `edit` is a `config` subcommand, not a top-level verb, so the nested
+        // help is what has to list it.
+        assert_help_fixture(
+            "help-config-columns-100.txt",
+            &render(&["agent-vm", "config", "--help"]),
+            include_str!("../tests/fixtures/help-config-columns-100.txt"),
+        );
+        assert_help_fixture(
+            "help-config-edit-columns-100.txt",
+            &render(&["agent-vm", "config", "edit", "--help"]),
+            include_str!("../tests/fixtures/help-config-edit-columns-100.txt"),
         );
     }
 

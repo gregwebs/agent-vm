@@ -1,7 +1,7 @@
 //! The interactive approval prompt for pending pinned sources (#736).
 //!
-//! Approval is a launch-only, foreground-only, terminal-only action (D3), so
-//! this module is split in two: the sequence of decisions in [`run`], which is
+//! Approval is a foreground-only, terminal-only action (D3), reached from a
+//! launch, `config approve` and `config edit`, so this module is split in two: the sequence of decisions in [`run`], which is
 //! pure over its inputs and therefore testable without a terminal, and the
 //! [`ApprovalTerminal`] operations it depends on, which the real implementation
 //! performs on file descriptors 0 and 2 and the tests fake.
@@ -24,6 +24,10 @@
 //! * Only `y`/`yes` approves. Empty input, EOF, a control byte, a missing final
 //!   newline and an over-long line all fail closed, and an absent answer is
 //!   reported as [`Outcome::NoAnswer`] rather than as a decline.
+//!
+//! [`ask`] is the one question sequence — verify foreground, render and flush,
+//! verify again, discard queued input, read — so `run` and `config edit`'s
+//! re-edit question cannot drift apart.
 //!
 //! The only store state this module reads is the [`DiffState`] its caller
 //! already collected; it never opens the store, prompts inside a lock, or

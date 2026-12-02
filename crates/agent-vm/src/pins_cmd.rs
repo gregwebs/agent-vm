@@ -13,6 +13,14 @@
 //! * and [`crate::config_pins::prompt::StdTerminal::detect`] found this
 //!   process's own foreground terminal.
 //!
+//! `config approve` and `config edit` reach the same commit from a dispatched
+//! verb instead of a launch, and each re-verifies the revision it is willing to
+//! approve. [`review_and_commit_typed`] keeps the transaction's result as values
+//! (`ReviewedOutcome`, `CommitDone`) so `config edit` can say what **this
+//! invocation** recorded rather than inferring it from a later pin read;
+//! [`review_and_commit`] and [`commit_reviewed`] collapse them for the launch
+//! gate and `config approve`, whose messages are unchanged.
+//!
 //! Everything else returns the phase-4 refusal unchanged, so the refusal text
 //! and every exit code stay exactly as they were.
 //!

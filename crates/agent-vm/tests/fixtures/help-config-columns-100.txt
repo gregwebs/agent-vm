@@ -1,0 +1,15 @@
+Inspect, review, edit, approve or remove this project's configuration
+
+Usage: agent-vm config <COMMAND>
+
+Commands:
+  diff     Show how each pinned source differs from its approved version
+  approve  Approve the current content of this project's pinned sources
+  edit     Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`
+  show     Print this project's effective configuration
+  rm       Remove this project's config and its source pin approvals
+  repos    Inspect, approve, or revoke host-managed GitHub repository approvals
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

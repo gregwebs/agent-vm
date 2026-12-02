@@ -81,10 +81,13 @@ crates/agent-vm/src/
 ├── image_publish.rs        # staging, native publication, requested-reference rollback
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `rm`, `repos` (#739, #801)
+<<<<<<< HEAD
+├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801)
 │   ├── show.rs             #   the effective configuration, read-only
 │   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
 │   ├── approve.rs          #   interactive review and `--expect`, one consent kernel
+│   ├── edit.rs             #   the operator's editor on a private copy, then save + review
+│   ├── editor.rs           #   $VISUAL/$EDITOR/vi as an argv: no shell, no expansion
 │   ├── repos.rs            #   host-managed GitHub repo approval inspection, approval, revocation
 │   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
 ├── github_repos.rs         # host-managed GitHub repo allow-list authority + Verus boundary kernels (ADR-0086)
@@ -109,8 +112,8 @@ crates/agent-vm/src/
 │   ├── store.rs            #   verified pin-store reads, locks, generations and commits
 │   ├── diff.rs             #   bounded escaped review transcript
 │   └── prompt.rs           #   foreground-terminal approval input
-├── pins_cmd.rs             # the one review/commit path: launch gate, `approve`, `--expect`
-│                           #   (`commit_reviewed`: exact reviewed set, revision-fenced)
+├── pins_cmd.rs             # the one review/commit path: launch gate, `approve`, `--expect`,
+│                           #   `edit` (`commit_reviewed`: exact reviewed set, revision-fenced)
 └── …                       # clipboard, setup, user, env_flag, …
 
 vendor/agent-vm-images/      # contributor-only pinned independent image sources
@@ -161,12 +164,22 @@ A launch is one pass, and the ordering is load-bearing:
    effect. A typed pending-pin refusal then passes through `pins_cmd::gate`
    before `cli::parse_from`: only a real foreground launch route can review and
    approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
-   the one commit `config approve` (interactive or `--expect`) also uses. Every
+   the one commit `config approve` (interactive or `--expect`) and `config edit`
+   also use. Every
    entry point inserts exactly the `(key, digest)` set the prompt returned, then
    re-verifies the project-config revision it reviewed while holding
    `config.lock` and `pins.lock` from that check through the `pins.json` rename,
    so no replacement config can receive the approval. Every other route keeps
    the refusal and writes nothing.
+
+   A dispatched `config` verb may reach that commit without a launch, which a
+   launch route may not: `config approve` reviews the file as it is now, and
+   `config edit` reviews bytes **it just published**, binding the approval to the
+   revision `save` returned rather than to whatever a review read. Neither may
+   publish a config or grant a launch anything else, and neither can run while a
+   `config rm` removal marker is live. `config edit`'s question is asked by the
+   same `config_pins::prompt::ask`, so the foreground checks and the input flush
+   are the sequence, not the caller's; `config diff` stays read-only.
 1. `main()` captures the target's requested credential names, before any child or
    worker exists.
 2. `main()` resolves and version-verifies the bundled `msb`, then points
