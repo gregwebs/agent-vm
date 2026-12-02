@@ -859,6 +859,20 @@ impl ConfigSnapshot {
         self.route.lock
     }
 
+    /// The revision this observation describes, or `None` for an absent file.
+    ///
+    /// Built from the identity and bytes this read measured, so a caller can
+    /// validate against exactly what it read without a second pathname lookup —
+    /// which a peer's replacement could answer differently.
+    pub(crate) fn revision(&self) -> Option<ProjectRevision> {
+        match &self.file {
+            ConfigFileState::Absent => None,
+            ConfigFileState::Present { identity, bytes } => {
+                Some(ProjectRevision::of(*identity, bytes.as_bytes()))
+            }
+        }
+    }
+
     /// The bytes a replacement must be computed from, or `None` when the file does
     /// not exist yet (a save then creates it).
     pub(crate) fn bytes(&self) -> Option<&str> {

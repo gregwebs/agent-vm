@@ -85,6 +85,35 @@ pub(crate) enum Interactive {
     NoAnswer,
 }
 
+/// What one review/commit transaction actually did, as values.
+///
+/// `config edit` reports what **this invocation** recorded, so it cannot infer
+/// that from a later pin read: a peer approval or a removal can change the store
+/// afterwards, and a receipt that failed to print is not evidence about whether
+/// the approvals were written. [`review_and_commit`] collapses this back to
+/// [`Interactive`] for the launch gate and `config approve`, whose messages are
+/// unchanged.
+pub(crate) enum ReviewedOutcome {
+    /// Nothing needed approval: no pending sources, or every candidate was
+    /// already approved by a concurrent writer.
+    NothingToReview,
+    /// At least one diff crossed an interactive cap. Nothing was shown, nothing
+    /// was asked, and nothing was recorded.
+    TooLarge(diff::TooLarge),
+    /// Exactly `recorded` candidates were committed. A receipt failure happened
+    /// **after** the commit point, so the approvals are on disk either way.
+    Approved {
+        recorded: usize,
+        receipt: Option<anyhow::Error>,
+    },
+    /// The operator declined, so nothing was recorded.
+    Declined,
+    /// End of input before any answer, so nothing was recorded.
+    NoAnswer,
+    /// The commit itself failed before recording anything.
+    Failed(anyhow::Error),
+}
+
 /// Which verbs the pending approvals could make dispatchable, for the route
 /// preflight (B3).
 ///
@@ -218,10 +247,37 @@ pub(crate) fn review_and_commit(
     render: &mut dyn Write,
     now_ms: i64,
 ) -> Result<Interactive> {
+    match review_and_commit_typed(store, batch, terminal, render, now_ms) {
+        ReviewedOutcome::NothingToReview => Ok(Interactive::NothingLeft),
+        ReviewedOutcome::TooLarge(too_large) => Ok(Interactive::Truncated(too_large)),
+        ReviewedOutcome::Approved {
+            receipt: None, ..
+        } => Ok(Interactive::Approved),
+        ReviewedOutcome::Approved {
+            receipt: Some(error),
+            ..
+        } => Err(error),
+        ReviewedOutcome::Failed(error) => Err(error),
+        ReviewedOutcome::Declined => Ok(Interactive::Declined),
+        ReviewedOutcome::NoAnswer => Ok(Interactive::NoAnswer),
+    }
+}
+
+/// [`review_and_commit`] with the transaction result kept as values, so a caller
+/// that must say what this invocation recorded can branch on it.
+pub(crate) fn review_and_commit_typed(
+    store: &PinStore,
+    batch: &ReviewBatch<'_>,
+    terminal: &mut dyn ApprovalTerminal,
+    render: &mut dyn Write,
+    now_ms: i64,
+) -> ReviewedOutcome {
     let project_config = crate::one_line::quoted_path(batch.project_config);
-    let observed = batch
-        .observed
-        .ok_or_else(|| anyhow!("internal: a pending pinned source without a store observation"))?;
+    let Some(observed) = batch.observed else {
+        return ReviewedOutcome::Failed(anyhow!(
+            "internal: a pending pinned source without a store observation"
+        ));
+    };
     // The keys and the candidates, never the digests the inspection's reason
     // named: another launch can activate a different approved digest before this
     // read, and the review must describe the baseline the locked manifest
@@ -235,21 +291,45 @@ pub(crate) fn review_and_commit(
             candidate: source.candidate(),
         })
         .collect();
-    let state = store
-        .read_for_diff(&observed, &requests)
-        .map_err(|problem| anyhow!("config: {project_config}: {}", problem.line()))?;
+    let state = match store.read_for_diff(&observed, &requests) {
+        Ok(state) => state,
+        Err(problem) => {
+            return ReviewedOutcome::Failed(anyhow!("config: {project_config}: {}", problem.line()));
+        }
+    };
 
-    let outcome = crate::config_pins::prompt::run(batch.pending, &state, terminal, render)?;
+    let outcome = match crate::config_pins::prompt::run(batch.pending, &state, terminal, render) {
+        Ok(outcome) => outcome,
+        Err(error) => return ReviewedOutcome::Failed(anyhow::Error::new(error)),
+    };
     match outcome {
-        Outcome::NothingToReview => Ok(Interactive::NothingLeft),
-        Outcome::TooLarge(too_large) => Ok(Interactive::Truncated(too_large)),
-        Outcome::Declined => Ok(Interactive::Declined),
-        Outcome::NoAnswer => Ok(Interactive::NoAnswer),
+        Outcome::NothingToReview => ReviewedOutcome::NothingToReview,
+        Outcome::TooLarge(too_large) => ReviewedOutcome::TooLarge(too_large),
+        Outcome::Declined => ReviewedOutcome::Declined,
+        Outcome::NoAnswer => ReviewedOutcome::NoAnswer,
         Outcome::Approved(reviewed) => {
-            commit_reviewed(store, batch, &reviewed, render, now_ms)?;
-            Ok(Interactive::Approved)
+            match commit_reviewed_typed(store, batch, &reviewed, render, now_ms) {
+                CommitDone::Failed(error) => ReviewedOutcome::Failed(error),
+                CommitDone::Recorded {
+                    recorded,
+                    receipt,
+                } => ReviewedOutcome::Approved { recorded, receipt },
+            }
         }
     }
+}
+
+/// One commit's result: what was recorded, and whether the receipt could be
+/// printed afterwards.
+pub(crate) enum CommitDone {
+    /// Nothing was recorded; the error is the commit's own refusal.
+    Failed(anyhow::Error),
+    /// `recorded` candidates are on disk. `receipt` is the failure that happened
+    /// after the commit point, if any.
+    Recorded {
+        recorded: usize,
+        receipt: Option<anyhow::Error>,
+    },
 }
 
 /// Commit one answered review, without asking anything.
@@ -264,30 +344,69 @@ pub(crate) fn commit_reviewed(
     render: &mut dyn Write,
     now_ms: i64,
 ) -> Result<()> {
+    match commit_reviewed_typed(store, batch, reviewed, render, now_ms) {
+        CommitDone::Failed(error) => Err(error),
+        CommitDone::Recorded {
+            receipt: None, ..
+        } => Ok(()),
+        CommitDone::Recorded {
+            receipt: Some(error),
+            ..
+        } => Err(error),
+    }
+}
+
+/// [`commit_reviewed`] with "recorded, but the receipt failed" kept as a value.
+pub(crate) fn commit_reviewed_typed(
+    store: &PinStore,
+    batch: &ReviewBatch<'_>,
+    reviewed: &Reviewed,
+    render: &mut dyn Write,
+    now_ms: i64,
+) -> CommitDone {
     let project_config = crate::one_line::quoted_path(batch.project_config);
-    let observed = batch
-        .observed
-        .ok_or_else(|| anyhow!("internal: a pending pinned source without a store observation"))?;
+    let Some(observed) = batch.observed else {
+        return CommitDone::Failed(anyhow!(
+            "internal: a pending pinned source without a store observation"
+        ));
+    };
     // One transaction: the reviewed candidates and nothing else, the witnesses
     // this review saw as already approved, the already-approved-but-inactive
     // keys this load used, and every declared key protected so the commit can
     // never evict a live one.
-    let committed = store
-        .update_fenced(
-            &observed,
-            &commit_batch(batch, reviewed),
-            batch.revision.as_ref(),
-            now_ms,
-        )
-        .map_err(|error| anyhow!("config: {project_config}: {}", error.line()))?;
-    print_commit(render, batch.entries, &committed).map_err(|error| {
-        // The commit point has passed, so this can never be reported as
-        // "nothing was approved".
-        anyhow!(
-            "config: {project_config}: the pinned source approvals were recorded, but \
-             their receipts could not be printed ({error})"
-        )
-    })
+    let decision = commit_batch(batch, reviewed);
+    let committed = match store.update_fenced(
+        &observed,
+        &decision,
+        batch.revision.as_ref(),
+        now_ms,
+    ) {
+        Ok(committed) => committed,
+        Err(error) => {
+            return CommitDone::Failed(anyhow!("config: {project_config}: {}", error.line()));
+        }
+    };
+    // Counted from the receipts, not from the requested batch: a candidate a peer
+    // approved between the review and the commit is reported as "already
+    // approved", and this run must not claim it recorded that one.
+    let recorded = committed
+        .receipts
+        .iter()
+        .filter(|receipt| receipt.kind == ReceiptKind::Approved)
+        .count();
+    CommitDone::Recorded {
+        recorded,
+        receipt: print_commit(render, batch.entries, &committed)
+            .err()
+            .map(|error| {
+                // The commit point has passed, so this can never be reported as
+                // "nothing was approved".
+                anyhow!(
+                    "config: {project_config}: the pinned source approvals were recorded, but \
+                     their receipts could not be printed ({error})"
+                )
+            }),
+    }
 }
 
 /// The one batch one review commits.

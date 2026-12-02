@@ -161,8 +161,15 @@ pub(crate) fn ask(
     terminal.verify_foreground()?;
     render.write_all(question.as_bytes())?;
     render.flush()?;
+    // Debug-only and a no-op without a configured gate: the boundary a test must
+    // be able to interpose at, because a job backgrounded while the question was
+    // written must be refused here and not merely "not read".
+    crate::config_gate::checkpoint(crate::config_gate::Stage::QuestionRendered)
+        .map_err(io::Error::other)?;
     terminal.verify_foreground()?;
     terminal.discard_pending_input()?;
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputDiscarded)
+        .map_err(io::Error::other)?;
     terminal.read_answer()
 }
 

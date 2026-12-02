@@ -37,6 +37,25 @@ pub(crate) enum Stage {
     /// `pins.lock`, and nothing has been published: a replacement that lands now
     /// is what the held pair and the final check are for.
     RevisionVerified,
+    /// `config edit` installed its catching handlers and has not spawned the
+    /// editor: a signal delivered now must still veto the publication, which is
+    /// the window that separates "catch before spawn" from "catch after".
+    EditorGuardInstalled,
+    /// `config edit` published its revision, re-checked the store and the removal
+    /// marker, and has not yet run the verified read. A peer's replacement that
+    /// lands here is what the expectation at that read is for.
+    SavedAdvisoryChecked,
+    /// `config edit`'s review commit has returned and the one reload has not
+    /// started: a replacement that lands now must be reported as a revision
+    /// conflict with the approvals this run recorded still standing.
+    ApprovalRecorded,
+    /// A question was rendered and flushed and the foreground has not been
+    /// verified again. A process group that changes here must be refused before
+    /// any input is discarded or read.
+    QuestionRendered,
+    /// The queued input was just discarded and the answer has not been read: a
+    /// byte written before this point must not answer the question.
+    InputDiscarded,
 }
 
 impl Stage {
@@ -48,6 +67,11 @@ impl Stage {
             Self::ManifestUnlinked => "manifest-unlinked",
             Self::ApprovalPending => "approval-pending",
             Self::RevisionVerified => "revision-verified",
+            Self::EditorGuardInstalled => "editor-guard-installed",
+            Self::SavedAdvisoryChecked => "saved-advisory-checked",
+            Self::ApprovalRecorded => "approval-recorded",
+            Self::QuestionRendered => "question-rendered",
+            Self::InputDiscarded => "input-discarded",
         }
     }
 }

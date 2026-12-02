@@ -3578,12 +3578,27 @@ fn missing(
 /// caller named. It never says "your config does not load": nothing was decoded,
 /// so no statement about the file's content is available or wanted.
 fn revision_conflict(path: &Path) -> anyhow::Error {
-    anyhow!(
-        "config: {}: the config changed after it was saved; this run read different bytes and will \
-         not validate, report or approve them",
-        crate::one_line::quoted_path(path)
-    )
+    anyhow::Error::new(RevisionConflict(path.to_path_buf()))
 }
+
+/// [`load_expecting`]'s typed refusal: the file on disk is not the revision the
+/// caller named. A caller that must report it as a conflict — `config edit` —
+/// downcasts this instead of matching message text.
+#[derive(Debug)]
+pub(crate) struct RevisionConflict(std::path::PathBuf);
+
+impl std::fmt::Display for RevisionConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "config: {}: the config changed after it was saved; this run read different bytes and \
+             will not validate, report or approve them",
+            crate::one_line::quoted_path(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for RevisionConflict {}
 
 /// The pure checks both the store read and `config::check_project_candidate`
 /// share: every named placement site over one parsed table.
