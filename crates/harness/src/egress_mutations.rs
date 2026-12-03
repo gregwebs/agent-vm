@@ -6193,7 +6193,26 @@ fn ledger() -> Vec<Row> {
             new: r#""#,
             run: Run::AgentTest(
                 r#"pty_driver"#,
-                r#"the_drop_returns_while_a_descendant_keeps_the_terminal_written"#,
+                r#"the_drop_returns_when_a_trickling_writer_outlasts_the_slice"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // One read call is bounded too, by the slice's own deadline. Without that
+            // check the read loop follows the writer byte for byte and never returns
+            // to the drain, so `reap_draining` never observes its caller's deadline.
+            name: r#"pty-read-follows-the-writer"#,
+            path: r#"crates/agent-vm/tests/support/pty.rs"#,
+            old: r#"        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Still open, out of time: the same answer `EAGAIN` gives below.
+            return Ok(true);
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"pty_driver"#,
+                r#"one_drain_call_returns_to_the_reaper_while_a_writer_never_pauses"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

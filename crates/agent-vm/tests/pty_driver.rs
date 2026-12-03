@@ -6,8 +6,8 @@
 //! two such children held this suite for two days. These rows state the halves of
 //! the fix: `wait_for_exit` reports a child that will not leave as a timed-out
 //! wait **with its captured output**, `Drop` still terminates, and one drain call
-//! is bounded by the clock rather than by how long a descendant keeps the slave
-//! writable.
+//! is bounded by the clock rather than by how long a writer keeps the slave
+//! writable — twice over, the slice around `poll` and the read loop inside it.
 //!
 //! Both bodies run on their own thread and the test watches it through a channel,
 //! so a regression here fails this binary instead of hanging the suite. That is
@@ -52,9 +52,13 @@ fn flooding_and_exiting() -> Command {
     command
 }
 
-/// A child that starts a descendant which keeps the terminal open and keeps
-/// writing to it, then waits for that descendant: the shape a drain that followed
-/// the writer instead of its own bound would never return from.
+/// A child that starts a descendant which keeps the terminal open and writes to it
+/// every few milliseconds, then waits for that descendant.
+///
+/// The sleeps are the point: a writer this slow keeps the slave writable only
+/// briefly, so the read loop returns to the drain between writes and the drain's
+/// own clock is what ends it. A row that means "no drain follows the writer"
+/// cannot use this fixture; see [`descendant_writing_without_pausing`].
 ///
 /// The descendant stops when a write fails, so closing the master at the end of
 /// `Drop` is what lets it exit.
@@ -109,8 +113,11 @@ fn a_child_that_writes_past_the_buffer_and_never_exits_fails_the_wait() {
     );
 }
 
+/// The drain's own clock ends a drain, however long the writer keeps writing: the
+/// trickle's pauses are what let the read loop return in the row below, so this row
+/// is about the slice, not about a writer that never stops.
 #[test]
-fn the_drop_returns_while_a_descendant_keeps_the_terminal_written() {
+fn the_drop_returns_when_a_trickling_writer_outlasts_the_slice() {
     let (transcript, took) = bounded(
         "the drop of a child whose descendant keeps writing to the terminal",
         || {
@@ -131,6 +138,42 @@ fn the_drop_returns_while_a_descendant_keeps_the_terminal_written() {
         took < Duration::from_secs(11),
         "the drop took {took:?}: the drain advanced only as fast as the writer and reached no \
          deadline"
+    );
+}
+
+/// A writer that never pauses is what an unbounded read loop follows: every read is
+/// answered, so the loop never returns to the caller that must observe its child and
+/// its own deadline.
+///
+/// The descriptor is a pipe, not a pty, and the writer does not sleep: a blocking
+/// pipe answers a read by *blocking* rather than with `EAGAIN`, so the loop stays
+/// positive whatever the race between reader and writer. A pty cannot state this
+/// property — measured, `yes` writing to a slave without pause still lets these
+/// reads outpace it and reach `EAGAIN`, which is why the trickle row above can pass
+/// with the inner bound absent and this one cannot.
+#[test]
+fn one_drain_call_returns_to_the_reaper_while_a_writer_never_pauses() {
+    let (reader, mut writer) = std::io::pipe().expect("a pipe");
+    let feeding = std::thread::spawn(move || {
+        use std::io::Write as _;
+        // Until the read end closes, which is when the drain has returned and
+        // dropped it.
+        while writer.write_all(b"x").is_ok() {}
+    });
+    let reader = std::os::fd::OwnedFd::from(reader);
+    let (took, read) = bounded("one drain call's own slice", move || {
+        use std::os::fd::AsRawFd as _;
+        let mut output = Vec::new();
+        let start = Instant::now();
+        pty::drain_slice(reader.as_raw_fd(), &mut output, Duration::from_millis(50))
+            .expect("draining a pipe");
+        (start.elapsed(), output.len())
+    });
+    let _ = feeding.join();
+    assert!(read > 0, "the drain read what the writer had queued");
+    assert!(
+        took < Duration::from_secs(5),
+        "one drain call took {took:?}: it followed the writer's bytes instead of its own slice"
     );
 }
 

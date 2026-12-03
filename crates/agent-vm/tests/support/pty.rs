@@ -97,9 +97,19 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
+/// Read what is queued, never past `deadline`.
+///
+/// The loop continues while the writer keeps the slave writable, so it is bounded
+/// by the clock rather than by the writer: a caller that must observe its own
+/// deadline passes it here, or a writer that never pauses holds it for as long as
+/// it likes.
+fn read_some_until(fd: RawFd, output: &mut Vec<u8>, deadline: Option<Instant>) -> io::Result<bool> {
     let mut buffer = [0_u8; 4096];
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Still open, out of time: the same answer `EAGAIN` gives below.
+            return Ok(true);
+        }
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if read > 0 {
             output.extend_from_slice(&buffer[..read as usize]);
@@ -118,17 +128,26 @@ fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
     }
 }
 
+/// Read what is queued without a clock, for callers that poll first.
+fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
+    read_some_until(fd, output, None)
+}
+
 /// Drain the master for at most `slice`, and report whether the read end is still
 /// open.
 ///
-/// [`read_some`] takes only what is queued, so a caller that drains only queued
-/// output depends on the writer being slower than the reader: while a descendant
-/// keeps the slave open and writing, the caller can be held inside one drain for
-/// as long as the writer feeds it. Waiting here, bounded by the clock, is what
-/// returns control to the caller by a deadline rather than by the writer's
-/// behaviour; `Pty::reap_draining` is the caller that must observe its child and
-/// its own deadline in between.
-fn drain_slice(fd: RawFd, output: &mut Vec<u8>, slice: Duration) -> io::Result<()> {
+/// A read takes only what is queued, so a caller that drains only queued output
+/// depends on the writer being slower than the reader: while a descendant keeps the
+/// slave open and writing, the caller can be held inside one drain for as long as
+/// the writer feeds it. Both halves are bounded here — the slice by the clock
+/// around `poll`, and each read loop by the same deadline — so control returns to
+/// the caller by its deadline rather than by the writer's behaviour;
+/// `Pty::reap_draining` is the caller that must observe its child and its own
+/// deadline in between.
+///
+/// `pty_driver` drives this directly with a descriptor that answers every read, so
+/// the bound is observed rather than inferred from a pty's timing.
+pub(crate) fn drain_slice(fd: RawFd, output: &mut Vec<u8>, slice: Duration) -> io::Result<()> {
     let deadline = Instant::now() + slice;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -154,7 +173,7 @@ fn drain_slice(fd: RawFd, output: &mut Vec<u8>, slice: Duration) -> io::Result<(
             // timeout, so this does not return from under it.
             continue;
         }
-        if !read_some(fd, output)? {
+        if !read_some_until(fd, output, Some(deadline))? {
             return Ok(());
         }
     }
