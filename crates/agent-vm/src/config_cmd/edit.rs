@@ -582,12 +582,14 @@ fn approve_then_reload(
                 err,
                 format_args!(
                     "config: {} {}; the review of {} is too large to approve interactively ({}), \
-                     so no source was approved in this run — run `agent-vm config approve` on a \
-                     foreground terminal",
+                     so no source was approved in this run — the same review cannot be rendered on \
+                     any terminal, but the bytes this run read can be approved without rendering \
+                     them: `agent-vm config approve --expect <source name>={}`",
                     wrote.clause(),
                     crate::one_line::quoted_path(config_path),
                     crate::one_line::quoted_path(too_large.key.as_path()),
                     too_large.cap.clause(),
+                    too_large.candidate,
                 ),
             )?;
             return Ok(Step::Done(1));

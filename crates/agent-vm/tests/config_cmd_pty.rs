@@ -817,6 +817,59 @@ fn a_static_refusal_after_a_no_op_claims_no_earlier_save() {
     );
 }
 
+/// The oversize refusal must be followable. The review cannot be rendered on any
+/// terminal, so "run `config approve`" would repeat this refusal; the sentence
+/// prints the digest of the bytes this run read instead, and this row **executes**
+/// the command it prints.
+#[test]
+fn the_oversize_advice_is_executed_by_approving_the_printed_digest() {
+    let h = Harness::new();
+    let source = format!("# {}\n", "a".repeat(5_000));
+    write(&h.source(), source.as_bytes());
+    let project = b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n";
+    write(&h.project_config(), project);
+    let noop = script(&h, "noop-oversize", "#!/bin/sh\nexit 0\n");
+    let (mut pty, _gate) = h.spawn_edit(&noop, &[]);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("too large to approve interactively"),
+        "{output}"
+    );
+    let digest = source_pins::sha256_hex(source.as_bytes());
+    assert!(
+        output.contains(&format!("--expect <source name>=sha256:{digest}")),
+        "the advice names the exact bytes this run read: {output}"
+    );
+    assert!(
+        !output.contains("run `agent-vm config approve` on a foreground terminal"),
+        "that command repeats this refusal, so it is not the remedy: {output}"
+    );
+    // The advice is followed exactly as printed.
+    let mut approve = h.base_command();
+    approve.args([
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{digest}"),
+    ]);
+    let approved = support::run_with_timeout(approve, Duration::from_secs(60));
+    assert_eq!(
+        approved.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let manifest =
+        String::from_utf8_lossy(&source_pins::manifest_bytes(&h.store_dir()).expect("a manifest"))
+            .into_owned();
+    assert!(manifest.contains(&digest), "{manifest}");
+    // With those bytes approved, the same edit is healthy: nothing is pending.
+    let (mut pty, _gate) = h.spawn_edit(&noop, &[]);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(0), "{output}");
+}
+
 /// Wait for the child's exit, returning its status and everything it printed.
 fn wait_for_exit_text(pty: &mut Pty, deadline: Duration) -> (std::process::ExitStatus, String) {
     let mut output = Vec::new();

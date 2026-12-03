@@ -3432,7 +3432,11 @@ approve`.
    verdict on the bytes, and never with a claim about what the current bytes need:
    the run did not read them. A `config rm` marker that is live is reported as
    that removal even when the config is already unlinked, because the marker
-   outranks a comparison against a file that no longer exists.
+   outranks a comparison against a file that no longer exists. A review too large
+   to render is never asked for: the run prints the digest of the exact bytes it
+   read and the non-interactive `agent-vm config approve --expect <source
+   name>=sha256:DIGEST` form, because `config approve` and `config diff` would
+   refuse that review again rather than show it.
 6. Any failure after the editor starts keeps the whole directory holding your
    bytes and prints its path; only a fully successful run (or an editor that never
    started) removes it. A static refusal, a saved-but-unloadable config and a
