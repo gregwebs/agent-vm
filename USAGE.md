@@ -3437,9 +3437,10 @@ approve`.
    read and the non-interactive `agent-vm config approve --expect <source
    name>=sha256:DIGEST` form, because `config approve` and `config diff` would
    refuse that review again rather than show it.
-6. Any failure after the editor starts keeps the whole directory holding your
-   bytes and prints its path; only a fully successful run (or an editor that never
-   started) removes it. A static refusal, a saved-but-unloadable config and a
+6. Any failure after the directory exists keeps the whole directory holding your
+   bytes and prints its path — including a run whose editor could not be started,
+   because the run cannot tell how far the editor got; only a fully successful run
+   removes it. A static refusal, a saved-but-unloadable config and a
    declined approval offer `Edit the project config again? [y/N]`, which starts the
    next editor on the bytes you last wrote — never on the file — and only when the
    store still names the same file, `config.lock` and route this run started from

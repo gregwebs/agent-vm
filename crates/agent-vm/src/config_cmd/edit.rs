@@ -32,11 +32,13 @@
 //! # The edited copy
 //!
 //! The operator's bytes are the artifact worth keeping, so every failure after the
-//! editor starts keeps the whole scratch directory and prints its path. Byte
-//! equality with the seed authorizes nothing: a real `vi` leaves a recovery swap
-//! while the named file still matches. The directory is deleted only when the
-//! editor never started or the whole run succeeded, and the one finalizer reports
-//! a failed deletion rather than swallowing it in a `Drop`.
+//! directory exists keeps the whole scratch directory and prints its path — a
+//! spawn that never ran the editor included, because the run cannot tell how much
+//! of the editor's work happened before it failed. Byte equality with the seed
+//! authorizes nothing: a real `vi` leaves a recovery swap while the named file
+//! still matches. The directory is deleted only when the whole run succeeded, and
+//! the one finalizer reports a failed deletion rather than swallowing it in a
+//! `Drop`.
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -1131,7 +1133,16 @@ impl Scratch {
         let scratch = Self {
             tempdir: Some(tempdir),
             dir,
-            root: rustix::io::dup(&root.fd).map_err(|error| anyhow!(error))?,
+            // A second descriptor of the admitted root, and close-on-exec like the
+            // first: the editor is a child this process runs, and it has no use for
+            // a handle on the directory its copy lives in.
+            root: rustix::fs::openat(
+                &root.fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| anyhow!(error))?,
             name,
             path,
             keep: true,
