@@ -6,7 +6,11 @@ Accepted. Implementation decision for [agent-vm
 #492](https://github.com/gregwebs/agent-vm/issues/492). Amended by
 [#497](https://github.com/gregwebs/agent-vm/issues/497): the adapter decodes the
 hex presentation `-w` falls back to (*One decode is the whole policy*), and the
-real-binary contract now runs in macOS CI. Amends nothing: the host-only
+real-binary contract now runs in macOS CI. _Amended by
+[#808](https://github.com/gregwebs/agent-vm/issues/808): a security review
+ranked PATH hijacking of host keychain reads above the former "no security gain"
+claim, so production pins `/usr/bin/security`; the test seam is now the
+unit/debug-only `AGENT_VM_TEST_SECURITY` program override._ The host-only
 token file and its per-connection re-read ([ADR-0010](0010-wire-file-backed-credential-injection.md))
 are unchanged, and the foreign item is **never** addressed through agent-vm's own
 secret store ([ADR-0024](0024-host-secret-inventory.md)).
@@ -82,11 +86,15 @@ from a non-Apple binary through the `keyring` crate (already a dependency)
 `kSecUseDataProtectionKeychain`-style non-interactive reads are not reachable
 through the `security` CLI — which is the whole reason for reading through it.
 
-### Why `PATH`, not a hardcoded `/usr/bin/security`
+### `/usr/bin/security` is pinned
 
-The OAuth hook already resolves `claude` and `codex` on `PATH`, and a fake binary
-on `PATH` is the existing test seam. The threat level is unchanged: whoever can
-shadow `PATH` can already edit the host credential file directly.
+[#808](https://github.com/gregwebs/agent-vm/issues/808) reverses the original
+PATH decision. A security review ranked a PATH-hijacked host keychain read above
+the former claim that it added no security risk. Production invokes the absolute
+`/usr/bin/security` path, so it resolves no keychain program through the
+environment. Tests pass a fake program only through the
+`AGENT_VM_TEST_SECURITY` override compiled in unit and debug builds; a shipped
+binary cannot be diverted by that variable.
 
 ### Bounds
 
@@ -122,13 +130,13 @@ hard real-time guarantee under arbitrary OS delay.
 **Calls per attempt:** **two** is the maximum, and it is also the common
 non-success number. A read that finds the item makes **one** call; a miss on the
 account-qualified query falls through to the bare retry, so an item that is not
-there costs **two** exit-44 calls, and a `security` that is not on `PATH` costs
-two failed spawn attempts the same way. No call is made when the attempt starts
-with its share of the shared deadline already spent, or in a build with no
-keychain location at all (non-macOS, where the file is the whole answer).
+there costs **two** exit-44 calls. No call is made when the attempt starts with
+its share of the shared deadline already spent, or in a build with no keychain
+location at all (non-macOS, where the file is the whole answer).
 
-`errSecItemNotFound` is exit status **44**; a `security` that is not on `PATH` is
-treated the same way, so `doctor` stays byte-identical on a host without the item.
+`errSecItemNotFound` is exit status **44**. A test override that names no
+executable is also treated as absent, so `doctor` stays byte-identical in that
+fixture.
 
 ### The measured `security` contract
 
@@ -253,23 +261,22 @@ therefore lands in the keychain item, not only in memory — so the hook re-read
 worth shipping, and the fallback ("ship capture only; mid-session expiry recovers
 by relaunch") does not apply.
 
-Test isolation, measured rather than argued: with a `security` on `PATH` that
-logged its `$HOME` and answered "not found", a full `cargo test -p agent-vm` run
-invoked it 710 times, every one with a temp `$HOME` (and, after the fix below, none
-with `$HOME` unset). The first such run found four harnesses that launch with
-**no `$HOME` at all** — `config_doctor`, `mount_follow_links`, `mount_fork`,
-`mount_protected_pi` — where, per the probe above, macOS would have resolved the
-developer's *real* login keychain. They now take
-`support::path_without_host_keychain()`. Unit (`cfg(test)`) builds cannot spawn a
-`security` at all: the program name comes from `AGENT_VM_TEST_SECURITY` and is
-absent when that variable is unset.
+Test isolation after [#808](https://github.com/gregwebs/agent-vm/issues/808)
+uses the explicit `AGENT_VM_TEST_SECURITY` override rather than a `PATH` shadow.
+The no-`$HOME` harnesses — `config_doctor`, `mount_follow_links`, `mount_fork`,
+and `mount_protected_pi` — use `support::security_without_host_keychain()` to
+pass an exit-44 stub through that seam. Unit tests that read the keychain name
+an explicit fake or unspawnable program too. The override is compiled only in
+unit and debug builds; a shipped binary invokes `/usr/bin/security` directly.
 
 ## Alternatives rejected
 
 - **Read the item through the `keyring` crate or Security.framework.** The 25 s
   consent dialog, above.
-- **Hardcode `/usr/bin/security`.** Loses the `PATH` test seam for no security
-  gain, since shadowing `PATH` already implies control of the credential file.
+- **Resolve `security` through `PATH`.** Rejected by
+  [#808](https://github.com/gregwebs/agent-vm/issues/808): a PATH-hijacked host
+  keychain read is a security risk, and the explicit debug/unit test seam
+  preserves fixture control without exposing a shipped binary to it.
 - **Let `credentials.yaml` name the foreign item.** A same-named entry is a
   **Replaced provider**, which drops the guest placeholder *and* the OAuth
   refresh route, so expiry would become unrecoverable without a relaunch.

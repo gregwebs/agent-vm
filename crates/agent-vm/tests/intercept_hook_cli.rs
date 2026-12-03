@@ -902,8 +902,9 @@ mod keychain {
 
     use super::*;
 
-    /// What the fake `security` on `PATH` does. The script only recognises the
-    /// two argv forms the reader is allowed to send (see `assert_query_forms`),
+    /// What the fake `security` selected by `AGENT_VM_TEST_SECURITY` does. The
+    /// script only recognises the two argv forms the reader is allowed to send
+    /// (see `assert_query_forms`),
     /// and exits **97** on anything else, so a wrong query fails instead of being
     /// silently answered.
     enum KeychainFake {
@@ -1094,8 +1095,9 @@ mod keychain {
             .args(["_intercept-hook", "--state-dir", state.to_str().unwrap()])
             .env("MSB_INTERCEPT_SNI", "platform.claude.com")
             .env("HOME", &home)
-            // The fake `security` shadows the real one; `/bin` and `/usr/bin`
-            // stay for the scripts' own `sleep`/`cat`.
+            .env("AGENT_VM_TEST_SECURITY", bin.join("security"))
+            // `PATH` selects the fake rotation CLI; `/bin` and `/usr/bin` stay
+            // for the scripts' own `sleep`/`cat`.
             .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
             .env("USER", "agentvm-test-user");
         let output = run_hook_bounded(command, anthropic_refresh_request().as_bytes());

@@ -20,8 +20,15 @@ use crate::host_cli::{self, Failure};
 use crate::host_paths::MAX_HOST_CREDENTIAL_FILE_BYTES;
 use crate::secret_bytes::SecretBytes;
 
-/// Resolved on `PATH`: the same seam OAuth rotation uses for `claude`/`codex`.
-const SECURITY: &str = "security";
+/// Claude Code reads its login item through this system binary.
+const SECURITY: &str = "/usr/bin/security";
+
+/// A debug-build hatch for tests that need to observe a keychain query.
+///
+/// A shipped binary always uses [`SECURITY`], so this cannot redirect a host
+/// keychain read through an operator-controlled environment variable.
+#[cfg(any(test, debug_assertions))]
+const TEST_SECURITY_SETTING: &str = "AGENT_VM_TEST_SECURITY";
 
 /// `errSecItemNotFound` as the `security` CLI reports it.
 const ITEM_NOT_FOUND_STATUS: i32 = 44;
@@ -74,16 +81,7 @@ enum Lookup {
 }
 
 pub(super) fn read(service: &'static str, budget: ReadBudget) -> Option<Candidate> {
-    // A unit build must never reach a developer's real login item, so `cfg(test)`
-    // names the program explicitly and has *no* candidate when the variable is
-    // unset: `PATH` cannot supply one. Integration tests are not `cfg(test)` and
-    // keep the `PATH` seam; their fake `HOME` already hides the real item,
-    // because `security` resolves `$HOME/Library/Keychains/login.keychain-db`.
-    #[cfg(test)]
-    let program = std::env::var("AGENT_VM_TEST_SECURITY").ok()?;
-    // Owned in both builds so one binding serves both `cfg`s.
-    #[cfg(not(test))]
-    let program = SECURITY.to_owned();
+    let program = security_program();
     let timeout = match budget {
         ReadBudget::Launch => LAUNCH_KEYCHAIN_TIMEOUT,
         ReadBudget::Hook => HOOK_KEYCHAIN_TIMEOUT,
@@ -107,6 +105,14 @@ pub(super) fn read(service: &'static str, budget: ReadBudget) -> Option<Candidat
         location: Location::MacKeychain { service, account },
         outcome,
     })
+}
+
+fn security_program() -> String {
+    #[cfg(any(test, debug_assertions))]
+    if let Ok(program) = std::env::var(TEST_SECURITY_SETTING) {
+        return program;
+    }
+    SECURITY.to_owned()
 }
 
 fn lookup(
@@ -684,8 +690,8 @@ mod tests {
         bytes
     }
 
-    /// T6: both misses are "no item" rather than a failure, and a `security` that
-    /// is not on `PATH` is "no item" too. (The trim itself is pinned on raw bytes
+    /// T6: both misses are "no item" rather than a failure, and an unspawnable
+    /// test program is "no item" too. (The trim itself is pinned on raw bytes
     /// by `exactly_one_presentation_newline_is_trimmed_from_the_raw_bytes`.)
     ///
     /// The call count is part of the contract ADR-0056 states: an item that is not
@@ -712,7 +718,7 @@ mod tests {
             "an absent item costs the qualified call and the bare retry"
         );
 
-        // Not on `PATH` at all.
+        // The seam names no executable.
         env.set_var(
             "AGENT_VM_TEST_SECURITY",
             dir.path().join("definitely-not-here"),
@@ -736,7 +742,10 @@ mod tests {
             reason,
             Unusable::KeychainUnreadable(KeychainFailure::Exit(Some(1)))
         );
-        assert_eq!(reason.to_string(), "`security` exited with status 1");
+        assert_eq!(
+            reason.to_string(),
+            "`/usr/bin/security` exited with status 1"
+        );
         assert_eq!(calls(dir.path()).len(), 1, "a failure must not retry");
         assert!(!format!("{reason:?}").contains("STDERR-CANARY"));
 
@@ -1165,26 +1174,12 @@ mod tests {
         }
     }
 
-    /// T10/R12: the seam is the variable, not a path comparison. With it unset,
-    /// a fake `security` first on `PATH` is still never spawned.
-    #[cfg(target_os = "macos")]
+    /// The ordinary program is an absolute system path, never a `PATH` lookup.
     #[test]
-    fn unit_tests_cannot_reach_the_system_keychain() {
+    fn default_security_program_is_the_absolute_system_binary() {
         let mut env = crate::test_env::guard();
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("security-was-run");
-        let _script = fake_security(dir.path(), &format!("touch '{}'\n", marker.display()));
-        env.remove_var("AGENT_VM_TEST_SECURITY");
-        env.set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                dir.path().display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        );
-        assert!(read("Claude Code-credentials", ReadBudget::Launch).is_none());
-        assert!(!marker.exists(), "a unit build must not spawn `security`");
+        env.remove_var(TEST_SECURITY_SETTING);
+        assert_eq!(security_program(), "/usr/bin/security");
     }
     // ── #809: the raw and decoded owners ─────────────────────────
 
