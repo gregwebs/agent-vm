@@ -18,6 +18,7 @@ use super::{
 };
 use crate::host_cli::{self, Failure};
 use crate::host_paths::MAX_HOST_CREDENTIAL_FILE_BYTES;
+use crate::secret_bytes::SecretBytes;
 
 /// Resolved on `PATH`: the same seam OAuth rotation uses for `claude`/`codex`.
 const SECURITY: &str = "security";
@@ -65,7 +66,7 @@ impl std::fmt::Display for KeychainFailure {
 }
 
 enum Lookup {
-    Found(Vec<u8>),
+    Found(SecretBytes),
     /// No item for this query. Not a failure: `doctor` must stay byte-identical
     /// on a host without the item.
     Absent,
@@ -98,7 +99,7 @@ pub(super) fn read(service: &'static str, budget: ReadBudget) -> Option<Candidat
         other => (Some(account), other),
     };
     let outcome = match found {
-        Lookup::Found(bytes) => parsed_item(&bytes),
+        Lookup::Found(bytes) => parsed_item(bytes.as_bytes()),
         Lookup::Absent => return None,
         Lookup::Failed(failure) => Err(Unusable::KeychainUnreadable(failure)),
     };
@@ -168,9 +169,13 @@ fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
 /// `security -w` appends exactly one newline to the item's own data. At most one
 /// is removed, so item data that itself ends in a newline keeps it — two on the
 /// wire, one retained.
-fn without_presentation_newline(mut bytes: Vec<u8>) -> Vec<u8> {
+///
+/// The owner survives the trim: `truncate` moves the logical length only, so the
+/// newline stays in the storage this guard wipes.
+fn without_presentation_newline(mut bytes: SecretBytes) -> SecretBytes {
     if bytes.last() == Some(&b'\n') {
-        bytes.pop();
+        let trimmed = bytes.len() - 1;
+        bytes.truncate(trimmed);
     }
     bytes
 }
@@ -190,11 +195,28 @@ fn without_presentation_newline(mut bytes: Vec<u8>) -> Vec<u8> {
 /// that holds none. The decoded buffer is at most half the item, so the item
 /// cap still bounds it.
 fn parsed_item(bytes: &[u8]) -> Result<super::Parsed, Unusable> {
+    parsed_item_with(
+        bytes,
+        #[cfg(test)]
+        HexTap::default(),
+    )
+}
+
+/// [`parsed_item`] with a test-only observer forwarded to the one decode
+/// allocation, so a retry can be observed on the owner that actually ran.
+pub(super) fn parsed_item_with(
+    bytes: &[u8],
+    #[cfg(test)] mut tap: HexTap,
+) -> Result<super::Parsed, Unusable> {
     let outcome = super::parse_anthropic(bytes);
     if outcome.is_ok() {
         return outcome;
     }
-    match hex_decoded(bytes) {
+    match hex_decoded(
+        bytes,
+        #[cfg(test)]
+        &mut tap,
+    ) {
         // The decoded parse's own outcome is the one that survives a second
         // failure, including its reason: it describes the item rather than the
         // presentation, so a hex-encoded non-credential reads as `missing
@@ -212,15 +234,79 @@ fn parsed_item(bytes: &[u8]) -> Result<super::Parsed, Unusable> {
 /// The item's bytes when `-w` presented them as hex: non-empty, even length,
 /// every byte a hex digit. Anything else is `None`, so an odd length, a stray
 /// digit or a plaintext JSON document keeps the ordinary outcome.
-fn hex_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
+fn hex_decoded(bytes: &[u8], #[cfg(test)] tap: &mut HexTap) -> Option<SecretBytes> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    #[cfg(test)]
+    let reserve = tap.reserve.take().unwrap_or(SecretBytes::try_with_limit);
+    #[cfg(not(test))]
+    let reserve = SecretBytes::try_with_limit;
+    let mut decoded = reserve(bytes.len() / 2).ok()?;
+    #[cfg(test)]
+    tap.armed(&mut decoded);
+    // The loop's outcome is held in a local so a test observer can inspect the
+    // actual owner on either branch: on success it is handed on, on a failed
+    // pair or append it is dropped, and either way the same allocation is
+    // observed and later wiped.
+    let mut complete = Some(());
     for &[high, low] in bytes.as_chunks::<2>().0 {
-        decoded.push(hex_digit(high)? << 4 | hex_digit(low)?);
+        let Some(byte) = hex_digit(high)
+            .zip(hex_digit(low))
+            .map(|(high, low)| high << 4 | low)
+        else {
+            complete = None;
+            break;
+        };
+        if decoded.append(&[byte]).is_err() {
+            complete = None;
+            break;
+        }
     }
+    #[cfg(test)]
+    tap.finished(&decoded, complete.is_some());
+    complete?;
     Some(decoded)
+}
+
+/// Test-only observation of the one decode allocation (#809 §8.2, §8.3).
+///
+/// `reserve` lets a row refuse the allocation at the real call site; `wipe` is
+/// armed on the actual owner before the first pair; `view` records the
+/// initialised storage and the logical length before the owner is returned or
+/// dropped. Nothing here can change the decode's result.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct HexTap {
+    pub(super) reserve: Option<fn(usize) -> std::io::Result<SecretBytes>>,
+    pub(super) wipe: Option<std::sync::mpsc::Sender<std::sync::mpsc::Receiver<bool>>>,
+    pub(super) view: Option<std::sync::mpsc::Sender<HexView>>,
+}
+
+#[cfg(test)]
+pub(super) struct HexView {
+    pub(super) decode_ok: bool,
+    pub(super) initialized: Vec<u8>,
+    pub(super) used: usize,
+}
+
+#[cfg(test)]
+impl HexTap {
+    fn armed(&mut self, owner: &mut SecretBytes) {
+        if let Some(send) = self.wipe.as_ref() {
+            let _ = send.send(owner.watch_wipe());
+        }
+    }
+
+    fn finished(&self, owner: &SecretBytes, decode_ok: bool) {
+        if let Some(send) = self.view.as_ref() {
+            let _ = send.send(HexView {
+                decode_ok,
+                initialized: owner.initialized_bytes().to_vec(),
+                used: owner.len(),
+            });
+        }
+    }
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -236,6 +322,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::host_credential::{HOOK_KEYCHAIN_NOMINAL_COST, Parsed};
+    use crate::secret_bytes::assert_wipes_on_drop;
 
     /// A fake `security`: logs its argv to `<dir>/security.log`, then runs
     /// `body`. Its executable bytes are written from a child so concurrent test
@@ -323,8 +410,8 @@ mod tests {
             }
         );
         assert_eq!(
-            credential(Some(candidate)).unwrap().access_token,
-            "KEYCHAIN_TOKEN"
+            credential(Some(candidate)).unwrap().access_token.as_bytes(),
+            b"KEYCHAIN_TOKEN"
         );
 
         assert_eq!(
@@ -349,9 +436,9 @@ mod tests {
         )
     }
 
-    /// The item's bytes as [`lookup`] reports them, for the byte-level
+    /// The item's owner as [`lookup`] reports it, for the byte-level
     /// assertions `Lookup::Found` cannot otherwise be made on.
-    fn found(lookup: Lookup) -> Vec<u8> {
+    fn found(lookup: Lookup) -> SecretBytes {
         match lookup {
             Lookup::Found(bytes) => bytes,
             Lookup::Absent => panic!("expected the item, got `absent`"),
@@ -375,20 +462,20 @@ mod tests {
         // No newline at all (not what `security -w` does, but the trim must not
         // depend on there being one): the bytes pass through untouched.
         let bare = fake_security(dir.path(), "printf '%s' 'ITEM'");
-        assert_eq!(found(raw_lookup(&bare, None)), b"ITEM");
+        assert_eq!(found(raw_lookup(&bare, None)).as_bytes(), b"ITEM");
 
         // Exactly what `security -w` does: one added newline, removed.
         let one = fake_security(dir.path(), "printf '%s\\n' 'ITEM'");
-        assert_eq!(found(raw_lookup(&one, None)), b"ITEM");
+        assert_eq!(found(raw_lookup(&one, None)).as_bytes(), b"ITEM");
 
         // Item data that itself ends in a newline: two on the wire, one retained.
         let two = fake_security(dir.path(), "printf '%s\\n\\n' 'ITEM'");
-        assert_eq!(found(raw_lookup(&two, None)), b"ITEM\n");
+        assert_eq!(found(raw_lookup(&two, None)).as_bytes(), b"ITEM\n");
 
         // Only a newline at the very end is presentation; one inside the data is
         // the item's own byte.
         let inner = fake_security(dir.path(), "printf '%s\\n' 'IT\nEM'");
-        assert_eq!(found(raw_lookup(&inner, None)), b"IT\nEM");
+        assert_eq!(found(raw_lookup(&inner, None)).as_bytes(), b"IT\nEM");
     }
 
     fn hex_encoded(bytes: &[u8]) -> String {
@@ -404,9 +491,12 @@ mod tests {
 
     /// The canary the fake `security` presented, through the parser: `Parsed` has
     /// no `Debug`, so no assertion may print it.
-    fn token(outcome: Result<Parsed, Unusable>) -> (String, Option<i64>) {
+    fn token(outcome: Result<Parsed, Unusable>) -> (Vec<u8>, Option<i64>) {
         match outcome {
-            Ok(parsed) => (parsed.access_token, parsed.expires_at_ms),
+            Ok(parsed) => (
+                parsed.access_token.as_bytes().to_vec(),
+                parsed.expires_at_ms,
+            ),
             Err(other) => panic!("expected an eligible item, got {other}"),
         }
     }
@@ -418,7 +508,7 @@ mod tests {
             Err(other) => panic!("expected a malformed item, got {other}"),
             Ok(parsed) => panic!(
                 "expected a malformed item; got {} bytes of a token",
-                parsed.access_token.len()
+                parsed.access_token.as_bytes().len()
             ),
         }
     }
@@ -440,7 +530,7 @@ mod tests {
             read("Claude Code-credentials", ReadBudget::Launch).expect("the item exists");
         assert_eq!(
             token(credential(Some(candidate))),
-            ("HEX_KEYCHAIN_TOKEN".into(), Some(1_700_000_000_000))
+            (b"HEX_KEYCHAIN_TOKEN".to_vec(), Some(1_700_000_000_000))
         );
     }
 
@@ -454,7 +544,7 @@ mod tests {
 
         assert_eq!(
             token(outcome_of(dir.path(), &presented)),
-            ("UPPER_HEX_TOKEN".into(), Some(1_700_000_000_000))
+            (b"UPPER_HEX_TOKEN".to_vec(), Some(1_700_000_000_000))
         );
     }
 
@@ -466,7 +556,7 @@ mod tests {
         let json = blob("PLAINTEXT_TOKEN", Some(1_700_000_000_000));
         assert_eq!(
             token(outcome_of(dir.path(), &json)),
-            ("PLAINTEXT_TOKEN".into(), Some(1_700_000_000_000))
+            (b"PLAINTEXT_TOKEN".to_vec(), Some(1_700_000_000_000))
         );
     }
 
@@ -538,18 +628,29 @@ mod tests {
             &format!("/bin/cat '{}'\nprintf '\\n'\n", item.display()),
         );
         let bytes = found(raw_lookup(&with_newline, None));
-        assert_eq!(bytes.len(), cap, "the cap-sized item itself was collected");
-        assert_eq!(bytes, exactly);
-        // Selectable, not merely collected.
         assert_eq!(
-            super::super::parse_anthropic(&bytes).unwrap().access_token,
-            "KC_AT_CAP"
+            bytes.as_bytes().len(),
+            cap,
+            "the cap-sized item itself was collected"
+        );
+        assert_eq!(bytes.as_bytes(), exactly.as_slice());
+        // Selectable, not merely collected: the raw item *and* the bearer it
+        // yields, so a truncating trim cannot pass on the raw bytes alone.
+        assert_eq!(
+            super::super::parse_anthropic(bytes.as_bytes())
+                .unwrap()
+                .access_token
+                .as_bytes(),
+            b"KC_AT_CAP"
         );
 
         // The same item without the presentation newline.
         let without_newline =
             fake_security(dir.path(), &format!("exec /bin/cat '{}'\n", item.display()));
-        assert_eq!(found(raw_lookup(&without_newline, None)), exactly);
+        assert_eq!(
+            found(raw_lookup(&without_newline, None)).as_bytes(),
+            exactly.as_slice()
+        );
 
         // One byte over the cap, with and without the presentation newline.
         let over = padded_credential(cap + 1);
@@ -765,7 +866,7 @@ mod tests {
 
         // A bounded invocation of the real binary. `host_cli` is the same runner
         // the reader uses, so a wedged `security` cannot hang the test.
-        let run = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let run = |args: &[&str]| -> Result<SecretBytes, String> {
             host_cli::run_capturing_stdout(
                 SECURITY_BIN,
                 args,
@@ -775,9 +876,10 @@ mod tests {
             )
             .map_err(|failure| format!("{SECURITY_BIN} {args:?}: {failure:?}"))
         };
-        let run_ok =
-            |args: &[&str]| -> Vec<u8> { run(args).unwrap_or_else(|message| panic!("{message}")) };
-        let search_list = || -> Vec<u8> { run_ok(&["list-keychains", "-d", "user"]) };
+        let run_ok = |args: &[&str]| -> SecretBytes {
+            run(args).unwrap_or_else(|message| panic!("{message}"))
+        };
+        let search_list = || -> SecretBytes { run_ok(&["list-keychains", "-d", "user"]) };
         let before = search_list();
 
         let keychain_path = keychain.to_str().unwrap();
@@ -785,11 +887,23 @@ mod tests {
         // file and then still fail or time out, and the file is the only thing
         // the cleanup needs to find.
         let _cleanup = KeychainCleanup(keychain.clone());
-        run_ok(&["create-keychain", "-p", KEYCHAIN_PASSWORD, keychain_path]);
-        run_ok(&["unlock-keychain", "-p", KEYCHAIN_PASSWORD, keychain_path]);
+        // Every discarded owner is dropped explicitly: `SecretBytes` is
+        // `#[must_use]` and the all-target gate denies the warning.
+        drop(run_ok(&[
+            "create-keychain",
+            "-p",
+            KEYCHAIN_PASSWORD,
+            keychain_path,
+        ]));
+        drop(run_ok(&[
+            "unlock-keychain",
+            "-p",
+            KEYCHAIN_PASSWORD,
+            keychain_path,
+        ]));
         assert_eq!(
-            before,
-            search_list(),
+            before.as_bytes(),
+            search_list().as_bytes(),
             "creating a disposable keychain must not touch the default search list"
         );
 
@@ -797,7 +911,7 @@ mod tests {
             let mut args = vec!["add-generic-password", "-a", account, "-s", service];
             args.extend_from_slice(extra);
             args.push(keychain_path);
-            run_ok(&args);
+            drop(run_ok(&args));
         };
         // The read the adapter performs, plus the explicit keychain. `-w` means
         // "print only the password".
@@ -848,7 +962,7 @@ mod tests {
             keychain_path,
         ));
         assert_eq!(
-            String::from_utf8(raw).unwrap(),
+            std::str::from_utf8(raw.as_bytes()).unwrap(),
             format!("{DATA}\n"),
             "`security -w` must print the item plus exactly one newline"
         );
@@ -860,7 +974,10 @@ mod tests {
         let hex: String = DATA.bytes().map(|byte| format!("{byte:02x}")).collect();
         add("agentvm-test-user", &hex_service, &["-U", "-X", &hex]);
         let raw = run_ok(&read_argv("agentvm-test-user", &hex_service, keychain_path));
-        assert_eq!(String::from_utf8(raw).unwrap(), format!("{DATA}\n"));
+        assert_eq!(
+            std::str::from_utf8(raw.as_bytes()).unwrap(),
+            format!("{DATA}\n")
+        );
 
         // 3. The one contract surprise this test exists to pin: `-w` prints the
         //    item **hex-encoded** when its data is not printable ASCII (a
@@ -884,7 +1001,7 @@ mod tests {
             keychain_path,
         ));
         assert_eq!(
-            String::from_utf8(raw).unwrap(),
+            std::str::from_utf8(raw.as_bytes()).unwrap(),
             format!("{nonprintable_hex}\n"),
             "`security -w` hex-encodes data that is not printable ASCII"
         );
@@ -896,7 +1013,8 @@ mod tests {
         match nonprintable_candidate.outcome {
             Ok(parsed) => {
                 assert_eq!(
-                    parsed.access_token, "CONTRACT-CANARY",
+                    parsed.access_token.as_bytes(),
+                    b"CONTRACT-CANARY",
                     "the non-printable item's canary must survive the decode"
                 );
                 assert_eq!(parsed.expires_at_ms, Some(1_700_000_000_000));
@@ -914,20 +1032,26 @@ mod tests {
             &["-w", "OTHER-ACCOUNT-DATA"],
         );
         assert_eq!(
-            String::from_utf8(run_ok(&read_argv(
-                "agentvm-test-user",
-                &shared_service,
-                keychain_path
-            )))
+            std::str::from_utf8(
+                run_ok(&read_argv(
+                    "agentvm-test-user",
+                    &shared_service,
+                    keychain_path,
+                ))
+                .as_bytes()
+            )
             .unwrap(),
             format!("{DATA}\n")
         );
         assert_eq!(
-            String::from_utf8(run_ok(&read_argv(
-                "agentvm-other-user",
-                &shared_service,
-                keychain_path
-            )))
+            std::str::from_utf8(
+                run_ok(&read_argv(
+                    "agentvm-other-user",
+                    &shared_service,
+                    keychain_path,
+                ))
+                .as_bytes()
+            )
             .unwrap(),
             "OTHER-ACCOUNT-DATA\n"
         );
@@ -956,7 +1080,7 @@ mod tests {
             keychain_path,
         ];
         assert_eq!(
-            String::from_utf8(run_ok(&bare)).unwrap(),
+            std::str::from_utf8(run_ok(&bare).as_bytes()).unwrap(),
             format!("{DATA}\n")
         );
 
@@ -979,7 +1103,8 @@ mod tests {
         match candidate.outcome {
             Ok(parsed) => {
                 assert_eq!(
-                    parsed.access_token, "CONTRACT-CANARY",
+                    parsed.access_token.as_bytes(),
+                    b"CONTRACT-CANARY",
                     "the plaintext and `-X` round trips must preserve the bytes"
                 );
                 assert_eq!(parsed.expires_at_ms, Some(1_700_000_000_000));
@@ -1008,13 +1133,13 @@ mod tests {
             Err(other) => panic!("expected a malformed item, got {other}"),
             Ok(parsed) => panic!(
                 "a hex-shaped non-credential must not parse; got {} bytes of a token",
-                parsed.access_token.len()
+                parsed.access_token.as_bytes().len()
             ),
         }
 
         assert_eq!(
-            before,
-            search_list(),
+            before.as_bytes(),
+            search_list().as_bytes(),
             "the disposable keychain must never reach the default search list"
         );
     }
@@ -1060,5 +1185,141 @@ mod tests {
         );
         assert!(read("Claude Code-credentials", ReadBudget::Launch).is_none());
         assert!(!marker.exists(), "a unit build must not spawn `security`");
+    }
+    // ── #809: the raw and decoded owners ─────────────────────────
+
+    fn hex_channels() -> (
+        HexTap,
+        std::sync::mpsc::Receiver<HexView>,
+        std::sync::mpsc::Receiver<std::sync::mpsc::Receiver<bool>>,
+    ) {
+        let (view_send, view_recv) = std::sync::mpsc::channel();
+        let (wipe_send, wipe_recv) = std::sync::mpsc::channel();
+        (
+            HexTap {
+                reserve: None,
+                wipe: Some(wipe_send),
+                view: Some(view_send),
+            },
+            view_recv,
+            wipe_recv,
+        )
+    }
+
+    fn wiped(receiver: std::sync::mpsc::Receiver<std::sync::mpsc::Receiver<bool>>) -> bool {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok()
+            .and_then(|inner| inner.recv_timeout(std::time::Duration::from_secs(5)).ok())
+            == Some(true)
+    }
+
+    /// The real lookup's raw owner keeps the item *and* the presentation newline
+    /// it removed, and the actual retry allocation holds exactly the decoded
+    /// document before it is wiped.
+    #[test]
+    fn keychain_raw_and_decoded_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = blob("RAW-TOKEN-809", Some(1_700_000_000_000));
+        let script = fake_security(dir.path(), &format!("printf '%s\\n' '{json}'"));
+
+        let mut raw = found(raw_lookup(&script, None));
+        assert_eq!(raw.as_bytes(), json.as_bytes());
+        assert_wipes_on_drop(&raw);
+        assert_eq!(
+            &raw.initialized_bytes()[..json.len() + 1],
+            format!("{json}\n").as_bytes(),
+            "the removed LF stays in the owner that wipes it"
+        );
+        let wipe = raw.watch_wipe();
+        drop(raw);
+        assert_eq!(wipe.try_recv(), Ok(true));
+
+        // The same item in `-w`'s hex presentation, through the one retry. The
+        // raw hex owner is observed too: it holds the presentation text and the
+        // LF the lookup removed.
+        let presented = hex_encoded(json.as_bytes());
+        let script = fake_security(dir.path(), &format!("printf '%s\\n' '{presented}'"));
+        let mut raw = found(raw_lookup(&script, None));
+        assert_eq!(
+            raw.as_bytes(),
+            presented.as_bytes(),
+            "the raw owner holds the presentation, not the item"
+        );
+        assert_eq!(
+            &raw.initialized_bytes()[..presented.len() + 1],
+            format!("{presented}\n").as_bytes(),
+            "the hex presentation's removed LF stays in the owner that wipes it"
+        );
+        let raw_wipe = raw.watch_wipe();
+        let (tap, view_recv, wipe_recv) = hex_channels();
+        let parsed = parsed_item_with(raw.as_bytes(), tap).unwrap();
+        drop(raw);
+        assert_eq!(raw_wipe.try_recv(), Ok(true), "the hex raw owner wipes");
+        assert_wipes_on_drop(&parsed.access_token);
+        assert_eq!(parsed.access_token.as_bytes(), b"RAW-TOKEN-809");
+        assert_eq!(parsed.expires_at_ms, Some(1_700_000_000_000));
+        let view = view_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(view.decode_ok);
+        assert_eq!(view.used, json.len());
+        assert_eq!(&view.initialized[..view.used], json.as_bytes());
+        assert!(wiped(wipe_recv), "the decoded owner wipes");
+    }
+
+    /// A valid prefix followed by an invalid pair: the decode owner holds the
+    /// marked prefix, the original parse's reason survives, and the owner is
+    /// wiped before `parsed_item` returns.
+    #[test]
+    fn partial_hex_wipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_security(dir.path(), "printf '%s\\n' '7b51xz'");
+        let raw = found(raw_lookup(&script, None));
+        assert_eq!(raw.as_bytes(), b"7b51xz");
+        let (tap, view_recv, wipe_recv) = hex_channels();
+        let unusable = parsed_item_with(raw.as_bytes(), tap)
+            .err()
+            .expect("the fixture is not a usable credential");
+        assert_eq!(
+            unusable,
+            Unusable::HostCredentialMalformed {
+                why: "not valid JSON: trailing characters at line 1 column 2".into()
+            },
+            "the first parse's reason survives a failed decode"
+        );
+        let view = view_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!view.decode_ok);
+        assert_eq!(&view.initialized[..view.used], b"{Q");
+        assert!(wiped(wipe_recv), "the failed decode's owner wipes");
+
+        // A refused reservation at the same allocation: the same reason, and no
+        // decoded owner (so nothing to wipe) and no retry.
+        let (view_send, view_recv) = std::sync::mpsc::channel();
+        let (wipe_send, wipe_recv) = std::sync::mpsc::channel();
+        let tap = HexTap {
+            reserve: Some(|_limit| Err(std::io::Error::other("injected reserve refusal"))),
+            wipe: Some(wipe_send),
+            view: Some(view_send),
+        };
+        let unusable = parsed_item_with(b"7b51xz", tap)
+            .err()
+            .expect("the fixture is not a usable credential");
+        assert_eq!(
+            unusable,
+            Unusable::HostCredentialMalformed {
+                why: "not valid JSON: trailing characters at line 1 column 2".into()
+            }
+        );
+        assert!(
+            view_recv.try_recv().is_err(),
+            "no decode owner was allocated"
+        );
+        assert!(
+            wipe_recv.try_recv().is_err(),
+            "no decode owner was allocated"
+        );
     }
 }

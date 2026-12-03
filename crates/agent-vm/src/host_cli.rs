@@ -1,6 +1,6 @@
 //! Bounded host CLI children: one environment allow-list, one process-group
 //! kill and one reap ceiling, shared by OAuth rotation
-//! ([`crate::intercept_hook::oauth_refresh`]) and the macOS keychain reader
+//! (`oauth_refresh`) and the macOS keychain reader
 //! ([`crate::host_credential`], #492).
 //!
 //! The program is resolved on `PATH` rather than as an absolute path because
@@ -27,6 +27,8 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+use crate::secret_bytes::{SecretBytes, checked_read_limit};
 
 pub(crate) const POLL_OVERSHOOT: Duration = Duration::from_millis(50);
 /// How long a killed child gets to be reaped before the deadline is declared
@@ -85,7 +87,9 @@ pub(crate) enum Failure {
     ),
     TimedOut,
     Oversized,
-    /// The direct child exited but a descendant still holds the pipe.
+    /// A capture that produced no usable bytes: a descendant still held the
+    /// pipe at the deadline, the reserve or cap arithmetic failed, or the read
+    /// itself failed before the sentinel.
     StdoutUnavailable,
 }
 
@@ -105,7 +109,7 @@ pub(crate) fn run_capturing_stdout(
     cwd: &Path,
     timeout: Duration,
     max_bytes: u64,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<SecretBytes, Failure> {
     run_bounded(program, args, cwd, timeout, Some(max_bytes))
 }
 
@@ -115,8 +119,16 @@ fn run_bounded(
     cwd: &Path,
     timeout: Duration,
     stdout_cap: Option<u64>,
-) -> Result<Vec<u8>, Failure> {
-    run_bounded_with(program, args, cwd, timeout, stdout_cap, peek_exit)
+) -> Result<SecretBytes, Failure> {
+    run_bounded_core(
+        program,
+        args,
+        cwd,
+        timeout,
+        stdout_cap,
+        collect_capped,
+        peek_exit,
+    )
 }
 
 /// Has the direct child exited, **without reaping it**?
@@ -181,17 +193,45 @@ unsafe fn waitid_ended(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, lib
 
 /// [`run_bounded`] with its wait primitive injectable, because an OS wait error
 /// cannot be manufactured reliably from a test and that path still has to clean
-/// up. Production always passes [`Child::try_wait`].
+/// up. Test-only: production always passes [`peek_exit`].
+#[cfg(test)]
 fn run_bounded_with<W>(
     program: &str,
     args: &[&str],
     cwd: &Path,
     timeout: Duration,
     stdout_cap: Option<u64>,
-    mut wait: W,
-) -> Result<Vec<u8>, Failure>
+    wait: W,
+) -> Result<SecretBytes, Failure>
 where
     W: FnMut(&mut Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+{
+    run_bounded_core(
+        program,
+        args,
+        cwd,
+        timeout,
+        stdout_cap,
+        collect_capped,
+        wait,
+    )
+}
+
+/// The one supervisor body. `collect` is the stdout-collector starter, so a test
+/// can drive the real worker with an injected reader, reserve or observation
+/// without a second supervisor.
+fn run_bounded_core<W, C>(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    stdout_cap: Option<u64>,
+    collect: C,
+    mut wait: W,
+) -> Result<SecretBytes, Failure>
+where
+    W: FnMut(&mut Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+    C: FnOnce(std::process::ChildStdout, u64) -> mpsc::Receiver<Result<SecretBytes, Failure>>,
 {
     let mut command = Command::new(program);
     command
@@ -236,7 +276,7 @@ where
         let _ = drained.send(());
     });
     let stdout = match (child.stdout.take(), stdout_cap) {
-        (Some(stdout), Some(cap)) => Some((collect_capped(stdout, cap), cap)),
+        (Some(stdout), Some(cap)) => Some(collect(stdout, cap)),
         _ => None,
     };
     let start = Instant::now();
@@ -248,12 +288,10 @@ where
                 // descendant can still hold either pipe, and then the child's
                 // own success must not be reported as a healthy run.
                 break match stdout.as_ref() {
-                    None => Ok(Vec::new()),
-                    Some((received, cap)) => match received.recv_timeout(STDERR_GRACE) {
-                        Ok(bytes) if bytes.len() as u64 > *cap => Err(Failure::Oversized),
-                        Ok(bytes) => Ok(bytes),
-                        Err(_) => Err(Failure::StdoutUnavailable),
-                    },
+                    None => Ok(SecretBytes::default()),
+                    Some(received) => received
+                        .recv_timeout(STDERR_GRACE)
+                        .unwrap_or(Err(Failure::StdoutUnavailable)),
                 };
             }
             Ok(None) if start.elapsed() >= timeout => break Err(Failure::TimedOut),
@@ -267,12 +305,7 @@ where
     // (and a blocked collector thread) per lookup, which the hook repeated for
     // every rotation attempt. `wait` never reaps, so nothing has released the pid
     // by the time the kill runs.
-    finalize(
-        pid,
-        &mut child,
-        stdout.as_ref().map(|(received, _)| received),
-        &drain,
-    );
+    finalize(pid, &mut child, stdout.as_ref(), &drain);
     outcome
 }
 
@@ -292,7 +325,7 @@ where
 fn finalize(
     pid: libc::pid_t,
     child: &mut Child,
-    stdout: Option<&mpsc::Receiver<Vec<u8>>>,
+    stdout: Option<&mpsc::Receiver<Result<SecretBytes, Failure>>>,
     stderr_drained: &mpsc::Receiver<()>,
 ) {
     kill_group(pid, child);
@@ -305,15 +338,127 @@ fn finalize(
 /// Collect at most `cap` bytes plus one: the extra byte is what proves the cap
 /// was exceeded, and draining the rest keeps a chatty child from blocking on a
 /// full pipe until the deadline kills it.
-fn collect_capped(mut stdout: std::process::ChildStdout, cap: u64) -> mpsc::Receiver<Vec<u8>> {
+///
+/// The drain reuses the owner's storage (`truncate(0)` then read again), so a
+/// tail never needs a second buffer, and a tail error still reports the known
+/// oversize rather than hiding it. Before the sentinel, though, a hard read
+/// error closes the pipe: draining it into unguarded scratch would only keep the
+/// child alive to change its exit status, which the supervisor already treats as
+/// the observed outcome.
+fn read_capped(mut stdout: impl Read, bytes: &mut SecretBytes) -> Result<(), Failure> {
+    bytes
+        .read_from(&mut stdout)
+        .map_err(|_| Failure::StdoutUnavailable)?;
+    if !bytes.is_full() {
+        return Ok(());
+    }
+    while bytes.is_full() {
+        bytes.truncate(0);
+        if bytes.read_from(&mut stdout).is_err() {
+            break;
+        }
+    }
+    Err(Failure::Oversized)
+}
+
+/// The production collection start: one worker, one owner, one result.
+fn collect_capped(
+    stdout: std::process::ChildStdout,
+    cap: u64,
+) -> mpsc::Receiver<Result<SecretBytes, Failure>> {
+    capture_from(
+        stdout,
+        cap,
+        SecretBytes::try_with_limit,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Start the collector worker.
+///
+/// `reserve` is the allocation strategy (production: [`SecretBytes::try_with_limit`])
+/// and, in a test build, `tap` observes this worker's own allocation. The worker
+/// closes stdout and drops any failed owner *before* it sends, so a received
+/// `Err` is proof its local guard is gone. A received `Ok` transfers the owner,
+/// whose lifetime then belongs to the caller — this function claims nothing
+/// about it.
+fn capture_from(
+    stdout: impl Read + Send + 'static,
+    cap: u64,
+    reserve: impl FnOnce(usize) -> std::io::Result<SecretBytes> + Send + 'static,
+    #[cfg(test)] mut tap: Option<WorkerTap>,
+) -> mpsc::Receiver<Result<SecretBytes, Failure>> {
     let (sent, received) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = (&mut stdout).take(cap + 1).read_to_end(&mut bytes);
-        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-        let _ = sent.send(bytes);
+        let outcome = cap_and_read(
+            stdout,
+            cap,
+            reserve,
+            #[cfg(test)]
+            tap.as_mut(),
+        );
+        // Any undeliverable result is dropped here, dropping (and wiping) the
+        // owner the caller will never see.
+        drop(sent.send(outcome));
+        #[cfg(test)]
+        if let Some(tap) = tap.as_ref()
+            && let Some(done) = tap.done.as_ref()
+        {
+            let _ = done.send(());
+        }
     });
     received
+}
+
+fn cap_and_read(
+    stdout: impl Read,
+    cap: u64,
+    reserve: impl FnOnce(usize) -> std::io::Result<SecretBytes>,
+    #[cfg(test)] mut tap: Option<&mut WorkerTap>,
+) -> Result<SecretBytes, Failure> {
+    let limit = checked_read_limit(cap).map_err(|_| Failure::StdoutUnavailable)?;
+    let mut bytes = reserve(limit).map_err(|_| Failure::StdoutUnavailable)?;
+    #[cfg(test)]
+    if let Some(tap) = tap.as_deref_mut() {
+        tap.armed(&mut bytes);
+    }
+    let outcome = read_capped(stdout, &mut bytes);
+    #[cfg(test)]
+    if let Some(tap) = tap.as_deref() {
+        tap.snapshot(&bytes);
+    }
+    outcome?;
+    Ok(bytes)
+}
+
+/// Test-only observation of the real collector worker (#809 §8.2).
+///
+/// The worker arms the owner's own wipe probe after `reserve`, records the
+/// initialised storage just before the outcome drops or transfers it, and
+/// signals completion only after the send was attempted — so a test can tell a
+/// caller's return apart from the worker actually finishing and wiping.
+#[cfg(test)]
+#[derive(Default)]
+struct WorkerTap {
+    wipe: Option<mpsc::Sender<mpsc::Receiver<bool>>>,
+    snapshot: Option<mpsc::Sender<Vec<u8>>>,
+    done: Option<mpsc::Sender<()>>,
+}
+
+#[cfg(test)]
+impl WorkerTap {
+    fn armed(&mut self, owner: &mut SecretBytes) {
+        if let Some(send) = self.wipe.as_ref() {
+            let _ = send.send(owner.watch_wipe());
+        }
+    }
+
+    fn snapshot(&self, owner: &SecretBytes) {
+        if let Some(send) = self.snapshot.as_ref() {
+            let _ = send.send(owner.initialized_bytes().to_vec());
+        }
+    }
 }
 
 fn kill_group(pid: libc::pid_t, child: &mut Child) {
@@ -333,6 +478,8 @@ fn kill_group(pid: libc::pid_t, child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::secret_bytes::assert_wipes_on_drop;
 
     fn write_executable_script(path: &Path, body: &str) {
         crate::test_fixtures::write_executable(path, body);
@@ -365,7 +512,10 @@ mod tests {
             64,
         )
         .unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), "STDOUT-PAYLOAD");
+        assert_eq!(
+            std::str::from_utf8(bytes.as_bytes()).unwrap(),
+            "STDOUT-PAYLOAD"
+        );
     }
 
     #[test]
@@ -579,7 +729,7 @@ mod tests {
             64,
         )
         .unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), "PAYLOAD");
+        assert_eq!(std::str::from_utf8(bytes.as_bytes()).unwrap(), "PAYLOAD");
         wait_past_the_scheduled_marker(start);
         assert!(
             !marker.exists(),
@@ -610,7 +760,7 @@ mod tests {
             64,
         )
         .unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), "PAYLOAD");
+        assert_eq!(std::str::from_utf8(bytes.as_bytes()).unwrap(), "PAYLOAD");
         wait_past_the_scheduled_marker(start);
         assert!(
             !marker.exists(),
@@ -726,5 +876,628 @@ mod tests {
         assert!(!status.success());
         assert_eq!(status.code(), None);
         let _ = child.wait();
+    }
+    // ── #809: capped capture into a wiping owner ──────────────────
+
+    /// A scripted reader: each chunk is delivered (possibly in several reads),
+    /// an `Err` kind is a hard read failure, the end of the script is EOF.
+    struct Script {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, std::io::ErrorKind>>,
+    }
+
+    impl Script {
+        fn new(chunks: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+            }
+        }
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.chunks.pop_front() {
+                None => Ok(0),
+                Some(Ok(chunk)) => {
+                    let delivered = chunk.len().min(buf.len());
+                    buf[..delivered].copy_from_slice(&chunk[..delivered]);
+                    if delivered < chunk.len() {
+                        self.chunks.push_front(Ok(chunk[delivered..].to_vec()));
+                    }
+                    Ok(delivered)
+                }
+                Some(Err(kind)) => Err(std::io::Error::from(kind)),
+            }
+        }
+    }
+
+    /// One run of the real worker: its channel result, the initialised storage it
+    /// snapshotted, its wipe observation, and its completion signal.
+    struct WorkerRun {
+        result: Result<SecretBytes, Failure>,
+        snapshot: Option<Vec<u8>>,
+        wipe: Option<mpsc::Receiver<bool>>,
+        done: bool,
+    }
+
+    fn drive_worker(
+        cap: u64,
+        chunks: Vec<Result<Vec<u8>, std::io::ErrorKind>>,
+        reserve: Option<fn(usize) -> std::io::Result<SecretBytes>>,
+    ) -> WorkerRun {
+        let (wipe_send, wipe_recv) = mpsc::channel();
+        let (snapshot_send, snapshot_recv) = mpsc::channel();
+        let (done_send, done_recv) = mpsc::channel();
+        let received = capture_from(
+            Script::new(chunks),
+            cap,
+            reserve.unwrap_or(SecretBytes::try_with_limit),
+            Some(WorkerTap {
+                wipe: Some(wipe_send),
+                snapshot: Some(snapshot_send),
+                done: Some(done_send),
+            }),
+        );
+        let result = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker answers");
+        let done = done_recv.recv_timeout(Duration::from_secs(5)).is_ok();
+        WorkerRun {
+            result,
+            snapshot: snapshot_recv.try_recv().ok(),
+            wipe: wipe_recv.try_recv().ok(),
+            done,
+        }
+    }
+
+    fn wait_until(path: &Path, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while !path.exists() {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn wiped(receiver: Option<mpsc::Receiver<bool>>) -> bool {
+        receiver.and_then(|receiver| receiver.recv_timeout(Duration::from_secs(5)).ok())
+            == Some(true)
+    }
+
+    /// The returned stdout owner is a `ZeroizeOnDrop`, holds exactly the stdout
+    /// bytes, and wipes them.
+    #[test]
+    fn captured_stdout_wipes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("payload");
+        write_executable_script(
+            &script,
+            "#!/bin/sh\nprintf 'STDOUT-PAYLOAD'\nprintf 'STDERR-CANARY' >&2\n",
+        );
+        let mut bytes = run_capturing_stdout(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+            64,
+        )
+        .unwrap();
+        assert_eq!(bytes.as_bytes(), b"STDOUT-PAYLOAD");
+        assert_wipes_on_drop(&bytes);
+        let wipe = bytes.watch_wipe();
+        drop(bytes);
+        assert_eq!(wipe.try_recv(), Ok(true));
+    }
+
+    /// The tap's channel carries the owner's own wipe receiver.
+    fn await_wiped(receiver: mpsc::Receiver<mpsc::Receiver<bool>>) -> bool {
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .ok()
+            .and_then(|inner| inner.recv_timeout(Duration::from_secs(5)).ok())
+            == Some(true)
+    }
+
+    /// The worker's own rows: exact bytes on success, the exact failure variants,
+    /// and this allocation's wipe — including bytes past the logical length on the
+    /// drain rows.
+    #[test]
+    fn capped_worker_outcomes_and_wipes() {
+        // Faultless: the exact bytes, the tail beyond `used` still zeroed, and a
+        // wipe once the transferred owner is dropped.
+        let run = drive_worker(16, vec![Ok(b"PAYLOAD".to_vec())], None);
+        assert!(run.done);
+        assert_eq!(
+            *run.snapshot.as_ref().unwrap(),
+            b"PAYLOAD"
+                .as_slice()
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, 10))
+                .collect::<Vec<u8>>()
+        );
+        let Ok(owner) = run.result else {
+            panic!("a faultless capture succeeds")
+        };
+        assert_eq!(owner.as_bytes(), b"PAYLOAD");
+        let wipe = run.wipe.unwrap();
+        drop(owner);
+        assert_eq!(wipe.recv_timeout(Duration::from_secs(5)), Ok(true));
+
+        // Exactly cap, then EOF: a success, not the sentinel.
+        let run = drive_worker(4, vec![Ok(b"ABCD".to_vec())], None);
+        let Ok(owner) = run.result else {
+            panic!("an exactly-cap stream is not oversized")
+        };
+        assert_eq!(owner.as_bytes(), b"ABCD");
+
+        // A hard error before the sentinel: the exact variant, the marked prefix
+        // in the same allocation, and a wipe of it.
+        let run = drive_worker(
+            16,
+            vec![Ok(b"MARKER-809".to_vec()), Err(std::io::ErrorKind::Other)],
+            None,
+        );
+        assert!(matches!(run.result, Err(Failure::StdoutUnavailable)));
+        assert_eq!(&run.snapshot.as_ref().unwrap()[..10], b"MARKER-809");
+        assert!(wiped(run.wipe));
+
+        // Sentinel then a shorter tail: oversize, and the snapshot shows the
+        // shorter tail overwrote the prefix while the untouched suffix is still
+        // the previous stream's bytes — one owner, one allocation, wiped on drop.
+        let run = drive_worker(4, vec![Ok(b"AAAAA".to_vec()), Ok(b"BB".to_vec())], None);
+        assert!(matches!(run.result, Err(Failure::Oversized)));
+        assert_eq!(run.snapshot.as_ref().unwrap(), b"BBAAA");
+        assert!(wiped(run.wipe));
+
+        // Sentinel then a tail error: the known oversize wins.
+        let run = drive_worker(
+            4,
+            vec![Ok(b"AAAAA".to_vec()), Err(std::io::ErrorKind::Other)],
+            None,
+        );
+        assert!(matches!(run.result, Err(Failure::Oversized)));
+        assert!(wiped(run.wipe));
+
+        // An invalid cap is refused before any allocation: no snapshot, no wipe.
+        for cap in [u64::MAX, isize::MAX as u64] {
+            let run = drive_worker(cap, vec![Ok(b"x".to_vec())], None);
+            assert!(
+                matches!(run.result, Err(Failure::StdoutUnavailable)),
+                "{cap}"
+            );
+            assert!(run.snapshot.is_none(), "nothing was allocated for {cap}");
+            assert!(run.wipe.is_none(), "nothing was allocated for {cap}");
+        }
+
+        // A refused reserve is the same redacted capture failure, with no owner.
+        let run = drive_worker(
+            16,
+            vec![Ok(b"x".to_vec())],
+            Some(|_limit| Err(std::io::Error::other("injected reserve fault"))),
+        );
+        assert!(matches!(run.result, Err(Failure::StdoutUnavailable)));
+        assert!(run.snapshot.is_none());
+        assert!(run.wipe.is_none());
+    }
+
+    /// The same worker results through the real supervisor, with a zero-exit child
+    /// and no synthetic sender: the channel result is the only source.
+    #[test]
+    fn the_supervisor_reports_the_worker_failure_not_a_partial_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("quiet");
+        write_executable_script(&script, "#!/bin/sh\nexit 0\n");
+        let run = |cap: u64, chunks: Vec<Result<Vec<u8>, std::io::ErrorKind>>| {
+            run_bounded_core(
+                script.to_str().unwrap(),
+                &[],
+                dir.path(),
+                Duration::from_secs(5),
+                Some(cap),
+                move |_stdout, cap| {
+                    capture_from(Script::new(chunks), cap, SecretBytes::try_with_limit, None)
+                },
+                peek_exit,
+            )
+        };
+
+        assert!(matches!(
+            run(
+                16,
+                vec![Ok(b"PART".to_vec()), Err(std::io::ErrorKind::Other)]
+            ),
+            Err(Failure::StdoutUnavailable)
+        ));
+        assert!(matches!(
+            run(4, vec![Ok(b"TOO-MUCH-DATA".to_vec())]),
+            Err(Failure::Oversized)
+        ));
+    }
+
+    /// Exit-status precedence over capture faults: 44 and 0 are the observed
+    /// outcomes even when the collector had nothing usable.
+    #[test]
+    fn an_observed_exit_outranks_the_capture_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        for (status, expected_exit) in [(44, Some(44)), (0, None)] {
+            let script = dir.path().join(format!("exits-{status}"));
+            write_executable_script(&script, &format!("#!/bin/sh\nexit {status}\n"));
+            let outcome = run_bounded_core(
+                script.to_str().unwrap(),
+                &[],
+                dir.path(),
+                Duration::from_secs(5),
+                Some(u64::MAX),
+                |_stdout, cap| {
+                    capture_from(
+                        Script::new(vec![Ok(b"x".to_vec())]),
+                        cap,
+                        SecretBytes::try_with_limit,
+                        None,
+                    )
+                },
+                peek_exit,
+            );
+            match expected_exit {
+                Some(code) => assert!(
+                    matches!(outcome, Err(Failure::Exit(Some(actual))) if actual == code),
+                    "status {status}"
+                ),
+                None => assert!(
+                    matches!(outcome, Err(Failure::StdoutUnavailable)),
+                    "a successful exit does not invent bytes"
+                ),
+            }
+        }
+    }
+
+    /// The live writing child: `trap '' PIPE` so a closed reader is a write
+    /// failure, a marker, a readiness file, then (after release) a checked write
+    /// and exit 44. 45 is the fixture's own "the pipe was closed" signal, not a
+    /// `security` contract.
+    fn live_writer(
+        dir: &Path,
+        body: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let ready = dir.join("ready");
+        let release = dir.join("release");
+        let done = dir.join("done");
+        let script = dir.join("live-writer");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntrap '' PIPE\nprintf 'M'\n: > '{ready}'\n\
+                 while [ ! -e '{release}' ]; do sleep 0.01; done\n{body}\n: > '{done}'\nexit 44\n",
+                ready = ready.display(),
+                release = release.display(),
+                done = done.display(),
+            ),
+        );
+        (script, ready, release, done)
+    }
+
+    #[test]
+    fn live_writer_exit_on_capture_fault() {
+        // (a) No fault: release after readiness, and the post-release write
+        // completes, so the drain kept the child alive and the real exit 44 wins.
+        let dir = tempfile::tempdir().unwrap();
+        let (script, ready, release, done) = live_writer(dir.path(), "printf 'TAIL' || exit 45");
+        let releaser = {
+            let ready = ready.clone();
+            let release = release.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    wait_until(&ready, Duration::from_secs(5)),
+                    "child never wrote"
+                );
+                std::fs::write(&release, b"").unwrap();
+            })
+        };
+        let (snapshot_send, snapshot_recv) = mpsc::channel();
+        let (wipe_send, wipe_recv) = mpsc::channel();
+        let outcome = run_bounded_core(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+            Some(64),
+            move |stdout, cap| {
+                capture_from(
+                    stdout,
+                    cap,
+                    SecretBytes::try_with_limit,
+                    Some(WorkerTap {
+                        wipe: Some(wipe_send),
+                        snapshot: Some(snapshot_send),
+                        done: None,
+                    }),
+                )
+            },
+            peek_exit,
+        );
+        releaser.join().unwrap();
+        assert!(
+            matches!(outcome, Err(Failure::Exit(Some(44)))),
+            "a real 44 keeps the accountless-retry signal"
+        );
+        assert!(done.exists(), "the child's post-release write completed");
+        assert_eq!(&snapshot_recv.try_recv().unwrap()[..5], b"MTAIL");
+        assert!(await_wiped(wipe_recv));
+
+        // (d) Overflow with a live writer: the drain keeps the child alive, so
+        // its post-release write completes and the real 44 is still the outcome.
+        let dir = tempfile::tempdir().unwrap();
+        let (script, ready, release, done) =
+            live_writer(dir.path(), "printf '0123456789ABCDEF' || exit 45");
+        let releaser = {
+            let ready = ready.clone();
+            let release = release.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    wait_until(&ready, Duration::from_secs(5)),
+                    "child never wrote"
+                );
+                std::fs::write(&release, b"").unwrap();
+            })
+        };
+        let (wipe_send, wipe_recv) = mpsc::channel();
+        let outcome = run_bounded_core(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+            Some(4),
+            move |stdout, cap| {
+                capture_from(
+                    stdout,
+                    cap,
+                    SecretBytes::try_with_limit,
+                    Some(WorkerTap {
+                        wipe: Some(wipe_send),
+                        ..WorkerTap::default()
+                    }),
+                )
+            },
+            peek_exit,
+        );
+        releaser.join().unwrap();
+        assert!(
+            matches!(outcome, Err(Failure::Exit(Some(44)))),
+            "the observed exit outranks the capture's oversize"
+        );
+        assert!(done.exists(), "the drain kept the child alive to finish");
+        assert!(await_wiped(wipe_recv));
+
+        // (b) Reserve fault early close: the reserve waits for the marker, then
+        // fails. The release happens only after the worker finished, so the pipe
+        // was closed while the child was live and its next write fails.
+        let dir = tempfile::tempdir().unwrap();
+        let (script, ready, release, done) = live_writer(dir.path(), "printf 'TAIL' || exit 45");
+        let (done_send, done_recv) = mpsc::channel();
+        let releaser = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    done_recv.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the worker must finish and signal before the child is released"
+                );
+                std::fs::write(&release, b"").unwrap();
+            })
+        };
+        let outcome = run_bounded_core(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(10),
+            Some(64),
+            move |stdout, cap| {
+                capture_from(
+                    stdout,
+                    cap,
+                    move |_limit| {
+                        if !wait_until(&ready, Duration::from_secs(5)) {
+                            return Err(std::io::Error::other("ready timeout"));
+                        }
+                        Err(std::io::Error::other("injected reserve fault"))
+                    },
+                    Some(WorkerTap {
+                        done: Some(done_send),
+                        ..WorkerTap::default()
+                    }),
+                )
+            },
+            peek_exit,
+        );
+        releaser.join().unwrap();
+        assert!(matches!(outcome, Err(Failure::Exit(Some(45)))));
+        assert!(!done.exists(), "the child's write was refused");
+
+        // (c) One-shot read fault after the real marker: the worker's marked
+        // owner wipes and its pipe closes before release, so the child sees 45.
+        // The fault fires exactly once and later reads reach the child, so a
+        // mutant that drains after a read error keeps the pipe open and is
+        // observable here.
+        let dir = tempfile::tempdir().unwrap();
+        let (script, _ready, release, done) = live_writer(dir.path(), "printf 'TAIL' || exit 45");
+        struct MarkerThenOneShotFault {
+            inner: std::process::ChildStdout,
+            reads: u8,
+        }
+        impl Read for MarkerThenOneShotFault {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.reads {
+                    0 => {
+                        self.reads = 1;
+                        let end = buf.len().min(1);
+                        self.inner.read(&mut buf[..end])
+                    }
+                    1 => {
+                        self.reads = 2;
+                        Err(std::io::Error::other("injected read fault"))
+                    }
+                    _ => self.inner.read(buf),
+                }
+            }
+        }
+        let (done_send, done_recv) = mpsc::channel();
+        let (snapshot_send, snapshot_recv) = mpsc::channel();
+        let (wipe_send, wipe_recv) = mpsc::channel();
+        let releaser = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    done_recv.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the worker must finish and signal before the child is released"
+                );
+                std::fs::write(&release, b"").unwrap();
+            })
+        };
+        let outcome = run_bounded_core(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(10),
+            Some(64),
+            move |stdout, cap| {
+                capture_from(
+                    MarkerThenOneShotFault {
+                        inner: stdout,
+                        reads: 0,
+                    },
+                    cap,
+                    SecretBytes::try_with_limit,
+                    Some(WorkerTap {
+                        wipe: Some(wipe_send),
+                        snapshot: Some(snapshot_send),
+                        done: Some(done_send),
+                    }),
+                )
+            },
+            peek_exit,
+        );
+        releaser.join().unwrap();
+        assert!(matches!(outcome, Err(Failure::Exit(Some(45)))));
+        assert_eq!(&snapshot_recv.try_recv().unwrap()[..1], b"M");
+        assert!(await_wiped(wipe_recv));
+        assert!(!done.exists(), "the child's write was refused");
+    }
+
+    /// A caller's bounded return is not the worker's lifetime: the worker is held
+    /// in a gate, the supervisor returns on an injected wait error, and only then
+    /// does the worker see EOF and wipe.
+    #[test]
+    fn detached_capture_finishes_after_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-writer");
+        write_executable_script(&script, "#!/bin/sh\nprintf 'P'\nexec /bin/sleep 30\n");
+
+        struct GatedReader {
+            inner: std::process::ChildStdout,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            gated: bool,
+        }
+        impl Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.gated {
+                    return self.inner.read(buf);
+                }
+                let read = self.inner.read(buf)?;
+                self.gated = true;
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                Ok(read)
+            }
+        }
+
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (injected_send, injected_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel::<()>();
+        let (done_send, done_recv) = mpsc::channel();
+        let (wipe_send, wipe_recv) = mpsc::channel();
+        let (snapshot_send, snapshot_recv) = mpsc::channel();
+
+        let outcome = run_bounded_core(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(30),
+            Some(64),
+            move |stdout, cap| {
+                capture_from(
+                    GatedReader {
+                        inner: stdout,
+                        entered: entered_send,
+                        release: release_recv,
+                        gated: false,
+                    },
+                    cap,
+                    SecretBytes::try_with_limit,
+                    Some(WorkerTap {
+                        wipe: Some(wipe_send),
+                        snapshot: Some(snapshot_send),
+                        done: Some(done_send),
+                    }),
+                )
+            },
+            move |_child: &mut Child| {
+                assert!(
+                    entered_recv.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the worker never entered the gate"
+                );
+                let _ = injected_send.send(Instant::now());
+                Err(std::io::Error::other("injected wait error"))
+            },
+        );
+        let elapsed = injected_recv
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait error was injected")
+            .elapsed();
+        assert!(matches!(outcome, Err(Failure::Exit(None))));
+        assert!(
+            elapsed < REAP_CEILING + STDERR_GRACE * 2 + Duration::from_secs(2),
+            "the caller must return boundedly, took {elapsed:?}"
+        );
+        assert!(
+            done_recv.try_recv().is_err(),
+            "the worker has not finished at caller return"
+        );
+        // The worker armed its owner before the first read, so its probe arrived;
+        // no wipe has fired yet.
+        let wipe = wipe_recv
+            .try_recv()
+            .expect("the worker armed its owner before the gate");
+        assert!(
+            wipe.try_recv().is_err(),
+            "the worker's owner is still live at caller return"
+        );
+
+        // Release after the caller returned: the group is already dead, so the
+        // real read sees EOF, the capture succeeds into a receiver nobody holds,
+        // and the undeliverable owner is dropped and wiped.
+        release_send.send(()).unwrap();
+        done_recv
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker finishes after return");
+        // The wipe is anchored to the bytes that were actually marked: the
+        // worker's own initialised storage, `P` then the reserved zeros up to
+        // the cap and its sentinel.
+        let mut marked = vec![0u8; 64 + 1];
+        marked[0] = b'P';
+        assert_eq!(
+            snapshot_recv
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the worker snapshots its marked owner"),
+            marked,
+            "the wiped owner is the one holding the marked bytes"
+        );
+        assert_eq!(wipe.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 }
