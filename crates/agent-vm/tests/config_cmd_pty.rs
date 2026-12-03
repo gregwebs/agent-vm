@@ -1376,6 +1376,142 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
     );
 }
 
+/// Every copy the run kept in its scratch root (`TMPDIR`), sorted so the rows can
+/// compare them without depending on creation order.
+fn kept_copies(h: &Harness) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(h._tmp.path()).unwrap() {
+        let entry = entry.unwrap();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("agent-vm-config-")
+        {
+            continue;
+        }
+        found.push(std::fs::read(entry.path().join("config.toml")).unwrap_or_default());
+    }
+    found.sort();
+    found
+}
+
+/// A retry after a **static refusal** re-reads the store even though this run
+/// published nothing: the base is the snapshot the run started from, so a peer
+/// that replaced the file is refused, and the draft is not published over it.
+/// The refused attempt's directory is what holds the operator's bytes.
+#[test]
+fn a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    // Invalid TOML, so the first attempt is a static refusal that writes nothing.
+    let draft = body_file(
+        &h,
+        "static-draft.toml",
+        b"[[sources]]\nname = \"home\"\npath = \"oops\n",
+    );
+    // A second editor would publish this, so a run that starts one is visible in
+    // the live bytes as well as in the counter.
+    let good = body_file(
+        &h,
+        "static-good.toml",
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let counter = h.fixtures.path().join("count-static");
+    let editor = script(
+        &h,
+        "static-draft-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {draft:?} \"$last\"; else cp {good:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            draft = draft,
+            good = good,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("nothing was written"), "{printed}");
+
+    // A peer replaces the file after the refusal and before the answer.
+    let peer =
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\n";
+    std::fs::remove_file(h.project_config()).unwrap();
+    write(&h.project_config(), peer);
+    let peer_identity = live_identity(&h);
+
+    pty.write_all(b"y\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{printed}{tail}");
+    assert!(
+        tail.contains("the config was replaced while you were editing"),
+        "the refusal names the replacement: {tail}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "no editor was started on a store this run did not start from: {tail}"
+    );
+    assert_eq!(
+        live_identity(&h),
+        peer_identity,
+        "the peer's bytes stay live"
+    );
+    assert_eq!(
+        kept_copies(&h),
+        vec![std::fs::read(&draft).unwrap()],
+        "the kept copy is the operator's rejected draft"
+    );
+}
+
+/// A retry seeds the next editor from the operator's rejected bytes, not from the
+/// file: a static refusal published nothing, so re-seeding from the file would
+/// hand back the version the operator already corrected.
+#[test]
+fn a_retry_edits_the_operators_rejected_draft() {
+    let h = Harness::new();
+    let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    write(&h.project_config(), seed);
+    let draft = body_file(
+        &h,
+        "draft-only.toml",
+        b"# the operator's own correction\n[[sources]]\nname = \"home\"\npath = \"oops\n",
+    );
+    let good = body_file(
+        &h,
+        "fixed.toml",
+        b"# the operator's own correction\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let seen = h.fixtures.path().join("seen-draft.toml");
+    let counter = h.fixtures.path().join("count-draft");
+    let editor = script(
+        &h,
+        "draft-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {draft:?} \"$last\"; else cp \"$last\" {seen:?}; cp {good:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            draft = draft,
+            good = good,
+            seen = seen,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("nothing was written"), "{printed}");
+    pty.write_all(b"y\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(0), "{printed}{tail}");
+    assert_eq!(
+        std::fs::read(&seen).expect("the second editor recorded its input"),
+        std::fs::read(&draft).unwrap(),
+        "the retry edited the operator's rejected bytes, not the file's"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        std::fs::read(&good).unwrap(),
+        "the second editor's bytes are what was published"
+    );
+}
+
 /// The headless advice must be followable: the row **executes** it — approve on a
 /// foreground terminal, then read the same project again — rather than asserting
 /// the sentence.

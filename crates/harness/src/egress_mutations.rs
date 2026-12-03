@@ -6080,8 +6080,9 @@ fn ledger() -> Vec<Row> {
         // control names, so the control has to fail by that assertion: publication
         // where it must refuse, an accepted unloadable catalog, a save after an
         // interrupt (at the spawn and between the guard and the spawn), a retry that
-        // ignores a replaced lock, a question read while this process lost the
-        // terminal's foreground, and a drain that follows the writer.
+        // ignores a replaced lock, a retry that re-reads the store and one that
+        // reseeds from the operator's draft, a question read while this process
+        // lost the terminal's foreground, and a drain that follows the writer.
         Row {
             // A static refusal publishes nothing. A mutant that skips the check
             // writes the invalid bytes, so the row's "the live file is unchanged"
@@ -6161,6 +6162,46 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"pty_driver"#,
                 r#"the_drop_returns_while_a_descendant_keeps_the_terminal_written"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A pre-save retry re-reads the store too. A mutant that keeps the
+            // snapshot it started from never notices that a peer replaced the file,
+            // so it starts a second editor and reports a stale save instead of
+            // naming the replacement and keeping the operator's draft.
+            name: r#"edit-retry-skips-the-store-recheck"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let attempt_base = if attempt == 0 {"#,
+            new: r#"        let attempt_base = if cas.is_none() {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The retry seeds the next editor from the bytes the operator wrote. A
+            // mutant that seeds from the file hands back the version they already
+            // corrected, which is the loss this verb exists to avoid.
+            name: r#"edit-retry-reseeds-from-the-file"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let seed = match draft.take() {
+            Some(draft) => draft,
+            None => match attempt_base.bytes() {
+                Some(bytes) => bytes.as_bytes().to_vec(),
+                None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+            },
+        };"#,
+            new: r#"        let seed = match attempt_base.bytes() {
+            Some(bytes) => bytes.as_bytes().to_vec(),
+            None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+        };"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_retry_edits_the_operators_rejected_draft"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

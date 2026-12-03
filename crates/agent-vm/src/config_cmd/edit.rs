@@ -111,40 +111,49 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     // replaces only `config.lock` keeps the revision and changes the coordination
     // epoch a retry would publish under.
     let mut cas: Option<ConfigSnapshot> = None;
+    // The operator's bytes from the previous attempt. A retry offers these to the
+    // next editor instead of the file's: a static refusal published nothing, and a
+    // refused save published none of them, so re-seeding from the file would throw
+    // away the correction this run exists to carry.
+    let mut draft: Option<Vec<u8>> = None;
+    let mut attempt = 0usize;
     let mut published_ever = false;
     let mut asked: Option<ProjectRevision> = None;
 
     loop {
-        // Which snapshot this attempt edits. A retry after a publication takes a
-        // fresh one and refuses any that does not describe the same store, lock and
-        // file: a peer rename with identical bytes is still a different file, and
-        // replacing only `config.lock` starts a different coordination epoch. Both
-        // would authorize publishing over a base this run never published in.
-        let attempt_base = match cas {
-            None => base.clone(),
-            Some(ref expected) => {
-                let fresh = store
-                    .snapshot()
-                    .context("re-reading this project's config store")?;
-                if !fresh.same_base(expected) {
-                    say(
-                        &mut err,
-                        format_args!(
-                            "config edit: {}: the config was replaced while you were editing, so \
-                             no editor was started on it",
-                            crate::one_line::quoted_path(&config_path)
-                        ),
-                    )?;
-                    return Ok(1);
-                }
-                fresh
+        // Which snapshot this attempt edits. Every attempt after the first re-reads
+        // the store and requires it to describe the same store, lock and file this
+        // run started from — or published, when it published: a peer rename with
+        // identical bytes is still a different file, and replacing only
+        // `config.lock` starts a different coordination epoch. Either would
+        // authorize an editor on, or a publication over, a base this run never held.
+        let attempt_base = if attempt == 0 {
+            base.clone()
+        } else {
+            let fresh = store
+                .snapshot()
+                .context("re-reading this project's config store")?;
+            if !fresh.same_base(cas.as_ref().unwrap_or(&base)) {
+                say(
+                    &mut err,
+                    format_args!(
+                        "config edit: {}: the config was replaced while you were editing, so no \
+                         editor was started on it",
+                        crate::one_line::quoted_path(&config_path)
+                    ),
+                )?;
+                return Ok(1);
             }
+            fresh
         };
 
         let mut scratch = Scratch::create(&root)?;
-        let seed = match attempt_base.bytes() {
-            Some(bytes) => bytes.as_bytes().to_vec(),
-            None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+        let seed = match draft.take() {
+            Some(draft) => draft,
+            None => match attempt_base.bytes() {
+                Some(bytes) => bytes.as_bytes().to_vec(),
+                None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+            },
         };
         let buffer = scratch.buffer_path();
         scratch.seed(&seed)?;
@@ -189,6 +198,8 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
                         // first attempt never cleared them, so nothing between the
                         // install and the first spawn can erase a delivery.
                         signals.reset_attempt();
+                        draft = Some(bytes);
+                        attempt += 1;
                         continue;
                     }
                 }

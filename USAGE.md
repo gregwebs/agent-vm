@@ -3417,9 +3417,11 @@ approve`.
 6. Any failure after the editor starts keeps the whole directory holding your
    bytes and prints its path; only a fully successful run (or an editor that never
    started) removes it. A static refusal, a saved-but-unloadable config and a
-   declined approval offer `Edit the project config again? [y/N]`, which starts a
-   new editor only on the snapshot it already has or on the revision it published
-   — never on a file a peer replaced.
+   declined approval offer `Edit the project config again? [y/N]`, which starts the
+   next editor on the bytes you last wrote — never on the file — and only when the
+   store still names the same file, `config.lock` and route this run started from
+   or published. A file or lock a peer replaced in the meantime is refused, and
+   your copy is kept.
 
 An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
 its handler — while the editor runs or in the moments before it starts — vetoes
