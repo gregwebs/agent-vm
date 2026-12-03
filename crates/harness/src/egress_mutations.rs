@@ -6510,7 +6510,7 @@ fn ledger() -> Vec<Row> {
             new: r#"            Self::Created | Self::Unchanged => "saved","#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
-                r#"edit_seeds_a_private_copy_and_publishes"#,
+                r#"edit_hands_the_editor_an_owner_only_copy"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

@@ -662,7 +662,9 @@ mod fixture_executable;
 /// The one editor fixture. It records exactly what it was handed and does only
 /// what its environment asks, so every row asserts the procedure rather than a
 /// message: the argv the binary spawned, the bytes the operator would have seen,
-/// the scratch directory's mode, and whether a store existed at that moment.
+/// and whether a store existed at that moment. It records no mode: `stat` spells
+/// one differently on each platform, and the copy's mode is a fact the row reads
+/// from the path the fixture was handed, while the fixture still holds it.
 const EDITOR_FIXTURE: &str = r#"#!/bin/sh
 out="$AGENT_VM_FIXTURE_OUT"
 for last; do : ; done
@@ -671,8 +673,6 @@ for last; do : ; done
   for arg; do printf 'arg=%s\n' "$arg"; done
 } > "$out.argv"
 cp "$last" "$out.seen" 2>/dev/null || true
-d=$(dirname "$last")
-{ stat -f %Lp "$d" 2>/dev/null || stat -c %a "$d"; } > "$out.dirmode" 2>/dev/null || true
 if [ -n "$AGENT_VM_PROBE" ]; then
   if [ -e "$AGENT_VM_PROBE" ]; then printf 'present\n' > "$out.probe"; else printf 'absent\n' > "$out.probe"; fi
 fi
@@ -735,12 +735,6 @@ impl Fixture {
         std::fs::read(self.out.with_extension("seen")).ok()
     }
 
-    fn dirmode(&self) -> Option<u32> {
-        std::fs::read_to_string(self.out.with_extension("dirmode"))
-            .ok()
-            .and_then(|text| u32::from_str_radix(text.trim(), 8).ok())
-    }
-
     fn probe(&self) -> Option<String> {
         std::fs::read_to_string(self.out.with_extension("probe")).ok()
     }
@@ -749,9 +743,8 @@ impl Fixture {
         self.out.with_extension(extension)
     }
 
-    /// Run one `config edit` with this fixture as `$EDITOR` and the given
-    /// environment additions.
-    fn edit(&self, h: &Harness, env: &[(&str, &str)]) -> Output {
+    /// The command one `config edit` run needs, with this fixture as `$EDITOR`.
+    fn command(&self, h: &Harness, env: &[(&str, &str)]) -> Command {
         let mut cmd = h.base_command();
         cmd.args(["config", "edit"]);
         cmd.env("EDITOR", &self.program);
@@ -762,7 +755,90 @@ impl Fixture {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        run_with_timeout(cmd, Duration::from_secs(60))
+        cmd
+    }
+
+    /// Run one `config edit` with this fixture as `$EDITOR` and the given
+    /// environment additions.
+    fn edit(&self, h: &Harness, env: &[(&str, &str)]) -> Output {
+        run_with_timeout(self.command(h, env), Duration::from_secs(60))
+    }
+
+    /// Run one `config edit` and read the copy the editor was handed — the
+    /// directory it lives in and the buffer itself — while that editor still holds
+    /// it.
+    ///
+    /// The editor pauses on `AGENT_VM_WAIT_FOR` with the buffer's path as its
+    /// argument, so both modes are read at the hand-off and from the path the editor
+    /// really got. A successful run deletes the directory before it returns, so a
+    /// mode read afterwards — or a mode reported by the editor as a receipt — can
+    /// describe a copy that no longer exists, or spell it in a form only one
+    /// platform's `stat` produces.
+    fn edit_reading_the_handed_copy(
+        &self,
+        h: &Harness,
+        env: &[(&str, &str)],
+    ) -> (Output, HandedCopy) {
+        let mut held = HeldCopy(Some(self.out.with_extension("release")));
+        let mut cmd = self.command(h, env);
+        cmd.env("AGENT_VM_WAIT_FOR", held.path());
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn `agent-vm config edit`");
+        let started = self.receipt("started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the editor never started, so no copy was handed over"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let argv = self.argv();
+        assert_eq!(argv.len(), 1, "the buffer is appended once: {argv:?}");
+        let buffer = PathBuf::from(&argv[0]);
+        let copy = HandedCopy {
+            directory_mode: mode_of(buffer.parent().expect("the buffer lives in a directory")),
+            buffer_mode: mode_of(&buffer),
+            buffer,
+        };
+        held.release();
+        (child.wait_with_output().expect("the run finished"), copy)
+    }
+}
+
+/// The copy `config edit` handed its editor, as read while the editor held it.
+struct HandedCopy {
+    /// The buffer's path: the editor's only argument.
+    buffer: PathBuf,
+    directory_mode: u32,
+    buffer_mode: u32,
+}
+
+/// Releases the editor a row paused on `AGENT_VM_WAIT_FOR`. Dropped even when the
+/// observation panics, so a row that cannot read the copy ends with a run that
+/// exits rather than one still waiting for a file nobody will write.
+struct HeldCopy(Option<PathBuf>);
+
+impl HeldCopy {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("the release path is written once")
+    }
+
+    fn release(&mut self) {
+        if let Some(path) = self.0.take() {
+            std::fs::write(path, b"go").expect("release the paused editor");
+        }
+    }
+}
+
+impl Drop for HeldCopy {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::write(path, b"go");
+        }
     }
 }
 
@@ -823,25 +899,27 @@ fn identity_of(path: &Path) -> (u64, u64) {
 const SEED_LITERAL: &str = "[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
 
 #[test]
-fn edit_seeds_a_private_copy_and_publishes_exactly_what_the_editor_wrote() {
+fn edit_hands_the_editor_an_owner_only_copy_and_publishes_what_it_wrote() {
     let h = Harness::new();
     let fixture = Fixture::new(&h, "seed").body(SEED_LITERAL.as_bytes());
-    let out = fixture.edit(&h, &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())]);
+    let (out, copy) = fixture
+        .edit_reading_the_handed_copy(&h, &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     // Absent and saved back from the seed: the report names that case `created`,
     // because this run published nothing of the operator's own.
     assert!(stderr_of(&out).contains("created "), "{}", stderr_of(&out));
 
     // The editor was handed exactly one argument: the buffer, inside a fresh
-    // directory whose mode is owner-only.
-    let argv = fixture.argv();
-    assert_eq!(argv.len(), 1, "the buffer is appended once: {argv:?}");
-    let buffer = PathBuf::from(&argv[0]);
-    assert_eq!(buffer.file_name().unwrap(), "config.toml");
+    // directory. Both modes are read where the editor held them, because a
+    // successful run deletes the copy before it returns.
+    assert_eq!(copy.buffer.file_name().unwrap(), "config.toml");
     assert_eq!(
-        fixture.dirmode(),
-        Some(0o700),
-        "the scratch directory is 0700"
+        copy.directory_mode, 0o700,
+        "the scratch directory handed to the editor is 0700"
+    );
+    assert_eq!(
+        copy.buffer_mode, 0o600,
+        "the buffer handed to the editor is 0600"
     );
     // The seed, and nothing else, is what the operator would have seen.
     assert_eq!(fixture.seen().as_deref(), Some(SEED_LITERAL.as_bytes()));
@@ -1467,27 +1545,28 @@ fn a_scratch_root_under_a_parent_owned_by_another_user_is_refused() {
 /// system sticky directory, whose parent `/` is root-owned with no group or other
 /// write, so a run with `TMPDIR` unset still edits.
 #[test]
-fn a_scratch_root_in_the_system_sticky_directory_is_accepted() {
+fn a_scratch_root_in_the_system_sticky_directory_hands_an_owner_only_copy() {
     let h = Harness::new();
     h.write_project(SEED_LITERAL.as_bytes());
     let body = b"image = \"example.com/sticky:1\"\n";
     let fixture = Fixture::new(&h, "sticky-root").body(body);
-    let out = fixture.edit(&h, &[("TMPDIR", "/tmp")]);
+    let (out, copy) = fixture.edit_reading_the_handed_copy(&h, &[("TMPDIR", "/tmp")]);
     let stderr = stderr_of(&out);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
-    let argv = fixture.argv();
-    assert_eq!(argv.len(), 1, "one buffer argument: {argv:?}");
-    let buffer = PathBuf::from(&argv[0]);
     assert_eq!(
-        buffer.parent().unwrap().parent().unwrap(),
+        copy.buffer.parent().unwrap().parent().unwrap(),
         Path::new("/tmp").canonicalize().unwrap(),
         "the copy lives directly in the system sticky directory"
     );
-    assert_eq!(fixture.dirmode(), Some(0o700), "the copy is owner-only");
+    assert_eq!(
+        copy.directory_mode, 0o700,
+        "the copy handed to the editor is owner-only"
+    );
+    assert_eq!(copy.buffer_mode, 0o600, "the buffer is owner-only");
     // The edit proceeded, and the directory it ran in was deleted on success.
     assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
     assert!(
-        !buffer.parent().unwrap().exists(),
+        !copy.buffer.parent().unwrap().exists(),
         "a fully successful run deletes the edited copy"
     );
 }
@@ -1496,7 +1575,7 @@ fn a_scratch_root_in_the_system_sticky_directory_is_accepted() {
 /// link resolves to, so a name below a link to an admitted directory is admitted —
 /// the same resolution the store exclusion uses, one answer for both.
 #[test]
-fn a_symlinked_parent_is_judged_as_the_directory_it_resolves_to() {
+fn a_symlinked_parent_is_judged_as_resolved_and_hands_an_owner_only_copy() {
     let h = Harness::new();
     h.write_project(SEED_LITERAL.as_bytes());
     let private = h.fixtures.path().join("private-parent");
@@ -1509,18 +1588,20 @@ fn a_symlinked_parent_is_judged_as_the_directory_it_resolves_to() {
     make_private(&root);
     let body = b"image = \"example.com/linked:1\"\n";
     let fixture = Fixture::new(&h, "linked-parent").body(body);
-    let out = fixture.edit(&h, &[("TMPDIR", root.to_str().unwrap())]);
+    let (out, copy) =
+        fixture.edit_reading_the_handed_copy(&h, &[("TMPDIR", root.to_str().unwrap())]);
     let stderr = stderr_of(&out);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
-    let argv = fixture.argv();
-    assert_eq!(argv.len(), 1, "one buffer argument: {argv:?}");
-    let buffer = PathBuf::from(&argv[0]);
     assert_eq!(
-        buffer.parent().unwrap().parent().unwrap(),
+        copy.buffer.parent().unwrap().parent().unwrap(),
         root.canonicalize().unwrap(),
         "the copy lives in the directory the link leads to"
     );
-    assert_eq!(fixture.dirmode(), Some(0o700));
+    assert_eq!(
+        copy.directory_mode, 0o700,
+        "the directory handed to the editor is owner-only"
+    );
+    assert_eq!(copy.buffer_mode, 0o600, "the buffer is owner-only");
     assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
 }
 
