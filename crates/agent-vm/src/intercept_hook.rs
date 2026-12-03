@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 
-use crate::secrets;
+use crate::{host_credential, secret_bytes::SecretBytes, secrets};
 
 mod http;
 mod oauth_refresh;
@@ -145,7 +145,7 @@ async fn forward_github_api(
     let method = request.method();
     let raw_target = request.target();
     let headers = request.headers();
-    let body = request.body().to_vec();
+    let body = request.body();
     let target =
         parse_github_target(raw_target).context("validating intercepted github request target")?;
     let path = target.origin_form;
@@ -172,7 +172,7 @@ async fn forward_github_api(
         //    a parse failure of a different grammar.
         let content_type_is_json = is_single_json_content_type(headers);
         if method.eq_ignore_ascii_case("POST") && query_string.is_empty() && content_type_is_json {
-            match crate::github_graphql::graphql_access(&body, allowed_repos) {
+            match crate::github_graphql::graphql_access(body, allowed_repos) {
                 crate::github_graphql::GraphqlAccess::Authenticated => GithubAccess::Authenticated,
                 // Deny, not Anonymous. GitHub's GraphQL endpoint has no
                 // anonymous tier: a stripped-Authorization query comes
@@ -193,70 +193,15 @@ async fn forward_github_api(
     if let GithubAccess::Deny(reason) = &access {
         return http::Response::error(403, reason);
     }
-    let real_token = read_gh_token(state_dir).context("reading <state>.secrets/gh")?;
-
     let url = format!("https://{}{}", secrets::GITHUB_API_HOST, path);
+    let client = upstream_client()?;
+    // Everything that can fail about the request itself happens here, before
+    // the one network step: no token read, substitution, header conversion or
+    // sizing error can reach `execute`.
+    let req = build_upstream_request(&client, &request, &url, state_dir)?;
 
-    let client = reqwest::Client::builder()
-        // Bounded upstream timeout so a hung api.github.com call
-        // doesn't freeze the in-VM agent indefinitely (review #7).
-        .timeout(std::time::Duration::from_secs(60))
-        // Reflect 3xx back to the guest verbatim rather than
-        // following — protects against unexpected redirect targets
-        // and lets the agent decide (review #7).
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building reqwest client")?;
-    let method_obj =
-        reqwest::Method::from_bytes(method.as_bytes()).context("invalid HTTP method")?;
-    let mut req = client.request(method_obj, &url);
-    let mut had_authorization = false;
-    for (name, value) in headers {
-        // Strip hop-by-hop + protocol-level headers; reqwest will
-        // re-emit appropriate ones. `Host` is required to point at
-        // api.github.com (overrides whatever the guest sent).
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "content-length"
-                | "connection"
-                | "transfer-encoding"
-                | "te"
-                | "keep-alive"
-                | "proxy-authorization"
-                | "proxy-authenticate"
-                | "trailer"
-                | "upgrade"
-        ) {
-            continue;
-        }
-        if lower == "authorization" {
-            had_authorization = true;
-            // Substitute the placeholder → real token. Two forms:
-            //   - `token <PLACEHOLDER>` / `Bearer <PLACEHOLDER>` —
-            //     literal substring, handled by `replace`.
-            //   - `Basic base64(x-access-token:<PLACEHOLDER>)` —
-            //     the placeholder is base64-encoded, so a literal
-            //     replace finds nothing. Decode, substitute, re-
-            //     encode.
-            let v = substitute_authorization_header(value, &real_token);
-            req = req.header("Authorization", v);
-            continue;
-        }
-        req = req.header(name, value);
-    }
-    if !had_authorization {
-        // An authenticated route with no guest Authorization still gets
-        // the bearer rather than a misleading anonymous upstream 401.
-        req = req.header("Authorization", format!("Bearer {real_token}"));
-    }
-    if !body.is_empty() {
-        req = req.body(body);
-    }
-
-    let resp = req
-        .send()
+    let resp = client
+        .execute(req)
         .await
         .context("upstream send to api.github.com")?;
 
@@ -300,6 +245,85 @@ async fn forward_github_api(
         &headers,
         &body_bytes,
     )
+}
+
+/// The upstream client, with the bounded timeout and no redirect following.
+fn upstream_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        // Bounded upstream timeout so a hung api.github.com call
+        // doesn't freeze the in-VM agent indefinitely (review #7).
+        .timeout(std::time::Duration::from_secs(60))
+        // Reflect 3xx back to the guest verbatim rather than
+        // following — protects against unexpected redirect targets
+        // and lets the agent decide (review #7).
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building reqwest client")
+}
+
+/// Assemble the upstream request: everything that happens before the network.
+///
+/// Reading the `gh` token, substituting it into the guest's Authorization, and
+/// marking and sizing the header all live on this side of the boundary, so a
+/// failure returns `Err` with no request to send. [`forward_github_api`] has one
+/// step after it — `Client::execute` — and no fallible assembly before it.
+fn build_upstream_request(
+    client: &reqwest::Client,
+    request: &http::Request,
+    url: &str,
+    state_dir: &Path,
+) -> Result<reqwest::Request> {
+    let token = read_gh_token(state_dir).context("reading <state>.secrets/gh")?;
+    let real_token = token.trimmed()?;
+    let method_obj =
+        reqwest::Method::from_bytes(request.method().as_bytes()).context("invalid HTTP method")?;
+    let mut req = client.request(method_obj, url);
+    let mut had_authorization = false;
+    for (name, value) in request.headers() {
+        // Strip hop-by-hop + protocol-level headers; reqwest will
+        // re-emit appropriate ones. `Host` is required to point at
+        // api.github.com (overrides whatever the guest sent).
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "te"
+                | "keep-alive"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "trailer"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        if lower == "authorization" {
+            had_authorization = true;
+            // Substitute the placeholder → real token. Two forms:
+            //   - `token <PLACEHOLDER>` / `Bearer <PLACEHOLDER>` —
+            //     literal substring, handled by `replace`.
+            //   - `Basic base64(x-access-token:<PLACEHOLDER>)` —
+            //     the placeholder is base64-encoded, so a literal
+            //     replace finds nothing. Decode, substitute, re-
+            //     encode.
+            let v = substitute_authorization_header(value, real_token)?;
+            req = req.header("Authorization", sensitive_header(&v)?);
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    if !had_authorization {
+        // An authenticated route with no guest Authorization still gets
+        // the bearer rather than a misleading anonymous upstream 401.
+        let bearer = bearer_value(real_token)?;
+        req = req.header("Authorization", sensitive_header(&bearer)?);
+    }
+    if !request.body().is_empty() {
+        req = req.body(request.body().to_vec());
+    }
+    req.build().context("building upstream request")
 }
 
 fn is_single_json_content_type(headers: &[(String, String)]) -> bool {
@@ -672,10 +696,30 @@ fn strip_authorization_from_request(request: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_gh_token(state_dir: &Path) -> Result<String> {
-    let p = secrets::gh_token_path(state_dir);
-    let s = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-    Ok(s.trim().to_string())
+/// The hook's GitHub token, owned by a wiping buffer until the request is built.
+///
+/// The file is read through the same bounded descriptor reader as the host
+/// credentials, so a FIFO, a directory, a symlink to something oversized or an
+/// unreadable file is the existing fixed 502 rather than a blocked or unbounded
+/// hook. `trimmed` borrows; it does not stage a second copy of the token.
+struct GhToken(SecretBytes);
+
+impl GhToken {
+    fn trimmed(&self) -> Result<&str> {
+        Ok(std::str::from_utf8(self.0.as_bytes())
+            .context("gh token is not UTF-8")?
+            .trim())
+    }
+}
+
+fn read_gh_token(state_dir: &Path) -> Result<GhToken> {
+    let token = GhToken(host_credential::read_secret_file(&secrets::gh_token_path(
+        state_dir,
+    ))?);
+    // Keep invalid UTF-8 a read failure, as it was when `read_to_string` did the
+    // decoding, rather than an empty header value later.
+    token.trimmed()?;
+    Ok(token)
 }
 
 /// Substitute `GH_TOKEN_PLACEHOLDER` in an Authorization header value
@@ -689,7 +733,29 @@ fn read_gh_token(state_dir: &Path) -> Result<String> {
 /// Falls back to the literal-replace result for any value that isn't
 /// recognisable as Basic auth, so non-GitHub callers' headers are
 /// touched as little as possible.
-fn substitute_authorization_header(value: &str, real_token: &str) -> String {
+fn substitute_authorization_header(value: &str, real_token: &str) -> Result<SecretBytes> {
+    substitute_with_basic_size(
+        value,
+        real_token,
+        basic_len,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// The one substitution body, with the Basic output's size check injectable.
+///
+/// A recognized Basic value takes the three guarded steps in place — decode, UTF-8
+/// check, substituted owner — and hands that owner to [`encode_basic`]; every
+/// other value, and every failed Basic precondition, takes the historical literal
+/// replacement. `size` is the Basic encoder's size function so a test can inject
+/// a sizing failure at the real call site instead of around it.
+fn substitute_with_basic_size(
+    value: &str,
+    real_token: &str,
+    size: impl FnOnce(usize) -> Result<usize>,
+    #[cfg(test)] mut observe: Option<&mut dyn FnMut(&mut SecretBytes)>,
+) -> Result<SecretBytes> {
     if let Some(b64) = value
         .strip_prefix("Basic ")
         .or_else(|| value.strip_prefix("basic "))
@@ -699,12 +765,116 @@ fn substitute_authorization_header(value: &str, real_token: &str) -> String {
             && let Ok(s) = std::str::from_utf8(&decoded)
             && s.contains(secrets::GH_TOKEN_PLACEHOLDER)
         {
-            let sub = s.replace(secrets::GH_TOKEN_PLACEHOLDER, real_token);
-            let re = base64::engine::general_purpose::STANDARD.encode(sub.as_bytes());
-            return format!("Basic {re}");
+            let sub = replace_placeholder(s, real_token)?;
+            // Immediately after the guarded substitution and before the size
+            // check or encoder can consume it: a test observes this exact owner.
+            #[cfg(test)]
+            let mut sub = sub;
+            #[cfg(test)]
+            if let Some(observe) = observe.take() {
+                observe(&mut sub);
+            }
+            return encode_basic(sub, size);
         }
     }
-    value.replace(secrets::GH_TOKEN_PLACEHOLDER, real_token)
+    replace_placeholder(value, real_token)
+}
+
+/// A size that is representable and within `isize::MAX`, or the fixed 502.
+///
+/// The bound is the allocator's own: a length past it cannot be reserved, so it
+/// is refused here rather than trusted to `try_reserve_exact` later.
+fn header_len(len: Option<usize>) -> Result<usize> {
+    len.filter(|len| *len <= isize::MAX as usize)
+        .context("Authorization value too large")
+}
+
+/// The exact length [`replace_placeholder`] will write, as a value rather than an
+/// estimate from the allocator's spare capacity.
+fn replacement_len(hay: usize, matches: usize, needle: usize, token: usize) -> Result<usize> {
+    header_len(
+        matches
+            .checked_mul(needle)
+            .and_then(|removed| hay.checked_sub(removed))
+            .and_then(|rest| rest.checked_add(matches.checked_mul(token)?)),
+    )
+}
+
+/// Replace every placeholder with the token, writing into fixed storage.
+///
+/// Byte-identical to `str::replace` for the fixed nonempty needle (the tests are
+/// differential against it), but the destination is reserved from the checked
+/// length and there is no intermediate `String`.
+fn replace_placeholder(hay: &str, token: &str) -> Result<SecretBytes> {
+    let needle = secrets::GH_TOKEN_PLACEHOLDER;
+    let len = replacement_len(
+        hay.len(),
+        hay.matches(needle).count(),
+        needle.len(),
+        token.len(),
+    )?;
+    SecretBytes::try_build_exact(len, |mut dst| {
+        for (index, piece) in hay.split(needle).enumerate() {
+            if index != 0 {
+                dst.write_all(token.as_bytes())?;
+            }
+            dst.write_all(piece.as_bytes())?;
+        }
+        anyhow::ensure!(dst.is_empty(), "Authorization size mismatch");
+        Ok(())
+    })
+}
+
+/// `Basic ` plus the padded standard encoding of `decoded` bytes.
+fn basic_len(decoded: usize) -> Result<usize> {
+    header_len(base64::encoded_len(decoded, true).and_then(|n| b"Basic ".len().checked_add(n)))
+}
+
+/// Encode a substituted Basic payload into fixed `Basic …` bytes.
+///
+/// `encode_slice` writes into the destination, so no intermediate `String`
+/// carries the token; `size` is prevalidated by `encode_slice`'s own
+/// `encoded_len` with the same padded engine, so its internal size check cannot
+/// fail after ours passed.
+fn encode_basic(
+    sub: SecretBytes,
+    size: impl FnOnce(usize) -> Result<usize>,
+) -> Result<SecretBytes> {
+    let len = size(sub.as_bytes().len())?;
+    SecretBytes::try_build_exact(len, |dst| {
+        anyhow::ensure!(
+            dst.len() >= b"Basic ".len(),
+            "Authorization value too small for its prefix"
+        );
+        let (prefix, tail) = dst.split_at_mut(b"Basic ".len());
+        prefix.copy_from_slice(b"Basic ");
+        use base64::Engine as _;
+        let written =
+            base64::engine::general_purpose::STANDARD.encode_slice(sub.as_bytes(), tail)?;
+        anyhow::ensure!(written == tail.len(), "Authorization size mismatch");
+        Ok(())
+    })
+}
+
+/// `Bearer <token>` as fixed, owned bytes.
+fn bearer_value(token: &str) -> Result<SecretBytes> {
+    let len = header_len(b"Bearer ".len().checked_add(token.len()))?;
+    SecretBytes::try_build_exact(len, |dst| {
+        let (prefix, tail) = dst.split_at_mut(b"Bearer ".len());
+        prefix.copy_from_slice(b"Bearer ");
+        tail.copy_from_slice(token.as_bytes());
+        Ok(())
+    })
+}
+
+/// A header value marked sensitive, so `Debug` redacts it and HTTP/2 avoids
+/// indexing it. Storage inside `HeaderValue` and below it is a dependency
+/// residual; this only prevents the value from being *printed*.
+fn sensitive_header(value: &SecretBytes) -> Result<reqwest::header::HeaderValue> {
+    let mut header = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+        .context("Authorization header value")?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn write_response(bytes: &[u8]) -> Result<()> {
@@ -753,6 +923,8 @@ fn write_response_to(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::secret_bytes::assert_wipes_on_drop;
 
     fn al(slugs: &[&str]) -> Vec<String> {
         slugs.iter().map(|s| s.to_string()).collect()
@@ -1083,8 +1255,9 @@ mod tests {
         let out = substitute_authorization_header(
             &format!("Bearer {}", secrets::GH_TOKEN_PLACEHOLDER),
             "real_token_xyz",
-        );
-        assert_eq!(out, "Bearer real_token_xyz");
+        )
+        .unwrap();
+        assert_eq!(out.as_bytes(), b"Bearer real_token_xyz");
     }
 
     #[test]
@@ -1092,8 +1265,9 @@ mod tests {
         let out = substitute_authorization_header(
             &format!("token {}", secrets::GH_TOKEN_PLACEHOLDER),
             "real_token_xyz",
-        );
-        assert_eq!(out, "token real_token_xyz");
+        )
+        .unwrap();
+        assert_eq!(out.as_bytes(), b"token real_token_xyz");
     }
 
     #[test]
@@ -1104,7 +1278,8 @@ mod tests {
             base64::engine::general_purpose::STANDARD
                 .encode(format!("x-access-token:{}", secrets::GH_TOKEN_PLACEHOLDER).as_bytes())
         );
-        let out = substitute_authorization_header(&basic_value, "real_xyz");
+        let out = substitute_authorization_header(&basic_value, "real_xyz").unwrap();
+        let out = std::str::from_utf8(out.as_bytes()).unwrap();
         // Round-trip: decode the result and check it contains the real token.
         let stripped = out.strip_prefix("Basic ").expect("Basic prefix preserved");
         let decoded = base64::engine::general_purpose::STANDARD
@@ -1127,8 +1302,48 @@ mod tests {
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(b"alice:hunter2")
         );
-        let out = substitute_authorization_header(&untouched_basic, "real_xyz");
-        assert_eq!(out, untouched_basic);
+        let out = substitute_authorization_header(&untouched_basic, "real_xyz").unwrap();
+        assert_eq!(out.as_bytes(), untouched_basic.as_bytes());
+    }
+
+    #[test]
+    fn auth_substitute_lowercase_basic_decodes_encodes() {
+        use base64::Engine as _;
+        let basic_value = format!(
+            "basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", secrets::GH_TOKEN_PLACEHOLDER).as_bytes())
+        );
+        let out = substitute_authorization_header(&basic_value, "real_xyz").unwrap();
+        // The recognized branch re-encodes with the canonical `Basic ` prefix,
+        // exactly as the `format!("Basic {re}")` it replaces did.
+        let out = std::str::from_utf8(out.as_bytes()).unwrap();
+        let stripped = out.strip_prefix("Basic ").expect("canonical prefix");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(stripped.as_bytes())
+            .expect("valid base64");
+        assert_eq!(
+            std::str::from_utf8(&decoded).unwrap(),
+            "x-access-token:real_xyz"
+        );
+    }
+
+    #[test]
+    fn auth_substitute_invalid_basic_falls_back_to_literal() {
+        // A `Basic` prefix with a payload that is not base64, or whose bytes are
+        // not UTF-8, is not the recognized form: the literal replacement is the
+        // historical answer, and it must stay one.
+        for value in ["Basic !!!not-base64!!!", "Basic /w=="] {
+            let with_placeholder = format!("{value} {}", secrets::GH_TOKEN_PLACEHOLDER);
+            let out = substitute_authorization_header(&with_placeholder, "real").unwrap();
+            assert_eq!(
+                out.as_bytes(),
+                with_placeholder
+                    .replace(secrets::GH_TOKEN_PLACEHOLDER, "real")
+                    .as_bytes(),
+                "{value}"
+            );
+        }
     }
 
     // ── set_connection_close ──────────────────────────────────────
@@ -1724,6 +1939,392 @@ mod tests {
                 !is_single_json_content_type(&invalid),
                 "expected invalid json content-type: {invalid:?}"
             );
+        }
+    }
+    // ── #809: the gh token owner and checked Authorization assembly ──
+
+    /// A state directory whose sibling `*.secrets` directory can hold `gh`.
+    fn state_dir_with_gh(dir: &Path, content: Option<&[u8]>) -> std::path::PathBuf {
+        let state_dir = dir.join("project");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        if let Some(content) = content {
+            let secrets = dir.join("project.secrets");
+            std::fs::create_dir_all(&secrets).unwrap();
+            std::fs::write(secrets.join("gh"), content).unwrap();
+        }
+        state_dir
+    }
+
+    #[test]
+    fn read_gh_token_wipes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // ASCII with margins: the owner keeps the untrimmed bytes, the borrow
+        // trims without a second allocation.
+        let state_dir = state_dir_with_gh(dir.path(), Some(b"  GH-TOKEN-809\n"));
+        let mut token = read_gh_token(&state_dir).unwrap();
+        assert_eq!(token.trimmed().unwrap(), "GH-TOKEN-809");
+        assert_eq!(token.0.as_bytes(), b"  GH-TOKEN-809\n");
+        assert_wipes_on_drop(&token.0);
+        let wipe = token.0.watch_wipe();
+        drop(token);
+        assert_eq!(wipe.try_recv(), Ok(true));
+
+        // Unicode `trim` margins.
+        let state_dir = state_dir_with_gh(dir.path(), Some("\u{2003}GH-TOKEN\u{2003}".as_bytes()));
+        assert_eq!(
+            read_gh_token(&state_dir).unwrap().trimmed().unwrap(),
+            "GH-TOKEN"
+        );
+
+        // Empty stays empty; a missing file, invalid UTF-8 and a directory are
+        // all read failures (the caller's fixed 502), as before.
+        let state_dir = state_dir_with_gh(dir.path(), Some(b" \n"));
+        assert_eq!(read_gh_token(&state_dir).unwrap().trimmed().unwrap(), "");
+        let missing = dir.path().join("missing");
+        std::fs::create_dir(&missing).unwrap();
+        assert!(read_gh_token(&missing).is_err());
+        let state_dir = state_dir_with_gh(dir.path(), Some(b"\xff\xfe"));
+        assert!(read_gh_token(&state_dir).is_err());
+        let state_dir = dir.path().join("dir-gh");
+        std::fs::create_dir_all(dir.path().join("dir-gh.secrets")).unwrap();
+        std::fs::create_dir(dir.path().join("dir-gh.secrets/gh")).unwrap();
+        assert!(read_gh_token(&state_dir).is_err());
+
+        // The cap is a unit read: exactly the cap is a token, one byte past it is
+        // not.
+        let cap = crate::host_paths::MAX_HOST_CREDENTIAL_FILE_BYTES as usize;
+        let state_dir = state_dir_with_gh(dir.path(), Some(&vec![b'g'; cap]));
+        let token = read_gh_token(&state_dir).unwrap();
+        assert_eq!(token.trimmed().unwrap().len(), cap);
+        let state_dir = state_dir_with_gh(dir.path(), Some(&vec![b'g'; cap + 1]));
+        assert!(read_gh_token(&state_dir).is_err());
+    }
+
+    fn header_bytes(value: reqwest::header::HeaderValue) -> Vec<u8> {
+        value.as_bytes().to_vec()
+    }
+
+    /// Exact built header values, sensitivity, and a wipe for every staging
+    /// owner: literal, bearer fallback, and the full Basic path with its
+    /// internal decoded owner.
+    #[test]
+    fn authorization_values_wipe_on_drop() {
+        let token = "GH-TOKEN-809";
+
+        // Literal replacement inside a recognizable scheme.
+        let mut literal = substitute_authorization_header(
+            &format!("token {}", secrets::GH_TOKEN_PLACEHOLDER),
+            token,
+        )
+        .unwrap();
+        assert_eq!(literal.as_bytes(), b"token GH-TOKEN-809");
+        assert_wipes_on_drop(&literal);
+        let wipe = literal.watch_wipe();
+        let header = sensitive_header(&literal).unwrap();
+        assert_eq!(header_bytes(header.clone()), b"token GH-TOKEN-809");
+        assert!(header.is_sensitive());
+        assert!(!format!("{header:?}").contains("GH-TOKEN-809"));
+        drop(literal);
+        assert_eq!(wipe.try_recv(), Ok(true));
+
+        // No placeholder: the whole value is copied into the guard unchanged.
+        let mut untouched =
+            substitute_authorization_header("Bearer guest-supplied", token).unwrap();
+        assert_eq!(untouched.as_bytes(), b"Bearer guest-supplied");
+        let wipe = untouched.watch_wipe();
+        drop(untouched);
+        assert_eq!(wipe.try_recv(), Ok(true));
+
+        // Bearer fallback.
+        let mut bearer = bearer_value(token).unwrap();
+        assert_eq!(bearer.as_bytes(), b"Bearer GH-TOKEN-809");
+        assert_wipes_on_drop(&bearer);
+        let wipe = bearer.watch_wipe();
+        drop(bearer);
+        assert_eq!(wipe.try_recv(), Ok(true));
+
+        // The full Basic path, observed on the actual decoded owner before the
+        // encoder consumes it.
+        use base64::Engine as _;
+        let basic_value = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", secrets::GH_TOKEN_PLACEHOLDER).as_bytes())
+        );
+        let mut decoded_wipe = None;
+        let mut decoded_bytes = None;
+        let mut observer = |owner: &mut SecretBytes| {
+            decoded_bytes = Some(owner.as_bytes().to_vec());
+            decoded_wipe = Some(owner.watch_wipe());
+        };
+        let mut built =
+            substitute_with_basic_size(&basic_value, token, basic_len, Some(&mut observer))
+                .unwrap();
+        assert_eq!(
+            decoded_bytes.as_deref(),
+            Some(b"x-access-token:GH-TOKEN-809".as_slice()),
+            "the decoded substituted bytes, before encoding"
+        );
+        assert_wipes_on_drop(&built);
+        let wipe = built.watch_wipe();
+        // The expected value is computed here from the literal credentials,
+        // not read back from the owner under test.
+        let encoded = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(b"x-access-token:GH-TOKEN-809")
+        );
+        let header = sensitive_header(&built).unwrap();
+        assert_eq!(header.as_bytes(), encoded.as_bytes());
+        assert!(header.is_sensitive());
+        drop(built);
+        assert_eq!(wipe.try_recv(), Ok(true));
+        assert_eq!(
+            decoded_wipe.unwrap().try_recv(),
+            Ok(true),
+            "the decoded owner wiped before the encoder's output"
+        );
+    }
+
+    /// A sizing failure in the recognized Basic branch propagates, with no
+    /// literal fallback — and the decoded owner it had already built is wiped.
+    #[test]
+    fn a_basic_sizing_error_propagates_and_wipes_the_decoded_owner() {
+        use base64::Engine as _;
+        let basic_value = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", secrets::GH_TOKEN_PLACEHOLDER).as_bytes())
+        );
+        let mut observed = None;
+        let mut wipe = None;
+        let error = substitute_with_basic_size(
+            &basic_value,
+            "TOKEN",
+            |_| crate::intercept_hook::header_len(Some(usize::MAX)),
+            Some(&mut |owner: &mut SecretBytes| {
+                observed = Some(owner.as_bytes().to_vec());
+                wipe = Some(owner.watch_wipe());
+            }),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("a sizing failure is an error, never a literal"));
+        assert_eq!(error.to_string(), "Authorization value too large");
+        assert_eq!(
+            observed.as_deref(),
+            Some(b"x-access-token:TOKEN".as_slice())
+        );
+        assert_eq!(wipe.unwrap().try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn header_sizes_are_checked_without_allocating() {
+        // Fixed-size staging refuses an unrepresentable length.
+        assert_eq!(
+            header_len(Some(usize::MAX)).unwrap_err().to_string(),
+            "Authorization value too large"
+        );
+        assert!(header_len(Some(isize::MAX as usize)).is_ok());
+        assert!(header_len(Some(isize::MAX as usize + 1)).is_err());
+        assert!(
+            header_len(None).is_err(),
+            "an unrepresentable encoded length is an error"
+        );
+
+        // Multiplication overflow and impossible removal.
+        assert!(replacement_len(usize::MAX, 2, usize::MAX, 1).is_err());
+        assert!(replacement_len(3, 2, 2, 0).is_err(), "2*2 removed from 3");
+        // `encoded_len` overflow, and a valid encoded length whose prefix
+        // crosses the representable bound. Neither allocates.
+        let huge = (usize::MAX / 4) * 3;
+        assert!(basic_len(huge).is_err());
+        let above_bound = (isize::MAX as usize / 4) * 3;
+        assert!(basic_len(above_bound).is_err());
+        assert_eq!(basic_len(0).unwrap(), b"Basic ".len());
+        assert_eq!(
+            basic_len(3).unwrap(),
+            b"Basic ".len() + 4,
+            "padded standard encoding"
+        );
+
+        // `Bearer ` plus the token, checked the same way.
+        assert_eq!(bearer_value("ab").unwrap().as_bytes(), b"Bearer ab");
+    }
+
+    /// The request the hook would send, observed at the seam where it exists.
+    ///
+    /// Expected bytes are literals here, not values read back from the staging
+    /// owners: a shared mistake in `replace_placeholder`, `encode_basic` or the
+    /// Basic decode cannot agree with itself and pass.
+    #[test]
+    fn the_built_request_carries_the_exact_authorization_value() {
+        use base64::Engine as _;
+        let token = "GH-TOKEN-809";
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = state_dir_with_gh(dir.path(), Some(format!("  {token}\n").as_bytes()));
+        let client = upstream_client().unwrap();
+        let url = "https://api.github.com/repos/allowed/repo";
+        let build = |authorization: Option<&str>| {
+            let header = authorization
+                .map(|value| format!("Authorization: {value}\r\n"))
+                .unwrap_or_default();
+            let raw =
+                format!("GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n{header}\r\n");
+            let request = http::Request::parse(raw.as_bytes()).unwrap();
+            build_upstream_request(&client, &request, url, &state_dir).unwrap()
+        };
+        let authorization = |request: &reqwest::Request| {
+            let header = request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .expect("the upstream request carries Authorization");
+            assert!(header.is_sensitive(), "the hand-off must be sensitive");
+            header.as_bytes().to_vec()
+        };
+
+        // Literal substitution inside a recognized scheme.
+        let literal = build(Some(&format!("token {}", secrets::GH_TOKEN_PLACEHOLDER)));
+        assert_eq!(authorization(&literal), b"token GH-TOKEN-809");
+
+        // Basic: the expected value is computed here from the literal
+        // credentials, independently of the substituted owner under test.
+        let guest_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", secrets::GH_TOKEN_PLACEHOLDER).as_bytes())
+        );
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(b"x-access-token:GH-TOKEN-809")
+        );
+        let basic = build(Some(&guest_basic));
+        assert_eq!(authorization(&basic), expected_basic.as_bytes());
+
+        // No guest Authorization: the bearer fallback is what is sent.
+        let bearer = build(None);
+        assert_eq!(authorization(&bearer), b"Bearer GH-TOKEN-809");
+
+        // A non-placeholder value is still substituted to nothing and marked.
+        let untouched = build(Some("Bearer guest-supplied"));
+        assert_eq!(authorization(&untouched), b"Bearer guest-supplied");
+    }
+
+    /// Every failure before the send returns `Err` from the builder, so nothing
+    /// half-assembled can reach the one network step after it.
+    #[test]
+    fn no_upstream_request_is_built_when_the_token_or_header_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = state_dir_with_gh(dir.path(), Some(b"GH-TOKEN-809\n"));
+        let client = upstream_client().unwrap();
+        let url = "https://api.github.com/repos/allowed/repo";
+        let build = |state_dir: &Path, raw: &str| {
+            let request = http::Request::parse(raw.as_bytes()).unwrap();
+            build_upstream_request(&client, &request, url, state_dir)
+        };
+        let good_request = "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n\r\n";
+
+        // A header value the parser accepts but `HeaderValue` cannot carry: the
+        // error is the header conversion, not a send.
+        let error = build(
+            &state_dir,
+            "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n\
+             Authorization: token GH-TOKEN-809\u{7f}\r\n\r\n",
+        )
+        .expect_err("a DEL in the value is not a representable header");
+        assert_eq!(error.to_string(), "Authorization header value");
+
+        // A hostile `gh` file fails inside the same builder, with the read
+        // context that distinguishes it from any transport failure.
+        let gh = crate::secrets::gh_token_path(&state_dir);
+        std::fs::remove_file(&gh).unwrap();
+        let hostile = |shape: &str, make: &dyn Fn(&Path)| {
+            make(&gh);
+            let error = build(&state_dir, good_request)
+                .err()
+                .unwrap_or_else(|| panic!("{shape} must not build a request"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("reading <state>.secrets/gh"),
+                "{shape}: the gh read is the cause, got {message}"
+            );
+            assert!(
+                !message.contains("upstream send"),
+                "{shape} must fail before the send, got {message}"
+            );
+            std::fs::remove_file(&gh)
+                .or_else(|_| std::fs::remove_dir(&gh))
+                .unwrap();
+        };
+        hostile("fifo", &|gh: &Path| {
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(gh)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        });
+        hostile("directory", &|gh: &Path| {
+            std::fs::create_dir(gh).unwrap();
+        });
+        hostile("cap+1", &|gh: &Path| {
+            std::fs::write(
+                gh,
+                vec![b'g'; crate::host_paths::MAX_HOST_CREDENTIAL_FILE_BYTES as usize + 1],
+            )
+            .unwrap();
+        });
+        hostile("invalid UTF-8", &|gh: &Path| {
+            std::fs::write(gh, b"\xff\xfe").unwrap();
+        });
+    }
+
+    /// Differential against `str::replace` for the fixed, nonempty needle.
+    #[test]
+    fn replace_placeholder_matches_str_replace() {
+        let token = "GH-TOKEN-809";
+        let needle = secrets::GH_TOKEN_PLACEHOLDER;
+        let cases = [
+            format!("Bearer {needle}"),
+            format!("{needle}{needle}{needle}"),
+            format!("x{needle}y{needle}z"),
+            needle.to_string(),
+            "nothing to replace".to_string(),
+            format!("near miss: {}x", &needle[..needle.len() - 1]),
+            "un\u{00ed}code \u{1F600} margins".to_string(),
+            format!("token {needle} with a tail"),
+            // The token itself containing the needle must be inserted verbatim,
+            // once per placeholder, with no re-expansion.
+            format!("prefix {needle} suffix"),
+        ];
+        for hay in cases {
+            let actual = replace_placeholder(&hay, token).unwrap();
+            assert_eq!(
+                actual.as_bytes(),
+                hay.replace(needle, token).as_bytes(),
+                "{hay}"
+            );
+        }
+        let with_needle_in_token = replace_placeholder(&format!("A{needle}B"), needle).unwrap();
+        assert_eq!(
+            with_needle_in_token.as_bytes(),
+            format!("A{needle}B").as_bytes(),
+            "an inserted token is not rescanned"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn replace_placeholder_is_differential_for_any_margins(
+            prefix in ".*",
+            middle in ".*",
+            suffix in ".*",
+        ) {
+            let needle = secrets::GH_TOKEN_PLACEHOLDER;
+            let hay = format!("{prefix}{needle}{middle}{needle}{suffix}");
+            let actual = replace_placeholder(&hay, "T").unwrap();
+            let expected = hay.replace(needle, "T");
+            proptest::prop_assert_eq!(actual.as_bytes(), expected.as_bytes());
         }
     }
 }

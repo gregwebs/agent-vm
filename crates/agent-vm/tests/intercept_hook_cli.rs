@@ -485,6 +485,76 @@ fn hidden_hook_allows_valid_graphql_past_policy_gate_to_token_lookup() {
     );
 }
 
+/// One GitHub-forwarder attempt whose `<state>.secrets/gh` the caller controls.
+///
+/// Everything but the token file is benign, so the only reason the hook can
+/// reply 502 is the lookup — and the body is the fixed one, not a diagnostic.
+fn hook_502_for_gh_file(setup: impl FnOnce(&Path)) {
+    let state_parent = tempfile::tempdir().expect("create isolated hook state parent");
+    let state = state_parent.path().join("project");
+    let secrets = state_parent.path().join("project.secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    setup(&secrets.join("gh"));
+
+    let body = serde_json::to_vec(
+        &serde_json::json!({ "query": r#"query { repository(owner: "allowed", name: "repo") { name } }"# }),
+    )
+    .unwrap();
+    let req = format!(
+        "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(&body);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
+    command
+        .args([
+            "_intercept-hook",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--allowed-repo",
+            "allowed/repo",
+        ])
+        .env("MSB_INTERCEPT_SNI", "api.github.com");
+    let output = run_hook_bounded(command, &raw);
+    assert!(
+        output.status.success(),
+        "a hostile gh file is the fixed 502, not a crash: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("HTTP/1.1 502"),
+        "expected 502 for a hostile <state>.secrets/gh, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("agent-vm github forwarder failed"),
+        "expected the fixed forwarder body, got:\n{stdout}"
+    );
+}
+
+/// #809 §5: a FIFO (with no writer), a directory, an oversized file and a
+/// non-UTF-8 file are all the same fixed 502 instead of a block or a partial
+/// success.
+#[test]
+fn hidden_hook_refuses_hostile_gh_token_files_with_the_fixed_502() {
+    hook_502_for_gh_file(|gh| {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(gh)
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
+    hook_502_for_gh_file(|gh| fs::create_dir(gh).unwrap());
+    hook_502_for_gh_file(|gh| {
+        fs::write(gh, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    });
+    hook_502_for_gh_file(|gh| fs::write(gh, b"\xff\xfe").unwrap());
+}
+
 #[test]
 fn hidden_hook_rejects_invalid_oauth_before_host_cli_lock_or_token_file() {
     let home = tempfile::tempdir().unwrap();
