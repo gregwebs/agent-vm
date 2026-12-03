@@ -367,6 +367,20 @@ fn pass(gate: &mut ConfigGate, stage: &str) {
     release(stream);
 }
 
+impl ConfigGate {
+    /// Release every later checkpoint until the child stops asking, so a row that
+    /// expects the child to stop early still observes its real outcome when it does
+    /// not: a checkpoint nobody releases would otherwise be reported as a timeout.
+    fn release_rest(self) {
+        std::thread::spawn(move || {
+            while let Ok(stream) = self.received.recv_timeout(Duration::from_secs(1)) {
+                release(stream);
+            }
+            // `self` drops here, which stops the acceptor and joins it.
+        });
+    }
+}
+
 fn release(mut stream: std::os::unix::net::UnixStream) {
     use std::io::Write as _;
     writeln!(stream, "continue").unwrap();
@@ -628,7 +642,7 @@ fn live_identity(h: &Harness) -> (u64, u64, Vec<u8>) {
 }
 
 #[test]
-fn a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing() {
+fn an_interrupt_observed_by_a_zero_exit_editor_publishes_nothing() {
     let h = Harness::new();
     let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
     write(&h.project_config(), seed);
@@ -688,7 +702,7 @@ fn a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing() {
 }
 
 #[test]
-fn a_signal_between_the_guard_and_the_spawn_still_vetoes() {
+fn an_interrupt_between_the_guard_and_the_spawn_publishes_nothing() {
     let h = Harness::new();
     let seed = b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
     write(&h.project_config(), seed);
@@ -724,10 +738,14 @@ fn a_signal_between_the_guard_and_the_spawn_still_vetoes() {
     )
     .unwrap();
     let mut gate = gate;
-    // The guard is installed and no editor has been spawned.
+    // The guard is installed and no scratch directory, editor or question exists
+    // yet: a delivery here is the window the reset used to erase.
     let checkpoint = gate.wait_for("editor-guard-installed", INTERACTION);
     signal_group(&pty, libc::SIGINT);
     release(checkpoint);
+    // A mutant that lost the delivery runs on to later stages: releasing them lets
+    // this row report what it published instead of stalling at a checkpoint.
+    gate.release_rest();
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
     assert!(

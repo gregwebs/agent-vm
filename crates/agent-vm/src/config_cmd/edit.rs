@@ -93,6 +93,11 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     // not reinstall the OS handler. The per-attempt flags are reset instead, and
     // the dispositions are restored once, on the way out.
     let signals = EditorSignals::install()?;
+    // Installation creates both arrival flags clear and this is the first thing
+    // after it, so the first attempt takes no reset: a delivery between here and
+    // the spawn is recorded and survives the scratch work in between. The gate is
+    // that boundary, which is why it is before the scratch root is admitted.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
     let root = ScratchRoot::admit()?;
     // The approval question needs a real foreground terminal, and so does the
     // re-edit question; `detect()` is only the preflight, because each question
@@ -141,8 +146,6 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
         scratch.seed(&seed)?;
         scratch.verify_name()?;
 
-        signals.reset_attempt();
-        crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
         match run_editor(
             &command,
             &buffer,
@@ -176,7 +179,14 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
                     }
                     // A pre-save retry keeps the original snapshot; a post-save one
                     // is handled by `cas` at the top of the loop.
-                    Step::Retry => continue,
+                    Step::Retry => {
+                        // The next attempt clears the flags before its own snapshot,
+                        // which is its first fallible step; installation and the
+                        // first attempt never cleared them, so nothing between the
+                        // install and the first spawn can erase a delivery.
+                        signals.reset_attempt();
+                        continue;
+                    }
                 }
             }
             EditorOutcome::Stop => return Ok(1),
@@ -1112,6 +1122,12 @@ impl EditorSignals {
         Ok(guard)
     }
 
+    /// Clear both arrival flags for the next attempt.
+    ///
+    /// The first attempt never calls this: [`Self::install`] creates the flags
+    /// clear and nothing after it clears them, so a delivery recorded between the
+    /// installation and the first spawn is never erased by setup work. A retry calls
+    /// it before its own snapshot, which is that attempt's first fallible step.
     fn reset_attempt(&self) {
         for (_, flag) in &self.flags {
             flag.store(false, std::sync::atomic::Ordering::SeqCst);

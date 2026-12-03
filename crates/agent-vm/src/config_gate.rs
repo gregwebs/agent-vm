@@ -37,9 +37,10 @@ pub(crate) enum Stage {
     /// `pins.lock`, and nothing has been published: a replacement that lands now
     /// is what the held pair and the final check are for.
     RevisionVerified,
-    /// `config edit` installed its catching handlers and has not spawned the
-    /// editor: a signal delivered now must still veto the publication, which is
-    /// the window that separates "catch before spawn" from "catch after".
+    /// `config edit` installed its catching handlers and has not created its
+    /// scratch directory or spawned the editor: a signal delivered now must still
+    /// veto the publication, which is the window that separates "catch before
+    /// spawn" from "catch after".
     EditorGuardInstalled,
     /// `config edit` published its revision, re-checked the store and the removal
     /// marker, and has not yet run the verified read. A peer's replacement that

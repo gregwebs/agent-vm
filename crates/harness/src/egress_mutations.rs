@@ -6078,8 +6078,9 @@ fn ledger() -> Vec<Row> {
         // `config edit` (#739 part C). Each row removes one check the verb's own
         // integration or PTY control names, so the control has to fail by that
         // assertion: publication where it must refuse, an accepted unloadable
-        // catalog, a save after an interrupt, and a question read while this
-        // process lost the terminal's foreground.
+        // catalog, a save after an interrupt (at the spawn and between the guard
+        // and the spawn), and a question read while this process lost the
+        // terminal's foreground.
         Row {
             // A static refusal publishes nothing. A mutant that skips the check
             // writes the invalid bytes, so the row's "the live file is unchanged"
@@ -6122,10 +6123,7 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
             old: r#"    if let Some(signal) = signals.interrupted() {"#,
             new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
-            run: Run::AgentTest(
-                r#"config_cmd_pty"#,
-                r#"a_zero_exit_editor_that_observed_the_interrupt_publishes_nothing"#,
-            ),
+            run: Run::AgentTest(r#"config_cmd_pty"#, r#"an_interrupt_"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

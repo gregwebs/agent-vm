@@ -3421,8 +3421,9 @@ approve`.
    new editor only on the snapshot it already has or on the revision it published
    — never on a file a peer replaced.
 
-An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process while the editor
-runs vetoes the save even when the editor handles it and exits 0, and says
+An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
+its handler — while the editor runs or in the moments before it starts — vetoes
+the save even when the editor handles it and exits 0, and says
 `nothing was saved`. A child that dies of a signal is reported by that signal. A
 copy left behind by `SIGTERM`/`SIGHUP` is not reported, because a process that
 dies to them runs no cleanup: that is the contract, not a bug.
