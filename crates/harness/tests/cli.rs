@@ -1775,8 +1775,8 @@ fn the_binary_reads_a_launcher_log() {
     ]);
     assert!(config.status.success());
     assert_eq!(
-        String::from_utf8(config.stdout).expect("UTF-8"),
-        "{\"image\":{\"Oci\":{\"reference\":\"repo:tag\"}},\"name\":\"probe\"}\n"
+        serde_json::from_slice::<Value>(&config.stdout).expect("sandbox config is JSON"),
+        serde_json::json!({"image": {"Oci": {"reference": "repo:tag"}}, "name": "probe"})
     );
 
     let dumps = harness([
