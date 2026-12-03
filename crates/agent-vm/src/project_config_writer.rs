@@ -864,6 +864,51 @@ pub(crate) struct ConfigSnapshot {
     file: ConfigFileState,
 }
 
+/// Which of the three things a store observation records a later one found
+/// different.
+///
+/// A comparison that answered only "different" could not be reported honestly:
+/// `config edit` printed "the config was replaced" for a store whose only change
+/// was a replaced `config.lock`, while the file still held the bytes that run had
+/// just written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreChange {
+    /// A directory of the route from `$HOME` down to the store.
+    Route,
+    /// `config.lock`: a different coordination inode, or none where one was.
+    Lock,
+    /// `config.toml`: a different file, different bytes, or a different presence.
+    ConfigFile,
+    /// More than one of those.
+    Several,
+}
+
+impl StoreChange {
+    /// Which parts a comparison found different, from the three it compares.
+    fn of(route: bool, lock: bool, file: bool) -> Option<Self> {
+        match (route, lock, file) {
+            (false, false, false) => None,
+            (true, false, false) => Some(Self::Route),
+            (false, true, false) => Some(Self::Lock),
+            (false, false, true) => Some(Self::ConfigFile),
+            _ => Some(Self::Several),
+        }
+    }
+
+    /// The clause a refusal prints after the config's path: it names only the part
+    /// the comparison found different, never one it did not.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Route => "a directory above the config changed while you were editing",
+            Self::Lock => "the config.lock changed while you were editing",
+            Self::ConfigFile => "the config changed while you were editing",
+            Self::Several => {
+                "the config store changed in more than one place while you were editing"
+            }
+        }
+    }
+}
+
 impl ConfigSnapshot {
     /// The identity of the coordination lock this observation found, if the store
     /// already had one. `None` is a store whose first lock the save will create.
@@ -895,16 +940,21 @@ impl ConfigSnapshot {
         }
     }
 
-    /// Does this observation describe the same store, coordination lock and file as
-    /// `other`?
+    /// Which parts of the store, coordination lock and file `earlier` recorded this
+    /// observation no longer describes, or `None` when it describes all of them.
     ///
     /// [`Self::revision`] is only the file: `(device, inode)` plus the digest of its
     /// bytes. A retry that is comparing itself against a publication therefore needs
     /// the route levels and `config.lock` too, or a peer that replaced just the lock
     /// keeps the revision and the retry publishes under a coordination epoch this
-    /// run never held.
-    pub(crate) fn same_base(&self, other: &Self) -> bool {
-        self.route == other.route && self.file == other.file
+    /// run never held. Which of the three moved is reported rather than only that
+    /// one did, because a caller's sentence may name only what it found.
+    pub(crate) fn change_since(&self, earlier: &Self) -> Option<StoreChange> {
+        StoreChange::of(
+            self.route.levels != earlier.route.levels,
+            self.route.lock != earlier.route.lock,
+            self.file != earlier.file,
+        )
     }
 }
 
@@ -930,10 +980,14 @@ impl PublicationReceipt {
         &self.revision
     }
 
-    /// Does `observation` still describe the route, lock and file this write was
-    /// made under?
-    pub(crate) fn still_describes(&self, observation: &ConfigSnapshot) -> bool {
-        self.route == observation.route && observation.revision() == Some(self.revision)
+    /// Which parts of the route, lock and file this write was made under
+    /// `observation` no longer describes, or `None` when it describes all of them.
+    pub(crate) fn change_since(&self, observation: &ConfigSnapshot) -> Option<StoreChange> {
+        StoreChange::of(
+            self.route.levels != observation.route.levels,
+            self.route.lock != observation.route.lock,
+            observation.revision() != Some(self.revision),
+        )
     }
 }
 

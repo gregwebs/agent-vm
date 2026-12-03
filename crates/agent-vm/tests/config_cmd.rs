@@ -1161,6 +1161,15 @@ fn every_non_regular_or_oversized_edited_copy_is_refused_and_kept() {
         assert_eq!(out.status.code(), Some(1), "{action}: {}", stderr_of(&out));
         let stderr = stderr_of(&out);
         assert!(stderr.contains(expected), "{action}: {stderr}");
+        assert!(
+            stderr.contains("config edit: the edited copy"),
+            "{action}: the refusal names the copy: {stderr}"
+        );
+        assert!(
+            !stderr.contains("config edit: config edit:"),
+            "{action}: the verb is prefixed once, because `read_buffer`'s messages are \
+             fragments: {stderr}"
+        );
         assert_eq!(
             std::fs::read(h.project_config()).unwrap(),
             before,
@@ -1601,7 +1610,8 @@ fn a_displaced_scratch_root_is_refused_before_the_editor() {
 }
 
 /// The same displacement while the editor runs: the bytes it wrote are not read,
-/// and the kept directory is not reported at a path that no longer names it.
+/// and the kept directory is named as a place the run cannot verify rather than
+/// reported as reaching them.
 #[test]
 fn a_displaced_scratch_root_during_the_edit_is_not_read() {
     let h = Harness::new();
@@ -1633,13 +1643,21 @@ fn a_displaced_scratch_root_during_the_edit_is_not_read() {
         ),
         "{stderr}"
     );
+    let held = stderr
+        .lines()
+        .find(|line| line.contains("the edited copy is still held"))
+        .unwrap_or_else(|| panic!("the held copy is reported: {stderr}"));
     assert!(
-        stderr.contains("the edited copy is still held"),
-        "the bytes are not lost, and not claimed at a stale path: {stderr}"
+        held.contains("/agent-vm-config-"),
+        "the path is printed: it is where the operator's bytes were created: {held}"
+    );
+    assert!(
+        held.contains("that name is not verified to reach it"),
+        "the printed path is not claimed to reach the directory: {held}"
     );
     assert!(
         !stderr.contains("the edited copy is kept in"),
-        "a path that no longer names the directory is not reported as the copy: {stderr}"
+        "an unverified name is not reported as the kept copy's address: {stderr}"
     );
     assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
 }
@@ -1676,6 +1694,10 @@ fn a_scratch_directory_renamed_away_at_the_hand_back_is_refused_and_its_bytes_ke
     assert!(
         !stderr.contains("the edited copy is kept in"),
         "a name that denotes nothing is not reported as the copy: {stderr}"
+    );
+    assert!(
+        stderr.contains("that name is not verified to reach it"),
+        "the held copy's name is reported as unverified, not as reaching it: {stderr}"
     );
     assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
     // The renamed directory still holds the operator's bytes: nothing deleted it,
@@ -1743,8 +1765,8 @@ fn a_symlinked_ancestor_above_the_admitted_root_is_refused_before_the_editor() {
 
 /// The success path's cleanup deletes through the descriptors this run holds, not
 /// through the pathname: a replacement directory at the scratch's name is not this
-/// run's to delete, so it survives and the run reports the copy as held rather than
-/// naming a directory it no longer has.
+/// run's to delete, so it survives and the run reports the copy as held at a name it
+/// does not claim reaches the bytes.
 #[test]
 fn a_replacement_at_the_scratch_name_survives_the_cleanup_of_a_successful_run() {
     let h = Harness::new();
@@ -1789,6 +1811,10 @@ fn a_replacement_at_the_scratch_name_survives_the_cleanup_of_a_successful_run() 
     assert!(
         stderr.contains("was replaced by another name after the scratch directory was created"),
         "{stderr}"
+    );
+    assert!(
+        stderr.contains("that name is not verified to reach it"),
+        "the held copy's name is reported as unverified, not as reaching it: {stderr}"
     );
     assert!(
         !stderr.contains("the edited copy is kept in"),

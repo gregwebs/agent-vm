@@ -6175,8 +6175,8 @@ fn ledger() -> Vec<Row> {
             // epoch even though `config.toml` is untouched.
             name: r#"edit-retry-ignores-the-lock-identity"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        self.route == observation.route && observation.revision() == Some(self.revision)"#,
-            new: r#"        self.route.levels == observation.route.levels && observation.revision() == Some(self.revision)"#,
+            old: r#"            self.route.lock != observation.route.lock,"#,
+            new: r#"            false,"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_peer_that_replaces_only_the_lock_refuses_the_reedit"#,
@@ -6192,8 +6192,8 @@ fn ledger() -> Vec<Row> {
             // under a coordination epoch this run never held.
             name: r#"edit-retry-accepts-a-lock-replaced-before-the-advisory"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"                Some(receipt) => receipt.still_describes(&fresh),"#,
-            new: r#"                Some(receipt) => fresh.revision() == Some(*receipt.revision()),"#,
+            old: r#"                Some(receipt) => receipt.change_since(&fresh),"#,
+            new: r#"                Some(receipt) => receipt.change_since(&fresh).filter(|_| fresh.revision() != Some(*receipt.revision())),"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_lock_replaced_before_the_advisory_refuses_the_reedit"#,

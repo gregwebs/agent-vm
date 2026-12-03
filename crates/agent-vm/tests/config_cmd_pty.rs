@@ -1813,8 +1813,8 @@ fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
-        tail.contains("the config was replaced while you were editing"),
-        "the refusal names the replacement: {tail}"
+        tail.contains("the config changed while you were editing"),
+        "the refusal names the file that moved: {tail}"
     );
     assert_eq!(
         std::fs::read_to_string(&counter).unwrap().trim(),
@@ -1882,8 +1882,8 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
-        tail.contains("the config was replaced while you were editing"),
-        "the refusal names the replacement: {tail}"
+        tail.contains("the config.lock changed while you were editing"),
+        "the refusal names the lock that moved, not the config: {tail}"
     );
     assert_eq!(
         std::fs::read_to_string(&counter).unwrap().trim(),
@@ -1970,8 +1970,8 @@ fn a_lock_replaced_before_the_advisory_refuses_the_reedit() {
     );
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
-        tail.contains("the config was replaced while you were editing"),
-        "the refusal names the replacement: {tail}"
+        tail.contains("the config.lock changed while you were editing"),
+        "the refusal names the lock that moved, not the config: {tail}"
     );
     assert_eq!(
         std::fs::metadata(&lock).unwrap().ino(),
@@ -2049,8 +2049,8 @@ fn a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft() {
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
-        tail.contains("the config was replaced while you were editing"),
-        "the refusal names the replacement: {tail}"
+        tail.contains("the config changed while you were editing"),
+        "the refusal names the file that moved: {tail}"
     );
     assert_eq!(
         std::fs::read_to_string(&counter).unwrap().trim(),

@@ -3472,12 +3472,13 @@ approve`.
    — without one, no question is asked and the refusal says so — which starts the
    next editor on the bytes you last wrote, never on the file, and only while the
    store still holds the `config.lock` and route this run started from or published
-   under, and the file at the revision it wrote. A file or lock a peer replaced in
-   the meantime is refused, and your copy is kept. Removal deletes the buffer and
-   the directory through the descriptors this run holds, never through the path
-   handed to the editor, so a directory put in that place by another process is not
-   deleted; when the name no longer denotes this run's directory the copy is kept
-   and the message says it cannot be named there.
+   under, and the file at the revision it wrote. A file, lock or directory that
+   changed in the meantime is refused, naming which of the three moved, and your
+   copy is kept. Removal deletes the buffer and the directory through the
+   descriptors this run holds, never through the path handed to the editor, so a
+   directory put in that place by another process is not deleted; when the name no
+   longer denotes this run's directory the copy is kept, its path is printed, and
+   the message says that name is not verified to reach it.
 
 An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
 its handler — while the editor runs or in the moments before it starts — vetoes

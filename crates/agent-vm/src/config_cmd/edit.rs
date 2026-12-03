@@ -152,17 +152,21 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
             let fresh = store
                 .snapshot()
                 .context("re-reading this project's config store")?;
-            let still_this_base = match &cas {
-                Some(receipt) => receipt.still_describes(&fresh),
-                None => fresh.same_base(&base),
+            // Which of the three moved is named, not merely that one did: the
+            // config's bytes and `config.lock` are separate facts, and a sentence
+            // that said "the config was replaced" for a replaced lock reported
+            // something this run never saw.
+            let change = match &cas {
+                Some(receipt) => receipt.change_since(&fresh),
+                None => fresh.change_since(&base),
             };
-            if !still_this_base {
+            if let Some(change) = change {
                 say(
                     &mut err,
                     format_args!(
-                        "config edit: {}: the config was replaced while you were editing, so no \
-                         editor was started on it",
-                        crate::one_line::quoted_path(&config_path)
+                        "config edit: {}: {}, so no editor was started on it",
+                        crate::one_line::quoted_path(&config_path),
+                        change.reason()
                     ),
                 )?;
                 return Ok(1);
@@ -244,6 +248,10 @@ enum EditorOutcome {
 }
 
 /// Run the editor on `buffer` and read the copy back.
+///
+/// The verb is prefixed once, here: every message this function prints carries
+/// `config edit: ` exactly once, so a fragment it reports must not carry it as
+/// well.
 fn run_editor(
     command: &editor::EditorCommand,
     buffer: &Path,
@@ -351,6 +359,9 @@ fn run_editor(
     match buffer_holder.read_buffer() {
         Ok(bytes) => EditorOutcome::Edited(bytes),
         Err(error) => {
+            // A fragment by contract (see [`Scratch::read_buffer`]): the statement
+            // names the copy and the defect, and the one prefix above names the
+            // verb, so the refusal reads as one sentence.
             let _ = say(err, format_args!("config edit: {error:#}"));
             EditorOutcome::Stop
         }
@@ -1477,6 +1488,10 @@ impl Scratch {
 
     /// One verified descriptor, one bounded read: no second open, and a
     /// replacement (an editor's atomic rename) is re-opened the same way.
+    ///
+    /// Every message here is a **fragment** that [`run_editor`] prefixes with the
+    /// verb, so none of them carries `config edit: ` itself: the prefix has one
+    /// owner, and a second one in the message printed it twice.
     fn read_buffer(&self) -> Result<Vec<u8>> {
         let path = self.buffer_path();
         let opened = match crate::host_paths::open_regular_no_follow_at_classified_checkpointed(
@@ -1489,23 +1504,22 @@ impl Scratch {
             crate::host_paths::OpenNoFollowOutcome::File(opened) => opened,
             crate::host_paths::OpenNoFollowOutcome::Symlink => {
                 return Err(anyhow!(
-                    "config edit: the edited copy {} is a symbolic link, so it is not the file the \
-                     editor was given: {}",
+                    "the edited copy {} is a symbolic link, so it is not the file the editor was \
+                     given; the directory is kept",
                     crate::one_line::quoted_path(&path),
-                    "the directory is kept"
                 ));
             }
             crate::host_paths::OpenNoFollowOutcome::NotRegular(kind) => {
                 return Err(anyhow!(
-                    "config edit: the edited copy {} is not a regular file ({kind:?}), so it is not \
-                     the file the editor was given; the directory is kept",
+                    "the edited copy {} is not a regular file ({kind:?}), so it is not the file \
+                     the editor was given; the directory is kept",
                     crate::one_line::quoted_path(&path)
                 ));
             }
             crate::host_paths::OpenNoFollowOutcome::NotFound => {
                 return Err(anyhow!(
-                    "config edit: the edited copy {} is gone, so this directory does not hold your \
-                     bytes; the directory is kept",
+                    "the edited copy {} is gone, so this directory does not hold your bytes; the \
+                     directory is kept",
                     crate::one_line::quoted_path(&path)
                 ));
             }
@@ -1513,7 +1527,7 @@ impl Scratch {
         let facts = opened.facts();
         if facts.uid != self.expected_owner() {
             return Err(anyhow!(
-                "config edit: the edited copy {} is owned by another user; the directory is kept",
+                "the edited copy {} is owned by another user; the directory is kept",
                 crate::one_line::quoted_path(&path)
             ));
         }
@@ -1522,8 +1536,8 @@ impl Scratch {
             // limit: an editor that leaves a second name is not one whose final
             // write is the file we read.
             return Err(anyhow!(
-                "config edit: the edited copy {} has {} names; it must be one link, so the file \
-                 read is the file the editor wrote; the directory is kept",
+                "the edited copy {} has {} names; it must be one link, so the file read is the \
+                 file the editor wrote; the directory is kept",
                 crate::one_line::quoted_path(&path),
                 facts.nlink
             ));
@@ -1535,13 +1549,12 @@ impl Scratch {
                 Ok(bytes)
             }
             Ok(_) => Err(anyhow!(
-                "config edit: the edited copy {} changed while it was being read; the directory is \
-                 kept",
+                "the edited copy {} changed while it was being read; the directory is kept",
                 crate::one_line::quoted_path(&path)
             )),
             Err(crate::host_paths::ReadBoundedError::TooLarge) => Err(anyhow!(
-                "config edit: the edited copy {} exceeds {MAX_CONFIG_FILE_BYTES} byte(s), which this \
-                 store's readers refuse; the directory is kept",
+                "the edited copy {} exceeds {MAX_CONFIG_FILE_BYTES} byte(s), which this store's \
+                 readers refuse; the directory is kept",
                 crate::one_line::quoted_path(&path)
             )),
             Err(crate::host_paths::ReadBoundedError::Io(error)) => Err(error),
@@ -1632,13 +1645,14 @@ impl Drop for Scratch {
         let _ = tempdir.keep();
         // A parent replaced during the run means this path no longer names the
         // directory this process created: deleting by that name could remove a
-        // peer's directory, and reporting it as the kept copy would point the
-        // operator at the wrong bytes.
+        // peer's directory. The path is still printed — it is where the bytes were
+        // created, and the operator reads it in the refusal above — but the sentence
+        // withholds any claim that it still reaches them.
         if let Some(why) = self.displacement() {
             let _ = writeln!(
                 std::io::stderr(),
-                "config edit: the edited copy is still held, but {} {why}, so it cannot be named \
-                 here: the directory is not deleted and its path is not reported",
+                "config edit: the edited copy is still held, but {} {why}: that name is not \
+                 verified to reach it, and the directory is not deleted",
                 crate::one_line::quoted_path(&self.path)
             );
             return;
