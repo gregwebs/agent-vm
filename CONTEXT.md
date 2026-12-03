@@ -627,7 +627,7 @@ The part of the **project config store** that records content approvals: `pins.j
 
 ## Source pin lock
 
-The permanent `pins.lock` inode in the project config store that serializes source approval, reset and removal (ADR-0077). It is not the **config coordination lock**: a commit that needs both holds the config lock first — `config rm`, and every approval commit (`config approve` and `config edit`'s review), which publishes a config and records its approval as one protocol.
+The permanent `pins.lock` inode in the project config store that serializes source approval, reset and removal (ADR-0077). It is not the **config coordination lock**: a commit that needs both holds the config lock first — `config rm`, and every approval commit that names the config revision it reviewed, `config approve`'s and the one `config edit` reaches after its own separate save — and re-reads that revision under both before recording anything. A commit that names no revision is a best-effort baseline recording, not a review, and takes only `pins.lock`.
 
 ## Config coordination lock
 

@@ -173,13 +173,23 @@ A launch is one pass, and the ordering is load-bearing:
    the refusal and writes nothing.
 
    A dispatched `config` verb may reach that commit without a launch, which a
-   launch route may not: `config approve` reviews the file as it is now, and
-   `config edit` reviews bytes **it just published**, binding the approval to the
-   revision `save` returned rather than to whatever a review read. Neither may
-   publish a config or grant a launch anything else, and neither can run while a
-   `config rm` removal marker is live. `config edit`'s question is asked by the
-   same `config_pins::prompt::ask`, so the foreground checks and the input flush
-   are the sequence, not the caller's; `config diff` stays read-only.
+   launch route may not. `config approve` reviews the file as it is now.
+   `config edit` is two transitions, not one. It publishes the operator's edited
+   bytes first, through the same `ProjectConfigStore::save` every other writer
+   uses and under `config.lock` alone; the receipt that save returns — the route
+   levels and lock identity it verified while holding that lock, and the revision
+   it wrote — is the base the rest of the run validates and reviews against. A
+   no-op is its own lane: bytes that already are the file's publish nothing, keep
+   the snapshot the run started from, and may still reach the approval commit
+   below when a pinned source is pending. That commit is the other transition, and
+   of those two the only one that holds `config.lock` and `pins.lock` together; it
+   re-reads the project config under both before it records anything, so the
+   approval belongs to the revision this run published or found. Neither verb
+   grants a launch anything else, and neither can run while a `config rm` removal
+   marker is live.
+   `config edit`'s question is asked by the same `config_pins::prompt::ask`, so
+   the foreground checks and the input flush are the sequence, not the caller's;
+   `config diff` stays read-only.
 1. `main()` captures the target's requested credential names, before any child or
    worker exists.
 2. `main()` resolves and version-verifies the bundled `msb`, then points
