@@ -786,6 +786,12 @@ fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+fn mtime_of(path: &Path) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    (metadata.mtime(), metadata.mtime_nsec())
+}
+
 fn identity_of(path: &Path) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
     let metadata = std::fs::symlink_metadata(path).unwrap();
@@ -1015,6 +1021,7 @@ fn an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called() {
     let h = Harness::new();
     h.write_project(SEED_LITERAL.as_bytes());
     let before = identity_of(&h.project_config());
+    let mtime_before = mtime_of(&h.project_config());
     let fixture = Fixture::new(&h, "unchanged").body(SEED_LITERAL.as_bytes());
     let out = fixture.edit(&h, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
@@ -1022,6 +1029,11 @@ fn an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called() {
         identity_of(&h.project_config()),
         before,
         "an unchanged buffer must not rename the file"
+    );
+    assert_eq!(
+        mtime_of(&h.project_config()),
+        mtime_before,
+        "and must not touch it: a rename is what a changed mtime would show"
     );
     assert!(
         !h.store_dir().join("config.lock").exists(),
