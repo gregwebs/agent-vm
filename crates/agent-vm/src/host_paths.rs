@@ -18,7 +18,7 @@ use rustix::{
     io::{self as rio, Errno},
 };
 
-use crate::one_line::{self, Line, path_in_line};
+use crate::one_line::{self, Line, PathInLine, path_in_line};
 
 pub(crate) const MAX_GUEST_STATE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const MAX_HOST_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
@@ -258,13 +258,18 @@ pub(crate) fn is_launcher_config_env(name: &str) -> bool {
 /// Reads a regular host credential file without allowing a FIFO or oversized
 /// file to consume a launcher or validated interception request.
 pub(crate) fn read_bounded_regular_file(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let fd = rfs::open(
+    read_regular_fd(open_following_read(path)?, max, path)
+}
+
+/// The opening half of a following credential read, shared so the wiping reader
+/// cannot drift from the plain one on flags or on the `opening …` message.
+pub(crate) fn open_following_read(path: &Path) -> Result<OwnedFd> {
+    rfs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .with_context(|| format!("opening {}", path_in_line(path)))?;
-    read_regular_fd(fd, max, path)
+    .with_context(|| format!("opening {}", path_in_line(path)))
 }
 
 /// The `(device, inode)` pair an open descriptor's `fstat` reported.
@@ -1612,6 +1617,56 @@ fn read_regular_fd(fd: OwnedFd, max: u64, path: &Path) -> Result<Vec<u8>> {
     read_regular_fd_checkpointed(fd, max, path, || {})
 }
 
+/// A following credential read whose bytes are owned by a wiping buffer (#809).
+///
+/// Same flags, descriptor checks, caps and diagnostics as
+/// [`read_bounded_regular_file`]; the only difference is that the whole
+/// `max + 1` window is reserved and initialised **before** the first byte is
+/// read. Growth is accepted up to that window, so a file that grew after its
+/// `fstat` still reads, and the sentinel decides the cap.
+///
+/// Not for guest-state paths: their size policy, no-follow variant and plain
+/// readers are deliberately unchanged, and a wipe is not their guarantee.
+pub(crate) fn read_bounded_secret_file(
+    path: &Path,
+    max: u64,
+) -> Result<crate::secret_bytes::SecretBytes> {
+    read_secret_checkpointed(open_following_read(path)?, max, path, || {})
+}
+
+fn read_secret_checkpointed(
+    fd: OwnedFd,
+    max: u64,
+    path: &Path,
+    after_fstat: impl FnOnce(),
+) -> Result<crate::secret_bytes::SecretBytes> {
+    let display = path_in_line(path);
+    checked_regular_size(&fd, max, &display)?;
+    after_fstat();
+    // Reserve the requested window, not the `fstat` size: a file that grows
+    // between the two is still bounded by the sentinel, and nothing reallocates
+    // once the first credential byte is in the buffer.
+    let limit = crate::secret_bytes::checked_read_limit(max)
+        .with_context(|| format!("reading {display}"))?;
+    let mut data = crate::secret_bytes::SecretBytes::try_with_limit(limit)
+        .with_context(|| format!("reading {display}"))?;
+    fill_secret_file(fs::File::from(fd), &mut data, &display)?;
+    Ok(data)
+}
+
+fn fill_secret_file(
+    mut reader: impl Read,
+    data: &mut crate::secret_bytes::SecretBytes,
+    display: &PathInLine<'_>,
+) -> Result<()> {
+    data.read_from(&mut reader)
+        .with_context(|| format!("reading {display}"))?;
+    if data.is_full() {
+        return Err(anyhow!("{display} exceeds its size limit"));
+    }
+    Ok(())
+}
+
 /// `after_fstat` fires after the opened descriptor has been validated
 /// (regular file, within `max`) but before its bytes are read — the
 /// exact TOCTOU-relevant window a guest-controlled path could try to
@@ -1630,17 +1685,9 @@ fn read_regular_fd_checkpointed(
     after_fstat: impl FnOnce(),
 ) -> Result<Vec<u8>> {
     let display = path_in_line(path);
-    let stat = rfs::fstat(&fd)
-        .map_err(|error| anyhow!(error))
-        .with_context(|| format!("stating {display}"))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(anyhow!("{display} is not a regular file"));
-    }
-    if stat.st_size < 0 || stat.st_size as u64 > max {
-        return Err(anyhow!("{display} exceeds its size limit"));
-    }
+    let size = checked_regular_size(&fd, max, &display)?;
     after_fstat();
-    let mut data = Vec::with_capacity((stat.st_size as u64).min(max) as usize);
+    let mut data = Vec::with_capacity(size.min(max) as usize);
     let file = fs::File::from(fd);
     file.take(max + 1)
         .read_to_end(&mut data)
@@ -1649,6 +1696,24 @@ fn read_regular_fd_checkpointed(
         return Err(anyhow!("{display} exceeds its size limit"));
     }
     Ok(data)
+}
+
+/// Validate an opened descriptor as a regular file within `max`, and report its
+/// `st_size`.
+///
+/// The descriptor, never a second path lookup, is what is checked: a path swapped
+/// after the open must not change what these bytes are.
+fn checked_regular_size(fd: &OwnedFd, max: u64, display: &PathInLine<'_>) -> Result<u64> {
+    let stat = rfs::fstat(fd)
+        .map_err(|error| anyhow!(error))
+        .with_context(|| format!("stating {display}"))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(anyhow!("{display} is not a regular file"));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > max {
+        return Err(anyhow!("{display} exceeds its size limit"));
+    }
+    Ok(stat.st_size as u64)
 }
 
 fn unix_mode(mode: u32) -> Mode {
@@ -3625,5 +3690,162 @@ mod tests {
             opened.read_bounded_classified(4),
             Err(ReadBoundedError::TooLarge)
         ));
+    }
+    // ── #809: the wiping credential reader ────────────────────────
+
+    /// The following reader's shapes, through both implementations: identical
+    /// success bytes and identical formatted errors, including the FIFO (which
+    /// `O_NONBLOCK` makes non-blocking to classify) and the oversized file.
+    #[test]
+    fn the_secret_reader_matches_the_plain_following_reader_on_every_shape() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("regular"), b"original").unwrap();
+        fs::write(root.path().join("large"), vec![0; 101]).unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink("regular", root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("absent", root.path().join("dangling")).unwrap();
+        let fifo = root.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for shape in ["regular", "link", "dangling", "fifo", "dir", "large"] {
+            let path = root.path().join(shape);
+            let plain = read_bounded_regular_file(&path, 100);
+            let secret = read_bounded_secret_file(&path, 100);
+            match (plain, secret) {
+                (Ok(plain), Ok(secret)) => {
+                    assert_eq!(plain, secret.as_bytes(), "{shape}")
+                }
+                (Err(plain), Err(secret)) => assert_eq!(
+                    format!("{plain:#}"),
+                    format!("{secret:#}"),
+                    "the two readers must report {shape} identically"
+                ),
+                (plain, secret) => panic!(
+                    "readers disagree for {shape}: plain={:?} secret={:?}",
+                    plain.map(|bytes| bytes.len()),
+                    secret.map(|bytes| bytes.as_bytes().len())
+                ),
+            }
+        }
+    }
+
+    /// The checkpoint window: the path is swapped for a symlink after `fstat`,
+    /// and the opened inode — reachable here through a second hard link — grows
+    /// before the read. The secret reader must read the validated inode, accept
+    /// growth up to the cap, and reject the sentinel byte.
+    #[test]
+    fn the_secret_reader_holds_the_validated_inode_and_bounds_growth() {
+        for (max, expect_size_error) in [(32u64, false), (14, false), (13, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("creds");
+            fs::write(&path, b"original").unwrap();
+            let same_inode = root.path().join("also-creds");
+            fs::hard_link(&path, &same_inode).unwrap();
+            let canary = root.path().join("canary");
+            fs::write(&canary, b"outside").unwrap();
+
+            let fd = open_following_read(&path).unwrap();
+            let result = read_secret_checkpointed(fd, max, &path, || {
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(&canary, &path).unwrap();
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&same_inode)
+                    .unwrap()
+                    .write_all(b"+grown")
+                    .unwrap();
+            });
+            if expect_size_error {
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("the sentinel must reject this"),
+                };
+                assert_eq!(
+                    format!("{error:#}"),
+                    format!("{} exceeds its size limit", path_in_line(&path)),
+                    "max={max}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap().as_bytes(),
+                    b"original+grown",
+                    "max={max}: growth inside the window is accepted"
+                );
+            }
+            assert_eq!(
+                fs::read(&canary).unwrap(),
+                b"outside",
+                "the swapped-in symlink must never be read"
+            );
+        }
+    }
+
+    /// A scripted reader: one marker into the caller-owned slice, then a hard
+    /// I/O error. The owner keeps the prefix and wipes it.
+    struct MarkerThenFault {
+        marker: &'static [u8],
+        delivered: bool,
+    }
+
+    impl Read for MarkerThenFault {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.delivered {
+                return Err(std::io::Error::other("injected read fault"));
+            }
+            self.delivered = true;
+            buf[..self.marker.len()].copy_from_slice(self.marker);
+            Ok(self.marker.len())
+        }
+    }
+
+    #[test]
+    fn a_partial_secret_read_reports_the_context_and_keeps_the_prefix_in_its_owner() {
+        let display = path_in_line(Path::new("/tmp/secrets/creds"));
+        let mut data = crate::secret_bytes::SecretBytes::try_with_limit(16).unwrap();
+        let wiped = data.watch_wipe();
+        let error = fill_secret_file(
+            MarkerThenFault {
+                marker: b"MARKER",
+                delivered: false,
+            },
+            &mut data,
+            &display,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error}"), "reading /tmp/secrets/creds");
+        let source = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("the read error is the source");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+        assert_eq!(data.as_bytes(), b"MARKER");
+        drop(data);
+        assert_eq!(wiped.try_recv(), Ok(true), "the failed fill's owner wipes");
+    }
+
+    /// The sentinel: a fill of exactly `cap + 1` is the size error, and the full
+    /// window is present in the same owner until it drops.
+    #[test]
+    fn a_sentinel_fill_is_a_size_error_and_the_window_wipes() {
+        let display = path_in_line(Path::new("/tmp/secrets/creds"));
+        let mut data = crate::secret_bytes::SecretBytes::try_with_limit(5).unwrap();
+        let wiped = data.watch_wipe();
+        let error = fill_secret_file(&b"SENTINEL"[..], &mut data, &display).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "/tmp/secrets/creds exceeds its size limit"
+        );
+        assert_eq!(
+            data.initialized_bytes(),
+            b"SENTI",
+            "the whole window filled"
+        );
+        drop(data);
+        assert_eq!(wiped.try_recv(), Ok(true));
     }
 }
