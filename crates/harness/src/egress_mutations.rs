@@ -6075,12 +6075,13 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        // `config edit` (#739 part C). Each row removes one check the verb's own
-        // integration or PTY control names, so the control has to fail by that
-        // assertion: publication where it must refuse, an accepted unloadable
-        // catalog, a save after an interrupt (at the spawn and between the guard
-        // and the spawn), a retry that ignores a replaced lock, and a question read
-        // while this process lost the terminal's foreground.
+        // `config edit` (#739 part C), plus the pty helper its PTY controls drain
+        // through. Each row removes one check the verb's own integration or PTY
+        // control names, so the control has to fail by that assertion: publication
+        // where it must refuse, an accepted unloadable catalog, a save after an
+        // interrupt (at the spawn and between the guard and the spawn), a retry that
+        // ignores a replaced lock, a question read while this process lost the
+        // terminal's foreground, and a drain that follows the writer.
         Row {
             // A static refusal publishes nothing. A mutant that skips the check
             // writes the invalid bytes, so the row's "the live file is unchanged"
@@ -6142,6 +6143,24 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_peer_that_replaces_only_the_lock_refuses_the_reedit"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // One drain call is bounded by its own clock. Without that check the
+            // drain follows the writer: a descendant that keeps the slave open and
+            // writing holds `Drop` inside the drain instead of reaching `try_wait`.
+            name: r#"pty-drain-follows-the-writer"#,
+            path: r#"crates/agent-vm/tests/support/pty.rs"#,
+            old: r#"        if remaining.is_zero() {
+            return Ok(());
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"pty_driver"#,
+                r#"the_drop_returns_while_a_descendant_keeps_the_terminal_written"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6585,7 +6604,7 @@ fn judge(
             // The harness package holds only the crate this row mutates, so the
             // package scope is the target.
             Run::Crate(_) => None,
-            _ => Some(mutation_target(row.path)),
+            _ => Some(mutation_target(row)),
         };
         let artifacts = package_artifacts(text, &copy.join(package), target);
         let name = target.unwrap_or_else(|| package_name(package));
@@ -6747,8 +6766,16 @@ fn same_file(path: &str, package: &Path) -> bool {
 }
 
 /// The cargo target whose compilation carries a mutation in this file.
-fn mutation_target(path: &str) -> &str {
-    match path.strip_prefix("crates/agent-vm/tests/") {
+fn mutation_target(row: &Row) -> &str {
+    match row.path.strip_prefix("crates/agent-vm/tests/") {
+        // A `tests/support/` file is not a target: it is compiled into each test
+        // binary that `#[path]`-includes it, which the row names. Reading the
+        // support file as its own target reported "never compiled" for a mutation
+        // cargo had in fact rebuilt.
+        Some(stem) if stem.starts_with("support/") => match row.run {
+            Run::AgentTest(target, _) => target,
+            _ => "agent-vm",
+        },
         Some(stem) => stem.trim_end_matches(".rs"),
         None => "agent-vm",
     }

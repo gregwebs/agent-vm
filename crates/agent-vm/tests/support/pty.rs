@@ -25,6 +25,9 @@
 //!   the captured output instead of waiting forever.
 //! - Polling includes the `try_wait` check, so a `POLLHUP`-only state (Linux
 //!   reports that once the child is gone) cannot spin to the deadline.
+//! - Each drain call is bounded by [`DRAIN_SLICE`], not by how long the writer
+//!   keeps the slave writable: a descendant that retains the terminal and keeps
+//!   writing cannot hold the reap inside one drain call.
 
 #![cfg(unix)]
 #![allow(dead_code)]
@@ -115,6 +118,48 @@ fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
     }
 }
 
+/// Drain the master for at most `slice`, and report whether the read end is still
+/// open.
+///
+/// [`read_some`] takes only what is queued, so a caller that drains only queued
+/// output depends on the writer being slower than the reader: while a descendant
+/// keeps the slave open and writing, the caller can be held inside one drain for
+/// as long as the writer feeds it. Waiting here, bounded by the clock, is what
+/// returns control to the caller by a deadline rather than by the writer's
+/// behaviour; `Pty::reap_draining` is the caller that must observe its child and
+/// its own deadline in between.
+fn drain_slice(fd: RawFd, output: &mut Vec<u8>, slice: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + slice;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let timeout = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            // The slice expired: the clock above is the bound, not one poll's
+            // timeout, so this does not return from under it.
+            continue;
+        }
+        if !read_some(fd, output)? {
+            return Ok(());
+        }
+    }
+}
+
 fn write_some(fd: RawFd, payload: &[u8]) -> io::Result<usize> {
     let written = unsafe { libc::write(fd, payload.as_ptr().cast(), payload.len()) };
     if written >= 0 {
@@ -190,6 +235,11 @@ pub struct Pty {
     /// occurrence rather than text an earlier wait already consumed.
     consumed: usize,
 }
+
+/// How long one drain call may keep `reap_draining` from observing its child:
+/// long enough to move a terminal buffer's worth of output, short enough that
+/// `try_wait` and the reap deadline are consulted many times a second.
+const DRAIN_SLICE: Duration = Duration::from_millis(20);
 
 /// How long `Drop` drains a killed child before it closes the master, and how
 /// long it then waits for the write that closing the master interrupts.
@@ -433,6 +483,10 @@ impl Pty {
 
     /// Reap `child` within `limit`, draining the terminal the whole time, and
     /// report its status. `None` means it did not exit in time.
+    ///
+    /// Each iteration drains for at most [`DRAIN_SLICE`], so a slave that keeps
+    /// writing cannot hold this loop inside the drain instead of reaching
+    /// `try_wait` and the deadline above it.
     fn reap_draining(
         &self,
         child: &mut Child,
@@ -443,14 +497,8 @@ impl Pty {
         loop {
             match self.master_fd() {
                 Some(fd) => {
-                    let mut pollfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                        revents: 0,
-                    };
-                    if unsafe { libc::poll(&mut pollfd, 1, 20) } > 0 {
-                        let _ = read_some(fd, output);
-                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = drain_slice(fd, output, remaining.min(DRAIN_SLICE));
                 }
                 // Nothing left to drain: the child's blocked write fails now, so
                 // only the reap is still worth waiting for.

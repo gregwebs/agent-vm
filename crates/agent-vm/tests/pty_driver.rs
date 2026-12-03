@@ -3,9 +3,11 @@
 //! A killed child that has filled the terminal's output buffer is blocked in
 //! `write()` inside `exit()`, and `wait4` cannot return until that write finishes.
 //! `Pty::drop` used to call `kill` then `wait` with nothing reading the master, and
-//! two such children held this suite for two days. These rows state the two halves
-//! of the fix: `wait_for_exit` reports a child that will not leave as a timed-out
-//! wait **with its captured output**, and `Drop` still terminates.
+//! two such children held this suite for two days. These rows state the halves of
+//! the fix: `wait_for_exit` reports a child that will not leave as a timed-out
+//! wait **with its captured output**, `Drop` still terminates, and one drain call
+//! is bounded by the clock rather than by how long a descendant keeps the slave
+//! writable.
 //!
 //! Both bodies run on their own thread and the test watches it through a channel,
 //! so a regression here fails this binary instead of hanging the suite. That is
@@ -50,6 +52,21 @@ fn flooding_and_exiting() -> Command {
     command
 }
 
+/// A child that starts a descendant which keeps the terminal open and keeps
+/// writing to it, then waits for that descendant: the shape a drain that followed
+/// the writer instead of its own bound would never return from.
+///
+/// The descendant stops when a write fails, so closing the master at the end of
+/// `Drop` is what lets it exit.
+const TRICKLE: &str =
+    "/bin/sh -c 'while printf \"trickle-0123456789abcdef\\n\"; do sleep 0.01; done' & wait";
+
+fn descendant_keeping_the_terminal_written() -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", TRICKLE]);
+    command
+}
+
 /// Run `body` on its own thread and fail — rather than wait forever — if the
 /// driver does not come back.
 fn bounded<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'static) -> T {
@@ -89,6 +106,31 @@ fn a_child_that_writes_past_the_buffer_and_never_exits_fails_the_wait() {
     assert!(
         drop_took < Duration::from_secs(11),
         "the drop took {drop_took:?}: the kill-and-drain deadline did not bound it"
+    );
+}
+
+#[test]
+fn the_drop_returns_while_a_descendant_keeps_the_terminal_written() {
+    let (transcript, took) = bounded(
+        "the drop of a child whose descendant keeps writing to the terminal",
+        || {
+            let mut pty = Pty::spawn(&mut descendant_keeping_the_terminal_written(), b"")
+                .expect("spawn under a pty");
+            // Captured output first: the drop's report is built from this buffer.
+            let transcript = pty.wait_for_text("trickle-0123456789abcdef", Duration::from_secs(10));
+            let start = Instant::now();
+            drop(pty);
+            (transcript, start.elapsed())
+        },
+    );
+    assert!(
+        transcript.contains("trickle-0123456789abcdef"),
+        "the driver captured the descendant's output: {transcript}"
+    );
+    assert!(
+        took < Duration::from_secs(11),
+        "the drop took {took:?}: the drain advanced only as fast as the writer and reached no \
+         deadline"
     );
 }
 
