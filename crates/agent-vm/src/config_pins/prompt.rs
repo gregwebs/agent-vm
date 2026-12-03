@@ -171,6 +171,11 @@ pub(crate) fn ask(
     crate::config_gate::checkpoint(crate::config_gate::Stage::QuestionRendered)
         .map_err(io::Error::other)?;
     terminal.verify_foreground()?;
+    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)
+        .map_err(io::Error::other)?;
     terminal.discard_pending_input()?;
     crate::config_gate::checkpoint(crate::config_gate::Stage::InputDiscarded)
         .map_err(io::Error::other)?;

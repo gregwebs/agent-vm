@@ -329,6 +329,9 @@ struct ConfigGate {
     acceptor: Option<std::thread::JoinHandle<()>>,
     /// The stages this gate wants reported; absent, all of them.
     only: Option<String>,
+    /// Every stage this side has read, in arrival order. A row whose claim is that
+    /// a boundary is **not** reached asserts on this rather than on a message.
+    observed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ConfigGate {
@@ -372,7 +375,33 @@ impl ConfigGate {
             stop,
             acceptor: Some(acceptor),
             only: None,
+            observed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// The stages this side has read so far.
+    fn observed(&self) -> Vec<String> {
+        self.observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Forget what has been read so far, for a row that answered an earlier
+    /// question and now observes a later boundary of the same name.
+    fn clear_observed(&self) {
+        self.observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    /// Record one stage name, whichever side read it.
+    fn note(&self, stage: &str) {
+        self.observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(stage.to_owned());
     }
 
     fn attach(&self, command: &mut Command) {
@@ -389,11 +418,23 @@ impl ConfigGate {
     }
 
     fn wait_for(&mut self, wanted: &str, within: Duration) -> std::os::unix::net::UnixStream {
+        self.wait_for_opt(wanted, within)
+            .unwrap_or_else(|| panic!("no checkpoint arrived within {within:?}"))
+    }
+
+    /// [`Self::wait_for`] with "it did not arrive" as an answer rather than a panic,
+    /// for a row whose claim is that a boundary is **not** reached.
+    fn wait_for_opt(
+        &mut self,
+        wanted: &str,
+        within: Duration,
+    ) -> Option<std::os::unix::net::UnixStream> {
+        let deadline = std::time::Instant::now() + within;
         loop {
-            let stream = self
-                .received
-                .recv_timeout(within)
-                .unwrap_or_else(|_| panic!("no checkpoint arrived within {within:?}"));
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Ok(stream) = self.received.recv_timeout(left) else {
+                return None;
+            };
             let mut line = String::new();
             {
                 use std::io::BufRead as _;
@@ -401,8 +442,9 @@ impl ConfigGate {
                     .read_line(&mut line)
                     .expect("read a config-gate stage");
             }
+            self.note(line.trim());
             if line.trim() == wanted {
-                return stream;
+                return Some(stream);
             }
             release(stream);
         }
@@ -431,8 +473,17 @@ impl ConfigGate {
     /// expects the child to stop early still observes its real outcome when it does
     /// not: a checkpoint nobody releases would otherwise be reported as a timeout.
     fn release_rest(self) {
+        let observed = std::sync::Arc::clone(&self.observed);
         std::thread::spawn(move || {
             while let Ok(stream) = self.received.recv_timeout(Duration::from_secs(1)) {
+                let mut line = String::new();
+                {
+                    use std::io::BufRead as _;
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut line);
+                }
+                if let Ok(mut stages) = observed.lock() {
+                    stages.push(line.trim().to_owned());
+                }
                 release(stream);
             }
             // `self` drops here, which stops the acceptor and joins it.
@@ -1447,6 +1498,9 @@ int main(int argc, char **argv) {
     pass(&mut gate, "input-discarded");
     pty.write_all(b"n\r");
     wait_for(&mut pty, "no source was approved", INTERACTION);
+    // The approval question's own flush was entered and completed; this row is about
+    // the re-edit question's, so the record starts empty from here.
+    gate.clear_observed();
     let checkpoint = gate.wait_for("question-rendered", INTERACTION);
     assert!(started.exists(), "the editor started the helper");
     std::fs::write(&marker, b"go").unwrap();
@@ -1457,31 +1511,40 @@ int main(int argc, char **argv) {
         "the helper took the terminal's foreground group"
     );
     release(checkpoint);
-    let mut output = Vec::new();
-    match pty.wait_for_exit(&mut output, INTERACTION) {
-        Ok(status) => {
-            let text = String::from_utf8_lossy(&output);
-            assert_eq!(status.code(), Some(1), "{text}");
-            assert!(
-                text.contains("is not the terminal's foreground process group"),
-                "the explicit foreground sentence is printed: {text}"
-            );
-            assert!(
-                !text.contains("no answer was read"),
-                "no answer was read is a different outcome: {text}"
-            );
-        }
-        Err(error) => {
-            // The mutant stops at the flush with `SIGTTOU`; that is the oracle,
-            // not a timeout to be excused.
-            assert!(
-                !stopped_now(pid),
-                "the child reached the input flush while backgrounded ({error})"
-            );
-            panic!("the child neither refused nor stopped: {error}");
-        }
+    // The run's own boundary immediately before the flush. The row's claim is that
+    // the flush is never entered, so this asserts on the observed stage and not on
+    // the refusal sentence: a run that reaches this checkpoint has discarded queued
+    // input while backgrounded, whatever it then says.
+    let flush = gate.wait_for_opt("input-flush", Duration::from_secs(2));
+    if let Some(stream) = flush {
+        release(stream);
     }
-    assert!(!stopped_now(pid), "the flush was never entered");
+    assert!(
+        !gate.observed().iter().any(|stage| stage == "input-flush"),
+        "the run entered the input flush while backgrounded: {:?}",
+        pty.transcript()
+    );
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .unwrap_or_else(|error| {
+            panic!(
+                "the child neither refused nor stopped: {error}
+{}",
+                pty.transcript()
+            )
+        });
+    let text = String::from_utf8_lossy(&output).into_owned();
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("is not the terminal's foreground process group"),
+        "the explicit foreground sentence is printed: {text}"
+    );
+    assert!(
+        !text.contains("no answer was read"),
+        "no answer was read is a different outcome: {text}"
+    );
+    assert!(!stopped_now(pid), "the child never stopped at the flush");
     assert!(h.manifest().is_none(), "nothing was recorded");
 }
 
@@ -1544,13 +1607,18 @@ fn queued_input_before_the_flush_cannot_answer_the_reedit_question() {
     // Exactly one fresh answer, sent only after the flush completed.
     pty.write_all(b"n\r");
     release(discarded);
+    // A mutant that skipped the flush answers from the queued `y` and runs a second
+    // editor. Releasing every later checkpoint lets it reach the counter this row
+    // names instead of parking at a gate nobody releases, and the counter is
+    // asserted before the exit status so the failure names the extra editor.
+    gate.release_rest();
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
-    assert_eq!(status.code(), Some(1), "{declined}{output}");
     assert_eq!(
-        std::fs::read_to_string(&counter).unwrap().trim(),
+        std::fs::read_to_string(&counter).unwrap_or_default().trim(),
         "1",
         "the prequeued `y` was flushed instead of starting a second editor: {output}"
     );
+    assert_eq!(status.code(), Some(1), "{declined}{output}");
 }
 
 #[test]

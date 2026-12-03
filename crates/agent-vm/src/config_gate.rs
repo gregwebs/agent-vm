@@ -70,6 +70,11 @@ pub(crate) enum Stage {
     /// verified again. A process group that changes here must be refused before
     /// any input is discarded or read.
     QuestionRendered,
+    /// The foreground was verified again and the queued input has not been
+    /// discarded yet: a process group that changed here must be refused **before**
+    /// the flush, and a test that means "the flush was never entered" says so by
+    /// this stage never arriving rather than by reading the refusal sentence.
+    InputFlush,
     /// The queued input was just discarded and the answer has not been read: a
     /// byte written before this point must not answer the question.
     InputDiscarded,
@@ -91,6 +96,7 @@ impl Stage {
             Self::EditPublished => "edit-published",
             Self::EditorDecided => "editor-decided",
             Self::QuestionRendered => "question-rendered",
+            Self::InputFlush => "input-flush",
             Self::InputDiscarded => "input-discarded",
         }
     }

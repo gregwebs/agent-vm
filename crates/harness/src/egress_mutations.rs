@@ -6550,8 +6550,14 @@ fn ledger() -> Vec<Row> {
             name: r#"edit-question-skips-the-foreground-recheck"#,
             path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
             old: r#"    terminal.verify_foreground()?;
-    terminal.discard_pending_input()?;"#,
-            new: r#"    terminal.discard_pending_input()?;"#,
+    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)"#,
+            new: r#"    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"losing_the_foreground_after_the_reedit_question"#,
