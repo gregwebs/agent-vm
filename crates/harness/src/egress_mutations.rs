@@ -6491,6 +6491,21 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // The reload is a read, not an assumption: a mutant that reports it as
+            // healthy skips the second catalog build, which is the half of the row
+            // that only the reload can catch.
+            name: r#"edit-reload-reports-what-it-assumed"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    let observed = validate(paths, revision);"#,
+            new: r#"    let observed = Validation::Loads;"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // The reload's conflict sentence says only what that path knows: it never
             // read the replacement, so it cannot say what the current bytes need.
             name: r#"edit-claims-a-new-approval-is-needed"#,
