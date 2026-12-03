@@ -255,7 +255,7 @@ holding `config.lock` then `pins.lock` from the final verification through the
 `pins.json` rename, so an approval cannot be recorded for a config that a writer
 replaced — the pair stops the writer, and the second check catches a same-user
 write that has completed before it reads. Decision 7's order is therefore the order every commit that needs both locks
-uses, not `rm`'s alone. **Amended in 0.8.16:** `config edit` (ADR-0085
+uses, not `rm`'s alone. **Amended in 0.8.19:** `config edit` (ADR-0085
 Decision 6) uses the same pair and the same order, and it is the first caller to
 bind its validation and its approval to the revision `save` returned. #749 owns
 `default_tools`, `use_tools`, and `RawConfig`; the writer preserves those keys

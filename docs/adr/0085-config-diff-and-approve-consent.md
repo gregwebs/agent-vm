@@ -3,12 +3,12 @@
 ## Status
 
 Accepted for [#739](https://github.com/gregwebs/agent-vm/issues/739) parts B and C.
-Release: **0.8.15** (`diff`, `approve`), **0.8.16** (`edit`). Amends
+Release: **0.8.15** (`diff`, `approve`), **0.8.19** (`edit`). Amends
 [ADR-0077](0077-pinned-config-sources.md) Decision 3 (the review entry points and
 the non-interactive approval) and
 [ADR-0078](0078-project-config-writer.md)'s follow-on work (the project-config
 revision fence). Part A of #739 shipped `config show` and `config rm` in 0.8.9;
-part C shipped `config edit` in 0.8.16 (Decision 6).
+part C shipped `config edit` in 0.8.19 (Decision 6).
 
 ## Context
 

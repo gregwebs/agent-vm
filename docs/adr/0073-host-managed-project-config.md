@@ -206,7 +206,7 @@ the commands that treat it as fatal do so exactly as before.
 
 - **Breaking (0.8.0).** A repository that shipped `.agent-vm/config.toml` loses
   its verbs. `doctor` names the file and the fix. `USAGE.md` documents the
-  migration, which 0.8.16 runs through `agent-vm config edit` (ADR-0085
+  migration, which 0.8.19 runs through `agent-vm config edit` (ADR-0085
   Decision 6) instead of a hand-written file.
 - The project tier is now a **per-project, per-host** file. A config that was
   committed for a team no longer travels with the repository: team-shared tools
