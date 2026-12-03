@@ -181,9 +181,21 @@ build_agentd() (
     # every invocation -- even a full Docker layer-cache hit -- forces a full
     # rebuild of microsandbox-filesystem/runtime/sdk/cli (and, transitively,
     # agent-vm) on every run regardless of whether anything changed. Only
-    # replace build/agentd, and thus only touch its mtime, when the built
-    # binary's content actually differs.
+    # replace build/agentd when the built binary's content actually differs.
     if [[ -f build/agentd ]] && cmp -s "$staged" build/agentd; then
+        local source newest_source=
+        while IFS= read -r source; do
+            if [[ -z "$newest_source" || "$source" -nt "$newest_source" ]]; then
+                newest_source="$source"
+            fi
+        done < <(find -L crates/agentd crates/protocol -type f -print)
+
+        # Mirror build.rs's stale-artifact test: a newer source makes Cargo
+        # reject this otherwise identical artifact. Do not touch unconditionally:
+        # that forces a full vendored rebuild on every run.
+        if [[ -n "$newest_source" && "$newest_source" -nt build/agentd ]]; then
+            touch build/agentd
+        fi
         rm -f "$staged"
     else
         mv -f "$staged" build/agentd
