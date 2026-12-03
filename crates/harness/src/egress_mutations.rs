@@ -6079,8 +6079,8 @@ fn ledger() -> Vec<Row> {
         // integration or PTY control names, so the control has to fail by that
         // assertion: publication where it must refuse, an accepted unloadable
         // catalog, a save after an interrupt (at the spawn and between the guard
-        // and the spawn), and a question read while this process lost the
-        // terminal's foreground.
+        // and the spawn), a retry that ignores a replaced lock, and a question read
+        // while this process lost the terminal's foreground.
         Row {
             // A static refusal publishes nothing. A mutant that skips the check
             // writes the invalid bytes, so the row's "the live file is unchanged"
@@ -6116,14 +6116,33 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             // A delivery this process recorded vetoes publication even when the
-            // editor handled the signal and exited 0. The zero-exit row is the
-            // control: a signalled child would be rejected by the status gate and
-            // mask this mutant.
+            // editor handled the signal and exited 0. Both halves of the section-6
+            // boundary are controls: a delivery **while the editor runs**, and a
+            // delivery **after the guard is installed and before the spawn** — the
+            // window a per-attempt reset placed after the spawn would erase, which
+            // the pre-spawn control observes and neither control can miss.
             name: r#"edit-publishes-after-an-interrupt"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
             old: r#"    if let Some(signal) = signals.interrupted() {"#,
             new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
             run: Run::AgentTest(r#"config_cmd_pty"#, r#"an_interrupt_"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The post-save retry compares the whole base, not only the published
+            // revision: a peer that replaces `config.lock` alone leaves
+            // `config.toml`'s identity and digest identical, so a comparison that
+            // dropped the lock starts a second editor and publishes this run's
+            // bytes under the peer's coordination epoch.
+            name: r#"edit-retry-ignores-the-lock-identity"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"        self.route == other.route && self.file == other.file"#,
+            new: r#"        self.route.levels == other.route.levels && self.file == other.file"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_peer_that_replaces_only_the_lock_refuses_the_reedit"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

@@ -885,6 +885,18 @@ impl ConfigSnapshot {
             ConfigFileState::Present { bytes, .. } => Some(bytes),
         }
     }
+
+    /// Does this observation describe the same store, coordination lock and file as
+    /// `other`?
+    ///
+    /// [`Self::revision`] is only the file: `(device, inode)` plus the digest of its
+    /// bytes. A retry that is comparing itself against a publication therefore needs
+    /// the route levels and `config.lock` too, or a peer that replaced just the lock
+    /// keeps the revision and the retry publishes under a coordination epoch this
+    /// run never held.
+    pub(crate) fn same_base(&self, other: &Self) -> bool {
+        self.route == other.route && self.file == other.file
+    }
 }
 
 /// A raw observation of `config.toml`, for [`ProjectConfigStore::remove`].

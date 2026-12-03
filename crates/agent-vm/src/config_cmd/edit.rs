@@ -105,24 +105,28 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     let mut terminal = crate::config_pins::prompt::StdTerminal::detect();
 
     let base = snapshot;
-    // The revision a post-publish retry must find. `None` until this invocation
-    // publishes, because a pre-save retry keeps the original snapshot.
-    let mut cas: Option<ProjectRevision> = None;
+    // The store state a post-publish retry must still find. `None` until this
+    // invocation publishes, because a pre-save retry keeps the original snapshot.
+    // It is the whole snapshot rather than the revision, because a peer that
+    // replaces only `config.lock` keeps the revision and changes the coordination
+    // epoch a retry would publish under.
+    let mut cas: Option<ConfigSnapshot> = None;
     let mut published_ever = false;
     let mut asked: Option<ProjectRevision> = None;
 
     loop {
         // Which snapshot this attempt edits. A retry after a publication takes a
-        // fresh one and refuses any that is not the revision we published: a peer
-        // rename with identical bytes is still a different file, and adopting it
-        // would authorize overwriting their inode.
+        // fresh one and refuses any that does not describe the same store, lock and
+        // file: a peer rename with identical bytes is still a different file, and
+        // replacing only `config.lock` starts a different coordination epoch. Both
+        // would authorize publishing over a base this run never published in.
         let attempt_base = match cas {
             None => base.clone(),
-            Some(expected) => {
+            Some(ref expected) => {
                 let fresh = store
                     .snapshot()
                     .context("re-reading this project's config store")?;
-                if fresh.revision() != Some(expected) {
+                if !fresh.same_base(expected) {
                     say(
                         &mut err,
                         format_args!(
@@ -309,7 +313,7 @@ fn publish_and_report(
     bytes: &[u8],
     terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
     err: &mut std::io::Stderr,
-    cas: &mut Option<ProjectRevision>,
+    cas: &mut Option<ConfigSnapshot>,
     published_ever: &mut bool,
     asked: &mut Option<ProjectRevision>,
 ) -> Result<Step> {
@@ -353,15 +357,16 @@ fn publish_and_report(
         });
     };
     *published_ever = true;
-    *cas = Some(revision);
 
     // Early advisory check: a peer's replacement here is a conflict, reported as
     // such. It is advisory only, because a replacement between it and the verified
     // read below is still possible and that read is what must catch it. The
     // removal marker is re-checked here so a config with no pinned sources cannot
-    // skip it by never reading pins.
+    // skip it by never reading pins. The snapshot it took is the base a retry is
+    // compared against, so the retry checks the same store, lock and file this
+    // check just saw.
     match advisory(store, paths, &revision) {
-        Ok(()) => {}
+        Ok(post_save) => *cas = Some(post_save),
         Err(Advisory::Conflict(message)) => {
             say(err, format_args!("{message}"))?;
             return Ok(Step::Done(1));
@@ -655,12 +660,13 @@ enum Advisory {
 }
 
 /// The advisory post-save check: the store still describes `revision`, and no
-/// `config rm` marker is live.
+/// `config rm` marker is live. On success the snapshot it took is returned, because
+/// it is the base a retry must still find.
 fn advisory(
     store: &ProjectConfigStore,
     paths: &ConfigPaths,
     revision: &ProjectRevision,
-) -> std::result::Result<(), Advisory> {
+) -> std::result::Result<ConfigSnapshot, Advisory> {
     let fresh = store.snapshot().map_err(Advisory::Error)?;
     if fresh.revision() != Some(*revision) {
         return Err(Advisory::Conflict(format!(
@@ -674,7 +680,7 @@ fn advisory(
     {
         return Err(Advisory::Removal(error));
     }
-    Ok(())
+    Ok(fresh)
 }
 
 /// What one validation pass observed.

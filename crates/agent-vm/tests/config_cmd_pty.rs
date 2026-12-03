@@ -1305,6 +1305,77 @@ fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
     assert_eq!(after.2, bytes);
 }
 
+/// The retry boundary is the whole store, not only the file: a peer that replaces
+/// **only** `config.lock` leaves `config.toml`'s identity and digest untouched, so
+/// a comparison on the revision alone would start a second editor under a
+/// coordination epoch this run never published in.
+#[test]
+fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let h = Harness::new();
+    // Live but unloadable: that is what offers the re-edit question after a save.
+    let unloadable = body_file(
+        &h,
+        "nope-lock.toml",
+        b"image = \"nope:image\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    // A second editor would publish this, so the refusal is observed as an exit
+    // status rather than as another question.
+    let loadable = body_file(
+        &h,
+        "loadable-lock.toml",
+        b"image = \"example.com/lock:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let counter = h.fixtures.path().join("count-lock");
+    let editor = script(
+        &h,
+        "lock-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {first:?} \"$last\"; else cp {second:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            first = unloadable,
+            second = loadable,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("saved "), "{printed}");
+
+    let live_before = live_identity(&h);
+    let lock = h.store_dir().join("config.lock");
+    let lock_before = std::fs::metadata(&lock)
+        .expect("the save bootstrapped config.lock")
+        .ino();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_after = std::fs::metadata(&lock).unwrap().ino();
+    assert_ne!(lock_before, lock_after, "the lock is a different inode");
+
+    pty.write_all(b"y\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{printed}{tail}");
+    assert!(
+        tail.contains("the config was replaced while you were editing"),
+        "the refusal names the replacement: {tail}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "no second editor was started under the peer's lock: {tail}"
+    );
+    assert_eq!(
+        live_identity(&h),
+        live_before,
+        "only the lock was replaced, so the file's identity and bytes still match"
+    );
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().ino(),
+        lock_after,
+        "the peer's lock is untouched"
+    );
+}
+
 /// The headless advice must be followable: the row **executes** it — approve on a
 /// foreground terminal, then read the same project again — rather than asserting
 /// the sentence.
