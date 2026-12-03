@@ -1053,24 +1053,117 @@ impl Route {
 /// coordination state. The refusal is decided on routes, so a symlink into the
 /// store and a name in a store that has not been created yet arrive here; a `..`
 /// is resolved by the canonical route of the deepest existing ancestor before
-/// any name is compared.
+/// any name is compared. The sentence quotes the root as `$TMPDIR` spells it,
+/// because that is the knob the remedy asks the operator to change.
 fn store_refusal(root: &Path, store_dir: &Path) -> Option<String> {
     if !Route::of(root).is_within(&Route::of(store_dir)) {
         return None;
     }
     Some(format!(
-        "config edit: {} is this project's config store {} or inside it; set TMPDIR to a \
-         directory outside the store, or unset it to use /tmp",
+        "config edit: {} is this project's config store {} or inside it, as TMPDIR spells it; \
+         set TMPDIR to a directory outside the store, or unset it to use /tmp",
         crate::one_line::quoted_path(root),
         crate::one_line::quoted_path(store_dir)
     ))
+}
+
+/// The owner the root's **own parent** is judged to have.
+///
+/// A non-root test cannot create a directory owned by another user, so the one
+/// refusal that names a foreign owner would otherwise have no fixture. The
+/// override is asked once, for the directory above the root; every directory
+/// above that is judged by its real owner.
+fn parent_owner(measured: u32) -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(uid) = std::env::var("AGENT_VM_TEST_PARENT_OWNER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return uid;
+    }
+    measured
+}
+
+/// Why a directory above `root` cannot hand it the name it was given, or `None`
+/// when every one of them is admitted.
+///
+/// The root's own owner and mode decide whether the edited copy may live *there*;
+/// each directory above it decides whether the root's **name** can be swapped for
+/// another directory while this run holds it. Admission is the same answer at both
+/// ends, with one class the root itself never needs: a directory owned by root
+/// with no group or other write. Root is trusted with the whole tree, and it owns
+/// the containment of every `$TMPDIR` a stock system offers (`/`, `/private`,
+/// `/private/var/folders`), so refusing a root-owned ancestor would refuse the
+/// ordinary path — while a `0777` `$TMPDIR` above an otherwise private root would
+/// still let a peer rename that root.
+///
+/// The walk is over the **resolved** route, so a symlinked parent is judged as the
+/// directory it leads to: admitted when that directory is admitted, and refused as
+/// the store when it leads there (by [`store_refusal`], before this runs). A `..`
+/// cannot reach here, because a canonical route holds none.
+fn parent_refusal(root: &Path) -> Option<String> {
+    let route = Route::of(root);
+    // A root that does not exist yet has no run to protect; resolving it as itself
+    // refuses it first, with the sentence that names the missing path.
+    if !route.missing.is_empty() {
+        return None;
+    }
+    let euid = crate::host_paths::current_euid();
+    for (depth, ancestor) in route.base.ancestors().skip(1).enumerate() {
+        let Ok(stat) = rustix::fs::statat(rustix::fs::CWD, ancestor, AtFlags::SYMLINK_NOFOLLOW)
+        else {
+            return Some(format!(
+                "config edit: {} is not admitted, because the directory above it, {}, cannot be \
+                 read; set TMPDIR to a directory whose parents root or you own, or unset it to \
+                 use /tmp",
+                crate::one_line::quoted_path(root),
+                crate::one_line::quoted_path(ancestor)
+            ));
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Some(format!(
+                "config edit: {} is not admitted, because the directory above it, {}, is not a \
+                 plain directory; set TMPDIR to a directory whose parents root or you own, or \
+                 unset it to use /tmp",
+                crate::one_line::quoted_path(root),
+                crate::one_line::quoted_path(ancestor)
+            ));
+        }
+        let mode = crate::config_authority::raw_mode_u32(stat.st_mode) & 0o7777;
+        let owner = if depth == 0 {
+            parent_owner(stat.st_uid)
+        } else {
+            stat.st_uid
+        };
+        let system_sticky = owner == 0 && mode & 0o1000 != 0;
+        let foreign = owner != 0 && owner != euid;
+        let writable = mode & 0o022 != 0;
+        if system_sticky || (!foreign && !writable) {
+            continue;
+        }
+        let why = if foreign {
+            format!("is owned by another user ({owner})")
+        } else {
+            format!("is writable by the group or by others (mode {mode:04o})")
+        };
+        return Some(format!(
+            "config edit: {} is not admitted, because the directory above it, {}, {why}; set \
+             TMPDIR to a directory whose parents only root or you can write to, or unset it to \
+             use /tmp",
+            crate::one_line::quoted_path(root),
+            crate::one_line::quoted_path(ancestor)
+        ));
+    }
+    None
 }
 
 /// The admitted directory a scratch directory is created in.
 ///
 /// Admitted means the system sticky directory (`/tmp`: root-owned and sticky) or a
 /// directory this euid owns with no group or other write, and never the project's
-/// config store or anything beneath it. A path that is merely
+/// config store or anything beneath it. Its **parents** are admitted by
+/// [`parent_refusal`], because a name a peer can replace above the root reaches the
+/// editor even when every mode of the root itself is right. A path that is merely
 /// "not the store" is not enough: on a `0777` non-sticky root a leaf can be
 /// replaced while our descriptor still reads the original, which is why the name
 /// handed to the editor is verified against the descriptor at hand-off and again
@@ -1116,7 +1209,7 @@ impl ScratchRoot {
                 crate::one_line::quoted_path(&path)
             ));
         }
-        let mode = crate::config_authority::raw_mode_u32(stat.st_mode);
+        let mode = crate::config_authority::raw_mode_u32(stat.st_mode) & 0o7777;
         let euid = crate::host_paths::current_euid();
         let system_sticky = stat.st_uid == 0 && mode & 0o1000 != 0;
         let ours = stat.st_uid == euid && mode & 0o022 == 0;
@@ -1127,6 +1220,9 @@ impl ScratchRoot {
                  unset it to use /tmp",
                 crate::one_line::quoted_path(&path)
             ));
+        }
+        if let Some(refusal) = parent_refusal(&path) {
+            return Err(anyhow!(refusal));
         }
         Ok(Self { fd, path })
     }

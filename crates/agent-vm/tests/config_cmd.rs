@@ -792,8 +792,13 @@ fn scratch_dirs_under(root: &Path) -> Vec<PathBuf> {
 /// The mode `save` gives the store: owner-only, so a store used as `$TMPDIR`
 /// passes the private-directory rule and only the store exclusion can refuse.
 fn make_private(path: &Path) {
+    make_writable(path, 0o700);
+}
+
+/// One exact mode, so a refusal can be about that mode and nothing else.
+fn make_writable(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -1320,6 +1325,229 @@ fn a_scratch_root_inside_a_store_that_does_not_exist_yet_is_refused() {
     assert!(
         !h.store_dir().exists(),
         "the refusal created the store it refused"
+    );
+}
+
+/// A world-writable parent that is not sticky: the root's own mode is private, and
+/// a peer can still rename it, so the name the editor would be handed is not the
+/// directory this run created. Only the parent rule can refuse this root.
+#[test]
+fn a_scratch_root_under_a_world_writable_parent_is_refused() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let parent = h.fixtures.path().join("world-writable");
+    std::fs::create_dir(&parent).unwrap();
+    make_writable(&parent, 0o777);
+    let root = parent.join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+    let fixture = Fixture::new(&h, "world-writable-parent").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", root.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the directory above it"),
+        "the parent is the reason, not the root: {stderr}"
+    );
+    assert!(
+        stderr.contains("is writable by the group or by others (mode 0777)"),
+        "the mode is named as the reason: {stderr}"
+    );
+    assert!(
+        stderr.contains(&parent.canonicalize().unwrap().display().to_string()),
+        "the sentence names the resolved parent: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a name a peer can repoint: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&root).is_empty(),
+        "the refusal created nothing: {:?}",
+        scratch_dirs_under(&root)
+    );
+}
+
+/// A parent this user owns with group write: no other user can reach the root, and
+/// a same-group peer can still rename it, so the modes of the root alone do not
+/// admit it.
+#[test]
+fn a_scratch_root_under_a_group_writable_parent_is_refused() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let parent = h.fixtures.path().join("group-writable");
+    std::fs::create_dir(&parent).unwrap();
+    make_writable(&parent, 0o770);
+    let root = parent.join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+    let fixture = Fixture::new(&h, "group-writable-parent").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", root.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is writable by the group or by others (mode 0770)"),
+        "the group write bit is the reason: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may run: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&root).is_empty(),
+        "the refusal created nothing: {:?}",
+        scratch_dirs_under(&root)
+    );
+}
+
+/// A parent owned by a user who is neither root nor this one. That owner can
+/// rename the root, so the name is not this run's — the same refusal a write bit
+/// earns, for the other reason. A non-root test cannot create such a directory, so
+/// a debug build is told which owner the root's own parent is judged to have.
+#[test]
+fn a_scratch_root_under_a_parent_owned_by_another_user_is_refused() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let root = h.fixtures.path().join("foreign-parent-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+    let fixture = Fixture::new(&h, "foreign-parent").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(
+        &h,
+        &[
+            ("TMPDIR", root.to_str().unwrap()),
+            ("AGENT_VM_TEST_PARENT_OWNER", "4242"),
+        ],
+    );
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is owned by another user (4242)"),
+        "the owner is named as the reason: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may run: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&root).is_empty(),
+        "the refusal created nothing: {:?}",
+        scratch_dirs_under(&root)
+    );
+}
+
+/// The ordinary path, and the one the parent rule must not break: `/tmp` is the
+/// system sticky directory, whose parent `/` is root-owned with no group or other
+/// write, so a run with `TMPDIR` unset still edits.
+#[test]
+fn a_scratch_root_in_the_system_sticky_directory_is_accepted() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let body = b"image = \"example.com/sticky:1\"\n";
+    let fixture = Fixture::new(&h, "sticky-root").body(body);
+    let out = fixture.edit(&h, &[("TMPDIR", "/tmp")]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let argv = fixture.argv();
+    assert_eq!(argv.len(), 1, "one buffer argument: {argv:?}");
+    let buffer = PathBuf::from(&argv[0]);
+    assert_eq!(
+        buffer.parent().unwrap().parent().unwrap(),
+        Path::new("/tmp").canonicalize().unwrap(),
+        "the copy lives directly in the system sticky directory"
+    );
+    assert_eq!(fixture.dirmode(), Some(0o700), "the copy is owner-only");
+    // The edit proceeded, and the directory it ran in was deleted on success.
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
+    assert!(
+        !buffer.parent().unwrap().exists(),
+        "a fully successful run deletes the edited copy"
+    );
+}
+
+/// A parent that is a symbolic link: the parent rule is applied to the route the
+/// link resolves to, so a name below a link to an admitted directory is admitted —
+/// the same resolution the store exclusion uses, one answer for both.
+#[test]
+fn a_symlinked_parent_is_judged_as_the_directory_it_resolves_to() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let private = h.fixtures.path().join("private-parent");
+    std::fs::create_dir(&private).unwrap();
+    make_private(&private);
+    let link = h.fixtures.path().join("link-to-private");
+    std::os::unix::fs::symlink(&private, &link).unwrap();
+    let root = link.join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+    let body = b"image = \"example.com/linked:1\"\n";
+    let fixture = Fixture::new(&h, "linked-parent").body(body);
+    let out = fixture.edit(&h, &[("TMPDIR", root.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let argv = fixture.argv();
+    assert_eq!(argv.len(), 1, "one buffer argument: {argv:?}");
+    let buffer = PathBuf::from(&argv[0]);
+    assert_eq!(
+        buffer.parent().unwrap().parent().unwrap(),
+        root.canonicalize().unwrap(),
+        "the copy lives in the directory the link leads to"
+    );
+    assert_eq!(fixture.dirmode(), Some(0o700));
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), body);
+}
+
+/// A symlinked parent that leads into the store: the same resolution makes it the
+/// store, and the store exclusion — which is decided on routes, not spellings — is
+/// what refuses it, before the parent rule is asked.
+#[test]
+fn a_symlinked_parent_that_resolves_into_the_store_is_refused() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    make_private(&h.store_dir());
+    let link = h.fixtures.path().join("link-parent-into-store");
+    std::os::unix::fs::symlink(h.store_dir(), &link).unwrap();
+    let root = link.join("scratch-root");
+    let before = std::fs::read(h.project_config()).unwrap();
+    let fixture = Fixture::new(&h, "linked-store-parent").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", root.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is this project's config store"),
+        "a parent that resolves into the store is the store: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a route into the store: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&h.store_dir()).is_empty(),
+        "nothing was created in the store: {:?}",
+        scratch_dirs_under(&h.store_dir())
     );
 }
 

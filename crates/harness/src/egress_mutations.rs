@@ -6219,6 +6219,22 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // Admission judges the root's own owner and mode, and then every
+            // directory above it. A mutant that skips that second walk admits a
+            // root under a `0777` non-sticky parent, so the run hands the editor a
+            // name a peer can repoint for as long as the copy is held.
+            name: r#"edit-admits-a-root-under-an-open-parent"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(refusal) = parent_refusal(&path) {"#,
+            new: r#"        if let Some(refusal) = parent_refusal(&path).filter(|_| false) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_scratch_root_under_a_world_writable_parent_is_refused"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // One drain call is bounded by its own clock. Without that check the
             // drain follows the writer: a descendant that keeps the slave open and
             // writing holds `Drop` inside the drain instead of reaching `try_wait`.
