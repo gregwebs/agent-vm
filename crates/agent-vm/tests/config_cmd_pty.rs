@@ -702,6 +702,70 @@ fn a_static_refusal_on_a_retry_says_nothing_more_was_written() {
     );
 }
 
+/// A no-op wrote nothing, so a refusal after it may not repeat an earlier save: the
+/// static check on the retry says `nothing was written`, which is true of a run
+/// whose only change was to read the file and find it already correct.
+#[test]
+fn a_static_refusal_after_a_no_op_claims_no_earlier_save() {
+    let h = Harness::new();
+    write(
+        &h.source(),
+        b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    let unchanged = b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n";
+    write(&h.project_config(), unchanged);
+    let invalid = body_file(
+        &h,
+        "noop-then-invalid.toml",
+        b"[[sources]\nname = \"home\"\n",
+    );
+    let counter = h.fixtures.path().join("count-noop-static");
+    let editor = script(
+        &h,
+        "noop-then-invalid-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 2 ]; then cp {invalid:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            invalid = invalid,
+        ),
+    );
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    // The first attempt changes nothing: the review is declined, and the operator
+    // asks for another edit anyway.
+    send_answer(&mut gate, &mut pty, APPROVE_ONE, "n\r");
+    wait_for(&mut pty, "no source was approved in this run", INTERACTION);
+    send_answer(&mut gate, &mut pty, REEDIT, "y\r");
+    // Either refusal sentence contains "was written", so this wait names the
+    // boundary without assuming which claim the run makes; the assertions below are
+    // what decide it.
+    let refused = wait_for(&mut pty, "was written", INTERACTION);
+    assert!(
+        refused.contains("nothing was written"),
+        "this run published nothing, so the plain sentence is the true one: {refused}"
+    );
+    assert!(
+        !refused.contains("nothing more was written"),
+        "and there is no earlier save to stand: {refused}"
+    );
+    assert!(
+        !refused.contains("saved earlier"),
+        "the earlier save is the one claim a no-op may not make: {refused}"
+    );
+    send_answer(&mut gate, &mut pty, REEDIT, "n\r");
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{refused}{tail}");
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "2",
+        "the retry ran a second editor: {tail}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        unchanged,
+        "and nothing was published over the file"
+    );
+}
+
 /// Wait for the child's exit, returning its status and everything it printed.
 fn wait_for_exit_text(pty: &mut Pty, deadline: Duration) -> (std::process::ExitStatus, String) {
     let mut output = Vec::new();
@@ -1255,12 +1319,20 @@ fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
     assert!(
-        output.contains("the config changed after it was saved"),
-        "{output}"
+        output.contains("the config changed after this run read it"),
+        "this run published nothing, so `after it was saved` would be false: {output}"
     );
     assert!(
         output.contains("1 source(s) were approved and recorded in this run"),
         "the conflict carries what this run recorded, and nothing it did not: {output}"
+    );
+    assert!(
+        !output.contains("a new approval is needed"),
+        "this path never read the replacement, so it cannot say what it needs: {output}"
+    );
+    assert!(
+        output.contains("this run did not approve or validate the current bytes"),
+        "it says what it knows: {output}"
     );
     let manifest =
         String::from_utf8_lossy(&h.manifest().expect("the original approval was recorded"))

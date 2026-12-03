@@ -349,7 +349,7 @@ fn publish_and_report(
     terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
     err: &mut std::io::Stderr,
     cas: &mut Option<ConfigSnapshot>,
-    published_ever: &mut bool,
+    wrote_ever: &mut bool,
     asked: &mut Option<ProjectRevision>,
 ) -> Result<Step> {
     // The static check runs before anything is published, and says so.
@@ -357,7 +357,12 @@ fn publish_and_report(
         // A retry after this run already published has written something, so the
         // refusal may not say "nothing was written": what it may say is that this
         // attempt wrote nothing more, and that the earlier save still stands.
-        let written = if *published_ever {
+        // A retry after this run really wrote the config has written something,
+        // so the refusal may not say "nothing was written": what it may say is that
+        // this attempt wrote nothing more, and that the earlier save still stands —
+        // which the retry verified when it re-read the store and found the same
+        // route, lock and file this run published under.
+        let written = if *wrote_ever {
             "nothing more was written; the config this run saved earlier stands"
         } else {
             "nothing was written"
@@ -385,13 +390,13 @@ fn publish_and_report(
         .is_some_and(|existing| existing.as_bytes() == bytes);
     let published = if unchanged {
         match base.revision() {
-            Some(revision) => Some(revision),
+            Some(revision) => Some((revision, false)),
             None => publish(store, base, bytes, err)?,
         }
     } else {
         publish(store, base, bytes, err)?
     };
-    let Some(revision) = published else {
+    let Some((revision, wrote)) = published else {
         // `publish` reported the refusal or error; the copy is kept by the caller.
         return Ok(if offer_reedit(terminal, err)? {
             Step::Retry
@@ -399,8 +404,25 @@ fn publish_and_report(
             Step::Done(1)
         });
     };
-    *published_ever = true;
+    if wrote {
+        *wrote_ever = true;
+    }
+    // What this run may say it wrote. A no-op is `unchanged`: the writer was not
+    // called for it, and every sentence below states this rather than `saved`.
+    let wrote = if !wrote {
+        Wrote::Unchanged
+    } else if base.revision().is_none() && bytes == HOME_SOURCES_SEED.as_bytes() {
+        // An absent file saved back from its seed: `save` had to run — creating the
+        // config was the point — and the outcome table names that case `created`.
+        Wrote::Created
+    } else {
+        Wrote::Saved
+    };
 
+    // The boundary a replacement has to land at to be classified by the advisory:
+    // this run's revision is published (or was already the file's) and the store has
+    // not been re-read.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::EditPublished)?;
     // Early advisory check: a peer's replacement here is a conflict, reported as
     // such. It is advisory only, because a replacement between it and the verified
     // read below is still possible and that read is what must catch it. The
@@ -408,7 +430,7 @@ fn publish_and_report(
     // skip it by never reading pins. The snapshot it took is the base a retry is
     // compared against, so the retry checks the same store, lock and file this
     // check just saw.
-    match advisory(store, paths, &revision) {
+    match advisory(store, paths, &revision, wrote) {
         Ok(post_save) => *cas = Some(post_save),
         Err(Advisory::Conflict(message)) => {
             say(err, format_args!("{message}"))?;
@@ -421,33 +443,23 @@ fn publish_and_report(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; {error:#}",
+                    "config: {} {}; {error:#}",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
             return Ok(Step::Done(1));
         }
-        Err(Advisory::Error(error)) => return Err(error),
     }
     crate::config_gate::checkpoint(crate::config_gate::Stage::SavedAdvisoryChecked)?;
-
-    // The one outcome where this run wrote the store's config but published nothing
-    // of the operator's own: an absent file saved back from its seed. `save` had to
-    // run — creating the config was the point — and the outcome table names that
-    // case `created`, not `saved`.
-    let created_from_seed = base.revision().is_none() && bytes == HOME_SOURCES_SEED.as_bytes();
-    let verb = if created_from_seed {
-        "created"
-    } else {
-        "saved"
-    };
 
     match validate(paths, &revision) {
         Validation::Loads => {
             say(
                 err,
                 format_args!(
-                    "config: {verb} {}",
+                    "config: {} {}",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
@@ -457,9 +469,10 @@ fn publish_and_report(
             say(
                 err,
                 format_args!(
-                    "config edit: {}: the config changed after it was saved, so this run validated \
-                     and approved nothing further",
-                    crate::one_line::quoted_path(config_path)
+                    "config edit: {}: the config changed after {}, so this run validated and \
+                     approved nothing further",
+                    crate::one_line::quoted_path(config_path),
+                    wrote.earlier()
                 ),
             )?;
             Ok(Step::Done(1))
@@ -468,8 +481,9 @@ fn publish_and_report(
             say(
                 err,
                 format_args!(
-                    "config: saved {}, but it does not load: {error:#}; launches will refuse as of \
-                     that read",
+                    "config: {} {}, but it does not load: {error:#}; launches will refuse as of that \
+                     read",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
@@ -483,6 +497,7 @@ fn publish_and_report(
             paths,
             config_path,
             &revision,
+            wrote,
             unapproved,
             terminal,
             err,
@@ -498,6 +513,7 @@ fn approve_then_reload(
     paths: &ConfigPaths,
     config_path: &Path,
     revision: &ProjectRevision,
+    wrote: Wrote,
     unapproved: Box<UnapprovedSources>,
     terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
     err: &mut std::io::Stderr,
@@ -507,8 +523,9 @@ fn approve_then_reload(
         say(
             err,
             format_args!(
-                "config: saved {}; no source was approved in this run — run `agent-vm config \
+                "config: {} {}; no source was approved in this run — run `agent-vm config \
                  approve` on a foreground terminal",
+                wrote.clause(),
                 crate::one_line::quoted_path(config_path)
             ),
         )?;
@@ -520,8 +537,9 @@ fn approve_then_reload(
         say(
             err,
             format_args!(
-                "config: saved {}; a pinned source is still pending, and this run already asked \
+                "config: {} {}; a pinned source is still pending, and this run already asked \
                  once — run `agent-vm config approve` on a foreground terminal",
+                wrote.clause(),
                 crate::one_line::quoted_path(config_path)
             ),
         )?;
@@ -552,7 +570,8 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; no source was approved: {error:#}",
+                    "config: {} {}; no source was approved: {error:#}",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
@@ -562,9 +581,10 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; the review of {} is too large to approve interactively ({}), \
+                    "config: {} {}; the review of {} is too large to approve interactively ({}), \
                      so no source was approved in this run — run `agent-vm config approve` on a \
                      foreground terminal",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path),
                     crate::one_line::quoted_path(too_large.key.as_path()),
                     too_large.cap.clause(),
@@ -578,8 +598,9 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; no source was approved in this run — run `agent-vm config \
+                    "config: {} {}; no source was approved in this run — run `agent-vm config \
                      approve` on a foreground terminal",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
@@ -601,7 +622,8 @@ fn approve_then_reload(
         say(
             err,
             format_args!(
-                "config: saved {}; {}; {error:#}",
+                "config: {} {}; {}; {error:#}",
+                wrote.clause(),
                 crate::one_line::quoted_path(config_path),
                 commit.recorded()
             ),
@@ -620,7 +642,8 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; {}",
+                    "config: {} {}; {}",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path),
                     commit.recorded()
                 ),
@@ -631,9 +654,10 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config edit: {}: the config changed after it was saved; {}; a new approval is \
-                     needed for the current bytes",
+                    "config edit: {}: the config changed after {}; {}; this run did not approve or \
+                     validate the current bytes",
                     crate::one_line::quoted_path(config_path),
+                    wrote.earlier(),
                     commit.recorded()
                 ),
             )?;
@@ -643,8 +667,8 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}, but it does not load: {error:#}; {}; launches will refuse as \
-                     of that read",
+                    "config: {} {}, but it does not load: {error:#}; {}; launches will refuse as of that read",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path),
                     commit.recorded()
                 ),
@@ -655,15 +679,53 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; a pinned source is still pending ({} candidate(s)); {}; no \
+                    "config: {} {}; a pinned source is still pending ({} candidate(s)); {}; no \
                      second question was asked in this run — run `agent-vm config approve` on a \
                      foreground terminal",
+                    wrote.clause(),
                     crate::one_line::quoted_path(config_path),
                     unapproved.pending().len(),
                     commit.recorded()
                 ),
             )?;
             Ok(Step::Done(1))
+        }
+    }
+}
+
+/// What this run wrote to the store's config: the one fact its sentences may state
+/// about a write.
+///
+/// A verified no-op wrote nothing, so a failure sentence about it says `unchanged`;
+/// `saved` is reserved for a run that really replaced the file. A sentence about a
+/// later read that disagrees uses [`Self::earlier`], because "after it was saved" is
+/// only true when it was.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    /// The bytes already matched the file: this run published nothing.
+    Unchanged,
+    /// The absent file was created from the seed that declares `home`.
+    Created,
+    /// The operator's bytes replaced the file.
+    Saved,
+}
+
+impl Wrote {
+    /// The word that heads a sentence about the store's config.
+    fn clause(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Created => "created",
+            Self::Saved => "saved",
+        }
+    }
+
+    /// What a later read that disagrees may say happened before it.
+    fn earlier(self) -> &'static str {
+        match self {
+            Self::Unchanged => "this run read it",
+            Self::Created => "it was created",
+            Self::Saved => "it was saved",
         }
     }
 }
@@ -719,18 +781,20 @@ impl Commit {
     }
 }
 
-/// Report a `save` refusal or error, in the shape the outcome table states.
+/// Report a `save` refusal or error, in the shape the outcome table states, and
+/// answer the revision it published with whether it really wrote the file.
 fn publish(
     store: &ProjectConfigStore,
     base: &ConfigSnapshot,
     bytes: &[u8],
     err: &mut std::io::Stderr,
-) -> Result<Option<ProjectRevision>> {
+) -> Result<Option<(ProjectRevision, bool)>> {
     let config_path = store.config_path();
     match store.save(base, bytes) {
-        Ok(ConfigSave::Created(revision))
-        | Ok(ConfigSave::Replaced(revision))
-        | Ok(ConfigSave::Unchanged(revision)) => Ok(Some(revision)),
+        Ok(ConfigSave::Created(revision)) | Ok(ConfigSave::Replaced(revision)) => {
+            Ok(Some((revision, true)))
+        }
+        Ok(ConfigSave::Unchanged(revision)) => Ok(Some((revision, false))),
         Ok(ConfigSave::Refused(conflict)) => {
             say(
                 err,
@@ -759,11 +823,12 @@ fn publish(
 
 /// Why the early advisory check stopped the run.
 enum Advisory {
+    /// The published revision cannot be established any more, which is a conflict
+    /// and not a verdict on anything: the bytes were not decoded.
     Conflict(String),
     /// A `config rm` removal marker is live: the Part A sentence, reported after
     /// what this run wrote.
     Removal(anyhow::Error),
-    Error(anyhow::Error),
 }
 
 /// The advisory post-save check: the store still describes `revision`, and no
@@ -773,19 +838,35 @@ fn advisory(
     store: &ProjectConfigStore,
     paths: &ConfigPaths,
     revision: &ProjectRevision,
+    wrote: Wrote,
 ) -> std::result::Result<ConfigSnapshot, Advisory> {
-    let fresh = store.snapshot().map_err(Advisory::Error)?;
-    if fresh.revision() != Some(*revision) {
-        return Err(Advisory::Conflict(format!(
-            "config edit: {}: the config changed after it was saved, so this run validated and \
-             approved nothing further",
-            crate::one_line::quoted_path(store.config_path())
-        )));
-    }
+    // The removal marker is checked **first**: it is the fact that outranks every
+    // revision question here, because the removal deletes this config. A marker that
+    // is live while the file is already unlinked cannot be read back into a revision
+    // comparison, so checking it second reported a conflict only.
     if let Some(tier) = paths.project.as_ref()
         && let Err(error) = refuse_live_removal(tier, "edit")
     {
         return Err(Advisory::Removal(error));
+    }
+    // A store that cannot be read back at all has not established that the published
+    // revision is gone — it has established nothing about it, which is the same
+    // answer the verified read gives for an unverifiable replacement: a conflict,
+    // never a generic error and never a verdict on bytes that were not decoded.
+    let fresh = store.snapshot().map_err(|error| {
+        Advisory::Conflict(format!(
+            "config edit: {}: the config could not be read back as the revision this run \
+             published, so this run validated and approved nothing further: {error:#}",
+            crate::one_line::quoted_path(store.config_path())
+        ))
+    })?;
+    if fresh.revision() != Some(*revision) {
+        return Err(Advisory::Conflict(format!(
+            "config edit: {}: the config changed after {}, so this run validated and approved \
+             nothing further",
+            crate::one_line::quoted_path(store.config_path()),
+            wrote.earlier()
+        )));
     }
     Ok(fresh)
 }

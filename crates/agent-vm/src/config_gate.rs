@@ -57,6 +57,10 @@ pub(crate) enum Stage {
     /// started: a replacement that lands now must be reported as a revision
     /// conflict with the approvals this run recorded still standing.
     ApprovalRecorded,
+    /// `config edit` wrote or found its published revision and has not taken the
+    /// early advisory snapshot: a replacement that lands here is what that
+    /// snapshot's classification is for.
+    EditPublished,
     /// `config edit` handed its path to the editor and the editor exited: the
     /// attempt's arrival check has returned and the read-back has not started, so
     /// an interrupt delivered now is above the next attempt's base rather than
@@ -84,6 +88,7 @@ impl Stage {
             Self::ScratchCreated => "scratch-created",
             Self::SavedAdvisoryChecked => "saved-advisory-checked",
             Self::ApprovalRecorded => "approval-recorded",
+            Self::EditPublished => "edit-published",
             Self::EditorDecided => "editor-decided",
             Self::QuestionRendered => "question-rendered",
             Self::InputDiscarded => "input-discarded",

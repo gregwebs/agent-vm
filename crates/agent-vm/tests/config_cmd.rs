@@ -1060,6 +1060,16 @@ fn an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called() {
         "{}",
         stderr_of(&out)
     );
+    assert!(
+        stderr_of(&out).contains("config: unchanged "),
+        "a no-op states that it changed nothing: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        !stderr_of(&out).contains("config: saved "),
+        "and never that it saved: {}",
+        stderr_of(&out)
+    );
     assert_eq!(identity_of(&pending.project_config()), before);
 }
 
@@ -1774,6 +1784,113 @@ fn an_intervening_removal_marker_refuses_before_any_editor() {
     }
 }
 
+/// The early advisory reads the store back before anything is validated. A
+/// replacement it cannot verify — a symlink in place of the saved file — is a
+/// conflict like the verified read's is, not a load verdict and not a generic
+/// error: the bytes were never decoded.
+#[test]
+fn a_replacement_the_advisory_cannot_verify_is_a_conflict() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let changed = b"image = \"example.com/advisory:9\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "advisory-symlink").body(changed);
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    // The revision is published and the store has not been read back: this is the
+    // window the advisory classifies.
+    let checkpoint = gate.wait_for("edit-published", Duration::from_secs(30));
+    let elsewhere = h.fixtures.path().join("advisory-copy.toml");
+    std::fs::write(&elsewhere, changed).unwrap();
+    std::fs::remove_file(h.project_config()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, h.project_config()).unwrap();
+    release(checkpoint);
+    gate.release_rest();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("could not be read back as the revision this run published"),
+        "a store the advisory cannot read back is a conflict: {stderr}"
+    );
+    assert!(
+        !stderr.contains("does not load") && !stderr.contains("invalid TOML"),
+        "the replacement was never decoded, so nothing may be said about its content: {stderr}"
+    );
+}
+
+/// The advisory checks the removal marker **before** it compares revisions. A
+/// `config rm` that has already unlinked the config leaves no revision to compare,
+/// and the fact that outranks that comparison is the live marker: the Part A
+/// removal report, not a conflict sentence about bytes that are already gone.
+#[test]
+fn a_live_marker_with_the_config_already_unlinked_is_the_removal_report() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.project_root.join("conf/agent-vm.toml"), source);
+    h.write_project(SEED_LITERAL.as_bytes());
+    source_pins::Pins::new(&h.home_root, &h.project_root)
+        .approve_bytes(&h.project_root.join("conf/agent-vm.toml"), source)
+        .write();
+    let changed = b"image = \"example.com/advisory:10\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "advisory-removal").body(changed);
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    let checkpoint = gate.wait_for("edit-published", Duration::from_secs(30));
+    // A removal starts and is paused with its marker live and the config gone.
+    let mut removal_gate = ConfigGate::new(h.fixtures.path());
+    let mut rm = h.base_command();
+    removal_gate.attach(&mut rm);
+    rm.args(["config", "rm"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let removal = rm.spawn().unwrap();
+    let unlinked = removal_gate.wait_for("config-unlinked", Duration::from_secs(30));
+    assert!(
+        !h.project_config().exists(),
+        "the removal has unlinked the config this run published"
+    );
+    release(checkpoint);
+    gate.release_rest();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
+        "a live marker is the Part A removal report: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the config changed after"),
+        "there is no revision to compare, so no conflict may be claimed: {stderr}"
+    );
+    // The removal has more state changes to reach; answer them so this row ends
+    // with a finished child rather than a wedged one.
+    release(unlinked);
+    removal_gate.release_rest();
+    let _ = removal.wait_with_output();
+}
+
 #[test]
 fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
     let h = Harness::new();
@@ -1835,10 +1952,14 @@ fn the_editor_runs_with_no_exclusive_lock_held_on_either_inode() {
 
 /// A `config rm` marker staged **after** the editor started, on a config that
 /// declares no pinned source: nothing in the run reads pins, so only the advisory
-/// re-check after the save can notice, and the message must state both what was
-/// written and the Part A sentence.
+/// re-check after the save can notice, and the message must state both what this
+/// run wrote and the Part A sentence.
+///
+/// The edited bytes are the file's own, so this is the no-op branch: the sentence
+/// says `unchanged` — this run wrote nothing — and not `saved`, which a run that
+/// never called the writer cannot claim.
 #[test]
-fn a_marker_staged_during_the_run_is_reported_with_what_was_saved() {
+fn a_marker_staged_during_the_run_is_reported_with_what_this_run_wrote() {
     let h = Harness::new();
     // A pin store exists, so `config rm` has a marker to stage; the config this
     // run edits declares only the implicit home source.
@@ -1870,8 +1991,12 @@ fn a_marker_staged_during_the_run_is_reported_with_what_was_saved() {
     let stderr = stderr_of(&out);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("saved "),
-        "the message says what this run wrote: {stderr}"
+        stderr.contains("config: unchanged "),
+        "the message says what this run wrote, and a no-op wrote nothing: {stderr}"
+    );
+    assert!(
+        !stderr.contains("config: saved "),
+        "a run that never called the writer cannot claim a save: {stderr}"
     );
     assert!(
         stderr.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
@@ -1881,7 +2006,7 @@ fn a_marker_staged_during_the_run_is_reported_with_what_was_saved() {
         !stderr.contains("nothing was written"),
         "the file is live, so `nothing was written` would be false: {stderr}"
     );
-    // The save that preceded the marker is what is on disk.
+    // The file this run read is what is on disk: a no-op replaced nothing.
     assert_eq!(
         std::fs::read(h.project_config()).unwrap(),
         SEED_LITERAL.as_bytes()

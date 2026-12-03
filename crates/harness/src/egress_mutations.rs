@@ -6402,7 +6402,8 @@ fn ledger() -> Vec<Row> {
         say(
             err,
             format_args!(
-                "config: saved {}; {}; {error:#}",
+                "config: {} {}; {}; {error:#}",
+                wrote.clause(),
                 crate::one_line::quoted_path(config_path),
                 commit.recorded()
             ),
@@ -6421,7 +6422,7 @@ fn ledger() -> Vec<Row> {
             // written" contradicts the file it just wrote.
             name: r#"edit-retry-refusal-claims-nothing-was-written"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"        let written = if *published_ever {
+            old: r#"        let written = if *wrote_ever {
             "nothing more was written; the config this run saved earlier stands"
         } else {
             "nothing was written"
@@ -6451,19 +6452,76 @@ fn ledger() -> Vec<Row> {
             // `saved`: nothing of the operator's was published.
             name: r#"edit-collapses-created-into-saved"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    let verb = if created_from_seed {
-        "created"
-    } else {
-        "saved"
-    };"#,
-            new: r#"    let verb = if created_from_seed || true {
-        "saved"
-    } else {
-        "saved"
-    };"#,
+            old: r#"            Self::Created => "created","#,
+            new: r#"            Self::Created | Self::Unchanged => "saved","#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"edit_seeds_a_private_copy_and_publishes"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The write flag is set only when the writer really wrote. A mutant that
+            // sets it for a verified no-op makes a later refusal claim an earlier
+            // save that never happened.
+            name: r#"edit-counts-a-no-op-as-a-write"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Some(revision) => Some((revision, false)),"#,
+            new: r#"            Some(revision) => Some((revision, true)),"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_after_a_no_op_claims_no_earlier_save"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A no-op is `unchanged`, not `saved`: the writer was never called, so a
+            // sentence that says `saved` claims a publication this run did not make.
+            name: r#"edit-calls-a-no-op-saved"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Unchanged => "unchanged","#,
+            new: r#"            Self::Unchanged => "saved","#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The reload's conflict sentence says only what that path knows: it never
+            // read the replacement, so it cannot say what the current bytes need.
+            name: r#"edit-claims-a-new-approval-is-needed"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                    "config edit: {}: the config changed after {}; {}; this run did not approve or \
+                     validate the current bytes","#,
+            new: r#"                    "config edit: {}: the config changed after {}; {}; a new approval is \
+                     needed for the current bytes","#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The removal marker outranks the revision comparison in the advisory: a
+            // mutant that compares first reports a conflict about bytes the removal
+            // has already unlinked, instead of the Part A sentence.
+            name: r#"edit-advisory-compares-before-the-marker"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        return Err(Advisory::Removal(error));
+    }
+    // A store that cannot be read back at all has not established that the published"#,
+            new: r#"    // A store that cannot be read back at all has not established that the published"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_live_marker_with_the_config_already_unlinked_is_the_removal_report"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

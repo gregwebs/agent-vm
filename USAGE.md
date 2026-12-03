@@ -3417,13 +3417,22 @@ approve`.
    `[[sources]]` entry's shape. That check needs no store, so an unparseable file
    is refused without writing — `nothing was written`.
 4. Only **changed** bytes are published. An already-correct file is not rewritten
-   and its inode is not replaced.
+   and its inode is not replaced, so every later sentence about that run says
+   `unchanged` — never `saved`, which claims a write it did not make, and never
+   `nothing more was written` after a run that wrote nothing in the first place.
 5. The saved file is then read back with the revision this run published and its
    launch catalog built. A load failure is reported as `saved ..., but it does
    not load` with exit 1: the file is live and launches refuse. A pinned source
    whose bytes are not approved is reviewed here on this terminal, and the run
    records exactly what it showed. Without a terminal the file is still saved and
    the command prints the `agent-vm config approve` command to run.
+
+   A read that cannot establish the published revision — a replacement, or a file
+   that is no longer a regular file — is reported as a conflict, never as a
+   verdict on the bytes, and never with a claim about what the current bytes need:
+   the run did not read them. A `config rm` marker that is live is reported as
+   that removal even when the config is already unlinked, because the marker
+   outranks a comparison against a file that no longer exists.
 6. Any failure after the editor starts keeps the whole directory holding your
    bytes and prints its path; only a fully successful run (or an editor that never
    started) removes it. A static refusal, a saved-but-unloadable config and a
