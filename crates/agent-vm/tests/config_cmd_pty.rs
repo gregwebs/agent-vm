@@ -28,6 +28,13 @@ mod support;
 use pty::{Pty, PtyOutput, PtyStdio};
 
 const PROMPT: &[u8] = b"[y/N] ";
+
+/// The two questions this suite answers, matched **in full**. `[y/N] ` alone is a
+/// suffix that a partially rendered question already satisfies, so a row that
+/// answers on it cannot tell whether the whole question was drawn before its bytes.
+const APPROVE_ONE: &str = "Approve 1 pinned source change for this project? [y/N] ";
+const REEDIT: &str = "Edit the project config again? [y/N] ";
+
 const INTERACTION: Duration = Duration::from_secs(30);
 
 fn write(path: &Path, contents: &[u8]) {
@@ -105,12 +112,15 @@ impl Harness {
 }
 
 /// Spawn `config approve` under a fresh pty and wait for its question.
-fn review(h: &Harness) -> (Pty, String) {
+fn review(h: &Harness) -> (Pty, ConfigGate, String) {
+    let mut gate = ConfigGate::new(h.fixtures.path());
+    gate.only(&["input-discarded"]);
     let mut cmd = h.base_command();
     cmd.args(["config", "approve"])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
     let mut pty = Pty::spawn_controlling(
         &mut cmd,
         PROMPT,
@@ -120,29 +130,38 @@ fn review(h: &Harness) -> (Pty, String) {
         },
     )
     .expect("spawn `config approve` under a pty");
-    let printed = pty
-        .wait_for_prompt(INTERACTION)
-        .expect("the review question appears");
-    (pty, String::from_utf8_lossy(&printed).into_owned())
+    // The review's heading, not its trailing prompt: the whole question is what
+    // [`send_answer`] matches, and this wait must leave it unconsumed.
+    let printed = wait_for(&mut pty, "==> source", INTERACTION);
+    (pty, gate, printed)
 }
 
-/// Answer an already-visible prompt and read to the child's exit.
-fn answer(pty: &mut Pty, reply: &str) -> (std::process::ExitStatus, String) {
-    let mut output = Vec::new();
-    let start = std::time::Instant::now();
-    loop {
-        pty.write_all(reply.as_bytes());
-        match pty.wait_for_exit(&mut output, Duration::from_millis(50)) {
-            Ok(status) => return (status, String::from_utf8_lossy(&output).into_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                assert!(
-                    start.elapsed() < INTERACTION,
-                    "the child never consumed the answer within {INTERACTION:?}: {error}"
-                );
-            }
-            Err(error) => panic!("driving the pty answer: {error}"),
-        }
-    }
+/// The one way this suite answers a question: match the **whole** question as a
+/// fresh occurrence and write exactly once.
+///
+/// The old helper resent the answer every 50 ms until the child consumed it, so it
+/// could not distinguish an answer the run read after its flush from one delivered
+/// before it, and a row built on it proved nothing about the boundary it named.
+/// Rows whose subject *is* the boundary (the queued-input and foreground rows)
+/// interpose at the run's own checkpoints and write there instead.
+fn at_answer_boundary(gate: &mut ConfigGate) {
+    let discarded = gate.wait_for("input-discarded", INTERACTION);
+    release(discarded);
+}
+
+fn send_answer(gate: &mut ConfigGate, pty: &mut Pty, question: &str, reply: &str) -> String {
+    let printed = wait_for(pty, question, INTERACTION);
+    assert!(
+        printed.contains(question),
+        "the whole question is rendered before the answer: {printed}"
+    );
+    // Then the flush, and only then the answer: the run reports this boundary after
+    // it flushed the question and discarded every byte queued before it, so these
+    // bytes are the first input it can read. Writing on the question's text alone
+    // races that flush, and a byte that loses the race is discarded.
+    at_answer_boundary(gate);
+    pty.write_all(reply.as_bytes());
+    printed
 }
 
 #[test]
@@ -150,7 +169,7 @@ fn approve_reviews_then_records() {
     let h = Harness::new();
     let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
     let digest = h.write_fixture(source);
-    let (mut pty, printed) = review(&h);
+    let (mut pty, mut gate, printed) = review(&h);
     assert!(
         printed.contains("==> source") && printed.contains("never approved"),
         "the review is shown before the question: {printed}"
@@ -160,7 +179,8 @@ fn approve_reviews_then_records() {
         "the review names the digest the answer approves: {printed}"
     );
 
-    let (status, after) = answer(&mut pty, "y\r");
+    send_answer(&mut gate, &mut pty, APPROVE_ONE, "y\r");
+    let (status, after) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{after}");
     assert!(after.contains("==> approved repo "), "{after}");
     let store = h.store_dir();
@@ -179,9 +199,10 @@ fn approve_reviews_then_records() {
 fn approve_decline_records_nothing() {
     let h = Harness::new();
     h.write_fixture(b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n");
-    let (mut pty, printed) = review(&h);
+    let (mut pty, mut gate, printed) = review(&h);
     assert!(printed.contains("==> source"), "{printed}");
-    let (status, after) = answer(&mut pty, "n\r");
+    send_answer(&mut gate, &mut pty, APPROVE_ONE, "n\r");
+    let (status, after) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{after}");
     assert!(
         after.contains("not approved; nothing was recorded"),
@@ -223,7 +244,14 @@ fn body_file(h: &Harness, name: &str, bytes: &[u8]) -> PathBuf {
 impl Harness {
     /// Spawn `config edit` on a fresh controlling pty, with `$EDITOR` set to
     /// `editor` and the extra environment applied.
-    fn spawn_edit(&self, editor: &Path, env: &[(&str, &str)]) -> Pty {
+    ///
+    /// The run is gated at the answer boundary and only there, so every answer in
+    /// this suite can prove its flush completed without a row having to release
+    /// stages it is not watching.
+    fn spawn_edit(&self, editor: &Path, env: &[(&str, &str)]) -> (Pty, ConfigGate) {
+        let mut gate = ConfigGate::new(self.fixtures.path());
+        // Only the flush boundary: every other stage is a no-op for this run.
+        gate.only(&["input-discarded"]);
         let mut cmd = self.base_command();
         cmd.args(["config", "edit"])
             .env("EDITOR", editor)
@@ -233,7 +261,8 @@ impl Harness {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        Pty::spawn_controlling(
+        gate.attach(&mut cmd);
+        let pty = Pty::spawn_controlling(
             &mut cmd,
             PROMPT,
             PtyStdio {
@@ -241,7 +270,8 @@ impl Harness {
                 stderr: PtyOutput::Terminal,
             },
         )
-        .expect("spawn `config edit` under a pty")
+        .expect("spawn `config edit` under a pty");
+        (pty, gate)
     }
 
     fn manifest(&self) -> Option<Vec<u8>> {
@@ -287,6 +317,8 @@ struct ConfigGate {
     received: std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     acceptor: Option<std::thread::JoinHandle<()>>,
+    /// The stages this gate wants reported; absent, all of them.
+    only: Option<String>,
 }
 
 impl ConfigGate {
@@ -329,11 +361,21 @@ impl ConfigGate {
             received,
             stop,
             acceptor: Some(acceptor),
+            only: None,
         }
     }
 
     fn attach(&self, command: &mut Command) {
         command.env("AGENT_VM_TEST_CONFIG_GATE", &self.path);
+        if let Some(only) = &self.only {
+            command.env("AGENT_VM_TEST_CONFIG_GATE_ONLY", only);
+        }
+    }
+
+    /// Report only these stages: a stage no row is releasing would otherwise stall
+    /// the run, so a row that watches one boundary names it.
+    fn only(&mut self, stages: &[&str]) {
+        self.only = Some(stages.join(","));
     }
 
     fn wait_for(&mut self, wanted: &str, within: Duration) -> std::os::unix::net::UnixStream {
@@ -416,8 +458,10 @@ fn edit_reviews_a_new_pinned_source_before_any_approval() {
         "add-source",
         "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_BODY\" \"$last\"\n",
     );
-    let mut pty = h.spawn_edit(&editor, &[("AGENT_VM_BODY", new_config.to_str().unwrap())]);
-    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    let (mut pty, mut gate) =
+        h.spawn_edit(&editor, &[("AGENT_VM_BODY", new_config.to_str().unwrap())]);
+    at_answer_boundary(&mut gate);
+    let printed = wait_for(&mut pty, APPROVE_ONE, INTERACTION);
     // The review is before consent: the previous source is shown, the candidate
     // digest is named, and nothing is recorded yet.
     assert!(printed.contains("==> source"), "{printed}");
@@ -431,8 +475,10 @@ fn edit_reviews_a_new_pinned_source_before_any_approval() {
         "the config is live before the question"
     );
     assert!(h.manifest().is_none(), "no pin state before the answer");
+    // One answer, after the flush and after the pre-consent assertions.
+    pty.write_all(b"y\r");
 
-    let (status, after) = answer_once(&mut pty, "y\r", INTERACTION);
+    let (status, after) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{after}");
     let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest")).into_owned();
     assert!(manifest.contains(&digest), "{manifest}");
@@ -461,8 +507,9 @@ fn edit_reviews_a_modified_source_naming_both_digests() {
     let new_digest = source_pins::sha256_hex(new);
 
     let editor = script(&h, "noop", "#!/bin/sh\nexit 0\n");
-    let mut pty = h.spawn_edit(&editor, &[]);
-    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    at_answer_boundary(&mut gate);
+    let printed = wait_for(&mut pty, APPROVE_ONE, INTERACTION);
     assert!(
         printed.contains(&format!("last approved sha256:{old_digest}")),
         "{printed}"
@@ -471,7 +518,8 @@ fn edit_reviews_a_modified_source_naming_both_digests() {
         printed.contains(&format!("current sha256:{new_digest}")),
         "{printed}"
     );
-    let (status, after) = answer_once(&mut pty, "y\r", INTERACTION);
+    pty.write_all(b"y\r");
+    let (status, after) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{after}");
     let manifest = String::from_utf8_lossy(&h.manifest().expect("a manifest")).into_owned();
     assert!(manifest.contains(&new_digest), "{manifest}");
@@ -511,12 +559,11 @@ fn a_declined_approval_then_a_reedit_is_a_fresh_question_and_a_separate_save() {
             second = second_body,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
-    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    let printed = send_answer(&mut gate, &mut pty, APPROVE_ONE, "n\r");
     assert!(printed.contains("==> source"), "{printed}");
     // Decline: the re-edit question follows, and nothing was recorded in between.
-    pty.write_all(b"n\r");
-    let after_decline = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    let after_decline = wait_for(&mut pty, "no source was approved in this run", INTERACTION);
     assert!(
         after_decline.contains("no source was approved in this run"),
         "{after_decline}"
@@ -526,12 +573,11 @@ fn a_declined_approval_then_a_reedit_is_a_fresh_question_and_a_separate_save() {
         "no commit happened between the decline and the re-edit question"
     );
     // The re-edit question takes a fresh answer, and the second save is reviewed
-    // and approved separately. The needle is the review's own heading, not the
-    // trailing `[y/N] ` the re-edit question already printed.
-    pty.write_all(b"y\r");
-    let second_prompt = wait_for(&mut pty, "Approve 1 pinned source change", INTERACTION);
+    // and approved separately: two questions, two answers, neither reused.
+    send_answer(&mut gate, &mut pty, REEDIT, "y\r");
+    let second_prompt = send_answer(&mut gate, &mut pty, APPROVE_ONE, "y\r");
     assert!(second_prompt.contains("==> source"), "{second_prompt}");
-    let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(
         status.code(),
         Some(0),
@@ -576,11 +622,10 @@ fn a_saved_but_unloadable_config_offers_a_fresh_snapshot() {
             seen = seen_second,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
-    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    let printed = send_answer(&mut gate, &mut pty, REEDIT, "y\r");
     assert!(printed.contains("saved "), "{printed}");
     assert!(printed.contains("does not load"), "{printed}");
-    pty.write_all(b"y\r");
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{tail}");
     assert!(tail.contains("saved "), "{tail}");
@@ -617,11 +662,10 @@ fn a_static_refusal_on_a_retry_says_nothing_more_was_written() {
             second = invalid,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
-    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    let printed = send_answer(&mut gate, &mut pty, REEDIT, "y\r");
     assert!(printed.contains("saved "), "{printed}");
-    pty.write_all(b"y\r");
-    let second = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    let second = send_answer(&mut gate, &mut pty, REEDIT, "n\r");
     assert!(
         second.contains("nothing more was written"),
         "a retry after a save says nothing more was written: {second}"
@@ -634,7 +678,7 @@ fn a_static_refusal_on_a_retry_says_nothing_more_was_written() {
         !second.contains("nothing was written:"),
         "the earlier save is live, so the plain sentence would be false: {second}"
     );
-    let (status, tail) = answer_once(&mut pty, "n\r", INTERACTION);
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{second}{tail}");
     assert_eq!(
         std::fs::read_to_string(&counter).unwrap().trim(),
@@ -653,7 +697,7 @@ fn wait_for_exit_text(pty: &mut Pty, deadline: Duration) -> (std::process::ExitS
     let mut output = Vec::new();
     let status = pty
         .wait_for_exit(&mut output, deadline)
-        .unwrap_or_else(|error| panic!("the child did not exit: {error}"));
+        .unwrap_or_else(|error| panic!("the child did not exit: {error}\n{}", pty.transcript()));
     (status, String::from_utf8_lossy(&output).into_owned())
 }
 
@@ -721,7 +765,7 @@ fn an_interrupt_observed_by_a_zero_exit_editor_publishes_nothing() {
             started = started,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, _gate) = h.spawn_edit(&editor, &[]);
     wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
     // The editor handles the delivered group SIGINT and exits 0; the parent must
     // still refuse to publish, which is the whole point of catching it.
@@ -753,7 +797,7 @@ fn an_interrupt_observed_by_a_zero_exit_editor_publishes_nothing() {
     // A fresh invocation with an editor that does nothing succeeds: the veto was
     // about that delivery, not about the file.
     let noop = script(&h, "noop-again", "#!/bin/sh\nexit 0\n");
-    let mut second = h.spawn_edit(&noop, &[]);
+    let (mut second, _gate) = h.spawn_edit(&noop, &[]);
     let (status, output) = wait_for_exit_text(&mut second, INTERACTION);
     assert_eq!(status.code(), Some(0), "{output}");
 }
@@ -831,7 +875,7 @@ fn a_default_disposition_editor_killed_by_the_signal_is_reported_by_signal() {
             started = started
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, _gate) = h.spawn_edit(&editor, &[]);
     // The editor must have started: the guard is installed just before that, and
     // a signal before it would be a different (unguarded) window.
     wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
@@ -868,7 +912,7 @@ fn sigquit_vetoes_publication_and_the_disposition_is_restored() {
             started = started,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, _gate) = h.spawn_edit(&editor, &[]);
     wait_for_file(&started, Some(&mut pty), "the editor's ready marker");
     signal_group(&pty, libc::SIGQUIT);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
@@ -912,11 +956,9 @@ fn the_second_editor_of_one_invocation_is_still_guarded() {
             started = started,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
-    wait_for(&mut pty, "[y/N] ", INTERACTION);
-    pty.write_all(b"n\r");
-    wait_for(&mut pty, "Edit the project config again?", INTERACTION);
-    pty.write_all(b"y\r");
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    send_answer(&mut gate, &mut pty, APPROVE_ONE, "n\r");
+    send_answer(&mut gate, &mut pty, REEDIT, "y\r");
     wait_for_file(&started, Some(&mut pty), "the second editor's ready marker");
     signal_group(&pty, libc::SIGINT);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
@@ -943,13 +985,13 @@ fn an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one() {
         b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
     );
     let noop = script(&h, "noop", "#!/bin/sh\nexit 0\n");
-    let mut pty = h.spawn_edit(&noop, &[]);
-    let printed = wait_for(&mut pty, "[y/N] ", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&noop, &[]);
+    let printed = send_answer(&mut gate, &mut pty, APPROVE_ONE, "y\r");
     assert!(
         printed.contains(&format!("current sha256:{digest}")),
         "{printed}"
     );
-    let (status, tail) = answer_once(&mut pty, "y\r", INTERACTION);
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
     assert!(
         tail.contains("names no tool in this configuration file"),
@@ -1143,7 +1185,7 @@ fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
 }
 
 #[test]
-fn losing_the_foreground_after_the_question_is_refused_before_the_flush() {
+fn losing_the_foreground_after_the_reedit_question_is_refused_before_the_flush() {
     let h = Harness::new();
     let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
     write(&h.source(), source);
@@ -1243,6 +1285,12 @@ int main(int argc, char **argv) {
     let mut gate = gate;
     pass(&mut gate, "editor-guard-installed");
     pass(&mut gate, "saved-advisory-checked");
+    // The **approval** question is answered normally; the row is about the question
+    // that follows it, so the foreground is stolen at the re-edit boundary.
+    pass(&mut gate, "question-rendered");
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"n\r");
+    wait_for(&mut pty, "no source was approved", INTERACTION);
     let checkpoint = gate.wait_for("question-rendered", INTERACTION);
     assert!(started.exists(), "the editor started the helper");
     std::fs::write(&marker, b"go").unwrap();
@@ -1282,7 +1330,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn queued_input_before_the_flush_cannot_answer_the_question() {
+fn queued_input_before_the_flush_cannot_answer_the_reedit_question() {
     let h = Harness::new();
     let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
     write(&h.source(), source);
@@ -1290,7 +1338,17 @@ fn queued_input_before_the_flush_cannot_answer_the_question() {
         &h.project_config(),
         b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
     );
-    let noop = script(&h, "noop-queued", "#!/bin/sh\nexit 0\n");
+    // The counter makes "was a second editor started?" an observation rather than
+    // a reading of the message.
+    let counter = h.fixtures.path().join("count-queued");
+    let noop = script(
+        &h,
+        "noop-queued",
+        &format!(
+            "#!/bin/sh\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nexit 0\n",
+            count = counter,
+        ),
+    );
     let gate = ConfigGate::new(h.fixtures.path());
     let mut cmd = h.base_command();
     cmd.args(["config", "edit"])
@@ -1311,27 +1369,32 @@ fn queued_input_before_the_flush_cannot_answer_the_question() {
     let mut gate = gate;
     pass(&mut gate, "editor-guard-installed");
     pass(&mut gate, "saved-advisory-checked");
+    // The **approval** question: one fresh answer at its own boundary.
+    pass(&mut gate, "question-rendered");
+    pass(&mut gate, "input-discarded");
+    pty.write_all(b"n\r");
+    let declined = wait_for(&mut pty, "no source was approved", INTERACTION);
+    assert!(
+        h.manifest().is_none(),
+        "a decline records nothing: {declined}"
+    );
+
+    // The **re-edit** question is the boundary this row is about. A `y` typed
+    // before its input flush must not answer it.
     let rendered = gate.wait_for("question-rendered", INTERACTION);
-    // Typed before the input flush: this `y` must not answer the question.
     pty.write_all(b"y\r");
     release(rendered);
     let discarded = gate.wait_for("input-discarded", INTERACTION);
     // Exactly one fresh answer, sent only after the flush completed.
     pty.write_all(b"n\r");
     release(discarded);
-    let declined = wait_for(&mut pty, "no source was approved", INTERACTION);
-    assert!(
-        h.manifest().is_none(),
-        "the prequeued `y` was flushed, so no approval was recorded: {declined}"
-    );
-    // Declining offers a re-edit; answer it `n` so this run ends. The gate pauses
-    // the second question at the same two boundaries.
-    wait_for(&mut pty, "Edit the project config again?", INTERACTION);
-    pass(&mut gate, "question-rendered");
-    pass(&mut gate, "input-discarded");
-    pty.write_all(b"n\r");
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{declined}{output}");
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "the prequeued `y` was flushed instead of starting a second editor: {output}"
+    );
 }
 
 #[test]
@@ -1453,9 +1516,13 @@ fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
             body = unloadable,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
     let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
     assert!(printed.contains("saved "), "{printed}");
+    // The flush has completed before the peer's rename, and the answer below is
+    // sent once, after it: the interposition is the point of the row, the answer
+    // still has to be the first input the run can read.
+    at_answer_boundary(&mut gate);
 
     let bytes = std::fs::read(h.project_config()).expect("the save is live");
     let peer = h.fixtures.path().join("peer-rename.toml");
@@ -1463,6 +1530,8 @@ fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
     std::fs::rename(&peer, h.project_config()).unwrap();
     let peer_identity = live_identity(&h);
 
+    // One answer, written once, after the whole question — and deliberately after
+    // the peer's interposition, which is the boundary this row is about.
     pty.write_all(b"y\r");
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
@@ -1516,9 +1585,10 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
             second = loadable,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
     let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
     assert!(printed.contains("saved "), "{printed}");
+    at_answer_boundary(&mut gate);
 
     let live_before = live_identity(&h);
     let lock = h.store_dir().join("config.lock");
@@ -1607,10 +1677,10 @@ fn a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft() {
             good = good,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
     let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
     assert!(printed.contains("nothing was written"), "{printed}");
-
+    at_answer_boundary(&mut gate);
     // A peer replaces the file after the refusal and before the answer.
     let peer =
         b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\n";
@@ -1618,6 +1688,8 @@ fn a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft() {
     write(&h.project_config(), peer);
     let peer_identity = live_identity(&h);
 
+    // One answer, written once, after the whole question — and deliberately after
+    // the peer's interposition, which is the boundary this row is about.
     pty.write_all(b"y\r");
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{printed}{tail}");
@@ -1673,10 +1745,9 @@ fn a_retry_edits_the_operators_rejected_draft() {
             seen = seen,
         ),
     );
-    let mut pty = h.spawn_edit(&editor, &[]);
-    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    let (mut pty, mut gate) = h.spawn_edit(&editor, &[]);
+    let printed = send_answer(&mut gate, &mut pty, REEDIT, "y\r");
     assert!(printed.contains("nothing was written"), "{printed}");
-    pty.write_all(b"y\r");
     let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{printed}{tail}");
     assert_eq!(
@@ -1733,8 +1804,9 @@ fn the_headless_advice_is_executed_by_approving_on_a_terminal() {
         );
 
         // Executed, verbatim: `agent-vm config approve` on a foreground terminal.
-        let (mut approve, printed) = review(&h);
-        let (status, tail) = answer(&mut approve, "y\r");
+        let (mut approve, mut gate, printed) = review(&h);
+        send_answer(&mut gate, &mut approve, APPROVE_ONE, "y\r");
+        let (status, tail) = wait_for_exit_text(&mut approve, INTERACTION);
         assert_eq!(status.code(), Some(0), "{printed}{tail}");
 
         // And the project now reads: a verb that refuses a pending source is the

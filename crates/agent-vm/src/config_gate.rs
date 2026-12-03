@@ -12,7 +12,9 @@
 //! a test put a crash exactly there.
 //!
 //! A release binary ignores `AGENT_VM_TEST_CONFIG_GATE` entirely; with no gate
-//! configured every call is a no-op. Stages report a name only — never a path,
+//! configured every call is a no-op. `AGENT_VM_TEST_CONFIG_GATE_ONLY` narrows the
+//! stream to the named stages, so a test that watches one boundary is not stalled by
+//! the ones it does not release. Stages report a name only — never a path,
 //! generation or store id — so a gate can neither forge state nor finish a removal.
 //!
 //! The stage list is closed here, so production cannot invent a test-only stage or
@@ -90,6 +92,13 @@ pub(crate) fn checkpoint(stage: Stage) -> anyhow::Result<()> {
     let Ok(path) = std::env::var("AGENT_VM_TEST_CONFIG_GATE") else {
         return Ok(());
     };
+    // A test that needs one boundary names it, so the stages it is not watching
+    // cannot stall a run it is not releasing. Absent, every stage is reported.
+    if let Ok(only) = std::env::var("AGENT_VM_TEST_CONFIG_GATE_ONLY")
+        && !only.split(',').any(|name| name == stage.wire())
+    {
+        return Ok(());
+    }
     let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(60)))?;

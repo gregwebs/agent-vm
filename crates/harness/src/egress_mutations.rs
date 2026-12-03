@@ -6352,8 +6352,16 @@ fn ledger() -> Vec<Row> {
             // `saved`: nothing of the operator's was published.
             name: r#"edit-collapses-created-into-saved"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    let verb = if created_from_seed { "created" } else { "saved" };"#,
-            new: r#"    let verb = if created_from_seed || true { "saved" } else { "saved" };"#,
+            old: r#"    let verb = if created_from_seed {
+        "created"
+    } else {
+        "saved"
+    };"#,
+            new: r#"    let verb = if created_from_seed || true {
+        "saved"
+    } else {
+        "saved"
+    };"#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"edit_seeds_a_private_copy_and_publishes"#,
@@ -6362,10 +6370,26 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // The foreground is verified again after the question is rendered. A
-            // mutant that goes straight to the input flush raises SIGTTOU and
-            // stops, which the row observes as a stopped child rather than as an
-            // unanswered read.
+            // The question's flush discards every byte queued before it. A mutant
+            // that skips the flush leaves a prequeued `y` for the reader, which
+            // starts the second editor the row's counter counts.
+            name: r#"edit-question-skips-the-input-flush"#,
+            path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
+            old: r#"    terminal.discard_pending_input()?;
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"queued_input_before_the_flush_cannot_answer_the_reedit_question"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The foreground is verified again after the question is rendered, at
+            // the re-edit boundary. A mutant that goes straight to the input flush
+            // raises SIGTTOU and stops, which the row observes as a stopped child
+            // rather than as an unanswered read.
             name: r#"edit-question-skips-the-foreground-recheck"#,
             path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
             old: r#"    terminal.verify_foreground()?;
@@ -6373,7 +6397,7 @@ fn ledger() -> Vec<Row> {
             new: r#"    terminal.discard_pending_input()?;"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
-                r#"losing_the_foreground_after_the_question_is_refused_before_the_flush"#,
+                r#"losing_the_foreground_after_the_reedit_question"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
