@@ -3399,10 +3399,14 @@ approve`.
    ordinary characters, and the buffer's path is appended **once**, as the last
    argument. A pipeline, expansion or a `cd` belongs in a wrapper script; the
    refusal for malformed quoting says so.
-3. The editor works on a private copy (`0700` directory, `0600` file) seeded from
-   the current file or, with no project config, from the seed that declares only
-   the implicit `home` source (the example in [Sources](#sources)). The store is
-   never the editor's input and is never written until the
+3. The editor works on a private copy — an `0700` directory under `$TMPDIR`, which
+   must be a directory only you can write to or the system sticky directory, and a
+   `0600` file in it — seeded from the current file or, with no project config,
+   from the seed that declares only the implicit `home` source (the example in
+   [Sources](#sources)). The directory's path is checked against the descriptor
+   that holds it when the editor is handed the path and again when it exits, so a
+   parent directory renamed during the run is refused rather than read. The store
+   is never the editor's input and is never written until the
    copy has been checked: TOML, retired and misplaced keys, and every
    `[[sources]]` entry's shape. That check needs no store, so an unparseable file
    is refused without writing — `nothing was written`.

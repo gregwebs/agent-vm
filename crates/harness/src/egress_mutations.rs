@@ -6207,6 +6207,59 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // The held descriptor is not the path the editor was handed. A mutant that
+            // checks only the leaf under that descriptor still reads the original
+            // while the absolute path names another directory, so both displacement
+            // controls see an editor start on, or bytes read from, the wrong name.
+            name: r#"edit-scratch-checks-only-the-held-descriptor"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let absolute = match rustix::fs::statat(
+            rustix::fs::CWD,
+            self.path.as_path(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => stat,
+            Err(_) => {
+                return Some(
+                    "no longer names the scratch directory this run created, because a parent \
+                     directory was replaced",
+                );
+            }
+        };
+        if identity(&absolute) != identity(&ours) {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent directory \
+                 was replaced",
+            );
+        }
+        let parent = self.path.parent()?;
+        let root = rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let admitted = rustix::fs::fstat(&self.root).ok()?;
+        if identity(&root) != identity(&admitted) {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        }
+        None"#,
+            new: r#"        None"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_displaced_scratch_root"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The edited copy must be owned by this user. A mutant that never compares
+            // accepts a copy another user could have written between `openat` and the
+            // read, which the foreign-owner fixture reports as a saved config.
+            name: r#"edit-accepts-a-foreign-owned-copy"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if facts.uid != self.expected_owner() {"#,
+            new: r#"        if facts.uid != self.expected_owner() && false {"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_foreign_owned"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // The foreground is verified again after the question is rendered. A
             // mutant that goes straight to the input flush raises SIGTTOU and
             // stops, which the row observes as a stopped child rather than as an

@@ -42,6 +42,11 @@ pub(crate) enum Stage {
     /// veto the publication, which is the window that separates "catch before
     /// spawn" from "catch after".
     EditorGuardInstalled,
+    /// `config edit` created and verified its private directory and has not handed
+    /// its path to the editor. A parent renamed or replaced now leaves the held
+    /// descriptor reading the original while the absolute path names another
+    /// directory, so the hand-off check is what must refuse.
+    ScratchCreated,
     /// `config edit` published its revision, re-checked the store and the removal
     /// marker, and has not yet run the verified read. A peer's replacement that
     /// lands here is what the expectation at that read is for.
@@ -69,6 +74,7 @@ impl Stage {
             Self::ApprovalPending => "approval-pending",
             Self::RevisionVerified => "revision-verified",
             Self::EditorGuardInstalled => "editor-guard-installed",
+            Self::ScratchCreated => "scratch-created",
             Self::SavedAdvisoryChecked => "saved-advisory-checked",
             Self::ApprovalRecorded => "approval-recorded",
             Self::QuestionRendered => "question-rendered",

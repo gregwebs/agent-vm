@@ -1139,6 +1139,116 @@ fn every_non_regular_or_oversized_edited_copy_is_refused_and_kept() {
 }
 
 #[test]
+fn a_foreign_owned_edited_copy_is_refused_and_kept() {
+    // A non-root test cannot create a file another user owns, so the debug-build
+    // fixture names the owner the check must expect; the refusal and its sentence
+    // are the product's own.
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let fixture = Fixture::new(&h, "foreign-owner").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("AGENT_VM_TEST_SCRATCH_OWNER", "1")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("is owned by another user"), "{stderr}");
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
+    assert_eq!(scratch_dirs(&h).len(), 1, "the directory is kept");
+}
+
+/// A root that is renamed and replaced after admission leaves the held descriptor
+/// reading the original while the absolute path handed to the editor names another
+/// directory. The hand-off check is what has to refuse, and it must refuse before
+/// the editor runs at all.
+#[test]
+fn a_displaced_scratch_root_is_refused_before_the_editor() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let root = h.fixtures.path().join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    let fixture = Fixture::new(&h, "displaced-root").body(SEED_LITERAL.as_bytes());
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body)
+        .env("TMPDIR", &root);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    let checkpoint = gate.wait_for("scratch-created", Duration::from_secs(30));
+    // The root's name is taken by a fresh directory: the descriptor still reads the
+    // directory this run created, and the path given to the editor names another.
+    std::fs::rename(&root, h.fixtures.path().join("scratch-root-moved")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    release(checkpoint);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "no longer names the scratch directory this run created, because a parent directory \
+             was replaced"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a path a parent no longer reaches"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
+}
+
+/// The same displacement while the editor runs: the bytes it wrote are not read,
+/// and the kept directory is not reported at a path that no longer names it.
+#[test]
+fn a_displaced_scratch_root_during_the_edit_is_not_read() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let root = h.fixtures.path().join("edit-root");
+    std::fs::create_dir(&root).unwrap();
+    let program = h.fixtures.path().join("moving-editor");
+    // Write first — a moved name makes `$last` unreachable — then take the root
+    // away, so the hand-back check is the one that has to notice.
+    fixture_executable::write_executable(
+        &program,
+        "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\" || exit 9\nroot=$(dirname \"$(dirname \"$last\")\")\nmv \"$root\" \"$root-moved\"\n",
+    );
+    let body = h.fixtures.path().join("moving-body.toml");
+    std::fs::write(&body, b"image = \"example.com/mine:2\"\n").unwrap();
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &program)
+        .env("AGENT_VM_EDIT_BODY", &body)
+        .env("TMPDIR", &root);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "no longer names the scratch directory this run created, because a parent directory \
+             was replaced"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the edited copy is still held"),
+        "the bytes are not lost, and not claimed at a stale path: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the edited copy is kept in"),
+        "a path that no longer names the directory is not reported as the copy: {stderr}"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
+}
+
+#[test]
 fn a_missing_home_unsafe_route_wrong_type_or_non_utf8_config_spawns_no_editor() {
     // No `$HOME` at all: `ConfigPaths::discover` answers Ok with no project, so
     // `edit` has its own branch.

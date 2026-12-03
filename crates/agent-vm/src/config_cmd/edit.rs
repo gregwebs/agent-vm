@@ -148,6 +148,9 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
         };
 
         let mut scratch = Scratch::create(&root)?;
+        // The directory exists and the editor has not been handed its path: what the
+        // hand-off check below is for.
+        crate::config_gate::checkpoint(crate::config_gate::Stage::ScratchCreated)?;
         let seed = match draft.take() {
             Some(draft) => draft,
             None => match attempt_base.bytes() {
@@ -947,30 +950,68 @@ impl Scratch {
         Ok(())
     }
 
-    /// The path name handed to the editor must name the directory this process
-    /// created, at hand-off and again at hand-back.
+    /// The path name handed to the editor must resolve, through the root this run
+    /// admitted, to the directory this process created — at hand-off and again at
+    /// hand-back.
+    ///
+    /// The descriptor is not enough on its own: a parent that is renamed or replaced
+    /// leaves `statat(root_fd, name)` still finding the original directory while the
+    /// absolute path the editor was given now resolves to another name, so the bytes
+    /// read through the descriptor would not be the bytes the editor wrote.
     fn verify_name(&self) -> Result<()> {
-        let named = rustix::fs::statat(
-            &self.root,
-            self.name.as_os_str(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|error| {
-            anyhow!(
-                "config edit: {} no longer names the scratch directory ({error}); the edited \
-                     copy was not read",
-                crate::one_line::quoted_path(&self.path)
-            )
-        })?;
-        let ours = rustix::fs::fstat(&self.dir).map_err(|error| anyhow!(error))?;
-        if (named.st_dev, named.st_ino) != (ours.st_dev, ours.st_ino) {
+        if let Some(why) = self.displacement() {
             return Err(anyhow!(
-                "config edit: {} was replaced by another name after the scratch directory was \
-                 created; the edited copy was not read",
+                "config edit: {} {why}; the edited copy was not read",
                 crate::one_line::quoted_path(&self.path)
             ));
         }
         Ok(())
+    }
+
+    /// Why the path handed to the editor no longer names the directory this run
+    /// created, or `None` when it still does.
+    ///
+    /// Three facts have to agree, because each can be true on its own: the leaf name
+    /// under the held root descriptor, the absolute path the editor is handed, and
+    /// the parent of that path being the directory this run admitted.
+    fn displacement(&self) -> Option<&'static str> {
+        let ours = rustix::fs::fstat(&self.dir).ok()?;
+        let identity = |named: &rustix::fs::Stat| (named.st_dev, named.st_ino);
+        let named =
+            rustix::fs::statat(&self.root, self.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .ok()?;
+        if identity(&named) != identity(&ours) {
+            return Some("was replaced by another name after the scratch directory was created");
+        }
+        let absolute = match rustix::fs::statat(
+            rustix::fs::CWD,
+            self.path.as_path(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => stat,
+            Err(_) => {
+                return Some(
+                    "no longer names the scratch directory this run created, because a parent \
+                     directory was replaced",
+                );
+            }
+        };
+        if identity(&absolute) != identity(&ours) {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent directory \
+                 was replaced",
+            );
+        }
+        let parent = self.path.parent()?;
+        let root = rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let admitted = rustix::fs::fstat(&self.root).ok()?;
+        if identity(&root) != identity(&admitted) {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        }
+        None
     }
 
     /// One verified descriptor, one bounded read: no second open, and a
@@ -1009,7 +1050,7 @@ impl Scratch {
             }
         };
         let facts = opened.facts();
-        if facts.uid != crate::host_paths::current_euid() {
+        if facts.uid != self.expected_owner() {
             return Err(anyhow!(
                 "config edit: the edited copy {} is owned by another user; the directory is kept",
                 crate::one_line::quoted_path(&path)
@@ -1046,6 +1087,20 @@ impl Scratch {
         }
     }
 
+    /// The owner the edited copy must have. A debug build may be told to expect
+    /// another one, because a non-root test cannot create a file owned by a
+    /// different user and that refusal would otherwise have no fixture.
+    fn expected_owner(&self) -> u32 {
+        #[cfg(debug_assertions)]
+        if let Some(uid) = std::env::var("AGENT_VM_TEST_SCRATCH_OWNER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            return uid;
+        }
+        crate::host_paths::current_euid()
+    }
+
     /// Delete the directory after a fully successful run, reporting a failed
     /// deletion rather than letting `TempDir::drop` swallow it.
     fn discard(&mut self) -> Result<()> {
@@ -1059,6 +1114,20 @@ impl Drop for Scratch {
         let Some(tempdir) = self.tempdir.take() else {
             return;
         };
+        // A parent replaced during the run means this path no longer names the
+        // directory this process created: deleting by that name could remove a
+        // peer's directory, and reporting it as the kept copy would point the
+        // operator at the wrong bytes.
+        if let Some(why) = self.displacement() {
+            let _ = tempdir.keep();
+            let _ = writeln!(
+                std::io::stderr(),
+                "config edit: the edited copy is still held, but {} {why}, so it cannot be named \
+                 here: the directory is not deleted and its path is not reported",
+                crate::one_line::quoted_path(&self.path)
+            );
+            return;
+        }
         if self.keep {
             // `keep` disarms the destructor, and the path is named here so every
             // failure that keeps the directory prints it exactly once.
@@ -1176,3 +1245,6 @@ impl Drop for EditorSignals {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
