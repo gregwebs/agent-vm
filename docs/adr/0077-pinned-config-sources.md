@@ -224,9 +224,11 @@ its exact `config.toml`, `pins.json` and route remain fail-closed.
   and administrative commands fail closed without creating pin state.
 - `doctor` reports an approved source as `pin=approved sha256:<hex>` in its
   existing source row. It does not claim that the active snapshot is available.
-- Users must keep secrets out of sourced configuration, and use the direct
-  project-config path to edit it until #739 part C ships `config edit`.
+- Users must keep secrets out of sourced configuration, and change the project
+  config with `agent-vm config edit`
+  ([USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config)) rather
+  than by editing the printed path by hand.
   **Amended in 0.8.15:** `config diff` and `config approve` (ADR-0085) now provide
   the advertised batch workflow. **Amended in 0.8.19:** `config edit` ships
   (ADR-0085 Decision 6), so the project config is edited through the same
-  publication and consent path rather than by hand.
+  publication and consent path.

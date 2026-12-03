@@ -3377,9 +3377,12 @@ copy the file elsewhere first if you want to keep it. While the marker is live,
 
 Exit status: `show` 0 for a printed report, `diff` 0/1/2 as above, `approve` 0
 when it records or finds nothing to do, 1 for a refusal or a store error, `edit`
-0 when the file is saved and loads, 1 when nothing could be published or the
-saved file does not load, `rm` 0 for a completed removal (including "nothing was
-removed") or 1 for a refusal or a failed reset; a usage error is 2 throughout.
+0 when what it published — or found already correct — loads with nothing left to
+approve, 1 for every other outcome (the editor failed, a save was refused or the
+store no longer held the base, the config does not load, an approval was declined
+or could not be recorded, or its receipt could not be printed), `rm` 0 for a
+completed removal (including "nothing was removed") or 1 for a refusal or a
+failed reset; a usage error is 2 throughout.
 
 `approve`, `diff` and `edit` also refuse while a `config rm` marker is live,
 naming the unfinished removal rather than reporting an ordinary project.
@@ -3402,59 +3405,71 @@ approve`.
    ordinary characters, and the buffer's path is appended **once**, as the last
    argument. A pipeline, expansion or a `cd` belongs in a wrapper script; the
    refusal for malformed quoting says so.
-3. The editor works on a private copy — an `0700` directory under `$TMPDIR`, which
-   must be a directory only you can write to or the system sticky directory, and a
-   `0600` file in it — seeded from the current file or, with no project config,
-   from the seed that declares only the implicit `home` source (the example in
-   [Sources](#sources)). The directory's path is checked against the descriptor
-   that holds it when the editor is handed the path and again when it exits: the
-   name, every component of the route (a symlinked ancestor is refused, not
-   followed) and the admitted parent must all denote the same directory, and a
-   lookup that fails to answer counts as a refusal rather than as agreement. So a
-   directory renamed during the run, or a name above it replaced, is refused
-   rather than read. The store is never the editor's input and is never written
-   until the copy has been checked: TOML, retired and misplaced keys, and every
-   `[[sources]]` entry's shape. That check needs no store, so an unparseable file
-   is refused without writing — `nothing was written`.
-4. Only **changed** bytes are published. An already-correct file is not rewritten
-   and its inode is not replaced, so every later sentence about that run says
-   `unchanged` — never `saved`, which claims a write it did not make, and never
-   `nothing more was written` after a run that wrote nothing in the first place.
-5. The saved file is then read back with the revision this run published and its
-   launch catalog built. A load failure is reported as `saved ..., but it does
-   not load` with exit 1: the file is live and launches refuse. A pinned source
-   whose bytes are not approved is reviewed here on this terminal, and the run
-   records exactly what it showed. Without a terminal the file is still saved and
-   the command prints the `agent-vm config approve` command to run.
+3. The editor works on a private copy — an `0700` directory inside `$TMPDIR` (or
+   `/tmp`), and a `0600` file in it — seeded from the current file or, with no
+   project config, from the seed that declares only the implicit `home` source
+   (the example in [Sources](#sources)). `$TMPDIR` must be the system sticky
+   directory or one this user owns with no group or other write; anything else
+   refuses before anything is created. The directory's path is checked against the
+   descriptor that holds it when the editor is handed the path and again when it
+   exits: the leaf name under that descriptor, every component of the absolute
+   route (a symlinked ancestor is refused, not followed), the directory the route
+   names and its parent must all be this run's directory, and **every** lookup that
+   fails to answer counts as a refusal rather than as agreement. A directory
+   renamed during the run, or a name above it replaced, therefore ends the run
+   before anything is published — the bytes were read through the descriptor this
+   run holds, not through that name. The store is never the editor's input, and
+   the store's config is never written until the copy has been checked for TOML,
+   retired and misplaced keys and every `[[sources]]` entry's shape. That check
+   needs no store, so an unparseable copy is refused without writing — `nothing
+   was written`, or `nothing more was written; the config this run saved earlier
+   stands` when an earlier attempt in this run did publish.
+4. Only changed bytes replace the file, and an absent project config is created
+   even when the operator changed nothing — that run is named `created`. An
+   already-correct file is not rewritten and its inode is not replaced, so every
+   later sentence about that run says `unchanged` — never `saved`, which claims a
+   write it did not make, and never `nothing more was written` after a run that
+   wrote nothing in the first place.
+5. What was published — or the file already in place — is then read back with the
+   exact revision this run holds, and its launch catalog built. A load failure is
+   reported as `saved ...` (or `unchanged ...`), `but it does not load` with exit
+   1: the file is live and launches refuse. A pinned source whose bytes are not
+   approved is reviewed on this run's foreground terminal, and the commit records
+   exactly what it showed; a declined or unanswerable question records nothing,
+   and an approval whose receipt could not be printed still exits 1 on a healthy
+   reload. Without a foreground terminal the config is still live and the command
+   prints the `agent-vm config approve` command to run.
 
-   A read that cannot establish the published revision — a replacement, or a file
-   that is no longer a regular file — is reported as a conflict, never as a
-   verdict on the bytes, and never with a claim about what the current bytes need:
-   the run did not read them. A `config rm` marker that is live is reported as
-   that removal even when the config is already unlinked, because the marker
-   outranks a comparison against a file that no longer exists. A review too large
-   to render is never asked for: the run prints the digest of the exact bytes it
-   read and the non-interactive `agent-vm config approve --expect <source
-   name>=sha256:DIGEST` form, because `config approve` and `config diff` would
-   refuse that review again rather than show it.
+   A read that cannot establish that revision — a replacement, or a file that is
+   no longer a regular file — is reported as a conflict, never as a verdict on the
+   bytes, and never with a claim about what the current bytes need: the run did not
+   read them. A live `config rm` marker is reported as that removal at each point
+   the run looks for one — before the first editor, after the save and before the
+   reload — which [Removal](#managing-the-project-config-agent-vm-config)
+   describes. A review too large to render is never asked for: the run prints the
+   digest of the exact bytes it read and the non-interactive `agent-vm config
+   approve --expect <source name>=sha256:DIGEST` form, because `config approve`
+   and `config diff` would refuse that review again rather than show it.
 6. Any failure after the directory exists keeps the whole directory holding your
    bytes and prints its path — including a run whose editor could not be started,
    because the run cannot tell how far the editor got; only a fully successful run
-   removes it. A static refusal, a saved-but-unloadable config and a
-   declined approval offer `Edit the project config again? [y/N]`, which starts the
-   next editor on the bytes you last wrote — never on the file — and only when the
-   store still names the same file, `config.lock` and route this run started from
-   or published. A file or lock a peer replaced in the meantime is refused, and
-   your copy is kept. Removal deletes the buffer and the directory through the
-   descriptors this run holds, never through the path handed to the editor, so a
-   directory put in that place by another process is not deleted; when the name no
-   longer denotes this run's directory the copy is kept and the message says it
-   cannot be named there.
+   removes it. A static refusal, a saved-but-unloadable config and a declined
+   approval offer `Edit the project config again? [y/N]` on a foreground terminal
+   — without one, no question is asked and the refusal says so — which starts the
+   next editor on the bytes you last wrote, never on the file, and only while the
+   store still holds the `config.lock` and route this run started from or published
+   under, and the file at the revision it wrote. A file or lock a peer replaced in
+   the meantime is refused, and your copy is kept. Removal deletes the buffer and
+   the directory through the descriptors this run holds, never through the path
+   handed to the editor, so a directory put in that place by another process is not
+   deleted; when the name no longer denotes this run's directory the copy is kept
+   and the message says it cannot be named there.
 
 An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
 its handler — while the editor runs or in the moments before it starts — vetoes
-the save even when the editor handles it and exits 0, and says
-`nothing was saved`. A delivery that arrives before an editor starts says so
+the save even when the editor handles it and exits 0, and says `nothing was
+saved` — or `nothing more was saved` when an earlier attempt in this run
+published. A delivery that arrives before an editor starts says so
 (`SIGINT arrived before the editor started`), and a delivery that arrives after
 an attempt's editor has returned — while the run was validating, asking, or
 waiting for your answer about editing again — is counted against the next attempt,

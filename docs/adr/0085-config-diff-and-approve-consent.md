@@ -128,7 +128,7 @@ activates it under the lock and re-checks that it is still approved. It is never
 inserted again as a fresh approval, so a named digest that a peer evicted refuses
 the batch rather than gaining a new approval timestamp.
 
-## Decision 5: a live removal marker refuses both commands
+## Decision 5: a live removal marker refuses every command that reads or writes the config
 
 `config rm`'s marker makes the pin store `InterruptedRotation`. `diff`,
 `approve` and `edit` check it before inspecting, so a config already unlinked by
@@ -136,11 +136,12 @@ a paused or crashed removal is reported as an unfinished removal that `config rm
 can finish, not as "nothing is pinned" or "nothing to approve". The write side is
 already fenced by the store's generation check and by Decision 3's revision.
 
-`edit` checks it **twice**: before the editor starts, and again after the save.
-The second check is what makes the guarantee hold for a config that pins no
-sources at all — such a run never reads the pin store, so the post-save check is
-its only opportunity to notice a removal staged while it ran. The message names
-what that run wrote as well as the removal, because the file is live.
+`edit` checks it at every point it looks: before the first editor, after the save
+and before the reload that follows an approval. That holds for a config that pins
+no sources too, which never reads the pin store and so has only those checks. The
+message names what that run wrote as well as the removal, because the file is
+live. [USAGE](../../USAGE.md#managing-the-project-config-agent-vm-config) states
+the operator's account of when the marker is visible.
 
 ## Decision 6: `config edit` is not a new publication or consent path
 
@@ -150,10 +151,11 @@ Decision 3 apply to it unchanged: the approval commit inserts exactly what the
 prompt showed, and it re-verifies the project-config revision it reviewed while
 holding `config.lock` then `pins.lock`.
 
-What it does add is a **published revision** `R`: `save`'s success variants carry
-the `(device, inode)` and byte digest of the file the rename left behind, built
-from the staged descriptor before the rename. Validation, the advisory re-check,
-the approval decision and the single reload all compare against `R` — at the
+What it does add is a **published revision** receipt: `save`'s success variants
+carry the route levels and `config.lock` identity it verified while holding that
+lock, plus the revision — the `(device, inode)` of the staged descriptor and the
+digest of the bytes it wrote. Validation, the advisory re-check, the approval
+decision and the single reload all compare the file against that revision at the
 verified read, before any decoding — so a peer's replacement is reported as `the
 config changed after it was saved` and never as "your config does not load", and
 a pending batch from any other revision may not start a review. A configuration
@@ -163,8 +165,8 @@ shown.
 `edit` also splits its checks in two, deliberately:
 
 - a **static** check before publishing, over the buffer only: TOML, retired and
-  misplaced keys, the `[[sources]]` entry shape. It needs no store, so a file
-  that cannot even parse is refused with nothing written.
+  misplaced keys, the `[[sources]]` entry shape. It needs no store, so a buffer
+  that cannot even parse is refused without publishing it.
 - the **post-save** checks, which need the route, the authority token and the
   pins: the typed decode, `ALIAS:*` resolution, set tables, trust and approval.
   These run on the saved file, so their failure is "saved, but it does not load"
@@ -175,8 +177,10 @@ revision of the original snapshot and never reaches the writer, because `save`
 can bootstrap `config.lock` on its way to `Unchanged`; an absent file whose
 buffer still equals the seed does call `save`, because creating the config is the
 acceptance criterion. A re-edit after a save takes a fresh snapshot and refuses
-one that differs from `R` in identity, digest or route, so a same-content peer
-rename can never authorize overwriting the peer's inode.
+one that is not the base the save reported — its route levels, its `config.lock`
+and its revision — rather than one compared against a snapshot of its own, which
+would be taken after the writer released that lock and could already name a
+different coordination epoch.
 
 The editor is an argv, not text for a shell: `$VISUAL`/`$EDITOR` are tokenized by
 an explicit grammar (no expansion, no pipeline) and the buffer is appended once,
