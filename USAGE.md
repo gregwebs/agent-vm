@@ -3407,10 +3407,13 @@ approve`.
    `0600` file in it — seeded from the current file or, with no project config,
    from the seed that declares only the implicit `home` source (the example in
    [Sources](#sources)). The directory's path is checked against the descriptor
-   that holds it when the editor is handed the path and again when it exits, so a
-   parent directory renamed during the run is refused rather than read. The store
-   is never the editor's input and is never written until the
-   copy has been checked: TOML, retired and misplaced keys, and every
+   that holds it when the editor is handed the path and again when it exits: the
+   name, every component of the route (a symlinked ancestor is refused, not
+   followed) and the admitted parent must all denote the same directory, and a
+   lookup that fails to answer counts as a refusal rather than as agreement. So a
+   directory renamed during the run, or a name above it replaced, is refused
+   rather than read. The store is never the editor's input and is never written
+   until the copy has been checked: TOML, retired and misplaced keys, and every
    `[[sources]]` entry's shape. That check needs no store, so an unparseable file
    is refused without writing — `nothing was written`.
 4. Only **changed** bytes are published. An already-correct file is not rewritten
@@ -3428,7 +3431,11 @@ approve`.
    next editor on the bytes you last wrote — never on the file — and only when the
    store still names the same file, `config.lock` and route this run started from
    or published. A file or lock a peer replaced in the meantime is refused, and
-   your copy is kept.
+   your copy is kept. Removal deletes the buffer and the directory through the
+   descriptors this run holds, never through the path handed to the editor, so a
+   directory put in that place by another process is not deleted; when the name no
+   longer denotes this run's directory the copy is kept and the message says it
+   cannot be named there.
 
 An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
 its handler — while the editor runs or in the moments before it starts — vetoes

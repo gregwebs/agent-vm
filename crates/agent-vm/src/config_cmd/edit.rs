@@ -42,6 +42,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -941,6 +942,54 @@ impl ScratchRoot {
     }
 }
 
+/// Why `path` cannot be reached as a plain directory route, or `None` when every
+/// component of it is a real directory.
+///
+/// A `statat` of the whole path follows a symlinked component, so a peer that
+/// replaces an ancestor **above** the admitted root with a symlink to the moved
+/// original keeps every `(device, inode)` the other checks compare while the
+/// editor's path traverses a name the peer controls. Walking the components is
+/// what makes each one a checked fact.
+fn route_displacement(path: &Path) -> Option<&'static str> {
+    let mut walked = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(name) => walked.push(name),
+            // `.` and `..` are not a route this run handed to anyone.
+            _ => {
+                return Some(
+                    "no longer names the scratch directory this run created, because its path \
+                     became relative",
+                );
+            }
+        }
+        let Ok(stat) = rustix::fs::statat(rustix::fs::CWD, &walked, AtFlags::SYMLINK_NOFOLLOW)
+        else {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
+            );
+        };
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {}
+            FileType::Symlink => {
+                return Some(
+                    "is no longer reachable without following a symbolic link, because a parent \
+                     directory was replaced",
+                );
+            }
+            _ => {
+                return Some(
+                    "no longer names the scratch directory this run created, because a parent \
+                     directory was replaced",
+                );
+            }
+        }
+    }
+    None
+}
+
 /// One private scratch directory holding the edited copy.
 struct Scratch {
     tempdir: Option<tempfile::TempDir>,
@@ -1061,42 +1110,67 @@ impl Scratch {
     }
 
     /// Why the path handed to the editor no longer names the directory this run
-    /// created, or `None` when it still does.
+    /// created, or `None` when every check agrees that it does.
     ///
-    /// Three facts have to agree, because each can be true on its own: the leaf name
-    /// under the held root descriptor, the absolute path the editor is handed, and
-    /// the parent of that path being the directory this run admitted.
+    /// **Every** failed lookup is a displacement. An identity that cannot be
+    /// measured is not a verified identity, and the `.ok()?` that used to answer
+    /// `None` for a missing lookup treated a renamed-away leaf — and, on the
+    /// success path, a peer's replacement directory at the same name — as the
+    /// directory this run created.
+    ///
+    /// Four facts have to agree, because each can be true on its own: the leaf
+    /// name under the held root descriptor, every component of the absolute route
+    /// being a real directory (a `statat` of the whole path follows a symlinked
+    /// ancestor, which a peer above the admitted root can substitute), the
+    /// directory that route names, and that directory's parent being the one this
+    /// run admitted.
     fn displacement(&self) -> Option<&'static str> {
-        let ours = rustix::fs::fstat(&self.dir).ok()?;
         let identity = |named: &rustix::fs::Stat| (named.st_dev, named.st_ino);
-        let named =
+        let Ok(ours) = rustix::fs::fstat(&self.dir) else {
+            return Some("cannot be verified, because reading the held directory failed");
+        };
+        let Ok(named) =
             rustix::fs::statat(&self.root, self.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .ok()?;
+        else {
+            return Some(
+                "no longer names the scratch directory this run created, because its name was \
+                 removed from the temporary directory",
+            );
+        };
         if identity(&named) != identity(&ours) {
             return Some("was replaced by another name after the scratch directory was created");
         }
-        let absolute = match rustix::fs::statat(
+        if let Some(why) = route_displacement(&self.path) {
+            return Some(why);
+        }
+        let Ok(absolute) = rustix::fs::statat(
             rustix::fs::CWD,
             self.path.as_path(),
             AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat) => stat,
-            Err(_) => {
-                return Some(
-                    "no longer names the scratch directory this run created, because a parent \
-                     directory was replaced",
-                );
-            }
+        ) else {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
+            );
         };
         if identity(&absolute) != identity(&ours) {
             return Some(
-                "no longer names the scratch directory this run created, because a parent directory \
-                 was replaced",
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
             );
         }
-        let parent = self.path.parent()?;
-        let root = rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        let admitted = rustix::fs::fstat(&self.root).ok()?;
+        let Some(parent) = self.path.parent() else {
+            return Some("has no parent directory to verify");
+        };
+        let (Ok(root), Ok(admitted)) = (
+            rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW),
+            rustix::fs::fstat(&self.root),
+        ) else {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        };
         if identity(&root) != identity(&admitted) {
             return Some(
                 "is no longer under the temporary directory this run admitted, because a parent \
@@ -1179,6 +1253,56 @@ impl Scratch {
         }
     }
 
+    /// Delete this run's directory through the descriptors that hold it.
+    ///
+    /// The entries go by name under the **directory's** descriptor and the
+    /// directory goes by name under the **admitted root's** descriptor, so no
+    /// operation acts on the pathname the editor was given: a peer that renamed
+    /// this directory away and put another one in its place cannot have that one
+    /// deleted. The caller has already verified the name still denotes this
+    /// directory, and removing the name can still only succeed while it is empty.
+    fn delete(&self) -> Result<()> {
+        let mut entries = rustix::fs::Dir::read_from(&self.dir)
+            .map_err(|error| anyhow!("reading the scratch directory failed ({error})"))?;
+        let mut names: Vec<(OsString, bool)> = Vec::new();
+        for entry in &mut entries {
+            let entry =
+                entry.map_err(|error| anyhow!("reading the scratch directory failed ({error})"))?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            names.push((
+                OsStr::from_bytes(name).to_os_string(),
+                entry.file_type() == FileType::Directory,
+            ));
+        }
+        drop(entries);
+        for (name, is_dir) in names {
+            let flags = if is_dir {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            match rustix::fs::unlinkat(&self.dir, name.as_os_str(), flags) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                // A name that cannot go stays, and the directory with it: the run
+                // reports both rather than escalating to a recursive delete it
+                // cannot bind to this directory.
+                Err(error) => {
+                    return Err(anyhow!(
+                        "removing {} failed ({error})",
+                        crate::one_line::quoted_path(&self.path.join(&name))
+                    ));
+                }
+            }
+        }
+        match rustix::fs::unlinkat(&self.root, self.name.as_os_str(), AtFlags::REMOVEDIR) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(anyhow!("removing the directory failed ({error})")),
+        }
+    }
+
     /// The owner the edited copy must have. A debug build may be told to expect
     /// another one, because a non-root test cannot create a file owned by a
     /// different user and that refusal would otherwise have no fixture.
@@ -1206,12 +1330,16 @@ impl Drop for Scratch {
         let Some(tempdir) = self.tempdir.take() else {
             return;
         };
+        // `TempDir` deletes by pathname, which is not bound to the directory this
+        // run created: a peer that renamed it away and put its own directory in the
+        // same place would lose that one to this run's cleanup. It is disarmed on
+        // every path, and the deletion below goes through the descriptors instead.
+        let _ = tempdir.keep();
         // A parent replaced during the run means this path no longer names the
         // directory this process created: deleting by that name could remove a
         // peer's directory, and reporting it as the kept copy would point the
         // operator at the wrong bytes.
         if let Some(why) = self.displacement() {
-            let _ = tempdir.keep();
             let _ = writeln!(
                 std::io::stderr(),
                 "config edit: the edited copy is still held, but {} {why}, so it cannot be named \
@@ -1221,9 +1349,8 @@ impl Drop for Scratch {
             return;
         }
         if self.keep {
-            // `keep` disarms the destructor, and the path is named here so every
-            // failure that keeps the directory prints it exactly once.
-            let _ = tempdir.keep();
+            // The path is named here so every failure that keeps the directory
+            // prints it exactly once.
             let _ = writeln!(
                 std::io::stderr(),
                 "config edit: the edited copy is kept in {}",
@@ -1231,13 +1358,13 @@ impl Drop for Scratch {
             );
             return;
         }
-        match tempdir.close() {
+        match self.delete() {
             Ok(()) => {}
             Err(error) => {
                 // Named either way; the failure is reported instead of swallowed.
                 let _ = writeln!(
                     std::io::stderr(),
-                    "config edit: cleaning up {} failed ({error}); the directory is still there",
+                    "config edit: cleaning up {} failed ({error:#}); the directory is still there",
                     crate::one_line::quoted_path(&self.path)
                 );
             }

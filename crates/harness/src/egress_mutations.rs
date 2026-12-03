@@ -6245,28 +6245,37 @@ fn ledger() -> Vec<Row> {
             // controls see an editor start on, or bytes read from, the wrong name.
             name: r#"edit-scratch-checks-only-the-held-descriptor"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"        let absolute = match rustix::fs::statat(
+            old: r#"        if let Some(why) = route_displacement(&self.path) {
+            return Some(why);
+        }
+        let Ok(absolute) = rustix::fs::statat(
             rustix::fs::CWD,
             self.path.as_path(),
             AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat) => stat,
-            Err(_) => {
-                return Some(
-                    "no longer names the scratch directory this run created, because a parent \
-                     directory was replaced",
-                );
-            }
+        ) else {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
+            );
         };
         if identity(&absolute) != identity(&ours) {
             return Some(
-                "no longer names the scratch directory this run created, because a parent directory \
-                 was replaced",
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
             );
         }
-        let parent = self.path.parent()?;
-        let root = rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        let admitted = rustix::fs::fstat(&self.root).ok()?;
+        let Some(parent) = self.path.parent() else {
+            return Some("has no parent directory to verify");
+        };
+        let (Ok(root), Ok(admitted)) = (
+            rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW),
+            rustix::fs::fstat(&self.root),
+        ) else {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        };
         if identity(&root) != identity(&admitted) {
             return Some(
                 "is no longer under the temporary directory this run admitted, because a parent \
@@ -6276,6 +6285,45 @@ fn ledger() -> Vec<Row> {
         None"#,
             new: r#"        None"#,
             run: Run::AgentTest(r#"config_cmd"#, r#"a_displaced_scratch_root"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Every component of the route the editor is handed must be a real
+            // directory. A mutant that stats only the whole path follows a symlinked
+            // ancestor, so a peer above the admitted root can substitute one and keep
+            // every identity below it.
+            name: r#"edit-scratch-follows-a-symlinked-ancestor"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(why) = route_displacement(&self.path) {
+            return Some(why);
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_symlinked_ancestor_above_the_admitted_root_is_refused_before_the_editor"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Cleanup acts only on a directory whose name still denotes it. A mutant
+            // that proceeds anyway deletes the held copy's own bytes while reporting
+            // the copy as held, and leaves the peer's replacement to be named as the
+            // kept original.
+            name: r#"edit-cleanup-deletes-what-it-cannot-name"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(why) = self.displacement() {
+            let _ = writeln!(
+                std::io::stderr(),"#,
+            new: r#"        if let Some(why) = None::<&'static str> {
+            let _ = writeln!(
+                std::io::stderr(),"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_replacement_at_the_scratch_name_survives_the_cleanup_of_a_successful_run"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

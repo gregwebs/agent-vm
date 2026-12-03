@@ -1250,6 +1250,158 @@ fn a_displaced_scratch_root_during_the_edit_is_not_read() {
     assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
 }
 
+/// The **leaf** renamed away — not a parent — is a displacement too. The lookup
+/// under the held root fails with `ENOENT`, and every failed lookup used to answer
+/// "not displaced", so the bytes read through the descriptor were published under a
+/// name that no longer denoted them.
+#[test]
+fn a_scratch_directory_renamed_away_at_the_hand_back_is_refused_and_its_bytes_kept() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let program = h.fixtures.path().join("renaming-leaf-editor");
+    // Write first, then rename the copy's own directory away: the held descriptor
+    // still reads the bytes, and the name the editor was given denotes nothing.
+    fixture_executable::write_executable(
+        &program,
+        "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\" || exit 9\ndir=$(dirname \"$last\")\nmv \"$dir\" \"$dir-moved\"\n",
+    );
+    let body = h.fixtures.path().join("leaf-body.toml");
+    std::fs::write(&body, b"image = \"example.com/mine:3\"\n").unwrap();
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &program)
+        .env("AGENT_VM_EDIT_BODY", &body);
+    let out = run_with_timeout(cmd, Duration::from_secs(60));
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("because its name was removed from the temporary directory"),
+        "a missing name is a displacement, not a verified identity: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the edited copy is kept in"),
+        "a name that denotes nothing is not reported as the copy: {stderr}"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
+    // The renamed directory still holds the operator's bytes: nothing deleted it,
+    // and nothing published them.
+    let moved: Vec<PathBuf> = std::fs::read_dir(&h.tmp_root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.to_string_lossy().ends_with("-moved"))
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(
+        std::fs::read(moved[0].join("config.toml")).unwrap(),
+        b"image = \"example.com/mine:3\"\n"
+    );
+}
+
+/// An ancestor **above** the admitted root replaced by a symlink to the moved
+/// original: the leaf, its parent and the file identities all still match, and the
+/// path the editor would be handed resolves through a name a peer controls. Only a
+/// walk of the route itself, without following links, sees it.
+#[test]
+fn a_symlinked_ancestor_above_the_admitted_root_is_refused_before_the_editor() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let outer = h.fixtures.path().join("outer");
+    let root = outer.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let fixture = Fixture::new(&h, "symlinked-ancestor").body(SEED_LITERAL.as_bytes());
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body)
+        .env("TMPDIR", &root);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    let checkpoint = gate.wait_for("scratch-created", Duration::from_secs(30));
+    let moved = outer.with_extension("moved");
+    std::fs::rename(&outer, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &outer).unwrap();
+    release(checkpoint);
+    // A mutant that does not walk the route runs on to later stages: releasing them
+    // lets this row report the editor it spawned instead of a gate nobody answered.
+    gate.release_rest();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is no longer reachable without following a symbolic link"),
+        "{stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a route that resolves through a symlink"
+    );
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
+}
+
+/// The success path's cleanup deletes through the descriptors this run holds, not
+/// through the pathname: a replacement directory at the scratch's name is not this
+/// run's to delete, so it survives and the run reports the copy as held rather than
+/// naming a directory it no longer has.
+#[test]
+fn a_replacement_at_the_scratch_name_survives_the_cleanup_of_a_successful_run() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let changed = b"image = \"example.com/mine:4\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "replaced-before-cleanup").body(changed);
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    // The success path is decided after the advisory check, so this is the last
+    // boundary before the cleanup runs.
+    let checkpoint = gate.wait_for("saved-advisory-checked", Duration::from_secs(30));
+    let scratch = scratch_dirs(&h);
+    assert_eq!(scratch.len(), 1, "{scratch:?}");
+    let moved = h.fixtures.path().join("scratch-moved-away");
+    std::fs::rename(&scratch[0], &moved).unwrap();
+    std::fs::create_dir(&scratch[0]).unwrap();
+    std::fs::write(scratch[0].join("peer-owns-this"), b"not ours").unwrap();
+    release(checkpoint);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        scratch[0].join("peer-owns-this").exists(),
+        "cleanup deleted a directory this run did not create: {stderr}"
+    );
+    // This run's own bytes are still held, under the name the editor saw: a cleanup
+    // that went ahead would have removed them while reporting the copy as held.
+    let held = std::fs::read(moved.join("config.toml"))
+        .expect("the held copy's bytes survive a cleanup that kept it");
+    assert_eq!(held, changed, "{stderr}");
+    assert!(
+        stderr.contains("was replaced by another name after the scratch directory was created"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("the edited copy is kept in"),
+        "a replacement is not reported as the copy this run created: {stderr}"
+    );
+}
+
 #[test]
 fn a_missing_home_unsafe_route_wrong_type_or_non_utf8_config_spawns_no_editor() {
     // No `$HOME` at all: `ConfigPaths::discover` answers Ok with no project, so
@@ -1438,6 +1590,19 @@ impl ConfigGate {
             }
             release(stream);
         }
+    }
+}
+
+impl ConfigGate {
+    /// Release every later checkpoint until the child stops asking, so a row that
+    /// expects a refusal still observes its real outcome when a mutant proceeds:
+    /// a checkpoint nobody releases would otherwise be reported as a timeout.
+    fn release_rest(self) {
+        std::thread::spawn(move || {
+            while let Ok(stream) = self.received.recv_timeout(Duration::from_secs(1)) {
+                release(stream);
+            }
+        });
     }
 }
 
