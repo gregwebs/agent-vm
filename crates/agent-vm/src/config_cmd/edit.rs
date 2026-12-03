@@ -61,7 +61,9 @@ use crate::config_pins::prompt::{self, Answer, REEDIT_QUESTION};
 use crate::config_pins::store::PinStore;
 use crate::project::ProjectDir;
 use crate::project_config::{CONFIG_FILE, HOME_SOURCES_SEED};
-use crate::project_config_writer::{ConfigSave, ConfigSnapshot, ProjectConfigStore};
+use crate::project_config_writer::{
+    ConfigSave, ConfigSnapshot, ProjectConfigStore, PublicationReceipt,
+};
 
 pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     let paths = paths(&project, "edit")?;
@@ -109,12 +111,17 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     let mut terminal = crate::config_pins::prompt::StdTerminal::detect();
 
     let base = snapshot;
-    // The store state a post-publish retry must still find. `None` until this
-    // invocation publishes, because a pre-save retry keeps the original snapshot.
-    // It is the whole snapshot rather than the revision, because a peer that
-    // replaces only `config.lock` keeps the revision and changes the coordination
-    // epoch a retry would publish under.
-    let mut cas: Option<ConfigSnapshot> = None;
+    // The base a post-publish retry must still find, as the **receipt** the writer
+    // returned: the route levels and `config.lock` it verified while holding that
+    // lock, plus the revision it wrote. `None` until this invocation publishes,
+    // because a pre-save retry keeps the original snapshot.
+    //
+    // It is deliberately not the snapshot the advisory below reads. That snapshot is
+    // an observation: it is taken after the writer released its lock, so a peer that
+    // replaced only `config.lock` in that interval keeps the file revision and moves
+    // the coordination epoch — and a retry compared against the observation would
+    // accept an epoch this run never held. A receipt cannot go stale that way.
+    let mut cas: Option<PublicationReceipt> = None;
     // The operator's bytes from the previous attempt. A retry offers these to the
     // next editor instead of the file's: a static refusal published nothing, and a
     // refused save published none of them, so re-seeding from the file would throw
@@ -139,7 +146,11 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
             let fresh = store
                 .snapshot()
                 .context("re-reading this project's config store")?;
-            if !fresh.same_base(cas.as_ref().unwrap_or(&base)) {
+            let still_this_base = match &cas {
+                Some(receipt) => receipt.still_describes(&fresh),
+                None => fresh.same_base(&base),
+            };
+            if !still_this_base {
                 say(
                     &mut err,
                     format_args!(
@@ -350,7 +361,7 @@ fn publish_and_report(
     bytes: &[u8],
     terminal: &mut Option<crate::config_pins::prompt::StdTerminal>,
     err: &mut std::io::Stderr,
-    cas: &mut Option<ConfigSnapshot>,
+    cas: &mut Option<PublicationReceipt>,
     wrote_ever: &mut bool,
     asked: &mut Option<ProjectRevision>,
 ) -> Result<Step> {
@@ -392,13 +403,13 @@ fn publish_and_report(
         .is_some_and(|existing| existing.as_bytes() == bytes);
     let published = if unchanged {
         match base.revision() {
-            Some(revision) => Some((revision, false)),
+            Some(revision) => Some((revision, None)),
             None => publish(store, base, bytes, err)?,
         }
     } else {
         publish(store, base, bytes, err)?
     };
-    let Some((revision, wrote)) = published else {
+    let Some((revision, receipt)) = published else {
         // `publish` reported the refusal or error; the copy is kept by the caller.
         return Ok(if offer_reedit(terminal, err)? {
             Step::Retry
@@ -406,12 +417,16 @@ fn publish_and_report(
             Step::Done(1)
         });
     };
-    if wrote {
+    // A retry is bounded by what the writer actually published under. A no-op
+    // returned no receipt, so `cas` keeps whatever base this attempt started from:
+    // nothing was published, so there is no epoch to adopt.
+    if let Some(receipt) = &receipt {
         *wrote_ever = true;
+        *cas = Some(receipt.clone());
     }
     // What this run may say it wrote. A no-op is `unchanged`: the writer was not
     // called for it, and every sentence below states this rather than `saved`.
-    let wrote = if !wrote {
+    let wrote = if receipt.is_none() {
         Wrote::Unchanged
     } else if base.revision().is_none() && bytes == HOME_SOURCES_SEED.as_bytes() {
         // An absent file saved back from its seed: `save` had to run — creating the
@@ -429,11 +444,13 @@ fn publish_and_report(
     // such. It is advisory only, because a replacement between it and the verified
     // read below is still possible and that read is what must catch it. The
     // removal marker is re-checked here so a config with no pinned sources cannot
-    // skip it by never reading pins. The snapshot it took is the base a retry is
-    // compared against, so the retry checks the same store, lock and file this
-    // check just saw.
+    // skip it by never reading pins.
+    //
+    // Its snapshot is **not** what a retry is compared against. It is taken after
+    // the writer released `config.lock`, so it can already name a lock this run
+    // never held; `cas` was set from the writer's receipt for exactly that reason.
     match advisory(store, paths, &revision, wrote) {
-        Ok(post_save) => *cas = Some(post_save),
+        Ok(()) => {}
         Err(Advisory::Conflict(message)) => {
             say(err, format_args!("{message}"))?;
             return Ok(Step::Done(1));
@@ -792,13 +809,15 @@ fn publish(
     base: &ConfigSnapshot,
     bytes: &[u8],
     err: &mut std::io::Stderr,
-) -> Result<Option<(ProjectRevision, bool)>> {
+) -> Result<Option<(ProjectRevision, Option<PublicationReceipt>)>> {
     let config_path = store.config_path();
     match store.save(base, bytes) {
-        Ok(ConfigSave::Created(revision)) | Ok(ConfigSave::Replaced(revision)) => {
-            Ok(Some((revision, true)))
+        Ok(ConfigSave::Created(receipt)) | Ok(ConfigSave::Replaced(receipt)) => {
+            Ok(Some((*receipt.revision(), Some(receipt))))
         }
-        Ok(ConfigSave::Unchanged(revision)) => Ok(Some((revision, false))),
+        // The writer held the lock and found the bytes already there, so it published
+        // nothing and there is no receipt to hand back.
+        Ok(ConfigSave::Unchanged(revision)) => Ok(Some((revision, None))),
         Ok(ConfigSave::Refused(conflict)) => {
             say(
                 err,
@@ -836,14 +855,17 @@ enum Advisory {
 }
 
 /// The advisory post-save check: the store still describes `revision`, and no
-/// `config rm` marker is live. On success the snapshot it took is returned, because
-/// it is the base a retry must still find.
+/// `config rm` marker is live.
+///
+/// It reports a conflict and nothing more. What bounds a retry is the writer's
+/// receipt, because this check's own snapshot is an observation taken after the
+/// writer released its lock.
 fn advisory(
     store: &ProjectConfigStore,
     paths: &ConfigPaths,
     revision: &ProjectRevision,
     wrote: Wrote,
-) -> std::result::Result<ConfigSnapshot, Advisory> {
+) -> std::result::Result<(), Advisory> {
     // The removal marker is checked **first**: it is the fact that outranks every
     // revision question here, because the removal deletes this config. A marker that
     // is live while the file is already unlinked cannot be read back into a revision
@@ -872,7 +894,7 @@ fn advisory(
             wrote.earlier()
         )));
     }
-    Ok(fresh)
+    Ok(())
 }
 
 /// What one validation pass observed.

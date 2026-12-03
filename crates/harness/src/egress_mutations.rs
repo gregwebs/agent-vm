@@ -5209,7 +5209,11 @@ fn ledger() -> Vec<Row> {
             old: r#"    store.save(snapshot, bytes)
 }"#,
             new: r#"    if plan.bytes().is_none() {
-        return Ok(ConfigSave::Unchanged);
+        return Ok(ConfigSave::Unchanged(
+            snapshot
+                .revision()
+                .expect("an unchanged plan has a measured revision"),
+        ));
     }
     store.save(snapshot, bytes)
 }"#,
@@ -6164,18 +6168,34 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // The post-save retry compares the whole base, not only the published
-            // revision: a peer that replaces `config.lock` alone leaves
-            // `config.toml`'s identity and digest identical, so a comparison that
-            // dropped the lock starts a second editor and publishes this run's
-            // bytes under the peer's coordination epoch.
+            // The receipt's route is compared whole, not by levels alone: nothing
+            // else in it names `config.lock`, so dropping the lock starts a second
+            // editor and publishes this run's bytes under the peer's coordination
+            // epoch even though `config.toml` is untouched.
             name: r#"edit-retry-ignores-the-lock-identity"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        self.route == other.route && self.file == other.file"#,
-            new: r#"        self.route.levels == other.route.levels && self.file == other.file"#,
+            old: r#"        self.route == observation.route && observation.revision() == Some(self.revision)"#,
+            new: r#"        self.route.levels == observation.route.levels && observation.revision() == Some(self.revision)"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_peer_that_replaces_only_the_lock_refuses_the_reedit"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The retry is bounded by the writer's **receipt**, not by the snapshot
+            // the advisory takes afterwards. A receipt compared only by revision
+            // accepts a `config.lock` replaced between the writer releasing its lock
+            // and that snapshot, so the retry starts a second editor and publishes
+            // under a coordination epoch this run never held.
+            name: r#"edit-retry-accepts-a-lock-replaced-before-the-advisory"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                Some(receipt) => receipt.still_describes(&fresh),"#,
+            new: r#"                Some(receipt) => fresh.revision() == Some(*receipt.revision()),"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_lock_replaced_before_the_advisory_refuses_the_reedit"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6467,8 +6487,10 @@ fn ledger() -> Vec<Row> {
             // save that never happened.
             name: r#"edit-counts-a-no-op-as-a-write"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"            Some(revision) => Some((revision, false)),"#,
-            new: r#"            Some(revision) => Some((revision, true)),"#,
+            old: r#"    if let Some(receipt) = &receipt {
+        *wrote_ever = true;"#,
+            new: r#"    *wrote_ever = true;
+    if let Some(receipt) = &receipt {"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_static_refusal_after_a_no_op_claims_no_earlier_save"#,

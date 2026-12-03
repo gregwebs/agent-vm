@@ -1902,6 +1902,84 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
     );
 }
 
+/// The window between the save returning and the advisory reading the store.
+///
+/// `save` releases `config.lock` before it returns, so the advisory's snapshot is
+/// an **observation**: taken late enough to name a lock this run never held. A row
+/// that replaced the lock after the advisory (the row above) passes with that gap
+/// open; here the peer replaces it *inside* the gap, so an implementation that
+/// adopted the observation as the retry base would accept the peer's epoch and
+/// start a second editor. Only the writer's receipt refuses.
+#[test]
+fn a_lock_replaced_before_the_advisory_refuses_the_reedit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let h = Harness::new();
+    // Live but unloadable: that is what offers the re-edit question after a save.
+    let unloadable = body_file(
+        &h,
+        "nope-window.toml",
+        b"image = \"nope:image\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    // A second editor would publish this, so the refusal is observed as an exit
+    // status rather than as another question.
+    let loadable = body_file(
+        &h,
+        "loadable-window.toml",
+        b"image = \"example.com/window:1\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let counter = h.fixtures.path().join("count-window");
+    let editor = script(
+        &h,
+        "window-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {first:?} \"$last\"; else cp {second:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            first = unloadable,
+            second = loadable,
+        ),
+    );
+    let (mut pty, mut gate) =
+        h.spawn_edit_watching(&editor, &[], &["edit-published", "input-discarded"]);
+    // The save has returned — its lock is released — and the advisory has not
+    // looked yet.
+    let published = gate.wait_for("edit-published", INTERACTION);
+    let lock = h.store_dir().join("config.lock");
+    let lock_before = std::fs::metadata(&lock)
+        .expect("the save bootstrapped config.lock")
+        .ino();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_after = std::fs::metadata(&lock).unwrap().ino();
+    assert_ne!(lock_before, lock_after, "the lock is a different inode");
+    release(published);
+
+    let printed = send_answer(&mut gate, &mut pty, REEDIT, "y\r");
+    assert!(printed.contains("saved "), "{printed}");
+    // Every later checkpoint is released, so a run that accepts the peer's lock
+    // reaches its second editor and its own exit status instead of stalling here:
+    // the assertion below is the editor count, not a timeout.
+    gate.release_rest();
+    let (status, tail) = wait_for_exit_text(&mut pty, INTERACTION);
+    // The editor count first: it is the property this row is named for, so a run
+    // that accepted the peer's lock fails here and not on a later sentence.
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "no second editor was started under the lock this run never held: {printed}{tail}"
+    );
+    assert_eq!(status.code(), Some(1), "{printed}{tail}");
+    assert!(
+        tail.contains("the config was replaced while you were editing"),
+        "the refusal names the replacement: {tail}"
+    );
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().ino(),
+        lock_after,
+        "the peer's lock is untouched"
+    );
+}
+
 /// Every copy the run kept in its scratch root (`TMPDIR`), sorted so the rows can
 /// compare them without depending on creation order.
 fn kept_copies(h: &Harness) -> Vec<Vec<u8>> {

@@ -580,11 +580,20 @@ impl ProjectConfigStore {
             Ok(identity) => {
                 // Built before the writer returned and only reported now, after the
                 // rename succeeded: the digest is of the exact bytes that were
-                // written and the identity is the staged descriptor's.
-                let revision = ProjectRevision::of(identity, new_bytes);
+                // written and the identity is the staged descriptor's. The route and
+                // lock are the ones this write was serialized on, which is why they
+                // travel with it: a snapshot taken from here on is an observation,
+                // and may already name a different `config.lock`.
+                let receipt = PublicationReceipt {
+                    route: RouteIdentity {
+                        levels: locked.levels,
+                        lock: Some(locked.lock),
+                    },
+                    revision: ProjectRevision::of(identity, new_bytes),
+                };
                 Ok(match live {
-                    ConfigFileState::Absent => ConfigSave::Created(revision),
-                    ConfigFileState::Present { .. } => ConfigSave::Replaced(revision),
+                    ConfigFileState::Absent => ConfigSave::Created(receipt),
+                    ConfigFileState::Present { .. } => ConfigSave::Replaced(receipt),
                 })
             }
             // A conflict the final check observed is a typed answer, not an error:
@@ -899,6 +908,35 @@ impl ConfigSnapshot {
     }
 }
 
+/// What a save was written **under**: the route levels and `config.lock` identity
+/// the writer verified while it held that lock, plus the revision it published.
+///
+/// A receipt is not an observation. [`ConfigSnapshot`] can be taken again at any
+/// time, and one taken after the writer released its lock may name a different
+/// `config.lock` — a coordination epoch this publication never held, because the
+/// lock it did hold was the one above. A caller that adopted such a later
+/// observation as its retry base would accept the epoch; so a save returns this,
+/// built from what it verified under the lock, and no caller reads the store to
+/// get one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationReceipt {
+    route: RouteIdentity,
+    revision: ProjectRevision,
+}
+
+impl PublicationReceipt {
+    /// The revision this write published: the token a review or a reload expects.
+    pub(crate) fn revision(&self) -> &ProjectRevision {
+        &self.revision
+    }
+
+    /// Does `observation` still describe the route, lock and file this write was
+    /// made under?
+    pub(crate) fn still_describes(&self, observation: &ConfigSnapshot) -> bool {
+        self.route == observation.route && observation.revision() == Some(self.revision)
+    }
+}
+
 /// A raw observation of `config.toml`, for [`ProjectConfigStore::remove`].
 ///
 /// Separate from [`ConfigSnapshot`] because removal compares bytes, not text, and
@@ -921,16 +959,18 @@ pub(crate) enum ConfigRemove {
 }
 
 /// What a save did to `config.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigSave {
-    /// The file was absent and now holds the new bytes. The revision is the one the
-    /// staged descriptor and the written bytes carry.
-    Created(ProjectRevision),
+    /// The file was absent and now holds the new bytes. The receipt is the route and
+    /// lock the writer held while it created it, and the revision the staged
+    /// descriptor and the written bytes carry.
+    Created(PublicationReceipt),
     /// The file was replaced by a descriptor-relative rename of a `0600` temporary.
-    Replaced(ProjectRevision),
-    /// The live bytes already equalled the new bytes: no temporary, no rename. Reached
-    /// only after the snapshot was found still live under the lock, so the revision is
-    /// the under-lock read's own.
+    Replaced(PublicationReceipt),
+    /// The live bytes already equalled the new bytes: no temporary, no rename, and so
+    /// no receipt. A caller keeps the base it brought, because this transition adopted
+    /// no coordination epoch of its own. Reached only after the snapshot was found
+    /// still live under the lock, so the revision is the under-lock read's own.
     Unchanged(ProjectRevision),
     /// Nothing was written, and the base is no longer live.
     Refused(ConfigConflict),
@@ -942,9 +982,8 @@ impl ConfigSave {
     #[allow(dead_code)] // `image set-default` ignores it; `config edit` reads it
     pub(crate) fn revision(&self) -> Option<ProjectRevision> {
         match self {
-            Self::Created(revision) | Self::Replaced(revision) | Self::Unchanged(revision) => {
-                Some(*revision)
-            }
+            Self::Created(receipt) | Self::Replaced(receipt) => Some(*receipt.revision()),
+            Self::Unchanged(revision) => Some(*revision),
             Self::Refused(_) => None,
         }
     }
