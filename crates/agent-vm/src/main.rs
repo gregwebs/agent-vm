@@ -87,6 +87,7 @@ mod refusal;
 mod resources;
 mod run;
 mod secret;
+mod secret_bytes;
 mod secret_store;
 mod secrets;
 mod session;
