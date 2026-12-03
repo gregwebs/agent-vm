@@ -57,6 +57,11 @@ pub(crate) enum Stage {
     /// started: a replacement that lands now must be reported as a revision
     /// conflict with the approvals this run recorded still standing.
     ApprovalRecorded,
+    /// `config edit` handed its path to the editor and the editor exited: the
+    /// attempt's arrival check has returned and the read-back has not started, so
+    /// an interrupt delivered now is above the next attempt's base rather than
+    /// erased by it.
+    EditorDecided,
     /// A question was rendered and flushed and the foreground has not been
     /// verified again. A process group that changes here must be refused before
     /// any input is discarded or read.
@@ -79,6 +84,7 @@ impl Stage {
             Self::ScratchCreated => "scratch-created",
             Self::SavedAdvisoryChecked => "saved-advisory-checked",
             Self::ApprovalRecorded => "approval-recorded",
+            Self::EditorDecided => "editor-decided",
             Self::QuestionRendered => "question-rendered",
             Self::InputDiscarded => "input-discarded",
         }

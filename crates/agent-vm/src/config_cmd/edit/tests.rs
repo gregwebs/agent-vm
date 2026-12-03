@@ -61,7 +61,8 @@ fn replace(signal: libc::c_int, disposition: libc::sighandler_t) -> libc::sigact
 /// that failed part-way: the restore is what is under test, not the registration.
 fn guard_of(previous: Vec<(libc::c_int, libc::sigaction)>) -> EditorSignals {
     EditorSignals {
-        flags: Vec::new(),
+        arrivals: Vec::new(),
+        base: Vec::new(),
         registrations: Vec::new(),
         previous,
     }
@@ -147,4 +148,39 @@ fn a_commit_is_reported_as_what_it_recorded() {
     );
     assert!(failed.receipt_failed(), "a failed receipt is a failure");
     assert!(!super::Commit::Nothing.receipt_failed());
+}
+
+/// The window, not a flag: an arrival is above the base of every attempt that has
+/// not closed it yet, and closing one attempt opens the next at the counts it read
+/// — so a delivery after a check is the next attempt's rather than nobody's.
+#[test]
+fn an_arrival_after_an_attempts_check_belongs_to_the_next_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let signals = EditorSignals {
+        arrivals: vec![(libc::SIGINT, std::sync::Arc::clone(&count))],
+        base: vec![std::cell::Cell::new(0)],
+        registrations: Vec::new(),
+        previous: Vec::new(),
+    };
+    assert_eq!(signals.pending(), None, "a fresh window has no arrival");
+    count.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(
+        signals.close_attempt(),
+        Some(libc::SIGINT),
+        "the arrival inside the window is this attempt's"
+    );
+    assert_eq!(
+        signals.pending(),
+        None,
+        "closing it consumed nothing to erase"
+    );
+    count.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(
+        signals.pending(),
+        Some(libc::SIGINT),
+        "an arrival after the check is the next attempt's, not erased"
+    );
+    assert_eq!(signals.close_attempt(), Some(libc::SIGINT));
+    assert_eq!(signals.pending(), None);
 }

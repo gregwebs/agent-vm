@@ -249,9 +249,19 @@ impl Harness {
     /// this suite can prove its flush completed without a row having to release
     /// stages it is not watching.
     fn spawn_edit(&self, editor: &Path, env: &[(&str, &str)]) -> (Pty, ConfigGate) {
+        self.spawn_edit_watching(editor, env, &["input-discarded"])
+    }
+
+    /// The same, naming the checkpoints the row interposes at: a row that watches
+    /// one boundary must not release (or stall on) the ones it is not observing.
+    fn spawn_edit_watching(
+        &self,
+        editor: &Path,
+        env: &[(&str, &str)],
+        stages: &[&str],
+    ) -> (Pty, ConfigGate) {
         let mut gate = ConfigGate::new(self.fixtures.path());
-        // Only the flush boundary: every other stage is a no-op for this run.
-        gate.only(&["input-discarded"]);
+        gate.only(stages);
         let mut cmd = self.base_command();
         cmd.args(["config", "edit"])
             .env("EDITOR", editor)
@@ -850,13 +860,87 @@ fn an_interrupt_between_the_guard_and_the_spawn_publishes_nothing() {
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(1), "{output}");
     assert!(
-        output.contains("the editor was interrupted by SIGINT"),
-        "{output}"
+        output.contains("SIGINT arrived before the editor started"),
+        "the delivery is reported as what it is: no editor was interrupted: {output}"
     );
     assert_eq!(
         live_identity(&h),
         before,
         "the window's signal vetoed publication"
+    );
+}
+
+/// The decision's own boundary: the first editor exited 0 and its arrival check
+/// returned, the interrupt arrives at that instant, and the operator answers the
+/// approval and then asks for another edit. A retry that cleared arrivals — the
+/// flags this replaced did, with no bound on the window — would start a second
+/// editor and publish its zero-exit result as though no interrupt had arrived.
+#[test]
+fn an_interrupt_after_the_decision_refuses_the_reedit_before_a_second_editor() {
+    let h = Harness::new();
+    // A config that loads and names one unapproved pinned source: the first
+    // attempt has something to publish and a question to ask after it.
+    write(
+        &h.source(),
+        b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n",
+    );
+    let changed = body_file(
+        &h,
+        "decided.toml",
+        b"image = \"example.com/decided:1\"\n[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    // The counter makes "did a second editor start?" an observation. A second run
+    // fails instead of writing: a mutant that starts it publishes or asks again, and
+    // this row must fail on the counter it names rather than on a question nobody
+    // answers.
+    let counter = h.fixtures.path().join("count-decided");
+    let editor = script(
+        &h,
+        "decided-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" != 1 ]; then exit 3; fi\ncp {body:?} \"$last\"\nexit 0\n",
+            count = counter,
+            body = changed,
+        ),
+    );
+    let (mut pty, mut gate) =
+        h.spawn_edit_watching(&editor, &[], &["editor-decided", "input-discarded"]);
+    let decided = gate.wait_for("editor-decided", INTERACTION);
+    signal_group(&pty, libc::SIGINT);
+    release(decided);
+    // The first attempt publishes and asks; the operator declines the review and
+    // then asks for another edit, which is what a cleared arrival would honour.
+    send_answer(&mut gate, &mut pty, APPROVE_ONE, "n\r");
+    wait_for(&mut pty, "no source was approved in this run", INTERACTION);
+    send_answer(&mut gate, &mut pty, REEDIT, "y\r");
+    // A mutant that honours the answer reaches another `editor-decided` (and
+    // possibly another question): releasing every later checkpoint lets it reach
+    // the editor count this row is about instead of parking at a gate nobody
+    // releases.
+    gate.release_rest();
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "1",
+        "the interrupt counts against the retry, so no second editor ran: {output}"
+    );
+    assert!(
+        output.contains("SIGINT arrived before the editor started"),
+        "{output}"
+    );
+    assert!(
+        output.contains("nothing more was saved"),
+        "the first attempt really published: {output}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        std::fs::read(&changed).unwrap(),
+        "the first attempt's bytes are live and no second attempt replaced them"
     );
 }
 

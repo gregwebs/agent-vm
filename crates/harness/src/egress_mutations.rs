@@ -6125,9 +6125,41 @@ fn ledger() -> Vec<Row> {
             // the pre-spawn control observes and neither control can miss.
             name: r#"edit-publishes-after-an-interrupt"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    if let Some(signal) = signals.interrupted() {"#,
-            new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
+            old: r#"    if let Some(signal) = arrived {"#,
+            new: r#"    if let Some(signal) = arrived.filter(|_| false) {"#,
             run: Run::AgentTest(r#"config_cmd_pty"#, r#"an_interrupt_"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Closing an attempt's window is not a reset. A mutant that closes it
+            // again just before the retry moves the base to whatever the count reads
+            // *then* — after the question — so the delivery that arrived between the
+            // decision and the retry is erased and the second editor runs.
+            name: r#"edit-clears-the-window-before-the-retry"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                        draft = Some(bytes);"#,
+            new: r#"                        let _ = signals.close_attempt();
+                        draft = Some(bytes);"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_interrupt_after_the_decision_refuses_the_reedit_before_a_second_editor"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The arrival is counted against the next attempt before it has an
+            // editor. A mutant that skips that check starts the second editor and
+            // publishes its zero-exit bytes.
+            name: r#"edit-retry-spawns-despite-an-arrival"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(signal) = signals.pending() {"#,
+            new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_interrupt_after_the_decision_refuses_the_reedit_before_a_second_editor"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

@@ -3433,7 +3433,12 @@ approve`.
 An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
 its handler — while the editor runs or in the moments before it starts — vetoes
 the save even when the editor handles it and exits 0, and says
-`nothing was saved`. A child that dies of a signal is reported by that signal. A
+`nothing was saved`. A delivery that arrives before an editor starts says so
+(`SIGINT arrived before the editor started`), and a delivery that arrives after
+an attempt's editor has returned — while the run was validating, asking, or
+waiting for your answer about editing again — is counted against the next attempt,
+so asking for another edit after an interrupt does not start a second editor. A
+child that dies of a signal is reported by that signal. A
 copy left behind by `SIGTERM`/`SIGHUP` is not reported, because a process that
 dies to them runs no cleanup: that is the contract, not a bug.
 

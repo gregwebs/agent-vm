@@ -38,6 +38,7 @@
 //! editor never started or the whole run succeeded, and the one finalizer reports
 //! a failed deletion rather than swallowing it in a `Drop`.
 
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
@@ -90,13 +91,13 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
         .context("reading this project's config store")?;
     // One installation for the whole invocation: `signal-hook-registry` keeps its
     // slot after `unregister`, so a second `register` for the same signal would
-    // not reinstall the OS handler. The per-attempt flags are reset instead, and
-    // the dispositions are restored once, on the way out.
+    // not reinstall the OS handler. The arrival counts are never cleared instead,
+    // and the dispositions are restored once, on the way out.
     let signals = EditorSignals::install()?;
-    // Installation creates both arrival flags clear and this is the first thing
-    // after it, so the first attempt takes no reset: a delivery between here and
-    // the spawn is recorded and survives the scratch work in between. The gate is
-    // that boundary, which is why it is before the scratch root is admitted.
+    // Installation opens the first attempt's window at zero and this is the first
+    // thing after it, so a delivery between here and the spawn is counted and
+    // survives the scratch work in between. The gate is that boundary, which is
+    // why it is before the scratch root is admitted.
     crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
     let root = ScratchRoot::admit()?;
     // The approval question needs a real foreground terminal, and so does the
@@ -117,7 +118,9 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     // away the correction this run exists to carry.
     let mut draft: Option<Vec<u8>> = None;
     let mut attempt = 0usize;
-    let mut published_ever = false;
+    // Whether this run wrote the store's config, ever: a no-op published nothing,
+    // so no failure sentence may say `saved` or `nothing more`.
+    let mut wrote_ever = false;
     let mut asked: Option<ProjectRevision> = None;
 
     loop {
@@ -162,14 +165,7 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
         scratch.seed(&seed)?;
         scratch.verify_name()?;
 
-        match run_editor(
-            &command,
-            &buffer,
-            &signals,
-            &mut err,
-            published_ever,
-            &scratch,
-        ) {
+        match run_editor(&command, &buffer, &signals, &mut err, wrote_ever, &scratch) {
             EditorOutcome::Edited(bytes) => {
                 // Hand-back: the name the editor was given must still be our
                 // directory, or the bytes we are about to read are not the ones
@@ -184,7 +180,7 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
                     &mut terminal,
                     &mut err,
                     &mut cas,
-                    &mut published_ever,
+                    &mut wrote_ever,
                     &mut asked,
                 )? {
                     Step::Done(status) => {
@@ -196,11 +192,11 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
                     // A pre-save retry keeps the original snapshot; a post-save one
                     // is handled by `cas` at the top of the loop.
                     Step::Retry => {
-                        // The next attempt clears the flags before its own snapshot,
-                        // which is its first fallible step; installation and the
-                        // first attempt never cleared them, so nothing between the
-                        // install and the first spawn can erase a delivery.
-                        signals.reset_attempt();
+                        // Nothing is cleared here: the attempt's own check moved the
+                        // base to the counts it read, so a delivery after that check
+                        // — while the operator answered the question that asked for
+                        // this retry — is above the next attempt's base and vetoes it
+                        // before its editor runs.
                         draft = Some(bytes);
                         attempt += 1;
                         continue;
@@ -233,9 +229,23 @@ fn run_editor(
     buffer: &Path,
     signals: &EditorSignals,
     err: &mut std::io::Stderr,
-    published_ever: bool,
+    wrote_ever: bool,
     buffer_holder: &Scratch,
 ) -> EditorOutcome {
+    // No attempt clears a count, so an interrupt recorded after the previous
+    // attempt's own check — while the operator chose whether to edit again — is
+    // still here, and it vetoes this attempt before an editor exists at all.
+    if let Some(signal) = signals.pending() {
+        let _ = say(
+            err,
+            format_args!(
+                "config edit: {} arrived before the editor started; nothing{} was saved",
+                signal_name(signal),
+                if wrote_ever { " more" } else { "" }
+            ),
+        );
+        return EditorOutcome::Stop;
+    }
     let argv = command.argv_with(buffer.as_os_str());
     let mut child = match Command::new(&argv[0]).args(&argv[1..]).spawn() {
         Ok(child) => child,
@@ -264,33 +274,43 @@ fn run_editor(
             }
         }
     };
-    // The decision point: a recorded arrival, then the child's own status. A flag
-    // set during this attempt vetoes publication **even when the editor exited 0**,
-    // because this host's `vi` handles a delivered group `SIGINT` and exits 0 and
-    // the operator still asked to stop.
+    // The decision point: a recorded arrival, then the child's own status. An
+    // arrival set during this attempt vetoes publication **even when the editor
+    // exited 0**, because this host's `vi` handles a delivered group `SIGINT` and
+    // exits 0 and the operator still asked to stop.
     // A direct child's signalled wait status is its own evidence, and it is
     // reported as the signal it died of even when this process also recorded a
-    // delivery: an exit code would state a cause nobody observed. The flags are
-    // consulted second, and they are what vetoes publication for an editor that
-    // handled the signal and exited 0.
+    // delivery: an exit code would state a cause nobody observed. The arrival
+    // counts are consulted second, and they are what vetoes publication for an
+    // editor that handled the signal and exited 0.
     if let Some(signal) = status.signal() {
         let _ = say(
             err,
             format_args!(
                 "config edit: the editor died of {}; nothing{} was saved",
                 signal_name(signal),
-                if published_ever { " more" } else { "" }
+                if wrote_ever { " more" } else { "" }
             ),
         );
         return EditorOutcome::Stop;
     }
-    if let Some(signal) = signals.interrupted() {
+    // Close this attempt's window at exactly the counts this call reads, so the
+    // next attempt's window opens where this one closed: a delivery after this
+    // read is above the next base rather than erased by it.
+    let arrived = signals.close_attempt();
+    // The boundary a test interposes at: the editor has exited and its arrival
+    // check has returned, and nothing after this point is this attempt's.
+    if let Err(error) = crate::config_gate::checkpoint(crate::config_gate::Stage::EditorDecided) {
+        let _ = say(err, format_args!("config edit: {error:#}"));
+        return EditorOutcome::Stop;
+    }
+    if let Some(signal) = arrived {
         let _ = say(
             err,
             format_args!(
                 "config edit: the editor was interrupted by {}; nothing{} was saved",
                 signal_name(signal),
-                if published_ever { " more" } else { "" }
+                if wrote_ever { " more" } else { "" }
             ),
         );
         return EditorOutcome::Stop;
@@ -303,7 +323,7 @@ fn run_editor(
                 status
                     .code()
                     .map_or_else(|| "on a signal".to_owned(), |code| code.to_string()),
-                if published_ever { " more" } else { "" }
+                if wrote_ever { " more" } else { "" }
             ),
         );
         return EditorOutcome::Stop;
@@ -1230,7 +1250,8 @@ impl Drop for Scratch {
 // ---------------------------------------------------------------------------
 
 /// A catching disposition for `SIGINT` and `SIGQUIT`, installed once per
-/// invocation, with one arrival flag per signal.
+/// invocation, with one **monotonic arrival count** per signal and a per-attempt
+/// base into it.
 ///
 /// A parent that **ignores** a signal cannot observe it, and this host's
 /// `/usr/bin/vi` handles a delivered group `SIGINT` and exits 0 — so `SIG_IGN`
@@ -1239,13 +1260,23 @@ impl Drop for Scratch {
 /// survives and records the delivery, and the editor still gets normal
 /// dispositions because a caught handler is reset to `SIG_DFL` across `exec`.
 ///
-/// Only a delivery this process recorded during the attempt, or a direct child's
-/// signalled wait status, is observable. Not observable: a signal sent only to the
+/// A count is never cleared, because clearing cannot be made safe: the window
+/// between a read and a clear is where a delivery disappears, and it is unbounded
+/// by human response time. Each attempt's window instead opens at the count its
+/// predecessor's check read, so an arrival between two attempts is above the next
+/// attempt's base and counts against it.
+///
+/// Only a delivery this process recorded, or a direct child's signalled wait
+/// status, is observable. Not observable: a signal sent only to the
 /// child and handled there (it inherits the catcher between `fork` and `exec`), a
 /// key an editor consumes internally, a signal pending under a mask this process
 /// did not set, or anything after the wait ends.
 struct EditorSignals {
-    flags: Vec<(libc::c_int, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    arrivals: Vec<(libc::c_int, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
+    /// Where the current attempt's window opens in each count. Only
+    /// [`Self::close_attempt`] moves it, and the read that moves it is the read
+    /// that checks, so the two boundaries are one instant.
+    base: Vec<Cell<usize>>,
     registrations: Vec<signal_hook::SigId>,
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -1253,7 +1284,8 @@ struct EditorSignals {
 impl EditorSignals {
     fn install() -> Result<Self> {
         let mut guard = Self {
-            flags: Vec::new(),
+            arrivals: Vec::new(),
+            base: Vec::new(),
             registrations: Vec::new(),
             previous: Vec::new(),
         };
@@ -1266,8 +1298,16 @@ impl EditorSignals {
                     .context("reading the previous interrupt disposition");
             }
             guard.previous.push((signal, unsafe { old.assume_init() }));
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            match signal_hook::flag::register(signal, flag.clone()) {
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let bumped = std::sync::Arc::clone(&count);
+            // SAFETY: the handler body is one atomic add, which is
+            // async-signal-safe, and it owns everything it touches. `register` is
+            // unsafe because the caller must keep the body signal-safe.
+            match unsafe {
+                signal_hook::low_level::register(signal, move || {
+                    bumped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            } {
                 Ok(id) => guard.registrations.push(id),
                 // A partial installation restores what it did install through
                 // `Drop`, and refuses rather than editing without a veto.
@@ -1275,28 +1315,40 @@ impl EditorSignals {
                     return Err(error).context("installing the editor's signal handler");
                 }
             }
-            guard.flags.push((signal, flag));
+            guard.arrivals.push((signal, count));
+            guard.base.push(Cell::new(0));
         }
         Ok(guard)
     }
 
-    /// Clear both arrival flags for the next attempt.
+    /// The first signal this attempt's window has recorded, if any.
     ///
-    /// The first attempt never calls this: [`Self::install`] creates the flags
-    /// clear and nothing after it clears them, so a delivery recorded between the
-    /// installation and the first spawn is never erased by setup work. A retry calls
-    /// it before its own snapshot, which is that attempt's first fallible step.
-    fn reset_attempt(&self) {
-        for (_, flag) in &self.flags {
-            flag.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
+    /// The first attempt's window opens at installation, and no attempt clears a
+    /// count: a delivery recorded between the installation and the first spawn is
+    /// never erased by setup work.
+    fn pending(&self) -> Option<libc::c_int> {
+        self.arrivals
+            .iter()
+            .zip(&self.base)
+            .find_map(|((signal, count), base)| {
+                (count.load(std::sync::atomic::Ordering::SeqCst) > base.get()).then_some(*signal)
+            })
     }
 
-    fn interrupted(&self) -> Option<libc::c_int> {
-        self.flags.iter().find_map(|(signal, flag)| {
-            flag.load(std::sync::atomic::Ordering::SeqCst)
-                .then_some(*signal)
-        })
+    /// Close this attempt's window: report the first arrival since it opened, and
+    /// open the next attempt's window at exactly the counts this call read — one
+    /// read per signal, used for both, so there is no gap between the check and
+    /// the move for a delivery to fall into.
+    fn close_attempt(&self) -> Option<libc::c_int> {
+        let mut arrived = None;
+        for ((signal, count), base) in self.arrivals.iter().zip(&self.base) {
+            let now = count.load(std::sync::atomic::Ordering::SeqCst);
+            if now > base.get() && arrived.is_none() {
+                arrived = Some(*signal);
+            }
+            base.set(now);
+        }
+        arrived
     }
 }
 
