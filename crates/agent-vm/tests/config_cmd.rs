@@ -768,17 +768,32 @@ impl Fixture {
 
 /// The harness's own scratch TMPDIR, where `config edit` puts the edited copy.
 fn scratch_dirs(h: &Harness) -> Vec<PathBuf> {
-    std::fs::read_dir(&h.tmp_root)
-        .unwrap()
-        .filter_map(|entry| {
-            let entry = entry.unwrap();
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("agent-vm-config-")
-                .then(|| entry.path())
+    scratch_dirs_under(&h.tmp_root)
+}
+
+/// Every scratch directory a run could have created directly under `root`.
+fn scratch_dirs_under(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("agent-vm-config-")
+                        .then(|| entry.path())
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
+}
+
+/// The mode `save` gives the store: owner-only, so a store used as `$TMPDIR`
+/// passes the private-directory rule and only the store exclusion can refuse.
+fn make_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -1165,6 +1180,147 @@ fn a_foreign_owned_edited_copy_is_refused_and_kept() {
     assert!(stderr.contains("is owned by another user"), "{stderr}");
     assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
     assert_eq!(scratch_dirs(&h).len(), 1, "the directory is kept");
+}
+
+/// `$TMPDIR` naming the project's config store itself: the copy would be created
+/// beside `config.toml`, `config.lock` and `pins.json`. The store is `0700` here,
+/// as `save` creates it, so the private-directory rule admits it and only the
+/// store exclusion can refuse.
+#[test]
+fn a_scratch_root_that_is_the_store_is_refused_before_the_editor() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    make_private(&h.store_dir());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let fixture = Fixture::new(&h, "store-root").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", h.store_dir().to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is this project's config store"),
+        "the store is named as the reason: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a copy inside the store: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&h.store_dir()).is_empty(),
+        "nothing was created in the store: {:?}",
+        scratch_dirs_under(&h.store_dir())
+    );
+}
+
+/// A `$TMPDIR` whose ancestor is the store: the address the run would hand the
+/// editor is one the writer's own coordination files live above.
+#[test]
+fn a_scratch_root_beneath_the_store_is_refused_before_the_editor() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    make_private(&h.store_dir());
+    let inside = h.store_dir().join("scratch-root");
+    std::fs::create_dir(&inside).unwrap();
+    make_private(&inside);
+    let before = std::fs::read(h.project_config()).unwrap();
+    let fixture = Fixture::new(&h, "store-inner").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", inside.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is this project's config store"),
+        "the store is named as the reason: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a copy inside the store: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&inside).is_empty(),
+        "nothing was created under the store: {:?}",
+        scratch_dirs_under(&inside)
+    );
+}
+
+/// A symlink outside the store that resolves into it: two spellings, one route,
+/// and the route is what admission compares.
+#[test]
+fn a_symlink_into_the_store_is_refused_before_the_editor() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    make_private(&h.store_dir());
+    let link = h.fixtures.path().join("link-into-store");
+    std::os::unix::fs::symlink(h.store_dir(), &link).unwrap();
+    let before = std::fs::read(h.project_config()).unwrap();
+    let fixture = Fixture::new(&h, "store-link").body(SEED_LITERAL.as_bytes());
+    let out = fixture.edit(&h, &[("TMPDIR", link.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is this project's config store"),
+        "a name that resolves into the store is the store: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a route into the store: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+    assert!(
+        scratch_dirs_under(&h.store_dir()).is_empty(),
+        "nothing was created in the store: {:?}",
+        scratch_dirs_under(&h.store_dir())
+    );
+}
+
+/// The store does not exist yet — no `projects/<id>`, no config — and `$TMPDIR`
+/// names a directory inside it. The route is resolved as far as it exists, so the
+/// refusal is the store's and does not wait for the store to be created: nothing
+/// here creates it either.
+#[test]
+fn a_scratch_root_inside_a_store_that_does_not_exist_yet_is_refused() {
+    let h = Harness::new();
+    assert!(
+        !h.store_dir().exists(),
+        "the store is absent before the run"
+    );
+    let fixture = Fixture::new(&h, "absent-store").body(SEED_LITERAL.as_bytes());
+    let inside = h.store_dir().join("scratch-root");
+    let out = fixture.edit(&h, &[("TMPDIR", inside.to_str().unwrap())]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is this project's config store"),
+        "an uncreated store still owns the names beneath it: {stderr}"
+    );
+    assert!(
+        !stderr.contains("resolving the temporary directory"),
+        "the store is the reason, not the missing path: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a copy inside the store: {stderr}"
+    );
+    assert!(
+        !h.project_config().exists(),
+        "nothing was published to a store this run refused"
+    );
+    assert!(
+        !h.store_dir().exists(),
+        "the refusal created the store it refused"
+    );
 }
 
 /// A root that is renamed and replaced after admission leaves the held descriptor

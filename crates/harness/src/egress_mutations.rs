@@ -6086,7 +6086,8 @@ fn ledger() -> Vec<Row> {
         // interrupt (at the spawn and between the guard and the spawn), a retry that
         // ignores a replaced lock, a retry that re-reads the store and one that
         // reseeds from the operator's draft, a question read while this process
-        // lost the terminal's foreground, and a drain that follows the writer.
+        // lost the terminal's foreground, a scratch root admitted inside the store,
+        // and a drain that follows the writer.
         Row {
             // A static refusal publishes nothing. A mutant that skips the check
             // writes the invalid bytes, so the row's "the live file is unchanged"
@@ -6196,6 +6197,23 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_lock_replaced_before_the_advisory_refuses_the_reedit"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Admission refuses a scratch root inside the project's config store,
+            // and a store that does not exist yet is decided by the same rule. A
+            // mutant that skips the comparison admits the store directory itself
+            // and a name below an uncreated one, so the run puts the edited copy
+            // beside `config.lock` and `pins.json` instead of refusing.
+            name: r#"edit-admits-a-root-inside-the-store"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(refusal) = store_refusal(&spelled, store_dir) {"#,
+            new: r#"        if let Some(refusal) = store_refusal(&spelled, store_dir).filter(|_| false) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_scratch_root_inside_a_store_that_does_not_exist_yet_is_refused"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

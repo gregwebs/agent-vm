@@ -3409,21 +3409,27 @@ approve`.
    `/tmp`), and a `0600` file in it — seeded from the current file or, with no
    project config, from the seed that declares only the implicit `home` source
    (the example in [Sources](#sources)). `$TMPDIR` must be the system sticky
-   directory or one this user owns with no group or other write; anything else
-   refuses before anything is created. The directory's path is checked against the
-   descriptor that holds it when the editor is handed the path and again when it
-   exits: the leaf name under that descriptor, every component of the absolute
-   route (a symlinked ancestor is refused, not followed), the directory the route
-   names and its parent must all be this run's directory, and **every** lookup that
-   fails to answer counts as a refusal rather than as agreement. A directory
-   renamed during the run, or a name above it replaced, therefore ends the run
-   before anything is published — the bytes were read through the descriptor this
-   run holds, not through that name. The store is never the editor's input, and
-   the store's config is never written until the copy has been checked for TOML,
-   retired and misplaced keys and every `[[sources]]` entry's shape. That check
-   needs no store, so an unparseable copy is refused without writing — `nothing
-   was written`, or `nothing more was written; the config this run saved earlier
-   stands` when an earlier attempt in this run did publish.
+   directory or one this user owns with no group or other write, and it may not
+   be the project store directory nor anything beneath it — that directory holds
+   this project's `config.toml`, `config.lock` and `pins.json`. The exclusion is
+   decided on resolved routes rather than spellings: a symlink into the store is
+   refused as the store, and a name below a store that does not exist yet is
+   refused the same way, so it never waits for the store to be created. Anything
+   else refuses before anything is created. The directory's path is checked
+   against the descriptor that holds it when the editor is handed the path and
+   again when it exits: the leaf name under that descriptor, every component of
+   the absolute route (a symlinked ancestor is refused, not followed), the
+   directory the route names and its parent must all be this run's directory, and
+   **every** lookup that fails to answer counts as a refusal rather than as
+   agreement. A directory renamed during the run, or a name above it replaced,
+   therefore ends the run before anything is published — the bytes were read
+   through the descriptor this run holds, not through that name. The store is
+   never the editor's input, and the store's config is never written until the
+   copy has been checked for TOML, retired and misplaced keys and every
+   `[[sources]]` entry's shape. That check needs no store, so an unparseable copy
+   is refused without writing — `nothing was written`, or `nothing more was
+   written; the config this run saved earlier stands` when an earlier attempt in
+   this run did publish.
 4. Only changed bytes replace the file, and an absent project config is created
    even when the operator changed nothing — that run is named `created`. An
    already-correct file is not rewritten and its inode is not replaced, so every

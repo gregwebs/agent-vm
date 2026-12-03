@@ -104,7 +104,13 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     // survives the scratch work in between. The gate is that boundary, which is
     // why it is before the scratch root is admitted.
     crate::config_gate::checkpoint(crate::config_gate::Stage::EditorGuardInstalled)?;
-    let root = ScratchRoot::admit()?;
+    // The store's own directory holds `config.toml`, `config.lock` and
+    // `pins.json`; the edited copy may live in neither it nor anything under it.
+    let store_dir = store
+        .config_path()
+        .parent()
+        .expect("the store's config.toml names a file in the store directory");
+    let root = ScratchRoot::admit(store_dir)?;
     // The approval question needs a real foreground terminal, and so does the
     // re-edit question; `detect()` is only the preflight, because each question
     // re-verifies the foreground itself.
@@ -990,10 +996,81 @@ fn signal_name(signal: i32) -> String {
 // Scratch
 // ---------------------------------------------------------------------------
 
+/// A name as a route: the canonical route of its deepest ancestor that exists,
+/// plus the names below that ancestor which do not exist yet.
+///
+/// Comparing routes rather than spellings is what makes a symlink and a directory
+/// that has not been created yet one question instead of two: both sides are
+/// resolved as far as they exist before any name is compared.
+struct Route {
+    base: PathBuf,
+    missing: Vec<OsString>,
+}
+
+impl Route {
+    fn of(path: &Path) -> Self {
+        let mut route = Self {
+            base: PathBuf::from("/"),
+            missing: Vec::new(),
+        };
+        for ancestor in path.ancestors() {
+            let Ok(canonical) = std::fs::canonicalize(ancestor) else {
+                continue;
+            };
+            route.base = canonical;
+            route.missing = path
+                .strip_prefix(ancestor)
+                .map(|rest| rest.iter().map(OsStr::to_os_string).collect())
+                .unwrap_or_default();
+            break;
+        }
+        route
+    }
+
+    /// Whether this route is `store`'s route or anything beneath it.
+    fn is_within(&self, store: &Self) -> bool {
+        // A canonical base holds no `.`, `..` or link, so its names are the whole
+        // route below it. The store's own missing names must be the first of
+        // them: a store that does not exist yet is still a route an existing name
+        // can be beneath, and a root *above* an uncreated store is not.
+        let Ok(below) = self.base.strip_prefix(&store.base) else {
+            return false;
+        };
+        let names: Vec<&OsStr> = below
+            .iter()
+            .chain(self.missing.iter().map(OsString::as_os_str))
+            .collect();
+        let store_names: Vec<&OsStr> = store.missing.iter().map(OsString::as_os_str).collect();
+        names.starts_with(&store_names)
+    }
+}
+
+/// Why `root` cannot be admitted, when it is the project's config store or
+/// anything beneath it.
+///
+/// The store's directory is the one holding `config.toml`, `config.lock` and
+/// `pins.json`, so a scratch directory there would sit inside the writer's own
+/// coordination state. The refusal is decided on routes, so a symlink into the
+/// store and a name in a store that has not been created yet arrive here; a `..`
+/// is resolved by the canonical route of the deepest existing ancestor before
+/// any name is compared.
+fn store_refusal(root: &Path, store_dir: &Path) -> Option<String> {
+    if !Route::of(root).is_within(&Route::of(store_dir)) {
+        return None;
+    }
+    Some(format!(
+        "config edit: {} is this project's config store {} or inside it; set TMPDIR to a \
+         directory outside the store, or unset it to use /tmp",
+        crate::one_line::quoted_path(root),
+        crate::one_line::quoted_path(store_dir)
+    ))
+}
+
 /// The admitted directory a scratch directory is created in.
 ///
 /// Admitted means the system sticky directory (`/tmp`: root-owned and sticky) or a
-/// directory this euid owns with no group or other write. A path that is merely
+/// directory this euid owns with no group or other write, and never the project's
+/// config store or anything beneath it. A path that is merely
 /// "not the store" is not enough: on a `0777` non-sticky root a leaf can be
 /// replaced while our descriptor still reads the original, which is why the name
 /// handed to the editor is verified against the descriptor at hand-off and again
@@ -1004,10 +1081,16 @@ struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    fn admit() -> Result<Self> {
+    fn admit(store_dir: &Path) -> Result<Self> {
         let spelled = std::env::var_os("TMPDIR")
             .filter(|value| !value.is_empty())
             .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        // Before the root is resolved as itself, so a name that leads into the
+        // store is refused for *that* reason — and so the refusal does not wait
+        // for the store to exist.
+        if let Some(refusal) = store_refusal(&spelled, store_dir) {
+            return Err(anyhow!(refusal));
+        }
         let path = std::fs::canonicalize(&spelled).map_err(|error| {
             anyhow!(
                 "config edit: resolving the temporary directory {} failed ({error}); set TMPDIR \
