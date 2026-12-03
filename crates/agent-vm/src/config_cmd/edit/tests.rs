@@ -100,3 +100,43 @@ fn a_partial_installation_restores_what_it_had_captured() {
         "a captured action is restored even though nothing was registered"
     );
 }
+
+/// The three facts an approval can leave behind, each said as itself: a later
+/// failure may name what this run recorded and may not invent one, and a receipt
+/// that failed to print is carried rather than dropped.
+#[test]
+fn a_commit_is_reported_as_what_it_recorded() {
+    assert_eq!(
+        super::Commit::Nothing.recorded(),
+        "no source was approved in this run",
+        "a review that found nothing to approve records nothing"
+    );
+    assert_eq!(
+        super::Commit::Recorded {
+            count: 2,
+            receipt: None
+        }
+        .recorded(),
+        "2 source(s) were approved and recorded in this run"
+    );
+    let failed = super::Commit::Recorded {
+        count: 1,
+        receipt: Some(anyhow::anyhow!("stderr is gone")),
+    };
+    assert!(
+        failed
+            .recorded()
+            .contains("the receipt could not be printed: stderr is gone"),
+        "{:?}",
+        failed.recorded()
+    );
+    assert!(
+        failed
+            .recorded()
+            .contains("1 source(s) were approved and recorded"),
+        "the approvals are on disk even though the receipt failed: {}",
+        failed.recorded()
+    );
+    assert!(failed.receipt_failed(), "a failed receipt is a failure");
+    assert!(!super::Commit::Nothing.receipt_failed());
+}

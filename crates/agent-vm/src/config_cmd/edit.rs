@@ -333,10 +333,18 @@ fn publish_and_report(
 ) -> Result<Step> {
     // The static check runs before anything is published, and says so.
     if let Err(refusal) = config::check_project_candidate(paths, bytes) {
+        // A retry after this run already published has written something, so the
+        // refusal may not say "nothing was written": what it may say is that this
+        // attempt wrote nothing more, and that the earlier save still stands.
+        let written = if *published_ever {
+            "nothing more was written; the config this run saved earlier stands"
+        } else {
+            "nothing was written"
+        };
         say(
             err,
             format_args!(
-                "config edit: nothing was written: {refusal:#}\n{}",
+                "config edit: {written}: {refusal:#}\n{}",
                 no_retry_hint(terminal)
             ),
         )?;
@@ -402,12 +410,23 @@ fn publish_and_report(
     }
     crate::config_gate::checkpoint(crate::config_gate::Stage::SavedAdvisoryChecked)?;
 
+    // The one outcome where this run wrote the store's config but published nothing
+    // of the operator's own: an absent file saved back from its seed. `save` had to
+    // run — creating the config was the point — and the outcome table names that
+    // case `created`, not `saved`.
+    let created_from_seed = base.revision().is_none() && bytes == HOME_SOURCES_SEED.as_bytes();
+    let verb = if created_from_seed {
+        "created"
+    } else {
+        "saved"
+    };
+
     match validate(paths, &revision) {
         Validation::Loads => {
             say(
                 err,
                 format_args!(
-                    "config: saved {}",
+                    "config: {verb} {}",
                     crate::one_line::quoted_path(config_path)
                 ),
             )?;
@@ -502,11 +521,12 @@ fn approve_then_reload(
         err,
         crate::pins_cmd::now_ms(),
     );
-    let recorded = match outcome {
-        crate::pins_cmd::ReviewedOutcome::Approved { recorded, receipt } => {
-            Some((recorded, receipt))
-        }
-        crate::pins_cmd::ReviewedOutcome::NothingToReview => None,
+    let commit = match outcome {
+        crate::pins_cmd::ReviewedOutcome::Approved { recorded, receipt } => Commit::Recorded {
+            count: recorded,
+            receipt,
+        },
+        crate::pins_cmd::ReviewedOutcome::NothingToReview => Commit::Nothing,
         crate::pins_cmd::ReviewedOutcome::Failed(error) => {
             say(
                 err,
@@ -550,51 +570,50 @@ fn approve_then_reload(
         }
     };
     crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalRecorded)?;
+    // The reload rechecks the removal marker. The early check ran before the
+    // question, so a `config rm` started while the operator answered would delete
+    // the very file this run has just approved; reporting the approvals without
+    // the pending removal would describe a store that is about to lose its config.
+    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        say(
+            err,
+            format_args!(
+                "config: saved {}; {}; {error:#}",
+                crate::one_line::quoted_path(config_path),
+                commit.recorded()
+            ),
+        )?;
+        return Ok(Step::Done(1));
+    }
     // Exactly one reload, through the same expectation: the bytes a launch will
     // read are read from disk rather than taken from the approval, and a source
     // that drifted after the commit refuses as pending again without a second
-    // question.
-    match validate(paths, revision) {
-        Validation::Loads => match recorded {
-            Some((count, None)) => {
-                say(
-                    err,
-                    format_args!(
-                        "config: saved {}; {count} source(s) were approved in this run",
-                        crate::one_line::quoted_path(config_path)
-                    ),
-                )?;
-                Ok(Step::Done(0))
-            }
-            Some((count, Some(receipt))) => {
-                say(
-                    err,
-                    format_args!(
-                        "config: saved {}; {count} source(s) were approved and recorded, but the \
-                         receipt could not be printed: {receipt:#}",
-                        crate::one_line::quoted_path(config_path)
-                    ),
-                )?;
-                Ok(Step::Done(1))
-            }
-            None => {
-                say(
-                    err,
-                    format_args!(
-                        "config: saved {}; nothing was left to approve",
-                        crate::one_line::quoted_path(config_path)
-                    ),
-                )?;
-                Ok(Step::Done(0))
-            }
-        },
+    // question. What the commit recorded is reported separately from what this
+    // reload observed, because they are different facts and either can be the
+    // reason the run stopped.
+    let observed = validate(paths, revision);
+    match observed {
+        Validation::Loads => {
+            say(
+                err,
+                format_args!(
+                    "config: saved {}; {}",
+                    crate::one_line::quoted_path(config_path),
+                    commit.recorded()
+                ),
+            )?;
+            Ok(Step::Done(if commit.receipt_failed() { 1 } else { 0 }))
+        }
         Validation::Conflict => {
             say(
                 err,
                 format_args!(
-                    "config edit: {}: the config changed after it was saved; the approval this run \
-                     recorded stands and a new one is needed for the current bytes",
-                    crate::one_line::quoted_path(config_path)
+                    "config edit: {}: the config changed after it was saved; {}; a new approval is \
+                     needed for the current bytes",
+                    crate::one_line::quoted_path(config_path),
+                    commit.recorded()
                 ),
             )?;
             Ok(Step::Done(1))
@@ -603,9 +622,10 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}, but it does not load: {error:#}; the approvals this run \
-                     recorded stand, and launches will refuse as of that read",
-                    crate::one_line::quoted_path(config_path)
+                    "config: saved {}, but it does not load: {error:#}; {}; launches will refuse as \
+                     of that read",
+                    crate::one_line::quoted_path(config_path),
+                    commit.recorded()
                 ),
             )?;
             Ok(Step::Done(1))
@@ -614,15 +634,67 @@ fn approve_then_reload(
             say(
                 err,
                 format_args!(
-                    "config: saved {}; a pinned source is still pending after this run's approval \
-                     ({} candidate(s)); no second question was asked — run `agent-vm config \
-                     approve` on a foreground terminal",
+                    "config: saved {}; a pinned source is still pending ({} candidate(s)); {}; no \
+                     second question was asked in this run — run `agent-vm config approve` on a \
+                     foreground terminal",
                     crate::one_line::quoted_path(config_path),
-                    unapproved.pending().len()
+                    unapproved.pending().len(),
+                    commit.recorded()
                 ),
             )?;
             Ok(Step::Done(1))
         }
+    }
+}
+
+/// What this invocation's approval commit did: its own fact, reported as such.
+///
+/// Three facts are kept apart for the whole run — what was written, what the commit
+/// recorded, and what the last validation observed — so no sentence can infer one
+/// from another, and a later failure cannot claim an approval this run never
+/// recorded.
+enum Commit {
+    /// The review found nothing left to approve, so nothing was committed.
+    Nothing,
+    /// `count` sources were recorded; `receipt` is the error that stopped their
+    /// receipt being printed, when there was one.
+    Recorded {
+        count: usize,
+        receipt: Option<anyhow::Error>,
+    },
+}
+
+impl Commit {
+    /// This run's commit as a clause that fits after any other observation.
+    fn recorded(&self) -> String {
+        match self {
+            Self::Nothing => "no source was approved in this run".to_owned(),
+            Self::Recorded {
+                count,
+                receipt: None,
+            } => {
+                format!("{count} source(s) were approved and recorded in this run")
+            }
+            Self::Recorded {
+                count,
+                receipt: Some(error),
+            } => format!(
+                "{count} source(s) were approved and recorded in this run, but the receipt could \
+                 not be printed: {error:#}"
+            ),
+        }
+    }
+
+    /// Whether this run recorded approvals whose receipt could not be printed, which
+    /// is a failure even when everything the reload read is healthy.
+    fn receipt_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Recorded {
+                receipt: Some(_),
+                ..
+            }
+        )
     }
 }
 

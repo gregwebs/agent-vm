@@ -6260,6 +6260,108 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // What this run's approval commit recorded is its own fact. A mutant that
+            // renders "the approval this run recorded stands" for a review that
+            // recorded nothing makes a later failure claim an approval nobody made.
+            name: r#"edit-claims-an-approval-it-never-recorded"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Nothing => "no source was approved in this run".to_owned(),"#,
+            new: r#"            Self::Nothing => "the approval this run recorded stands".to_owned(),"#,
+            run: Run::AgentBin(r#"config_cmd::edit::tests::a_commit_is_reported"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A receipt that failed after the commit point is carried, not dropped:
+            // the approvals are on disk and the operator is owed both facts.
+            name: r#"edit-drops-the-receipt-error"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Recorded {
+                count,
+                receipt: Some(error),
+            } => format!(
+                "{count} source(s) were approved and recorded in this run, but the receipt could \
+                 not be printed: {error:#}"
+            ),"#,
+            new: r#"            Self::Recorded {
+                count,
+                receipt: Some(_),
+            } => format!("{count} source(s) were approved and recorded in this run"),"#,
+            run: Run::AgentBin(r#"config_cmd::edit::tests::a_commit_is_reported"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The marker check is not a pre-commit-only preflight: a removal staged
+            // while the operator answered must be reported by the reload, with what
+            // this run recorded beside it.
+            name: r#"edit-reload-skips-the-removal-marker"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        say(
+            err,
+            format_args!(
+                "config: saved {}; {}; {error:#}",
+                crate::one_line::quoted_path(config_path),
+                commit.recorded()
+            ),
+        )?;
+        return Ok(Step::Done(1));
+    }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(r#"config_cmd_pty"#, r#"a_removal_marker_after_the_commit"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A static refusal on a retry says nothing *more* was written, because an
+            // earlier save in the same run is live. A mutant that says "nothing was
+            // written" contradicts the file it just wrote.
+            name: r#"edit-retry-refusal-claims-nothing-was-written"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let written = if *published_ever {
+            "nothing more was written; the config this run saved earlier stands"
+        } else {
+            "nothing was written"
+        };"#,
+            new: r#"        let written = "nothing was written";"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_on_a_retry_says_nothing_more_was_written"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A read that cannot establish the published revision is a conflict. A
+            // mutant that lets it fall through reports the saved file's content as
+            // the reason, which was never decoded.
+            name: r#"edit-blames-the-content-of-an-unverifiable-read"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"        Err(_) if expected.is_some() => return Err(revision_conflict(path)),"#,
+            new: r#"        Err(_) if false => return Err(revision_conflict(path)),"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_replacement_that_cannot_be_verified"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Creating the store's config from its own seed is named `created`, not
+            // `saved`: nothing of the operator's was published.
+            name: r#"edit-collapses-created-into-saved"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    let verb = if created_from_seed { "created" } else { "saved" };"#,
+            new: r#"    let verb = if created_from_seed || true { "saved" } else { "saved" };"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"edit_seeds_a_private_copy_and_publishes"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // The foreground is verified again after the question is rendered. A
             // mutant that goes straight to the input flush raises SIGTTOU and
             // stops, which the row observes as a stopped child rather than as an

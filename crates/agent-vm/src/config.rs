@@ -3494,6 +3494,58 @@ fn read_project_document(
     expected: Option<&crate::config_pins::ProjectRevision>,
 ) -> Result<Option<ProjectDocument>> {
     let path = project.config.as_path();
+    let Some((verified, bytes)) = (match read_verified_bytes(project, expected) {
+        Ok(found) => found,
+        // A caller that named a revision asked a question about identity, and every
+        // step below is part of the answer: an unsafe route, unreadable metadata, a
+        // final symlink, an authority refusal and a failed bounded read all leave
+        // the same fact — the bytes this caller may validate cannot be established —
+        // so each is the conflict sentence and never "your config does not load".
+        // Nothing was decoded on any of these paths, so no statement about a file's
+        // content is available.
+        Err(_) if expected.is_some() => return Err(revision_conflict(path)),
+        Err(error) => return Err(error),
+    }) else {
+        return Ok(None);
+    };
+    let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
+    // The comparison is here, on the revision these exact bytes carry and before
+    // anything decodes them: a caller that named a revision learns that its bytes
+    // are gone instead of being handed a peer's content, a peer's pending batch or
+    // a peer's parse error.
+    if let Some(expected) = expected
+        && *expected != revision
+    {
+        return Err(revision_conflict(path));
+    }
+    let (text, document) = parse_toml_table(path, &bytes)?;
+    check_project_document(path, &document)?;
+    let mut raw = decode_raw_config(path, text)?;
+    // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
+    // read `ALIAS:image` as an OCI reference: both need the declared source list,
+    // which is only known after this read.
+    let declared = ProjectDeclarations {
+        sources: raw.sources.take(),
+        image: raw.image.take(),
+    };
+    Ok(Some(ProjectDocument {
+        raw,
+        declared,
+        verified,
+        revision,
+    }))
+}
+
+/// The verified descriptor and the bytes read through it.
+type VerifiedBytes = (config_authority::VerifiedProject, Vec<u8>);
+
+/// Every step that establishes *which* file this is, and nothing that judges its
+/// content.
+fn read_verified_bytes(
+    project: &crate::project_config::ProjectTierPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<Option<VerifiedBytes>> {
+    let path = project.config.as_path();
     // Every store-route outcome is named, including the one that checks nothing
     // (`Unchecked`, reachable only from a hand-built test tier). A measured
     // absence is an answer for a plain load and a conflict for an expectation.
@@ -3533,39 +3585,14 @@ fn read_project_document(
     let bytes = opened
         .read_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|error| safe_anyhow_error("reading", path, &error))?;
-    let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
-    // The comparison is here, on the revision these exact bytes carry and before
-    // anything decodes them: a caller that named a revision learns that its bytes
-    // are gone instead of being handed a peer's content, a peer's pending batch or
-    // a peer's parse error.
-    if let Some(expected) = expected
-        && *expected != revision
-    {
-        return Err(revision_conflict(path));
-    }
-    let (text, document) = parse_toml_table(path, &bytes)?;
-    check_project_document(path, &document)?;
-    let mut raw = decode_raw_config(path, text)?;
-    // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
-    // read `ALIAS:image` as an OCI reference: both need the declared source list,
-    // which is only known after this read.
-    let declared = ProjectDeclarations {
-        sources: raw.sources.take(),
-        image: raw.image.take(),
-    };
-    Ok(Some(ProjectDocument {
-        raw,
-        declared,
-        verified,
-        revision,
-    }))
+    Ok(Some((verified, bytes)))
 }
 
 /// A measured absence, which a plain load reports and an expectation refuses.
 fn missing(
     path: &Path,
     expected: Option<&crate::config_pins::ProjectRevision>,
-) -> Result<Option<ProjectDocument>> {
+) -> Result<Option<VerifiedBytes>> {
     match expected {
         // Absent is not "the file I published under a different name": the bytes
         // this caller may validate are gone, so the answer is a conflict.

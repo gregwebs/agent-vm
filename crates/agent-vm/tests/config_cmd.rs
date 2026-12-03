@@ -808,7 +808,9 @@ fn edit_seeds_a_private_copy_and_publishes_exactly_what_the_editor_wrote() {
     let fixture = Fixture::new(&h, "seed").body(SEED_LITERAL.as_bytes());
     let out = fixture.edit(&h, &[("AGENT_VM_PROBE", h.store_dir().to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
-    assert!(stderr_of(&out).contains("saved "), "{}", stderr_of(&out));
+    // Absent and saved back from the seed: the report names that case `created`,
+    // because this run published nothing of the operator's own.
+    assert!(stderr_of(&out).contains("created "), "{}", stderr_of(&out));
 
     // The editor was handed exactly one argument: the buffer, inside a fresh
     // directory whose mode is owner-only.
@@ -1511,6 +1513,50 @@ fn a_peer_replacement_after_the_advisory_check_is_a_conflict_not_a_load_failure(
             "{label}: no review ran, so no manifest exists"
         );
     }
+}
+
+/// A verified read that cannot establish the revision's identity is a conflict, not
+/// a verdict on the file's content: a symlink in place of the saved file says
+/// nothing about whether "your config loads". The bytes were never decoded.
+#[test]
+fn a_replacement_that_cannot_be_verified_is_a_conflict_not_a_load_failure() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let changed = b"image = \"example.com/mine:2\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n";
+    let fixture = Fixture::new(&h, "symlink-after-save").body(changed);
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    let checkpoint = gate.wait_for("saved-advisory-checked", Duration::from_secs(30));
+    // The saved file is replaced by a symlink to a copy of its own bytes: the
+    // no-follow open is what refuses, so the run cannot establish the revision it
+    // published.
+    let elsewhere = h.fixtures.path().join("saved-copy.toml");
+    std::fs::write(&elsewhere, changed).unwrap();
+    std::fs::remove_file(h.project_config()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, h.project_config()).unwrap();
+    release(checkpoint);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the config changed after it was saved"),
+        "an unverifiable read is a conflict: {stderr}"
+    );
+    assert!(
+        !stderr.contains("does not load") && !stderr.contains("symbolic link"),
+        "the saved file's content was never decoded, so nothing may be said about it: {stderr}"
+    );
 }
 
 #[test]

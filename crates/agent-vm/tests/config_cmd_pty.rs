@@ -292,9 +292,16 @@ struct ConfigGate {
 impl ConfigGate {
     fn new(dir: &Path) -> Self {
         use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // One gate per boundary under test, and more than one can be live in a row
+        // (a `config edit` and a `config rm`), so the socket name carries a counter.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("pty-cg-{}.sock", std::process::id()));
+        let path = dir.join(format!(
+            "pty-cg-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -588,6 +595,56 @@ fn a_saved_but_unloadable_config_offers_a_fresh_snapshot() {
     assert_eq!(
         std::fs::read(h.project_config()).unwrap(),
         std::fs::read(&good).unwrap()
+    );
+}
+
+/// A retry that is refused **statically** after this run already published must not
+/// say "nothing was written": the earlier save is live. It also keeps the operator's
+/// draft, and its own refusal offers the question again.
+#[test]
+fn a_static_refusal_on_a_retry_says_nothing_more_was_written() {
+    let h = Harness::new();
+    let unloadable = body_file(&h, "retry-nope.toml", b"image = \"nope:image\"\n");
+    let invalid = body_file(&h, "retry-invalid.toml", b"[[sources]\nname = \"home\"\n");
+    let counter = h.fixtures.path().join("count-retry-static");
+    let editor = script(
+        &h,
+        "retry-static-editor",
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nn=0\n[ -f {count:?} ] && n=$(cat {count:?})\nn=$((n+1))\nprintf '%s' \"$n\" > {count:?}\nif [ \"$n\" = 1 ]; then cp {first:?} \"$last\"; else cp {second:?} \"$last\"; fi\nexit 0\n",
+            count = counter,
+            first = unloadable,
+            second = invalid,
+        ),
+    );
+    let mut pty = h.spawn_edit(&editor, &[]);
+    let printed = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(printed.contains("saved "), "{printed}");
+    pty.write_all(b"y\r");
+    let second = wait_for(&mut pty, "Edit the project config again?", INTERACTION);
+    assert!(
+        second.contains("nothing more was written"),
+        "a retry after a save says nothing more was written: {second}"
+    );
+    assert!(
+        second.contains("the config this run saved earlier stands"),
+        "{second}"
+    );
+    assert!(
+        !second.contains("nothing was written:"),
+        "the earlier save is live, so the plain sentence would be false: {second}"
+    );
+    let (status, tail) = answer_once(&mut pty, "n\r", INTERACTION);
+    assert_eq!(status.code(), Some(1), "{second}{tail}");
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().trim(),
+        "2",
+        "both editors ran"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        std::fs::read(&unloadable).unwrap(),
+        "the saved bytes are still live"
     );
 }
 
@@ -903,6 +960,128 @@ fn an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one() {
     assert!(manifest.contains(&digest), "pins recorded: {manifest}");
 }
 
+/// Spawn `config edit` under a pty with the debug gate attached, so a row can
+/// interpose at a named boundary.
+fn spawn_gated_edit(h: &Harness, editor: &Path) -> (Pty, ConfigGate) {
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", editor)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    gate.attach(&mut cmd);
+    let pty = Pty::spawn_controlling(
+        &mut cmd,
+        PROMPT,
+        PtyStdio {
+            stdout: PtyOutput::Terminal,
+            stderr: PtyOutput::Terminal,
+        },
+    )
+    .expect("spawn `config edit` under a pty");
+    (pty, gate)
+}
+
+/// Walk a gated edit to the answer boundary and send exactly one answer: each
+/// earlier checkpoint is released in the order the run reaches it.
+fn answer_the_review(gate: &mut ConfigGate, pty: &mut Pty, reply: &str) {
+    pass(gate, "editor-guard-installed");
+    pass(gate, "scratch-created");
+    pass(gate, "saved-advisory-checked");
+    wait_for(pty, "[y/N] ", INTERACTION);
+    pass(gate, "question-rendered");
+    pass(gate, "input-discarded");
+    pty.write_all(reply.as_bytes());
+}
+
+/// A source whose bytes drift **after** the approval was recorded leaves the reload
+/// with a pending batch it may not ask about again, and the report must carry what
+/// this run recorded next to the pending fact.
+#[test]
+fn a_source_that_drifts_after_the_commit_refuses_as_pending_without_a_second_question() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    let digest = source_pins::sha256_hex(source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let noop = script(&h, "noop-drift", "#!/bin/sh\nexit 0\n");
+    let (mut pty, mut gate) = spawn_gated_edit(&h, &noop);
+    answer_the_review(&mut gate, &mut pty, "y\r");
+    let checkpoint = gate.wait_for("approval-recorded", INTERACTION);
+    // The reviewed source changes after the commit point and before the reload.
+    write(
+        &h.source(),
+        b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n# drifted\n",
+    );
+    release(checkpoint);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("a pinned source is still pending"),
+        "{output}"
+    );
+    assert!(
+        output.contains("1 source(s) were approved and recorded in this run"),
+        "the pending report carries what this run recorded: {output}"
+    );
+    assert!(
+        output.contains("no second question was asked in this run"),
+        "{output}"
+    );
+    // The approval that was recorded is the one the operator answered for.
+    let manifest =
+        String::from_utf8_lossy(&h.manifest().expect("the approval was recorded")).into_owned();
+    assert!(manifest.contains(&digest), "{manifest}");
+}
+
+/// A `config rm` whose marker is staged **after** the approval commit is noticed by
+/// the reload: the marker check is not a pre-commit-only preflight, and the message
+/// says both what this run recorded and that the removal is pending.
+#[test]
+fn a_removal_marker_after_the_commit_is_reported_with_what_was_recorded() {
+    let h = Harness::new();
+    let source = b"[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n";
+    write(&h.source(), source);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n",
+    );
+    let noop = script(&h, "noop-removal", "#!/bin/sh\nexit 0\n");
+    let (mut pty, mut gate) = spawn_gated_edit(&h, &noop);
+    answer_the_review(&mut gate, &mut pty, "y\r");
+    let checkpoint = gate.wait_for("approval-recorded", INTERACTION);
+    // A removal starts after the commit and is paused with its marker live.
+    let removal_gate = ConfigGate::new(h.fixtures.path());
+    let mut rm = h.base_command();
+    removal_gate.attach(&mut rm);
+    rm.args(["config", "rm"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let removal = rm.spawn().unwrap();
+    let mut removal_gate = removal_gate;
+    let marked = removal_gate.wait_for("marked", INTERACTION);
+    release(checkpoint);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
+        "the reload reports the pending removal: {output}"
+    );
+    assert!(
+        output.contains("1 source(s) were approved and recorded in this run"),
+        "and what this run recorded: {output}"
+    );
+    // The removal has more state changes to reach; answering every later
+    // checkpoint is what makes this row about the marker rather than a wedge.
+    release(marked);
+    removal_gate.release_rest();
+    let _ = removal.wait_with_output();
+}
+
 #[test]
 fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
     let h = Harness::new();
@@ -954,8 +1133,8 @@ fn a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval() {
         "{output}"
     );
     assert!(
-        output.contains("the approval this run recorded stands"),
-        "{output}"
+        output.contains("1 source(s) were approved and recorded in this run"),
+        "the conflict carries what this run recorded, and nothing it did not: {output}"
     );
     let manifest =
         String::from_utf8_lossy(&h.manifest().expect("the original approval was recorded"))
