@@ -16,8 +16,79 @@
 //! This module is also the one parser for the credential shape, so a shape
 //! change is one edit and one test. Its callers keep their own policy: what to
 //! install ([`crate::secrets`]), what to serve
-//! ([`crate::intercept_hook::oauth_refresh`]), what to render
+//! (`oauth_refresh`), what to render
 //! ([`crate::doctor`]).
+//!
+//! # Owned buffers and their residuals (#809)
+//!
+//! Every credential buffer these paths retain is one owner, [`SecretBytes`], and
+//! each owner is cleared when that owner drops — never earlier: the read that
+//! filled it returns the owner intact. [`crate::secret_bytes`] states the storage
+//! rule. That clear covers the owner's own allocation, so two amounts stay
+//! outside it: an adopted `String`'s spare capacity past its length, and every
+//! parser allocation that was never handed over (below). Two ways in, and the difference matters for
+//! what can be promised: a **reserved** owner allocates and
+//! initialises its whole storage before the first byte arrives, while an **adopted**
+//! owner takes over the allocation of a `String` serde had already made — the
+//! selected field is adopted from the parsed `String` without a copy, so earlier
+//! parser allocations are residuals and nothing was initialised in advance for it.
+//! Other host credential reads in this crate (the launcher's, `src/secrets.rs`) are
+//! outside this boundary entirely. So is doctor's generic raw read and tree —
+//! `doctor::inspect_host_cred` over `host_credential::read_file`, a plain
+//! `Vec<u8>` and `Value`, which is not one of the shared Anthropic reads below.
+//!
+//! What this boundary owns, by name:
+//!
+//! * the bytes of each host credential **file** read for this ticket, including
+//!   growth accepted up to the cap and the refused `cap + 1` fill;
+//! * the hook's `gh` **file bytes**, trimmed margins included, and the installed
+//!   `oauth_refresh` `Bearer`;
+//! * the raw keychain **stdout** capture, its post-sentinel drain tail, the raw
+//!   item's decoded-away presentation **LF** and the hex **text** it was
+//!   presented as;
+//! * the partial and complete **hex-decoded** item;
+//! * each **adopted** selected field: Anthropic `accessToken`, OpenAI
+//!   `/tokens/access_token` and `OPENAI_API_KEY`, Antigravity `access`;
+//! * the Authorization **substituted literal** text and the **substituted decoded
+//!   Basic** text, and the three final header outputs — literal, Basic and bearer
+//!   fallback. The decode named here is the one after substitution; the guest's
+//!   pre-substitution decode is a local `Vec` in `substitute_with_basic_size`, not
+//!   this owner.
+//!
+//! What it does not reach, stated so no reader assumes more:
+//!
+//! * **Parser residuals.** The JSON parser's own scratch — escape and key
+//!   buffers, numeric lexemes — and the tree's ordinary storage for unknown
+//!   fields (Anthropic `refreshToken` included), wrong types, displaced duplicate
+//!   keys and values discarded during syntax, EOF, data errors or the final
+//!   trailing-input check. A credential may have existed in them before
+//!   extraction.
+//! * `serde_json` boxes a `Box<RawValue>` of a private-key string and reparses
+//!   it even when extraction succeeds; that box is dependency-owned.
+//! * **Projected metadata.** [`Parsed::oauth`] keeps the projected
+//!   metadata ([`anthropic`] moves `expiresAt`, `scopes`, `subscriptionType` and
+//!   `rateLimitTier`); the projection is a policy, not a redaction, so a
+//!   malformed or vendor-mutated metadata value may still hold a secret and
+//!   passthrough copies it again.
+//! * **Doctor's generic read.** `doctor::inspect_host_cred` reads the three
+//!   single-file providers through `host_credential::read_file` into an ordinary
+//!   `Vec<u8>` and parses a `Value` from it; neither is this boundary. Its
+//!   Anthropic row is different: that one goes through the shared reads above.
+//! * **The detached stdout worker.** Its named bytes stay live until the
+//!   worker's guard drops or its result is dropped after transfer. Existing
+//!   bounded waits neither join nor cancel a reader a writer outside the killed
+//!   group holds open, so there is no wipe-before-caller-return claim.
+//! * **OpenAI JWT classification** payload decode and normalization buffers and
+//!   its JSON claims tree: not the signed bearer, but claims may be sensitive.
+//! * **Transport and copies.** `HeaderValue` and downstream compression,
+//!   serialization and TLS, stack and register copies, the keychain reader's
+//!   stderr `BufReader`, subprocesses and kernel pipes. Sensitivity changes
+//!   formatting and compression behaviour, not storage erasure.
+//! * **Outside this process.** Explicitly installed token files, guest state,
+//!   unrelated launcher reads, and OS swap, core dumps and live inspection.
+//!
+//! The hook, launcher and doctor paths that share this read inherit these
+//! boundaries.
 
 use std::path::{Path, PathBuf};
 // Only the keychain deadlines below need it, and those are compiled out off
@@ -27,8 +98,18 @@ use std::time::Duration;
 
 use crate::{
     credential_provider::CredentialProvider,
-    host_paths::{MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_regular_file},
+    host_paths::{
+        MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_regular_file, read_bounded_secret_file,
+    },
 };
+
+#[cfg(test)]
+pub(crate) use fields::AdoptionTap;
+pub(crate) use fields::{anthropic, antigravity, openai};
+
+use crate::secret_bytes::SecretBytes;
+
+mod fields;
 
 /// The generic-password service Claude Code keeps its login under. Claude Code
 /// appends a config-dir hash and an environment suffix to this when
@@ -140,11 +221,12 @@ impl std::error::Error for Unusable {}
 /// What one location's bytes say, before it becomes a credential with a
 /// provenance. Both locations share this shape, and this is its only parser.
 pub(crate) struct Parsed {
-    pub(crate) access_token: String,
+    pub(crate) access_token: SecretBytes,
     pub(crate) expires_at_ms: Option<i64>,
-    /// The `claudeAiOauth` object, for `scopes` and the other passthrough
-    /// fields. It also holds the refresh token, hence the redacting `Debug`
-    /// below.
+    /// The **projected** `claudeAiOauth` object: `expiresAt` and the three
+    /// passthrough fields the callers read. It no longer holds the refresh
+    /// token, but it is still potentially sensitive metadata, so the redacting
+    /// `Debug` below is not made redundant by the projection.
     pub(crate) oauth: serde_json::Value,
 }
 
@@ -160,15 +242,15 @@ impl Parsed {
 }
 
 pub(crate) struct AnthropicHostCredential {
-    pub(crate) access_token: String,
+    pub(crate) access_token: SecretBytes,
     pub(crate) expires_at_ms: Option<i64>,
     pub(crate) oauth: serde_json::Value,
     pub(crate) location: Location,
 }
 
-// Hand-written: `oauth` carries a refresh token and `access_token` a bearer,
-// and neither may reach a log. `location` and the expiry are what a diagnostic
-// needs.
+// Hand-written: `access_token` is a bearer and `oauth` still carries
+// potentially sensitive metadata, and neither may reach a log. `location` and
+// the expiry are what a diagnostic needs.
 impl std::fmt::Debug for AnthropicHostCredential {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -262,7 +344,8 @@ fn file_candidate(path: Option<PathBuf>) -> Candidate {
             outcome: Err(Unusable::HostPathUnavailable),
         };
     };
-    let outcome = read_file(&path).and_then(|bytes| parse_anthropic(&bytes));
+    let outcome = read_candidate_file(&path, read_secret_file)
+        .and_then(|bytes| parse_anthropic(bytes.as_bytes()));
     Candidate {
         location: Location::File(path),
         outcome,
@@ -322,13 +405,30 @@ fn freshness(expires_at_ms: Option<i64>) -> i64 {
 /// `symlink_metadata` first so "absent" stays distinct from "unreadable":
 /// `doctor` has always rendered those two differently.
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, Unusable> {
+    read_candidate_file(path, |path| {
+        read_bounded_regular_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES)
+    })
+}
+
+/// The Anthropic file's bytes in a wiping owner (#809).
+///
+/// Same cap, same descriptor checks and diagnostics; only the storage rule
+/// differs. The caller need not be Anthropic for that rule to make sense, so
+/// the hook's other host credential files use it too.
+pub(crate) fn read_secret_file(path: &Path) -> anyhow::Result<SecretBytes> {
+    read_bounded_secret_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES)
+}
+
+/// The shared absence/error policy of a candidate file read.
+fn read_candidate_file<T>(
+    path: &Path,
+    read: impl FnOnce(&Path) -> anyhow::Result<T>,
+) -> Result<T, Unusable> {
     if std::fs::symlink_metadata(path).is_err() {
         return Err(Unusable::Absent);
     }
-    read_bounded_regular_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES).map_err(|error| {
-        Unusable::HostCredentialUnreadable {
-            why: format!("{error:#}"),
-        }
+    read(path).map_err(|error| Unusable::HostCredentialUnreadable {
+        why: format!("{error:#}"),
     })
 }
 
@@ -337,26 +437,28 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, Unusable> {
 /// eligible: expiry only orders candidates, and the hook decides serve, rotate
 /// or fail from the chosen one, as it always has.
 pub(crate) fn parse_anthropic(bytes: &[u8]) -> Result<Parsed, Unusable> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| Unusable::HostCredentialMalformed {
-            why: format!("not valid JSON: {error}"),
-        })?;
-    let Some(oauth) = value.get("claudeAiOauth") else {
+    let fields = anthropic(bytes).map_err(|error| Unusable::HostCredentialMalformed {
+        // A serde *data* error can name the offending text, which may be the
+        // credential itself (`src/secret_store.rs:1547-1552`). Syntax and EOF
+        // errors are positional and keep serde's own text.
+        why: if error.is_data() {
+            "not valid JSON: unsupported credential data".to_string()
+        } else {
+            format!("not valid JSON: {error}")
+        },
+    })?;
+    if !fields.oauth_present {
         return Err(Unusable::HostCredentialMalformed {
             why: "missing claudeAiOauth (API-key-only login?)".into(),
         });
-    };
-    let Some(access_token) = oauth
-        .get("accessToken")
-        .and_then(serde_json::Value::as_str)
-        .filter(|token| !token.is_empty())
-    else {
+    }
+    let Some(access_token) = fields.access else {
         return Err(Unusable::MissingBearer);
     };
     Ok(Parsed {
-        access_token: access_token.to_string(),
-        expires_at_ms: expires_at_ms(oauth.get("expiresAt")),
-        oauth: oauth.clone(),
+        access_token,
+        expires_at_ms: expires_at_ms(fields.oauth.get("expiresAt")),
+        oauth: fields.oauth,
     })
 }
 
@@ -395,6 +497,8 @@ mod tests {
 
     use super::*;
 
+    use crate::secret_bytes::assert_wipes_on_drop;
+
     fn file_location() -> Location {
         Location::File(PathBuf::from("/h/.claude/.credentials.json"))
     }
@@ -410,7 +514,7 @@ mod tests {
         Candidate {
             location,
             outcome: Ok(Parsed {
-                access_token: access_token.to_string(),
+                access_token: SecretBytes::try_copy(access_token.as_bytes()).unwrap(),
                 expires_at_ms,
                 oauth: serde_json::json!({}),
             }),
@@ -433,10 +537,14 @@ mod tests {
     }
 
     fn chosen_token(read: &AnthropicHostRead) -> String {
-        read.chosen()
-            .expect("the fixture chose an eligible credential")
-            .access_token
-            .clone()
+        String::from_utf8(
+            read.chosen()
+                .expect("the fixture chose an eligible credential")
+                .access_token
+                .as_bytes()
+                .to_vec(),
+        )
+        .expect("the fixture token is ASCII")
     }
 
     /// T1: the §3 selection table. Freshness orders candidates, a tie keeps the
@@ -446,6 +554,7 @@ mod tests {
         // No keychain item: the file, and no loser to render.
         let read = select(candidate(file_location(), "FILE", Some(10)), None);
         assert_eq!(read.chosen().unwrap().location, file_location());
+        assert_wipes_on_drop(&read.chosen().unwrap().access_token);
         assert_eq!(chosen_token(&read), "FILE");
         assert!(read.loser().is_none());
 
@@ -660,7 +769,8 @@ mod tests {
             br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":99,"scopes":["user:inference"]}}"#,
         )
         .unwrap();
-        assert_eq!(parsed.access_token, "TOKEN");
+        assert_wipes_on_drop(&parsed.access_token);
+        assert_eq!(parsed.access_token.as_bytes(), b"TOKEN");
         assert_eq!(parsed.expires_at_ms, Some(99));
         assert_eq!(parsed.oauth.get("scopes").unwrap()[0], "user:inference");
     }
@@ -732,5 +842,498 @@ mod tests {
         assert!(read.chosen().is_err(), "no credential file exists here");
         assert!(read.loser().is_none(), "no keychain location off macOS");
         assert!(!marker.exists(), "the keychain must never be consulted");
+    }
+
+    // ── #809: ownership of the Anthropic read ─────────────────────
+
+    #[test]
+    fn read_secret_file_wipes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds");
+        let body = br#"{"claudeAiOauth":{"accessToken":"FILE-TOKEN"}}"#;
+        std::fs::write(&path, body).unwrap();
+        let mut bytes = read_secret_file(&path).unwrap();
+        assert_eq!(bytes.as_bytes(), body, "the exact file bytes");
+        assert_wipes_on_drop(&bytes);
+        let wiped = bytes.watch_wipe();
+        drop(bytes);
+        assert_eq!(wiped.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn an_adopted_access_token_is_the_parsed_allocation_and_wipes() {
+        use super::fields::{self, AdoptionTap};
+        use std::time::Duration;
+
+        // Ordinary and escaped text, through the real `anthropic` extractor.
+        for (input, expected) in [
+            (
+                br#"{"claudeAiOauth":{"accessToken":"ORDINARY-809"}}"#.as_slice(),
+                b"ORDINARY-809".as_slice(),
+            ),
+            (
+                br#"{"claudeAiOauth":{"accessToken":"ESC\u0041PED-809"}}"#.as_slice(),
+                b"ESCAPED-809".as_slice(),
+            ),
+        ] {
+            let mut tap = AdoptionTap::new();
+            let (adopted, wipe) = tap.channels();
+            let mut fields = fields::anthropic_with(input, Some(&mut tap)).unwrap();
+            let access = fields.access.take().expect("a bearer was selected");
+            assert_eq!(access.as_bytes(), expected);
+            let record = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(record.len, expected.len());
+            assert_eq!(
+                record.text_pointer, record.guard_pointer,
+                "the parsed String's allocation must be the adopted guard's"
+            );
+            assert_eq!(record.guard_pointer, access.as_bytes().as_ptr() as usize);
+            let wiped = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(access);
+            assert_eq!(wiped.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+    }
+
+    /// The OpenAI and Antigravity extractors adopt, not copy: each named field
+    /// is the parsed `String`'s allocation, and each one wipes.
+    ///
+    /// The Anthropic rows above drive `fields::anthropic`; these drive the two
+    /// other provider paths their real inspections use, so a mutant in either is
+    /// observed.
+    #[test]
+    fn openai_and_antigravity_adoptions_are_the_parsed_allocation_and_wipe() {
+        use super::fields::{self, AdoptionTap};
+        use std::time::Duration;
+
+        // OpenAI with both candidates present: access token and API key are each
+        // adopted from this one document, in extraction order.
+        let openai =
+            br#"{"tokens":{"access_token":"OPENAI-ACCESS-809"},"OPENAI_API_KEY":"OPENAI-KEY-809"}"#;
+        let mut tap = AdoptionTap::new();
+        let (adopted, wipe) = tap.channels();
+        let mut extracted = fields::openai_with(openai, Some(&mut tap)).unwrap();
+        for (owner, expected) in [
+            (
+                extracted.access.take().unwrap(),
+                b"OPENAI-ACCESS-809".as_slice(),
+            ),
+            (
+                extracted.api_key.take().unwrap(),
+                b"OPENAI-KEY-809".as_slice(),
+            ),
+        ] {
+            assert_eq!(owner.as_bytes(), expected);
+            let record = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(record.len, expected.len());
+            assert_eq!(
+                record.text_pointer, record.guard_pointer,
+                "the parsed String's allocation must be the adopted guard's"
+            );
+            assert_eq!(record.guard_pointer, owner.as_bytes().as_ptr() as usize);
+            let wiped = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(owner);
+            assert_eq!(wiped.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+
+        // Antigravity, through its own extractor.
+        let antigravity = br#"{"antigravity":{"access":"ANTIGRAVITY-809","expires":1}}"#;
+        let mut tap = AdoptionTap::new();
+        let (adopted, wipe) = tap.channels();
+        let mut extracted = fields::antigravity_with(antigravity, Some(&mut tap)).unwrap();
+        let owner = extracted.access.take().unwrap();
+        assert_eq!(owner.as_bytes(), b"ANTIGRAVITY-809");
+        let record = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(record.text_pointer, record.guard_pointer);
+        assert_eq!(record.guard_pointer, owner.as_bytes().as_ptr() as usize);
+        let wiped = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(owner);
+        assert_eq!(wiped.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    /// Last-key-wins is serde's ordinary rule, not ours: the first
+    /// `accessToken` is displaced inside the tree and only the winner reaches
+    /// adoption. The companion single-key fixture proves the earlier marker
+    /// would have been visible had it survived.
+    #[test]
+    fn credential_json_keeps_only_the_winning_duplicate() {
+        use super::fields::{self, AdoptionTap};
+        use std::time::Duration;
+
+        let duplicate =
+            br#"{"claudeAiOauth":{"accessToken":"DISPLACED-A-809","accessToken":"WINNER-B-809"}}"#;
+        let mut tap = AdoptionTap::new();
+        let (adopted, wipe) = tap.channels();
+        let mut fields = fields::anthropic_with(duplicate, Some(&mut tap)).unwrap();
+        let access = fields.access.take().unwrap();
+        assert_eq!(access.as_bytes(), b"WINNER-B-809");
+        let record = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(record.len, b"WINNER-B-809".len());
+        assert_eq!(
+            record.text_pointer, record.guard_pointer,
+            "the winner must be the adopted allocation, not a copy of it"
+        );
+        let wiped = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(access);
+        assert_eq!(wiped.recv_timeout(Duration::from_secs(5)), Ok(true));
+
+        // Single key: the same tap sees the marker, so the assertion above is
+        // about the duplicate rule rather than about the tap never firing.
+        let single = br#"{"claudeAiOauth":{"accessToken":"DISPLACED-A-809"}}"#;
+        let mut tap = AdoptionTap::new();
+        let (adopted, _wipe) = tap.channels();
+        let mut fields = fields::anthropic_with(single, Some(&mut tap)).unwrap();
+        assert_eq!(fields.access.take().unwrap().as_bytes(), b"DISPLACED-A-809");
+        assert_eq!(
+            adopted.recv_timeout(Duration::from_secs(5)).unwrap().len,
+            15
+        );
+    }
+
+    #[test]
+    fn a_wrong_type_last_duplicate_is_no_bearer() {
+        let bytes = br#"{"claudeAiOauth":{"accessToken":"FIRST","accessToken":42}}"#;
+        assert_eq!(parse_error(bytes), Unusable::MissingBearer);
+    }
+
+    #[test]
+    fn truncation_and_trailing_input_extract_nothing() {
+        for (bytes, expected) in [
+            (
+                br#"{"claudeAiOauth":{"accessToken":"TOKEN""#.as_slice(),
+                None,
+            ),
+            (
+                br#"{"claudeAiOauth":{"accessToken":"TOKEN"}} trailing"#.as_slice(),
+                Some("trailing characters at line 1 column 43"),
+            ),
+        ] {
+            let unusable = parse_error(bytes);
+            let Unusable::HostCredentialMalformed { why } = unusable else {
+                panic!("a non-document must be malformed");
+            };
+            assert!(why.starts_with("not valid JSON: "), "{why}");
+            if let Some(expected) = expected {
+                assert_eq!(why, format!("not valid JSON: {expected}"));
+            }
+            // No owner exists to install: the parse returned an error instead.
+        }
+    }
+
+    #[test]
+    fn a_serde_data_error_carries_the_fixed_redacted_text() {
+        // A private RawValue whose payload is not a string is a serde *data*
+        // error, and its own text quotes the offending value. The extractor must
+        // not pass that through.
+        let unusable = parse_error(br#"{"$serde_json::private::RawValue":5}"#);
+        assert_eq!(
+            unusable,
+            Unusable::HostCredentialMalformed {
+                why: "not valid JSON: unsupported credential data".into()
+            }
+        );
+    }
+
+    // ── #809 §8.4: interpretation parity with the old `Value` lookups ──
+
+    /// What the pre-#809 lookups made of a document, in test-local terms: the
+    /// oracle is written from the old code, not from the new helpers.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Anthro {
+        Missing,
+        NoBearer,
+        Malformed,
+        Ok(Vec<u8>, Option<i64>),
+    }
+
+    fn old_anthropic(bytes: &[u8]) -> Anthro {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Anthro::Malformed;
+        };
+        let Some(oauth) = value.get("claudeAiOauth") else {
+            return Anthro::Missing;
+        };
+        let Some(token) = oauth
+            .get("accessToken")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+        else {
+            return Anthro::NoBearer;
+        };
+        Anthro::Ok(
+            token.as_bytes().to_vec(),
+            expires_at_ms(oauth.get("expiresAt")),
+        )
+    }
+
+    fn new_anthropic(bytes: &[u8]) -> Anthro {
+        match parse_anthropic(bytes) {
+            Ok(parsed) => Anthro::Ok(
+                parsed.access_token.as_bytes().to_vec(),
+                parsed.expires_at_ms,
+            ),
+            Err(Unusable::MissingBearer) => Anthro::NoBearer,
+            Err(Unusable::HostCredentialMalformed { why })
+                if why == "missing claudeAiOauth (API-key-only login?)" =>
+            {
+                Anthro::Missing
+            }
+            Err(Unusable::HostCredentialMalformed { .. }) => Anthro::Malformed,
+            Err(other) => panic!("unexpected outcome {other}"),
+        }
+    }
+
+    /// Every shape the two graphs can disagree about is compared **per graph**
+    /// against the old lookups, so this pins interpretation without hardcoding a
+    /// feature's answer. Only the Anthropic data-error text is intentionally
+    /// different, and it is a separate assertion above.
+    #[test]
+    fn credential_json_parity_for_anthropic() {
+        let fixtures: [&[u8]; 30] = [
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN"}}"#,
+            // A real `\u0041` escape, so the escaped path is exercised
+            // rather than a plain literal that merely looks escaped.
+            br#"{"claudeAiOauth":{"accessToken":"\u0041ESCAPED"}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1700000000000}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1700000000000.5}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1e300}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1huge}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":99999999999999999999}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":-1}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":"x"}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":null}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","scopes":["a"],"extra":1.5}}"#,
+            br#"{"claudeAiOauth":{"accessToken":""}}"#,
+            br#"{"claudeAiOauth":{"accessToken":null}}"#,
+            br#"{"claudeAiOauth":{"accessToken":42}}"#,
+            br#"{"claudeAiOauth":{"accessToken":true}}"#,
+            br#"{"claudeAiOauth":{}}"#,
+            br#"{"claudeAiOauth":null}"#,
+            br#"{"claudeAiOauth":5}"#,
+            br#"{"claudeAiOauth":["accessToken"]}"#,
+            br#"{"other":1}"#,
+            br#"[1,2,3]"#,
+            br#""TOKEN""#,
+            br#"{"claudeAiOauth":{"accessToken":"FIRST","accessToken":"SECOND"}}"#,
+            br#"{"claudeAiOauth":{"accessToken":"FIRST","accessToken":null}}"#,
+            // A later private `RawValue` key is an ordinary key: valid JSON in
+            // its own right, so the pair is about dispatch, not malformedness.
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN"},"$serde_json::private::RawValue":"{\"claudeAiOauth\":{\"accessToken\":\"RAW\"}}"}"#,
+            // A valid first-key `RawValue` wrapping a whole credential document.
+            br#"{"$serde_json::private::RawValue":"{\"claudeAiOauth\":{\"accessToken\":\"RAW-809\"}}"}"#,
+            // First-key `Number` + a credential: `arbitrary_precision` reads the
+            // private map and rejects the neighbour; the plain graph reads two
+            // ordinary keys.
+            br#"{"$serde_json::private::Number":"1","claudeAiOauth":{"accessToken":"NUMBER-SIDE-809"}}"#,
+            // The same key later in an ordinary object: ordinary in both graphs.
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN"},"$serde_json::private::Number":"1"}"#,
+            // The discriminating fixture under an ignored key, so skipped
+            // content cannot silently accept it.
+            br#"{"ignored":{"$serde_json::private::Number":"1","claudeAiOauth":{"accessToken":"NUMBER-SIDE-809"}},"claudeAiOauth":{"accessToken":"TOKEN"}}"#,
+            b"\xff\xfe",
+        ];
+        for (index, bytes) in fixtures.iter().enumerate() {
+            assert_eq!(
+                new_anthropic(bytes),
+                old_anthropic(bytes),
+                "fixture {index}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn credential_json_parity_for_openai_and_antigravity() {
+        let openai: [&[u8]; 12] = [
+            br#"{"tokens":{"access_token":"ACCESS"}}"#,
+            br#"{"tokens":{"access_token":"ACCESS"},"OPENAI_API_KEY":"API"}"#,
+            br#"{"OPENAI_API_KEY":"API"}"#,
+            br#"{"OPENAI_API_KEY":""}"#,
+            br#"{"OPENAI_API_KEY":42}"#,
+            br#"{"tokens":{"access_token":""},"OPENAI_API_KEY":"API"}"#,
+            br#"{"tokens":[1,2],"OPENAI_API_KEY":"API"}"#,
+            br#"{"tokens":{"access_token":"a.b.c"},"OPENAI_API_KEY":"API"}"#,
+            br#"{"tokens":{"access_token":"ACCESS","access_token":"WINNER"}}"#,
+            br#"{"tokens":{"access_token":"\u0041ESCAPED"}}"#,
+            br#"{"tokens":null}"#,
+            b"{",
+        ];
+        for (index, bytes) in openai.iter().enumerate() {
+            let old = serde_json::from_slice::<serde_json::Value>(bytes)
+                .map(|value| old_openai_fields(&value))
+                .ok();
+            let new = crate::host_credential::openai(bytes, None)
+                .ok()
+                .map(|fields| {
+                    (
+                        fields.access.map(|owner| owner.as_bytes().to_vec()),
+                        fields.api_key.map(|owner| owner.as_bytes().to_vec()),
+                    )
+                });
+            assert_eq!(
+                new,
+                old,
+                "openai fixture {index}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+
+        let antigravity: [&[u8]; 10] = [
+            br#"{"antigravity":{"access":"A"}}"#,
+            br#"{"antigravity":{"access":"A","expires":1700000000000}}"#,
+            br#"{"antigravity":{"access":"A","expires":1700000000000.5}}"#,
+            br#"{"antigravity":{"access":"A","expires":"1700000000000"}}"#,
+            br#"{"antigravity":{"access":"","expires":1}}"#,
+            br#"{"antigravity":{"access":42,"expires":1}}"#,
+            br#"{"antigravity":null}"#,
+            br#"{"antigravity":[1]}"#,
+            br#"{"antigravity":{"access":"\u0041ESCAPED"}}"#,
+            br#"{}"#,
+        ];
+        for (index, bytes) in antigravity.iter().enumerate() {
+            let old = serde_json::from_slice::<serde_json::Value>(bytes)
+                .map(|value| old_antigravity_fields(&value))
+                .ok();
+            let new = crate::host_credential::antigravity(bytes)
+                .ok()
+                .map(|fields| {
+                    (
+                        fields.access.map(|owner| owner.as_bytes().to_vec()),
+                        fields.expiry,
+                    )
+                });
+            assert_eq!(
+                new,
+                old,
+                "antigravity fixture {index}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    /// The private-key fixtures that separate the two build graphs, each with an
+    /// explicit answer.
+    ///
+    /// `$serde_json::private::Number` is a private map to a graph with
+    /// `arbitrary_precision` and an ordinary key to one without. The expected
+    /// answer is branched on the old `Value` parse — not on a `cfg` for a
+    /// dependency feature — so each graph's exact outcome is pinned.
+    #[test]
+    fn credential_json_private_keys_have_exact_answers_per_graph() {
+        // First-key Number beside a credential: the token without the feature,
+        // a syntax error with it. Either way this fixture does not merely agree
+        // on an error in both graphs.
+        let number_first = br#"{"$serde_json::private::Number":"1","claudeAiOauth":{"accessToken":"NUMBER-SIDE-809"}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(number_first) {
+            Ok(serde_json::Value::Object(_)) => Anthro::Ok(b"NUMBER-SIDE-809".to_vec(), None),
+            _ => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(number_first), expected);
+
+        // Under an ignored key it still decides the whole document: the top-level
+        // token without the feature, a syntax error with it.
+        let number_ignored = br#"{"ignored":{"$serde_json::private::Number":"1","claudeAiOauth":{"accessToken":"NUMBER-SIDE-809"}},"claudeAiOauth":{"accessToken":"TOKEN"}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(number_ignored) {
+            Ok(_) => Anthro::Ok(b"TOKEN".to_vec(), None),
+            Err(_) => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(number_ignored), expected);
+
+        // Later key: ordinary in both graphs, and the credential is what the
+        // ordinary object says.
+        assert_eq!(
+            new_anthropic(
+                br#"{"claudeAiOauth":{"accessToken":"TOKEN"},"$serde_json::private::Number":"1"}"#
+            ),
+            Anthro::Ok(b"TOKEN".to_vec(), None)
+        );
+
+        // A first-key Number object at Antigravity's `expires` is a number only
+        // in the `arbitrary_precision` graph.
+        let number_at_expires =
+            br#"{"antigravity":{"access":"A","expires":{"$serde_json::private::Number":"1"}}}"#;
+        let tree: serde_json::Value = serde_json::from_slice(number_at_expires).unwrap();
+        let expiry_is_a_number = matches!(
+            tree.pointer("/antigravity/expires"),
+            Some(serde_json::Value::Number(_))
+        );
+        let fields = crate::host_credential::antigravity(number_at_expires).unwrap();
+        assert_eq!(fields.expiry, expiry_is_a_number.then_some(1));
+        assert_eq!(fields.access.unwrap().as_bytes(), b"A");
+
+        // A valid first-key RawValue selects exactly the token it wraps.
+        assert_eq!(
+            new_anthropic(
+                br#"{"$serde_json::private::RawValue":"{\"claudeAiOauth\":{\"accessToken\":\"RAW-809\"}}"}"#
+            ),
+            Anthro::Ok(b"RAW-809".to_vec(), None)
+        );
+
+        // An invalid inner document is a serde data error, and the extractor
+        // reports it with the fixed redacted text rather than serde's own.
+        assert_eq!(
+            parse_error(br#"{"$serde_json::private::RawValue":"{not json"}"#),
+            Unusable::HostCredentialMalformed {
+                why: "not valid JSON: unsupported credential data".into()
+            }
+        );
+    }
+
+    /// Expiry conversion pinned by literal values, so the expectation does not
+    /// come from the shared `expires_at_ms` helper under test.
+    #[test]
+    fn credential_json_expiry_values_are_pinned_by_literal() {
+        let anthropic = |bytes: &[u8]| match new_anthropic(bytes) {
+            Anthro::Ok(_, expiry) => expiry,
+            other => panic!("expected a credential, got {other:?}"),
+        };
+        let antigravity = |bytes: &[u8]| crate::host_credential::antigravity(bytes).unwrap().expiry;
+
+        // An in-range integer is an integer expiry for both providers.
+        assert_eq!(
+            anthropic(br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1700000000000}}"#),
+            Some(1700000000000)
+        );
+        assert_eq!(
+            antigravity(br#"{"antigravity":{"access":"A","expires":1700000000000}}"#),
+            Some(1700000000000)
+        );
+
+        // A decimal truncates under Anthropic's existing float rule and supplies
+        // no Antigravity expiry at all.
+        assert_eq!(
+            anthropic(br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1700000000000.5}}"#),
+            Some(1700000000000)
+        );
+        assert_eq!(
+            antigravity(br#"{"antigravity":{"access":"A","expires":1700000000000.5}}"#),
+            None
+        );
+    }
+
+    fn old_openai_fields(value: &serde_json::Value) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let access = value
+            .pointer("/tokens/access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|text| text.as_bytes().to_vec());
+        let api_key = value
+            .get("OPENAI_API_KEY")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|text| text.as_bytes().to_vec());
+        (access, api_key)
+    }
+
+    fn old_antigravity_fields(value: &serde_json::Value) -> (Option<Vec<u8>>, Option<i64>) {
+        let entry = value.get("antigravity");
+        let access = entry
+            .and_then(|entry| entry.get("access"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|text| text.as_bytes().to_vec());
+        let expiry = entry
+            .and_then(|entry| entry.get("expires"))
+            .and_then(serde_json::Value::as_i64);
+        (access, expiry)
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     credential_provider::{self, CredentialProvider, OAuthRotation},
     host_cli::{self, POLL_OVERSHOOT},
     host_credential::{self, AnthropicHostRead, ReadBudget, Unusable, expires_at_ms},
-    host_paths::{MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_regular_file},
+    secret_bytes::SecretBytes,
     secrets,
 };
 use vstd::prelude::*;
@@ -224,7 +224,11 @@ enum PublicReply {
     },
 }
 
-struct Bearer(String);
+/// The one bearer a reply installs, owned by a wiping buffer until install.
+///
+/// No `Debug`: the installed bytes are a token, and the release path is the only
+/// consumer.
+struct Bearer(SecretBytes);
 impl Bearer {
     fn install(self, path: &Path) -> std::result::Result<(), UnusableReason> {
         secrets::ensure_host_secret_dir(path).map_err(|_| UnusableReason::TokenInstallFailed)?;
@@ -733,62 +737,77 @@ enum OpenAiInspection {
     Unavailable(UnusableReason),
 }
 fn inspect_openai(path: Option<&Path>, now: i64) -> OpenAiInspection {
+    inspect_openai_with(
+        path,
+        now,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// [`inspect_openai`] with a test-only observer forwarded to the extraction, so
+/// the classifier's own choice and its drop of the candidate it did not serve
+/// are observed on the real path.
+fn inspect_openai_with(
+    path: Option<&Path>,
+    now: i64,
+    #[cfg(test)] tap: Option<&mut host_credential::AdoptionTap>,
+) -> OpenAiInspection {
     let Some(path) = path else {
         return OpenAiInspection::Unavailable(UnusableReason::HostPathUnavailable);
     };
-    let raw = match read_bounded_regular_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES) {
+    let raw = match host_credential::read_secret_file(path) {
         Ok(raw) => raw,
         Err(_) => return OpenAiInspection::Unavailable(UnusableReason::HostCredentialUnreadable),
     };
-    let value: serde_json::Value = match serde_json::from_slice(&raw) {
-        Ok(value) => value,
+    let fields = match host_credential::openai(
+        raw.as_bytes(),
+        #[cfg(test)]
+        tap,
+    ) {
+        Ok(fields) => fields,
         Err(_) => return OpenAiInspection::Unavailable(UnusableReason::HostCredentialMalformed),
     };
-    let api = value
-        .get("OPENAI_API_KEY")
-        .and_then(serde_json::Value::as_str)
-        .filter(|v| !v.is_empty());
-    match value
-        .pointer("/tokens/access_token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|v| !v.is_empty())
-    {
-        Some(token) => match classify_access_token(token) {
-            AccessTokenKind::Opaque => OpenAiInspection::Serve {
-                bearer: Bearer(token.into()),
+    // Both candidates are already owned here, before either is chosen, so the
+    // priority below moves one and drops (wipes) the other.
+    let api_key = fields.api_key;
+    let api_serve = |api_key: SecretBytes| OpenAiInspection::Serve {
+        bearer: Bearer(api_key),
+        expires_in: ExpiresIn::openai_unknown(),
+        above_margin: true,
+    };
+    match fields.access {
+        Some(access) => match std::str::from_utf8(access.as_bytes()).map(classify_access_token) {
+            // The adopted string came from JSON, so it is UTF-8; a defect here
+            // is reported as malformed rather than served as bytes.
+            Err(_) => OpenAiInspection::Unavailable(UnusableReason::HostCredentialMalformed),
+            Ok(AccessTokenKind::Opaque) => OpenAiInspection::Serve {
+                bearer: Bearer(access),
                 expires_in: ExpiresIn::openai_unknown(),
                 above_margin: true,
             },
-            AccessTokenKind::Jwt { exp_ms } => {
+            Ok(AccessTokenKind::Jwt { exp_ms }) => {
                 match ExpiresIn::from_expiry_ms(exp_ms, now, SERVING_FLOOR_SECS) {
                     Some(expires_in) => OpenAiInspection::Serve {
                         above_margin: exp_ms.saturating_sub(now) / 1000 > ROTATION_MARGIN_SECS,
-                        bearer: Bearer(token.into()),
+                        bearer: Bearer(access),
                         expires_in,
                     },
-                    None if api.is_some() => OpenAiInspection::Serve {
-                        bearer: Bearer(api.unwrap().into()),
-                        expires_in: ExpiresIn::openai_unknown(),
-                        above_margin: true,
+                    None => match api_key {
+                        Some(api_key) => api_serve(api_key),
+                        None => OpenAiInspection::Rotate,
                     },
-                    None => OpenAiInspection::Rotate,
                 }
             }
-            AccessTokenKind::MalformedJwt => api
-                .map(|token| OpenAiInspection::Serve {
-                    bearer: Bearer(token.into()),
-                    expires_in: ExpiresIn::openai_unknown(),
-                    above_margin: true,
-                })
-                .unwrap_or(OpenAiInspection::Rotate),
+            Ok(AccessTokenKind::MalformedJwt) => match api_key {
+                Some(api_key) => api_serve(api_key),
+                None => OpenAiInspection::Rotate,
+            },
         },
-        None => api
-            .map(|token| OpenAiInspection::Serve {
-                bearer: Bearer(token.into()),
-                expires_in: ExpiresIn::openai_unknown(),
-                above_margin: true,
-            })
-            .unwrap_or(OpenAiInspection::Unavailable(UnusableReason::MissingBearer)),
+        None => match api_key {
+            Some(api_key) => api_serve(api_key),
+            None => OpenAiInspection::Unavailable(UnusableReason::MissingBearer),
+        },
     }
 }
 fn openai_reply(state_dir: &Path, state: OpenAiInspection) -> PublicReply {
@@ -901,34 +920,26 @@ fn inspect_antigravity(path: Option<&Path>, now: i64) -> AntigravityInspection {
     let Some(path) = path else {
         return AntigravityInspection::Unavailable(UnusableReason::HostPathUnavailable);
     };
-    let raw = match read_bounded_regular_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES) {
+    let raw = match host_credential::read_secret_file(path) {
         Ok(raw) => raw,
         Err(_) => {
             return AntigravityInspection::Unavailable(UnusableReason::HostCredentialUnreadable);
         }
     };
-    let value: serde_json::Value = match serde_json::from_slice(&raw) {
-        Ok(value) => value,
+    let fields = match host_credential::antigravity(raw.as_bytes()) {
+        Ok(fields) => fields,
         Err(_) => {
             return AntigravityInspection::Unavailable(UnusableReason::HostCredentialMalformed);
         }
     };
-    let entry = value.get("antigravity");
-    let token = entry
-        .and_then(|entry| entry.get("access"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-    let expiry = entry
-        .and_then(|entry| entry.get("expires"))
-        .and_then(serde_json::Value::as_i64);
-    let Some(token) = token else {
+    let Some(access) = fields.access else {
         return AntigravityInspection::Unavailable(UnusableReason::MissingBearer);
     };
-    let Some(expiry) = expiry else {
+    let Some(expiry) = fields.expiry else {
         // No expiry recorded: serve it and let the vendor answer 401 if it is
         // stale, rather than rotating on every single refresh request.
         return AntigravityInspection::Serve {
-            bearer: Bearer(token.into()),
+            bearer: Bearer(access),
             expires_in: ExpiresIn::openai_unknown(),
             above_margin: true,
         };
@@ -936,7 +947,7 @@ fn inspect_antigravity(path: Option<&Path>, now: i64) -> AntigravityInspection {
     match ExpiresIn::from_expiry_ms(expiry, now, SERVING_FLOOR_SECS) {
         Some(expires_in) => AntigravityInspection::Serve {
             above_margin: expiry.saturating_sub(now) / 1000 > ROTATION_MARGIN_SECS,
-            bearer: Bearer(token.into()),
+            bearer: Bearer(access),
             expires_in,
         },
         None => AntigravityInspection::Rotate,
@@ -1128,6 +1139,7 @@ fn run_host_cli(cmd: &str, args: &[&str], cwd: &Path, timeout: Duration) -> Resu
 mod tests {
     use super::*;
     use crate::host_cli::{REAP_CEILING, STDERR_GRACE};
+    use crate::secret_bytes::assert_wipes_on_drop;
 
     /// V8: the rotatable set is exactly the providers carrying OAuth-rotation
     /// facts, `from_sni` round-trips each SNI (case-insensitively), and an
@@ -1572,5 +1584,405 @@ mod tests {
                 + Duration::from_secs(5)
                 < Duration::from_secs(90)
         );
+    }
+
+    // ── #809: the selected bearer is installed and then wiped ─────
+
+    /// The Anthropic `Serve` -> install path: the selected `Bearer` is installed
+    /// byte-exactly, and the same owner is what install consumed and the drop
+    /// cleared.
+    #[test]
+    fn anthropic_serve_installs_and_wipes_selected_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let state_dir = dir.path().join("anthropic");
+        let mut token = SecretBytes::try_copy(b"ANTHROPIC-809").unwrap();
+        assert_wipes_on_drop(&token);
+        let wipe = token.watch_wipe();
+        let reply = anth_reply(
+            &state_dir,
+            AnthropicInspection::Serve {
+                bearer: Bearer(token),
+                expires_in: ExpiresIn::from_remaining_seconds(60, 0).unwrap(),
+                scope: OAuthScope::from_host(None),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(reply, PublicReply::AnthropicSuccess { .. }));
+        assert_eq!(
+            std::fs::read(secrets::anthropic_token_path(&state_dir)).unwrap(),
+            b"ANTHROPIC-809"
+        );
+        assert_eq!(wipe.try_recv(), Ok(true));
+    }
+
+    /// The OpenAI `Serve` -> install path with the bearer the real inspection
+    /// produced from a host file: exact installed bytes and the same owner
+    /// wiped.
+    #[test]
+    fn openai_serve_installs_and_wipes_the_inspected_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let host = write_host_file(
+            &dir.path().join("openai/auth.json"),
+            br#"{"tokens":{"access_token":"OPENAI-FILE-809"}}"#,
+        );
+        let state_dir = dir.path().join("openai-state");
+        let OpenAiInspection::Serve { bearer, .. } = inspect_openai(Some(&host), now) else {
+            panic!("an opaque access token is served");
+        };
+        assert_eq!(bearer.0.as_bytes(), b"OPENAI-FILE-809");
+        let mut bearer = bearer;
+        let wipe = bearer.0.watch_wipe();
+        let reply = openai_reply(
+            &state_dir,
+            OpenAiInspection::Serve {
+                bearer,
+                expires_in: ExpiresIn::openai_unknown(),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(reply, PublicReply::OpenAiSuccess { .. }));
+        assert_eq!(
+            std::fs::read(secrets::openai_token_path(&state_dir)).unwrap(),
+            b"OPENAI-FILE-809"
+        );
+        assert_eq!(wipe.try_recv(), Ok(true));
+    }
+
+    /// The API-key fallback, observed end to end on the real path: a host file
+    /// whose access token the classifier will not serve, the real inspection
+    /// choosing the API key, and the real reply installing exactly those bytes
+    /// from the adopted allocation before wiping it.
+    #[test]
+    fn openai_api_key_fallback_installs_and_wipes_from_a_host_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let host = write_host_file(
+            &dir.path().join("openai/auth.json"),
+            format!(
+                r#"{{"tokens":{{"access_token":"{}"}},"OPENAI_API_KEY":"OPENAI-KEY-FILE-809"}}"#,
+                jwt_with_exp(now / 1000 - 3600)
+            )
+            .as_bytes(),
+        );
+        let state_dir = dir.path().join("openai-fallback-state");
+        let mut tap = host_credential::AdoptionTap::new();
+        let (adopted, wipe) = tap.channels();
+        let OpenAiInspection::Serve { bearer, .. } =
+            inspect_openai_with(Some(&host), now, Some(&mut tap))
+        else {
+            panic!("an expired access token falls back to the API key");
+        };
+        // Record one is the rejected access token, record two the API key the
+        // classifier then serves.
+        let rejected = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        let key = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(bearer.0.as_bytes(), b"OPENAI-KEY-FILE-809");
+        assert_eq!(key.len, b"OPENAI-KEY-FILE-809".len());
+        assert_eq!(
+            key.guard_pointer,
+            bearer.0.as_bytes().as_ptr() as usize,
+            "the fallback must serve the adopted allocation, not a copy"
+        );
+        assert_eq!(
+            wipe.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the access token the fallback rejects wipes"
+        );
+        assert_ne!(rejected.guard_pointer, key.guard_pointer);
+        let key_wipe = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reply = openai_reply(
+            &state_dir,
+            OpenAiInspection::Serve {
+                bearer,
+                expires_in: ExpiresIn::openai_unknown(),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(reply, PublicReply::OpenAiSuccess { .. }));
+        assert_eq!(
+            std::fs::read(secrets::openai_token_path(&state_dir)).unwrap(),
+            b"OPENAI-KEY-FILE-809"
+        );
+        assert_eq!(key_wipe.try_recv(), Ok(true));
+    }
+
+    /// The real both-present inspection drops the candidate it does not serve,
+    /// and that drop is the adopted allocation's wipe. The earlier check took
+    /// `.access` by hand and dropped the fields, so it never touched this arm.
+    #[test]
+    fn openai_both_present_inspection_wipes_the_unchosen_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let host = write_host_file(
+            &dir.path().join("openai/auth.json"),
+            br#"{"tokens":{"access_token":"OPENAI-CHOSEN-809"},"OPENAI_API_KEY":"OPENAI-LOSER-809"}"#,
+        );
+        let mut tap = host_credential::AdoptionTap::new();
+        let (adopted, wipe) = tap.channels();
+        let OpenAiInspection::Serve { bearer, .. } =
+            inspect_openai_with(Some(&host), now, Some(&mut tap))
+        else {
+            panic!("an opaque access token is served");
+        };
+        let chosen = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        let loser = adopted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(chosen.guard_pointer, bearer.0.as_bytes().as_ptr() as usize);
+        assert_eq!(loser.len, b"OPENAI-LOSER-809".len());
+        assert_ne!(loser.guard_pointer, chosen.guard_pointer);
+        let chosen_wipe = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+        let loser_wipe = wipe.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            loser_wipe.try_recv(),
+            Ok(true),
+            "the unchosen candidate's allocation wipes when the inspection returns"
+        );
+        drop(bearer);
+        assert_eq!(chosen_wipe.try_recv(), Ok(true));
+    }
+
+    /// The Antigravity `Serve` -> install path, driven the same way: a synthetic
+    /// host document, the real inspection, then the reply that installs it.
+    #[test]
+    fn antigravity_serve_installs_and_wipes_the_inspected_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let host = write_host_file(
+            &dir.path().join("pi/auth.json"),
+            format!(
+                r#"{{"antigravity":{{"access":"ANTIGRAVITY-FILE-809","expires":{}}}}}"#,
+                now + 3_600_000
+            )
+            .as_bytes(),
+        );
+        let state_dir = dir.path().join("antigravity-state");
+        let AntigravityInspection::Serve { bearer, .. } = inspect_antigravity(Some(&host), now)
+        else {
+            panic!("a fresh Antigravity credential is served");
+        };
+        assert_eq!(bearer.0.as_bytes(), b"ANTIGRAVITY-FILE-809");
+        let mut bearer = bearer;
+        let wipe = bearer.0.watch_wipe();
+        let reply = antigravity_reply(
+            &state_dir,
+            AntigravityInspection::Serve {
+                bearer,
+                expires_in: ExpiresIn::from_remaining_seconds(3600, 0).unwrap(),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(reply, PublicReply::AntigravitySuccess { .. }));
+        assert_eq!(
+            std::fs::read(secrets::antigravity_token_path(&state_dir)).unwrap(),
+            b"ANTIGRAVITY-FILE-809"
+        );
+        assert_eq!(wipe.try_recv(), Ok(true));
+    }
+
+    /// A refused install is `TokenInstallFailed` with no token file — and the
+    /// bearer it refused to write is still wiped locally.
+    #[test]
+    fn a_refused_install_fails_without_writing_and_wipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("project");
+        std::fs::create_dir(&state_dir).unwrap();
+        // A file where the secret *directory* must go makes
+        // `ensure_host_secret_dir` fail before any write.
+        std::fs::write(dir.path().join("project.secrets"), b"not a directory").unwrap();
+        let mut token = SecretBytes::try_copy(b"REFUSED-809").unwrap();
+        let wipe = token.watch_wipe();
+        let reply = anth_reply(
+            &state_dir,
+            AnthropicInspection::Serve {
+                bearer: Bearer(token),
+                expires_in: ExpiresIn::from_remaining_seconds(60, 0).unwrap(),
+                scope: OAuthScope::from_host(None),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(
+            reply,
+            PublicReply::TemporarilyUnavailable {
+                provider: RotatableProvider::Anthropic,
+                reason: UnusableReason::TokenInstallFailed,
+            }
+        ));
+        assert!(!secrets::anthropic_token_path(&state_dir).exists());
+        assert_eq!(wipe.try_recv(), Ok(true));
+    }
+
+    // ── #809: the inspectors' branches over owned bytes ───────────
+
+    fn openai_served(state: OpenAiInspection) -> Vec<u8> {
+        match state {
+            OpenAiInspection::Serve { bearer, .. } => bearer.0.as_bytes().to_vec(),
+            OpenAiInspection::Rotate => panic!("expected a serve, got rotate"),
+            OpenAiInspection::Unavailable(reason) => panic!("expected a serve, got {reason:?}"),
+        }
+    }
+
+    fn jwt_with_exp(exp_seconds: i64) -> String {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"exp":{exp_seconds}}}"#));
+        format!("header.{payload}.signature")
+    }
+
+    fn write_host_file(path: &Path, body: &[u8]) -> std::path::PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn openai_inspection_keeps_the_priority_and_expiry_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let cases: [(&str, &str, &str); 5] = [
+            // Opaque access beats the API key.
+            ("OPAQUE-809", "API-809", "OPAQUE-809"),
+            // An expired JWT falls back to the API key.
+            ("expired", "API-809", "API-809"),
+            // A malformed JWT falls back to the API key.
+            ("a.b", "API-809", "API-809"),
+            // No access token: the API key.
+            ("", "API-809", "API-809"),
+            // A valid JWT is served and its expiry kept.
+            ("fresh", "API-809", "FRESH-JWT"),
+        ];
+        for (index, (access, api_key, expected)) in cases.iter().enumerate() {
+            let access = match *access {
+                "expired" => jwt_with_exp(now / 1000 - 3600),
+                "fresh" => jwt_with_exp(now / 1000 + 3600),
+                other => other.to_string(),
+            };
+            let expected = if *expected == "FRESH-JWT" {
+                access.clone()
+            } else {
+                (*expected).to_string()
+            };
+            let body = format!(
+                r#"{{"tokens":{{"access_token":"{access}"}},"OPENAI_API_KEY":"{api_key}"}}"#
+            );
+            let path = dir.path().join(format!("auth-{index}.json"));
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                openai_served(inspect_openai(Some(&path), now)),
+                expected.as_bytes(),
+                "case {index}"
+            );
+        }
+
+        // An expired JWT with no API key rotates; no candidates is MissingBearer.
+        let expired = jwt_with_exp(now / 1000 - 3600);
+        let path = dir.path().join("expired-only.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"tokens":{{"access_token":"{expired}"}}}}"#),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_openai(Some(&path), now),
+            OpenAiInspection::Rotate
+        ));
+        let path = dir.path().join("empty.json");
+        std::fs::write(&path, br#"{"tokens":{}}"#).unwrap();
+        assert!(matches!(
+            inspect_openai(Some(&path), now),
+            OpenAiInspection::Unavailable(UnusableReason::MissingBearer)
+        ));
+
+        // A valid JWT keeps its own expiry in the reply.
+        let fresh = jwt_with_exp(now / 1000 + 3600);
+        let path = dir.path().join("fresh.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"tokens":{{"access_token":"{fresh}"}}}}"#),
+        )
+        .unwrap();
+        match inspect_openai(Some(&path), now) {
+            OpenAiInspection::Serve { expires_in, .. } => {
+                assert_eq!(expires_in.0, 3600, "the JWT's remaining seconds")
+            }
+            _ => panic!("a fresh JWT is served"),
+        }
+    }
+
+    #[test]
+    fn antigravity_inspection_keeps_the_expiry_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let served = |body: &str| {
+            let path = dir.path().join(format!("pi-{}.json", body.len()));
+            std::fs::write(&path, body).unwrap();
+            inspect_antigravity(Some(&path), now)
+        };
+        match served(r#"{"antigravity":{"access":"AG-809","expires":1700003600000}}"#) {
+            AntigravityInspection::Serve { bearer, .. } => {
+                assert_eq!(bearer.0.as_bytes(), b"AG-809")
+            }
+            _ => panic!("a future expiry is served"),
+        }
+        match served(r#"{"antigravity":{"access":"AG-809"}}"#) {
+            AntigravityInspection::Serve { expires_in, .. } => {
+                assert_eq!(
+                    expires_in.0, OPENAI_UNKNOWN_EXPIRY_SECS,
+                    "no expiry recorded"
+                )
+            }
+            _ => panic!("no expiry is still served"),
+        }
+        assert!(matches!(
+            served(r#"{"antigravity":{"access":"AG-809","expires":1}}"#),
+            AntigravityInspection::Rotate
+        ));
+        assert!(matches!(
+            served(r#"{"antigravity":{}}"#),
+            AntigravityInspection::Unavailable(UnusableReason::MissingBearer)
+        ));
+    }
+
+    /// The selected Anthropic bearer travels from the host file through the
+    /// inspector into the installed token file, and the same owner wipes.
+    #[test]
+    fn anthropic_file_bearer_installs_and_wipes() {
+        let mut env = crate::test_env::guard();
+        let dir = tempfile::tempdir().unwrap();
+        env.set_var("HOME", dir.path());
+        let now = 1_700_000_000_000_i64;
+        write_host_file(
+            &dir.path().join(".claude/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"ANTH-FILE-809","expiresAt":{},"scopes":["user:inference"]}}}}"#,
+                now + 3_600_000
+            )
+            .as_bytes(),
+        );
+        let state_dir = dir.path().join("state");
+        let inspection = inspect_anthropic(anthropic_host_read(), now, 0);
+        let AnthropicInspection::Serve { bearer, .. } = inspection else {
+            panic!("a fresh file credential is served");
+        };
+        assert_eq!(bearer.0.as_bytes(), b"ANTH-FILE-809");
+        let mut bearer = bearer;
+        let wipe = bearer.0.watch_wipe();
+        let reply = anth_reply(
+            &state_dir,
+            AnthropicInspection::Serve {
+                bearer,
+                expires_in: ExpiresIn::from_remaining_seconds(3600, 0).unwrap(),
+                scope: OAuthScope::from_host(None),
+                above_margin: true,
+            },
+        );
+        assert!(matches!(reply, PublicReply::AnthropicSuccess { .. }));
+        assert_eq!(
+            std::fs::read(secrets::anthropic_token_path(&state_dir)).unwrap(),
+            b"ANTH-FILE-809"
+        );
+        assert_eq!(wipe.try_recv(), Ok(true));
     }
 }
