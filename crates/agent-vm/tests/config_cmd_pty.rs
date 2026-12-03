@@ -920,6 +920,20 @@ fn live_identity(h: &Harness) -> (u64, u64, Vec<u8>) {
     )
 }
 
+/// Replace `lock` with a fresh, empty lock file whose inode cannot be the old one's.
+///
+/// The replacement is written beside the lock and renamed over it, so both files
+/// exist at once and the filesystem has no number to hand back. Unlinking first
+/// lets it reuse the old number, and a row whose precondition is "a different
+/// inode" would then have displaced nothing.
+fn replace_the_lock(lock: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let staged = lock.with_extension("peer");
+    std::fs::write(&staged, b"").unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&staged, lock).unwrap();
+}
+
 #[test]
 fn an_interrupt_observed_by_a_zero_exit_editor_publishes_nothing() {
     let h = Harness::new();
@@ -1836,7 +1850,7 @@ fn a_same_content_peer_rename_during_the_reedit_is_refused_on_identity() {
 /// coordination epoch this run never published in.
 #[test]
 fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let h = Harness::new();
     // Live but unloadable: that is what offers the re-edit question after a save.
     let unloadable = body_file(
@@ -1872,9 +1886,7 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
     let lock_before = std::fs::metadata(&lock)
         .expect("the save bootstrapped config.lock")
         .ino();
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::write(&lock, b"").unwrap();
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    replace_the_lock(&lock);
     let lock_after = std::fs::metadata(&lock).unwrap().ino();
     assert_ne!(lock_before, lock_after, "the lock is a different inode");
 
@@ -1912,7 +1924,7 @@ fn a_peer_that_replaces_only_the_lock_refuses_the_reedit() {
 /// start a second editor. Only the writer's receipt refuses.
 #[test]
 fn a_lock_replaced_before_the_advisory_refuses_the_reedit() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let h = Harness::new();
     // Live but unloadable: that is what offers the re-edit question after a save.
     let unloadable = body_file(
@@ -1947,9 +1959,7 @@ fn a_lock_replaced_before_the_advisory_refuses_the_reedit() {
     let lock_before = std::fs::metadata(&lock)
         .expect("the save bootstrapped config.lock")
         .ino();
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::write(&lock, b"").unwrap();
-    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    replace_the_lock(&lock);
     let lock_after = std::fs::metadata(&lock).unwrap().ino();
     assert_ne!(lock_before, lock_after, "the lock is a different inode");
     release(published);
