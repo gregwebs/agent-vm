@@ -6438,6 +6438,36 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #829: the order at the hand-back is the claim, not just the refusal.
+            // A mutant that reads first and asks afterwards cannot say "the edited
+            // copy was not read"; the control makes the read fail to compete — the
+            // editor leaves the changed bytes beside the buffer and points the
+            // buffer's name at them with a symlink — so the mutant reaches the read's
+            // own refusal and never the admission sentence.
+            name: r#"edit-hand-back-checks-after-the-read"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Err(error) = buffer_holder.verify_name("the edited copy was not read") {
+        let _ = say(err, format_args!("{error:#}"));
+        return EditorOutcome::Stop;
+    }
+    match buffer_holder.read_buffer() {
+        Ok(bytes) => EditorOutcome::Edited(bytes),"#,
+            new: r#"    match buffer_holder.read_buffer() {
+        Ok(bytes) => {
+            if let Err(error) = buffer_holder.verify_name("the edited copy was not read") {
+                let _ = say(err, format_args!("{error:#}"));
+                return EditorOutcome::Stop;
+            }
+            EditorOutcome::Edited(bytes)
+        }"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_route_that_became_writable_during_the_edit_is_refused_before_reading"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // The held descriptor is not the path the editor was handed. A mutant that
             // checks only the leaf under that descriptor still reads the original
             // while the absolute path names another directory, so both displacement

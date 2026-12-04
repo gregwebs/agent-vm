@@ -1812,9 +1812,11 @@ fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
 /// property **before** it opens the edited copy, so the sentence it refuses with is
 /// the true one, the editor's changed bytes are never read, and nothing is published.
 ///
-/// This is the row that tells the two orders apart: a check after the read cannot
-/// say "the edited copy was not read", and it leaves the bytes of a route a peer can
-/// repoint one function call away from being published.
+/// The test makes the read fail to compete with the refusal: the editor leaves the
+/// changed bytes beside the buffer and replaces the buffer's name with a symlink to
+/// them. A check that moved after a successful read could not print "the edited copy
+/// was not read" here — its read would refuse the link first, in its own words — so
+/// the assertion below is an observation of the order, not of the editor's receipt.
 #[test]
 fn a_route_that_became_writable_during_the_edit_is_refused_before_reading() {
     let h = Harness::new();
@@ -1828,13 +1830,16 @@ fn a_route_that_became_writable_during_the_edit_is_refused_before_reading() {
     make_private(&root);
     let program = h.fixtures.path().join("writable-route-editor");
     let ran = h.fixtures.path().join("writable-route-editor-ran");
-    // Write first — the operator's bytes are what must not be read — record that the
-    // editor ran, then make the way to the copy writable by others, which every
-    // identity below still resolves.
+    // Keep the bytes — the operator's change is what must not be read — under a
+    // name of their own, point the buffer's name at them, record that the editor
+    // ran, then make the way to the copy writable by others, which every identity
+    // below still resolves.
     fixture_executable::write_executable(
         &program,
         &format!(
-            "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\" || exit 9\n\
+            "#!/bin/sh\nfor last; do :; done\ndir=$(dirname \"$last\")\n\
+             cp \"$AGENT_VM_EDIT_BODY\" \"$dir/changed.toml\" || exit 9\n\
+             rm -f \"$last\" && ln -s changed.toml \"$last\" || exit 9\n\
              : > \"{}\"\n\
              guardian=$(dirname \"$(dirname \"$(dirname \"$last\")\")\")\nchmod 0777 \"$guardian\"\n",
             ran.display()
@@ -1863,8 +1868,19 @@ fn a_route_that_became_writable_during_the_edit_is_refused_before_reading() {
         "the hand-back's refusal names what it prevented: {stderr}"
     );
     assert!(
+        !stderr.contains("is a symbolic link"),
+        "the read-back never ran: a check after a successful read would have reached \
+         its own refusal of the link instead of this one: {stderr}"
+    );
+    assert!(
         !stderr.contains("the edited copy is kept in"),
         "a route a peer can repoint is not claimed to reach the bytes: {stderr}"
+    );
+    let kept = scratch_dirs_under(&root);
+    assert_eq!(kept.len(), 1, "the refused run keeps its copy: {kept:?}");
+    assert!(
+        kept[0].join("changed.toml").exists(),
+        "the bytes the editor wrote are still there, unread: {stderr}"
     );
     assert_eq!(
         std::fs::read(h.project_config()).unwrap(),
