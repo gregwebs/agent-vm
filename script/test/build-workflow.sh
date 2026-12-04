@@ -65,6 +65,15 @@ file_inode() {
     fi
 }
 
+file_mtime() {
+    local mtime
+    if mtime="$(stat -f '%m' "$1" 2>/dev/null)"; then
+        printf '%s\n' "$mtime"
+    else
+        stat -c '%Y' "$1"
+    fi
+}
+
 # No staged notifier `.app`, link, retired or legacy directory, and no publication
 # lock may survive a build, whether it committed or failed: an unmatched glob stays
 # literal, so `-e`/`-L` are what decide.
@@ -97,7 +106,10 @@ make_fixture() {
     local name="$1" tool
     fixture="$TEST_ROOT/$name"
     fakebin="$TEST_ROOT/$name-bin"
-    mkdir -p "$fixture/script/build" "$fixture/macos" "$fixture/vendor/microsandbox/vendor/libkrunfw" "$fakebin"
+    mkdir -p "$fixture/script/build" "$fixture/macos" \
+        "$fixture/vendor/microsandbox/crates/agentd" \
+        "$fixture/vendor/microsandbox/crates/protocol" \
+        "$fixture/vendor/microsandbox/vendor/libkrunfw" "$fakebin"
     cp "$REPO_ROOT/script/build/macos.sh" "$fixture/script/build/"
     chmod +x "$fixture/script/build/"*.sh
     # The bundle build compiles and stamps these; faking `swiftc` is what keeps the
@@ -116,7 +128,7 @@ printf '%s\n' 'firmware docker build' >>"$FAKE_LOG"
 SH
     chmod +x "$fixture/vendor/microsandbox/vendor/libkrunfw/build_in_docker.sh"
     ln -s /bin/bash "$fakebin/bash"
-    for tool in mkdir rm cp cat chmod touch awk date cmp mktemp ln sleep readlink; do
+    for tool in mkdir rm cp cat chmod touch awk date cmp find mktemp ln sleep readlink; do
         ln -s "$(command -v "$tool")" "$fakebin/$tool"
     done
     # `mv` is a wrapper rather than a symlink so one test can fault the helper's
@@ -437,6 +449,30 @@ assert_file_contains "$fixture/calls.log" "rustup auto_install=0 args=run 1.98.1
 assert_file_contains "$fixture/calls.log" "rustup auto_install=0 args=run 1.98.1 cargo --version"
 assert_file_contains "$fixture/calls.log" "rustup auto_install=0 args=run 1.98.1 cargo build --release --no-default-features --features embed-binaries,net,ssh -p microsandbox-cli"
 assert_file_contains "$fixture/calls.log" "rustup auto_install=0 args=run 1.98.1 cargo build --release -p agent-vm"
+
+# An unchanged Docker artifact can retain an older layer mtime than its source.
+# The build must advance it past both source trees, matching build.rs's guard.
+agentd_binary="$fixture/vendor/microsandbox/build/agentd"
+agentd_source="$fixture/vendor/microsandbox/crates/agentd/main.rs"
+protocol_source="$fixture/vendor/microsandbox/crates/protocol/lib.rs"
+printf '%s\n' source >"$agentd_source"
+printf '%s\n' source >"$protocol_source"
+printf '%s\n' agentd >"$agentd_binary"
+touch -t 202401010101 "$agentd_source"
+touch -t 202402020202 "$protocol_source"
+touch -t 202301010101 "$agentd_binary"
+run_build "$fixture" "$fakebin"
+[[ "$agentd_binary" -nt "$agentd_source" && "$agentd_binary" -nt "$protocol_source" ]] ||
+    fail "an identical stale agentd artifact was not advanced past its sources"
+
+# A current identical artifact must retain its mtime, or every repeat build
+# invalidates the vendored runtime and the layers above it.
+touch -t 202401010101 "$agentd_source" "$protocol_source"
+touch -t 203001010101 "$agentd_binary"
+agentd_mtime_before="$(file_mtime "$agentd_binary")"
+run_build "$fixture" "$fakebin"
+[[ "$(file_mtime "$agentd_binary")" == "$agentd_mtime_before" ]] ||
+    fail "a current identical agentd artifact had its mtime changed"
 
 # A present firmware output is reused on the next build.
 : >"$fixture/calls.log"
