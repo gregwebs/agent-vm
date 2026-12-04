@@ -4,6 +4,26 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd)"
+
+require_system_tool() {
+    local tool="$1" resolved
+    resolved="$(command -v "$tool")" || {
+        printf "FAIL: required host tool '%s' was not found on PATH\n" "$tool" >&2
+        exit 1
+    }
+    case "$resolved" in
+        /usr/bin/* | /bin/*) ;;
+        *)
+            printf "FAIL: host tool '%s' resolves outside /usr/bin or /bin: %s\n" "$tool" "$resolved" >&2
+            exit 1
+            ;;
+    esac
+}
+
+for host_tool in awk cat chmod cmp cp date find ln mkdir mktemp mv readlink rm sleep stat touch; do
+    require_system_tool "$host_tool"
+done
+
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-vm-build-workflow.XXXXXX")"
 # macOS's TMPDIR ends in a trailing slash, so the mktemp template above embeds
 # a doubled slash (".../T//agent-vm-..."). macos.sh derives its own REPO_ROOT
@@ -55,7 +75,9 @@ assert_mode() {
 
 # BSD stat spells the inode query `-f %i` and GNU spells it `-c %i`, and on Linux
 # the BSD form exits 1 *after* writing a whole filesystem dump to stdout -- so the
-# probe has to be an `if`, not an `||`, or the dump is what gets compared.
+# probe has to be an `if`, not an `||`, or the dump is what gets compared. These
+# assertions deliberately query the filesystem: fixture data cannot prove modes,
+# mtimes, or inode reuse.
 file_inode() {
     local inode
     if inode="$(stat -f '%i' "$1" 2>/dev/null)"; then
@@ -91,7 +113,15 @@ assert_lib_clean() {
 # The line number of the first log line containing `$2`, or 0. Ordering between
 # two calls is the only way to pin "retire before register".
 log_index_of() {
-    printf '%s\n' "$1" | awk -v needle="$2" 'index($0, needle) { print NR; found = 1; exit } END { if (!found) print 0 }'
+    local log="$1" needle="$2" line line_number=0
+    while IFS= read -r line; do
+        ((line_number += 1))
+        if [[ "$line" == *"$needle"* ]]; then
+            printf '%s\n' "$line_number"
+            return
+        fi
+    done <<<"$log"
+    printf '0\n'
 }
 
 make_tool() {
@@ -128,9 +158,12 @@ printf '%s\n' 'firmware docker build' >>"$FAKE_LOG"
 SH
     chmod +x "$fixture/vendor/microsandbox/vendor/libkrunfw/build_in_docker.sh"
     ln -s /bin/bash "$fakebin/bash"
-    for tool in mkdir rm cp cat chmod touch awk date cmp find mktemp ln sleep readlink; do
+    for tool in mkdir rm cp cat chmod touch find mktemp ln sleep readlink; do
         ln -s "$(command -v "$tool")" "$fakebin/$tool"
     done
+    cp "$REPO_ROOT/script/test/fixtures/fake-awk.sh" "$fakebin/awk"
+    cp "$REPO_ROOT/script/test/fixtures/fake-cmp.sh" "$fakebin/cmp"
+    chmod +x "$fakebin/awk" "$fakebin/cmp"
     # `mv` is a wrapper rather than a symlink so one test can fault the helper's
     # symlink swap alone: every other move still goes to the real tool.
     real_mv="$(command -v mv)"
@@ -1004,5 +1037,19 @@ mkdir -p "$helpbin"
 ln -s /bin/bash "$helpbin/bash"
 ln -s "$(command -v cat)" "$helpbin/cat"
 PATH="$helpbin" "$help_fixture/script/build/macos.sh" --help >/dev/null
+
+# The harness must reject a caller's shim before it can influence filesystem
+# assertions or fixture setup.
+for shim_tool in stat date awk; do
+    shim_bin="$TEST_ROOT/host-tool-shim-$shim_tool"
+    mkdir -p "$shim_bin"
+    make_tool "$shim_bin/$shim_tool" 'exit 0'
+    set +e
+    output="$(PATH="$shim_bin:/usr/bin:/bin" /bin/bash "$REPO_ROOT/script/test/build-workflow.sh" 2>&1)"
+    status=$?
+    set -e
+    [[ $status -ne 0 ]] || fail "a shimmed $shim_tool bypassed the host-tool guard"
+    assert_contains "$output" "host tool '$shim_tool' resolves outside /usr/bin or /bin: $shim_bin/$shim_tool"
+done
 
 echo "macOS build workflow seam tests passed"
