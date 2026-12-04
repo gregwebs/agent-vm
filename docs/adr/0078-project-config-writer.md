@@ -19,7 +19,7 @@ approval commit both take `config.lock` then `pins.lock`, and neither holds
 `pins.lock` across an editor or a prompt.
 
 **Amended in 0.8.20 by #789 (F3, F4) and #829.** Decision 7's cleanup is a
-bounded pass that a rerun resumes rather than one that finishes, and a completed
+bounded pass that a rerun retries rather than one that finishes, and a completed
 removal no longer reports an unfinished cleanup as a failure; `image set-default`
 reads the removal marker before it acquires anything (Decision 6); and `config
 edit` re-asks its admission predicate at hand-off and hand-back, before the edited
@@ -137,8 +137,9 @@ and approval remain separate authorities.
    pinned) and exit 0, and the retry still completes the marker it finds. `show`
    does not open the store for its own sake: a damaged manifest must not block a
    project that declares no pinned source. After the unlink it unlinks `pins.json`
-   through the verified store descriptor, finalizes a new generation, and only then
-   attempts the bounded cleanup of the snapshot bytes. `pins.lock` keeps its inode
+   through the verified store descriptor, attempts to finalize a new generation, and
+   then attempts the bounded cleanup of the snapshot bytes; a header write that
+   fails is reported and does not skip that cleanup. `pins.lock` keeps its inode
    and no directory is removed.
 
    The cleanup is one bounded pass — 2,048 entries scanned and 2,048 unlink
@@ -146,23 +147,24 @@ and approval remain separate authorities.
    directory's population is not bounded by this protocol: a same-user peer or a
    hostile project can add names, and a removal may not do unbounded work while
    holding `config.lock` and `pins.lock`. By the time it runs, the revocation is
-   already complete — no `pins.json` and a finalized marker — so the leftovers are
-   bytes nothing names, and a pass that stops short does not fail the removal: it
+   already complete — no `pins.json` names an approval, whether or not the header
+   write that finalizes the marker succeeded — so the leftovers are bytes nothing
+   names, and a pass that stops short does not fail the removal: it
    exits 0. What it reports is what it did: the snapshots it removed (successful
-   unlinks only, temporaries counted apart), the names it could not remove, and
-   whether it reached the end of the directory or stopped at its bound or on an
-   error. A rerun is another bounded pass from the directory's first entry, not a
+   unlinks only, temporaries counted apart), the names it could not remove, and —
+   for a pass that did not finish — why it stopped short. A rerun is another bounded pass from the directory's first entry, not a
    cursor: it can make no progress at all against a directory padded with names
    this cleanup does not own, and **byte reclamation is therefore not guaranteed
    by a completed removal** — only the revocation is. The residue is tracked
-   separately (#789's reclamation ticket).
+   separately (#834's reclamation ticket).
 
    That rerun is `sweep_leftovers`: with no config and no marker (the state a crash
    *inside* the cleanup leaves, since the marker is already finalized), `rm` takes
    `pins.lock`, requires `pins.json` to be absent — only `ENOENT` counts, and any
    other probe error refuses rather than admitting a sweep on the destructive path
-   — requires an `init` or `live` header (a commit that died before its `pins.json`
-   rename leaves staged bytes under either, and the lock is held, so nothing is
+   — requires an `init` or `live` header (snapshots are written before the
+   `pins.json` rename, so a write that died before its rename leaves staged bytes
+   under whichever header was current, and the lock is held, so nothing is
    mid-flight), and runs one more pass. It creates nothing (`pins.lock` must
    already exist), so a project that never committed or removed anything keeps its
    `nothing was removed` exit 0 and no new inode (#789 F3).
@@ -189,7 +191,11 @@ and approval remain separate authorities.
    creates nothing — and keeps the under-lock check above as the fence for a marker
    staged during acquisition. Without that order an unresolvable reference reports
    a registry failure and never mentions the removal that makes every approval in
-   the store unreadable (#789 F4).
+   the store unreadable (#789 F4). The fence bounds **publication**, not the
+   acquisition: preflight gives precedence only to a marker it observes, so a
+   marker staged later does not undo an acquisition that already ran or reorder its
+   diagnostic — the acquired content may already be in the cache, and an approval
+   or stale-base refusal can still be reported first.
 
    The order is therefore `config.lock` → `pins.lock`, and `pins.lock` is never
    held across an editor or a prompt. `rm` is the first protocol to need both
@@ -213,7 +219,7 @@ and approval remain separate authorities.
   config.lock changed after it was read, so nothing was written`, or — when a
   removal marker is live — `a source pin removal is pending in this project, so
   nothing was written; run `agent-vm config rm` to finish it, which also deletes
-  this project's config file`. Review the current project config and repeat the
+  this project's config file if one is still there`. Review the current project config and repeat the
   command against the intended root `image`, or finish the removal; the refused
   save changed nothing.
 - A resulting file can be valid TOML yet fail the configuration loader for an
@@ -280,7 +286,7 @@ and approval remain separate authorities.
   again rather than continuing where the last one stopped, so a directory padded
   with names the cleanup does not own can keep snapshot bytes indefinitely. Those
   bytes are not authority: no `pins.json` names them and no marker is unfinalized.
-  Reclaiming them is tracked as its own ticket (#789).
+  Reclaiming them is tracked as its own ticket (#834).
 - There is no power-loss durability promise: the writer calls `File::flush`, not
   `fsync`, and `TempEntry` cleanup only attempts unlink.
 - POSIX mode checks do not predict ACLs, filesystem flags, or read-only mounts;

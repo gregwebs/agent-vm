@@ -865,8 +865,6 @@ fn scratch_dirs_under(root: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// The mode `save` gives the store: owner-only, so a store used as `$TMPDIR`
-/// passes the private-directory rule and only the store exclusion can refuse.
 /// One body no fixture seeds, so a run that publishes it is unmistakable.
 const CHANGED_BODY: &[u8] = b"image = \"example.com/after-editor:9\"\n";
 

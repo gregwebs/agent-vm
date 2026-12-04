@@ -1288,9 +1288,6 @@ fn a_tag_approved_at_another_digest_refuses_and_writes_nothing() {
     complete(&h.cache(), &pin_b);
 }
 
-/// The same refusal when the plan would have published **nothing**: the config
-/// already spells the target exactly, so only the approval comparison can refuse.
-/// A no-op is not a licence to skip the check.
 /// #789 F4: the live removal marker is read **before** the image is acquired.
 ///
 /// The proof is a request count on this suite's own loopback registry, not a
@@ -1315,6 +1312,13 @@ fn a_pending_removal_is_reported_before_the_image_is_acquired() {
     let out = h.set_default(&unresolvable);
     let text = delivered(&out);
     assert_eq!(out.status.code(), Some(1), "{text}");
+    // The measured fact first: a receipt that failed on the diagnosis alone would
+    // not certify that the refusal preceded acquisition.
+    assert_eq!(
+        server.count(),
+        0,
+        "the refusal precedes acquisition, so the registry was never asked: {text}"
+    );
     assert!(
         text.contains("a source pin removal is pending in this project, so nothing was written"),
         "the pending removal is the diagnosis: {text}"
@@ -1323,11 +1327,6 @@ fn a_pending_removal_is_reported_before_the_image_is_acquired() {
         text.contains("run `agent-vm config rm` to finish it")
             && text.contains("deletes this project's config file"),
         "the sentence still names the command and what finishing it costs: {text}"
-    );
-    assert_eq!(
-        server.count(),
-        0,
-        "the refusal precedes acquisition, so the registry was never asked"
     );
     assert!(
         !text.contains("acquiring the image"),
@@ -1346,6 +1345,9 @@ fn a_pending_removal_is_reported_before_the_image_is_acquired() {
     h.no_fallback();
 }
 
+/// The same refusal when the plan would have published **nothing**: the config
+/// already spells the target exactly, so only the approval comparison can refuse.
+/// A no-op is not a licence to skip the check.
 #[test]
 fn a_no_op_plan_against_a_moved_tag_still_refuses_and_writes_nothing() {
     let h = Harness::new();
