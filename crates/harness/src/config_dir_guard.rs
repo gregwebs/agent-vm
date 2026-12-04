@@ -91,8 +91,10 @@ fn run_self_test(repo_root: &Path) -> Result<(), String> {
         .split_once("# --- Shell guard rail")
         .map(|(run_list, _)| run_list)
         .ok_or("ci-contracts.sh has no shell guard rail section")?;
-    if !run_list.contains("bash \"$REPO_ROOT/script/test/config-dir-guard-contract.sh\"") {
-        return Err("ci-contracts.sh does not invoke the host controls".to_owned());
+    // Matched by path, not by shard number: rebalancing the dispatch table must
+    // not be able to break the guard that proves the contract still runs.
+    if !run_list.contains(":script/test/config-dir-guard-contract.sh'") {
+        return Err("ci-contracts.sh does not assign the host controls to a shard".to_owned());
     }
 
     let files = [

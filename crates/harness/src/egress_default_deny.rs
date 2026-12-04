@@ -398,8 +398,8 @@ pub fn guard_mutations(repo_root: &Path) -> Result<(), String> {
         .next()
         .expect("a file has a prefix");
     assert!(
-        run_list.contains("bash \"$REPO_ROOT/script/test/egress-default-deny-contract.sh\""),
-        "ci-contracts.sh does not run the egress contract, so its guard entries mean nothing"
+        run_list.contains(":script/test/egress-default-deny-contract.sh'"),
+        "ci-contracts.sh does not assign the egress contract, so its guard entries mean nothing"
     );
     for (array, label) in [
         ("syntax_check", "bash -n"),
