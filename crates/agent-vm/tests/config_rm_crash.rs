@@ -808,9 +808,17 @@ fn a_gate_that_cannot_be_driven_names_the_test_seam_not_the_pin_store() {
     );
     assert!(
         stderr.contains(
-            "test seam refused to continue at its checkpoint (No such file or directory (os error 2))"
+            "test seam failed at its marked checkpoint (No such file or directory (os error 2))"
         ),
-        "the seam's own error is what is reported, inside the seam's clause: {stderr}"
+        "the seam's own error and the stage it was at are what is reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("its removal marker is written"),
+        "the state the failure left is reported, not that nothing happened: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was removed from this project"),
+        "the marker was written before the seam failed: {stderr}"
     );
 }
 

@@ -6,14 +6,14 @@
 //! that under an in-process fault would test a rollback the process never gets to
 //! run, so the test kills the process at one of these points and inspects the bytes.
 //!
-//! The removal's fourth point is the sweep that follows the finalize
-//! ([`Stage::SweepStarted`], #789 F3): the removal is complete there and its
+//! The removal's fourth point is the cleanup that follows the finalize
+//! ([`Stage::SweepStarted`], #789 F3): the revocation is complete there and its
 //! hygiene is not, which is a different retry path from the three above.
 //!
-//! The fourth stage belongs to the other side of the same protocol: a review may
-//! have been answered before a removal starts, and the property is that it cannot
-//! record afterwards. Pausing a peer between its answer and its commit is what lets
-//! a test put a crash exactly there.
+//! The first stage on the protocol's other side belongs to the approvals: a review
+//! may have been answered before a removal starts, and the property is that it
+//! cannot record afterwards. Pausing a peer between its answer and its commit is
+//! what lets a test put a crash exactly there.
 //!
 //! A release binary ignores `AGENT_VM_TEST_CONFIG_GATE` entirely; with no gate
 //! configured every call is a no-op. `AGENT_VM_TEST_CONFIG_GATE_ONLY` narrows the
@@ -89,8 +89,9 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    #[cfg(debug_assertions)]
-    fn wire(self) -> &'static str {
+    /// The stage's name on the wire. It is also what a pin-store refusal reports
+    /// (#789 F5), so a message says which state the protocol had reached.
+    pub(crate) fn wire(self) -> &'static str {
         match self {
             Self::Marked => "marked",
             Self::ConfigUnlinked => "config-unlinked",

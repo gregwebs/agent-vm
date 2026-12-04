@@ -1090,7 +1090,9 @@ impl ConfigConflict {
                 "the project config store or its config.lock changed after it was read, so nothing was written"
             }
             Self::RemovalPending => {
-                "a source pin removal is pending in this project, so nothing was written; run `agent-vm config rm` to finish it, which also deletes this project's config file"
+                "a source pin removal is pending in this project, so nothing was written; run \
+                 `agent-vm config rm` to finish it, which also deletes this project's config file \
+                 if one is still there"
             }
         }
     }

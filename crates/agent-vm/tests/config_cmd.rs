@@ -1788,10 +1788,10 @@ fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
     );
     assert!(
         stderr.contains(
-            "set TMPDIR to a directory whose parents only root or you can write to, or unset \
-             it to use /tmp"
+            "set TMPDIR to a directory whose parents only root or you own and only they can \
+             write to, or unset it to use /tmp for a fresh attempt"
         ),
-        "the remedy is unchanged: {stderr}"
+        "the remedy names ownership, the write rule and what unsetting TMPDIR does: {stderr}"
     );
     assert!(
         stderr.contains("the edited copy was not read"),

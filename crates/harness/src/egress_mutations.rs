@@ -4732,10 +4732,15 @@ fn ledger() -> Vec<Row> {
             // read as unreadable, which is the false diagnosis the finding names.
             name: r#"pin-gate-failure-blames-the-store"#,
             path: r#"crates/agent-vm/src/config_pins/store.rs"#,
-            old: r#"        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
-            .map_err(|error| WriteError::TestGate(error.to_string()))?;"#,
-            new: r#"        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
-            .map_err(|error| WriteError::Unreadable(error.to_string()))?;"#,
+            old: r#"crate::config_gate::Stage::Marked).map_err(|error| {
+            WriteError::TestGate {
+                stage: crate::config_gate::Stage::Marked.wire(),
+                error: error.to_string(),
+            }
+        })?;"#,
+            new: r#"crate::config_gate::Stage::Marked).map_err(|error| {
+            WriteError::Unreadable(error.to_string())
+        })?;"#,
             run: Run::AgentTest(
                 r#"config_rm_crash"#,
                 r#"a_gate_that_cannot_be_driven_names_the_test_seam_not_the_pin_store"#,
@@ -6395,7 +6400,10 @@ fn ledger() -> Vec<Row> {
             // #829: admission refuses a root whose parents another user can write, and
             // the hand-off has to re-establish that, not a weaker "every ancestor is
             // a directory". A mutant that never asks lets a peer move the whole route
-            // under a `0777` directory: every identity below it still agrees.
+            // under a `0777` directory: every identity below it still agrees, so the
+            // control must fail on what it then observes — the editor it started and
+            // the config it published — not on a seam it left attached. The fixture
+            // gates only `scratch-created` and bounds the child's wait for that reason.
             name: r#"edit-hand-off-skips-the-admission-rule"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
             old: r#"        parent_refusal(&self.path)

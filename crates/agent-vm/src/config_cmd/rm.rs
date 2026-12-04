@@ -72,8 +72,23 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             let start = pins
                 .mark_removal(observation_of(&observation))
                 .map_err(|error| {
+                    // A seam that failed at the `marked` checkpoint failed *after*
+                    // writing the marker, so approvals are already unreadable and
+                    // the sentence may not say nothing happened. Every other failure
+                    // here is a refusal that unlinked nothing.
+                    let state = if matches!(
+                        &error,
+                        WriteError::TestGate {
+                            stage: "marked",
+                            ..
+                        }
+                    ) {
+                        "its removal marker is written, so no approval in this store can be read or recorded until `agent-vm config rm` finishes it"
+                    } else {
+                        "nothing was unlinked from this project"
+                    };
                     anyhow::anyhow!(
-                        "config: {}: staging the source pin removal failed ({}), so nothing was removed from this project",
+                        "config: {}: staging the source pin removal failed ({}); {state}",
                         crate::one_line::quoted_path(&config_path),
                         write_error_line(&error)
                     )

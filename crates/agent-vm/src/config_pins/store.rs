@@ -388,10 +388,16 @@ pub(crate) enum WriteError {
     SnapshotUnwritable(String),
     /// A snapshot's bytes do not hash to the name it would be written under.
     SnapshotMismatch,
-    /// The debug-only `AGENT_VM_TEST_CONFIG_GATE` seam refused to continue. Kept
-    /// apart from [`Self::Unreadable`] because the store is not what failed, and a
-    /// message that said so would be a false diagnostic about it.
-    TestGate(String),
+    /// The debug-only `AGENT_VM_TEST_CONFIG_GATE` seam failed. Kept apart from
+    /// [`Self::Unreadable`] because the store is not what failed, and a message
+    /// that said so would be a false diagnostic about it. `stage` is the checkpoint
+    /// it failed at, so the message says which state the protocol had reached:
+    /// `marked` has the marker written and nothing unlinked, `manifest-unlinked` has
+    /// `pins.json` gone and the marker unfinalized.
+    TestGate {
+        stage: &'static str,
+        error: String,
+    },
 }
 
 impl WriteError {
@@ -453,8 +459,8 @@ impl WriteError {
             Self::SnapshotMismatch => {
                 "a source pin snapshot's bytes do not match its digest; nothing was approved".to_owned()
             }
-            Self::TestGate(error) => format!(
-                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam refused to continue at its checkpoint ({error}); this is a test-seam failure, not a fault in the source pin store"
+            Self::TestGate { stage, error } => format!(
+                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam failed at its {stage} checkpoint ({error}); this is a test-seam failure, not a fault in the source pin store"
             ),
         };
         crate::one_line::text(&text).to_string()
@@ -1525,8 +1531,12 @@ impl PinStore {
             },
         )
         .map_err(|error| WriteError::Unreadable(error.to_string()))?;
-        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
-            .map_err(|error| WriteError::TestGate(error.to_string()))?;
+        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked).map_err(|error| {
+            WriteError::TestGate {
+                stage: crate::config_gate::Stage::Marked.wire(),
+                error: error.to_string(),
+            }
+        })?;
         Ok(PinStart::Marked(PinMark {
             next,
             had_manifest: live_manifest.is_some(),
@@ -1534,14 +1544,18 @@ impl PinStore {
         }))
     }
 
-    /// Step 2 of `config rm`: delete the manifest and every snapshot through the
-    /// verified descriptor, then finalize the marker to `live(next)`.
+    /// Step 2 of `config rm`: unlink the manifest through the verified descriptor,
+    /// finalize the marker to `live(next)`, then attempt one bounded cleanup pass
+    /// over the snapshots of every generation — a snapshot from an earlier write
+    /// that no manifest names is still the bytes of an approval nobody
+    /// re-reviewed.
     ///
-    /// Keep `pins.lock`'s inode and the directory; sweep every snapshot of every
-    /// generation, because a snapshot from an earlier write that no manifest names
-    /// is still the bytes of an approval nobody re-reviewed. A refused or failed
-    /// step leaves the marker live, so the store stays fail-closed and the next
-    /// `config rm` finishes it.
+    /// The revocation is complete when the manifest is gone and the marker is
+    /// finalized; the cleanup that follows is hygiene over bytes nothing names, so
+    /// its bound may stop it short and a rerun continues it
+    /// ([`Self::sweep_leftovers`]). Keep `pins.lock`'s inode and the directory. A
+    /// refused or failed step before the finalize leaves the marker rotating, so
+    /// the store stays fail-closed and the next `config rm` finishes it.
     pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
@@ -1727,8 +1741,12 @@ fn finish_removal_locked(
             }
         }
     }
-    crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked)
-        .map_err(|error| WriteError::TestGate(error.to_string()))?;
+    crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked).map_err(
+        |error| WriteError::TestGate {
+            stage: crate::config_gate::Stage::ManifestUnlinked.wire(),
+            error: error.to_string(),
+        },
+    )?;
     let mut warnings = Vec::new();
     let finalized = match write_lock_header(&lock.file, &LockHeader::Live(next)) {
         Ok(()) => true,

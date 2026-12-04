@@ -1135,8 +1135,8 @@ fn parent_refusal(root: &Path) -> Option<String> {
         else {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, cannot be \
-                 read; set TMPDIR to a directory whose parents root or you own, or unset it to \
-                 use /tmp",
+                 read; set TMPDIR to a directory whose parents only root or you own and only they \
+                 can write to, or unset it to use /tmp for a fresh attempt",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1144,8 +1144,8 @@ fn parent_refusal(root: &Path) -> Option<String> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, is not a \
-                 plain directory; set TMPDIR to a directory whose parents root or you own, or \
-                 unset it to use /tmp",
+                 plain directory; set TMPDIR to a directory whose parents only root or you own and \
+                 only they can write to, or unset it to use /tmp for a fresh attempt",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1169,8 +1169,8 @@ fn parent_refusal(root: &Path) -> Option<String> {
         };
         return Some(format!(
             "config edit: {} is not admitted, because the directory above it, {}, {why}; set \
-             TMPDIR to a directory whose parents only root or you can write to, or unset it to \
-             use /tmp",
+             TMPDIR to a directory whose parents only root or you own and only they can write \
+             to, or unset it to use /tmp for a fresh attempt",
             crate::one_line::quoted_path(root),
             crate::one_line::quoted_path(ancestor)
         ));
@@ -1458,8 +1458,8 @@ impl Scratch {
         if !Route::of(&self.path).missing.is_empty() {
             return Some(format!(
                 "config edit: {} is not admitted, because the route to it no longer resolves; set \
-                 TMPDIR to a directory whose parents only root or you can write to, or unset it to \
-                 use /tmp, and edit again",
+                 TMPDIR to a directory whose parents only root or you own and only they can write \
+                 to, or unset it to use /tmp for a fresh attempt",
                 crate::one_line::quoted_path(&self.path)
             ));
         }
