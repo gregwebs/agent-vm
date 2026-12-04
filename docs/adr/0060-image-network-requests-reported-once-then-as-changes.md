@@ -155,8 +155,10 @@ lookup-free check.
 The built-in pi/opencode lists stay wider than their agent labels; whether to
 narrow them is [#512](https://github.com/gregwebs/agent-vm/issues/512).
 
-- **Image lines can exceed ADR-0039's 300-byte tool-line bound.** That bound is a
-  property of the tool report. A maximal image report is about 2.2 MB: 64 admitted
+- **Image lines have no 300-byte ceiling.** ADR-0039's per-line bound was a
+  property of its tool report, deleted in 0.8.20 ([#783](https://github.com/gregwebs/agent-vm/issues/783));
+  this record's own limits are the 64-label admission, the 8192-term change line
+  and the 128-group drop. A maximal image report is about 2.2 MB: 64 admitted
   labels of 64 requests each, a disjoint change line of 8192 terms, and up to 128
   agent group lines.
 - *The dropped-grant case.* A request that was covered when its group's first-form

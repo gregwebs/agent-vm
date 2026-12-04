@@ -135,10 +135,11 @@ time.
   ADR-0059/ADR-0079. A first run after pasting therefore reaches more than
   default-deny, which is narrower than `--allow-internet-egress` and is stated
   where a reader meets it.
-- **ADR-0039's unmet-request report is unreachable from a launch**: a declared
-  tool's requests are granted, and nothing shipped is declared. Image-label
-  requests are unaffected and stay non-authoritative — a different input with a
-  different report, which still prints.
+- **ADR-0039's unmet-request report became unreachable from a launch**: a declared
+  tool's requests are granted, and nothing shipped is declared. 0.8.20 deleted it
+  ([#783](https://github.com/gregwebs/agent-vm/issues/783)). Image-label requests
+  are unaffected and stay non-authoritative — a different input with a different
+  report, which still prints.
 - **`doctor` and `--help` list one verb until a file exists**, and `doctor` names
   the reason and the command.
 - **`declares_no_tools` is a report flag, not a launch path.** It survives as
@@ -147,7 +148,7 @@ time.
   dead weight, not dead code, to the compiler. Their cleanup is separate from
   the unmet-report retirement
   ([#783](https://github.com/gregwebs/agent-vm/issues/783), which removed the
-  report renderer and its `RequestTier::BuiltIn` producer in 0.8.20), so this
+  report renderer and its `RequestTier::BuiltIn` tier label in 0.8.20), so this
   change did not churn the mutation rows that pin them.
 
 ## Alternatives rejected
