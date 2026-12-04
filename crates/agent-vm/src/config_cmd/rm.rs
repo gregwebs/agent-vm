@@ -36,7 +36,7 @@ use anyhow::{Context as _, Result};
 
 use crate::config_pins::store::{
     Damage, LeftoverSweep, PinMark, PinObservation, PinRemove, PinStart, PinStore, Problem,
-    WriteError,
+    SweepPass, SweepStop, WriteError,
 };
 use crate::project_config_writer::{ConfigRemove, ProjectConfigStore};
 
@@ -139,7 +139,6 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             had_manifest,
             swept,
             warnings,
-            cleanup_complete,
             dir,
             staged,
         } => {
@@ -161,13 +160,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
                 )
                 .context("writing `config rm` output")?;
             }
-            if !cleanup_complete {
-                writeln!(
-                    err,
-                    "config: the removal is complete, but its bounded snapshot cleanup removed {swept} leftover `pin-*.toml` file(s) and stopped at its bound; rerun `agent-vm config rm` in this project to sweep the rest",
-                )
-                .context("writing `config rm` output")?;
-            }
+            write_sweep_report(&mut err, &dir, &swept)?;
             Ok(0)
         }
         PinOutcome::Failed { dir, reason } => {
@@ -218,9 +211,8 @@ fn observation_of(observation: &Observation) -> PinObservation<'_> {
 enum PinOutcome {
     Done {
         had_manifest: bool,
-        swept: usize,
+        swept: SweepPass,
         warnings: Vec<String>,
-        cleanup_complete: bool,
         dir: std::path::PathBuf,
         /// Whether this invocation wrote the marker (`false`: it adopted one a
         /// crashed `config rm` left).
@@ -235,16 +227,18 @@ enum PinOutcome {
 fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
     let dir = store_dir(pins);
     match pins.finish_removal(mark) {
+        // `finalized` needs no line of its own here: the failure to write the
+        // header is already a warning that says the store still reads as an
+        // interrupted removal, and nothing below claims the removal completed.
         Ok(PinRemove::Removed {
             had_manifest,
             swept,
             warnings,
-            cleanup_complete,
+            ..
         }) => PinOutcome::Done {
             had_manifest,
             swept,
             warnings,
-            cleanup_complete,
             dir,
             staged: mark.staged,
         },
@@ -252,6 +246,9 @@ fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
             dir,
             reason: "the source pin store directory is gone".to_owned(),
         },
+        // Every failure that reaches here is one that stopped the removal before
+        // its revocation: a seam failure at the cleanup stage, which runs after
+        // it, is a warning beside a completed removal instead (#789 F5).
         Err(error) => PinOutcome::Failed {
             dir,
             reason: error.line(),
@@ -270,26 +267,28 @@ fn complete_pending(
         Ok(PinRemove::Removed {
             swept,
             warnings,
-            cleanup_complete,
+            finalized,
             ..
         }) => {
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
             }
+            // What the marker allowed is stated as what happened: with the header
+            // not finalized the store still reads as an interrupted removal, so
+            // this invocation cannot claim it finished it.
+            let outcome = if finalized {
+                "finished the source pin removal an earlier `config rm` started, so the approvals in"
+            } else {
+                "deleted the manifest an earlier `config rm` staged, but could not finalize its marker, so the approvals in"
+            };
             writeln!(
                 err,
-                "config: no project config for this project at {}; finished the source pin removal an earlier `config rm` started, so the approvals in {} are gone",
+                "config: no project config for this project at {}; {outcome} {} are gone",
                 crate::one_line::quoted_path(config_path),
                 crate::one_line::quoted_path(&dir)
             )
             .context("writing `config rm` output")?;
-            if !cleanup_complete {
-                writeln!(
-                    err,
-                    "config: that removal's bounded snapshot cleanup removed {swept} leftover `pin-*.toml` file(s) and stopped at its bound; rerun `agent-vm config rm` in this project to sweep the rest",
-                )
-                .context("writing `config rm` output")?;
-            }
+            write_sweep_report(err, &dir, &swept)?;
             Ok(0)
         }
         Ok(PinRemove::Absent) => {
@@ -329,32 +328,24 @@ fn sweep_leftovers(
 ) -> Result<i32> {
     let dir = store_dir(pins);
     match pins.sweep_leftovers() {
-        Ok(LeftoverSweep::Swept {
-            swept,
-            warnings,
-            complete,
-        }) => {
+        Ok(LeftoverSweep::Swept { swept, warnings }) => {
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
             }
-            if swept > 0 {
+            if swept.removed() > 0 {
+                // The leading sentence says only what was observed: bytes nothing
+                // names are gone, and why they were there is not observable.
                 writeln!(
                     err,
-                    "config: no project config for this project at {}; swept {swept} leftover source pin snapshot file(s) an earlier removal did not finish",
-                    crate::one_line::quoted_path(config_path)
-                )
-                .context("writing `config rm` output")?;
-            } else if complete {
-                write_nothing_removed(err, config_path)?;
-            }
-            if !complete {
-                writeln!(
-                    err,
-                    "config: the bounded snapshot cleanup of {} did not finish; rerun `agent-vm config rm` in this project to sweep the rest",
+                    "config: no project config for this project at {}; the source pin store in {} held no manifest and no removal marker",
+                    crate::one_line::quoted_path(config_path),
                     crate::one_line::quoted_path(&dir)
                 )
                 .context("writing `config rm` output")?;
+            } else if swept.complete() {
+                write_nothing_removed(err, config_path)?;
             }
+            write_sweep_report(err, &dir, &swept)?;
             Ok(0)
         }
         Ok(LeftoverSweep::NoStore | LeftoverSweep::Untouched | LeftoverSweep::InUse) => {
@@ -372,6 +363,63 @@ fn sweep_leftovers(
             Ok(1)
         }
     }
+}
+
+/// The one place a bounded cleanup pass is described (#789 F3 review).
+///
+/// Successes only are reported as removals, and the bound is described as a
+/// **pass** that stopped: a rerun walks the directory again from its first entry,
+/// so it can make no progress at all and this may not promise that it will.
+fn write_sweep_report(
+    err: &mut impl std::io::Write,
+    dir: &std::path::Path,
+    swept: &SweepPass,
+) -> Result<()> {
+    if swept.snapshots > 0 {
+        writeln!(
+            err,
+            "config: removed {} `pin-*.toml` snapshot file(s) from {}",
+            swept.snapshots,
+            crate::one_line::quoted_path(dir)
+        )
+        .context("writing `config rm` output")?;
+    }
+    if swept.temporaries > 0 {
+        writeln!(
+            err,
+            "config: removed {} abandoned pin snapshot temporary(ies) from {}",
+            swept.temporaries,
+            crate::one_line::quoted_path(dir)
+        )
+        .context("writing `config rm` output")?;
+    }
+    if swept.failed > 0 {
+        writeln!(
+            err,
+            "config: {} pin store name(s) in {} could not be removed",
+            swept.failed,
+            crate::one_line::quoted_path(dir)
+        )
+        .context("writing `config rm` output")?;
+    }
+    let why = match swept.stop {
+        SweepStop::End | SweepStop::NotRun => return Ok(()),
+        SweepStop::Bound => "stopped at its bound",
+        SweepStop::Failed => "stopped on a read or removal error",
+    };
+    if swept.removed() == 0 {
+        writeln!(
+            err,
+            "config: the bounded cleanup pass removed nothing and {why}; a rerun walks {} again and may also remove nothing",
+            crate::one_line::quoted_path(dir)
+        )
+    } else {
+        writeln!(
+            err,
+            "config: the bounded cleanup pass {why}; rerun `agent-vm config rm` in this project to try another bounded pass"
+        )
+    }
+    .context("writing `config rm` output")
 }
 
 /// The one sentence `config rm` has always given a project with nothing: reused
@@ -450,15 +498,17 @@ mod tests {
 
         let PinRemove::Removed {
             had_manifest,
-            cleanup_complete,
+            swept,
+            finalized,
             warnings,
-            ..
         } = pins.finish_removal(&mark).unwrap()
         else {
             panic!("the removal completes");
         };
         assert!(!had_manifest);
-        assert!(cleanup_complete);
+        assert!(finalized, "the marker is finalized");
+        assert_eq!(swept.snapshots + swept.temporaries, 0, "nothing to sweep");
+        assert_eq!(swept.stop, SweepStop::End, "the pass saw the end");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!store_dir.join(crate::config_pins::PINS_FILE).exists());
         assert!(matches!(
@@ -491,12 +541,13 @@ mod tests {
         };
         let completed = pins.complete_interrupted_removal().unwrap();
         let PinRemove::Removed {
-            cleanup_complete, ..
+            swept, finalized, ..
         } = completed
         else {
             panic!("the retry completes the removal");
         };
-        assert!(cleanup_complete);
+        assert!(finalized);
+        assert!(swept.complete(), "{swept:?}");
         assert_eq!(
             std::fs::read(tier_lock(&pins)).unwrap(),
             crate::config_pins::store::encode_lock_header(

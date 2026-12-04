@@ -483,27 +483,36 @@ fn a_kill_inside_the_sweep_is_swept_by_the_next_removal() {
     let retried = h.run(&["config", "rm"]);
     let stderr = stderr_of(&retried);
     assert_eq!(retried.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains("swept 1 leftover source pin snapshot file(s)"),
-        "the retry says what it swept: {stderr}"
+    assert_eq!(
+        reported_removals(&stderr),
+        1,
+        "the retry reports the one removal it made: {stderr}"
     );
     assert!(
         !stderr.contains("nothing was removed"),
         "the retry did not report the store as untouched: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not be removed") && !stderr.contains("cleanup pass"),
+        "every name was removed and the pass saw the end: {stderr}"
     );
     let finished = StoreBytes::read(&h, &digest);
     assert!(
         finished.snapshot.is_none(),
         "the retry swept the snapshot the crash left: {stderr}"
     );
-    assert!(finished.header_is_live(), "the retry did not rotate again");
+    assert_eq!(
+        finished.header, crashed.header,
+        "the retry adopts a finalized store and does not rotate again"
+    );
 }
 
 /// #789 F3: the 2,048-name bound is a delay, not a failure.
 ///
-/// The removal is complete once `pins.json` and the marker are gone, so a pass
-/// that stops at the bound exits 0 and names the rerun that continues it, instead
-/// of exiting 1 with manual-cleanup advice over a removal that already happened.
+/// The revocation is complete once `pins.json` and the marker are gone, so a pass
+/// that stops at the bound exits 0 and names another pass instead of exiting 1 with
+/// manual-cleanup advice over a removal that already happened. It may not promise
+/// that a rerun finishes: a rerun walks the directory again from its first entry.
 #[test]
 fn a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal() {
     let h = Harness::new();
@@ -520,36 +529,56 @@ fn a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal() {
     let first = h.run(&["config", "rm"]);
     let stderr = stderr_of(&first);
     assert_eq!(first.status.code(), Some(0), "{stderr}");
+    let removed = reported_removals(&stderr);
     assert!(
-        stderr.contains("the removal is complete")
-            && stderr.contains("stopped at its bound")
-            && stderr.contains("rerun `agent-vm config rm`"),
-        "a bounded pass is reported as a rerun, not as a failure: {stderr}"
+        (2_040..=2_048).contains(&removed),
+        "the pass removes what its bound allows and no more: {removed} of {planted} in {stderr}"
     );
     assert!(
-        !stderr.contains("quiesce every agent-vm process"),
-        "the removal is finished, so nothing is left for the operator to do by hand: {stderr}"
+        stderr.contains("the bounded cleanup pass stopped at its bound")
+            && stderr.contains("rerun `agent-vm config rm` in this project to try another"),
+        "a bounded pass reports another pass, not a failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("quiesce every agent-vm process")
+            && !stderr.contains("could not be removed"),
+        "the revocation is finished, so nothing is left for the operator to do by hand: {stderr}"
     );
     let after_first = leftover_snapshots(&h);
-    assert!(
-        after_first > 0 && after_first < planted,
-        "one pass is bounded: {after_first} of {planted} left"
+    assert_eq!(
+        after_first,
+        planted - removed,
+        "the count it printed is the number of files that actually left: {stderr}"
     );
     assert!(StoreBytes::read(&h, &digest).manifest.is_none());
 
-    // The rerun is the resume path: no config, no marker, leftovers only.
+    // The rerun is the resume path: no config, no marker, leftovers only, and it
+    // reports its own pass rather than claiming the directory is now empty.
     let second = h.run(&["config", "rm"]);
     let stderr = stderr_of(&second);
     assert_eq!(second.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("swept") && stderr.contains("leftover source pin snapshot"),
-        "the rerun says it continued the sweep: {stderr}"
+        stderr.contains("`pin-*.toml` snapshot file(s)") && !stderr.contains("nothing was removed"),
+        "the rerun reports the pass it made: {stderr}"
     );
     assert_eq!(
         leftover_snapshots(&h),
         0,
         "the second pass finished the sweep: {stderr}"
     );
+}
+
+/// The count in the product's own removal line, so the assertion is about the
+/// number an operator reads rather than one this test assumes.
+fn reported_removals(stderr: &str) -> usize {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("`pin-*.toml` snapshot file(s)"))
+        .unwrap_or_else(|| panic!("a snapshot removal is reported: {stderr}"));
+    line.strip_prefix("config: removed ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("the removal line carries a count: {stderr}"))
 }
 
 /// How many `pin-*.toml` names the store directory holds.

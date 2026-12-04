@@ -1037,18 +1037,20 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
     let PinRemove::Removed {
         had_manifest,
         swept,
+        finalized,
         warnings,
-        cleanup_complete,
     } = f.store().finish_removal(&mark).unwrap()
     else {
         panic!("a store with a manifest reports a removal");
     };
     assert_eq!(
-        swept, 1,
+        swept.snapshots, 1,
         "the one snapshot of the removed approval was swept"
     );
+    assert_eq!(swept.failed, 0, "nothing was attempted and missed");
     assert!(had_manifest);
-    assert!(cleanup_complete);
+    assert!(finalized);
+    assert!(swept.complete());
     assert!(warnings.is_empty(), "{warnings:?}");
 
     // Bytes, not names: the manifest is gone, and so is the exact snapshot.
@@ -1112,14 +1114,15 @@ fn removal_of_an_absent_manifest_still_fences_a_first_use_review() {
     ));
     let PinRemove::Removed {
         had_manifest,
-        cleanup_complete,
+        swept,
         ..
     } = f.store().finish_removal(&mark).unwrap()
     else {
         panic!("an existing store directory is fenced");
     };
     assert!(!had_manifest);
-    assert!(cleanup_complete);
+    assert_eq!(swept.snapshots + swept.temporaries, 0, "nothing to sweep");
+    assert!(swept.complete());
     // No manifest is created, and the advanced generation is what refuses the
     // review that observed the absent store.
     assert!(!f.pins_path().exists());
@@ -1188,7 +1191,8 @@ fn removal_completes_an_interrupted_unlink_and_removes_orphan_snapshots() {
 
     let completed = f.store().complete_interrupted_removal().unwrap();
     let PinRemove::Removed {
-        cleanup_complete,
+        swept,
+        finalized,
         had_manifest,
         ..
     } = completed
@@ -1196,7 +1200,8 @@ fn removal_completes_an_interrupted_unlink_and_removes_orphan_snapshots() {
         panic!("an interrupted removal is completed");
     };
     assert!(!had_manifest);
-    assert!(cleanup_complete);
+    assert!(finalized);
+    assert!(swept.complete());
     assert_eq!(
         std::fs::read(f.lock_path()).unwrap(),
         encode_lock_header(&LockHeader::Live(next))
@@ -2305,4 +2310,83 @@ fn no_debug_form_of_a_diff_state_carries_snapshot_bytes() {
         review.contains(&format!("-{SENTINEL}")),
         "the review is the one place the snapshot's bytes are shown: {review}"
     );
+}
+
+// ---- #789 F3: a leftover sweep counts removals, failures and classes apart ----
+
+/// The store directory as a finished removal leaves it: a lock record and
+/// whatever bytes outlived the manifest, and no `pins.json`.
+fn leftovers_fixture() -> (Fixture, LiveGeneration) {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let generation = LiveGeneration {
+        store_id: StoreId::parse_hex("0123456789abcdef0123456789abcdef").unwrap(),
+        reset_epoch: 2,
+    };
+    f.write_lock_record(&LockHeader::Live(generation));
+    (f, generation)
+}
+
+fn plant_snapshot(f: &Fixture, hash_byte: u8) -> PathBuf {
+    let name = format!(
+        "pin-{}-{:064x}.toml",
+        "0123456789abcdef0123456789abcdef", hash_byte
+    );
+    let path = f.store_dir().join(&name);
+    std::fs::write(&path, b"planted\n").unwrap();
+    path
+}
+
+fn plant_temporary(f: &Fixture, name: &str) -> PathBuf {
+    let path = f.store_dir().join(format!("{PIN_TMP_PREFIX}{name}"));
+    std::fs::write(&path, b"planted\n").unwrap();
+    path
+}
+
+/// A pass that reports a **failed** unlink as a removal is the reporting defect
+/// #789's review found: the operator's count then says files it never deleted are
+/// gone, and a temporary is reported as a `pin-*.toml` snapshot.
+#[test]
+fn a_leftover_sweep_separates_removals_from_failures_and_temporaries() {
+    let (f, _generation) = leftovers_fixture();
+    let snapshot = plant_snapshot(&f, 1);
+    let temporary = plant_temporary(&f, "abandoned");
+    // A directory with a snapshot's name: `unlinkat` without `AT_REMOVEDIR`
+    // refuses it, which is the one way a doomed name survives the pass.
+    let blocked = f.store_dir().join(format!(
+        "pin-{}-{:064x}.toml",
+        "0123456789abcdef0123456789abcdef", 2
+    ));
+    std::fs::create_dir(&blocked).unwrap();
+
+    let LeftoverSweep::Swept { swept, warnings } = f.store().sweep_leftovers().unwrap() else {
+        panic!("a store with a live header and no manifest is sweepable");
+    };
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(swept.snapshots, 1, "one snapshot file was removed");
+    assert_eq!(
+        swept.temporaries, 1,
+        "one temporary was removed, not a snapshot"
+    );
+    assert_eq!(swept.failed, 1, "the directory could not be unlinked");
+    assert_eq!(
+        swept.stop,
+        SweepStop::Failed,
+        "the pass cannot claim the end"
+    );
+    assert!(!swept.complete());
+    assert_eq!(swept.removed(), 2, "removals, not attempts");
+    assert!(!snapshot.exists(), "the snapshot is gone");
+    assert!(!temporary.exists(), "the temporary is gone");
+    assert!(blocked.is_dir(), "the failed name is still there");
+
+    // Once the obstruction is a file a later pass removes it and sees the end.
+    std::fs::remove_dir(&blocked).unwrap();
+    std::fs::write(&blocked, b"planted\n").unwrap();
+    let LeftoverSweep::Swept { swept, .. } = f.store().sweep_leftovers().unwrap() else {
+        panic!("the store is still sweepable");
+    };
+    assert_eq!(swept.snapshots, 1);
+    assert_eq!(swept.failed, 0);
+    assert!(swept.complete());
 }

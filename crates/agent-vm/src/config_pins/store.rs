@@ -1299,7 +1299,7 @@ impl PinStore {
             }
         }
         let sweep = dir.sweep(&next, &mut warnings);
-        if !sweep.complete {
+        if !sweep.complete() {
             warnings.push(format!(
                 "pin store cleanup for {} did not finish within the bounded pass; quiesce every agent-vm process for this project and remove the unused pin-*.toml files from that directory, keeping pins.json and pins.lock",
                 display(&dir.store_dir)
@@ -1390,7 +1390,7 @@ impl PinStore {
                 "the reset was recorded, but the source pin store lock could not be finalized ({error}); rerun any agent-vm command to finish recovery"
             ));
         }
-        let complete = dir.sweep_all(&mut warnings).complete;
+        let complete = dir.sweep_all(&mut warnings).complete();
         Ok(ResetOutcome {
             generation: next,
             warnings,
@@ -1578,6 +1578,7 @@ impl PinStore {
     /// A `pins.json` makes it a live approval authority rather than leftovers, and
     /// a header this build cannot read is not a state the removal protocol leaves:
     /// both are left untouched rather than repaired by a sweep.
+    ///
     pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(LeftoverSweep::NoStore);
@@ -1621,12 +1622,8 @@ impl PinStore {
             Ok(None) | Err(_) => return Ok(LeftoverSweep::Untouched),
         }
         let mut warnings = Vec::new();
-        let pass = dir.sweep_all(&mut warnings);
-        Ok(LeftoverSweep::Swept {
-            swept: pass.unlinked,
-            warnings,
-            complete: pass.complete,
-        })
+        let swept = dir.sweep_all(&mut warnings);
+        Ok(LeftoverSweep::Swept { swept, warnings })
     }
 }
 
@@ -1700,24 +1697,37 @@ fn finish_removal_locked(
     crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked)
         .map_err(|error| WriteError::TestGate(error.to_string()))?;
     let mut warnings = Vec::new();
-    if let Err(error) = write_lock_header(&lock.file, &LockHeader::Live(next)) {
-        warnings.push(format!(
-            "the source pin store was cleared, but its lock could not be finalized ({error}); rerun `agent-vm config rm` in this project to finish recovery"
-        ));
-    }
-    // The removal is complete here: `pins.json` is gone and the marker names the
-    // new generation, so no approval is reachable. What the sweep does is hygiene
-    // over bytes nothing names, which is why its bound may stop a pass short: the
-    // next `config rm` resumes it ([`PinStore::sweep_leftovers`]) rather than the
-    // operator being handed the leftovers as a manual step.
-    crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted)
-        .map_err(|error| WriteError::TestGate(error.to_string()))?;
-    let pass = dir.sweep_all(&mut warnings);
+    let finalized = match write_lock_header(&lock.file, &LockHeader::Live(next)) {
+        Ok(()) => true,
+        Err(error) => {
+            warnings.push(format!(
+                "the source pin store was cleared, but its lock could not be finalized ({error}), so it still reads as an interrupted removal; rerun `agent-vm config rm` in this project to finish recovery"
+            ));
+            false
+        }
+    };
+    // The revocation is complete here whether or not the header was finalized: no
+    // `pins.json` names an approval and nothing can commit across this state. What
+    // the sweep does is hygiene over bytes nothing names, so its bound may stop a
+    // pass short, and a seam that fails here (`#789` F5) leaves the cleanup undone
+    // rather than reporting a reset that already happened as a failure.
+    let swept = match crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted) {
+        Ok(()) => dir.sweep_all(&mut warnings),
+        Err(error) => {
+            warnings.push(format!(
+                "the removal finished, but the bounded cleanup pass did not run ({error}); rerun `agent-vm config rm` in this project to try another bounded pass"
+            ));
+            SweepPass {
+                stop: SweepStop::NotRun,
+                ..SweepPass::none()
+            }
+        }
+    };
     Ok(PinRemove::Removed {
         had_manifest,
-        swept: pass.unlinked,
+        swept,
+        finalized,
         warnings,
-        cleanup_complete: pass.complete,
     })
 }
 
@@ -1734,9 +1744,8 @@ pub(crate) enum LeftoverSweep {
     InUse,
     /// One bounded pass over the leftovers.
     Swept {
-        swept: usize,
+        swept: SweepPass,
         warnings: Vec<String>,
-        complete: bool,
     },
 }
 
@@ -1806,10 +1815,14 @@ pub(crate) enum PinRemove {
     /// snapshots were deleted.
     Removed {
         had_manifest: bool,
-        /// How many leftover names this invocation's bounded sweep removed.
-        swept: usize,
+        /// What the bounded cleanup pass did, as counts of what it removed and
+        /// of what it could not.
+        swept: SweepPass,
+        /// Whether this invocation finalized the marker. `false` means the store
+        /// still reads as an interrupted removal, and no caller may claim the
+        /// removal completed.
+        finalized: bool,
         warnings: Vec<String>,
-        cleanup_complete: bool,
     },
 }
 
@@ -2414,10 +2427,11 @@ impl VerifiedStoreDir {
             MAX_SWEEP_SCAN_ENTRIES,
             MAX_SWEEP_UNLINKS,
             |name| {
-                if name.starts_with(PIN_TMP_PREFIX) {
-                    return true;
+                if let Some(kind) = temporary(name) {
+                    return Some(kind);
                 }
-                is_snapshot_name(OsStr::new(name)) && !live.contains(&name.to_ascii_lowercase())
+                (is_snapshot_name(OsStr::new(name)) && !live.contains(&name.to_ascii_lowercase()))
+                    .then_some(Doomed::Snapshot)
             },
             warnings,
         )
@@ -2427,39 +2441,45 @@ impl VerifiedStoreDir {
         self.sweep_matching(
             MAX_RESET_SWEEP_ENTRIES,
             MAX_RESET_SWEEP_ENTRIES,
-            |name| name.starts_with(PIN_TMP_PREFIX) || is_snapshot_name(OsStr::new(name)),
+            |name| {
+                temporary(name)
+                    .or_else(|| is_snapshot_name(OsStr::new(name)).then_some(Doomed::Snapshot))
+            },
             warnings,
         )
     }
 
+    /// One bounded pass. The bound is charged per name **tried**, because that is
+    /// the work: a doomed name whose unlink fails is still work, and a pass that
+    /// counted only successes would not be bounded by a hostile directory.
+    /// `snapshots` and `temporaries` count successes only, so nothing here reports
+    /// an attempt as a removal, and `failed` keeps the two apart.
     fn sweep_matching(
         &self,
         scan_cap: usize,
         unlink_cap: usize,
-        doomed: impl Fn(&str) -> bool,
+        doomed: impl Fn(&str) -> Option<Doomed>,
         warnings: &mut Vec<String>,
     ) -> SweepPass {
+        let mut pass = SweepPass::none();
         let Ok(mut dir) = rustix::fs::Dir::read_from(&self.store_fd) else {
             warnings.push(format!(
                 "could not list {}: pin store cleanup did not run",
                 display(&self.store_dir)
             ));
-            return SweepPass {
-                unlinked: 0,
-                complete: false,
-            };
+            pass.stop = SweepStop::Failed;
+            return pass;
         };
         let mut scanned = 0_usize;
-        let mut unlinked = 0_usize;
-        let mut failed = 0_usize;
-        let mut complete = true;
+        let mut attempts = 0_usize;
         while let Some(entry) = dir.read() {
             if scanned >= scan_cap {
-                complete = false;
+                pass.stop_short(SweepStop::Bound);
                 break;
             }
             let Ok(entry) = entry else {
-                failed += 1;
+                pass.failed += 1;
+                pass.stop = SweepStop::Failed;
                 continue;
             };
             scanned += 1;
@@ -2470,31 +2490,99 @@ impl VerifiedStoreDir {
             let Ok(name) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            if name.contains('/') || !doomed(name) {
+            if name.contains('/') {
                 continue;
             }
-            if unlinked >= unlink_cap {
-                complete = false;
+            let Some(kind) = doomed(name) else {
+                continue;
+            };
+            if attempts >= unlink_cap {
+                pass.stop_short(SweepStop::Bound);
                 break;
             }
-            unlinked += 1;
-            if rustix::fs::unlinkat(&self.store_fd, entry.file_name(), AtFlags::empty()).is_err() {
-                failed += 1;
+            attempts += 1;
+            match rustix::fs::unlinkat(&self.store_fd, entry.file_name(), AtFlags::empty()) {
+                Ok(()) => match kind {
+                    Doomed::Snapshot => pass.snapshots += 1,
+                    Doomed::Temporary => pass.temporaries += 1,
+                },
+                Err(_) => {
+                    pass.failed += 1;
+                    pass.stop = SweepStop::Failed;
+                }
             }
         }
-        if failed > 0 {
-            complete = false;
-        }
-        SweepPass { unlinked, complete }
+        pass
     }
 }
 
-/// One bounded cleanup pass: how many names it removed, and whether it reached
-/// the end of the directory within its bounds.
+/// Which class of abandoned file a name is, when a pass may remove it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SweepPass {
-    unlinked: usize,
-    complete: bool,
+enum Doomed {
+    /// `pin-<store id>-<digest>.toml`: the bytes of an approval.
+    Snapshot,
+    /// An abandoned `.agent-vm-pin-tmp-*`, never an approval's bytes.
+    Temporary,
+}
+
+fn temporary(name: &str) -> Option<Doomed> {
+    name.starts_with(PIN_TMP_PREFIX)
+        .then_some(Doomed::Temporary)
+}
+
+/// Why a cleanup pass stopped, when it stopped short of the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SweepStop {
+    /// Every name was listed and every doomed one was unlinked.
+    End,
+    /// The pass reached its scan or unlink bound first.
+    Bound,
+    /// A name could not be listed or removed, so the pass cannot claim the end.
+    Failed,
+    /// The pass was not run at all; the warning that says so is the account.
+    NotRun,
+}
+
+/// What one bounded cleanup pass did.
+///
+/// Every count is a fact about this pass and none of them is an estimate:
+/// `snapshots` and `temporaries` are **successful** unlinks, `failed` is doomed
+/// names the pass could not remove, and `stop` says whether it saw the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SweepPass {
+    pub(crate) snapshots: usize,
+    pub(crate) temporaries: usize,
+    pub(crate) failed: usize,
+    pub(crate) stop: SweepStop,
+}
+
+impl SweepPass {
+    fn none() -> Self {
+        Self {
+            snapshots: 0,
+            temporaries: 0,
+            failed: 0,
+            stop: SweepStop::End,
+        }
+    }
+
+    /// Whether this pass is the whole cleanup: the directory was read to its end
+    /// and every doomed name it found is gone.
+    pub(crate) fn complete(&self) -> bool {
+        self.stop == SweepStop::End
+    }
+
+    /// How many names the pass actually removed.
+    pub(crate) fn removed(&self) -> usize {
+        self.snapshots + self.temporaries
+    }
+
+    /// Stop short without erasing a failure that is already the reason.
+    fn stop_short(&mut self, why: SweepStop) {
+        if self.stop == SweepStop::End {
+            self.stop = why;
+        }
+    }
 }
 
 fn dir_facts(facts: &crate::host_paths::OpenedDirFacts) -> DirFacts {
