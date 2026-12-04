@@ -102,6 +102,22 @@ impl SecretBytes {
         &self.storage[..self.used]
     }
 
+    /// Move the allocation out after clearing the logical tail.
+    ///
+    /// A reader may have removed a terminator by reducing `used`; that byte
+    /// must stay with this allocation until it is cleared, even when a caller
+    /// subsequently takes the accepted prefix into another wiping owner.
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        self.clear_unused();
+        self.storage.truncate(self.used);
+        std::mem::take(&mut self.storage)
+    }
+
+    fn clear_unused(&mut self) {
+        use zeroize::Zeroize as _;
+        self.storage[self.used..].zeroize();
+    }
+
     pub(crate) fn is_full(&self) -> bool {
         self.used == self.storage.len()
     }
@@ -267,6 +283,16 @@ mod tests {
         let wiped = owner.watch_wipe();
         drop(owner);
         assert_eq!(wiped.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn moving_storage_zeroes_a_removed_terminator_before_the_move() {
+        let mut owner = SecretBytes::try_with_limit(4).unwrap();
+        owner.append(b"ok\n").unwrap();
+        owner.truncate(2);
+        owner.clear_unused();
+        assert_eq!(owner.initialized_bytes(), b"ok\0\0");
+        assert_eq!(owner.into_vec(), b"ok");
     }
 
     #[test]

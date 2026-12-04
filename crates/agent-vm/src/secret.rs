@@ -54,13 +54,14 @@
 //! characters a name may contain, so a key typed in the name slot is *accepted*
 //! as a name (see `secret_store`'s `a_key_shaped_name_is_accepted_after_o1`).
 
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 
 use anyhow::{Context, Result, anyhow};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use vstd::prelude::*;
 
+use crate::secret_bytes::{SecretBytes, checked_read_limit};
 use crate::secret_store::{
     KeychainBackend, MAX_SECRET_VALUE_LEN, RemoveOutcome, SecretEntry, SecretStore, ServiceName,
     StorageStatus,
@@ -399,7 +400,7 @@ fn storage_text(status: &StorageStatus) -> String {
 /// accepted shape is defined.
 fn read_secret_value(stdin_is_tty: bool) -> Result<crate::secret_store::SecretValue> {
     if !stdin_is_tty {
-        return parse_piped_input(&read_bounded_stdin(std::io::stdin().lock())?);
+        return parse_piped_input(read_bounded_stdin(std::io::stdin().lock())?);
     }
     let stdin = std::io::stdin();
     let mut stderr = std::io::stderr();
@@ -922,39 +923,33 @@ impl HiddenLine {
 /// The pure decision for piped input: strip exactly one trailing `\n` or
 /// `\r\n`, and nothing else. `b"sk\r"` is rejected rather than stripped, because
 /// a bare `\r` is not a terminator any shell writes.
-fn parse_piped_input(raw: &[u8]) -> Result<crate::secret_store::SecretValue> {
-    let stripped = raw
+fn parse_piped_input(mut raw: SecretBytes) -> Result<crate::secret_store::SecretValue> {
+    let stripped_len = raw
+        .as_bytes()
         .strip_suffix(b"\r\n")
-        .or_else(|| raw.strip_suffix(b"\n"))
-        .unwrap_or(raw);
-    crate::secret_store::SecretValue::parse(stripped.to_vec())
+        .or_else(|| raw.as_bytes().strip_suffix(b"\n"))
+        .unwrap_or(raw.as_bytes())
+        .len();
+    raw.truncate(stripped_len);
+    crate::secret_store::SecretValue::parse_bytes(raw)
 }
 
 /// Read at most [`MAX_SECRET_VALUE_LEN`] bytes plus a terminator, and report an
 /// overflow rather than silently storing a truncated prefix: a value whose tail
 /// was cut off would be stored as a *different, wrong* credential.
-fn read_bounded_stdin(mut reader: impl std::io::Read) -> Result<Vec<u8>> {
-    let limit = MAX_SECRET_VALUE_LEN + 2;
-    let mut data = Vec::new();
-    {
-        let mut limited = (&mut reader).take(limit as u64);
-        limited
-            .read_to_end(&mut data)
-            .context("reading the secret value from stdin")?;
-    }
-    if data.len() == limit {
-        // Exactly at the limit is legitimate (a maximum-length value plus
-        // `\r\n`), so ask for one more byte to tell "at" from "past".
-        let mut extra = [0_u8; 1];
-        if reader
-            .read(&mut extra)
-            .context("reading the secret value from stdin")?
-            != 0
-        {
-            return Err(anyhow!(
-                "the value is longer than {MAX_SECRET_VALUE_LEN} bytes"
-            ));
-        }
+fn read_bounded_stdin(mut reader: impl std::io::Read) -> Result<SecretBytes> {
+    // The accepted raw form includes an optional CRLF. Reserve one additional
+    // byte so a full owner is the past-the-limit sentinel, not valid input.
+    let limit = checked_read_limit((MAX_SECRET_VALUE_LEN + 2) as u64)
+        .context("reading the secret value from stdin")?;
+    let mut data =
+        SecretBytes::try_with_limit(limit).context("reading the secret value from stdin")?;
+    data.read_from(&mut reader)
+        .context("reading the secret value from stdin")?;
+    if data.is_full() {
+        return Err(anyhow!(
+            "the value is longer than {MAX_SECRET_VALUE_LEN} bytes"
+        ));
     }
     Ok(data)
 }
@@ -1144,17 +1139,17 @@ mod tests {
     #[test]
     fn piped_input_strips_exactly_one_terminator() {
         for raw in [&b"sk"[..], b"sk\n", b"sk\r\n"] {
-            let parsed = parse_piped_input(raw).unwrap();
+            let parsed = parse_piped_input(SecretBytes::try_copy(raw).unwrap()).unwrap();
             assert_eq!(parsed.expose_for_test(), "sk");
         }
         for raw in [&b""[..], b"sk\n\n", b"sk\nmore\n", b"sk\r", b"sk\nmore"] {
             assert!(
-                parse_piped_input(raw).is_err(),
+                parse_piped_input(SecretBytes::try_copy(raw).unwrap()).is_err(),
                 "{raw:?} must not be accepted"
             );
         }
         // A trailing space is a *shape* rejection, not a terminator.
-        assert!(parse_piped_input(b"sk \n").is_err());
+        assert!(parse_piped_input(SecretBytes::try_copy(b"sk \n").unwrap()).is_err());
     }
 
     /// V4 — the bounded reader accepts the exact limit (with and without a
@@ -1175,8 +1170,13 @@ mod tests {
         inputs.push(crlf);
         for raw in inputs {
             let read = read_bounded_stdin(raw.as_slice()).unwrap();
-            assert_eq!(read, raw, "the exact limit must survive: {}", raw.len());
-            assert!(parse_piped_input(&read).is_ok());
+            assert_eq!(
+                read.as_bytes(),
+                raw,
+                "the exact limit must survive: {}",
+                raw.len()
+            );
+            assert!(parse_piped_input(read).is_ok());
         }
         // One or two bytes past the maximum are still *read* -- the extra
         // bytes may be a terminator -- and are then rejected by the shape rule
@@ -1184,7 +1184,7 @@ mod tests {
         for extra in 1..=2 {
             let raw = vec![b'a'; max + extra];
             let read = read_bounded_stdin(raw.as_slice()).unwrap();
-            let error = parse_piped_input(&read).expect_err("past the limit");
+            let error = parse_piped_input(read).expect_err("past the limit");
             assert!(
                 format!("{error:#}").contains("longer than 4096 bytes"),
                 "{error:#}"
@@ -1200,7 +1200,7 @@ mod tests {
             );
         }
 
-        /// Hands out one byte per `read`, so `read_to_end` must loop.
+        /// Hands out one byte per `read`, so the bounded reader must loop.
         struct Dribble {
             data: Vec<u8>,
             position: usize,
@@ -1220,7 +1220,7 @@ mod tests {
             position: 0,
         })
         .unwrap();
-        assert_eq!(dribbled, b"short-reads\n");
+        assert_eq!(dribbled.as_bytes(), b"short-reads\n");
 
         // A reader that produces bytes and *then* fails: the error must
         // propagate instead of the partial prefix being returned as a shorter
@@ -1248,6 +1248,23 @@ mod tests {
             format!("{error:#}").contains("injected read failure"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn piped_input_moves_the_wiping_allocation_into_the_secret_value() {
+        let raw = read_bounded_stdin(&b"CANARY-821\n"[..]).unwrap();
+        crate::secret_bytes::assert_wipes_on_drop(&raw);
+        let input_pointer = raw.as_bytes().as_ptr();
+        let value = parse_piped_input(raw).unwrap();
+        assert_eq!(value.expose_for_test().as_ptr(), input_pointer);
+    }
+
+    #[test]
+    fn rejected_piped_input_wipes_its_stdin_buffer() {
+        let mut raw = read_bounded_stdin(&b"CANARY-821\n\n"[..]).unwrap();
+        let wiped = raw.watch_wipe();
+        assert!(parse_piped_input(raw).is_err());
+        assert_eq!(wiped.try_recv(), Ok(true));
     }
 
     /// Finding 4 — the hidden reader's boundary behaviour, driven with
