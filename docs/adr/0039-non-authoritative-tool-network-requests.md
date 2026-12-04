@@ -14,12 +14,14 @@ the report is deleted.** Tracing it before deleting found exactly one producer,
 That predicate is the OR, over a launch's closure, of "this definition is a
 configuration file's own" (ADR-0079), so it is **false only for an all-built-in
 closure**. After [ADR-0083](0083-no-compiled-in-runtime-tools.md) the only
-built-in is the synthesized `shell` fallback — `config.rs`'s tests pin it as the
-only `ToolOrigin::BuiltIn` and its block as declaring no `network_requests` —
-and `carry_defaults` sets the same flag for that fallback as soon as
-`default_tools` names a declared tool, which is the authorized case and takes
-the other arm. So the unmet arm could only ever carry an **empty** set, and the
-console report always rendered zero lines. Deleted with
+built-in a launch can reach is the synthesized `shell` fallback: the runtime
+catalog registers that one definition, and its block declares no
+`network_requests`. (`default_tools()` still decodes all seven shipped templates
+as `ToolOrigin::BuiltIn` for the printer, and four of them carry requests, but no
+launch can launch them.) `carry_defaults` sets the same flag for that fallback as
+soon as `default_tools` names a declared tool, which is the authorized case and
+takes the other arm. So the unmet arm could only ever carry an **empty** set, and
+the console report always rendered zero lines. Deleted with
 it: the variant, `unmet()`, `RequestReport`, `RequestTier` and its `ToolOrigin`
 conversion, `Plan::request_report`, the launch's report block, and the tests that
 asserted its bytes. There is no successor, because a launch has no third state to
