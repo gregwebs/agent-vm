@@ -2123,9 +2123,9 @@ CONCURRENT_NOTICE_PATTERNS=(
   '^==> Stopping sandbox$'
 )
 
-# A notice is the launcher's own diagnostic: printable ASCII plus the three
-# punctuation characters its vocabulary uses (`…`, `—`, `→`). Any other byte on
-# a notice line — the guest's 0xE9/0xF1, a control byte, DEL — is contamination.
+# A notice is the launcher's own diagnostic: printable ASCII plus the one
+# punctuation character its vocabulary uses (`→`). Any other byte on a notice
+# line — the guest's 0xE9/0xF1, a control byte, DEL — is contamination.
 # This check is deliberately independent of the vocabulary: in C locale `.`
 # matches any byte, so `^==> GitHub repo scope: .+$` accepts
 # `owner/<0xF1>repo`. The vocabulary alone can therefore never carry the
@@ -2133,8 +2133,6 @@ CONCURRENT_NOTICE_PATTERNS=(
 notice_bytes_clean() {
   local line="$1"
   local LC_ALL=C
-  line="${line//$'\342\200\246'/}" # …
-  line="${line//$'\342\200\224'/}" # —
   line="${line//$'\342\206\222'/}" # →
   case "$line" in
   *[$'\001'-$'\037']* | *[$'\177'-$'\377']*) return 1 ;;
@@ -2184,9 +2182,9 @@ assert_expected_notices() {
 }
 
 # Bytes above 0x7F on this capture that the notice oracle already vetted: the
-# launcher's own `…`/`—`/`→` on lines that are accepted notices. `notice_bytes_clean`
-# removes those three sequences and then rejects every remaining byte above
-# 0x7F, so *all* high bytes on an accepted notice line are that punctuation. The
+# launcher's own `→` on lines that are accepted notices. `notice_bytes_clean`
+# removes that one sequence and then rejects every remaining byte above 0x7F, so
+# *all* high bytes on an accepted notice line are that punctuation. The
 # allowance is line-scoped: a high byte on any other line (guest output, a
 # rejected notice, a stray sequence) is never subtracted here.
 notice_punctuation_bytes() { # file
@@ -2209,9 +2207,9 @@ assert_concurrent_stderr() {
   count="$(count_byte "$stderr" '\351')" || return 1
   assert_eq "$desc: no stdout byte on stderr" "0" "$count" || return 1
   # Only 0xF1 may be non-ASCII: remove it, then nothing above 0x7F may remain —
-  # except the launcher's own notice punctuation (`…`, `—`, `→`) on lines the
-  # notice oracle below accepts. Without that allowance this rule rejected a
-  # valid punctuation notice before the notice check ran, so
+  # except the launcher's own notice punctuation (`→`) on lines the notice oracle
+  # below accepts. Without that allowance this rule rejected a valid punctuation
+  # notice before the notice check ran, so
   # the punctuation allowance lived only inside `notice_bytes_clean` while the
   # whole-stream rule refused the same bytes (#399 review 3, observation 3).
   # `notice_punctuation_bytes` is line-scoped: punctuation on any line that is
@@ -3859,18 +3857,13 @@ check_harness_negative() {
   # used to reject these very sequences before reaching the notice rule (#399
   # review 3, observation 3).
   ctl_before="$result"
-  if ! notice_bytes_clean "==>   $(printf '\342\200\246') and 3 more not shown"; then
-    echo "    FAIL: the notice byte rule rejected the launcher's own ellipsis notice"
-    result=$((result + 1))
-  fi
   if ! notice_bytes_clean "==> Egress policy: --allow-host enabled (host.microsandbox.internal $(printf '\342\206\222') host 127.0.0.1 reachable)"; then
     echo "    FAIL: the notice byte rule rejected the launcher's own arrow notice"
     result=$((result + 1))
   fi
-  # A full stderr stream: exactly `oracle_bytes` guest bytes plus the two
-  # punctuation notices the launcher really emits. It must pass end to end.
+  # A full stderr stream: exactly `oracle_bytes` guest bytes plus the one
+  # punctuation notice the launcher really emits. It must pass end to end.
   {
-    printf '==>   %s and 3 more not shown\n' "$(printf '\342\200\246')" >&2
     printf '==> Egress policy: --allow-host enabled (host.microsandbox.internal %s host 127.0.0.1 reachable)\n' "$(printf '\342\206\222')" >&2
     head -c "$oracle_bytes" /dev/zero | LC_ALL=C tr '\0' '\361' >&2
   } 2>"$WORK/probe-punct.err" >/dev/null || result=$((result + 1))
@@ -3883,7 +3876,7 @@ check_harness_negative() {
   # ...and the allowance is notice-scoped: the same arrow on a line that is not
   # an accepted notice is still a stray byte.
   {
-    printf 'guest %s output\n' "$(printf '\342\200\224')" >&2
+    printf 'guest %s output\n' "$(printf '\342\206\222')" >&2
     head -c "$oracle_bytes" /dev/zero | LC_ALL=C tr '\0' '\361' >&2
   } 2>"$WORK/probe-punct-stray.err" >/dev/null || result=$((result + 1))
   if assert_concurrent_stderr "probe-punct-stray" "$WORK/probe-punct-stray.err" \
