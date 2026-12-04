@@ -68,10 +68,10 @@ daily-cloudcode-pa.googleapis.com     daily-cloudcode-pa.sandbox.googleapis.com
 
 ## Reports a launch no longer prints
 
-Since 0.8.8 no launch prints a **tool** network-request report. A declared tool's
+No launch prints a **tool** network-request report. A declared tool's
 requests are granted, so there is nothing unmet to report; and with no
 declaration there is no tool whose requests could be reported (ADR-0083). The
-report renderer and its `built-in defaults` tier string are retired by
+report renderer and its `built-in defaults` tier string were deleted in
 [#783](https://github.com/gregwebs/agent-vm/issues/783). To see a declared tool's
 list, run `agent-vm doctor`.
 
@@ -340,11 +340,11 @@ print the report they used to compare: a declaration is authority (ADR-0079) and
 nothing shipped is declared. NR1 runs `pi` with no config and requires exit 2
 plus both printed commands; NR2 writes the candidate's own `tools print` to a
 private `$HOME` and requires a `pi --version` launch; NR3 keeps the no-config
-shell marker under default deny. All three fail on any `==> Tool network
-requests` line. They prove the refusal, the declaration and continued execution —
-not inference, login or packet enforcement. They must pass
-with paired LC1/HC1/I1 positives and D1/L1 denials, cleanup receipts and no default
-image adoption against the exact candidate/native assets. Missing prerequisites
+shell marker under default deny. They prove the refusal, the declaration and
+continued execution — not inference, login or packet enforcement. They must pass
+with paired LC1/HC1/I1 positives and D1/L1 denials, cleanup receipts and no
+default image adoption against the exact candidate/native assets. Missing
+prerequisites
 are **NOT RUN and block merge/release acceptance**, not host-only substitute
 passes. See [the native harness procedure](../CONTRIBUTING.md#default-deny-egress-harness).
 
@@ -356,5 +356,5 @@ compiled-in requests reported unmet, or all covered under
 evidence for requests no launch could grant, and it cannot be reproduced now —
 there is no compiled-in request left to report ([ADR-0039](adr/0039-non-authoritative-tool-network-requests.md)).
 Those recorded outputs stay as dated #328 evidence;
-[#783](https://github.com/gregwebs/agent-vm/issues/783) retires the renderer
+[#783](https://github.com/gregwebs/agent-vm/issues/783) deleted the renderer
 that produced them. Do not cite them as a live gate.

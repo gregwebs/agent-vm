@@ -17,7 +17,7 @@ what `default_tools` names),
 [ADR-0035](0035-consume-user-owned-boot-images.md) (its `setup` scope: no
 shipped defaults to verify, and a broken config verifies nothing and fails),
 [ADR-0039](0039-non-authoritative-tool-network-requests.md) (no launch can reach
-the unmet-request report),
+the unmet-request report; 0.8.20 deleted it),
 [ADR-0044](0044-pi-reaches-host-codex-through-an-image-owned-provider.md)
 (the claim that `pi` inherits no `CODEX_HOME`),
 [ADR-0075](0075-explicit-tool-authorization.md) Decision 3 (`uses_defaults` no
@@ -28,10 +28,10 @@ defaults apply to nothing) and
 and its *Accepted limits*.
 
 Retires nothing here: [ADR-0039](0039-non-authoritative-tool-network-requests.md)'s
-report renderer and `RequestTier::BuiltIn` become unreachable, and
-[#783](https://github.com/gregwebs/agent-vm/issues/783) (blocked by #750) removes
-the code and its ADR rows. Keeping that removal out of this change keeps this
-change's diff and mutation ledger honest.
+report renderer and `RequestTier::BuiltIn` became unreachable, and
+[#783](https://github.com/gregwebs/agent-vm/issues/783) (blocked by #750) deleted
+the code and its ADR rows in 0.8.20. Keeping that removal out of this change
+kept this change's diff and mutation ledger honest.
 
 ## Context
 
@@ -146,9 +146,9 @@ time.
   itself was removed with the catalog it selected. The `BuiltIn` rank arms are
   dead weight, not dead code, to the compiler. Their cleanup is separate from
   the unmet-report retirement
-  ([#783](https://github.com/gregwebs/agent-vm/issues/783), which removes the
-  report renderer and its `RequestTier::BuiltIn` producer), so this change does
-  not churn the mutation rows that pin them.
+  ([#783](https://github.com/gregwebs/agent-vm/issues/783), which removed the
+  report renderer and its `RequestTier::BuiltIn` producer in 0.8.20), so this
+  change did not churn the mutation rows that pin them.
 
 ## Alternatives rejected
 

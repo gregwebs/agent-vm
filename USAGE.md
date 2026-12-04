@@ -6169,14 +6169,15 @@ its own. Empty metadata does not mean offline, and a custom catalog inherits non
 of it: a tool's `network_requests` fold over its own `tools` closure, and a
 `default_tools` grant folds the same way.
 
-**Since 0.8.8 no launch prints a tool network-request report.** A declared tool's
-requests are authority: the launch grants each name as an exact hostname
-allowance (see [Tool authorization](#tool-authorization-the-declaration-is-the-verb)),
-so nothing is unmet, and with no declaration there is no tool whose requests
-could be reported (ADR-0083). The report renderer and its `built-in defaults`
-label retire in [#783](https://github.com/gregwebs/agent-vm/issues/783);
-`agent-vm doctor` is where a resolved tool's list is visible, as
-`network_requests=…` with `(own N)` when its closure adds more than it declares.
+**No launch prints a tool network-request report.** A declared tool's requests
+are authority: the launch grants each name as an exact hostname allowance (see
+[Tool authorization](#tool-authorization-the-declaration-is-the-verb)), so
+nothing is unmet, and with no declaration there is no tool whose requests could
+be reported (ADR-0083). ADR-0039's renderer and its `built-in defaults` label
+were deleted in 0.8.20
+([#783](https://github.com/gregwebs/agent-vm/issues/783)); `agent-vm doctor` is
+where a resolved tool's list is visible, as `network_requests=…` with `(own N)`
+when its closure adds more than it declares.
 
 Under the starter, `agent-vm shell` therefore takes 12 exact TCP/443
 destinations, Pi's 11 folded through `tools` plus `models.opencode.ai`; see
