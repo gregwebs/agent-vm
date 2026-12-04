@@ -1823,18 +1823,23 @@ pub(crate) struct PinMark {
 /// other writer survives leaving one behind, because a returned error unwinds its
 /// own stage. A missing or unreadable lock, or one this build cannot parse, is not
 /// a marker: only the state `config rm` writes refuses a publication.
-pub(crate) fn removal_pending(store_fd: impl std::os::fd::AsFd) -> bool {
-    let Ok(fd) = rustix::fs::openat(
-        store_fd.as_fd(),
+pub(crate) fn removal_pending(store_fd: &OwnedFd) -> bool {
+    // The verified, non-blocking open a lock read uses (#789 review): a
+    // `pins.lock` that is a FIFO or a device must answer "not a marker" instead of
+    // blocking the caller, and `O_NONBLOCK` plus the regular-file check is what
+    // makes that true. This runs in `image set-default`'s preflight before any
+    // acquisition and in `save` under `config.lock`, so a hang here would hang a
+    // command that writes nothing.
+    let Ok(Some(lock)) = open_verified_lock_if_present_at(
+        store_fd,
         OsStr::new(LOCK_FILE),
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
+        crate::host_paths::current_euid(),
+        Path::new(LOCK_FILE),
     ) else {
         return false;
     };
-    let file = std::fs::File::from(fd);
     matches!(
-        read_header_bytes(&file),
+        read_header_bytes(&lock.file),
         Ok(Some(LockHeader::Rotating { .. }))
     )
 }

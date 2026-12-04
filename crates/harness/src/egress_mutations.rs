@@ -4711,12 +4711,12 @@ fn ledger() -> Vec<Row> {
             // operator a manual step the next `config rm` performs.
             name: r#"pin-removal-sweep-bound-exits-one"#,
             path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
-            old: r#"            }
+            old: r#"            write_sweep_report(&mut err, &dir, &swept)?;
             Ok(0)
         }
         PinOutcome::Failed { dir, reason } => {"#,
-            new: r#"            }
-            if cleanup_complete { Ok(0) } else { Ok(1) }
+            new: r#"            write_sweep_report(&mut err, &dir, &swept)?;
+            if swept.complete() { Ok(0) } else { Ok(1) }
         }
         PinOutcome::Failed { dir, reason } => {"#,
             run: Run::AgentTest(
@@ -5298,12 +5298,14 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // #789 F4: a pending removal is read before the image is acquired. A
-            // mutant that reads it and does not refuse leaves the marker's refusal to
-            // the under-lock check, which acquisition's registry failure reaches
-            // first: the operator is told a ref could not be pulled, not that every
+            // #789 F4: a pending removal is read before the image is acquired, and the
+            // read is what refuses. This mutant still reads it and drops the refusal,
+            // so the marker's verdict is left to the under-lock check, which
+            // acquisition's registry failure reaches first: the suite's loopback
+            // registry sees a request for a reference nothing can resolve, and the
+            // operator is told a ref could not be pulled rather than that every
             // approval in the store is unreadable.
-            name: r#"set-default-marker-read-after-acquire"#,
+            name: r#"set-default-pending-marker-check-ignored"#,
             path: r#"crates/agent-vm/src/boot_image/upgrade.rs"#,
             old: r#"    if store.removal_pending()? {
         bail!(
@@ -6396,10 +6398,9 @@ fn ledger() -> Vec<Row> {
             // under a `0777` directory: every identity below it still agrees.
             name: r#"edit-hand-off-skips-the-admission-rule"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    fn admission(&self) -> Option<String> {
-        parent_refusal(&self.path)
+            old: r#"        parent_refusal(&self.path)
     }"#,
-            new: r#"    fn admission(&self) -> Option<String> {
+            new: r#"        let _ = parent_refusal(&self.path);
         None
     }"#,
             run: Run::AgentTest(
