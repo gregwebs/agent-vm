@@ -74,9 +74,9 @@ shellcheck` on Debian/Ubuntu); the full gate also needs the recursive submodule,
 a working Cargo toolchain, and `jq`/`shasum` for the contract suites.
 
 `--guard-only` is not the gate. It runs the guard rails alone — no
-provenance, no contracts, and **no mutation-anchor check**
-(`harness egress-mutations --check-anchors`) — so it is green on trees where
-CI's `contracts` job is red. It exists as a test seam for the guards' own
+provenance, no contracts, and **neither mutation check** (`harness
+egress-mutations --check-anchors`, `--check-compiles`) — so it is green on trees
+where CI's `contracts` job is red. It exists as a test seam for the guards' own
 tests; use it only when the submodule is absent and you know the rest of the
 gate is not what you are checking. Anything destined for `main` runs the whole
 script.
@@ -536,7 +536,7 @@ assertion rather than a compile error, an unmatched test filter, or a timeout.
 
 A row mutates one source file and runs one control. There are four kinds: a
 `cargo test` unit or integration target of the mutated `agent-vm` crate, the
-Verus gate for the 46 `-proof` rows, a prebuilt `harness` control that reads the
+Verus gate for the 54 `-proof` rows, a prebuilt `harness` control that reads the
 mutated file from the copy at run time (`egress-probe`, `egress-supervisor`),
 and — for the egress code that now lives in `crates/harness` — the copy's own
 rebuilt `harness` binary running one named `--self-test --only` control. That
@@ -560,14 +560,71 @@ Concurrent runs are refused rather than interleaved, and every wait is bounded
 The copy is the working tree, not just the commit: tracked files plus the
 unignored ones a port has written but not yet staged, with `vendor/` symlinked.
 
-CI runs only `--check-anchors`, which resolves find text: it proves each
-pre-mutation anchor is present the expected number of times and **never** that a
-replacement compiles. A row whose injection names an API that has since been
-renamed therefore passes CI and controls nothing, reporting "the mutant was
-never compiled" only when someone runs it (#581). Compiling every replacement
-is prohibitive — one `cargo test` per row — so the guard is operational: after
-renaming or moving an API an injection calls, run that row with
-`--only <row> --evidence <fresh dir>` and require a `PASS` line.
+CI checks the ledger in two ways. `--check-anchors` resolves find text: it
+proves each pre-mutation anchor is present the expected number of times, and
+**never** that a replacement compiles, so a row whose injection names an API
+that has since been renamed passes it and controls nothing (#581, #826).
+Compiling every replacement on every commit is prohibitive — one build per row —
+so `--check-compiles` build-checks a **sample in each contracts run** and the
+whole ledger on a schedule. "Sample" is exact: the rows are ranked by a hash of
+the seed and the commit's SHA is the seed, so a different commit checks a
+different subset, but it is a ranking and not a rotation — no row is guaranteed a
+turn, and an unsampled regression can land and only surface on a later scheduled
+run of a revision that still contains it. Before merging an API refactor, run
+`--check-compiles --only <affected-row>` and the affected control yourself. The
+sample size is `EGRESS_MUTATIONS_COMPILE_SAMPLE` (4 by default).
+
+`.github/workflows/mutation-ledger.yml` is the other half: every row, **scheduled
+nightly on the default branch** (03:17 UTC) and on `workflow_dispatch`, in four
+`--shard` jobs, so an API refactor is checkable without waiting for the cron:
+
+```bash
+gh workflow run mutation-ledger.yml --ref <branch>
+```
+
+Reproduce one row locally, or one shard of the scheduled run:
+
+```bash
+"${HARNESS_BIN_DIR:-target/debug}/harness" egress-mutations \
+  --check-compiles --only <row>
+"${HARNESS_BIN_DIR:-target/debug}/harness" egress-mutations \
+  --check-compiles --shard 0/4
+```
+
+Each check applies the replacement to a disposable copy, `cargo clean -p`s the
+package, and requires cargo to report building the mutated target, so neither a
+stale artifact nor a replacement that never compiles can read as healthy. What
+the total names, and what it does not:
+
+- **compiled** — `cargo test --no-run` of the `agent-vm` bin or test target the
+  row runs, or `cargo build` of the harness crate whose source it mutates. This
+  catches syntax, name, type and link errors.
+- **compiled rust-only** — a `Run::Proof` row's Rust half. Plain Rust erases
+  `verus!` proof and spec code, so a verifier-side error survives it; the Verus
+  gate is what verifies those 54 rows. They are counted separately so the total
+  cannot be read as "the ledger verifies".
+- **shell-parsed** — `bash -n` of a shell fixture. A syntax parse, not a compile.
+
+None of it proves a row's test filter still matches, that the mutant still fails
+the assertion it names, or that it still changes the behaviour its name claims.
+The matrix above answers that, and remains a manual native run.
+
+`old == new` is rejected by `--check-anchors`, which is the decidable form of the
+issue's "replacement still differs from its find text": formatting a snippet
+would mean guessing its module context. `cargo test --no-run` links rather than
+`cargo check`ing: `cargo check --test <target>`/`--tests` *do* include test code,
+so that is a real option, but the linked build is the artifact the matrix builds
+and it catches link errors. Measured here after `cargo clean -p agent-vm`:
+`check --test pty_driver` 33 s, `test --no-run --test pty_driver` 118 s. A
+hosted-CI benchmark could justify switching at ~1/3 the price.
+
+Cost of the per-run sample, measured on a loaded 8-core host with six rows:
+**275 s warm**, **825 s with an empty `target/egress-mutations`** (the warm-ups
+dominate a cold run; the job's cargo cache is what stops them recurring). Hosted
+numbers are unmeasured: watch the `contracts` leg's wall clock, and lower
+`EGRESS_MUTATIONS_COMPILE_SAMPLE` or move the step to its own job if it becomes
+the critical path. Both this step and the nightly upload the failing rows' logs
+as workflow artifacts.
 
 On a dedicated native macOS Apple Silicon host, build the debug bundle and
 supply authenticated, verified native v0.1.3 release assets:
@@ -1230,6 +1287,11 @@ aggregates them and is the
 one check to require on a branch; it fails if any leg did. The release build
 is `main`-only because nothing in CI consumes `target/release/agent-vm`;
 `cargo check --release --tests` still runs on every commit.
+
+`mutation-ledger.yml` is the only other workflow that gates this code: it checks
+that every mutation row still compiles, nightly on `main` and on
+`gh workflow run mutation-ledger.yml --ref <branch>`. It is not part of
+`build-and-test`, so a red one has to be watched for.
 
 `macos` is deliberately **one** job: hosted macOS runner capacity is what this
 workflow cannot obtain ([#593](https://github.com/gregwebs/agent-vm/issues/593),

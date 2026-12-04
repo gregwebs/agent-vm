@@ -1575,7 +1575,74 @@ fn the_binary_checks_the_mutation_anchors() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("the anchor report is UTF-8"),
-        "PASS: 430 mutation anchors (find text only; a real run compiles each replacement)\n"
+        "PASS: 430 mutation anchors (find text only; --check-compiles proves a replacement still \
+         builds)\n"
+    );
+}
+
+/// The compile check's refusals: each is decided before any build, so a gate
+/// misconfigured by a typo fails at once instead of after a warm-up (#826).
+#[test]
+fn the_binary_refuses_compile_check_misuse() {
+    let unseeded = harness([
+        "egress-mutations".to_owned(),
+        "--check-compiles".to_owned(),
+        "--sample".to_owned(),
+        "2".to_owned(),
+    ]);
+    assert_eq!(unseeded.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unseeded.stderr).contains("--sample needs --sample-seed"),
+        "{}",
+        String::from_utf8_lossy(&unseeded.stderr)
+    );
+    let empty_sample = harness([
+        "egress-mutations".to_owned(),
+        "--check-compiles".to_owned(),
+        "--sample".to_owned(),
+        "0".to_owned(),
+        "--sample-seed".to_owned(),
+        "seed".to_owned(),
+    ]);
+    assert_eq!(empty_sample.status.code(), Some(2));
+    for shard in ["0/0", "1/1", "2/1", "one/two", "0"] {
+        let bad = harness([
+            "egress-mutations".to_owned(),
+            "--check-compiles".to_owned(),
+            "--shard".to_owned(),
+            shard.to_owned(),
+        ]);
+        assert_eq!(bad.status.code(), Some(2), "--shard {shard} was accepted");
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("is not I/N"),
+            "{}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+    let unmatched = harness([
+        "egress-mutations".to_owned(),
+        "--check-compiles".to_owned(),
+        "--only".to_owned(),
+        "no such mutation".to_owned(),
+    ]);
+    assert_eq!(unmatched.status.code(), Some(2));
+    // Both report modes exit 0, so combining them must refuse rather than let one
+    // of them look as if it ran.
+    let mixed = harness([
+        "egress-mutations".to_owned(),
+        "--check-anchors".to_owned(),
+        "--check-compiles".to_owned(),
+    ]);
+    assert_eq!(mixed.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&mixed.stderr).contains("are separate runs"),
+        "{}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&unmatched.stderr).contains("matched no mutation"),
+        "{}",
+        String::from_utf8_lossy(&unmatched.stderr)
     );
 }
 

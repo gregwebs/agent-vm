@@ -93,15 +93,54 @@ fn quote_path(path: &Path) -> String {
     quote(&path.to_string_lossy())
 }
 
+/// The outer guard above every probe case: the library's own case deadline is 5 s
+/// (3 s for DNS) or [`WIRE_CASE_DEADLINE`] where a row asked for that. A case that
+/// hits this bound fails as a timeout -- its own reason -- not as the framing
+/// mismatch the row is about.
+const PROBE_BOUND: Duration = Duration::from_secs(90);
+
+/// `EGRESS_PROBE_CASE_DEADLINE` for the rows that assert *bytes* (the HTTP and DNS
+/// wire rows).
+///
+/// It is deliberately **above** [`PROBE_BOUND`]: the fixture's own clock must never
+/// decide one of these rows. Only the harness's bound can, and its provenance is
+/// the kill this process performed and the time this process measured -- nothing a
+/// fixture (or a mutation row that edits it) can print can move that verdict. The
+/// shipped default (5 s, 3 s for DNS) is what the rows that *measure* the deadline
+/// use; they pass nothing and `probe()` scrubs any inherited value.
+const WIRE_CASE_DEADLINE: &str = "600";
+
 /// Run one probe expression with the library sourced, exactly as the two Python
 /// suites did: `EGRESS_PROBE_LIB=1 . egress-probe.sh`, then `setup`, then the
 /// expression.
 pub fn probe(expression: &str, setup: &str, env: &[(&str, &str)]) -> Result<Output, String> {
+    probe_within(expression, setup, env, PROBE_BOUND)
+}
+
+/// [`probe`] under a caller's bound. The bound is the harness's own: when it fires
+/// the harness killed the child and measured the elapsed time, so the "out of
+/// time" verdict cannot be produced by the fixture under test. That separation is
+/// the control `a_stalled_case_is_a_bound_from_the_harness_kill` exercises with a
+/// short bound.
+fn probe_within(
+    expression: &str,
+    setup: &str,
+    env: &[(&str, &str)],
+    bound: Duration,
+) -> Result<Output, String> {
     let script = format!(
         "EGRESS_PROBE_LIB=1 . {}\n{setup}\n{expression}\n",
         quote_path(&probe_path())
     );
-    run_bounded(&script, env, Duration::from_secs(8))
+    let output = run_bounded(&script, env, bound)?;
+    if output.timed_out {
+        // A killed case has no framing to judge: the row would otherwise read the
+        // kill (status 137) as the wrong wire.
+        return Err(format!(
+            "the probe did not finish inside its {bound:?} bound: {expression}"
+        ));
+    }
+    Ok(output)
 }
 
 pub struct Output {
@@ -109,6 +148,9 @@ pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub elapsed: Duration,
+    /// The bound fired and the process group was stopped, so `status` is the
+    /// kill's and the streams are what had been written by then.
+    pub timed_out: bool,
 }
 
 impl Output {
@@ -135,7 +177,14 @@ pub fn run_bounded(script: &str, env: &[(&str, &str)], bound: Duration) -> Resul
     let bash_env = bash.display().to_string();
     env.push(("EGRESS_PROBE_BASH", bash_env.as_str()));
     let mut command = Command::new(bash);
-    command.arg("-c").arg(script).envs(env.iter().copied());
+    command
+        .arg("-c")
+        .arg(script)
+        // A case deadline inherited from this process would silently replace the
+        // shipped default a row means to measure, so the caller's `env` is the
+        // only source. Applied before `envs`, which reinstates a caller's value.
+        .env_remove("EGRESS_PROBE_CASE_DEADLINE")
+        .envs(env.iter().copied());
     run_command_bounded(command, bound)
 }
 
@@ -206,10 +255,12 @@ pub(crate) fn run_command_bounded(mut command: Command, bound: Duration) -> Resu
     let stderr = child.stderr.take().expect("a piped stderr");
     let out = drain(stdout);
     let err = drain(stderr);
+    let mut timed_out = false;
     let status = loop {
         match child.try_wait().map_err(|error| error.to_string())? {
             Some(status) => break status,
             None if started.elapsed() > bound => {
+                timed_out = true;
                 stop_group(&mut child);
                 break child.wait().map_err(|error| error.to_string())?;
             }
@@ -221,6 +272,7 @@ pub(crate) fn run_command_bounded(mut command: Command, bound: Duration) -> Resu
         stdout: out.join_bounded(JOIN_BOUND).unwrap_or_default(),
         stderr: err.join_bounded(JOIN_BOUND).unwrap_or_default(),
         elapsed: started.elapsed(),
+        timed_out,
     })
 }
 
@@ -529,6 +581,9 @@ fn frame(message: &[u8]) -> Vec<u8> {
 
 // --- The wire controls ------------------------------------------------------
 
+/// A truncated or over-long body must not read as `HTTP_OK`. `probe()` has already
+/// turned a case the harness had to kill into a bound, so the status compared here
+/// is a refusal of the bytes.
 pub fn http_fragmentation_exact_body_and_single_connection() -> Result<(), String> {
     for (body, status) in [
         (b"receipt wire".to_vec(), 0),
@@ -551,7 +606,11 @@ pub fn http_fragmentation_exact_body_and_single_connection() -> Result<(), Strin
             trickle(conn, &response);
         })?;
         let port = peer.port;
-        let result = probe(&format!("http_get 127.0.0.1 {port} wire"), "", &[])?;
+        let result = probe(
+            &format!("http_get 127.0.0.1 {port} wire"),
+            "",
+            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+        )?;
         let log = peer.finish()?;
         let detail = format!("body {body:?}: {}", result.text());
         let expected = if status == 0 {
@@ -580,7 +639,11 @@ pub fn http_public_keep_open_and_invalid_lines() -> Result<(), String> {
             wait_for(stop, Duration::from_secs(6));
         })?;
         let port = peer.port;
-        let result = probe(&format!("http_public 127.0.0.1 {port}"), "", &[])?;
+        let result = probe(
+            &format!("http_public 127.0.0.1 {port}"),
+            "",
+            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+        )?;
         let log = peer.finish()?;
         let detail = format!("line {line:?}: {}", result.text());
         assert_eq!(result.status, status, "{detail}");
@@ -833,7 +896,10 @@ pub fn dns_query_encoding_and_udp_short_datagram() -> Result<(), String> {
         let result = probe(
             "dns_status 127.0.0.1 example.com udp",
             "",
-            &[("EGRESS_PROBE_DNS_PORT", &port)],
+            &[
+                ("EGRESS_PROBE_DNS_PORT", &port),
+                ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
+            ],
         )?;
         let log = peer.finish()?;
         let detail = format!("short {short}: {}", result.text());
@@ -1863,6 +1929,68 @@ mod tests {
     }
 
     // Every control is its own named check, as the Python suite's methods were.
+    /// The classification #813's symptom needed, and its provenance: a case the
+    /// harness had to kill is a *bound*, decided by the kill this process
+    /// performed -- not by anything the fixture printed.
+    #[test]
+    fn a_stalled_case_is_a_bound_from_the_harness_kill() {
+        let peer = TcpPeer::start(|conn, stop, _log| {
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            wait_for(stop, Duration::from_secs(5));
+        })
+        .expect("the withheld-response peer");
+        let port = peer.port;
+        let expression = format!("http_get 127.0.0.1 {port} wire");
+        let bound = Duration::from_millis(300);
+        let error = match probe_within(&expression, "", &[], bound) {
+            Ok(_) => panic!("a case the harness killed is not a verdict"),
+            Err(error) => error,
+        };
+        let _ = peer.finish();
+        assert!(
+            error.contains("did not finish inside its 300ms bound"),
+            "{error}"
+        );
+    }
+
+    /// The forging control: the fixture under test can print anything on stderr, so
+    /// the deadline classification must not read it. A case that prints the old
+    /// marker and then completes is still a normal, judged case.
+    #[test]
+    fn a_marker_printed_by_the_fixture_classifies_nothing() {
+        let peer = TcpPeer::start(|conn, _stop, _log| {
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request);
+            trickle(
+                conn,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nreceipt wire",
+            );
+        })
+        .expect("the answering peer");
+        let port = peer.port;
+        // The setup runs after the library is sourced and before the case, which is
+        // exactly where a mutated fixture would print from.
+        let setup = "printf 'PROBE_DEADLINE 1\\n' >&2";
+        // The trickle is the point, so the fixture's own clock must not end it: a
+        // loaded host would expire the shipped 5 s deadline mid-frame and grade a
+        // stall as `HTTP_FAIL wire`, which is the fault this test is about.
+        let result = probe_within(
+            &format!("http_get 127.0.0.1 {port} wire"),
+            setup,
+            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+            // Generous only so a starved host cannot turn the trickle into the
+            // bound: the fixture's clock is out of the picture above, and the
+            // assertion below says the harness did not kill this case.
+            Duration::from_secs(30),
+        )
+        .expect("a completed case is a verdict, whatever the fixture printed");
+        let _ = peer.finish();
+        assert_eq!(result.status, 0, "{}", result.text());
+        assert_eq!(result.stdout.trim(), "HTTP_OK wire", "{}", result.text());
+        assert!(!result.timed_out, "the harness did not kill this case");
+    }
+
     #[test]
     fn the_http_wire_is_framed_exactly() {
         let _serial = wall_clock();
