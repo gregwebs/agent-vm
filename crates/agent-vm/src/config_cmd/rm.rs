@@ -7,8 +7,9 @@
 //!    `config.lock` is held: from here every approval in the store is unreadable
 //!    and no commit can extend one;
 //! 2. `config.toml` is compare-and-unlinked under `config.lock`;
-//! 3. `pins.json` and every stored snapshot are deleted under `pins.lock`, again
-//!    with `config.lock` still held, and the marker is finalized.
+//! 3. `pins.json` is deleted under `pins.lock`, again with `config.lock` still
+//!    held, the marker is finalized, and one bounded pass attempts the stored
+//!    snapshots.
 //!
 //! The order is announce-then-destroy (#739 C1). A crash after step 1 leaves no
 //! usable approval, and a retried `config rm` finishes step 3 rather than reporting
@@ -16,11 +17,12 @@
 //! *after* the unlink could not prevent.
 //!
 //! Step 3's snapshot sweep is bounded, and the bound is the one part of a removal
-//! that may still be unfinished when it exits 0: every approval is unreachable once
-//! `pins.json` and the marker are final, so what is left is hygiene over bytes
-//! nothing names. Two states need a resume and only one of them has a marker — a
-//! pass stopped at the bound, and a crash *after* the finalize — so the retry that
-//! resumes them looks for the leftovers themselves ([`sweep_leftovers`], #789 F3).
+//! that may still be unfinished when it exits 0: every approval is unreachable
+//! once `pins.json` is gone, so what is left is hygiene over bytes nothing names,
+//! whether or not the marker was finalized. Two states need a retry and only one
+//! of them has a marker — a pass stopped at the bound, and a crash *after* the
+//! finalize — so the retry that redoes them walks the directory itself
+//! ([`sweep_leftovers`], #789 F3).
 //!
 //! The store directory and both lock inodes stay (ADR-0078 decision 7). An absent
 //! project is not created by `rm`: no marker, no directory, no lock, and the sweep
@@ -156,6 +158,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             warnings,
             dir,
             staged,
+            finalized,
         } => {
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
@@ -169,11 +172,15 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
                 .context("writing `config rm` output")?;
             }
             if !staged {
-                writeln!(
-                    err,
-                    "config: finished a source pin removal that an earlier `config rm` started and did not complete"
-                )
-                .context("writing `config rm` output")?;
+                // Only a header this invocation established may be called
+                // finished; otherwise the warning above is the whole account of
+                // what the marker says now.
+                let outcome = if finalized {
+                    "finished a source pin removal that an earlier `config rm` started and did not complete"
+                } else {
+                    "adopted the source pin removal marker an earlier `config rm` left, but did not finalize it"
+                };
+                writeln!(err, "config: {outcome}").context("writing `config rm` output")?;
             }
             write_sweep_report(&mut err, &dir, &swept)?;
             Ok(0)
@@ -232,6 +239,8 @@ enum PinOutcome {
         /// Whether this invocation wrote the marker (`false`: it adopted one a
         /// crashed `config rm` left).
         staged: bool,
+        /// Whether this invocation established a finalized header.
+        finalized: bool,
     },
     Failed {
         dir: std::path::PathBuf,
@@ -242,20 +251,18 @@ enum PinOutcome {
 fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
     let dir = store_dir(pins);
     match pins.finish_removal(mark) {
-        // `finalized` needs no line of its own here: the failure to write the
-        // header is already a warning that says the store still reads as an
-        // interrupted removal, and nothing below claims the removal completed.
         Ok(PinRemove::Removed {
             had_manifest,
             swept,
             warnings,
-            ..
+            finalized,
         }) => PinOutcome::Done {
             had_manifest,
             swept,
             warnings,
             dir,
             staged: mark.staged,
+            finalized,
         },
         Ok(PinRemove::Absent) => PinOutcome::Failed {
             dir,
@@ -280,21 +287,27 @@ fn complete_pending(
     let dir = store_dir(pins);
     match pins.complete_interrupted_removal() {
         Ok(PinRemove::Removed {
+            had_manifest,
             swept,
             warnings,
             finalized,
-            ..
         }) => {
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
             }
-            // What the marker allowed is stated as what happened: with the header
-            // not finalized the store still reads as an interrupted removal, so
-            // this invocation cannot claim it finished it.
-            let outcome = if finalized {
-                "finished the source pin removal an earlier `config rm` started, so the approvals in"
-            } else {
-                "deleted the manifest an earlier `config rm` staged, but could not finalize its marker, so the approvals in"
+            // What the marker allowed is stated as what happened: a header this
+            // invocation did not finalize is not described as finalized, and a
+            // manifest that was already gone is not described as deleted.
+            let outcome = match (finalized, had_manifest) {
+                (true, _) => {
+                    "finished the source pin removal an earlier `config rm` started, so the approvals in"
+                }
+                (false, true) => {
+                    "deleted the manifest an earlier `config rm` staged, but did not finalize its marker, so the approvals in"
+                }
+                (false, false) => {
+                    "found no manifest and did not finalize the removal marker an earlier `config rm` staged, so the approvals in"
+                }
             };
             writeln!(
                 err,
@@ -333,9 +346,9 @@ fn complete_pending(
 /// The resume half of the removal's bounded cleanup (#789 F3): a kill after the
 /// marker was finalized, or a pass its bound stopped, leaves `pin-*.toml` files
 /// that no marker and no `pins.json` any more, so this is the invocation that
-/// finishes them. Exit 0 either way — every approval is already gone, and what
+/// retries that pass. Exit 0 either way — every approval is already gone, and what
 /// is left is bytes no approval names — with the next run named when the pass
-/// stopped at the bound.
+/// stopped short.
 fn sweep_leftovers(
     pins: &PinStore,
     config_path: &std::path::Path,
@@ -382,9 +395,10 @@ fn sweep_leftovers(
 
 /// The one place a bounded cleanup pass is described (#789 F3 review).
 ///
-/// Successes only are reported as removals, and the bound is described as a
-/// **pass** that stopped: a rerun walks the directory again from its first entry,
-/// so it can make no progress at all and this may not promise that it will.
+/// Successes only are reported as removals, a failed unlink is counted apart from
+/// a failed listing, and the bound is described as a **pass** that stopped: a
+/// rerun walks the directory again from its first entry, so it can make no
+/// progress at all and this may not promise that it will.
 fn write_sweep_report(
     err: &mut impl std::io::Write,
     dir: &std::path::Path,
@@ -402,25 +416,28 @@ fn write_sweep_report(
     if swept.temporaries > 0 {
         writeln!(
             err,
-            "config: removed {} abandoned pin snapshot temporary(ies) from {}",
+            "config: removed {} abandoned pin-store temporary(ies) from {}",
             swept.temporaries,
             crate::one_line::quoted_path(dir)
         )
         .context("writing `config rm` output")?;
     }
-    if swept.failed > 0 {
+    if swept.unlinks_failed > 0 {
         writeln!(
             err,
             "config: {} pin store name(s) in {} could not be removed",
-            swept.failed,
+            swept.unlinks_failed,
             crate::one_line::quoted_path(dir)
         )
         .context("writing `config rm` output")?;
     }
     let why = match swept.stop {
         SweepStop::End | SweepStop::NotRun => return Ok(()),
-        SweepStop::Bound => "stopped at its bound",
-        SweepStop::Failed => "stopped on a read or removal error",
+        SweepStop::Bound => "stopped at its bound".to_owned(),
+        SweepStop::ReadFailed => format!(
+            "stopped on a read error after {} failed listing(s)",
+            swept.read_errors
+        ),
     };
     if swept.removed() == 0 {
         writeln!(
@@ -573,6 +590,66 @@ mod tests {
             pins.observe().unwrap().state,
             ObservedStoreState::Absent { lock: Some(_) }
         ));
+    }
+
+    /// The report may state only the termination the pass had and the count that
+    /// kind of loss produced: a failed unlink is reported by its own count and does
+    /// not turn a completed walk into a stop, while a failed listing is named as a
+    /// read error and never as a name that could not be removed. The temporary line
+    /// names the pin store, because its prefix also stages the manifest.
+    #[test]
+    fn a_sweep_report_names_the_reason_and_the_kind_of_loss() {
+        let dir = std::path::Path::new("/store");
+        let mut removed = Vec::new();
+        write_sweep_report(
+            &mut removed,
+            dir,
+            &SweepPass {
+                snapshots: 2,
+                temporaries: 1,
+                unlinks_failed: 1,
+                read_errors: 0,
+                stop: SweepStop::End,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(removed).unwrap();
+        assert!(
+            text.contains("removed 2 `pin-*.toml` snapshot file(s)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("removed 1 abandoned pin-store temporary(ies)"),
+            "{text}"
+        );
+        assert!(text.contains("1 pin store name(s) in"), "{text}");
+        assert!(
+            !text.contains("stopped") && !text.contains("read error"),
+            "the walk reached the end, so no pass stopped: {text}"
+        );
+
+        let mut lost = Vec::new();
+        write_sweep_report(
+            &mut lost,
+            dir,
+            &SweepPass {
+                snapshots: 0,
+                temporaries: 0,
+                unlinks_failed: 0,
+                read_errors: 2,
+                stop: SweepStop::ReadFailed,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(lost).unwrap();
+        assert!(
+            text.contains("stopped on a read error after 2 failed listing(s)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("could not be removed"),
+            "a listing the walk could not read is not a named file it failed to remove: {text}"
+        );
     }
 
     fn tier_lock(pins: &PinStore) -> std::path::PathBuf {

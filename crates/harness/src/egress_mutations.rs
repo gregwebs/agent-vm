@@ -4727,6 +4727,25 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #789 F3's second reporting defect: a removal the pass tried and could
+            // not make is not a listing it could not read. A mutant that folds the
+            // failed unlink into the read-error counter both miscounts the loss and
+            // turns a completed walk into a pass that stopped — the two claims the
+            // control asserts apart.
+            name: r#"pin-removal-sweep-counts-a-failed-unlink-as-a-read-error"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"                Err(_) => pass.unlinks_failed += 1,"#,
+            new: r#"                Err(_) => {
+                    pass.read_errors += 1;
+                    pass.stop = SweepStop::ReadFailed;
+                }"#,
+            run: Run::AgentBin(
+                r#"a_leftover_sweep_separates_removals_from_failures_and_temporaries"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // #789 F5: the seam failing is not the store failing. A mutant that maps
             // the gate's refusal back onto `Unreadable` reports a pin store nobody
             // read as unreadable, which is the false diagnosis the finding names.

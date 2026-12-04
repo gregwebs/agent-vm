@@ -1550,18 +1550,24 @@ impl PinStore {
     /// that no manifest names is still the bytes of an approval nobody
     /// re-reviewed.
     ///
-    /// The revocation is complete when the manifest is gone and the marker is
-    /// finalized; the cleanup that follows is hygiene over bytes nothing names, so
-    /// its bound may stop it short and a rerun continues it
-    /// ([`Self::sweep_leftovers`]). Keep `pins.lock`'s inode and the directory. A
-    /// refused or failed step before the finalize leaves the marker rotating, so
-    /// the store stays fail-closed and the next `config rm` finishes it.
+    /// The revocation is complete when the manifest is gone; the cleanup that
+    /// follows is hygiene over bytes nothing names, so it runs whether or not the
+    /// header write that finalizes the marker succeeded, and its bound may stop it
+    /// short ([`Self::sweep_leftovers`]). Keep `pins.lock`'s inode and the
+    /// directory. A refused or failed step before the finalize leaves the marker
+    /// rotating, so the store stays fail-closed and the next `config rm` finishes
+    /// it.
     pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
-        finish_removal_locked(&dir, &lock, Some(mark.next))
+        finish_removal_locked(
+            &dir,
+            &lock,
+            Some(mark.next),
+            self.injected_finalize_failure(),
+        )
     }
 
     /// Finish a removal that died after its marker was written: the fail-closed
@@ -1575,19 +1581,19 @@ impl PinStore {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
-        finish_removal_locked(&dir, &lock, None)
+        finish_removal_locked(&dir, &lock, None, self.injected_finalize_failure())
     }
 
-    /// Resume a removal's snapshot sweep where it stopped: the marker is
-    /// finalized and `pins.json` is gone, so every `pin-*.toml` left behind is
-    /// bytes no approval names.
+    /// Retry a removal's snapshot sweep: the marker is finalized and `pins.json`
+    /// is gone, so every `pin-*.toml` left behind is bytes no approval names.
     ///
     /// Two states need this and neither has a marker to adopt: a kill between the
     /// finalize and the sweep, and a pass the bound in [`MAX_RESET_SWEEP_ENTRIES`]
-    /// stopped. It is what makes that bound a delay rather than a permanent
-    /// leftover, and it creates nothing — `pins.lock` must already exist, because a
-    /// store that never committed or removed anything has nothing of this
-    /// protocol's to sweep.
+    /// stopped. It runs one more bounded pass over the directory from its first
+    /// entry, which is not a cursor: a padded directory can make every pass stop
+    /// at the same place, so this may remove nothing. It creates nothing —
+    /// `pins.lock` must already exist, because a store that never committed or
+    /// removed anything has nothing of this protocol's to sweep.
     ///
     /// A `pins.json` makes it a live approval authority rather than leftovers, and
     /// a header this build cannot read is not a state the removal protocol leaves:
@@ -1596,11 +1602,11 @@ impl PinStore {
     /// The manifest probe admits a sweep only on `ENOENT` — a manifest that is there
     /// is not swept, and a probe that failed is not evidence of absence on a
     /// destructive path, so it is propagated. Both `init` and `live` are accepted:
-    /// a commit that died before its `pins.json` rename leaves staged snapshot bytes
-    /// under either header, `pins.lock` is held here so nothing is mid-flight, and
-    /// neither header names an approval while no manifest exists. What this cannot
-    /// observe is *why* the bytes are there — a crashed removal and a crashed first
-    /// commit leave the same state — so nothing it reports claims a history.
+    /// snapshots are written before the `pins.json` rename, so a write that died
+    /// before its rename leaves staged bytes under whichever header was current,
+    /// `pins.lock` is held here so nothing is mid-flight, and neither header names
+    /// an approval while no manifest exists. What this cannot observe is *why* the
+    /// bytes are there, so nothing it reports claims a history.
     pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(LeftoverSweep::NoStore);
@@ -1708,6 +1714,7 @@ fn finish_removal_locked(
     dir: &VerifiedStoreDir,
     lock: &OpenedLock,
     expected_next: Option<LiveGeneration>,
+    fail_finalize: bool,
 ) -> Result<PinRemove, WriteError> {
     let Some(LockHeader::Rotating { next, .. }) = dir.read_lock_header()? else {
         return Err(WriteError::InterruptedRotation);
@@ -1748,11 +1755,19 @@ fn finish_removal_locked(
         },
     )?;
     let mut warnings = Vec::new();
-    let finalized = match write_lock_header(&lock.file, &LockHeader::Live(next)) {
+    let written = if fail_finalize {
+        Err(std::io::Error::other("injected finalization failure"))
+    } else {
+        write_lock_header(&lock.file, &LockHeader::Live(next))
+    };
+    let finalized = match written {
         Ok(()) => true,
         Err(error) => {
+            // Not finalized, and not established either: a failed write or truncate
+            // leaves a header nobody has read since. The known facts are the ones
+            // printed, and no caller may turn this into a finalized marker.
             warnings.push(format!(
-                "the source pin store was cleared, but its lock could not be finalized ({error}), so it still reads as an interrupted removal; rerun `agent-vm config rm` in this project to finish recovery"
+                "the source pin store's manifest is gone, but writing its lock header failed ({error}); this command did not establish the header's state, so rerun `agent-vm config rm` in this project"
             ));
             false
         }
@@ -1765,13 +1780,23 @@ fn finish_removal_locked(
     let swept = match crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted) {
         Ok(()) => dir.sweep_all(&mut warnings),
         Err(error) => {
-            warnings.push(format!(
-                "the removal finished, but the bounded cleanup pass did not run ({error}); rerun `agent-vm config rm` in this project to try another bounded pass"
-            ));
-            SweepPass {
-                stop: SweepStop::NotRun,
-                ..SweepPass::none()
-            }
+            let seam = format!(
+                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam failed at its sweep-started \
+                 checkpoint ({error})"
+            );
+            warnings.push(if finalized {
+                format!(
+                    "the removal finished, but {seam} and the bounded cleanup pass did not run; \
+                     rerun `agent-vm config rm` in this project to try another bounded pass"
+                )
+            } else {
+                format!(
+                    "{seam} and the bounded cleanup pass did not run; this command did not finalize \
+                     the removal's marker either — rerun `agent-vm config rm` in this project to try \
+                     another bounded pass"
+                )
+            });
+            SweepPass::not_run()
         }
     };
     Ok(PinRemove::Removed {
@@ -1874,9 +1899,9 @@ pub(crate) enum PinRemove {
         /// What the bounded cleanup pass did, as counts of what it removed and
         /// of what it could not.
         swept: SweepPass,
-        /// Whether this invocation finalized the marker. `false` means the store
-        /// still reads as an interrupted removal, and no caller may claim the
-        /// removal completed.
+        /// Whether this invocation finalized the marker. `false` means it did not
+        /// establish the header's state, so no caller may claim the removal
+        /// completed.
         finalized: bool,
         warnings: Vec<String>,
     },
@@ -2509,7 +2534,8 @@ impl VerifiedStoreDir {
     /// the work: a doomed name whose unlink fails is still work, and a pass that
     /// counted only successes would not be bounded by a hostile directory.
     /// `snapshots` and `temporaries` count successes only, so nothing here reports
-    /// an attempt as a removal, and `failed` keeps the two apart.
+    /// an attempt as a removal; `unlinks_failed` and `read_errors` keep the two
+    /// ways a name can be missed apart, and `stop` is why the pass stopped.
     fn sweep_matching(
         &self,
         scan_cap: usize,
@@ -2523,21 +2549,27 @@ impl VerifiedStoreDir {
                 "could not list {}: pin store cleanup did not run",
                 display(&self.store_dir)
             ));
-            pass.stop = SweepStop::Failed;
+            pass.stop = SweepStop::NotRun;
             return pass;
         };
         let mut scanned = 0_usize;
         let mut attempts = 0_usize;
         while let Some(entry) = dir.read() {
+            // The entry's own result first: a name the walk could not read is a
+            // fact of this pass whether or not the bound is due, so it may not be
+            // reported as the bound and may not hide behind it.
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    pass.read_errors += 1;
+                    pass.stop = SweepStop::ReadFailed;
+                    break;
+                }
+            };
             if scanned >= scan_cap {
-                pass.stop_short(SweepStop::Bound);
+                pass.stop = SweepStop::Bound;
                 break;
             }
-            let Ok(entry) = entry else {
-                pass.failed += 1;
-                pass.stop = SweepStop::Failed;
-                continue;
-            };
             scanned += 1;
             let bytes = entry.file_name().to_bytes();
             if bytes == b"." || bytes == b".." {
@@ -2553,7 +2585,7 @@ impl VerifiedStoreDir {
                 continue;
             };
             if attempts >= unlink_cap {
-                pass.stop_short(SweepStop::Bound);
+                pass.stop = SweepStop::Bound;
                 break;
             }
             attempts += 1;
@@ -2562,10 +2594,9 @@ impl VerifiedStoreDir {
                     Doomed::Snapshot => pass.snapshots += 1,
                     Doomed::Temporary => pass.temporaries += 1,
                 },
-                Err(_) => {
-                    pass.failed += 1;
-                    pass.stop = SweepStop::Failed;
-                }
+                // A failed unlink does not stop the pass: the next name may still
+                // be removable, and the failure is reported by its own count.
+                Err(_) => pass.unlinks_failed += 1,
             }
         }
         pass
@@ -2593,8 +2624,8 @@ pub(crate) enum SweepStop {
     End,
     /// The pass reached its scan or unlink bound first.
     Bound,
-    /// A name could not be listed or removed, so the pass cannot claim the end.
-    Failed,
+    /// A directory read failed, so the pass could not see the rest of the names.
+    ReadFailed,
     /// The pass was not run at all; the warning that says so is the account.
     NotRun,
 }
@@ -2602,13 +2633,15 @@ pub(crate) enum SweepStop {
 /// What one bounded cleanup pass did.
 ///
 /// Every count is a fact about this pass and none of them is an estimate:
-/// `snapshots` and `temporaries` are **successful** unlinks, `failed` is doomed
-/// names the pass could not remove, and `stop` says whether it saw the end.
+/// `snapshots` and `temporaries` are **successful** unlinks, `unlinks_failed` is
+/// doomed names the pass tried and could not remove, `read_errors` is directory
+/// reads that failed, and `stop` is why the pass stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SweepPass {
     pub(crate) snapshots: usize,
     pub(crate) temporaries: usize,
-    pub(crate) failed: usize,
+    pub(crate) unlinks_failed: usize,
+    pub(crate) read_errors: usize,
     pub(crate) stop: SweepStop,
 }
 
@@ -2617,27 +2650,29 @@ impl SweepPass {
         Self {
             snapshots: 0,
             temporaries: 0,
-            failed: 0,
+            unlinks_failed: 0,
+            read_errors: 0,
             stop: SweepStop::End,
+        }
+    }
+
+    /// A pass that was never run, for a stage that stopped before it.
+    fn not_run() -> Self {
+        Self {
+            stop: SweepStop::NotRun,
+            ..Self::none()
         }
     }
 
     /// Whether this pass is the whole cleanup: the directory was read to its end
     /// and every doomed name it found is gone.
     pub(crate) fn complete(&self) -> bool {
-        self.stop == SweepStop::End
+        self.stop == SweepStop::End && self.unlinks_failed == 0
     }
 
     /// How many names the pass actually removed.
     pub(crate) fn removed(&self) -> usize {
         self.snapshots + self.temporaries
-    }
-
-    /// Stop short without erasing a failure that is already the reason.
-    fn stop_short(&mut self, why: SweepStop) {
-        if self.stop == SweepStop::End {
-            self.stop = why;
-        }
     }
 }
 

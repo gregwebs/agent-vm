@@ -1047,7 +1047,7 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
         swept.snapshots, 1,
         "the one snapshot of the removed approval was swept"
     );
-    assert_eq!(swept.failed, 0, "nothing was attempted and missed");
+    assert_eq!(swept.unlinks_failed, 0, "nothing was attempted and missed");
     assert!(had_manifest);
     assert!(finalized);
     assert!(swept.complete());
@@ -1088,6 +1088,80 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
             WriteError::ResetConflict | WriteError::IncarnationChanged
         ),
         "{error:?}"
+    );
+}
+
+/// A header write that fails establishes nothing: the cleanup still runs, the
+/// warning names the error and the header state this command did not establish,
+/// and the marker it left is the one a retry finishes.
+#[test]
+fn a_failed_removal_finalize_is_reported_as_unestablished() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let committed = f.commit("/w/a.toml", b"foo\n", 1000);
+    let observed = f.observe();
+    let mut store = f.store();
+    store.faults.fail_finalize = true;
+    let PinStart::Marked(mark) = store
+        .mark_removal(PinObservation::Observed(&observed))
+        .unwrap()
+    else {
+        panic!("an existing store directory is marked");
+    };
+    let PinRemove::Removed {
+        had_manifest,
+        swept,
+        finalized,
+        warnings,
+    } = store.finish_removal(&mark).unwrap()
+    else {
+        panic!("a store with a manifest reports a removal");
+    };
+    assert!(had_manifest);
+    assert!(
+        !finalized,
+        "a failed header write does not establish a finalized marker"
+    );
+    assert_eq!(
+        swept.snapshots, 1,
+        "the cleanup runs whether or not the header was finalized: {swept:?}"
+    );
+    assert_eq!(
+        std::fs::read(f.pins_path()).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound,
+        "the manifest is gone whatever the header says"
+    );
+    let warning = warnings.join("\n");
+    assert!(
+        warning.contains("writing its lock header failed")
+            && warning.contains("did not establish the header's state"),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains("still reads as an interrupted removal"),
+        "a failed write does not establish what the header reads as: {warning}"
+    );
+    // The header the failed write left is still the rotating marker, so a retry
+    // finishes what this invocation could not finalize.
+    assert!(matches!(
+        f.store().observe().unwrap_err(),
+        Problem::Damaged(Damage::InterruptedRotation)
+    ));
+    let PinRemove::Removed { finalized, .. } = f.store().complete_interrupted_removal().unwrap()
+    else {
+        panic!("the retry completes the removal");
+    };
+    assert!(finalized, "the retry finalizes the marker it adopted");
+    assert_eq!(
+        std::fs::read(f.lock_path()).unwrap(),
+        encode_lock_header(&LockHeader::Live(mark.next))
+    );
+    assert_eq!(
+        std::fs::read(f.snapshot_path(committed.generation, b"foo\n"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "the cleanup removed the approval's snapshot"
     );
 }
 
@@ -2345,14 +2419,17 @@ fn plant_temporary(f: &Fixture, name: &str) -> PathBuf {
 
 /// A pass that reports a **failed** unlink as a removal is the reporting defect
 /// #789's review found: the operator's count then says files it never deleted are
-/// gone, and a temporary is reported as a `pin-*.toml` snapshot.
+/// gone, and a temporary is reported as a `pin-*.toml` snapshot. The second
+/// half is the other defect: a failed unlink is not a failed listing, and a pass
+/// that reached the end is not described as one that stopped on an error.
 #[test]
 fn a_leftover_sweep_separates_removals_from_failures_and_temporaries() {
     let (f, _generation) = leftovers_fixture();
     let snapshot = plant_snapshot(&f, 1);
     let temporary = plant_temporary(&f, "abandoned");
     // A directory with a snapshot's name: `unlinkat` without `AT_REMOVEDIR`
-    // refuses it, which is the one way a doomed name survives the pass.
+    // refuses it, which is the one way a doomed name a readable directory holds
+    // survives the pass.
     let blocked = f.store_dir().join(format!(
         "pin-{}-{:064x}.toml",
         "0123456789abcdef0123456789abcdef", 2
@@ -2368,26 +2445,37 @@ fn a_leftover_sweep_separates_removals_from_failures_and_temporaries() {
         swept.temporaries, 1,
         "one temporary was removed, not a snapshot"
     );
-    assert_eq!(swept.failed, 1, "the directory could not be unlinked");
+    assert_eq!(
+        swept.unlinks_failed, 1,
+        "the directory could not be unlinked"
+    );
+    assert_eq!(
+        swept.read_errors, 0,
+        "every name was listed: a failed unlink is not a failed read"
+    );
     assert_eq!(
         swept.stop,
-        SweepStop::Failed,
-        "the pass cannot claim the end"
+        SweepStop::End,
+        "a failed unlink does not stop the walk, so the pass saw the end"
     );
-    assert!(!swept.complete());
+    assert!(
+        !swept.complete(),
+        "a doomed name the pass could not remove is not the whole cleanup"
+    );
     assert_eq!(swept.removed(), 2, "removals, not attempts");
     assert!(!snapshot.exists(), "the snapshot is gone");
     assert!(!temporary.exists(), "the temporary is gone");
     assert!(blocked.is_dir(), "the failed name is still there");
 
-    // Once the obstruction is a file a later pass removes it and sees the end.
+    // Once the obstruction is a file a later pass removes it and is the whole
+    // cleanup.
     std::fs::remove_dir(&blocked).unwrap();
     std::fs::write(&blocked, b"planted\n").unwrap();
     let LeftoverSweep::Swept { swept, .. } = f.store().sweep_leftovers().unwrap() else {
         panic!("the store is still sweepable");
     };
     assert_eq!(swept.snapshots, 1);
-    assert_eq!(swept.failed, 0);
+    assert_eq!(swept.unlinks_failed, 0);
     assert!(swept.complete());
 }
 
