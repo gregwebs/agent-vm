@@ -867,6 +867,31 @@ fn scratch_dirs_under(root: &Path) -> Vec<PathBuf> {
 
 /// The mode `save` gives the store: owner-only, so a store used as `$TMPDIR`
 /// passes the private-directory rule and only the store exclusion can refuse.
+/// One body no fixture seeds, so a run that publishes it is unmistakable.
+const CHANGED_BODY: &[u8] = b"image = \"example.com/after-editor:9\"\n";
+
+/// Wait for a child this test spawned, bounded, killing it if it hangs: a seam a
+/// test left attached must fail a row for what it observes, never by stalling.
+fn wait_bounded(child: std::process::Child, within: Duration) -> std::process::Output {
+    let id = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(within) {
+        Ok(result) => {
+            drain.join().expect("the drain thread finished");
+            result.expect("reaping the child")
+        }
+        Err(_) => {
+            unsafe {
+                libc::kill(id as i32, libc::SIGKILL);
+            }
+            panic!("the child did not exit within {within:?}");
+        }
+    }
+}
+
 fn make_private(path: &Path) {
     make_writable(path, 0o700);
 }
@@ -1698,6 +1723,10 @@ fn a_displaced_scratch_root_is_refused_before_the_editor() {
 /// under a fresh `0777` directory, so the inodes the run holds and the names it
 /// walks are all unchanged and only the admission property moved. Nothing short of
 /// asking the same predicate notices it.
+///
+/// The gate names **one** stage, so no later checkpoint can stall the child, and the
+/// child's wait is bounded: a mutant that never refuses must fail on what it did —
+/// the editor it started, the config it published — and never on a test seam hanging.
 #[test]
 fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
     let h = Harness::new();
@@ -1711,13 +1740,16 @@ fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
     std::fs::create_dir(&root).unwrap();
     make_private(&root);
 
-    let fixture = Fixture::new(&h, "writable-route").body(SEED_LITERAL.as_bytes());
+    // The editor writes *changed* bytes, so a run that fails to refuse is visible
+    // as a publication rather than as a no-op that saved nothing.
+    let fixture = Fixture::new(&h, "writable-route").body(CHANGED_BODY);
     let gate = ConfigGate::new(h.fixtures.path());
     let mut cmd = h.base_command();
     cmd.args(["config", "edit"])
         .env("EDITOR", &fixture.program)
         .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
         .env("AGENT_VM_EDIT_BODY", &fixture.body)
+        .env("AGENT_VM_TEST_CONFIG_GATE_ONLY", "scratch-created")
         .env("TMPDIR", &root);
     gate.attach(&mut cmd);
     let child = cmd
@@ -1742,7 +1774,7 @@ fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
     );
 
     release(checkpoint);
-    let out = child.wait_with_output().unwrap();
+    let out = wait_bounded(child, Duration::from_secs(60));
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
@@ -1772,7 +1804,72 @@ fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
     assert_eq!(
         std::fs::read(h.project_config()).unwrap(),
         before,
-        "nothing was published"
+        "nothing was published, and the editor's changed bytes are not in it"
+    );
+}
+
+/// The same route change while the editor runs: the hand-back re-establishes the
+/// property **before** it opens the edited copy, so the sentence it refuses with is
+/// the true one, the editor's changed bytes are never read, and nothing is published.
+///
+/// This is the row that tells the two orders apart: a check after the read cannot
+/// say "the edited copy was not read", and it leaves the bytes of a route a peer can
+/// repoint one function call away from being published.
+#[test]
+fn a_route_that_became_writable_during_the_edit_is_refused_before_reading() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    let guardian = h.fixtures.path().join("guardian-editing");
+    std::fs::create_dir(&guardian).unwrap();
+    make_private(&guardian);
+    let root = guardian.join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+    let program = h.fixtures.path().join("writable-route-editor");
+    let ran = h.fixtures.path().join("writable-route-editor-ran");
+    // Write first — the operator's bytes are what must not be read — record that the
+    // editor ran, then make the way to the copy writable by others, which every
+    // identity below still resolves.
+    fixture_executable::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp \"$AGENT_VM_EDIT_BODY\" \"$last\" || exit 9\n\
+             : > \"{}\"\n\
+             guardian=$(dirname \"$(dirname \"$(dirname \"$last\")\")\")\nchmod 0777 \"$guardian\"\n",
+            ran.display()
+        ),
+    );
+    let body = h.fixtures.path().join("writable-route-body.toml");
+    std::fs::write(&body, CHANGED_BODY).unwrap();
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &program)
+        .env("AGENT_VM_EDIT_BODY", &body)
+        .env("TMPDIR", &root);
+    let out = support::run_with_timeout(cmd, Duration::from_secs(60));
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        ran.exists(),
+        "the editor ran, so the refusal is the hand-back's and not the hand-off's: {stderr}"
+    );
+    assert!(
+        stderr.contains("is writable by the group or by others (mode 0777)"),
+        "the admission rule is what the hand-back re-establishes: {stderr}"
+    );
+    assert!(
+        stderr.contains("the edited copy was not read"),
+        "the hand-back's refusal names what it prevented: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the edited copy is kept in"),
+        "a route a peer can repoint is not claimed to reach the bytes: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "the edited copy's bytes reached the config over a route nobody verified: {stderr}"
     );
 }
 
