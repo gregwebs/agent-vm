@@ -16,9 +16,18 @@
 //!   restoration assertion compares against the real baseline rather than a
 //!   value the child may already have made raw.
 //! - Every wait is bounded by the caller's deadline, and `Drop` kills and reaps
-//!   a still-running child on every path, including a panic.
+//!   a still-running child on every path, including a panic — **while draining
+//!   the terminal**. A killed child that has filled the slave's output buffer is
+//!   blocked in `write()` inside `exit()`, and `wait4` cannot return until that
+//!   write finishes; a `kill` followed by `wait` with nothing reading the master
+//!   deadlocked this suite for two days. `Drop` therefore drains, then closes the
+//!   master so a write that is still blocked fails, and after a deadline reports
+//!   the captured output instead of waiting forever.
 //! - Polling includes the `try_wait` check, so a `POLLHUP`-only state (Linux
 //!   reports that once the child is gone) cannot spin to the deadline.
+//! - Each drain call is bounded by [`DRAIN_SLICE`], not by how long the writer
+//!   keeps the slave writable: a descendant that retains the terminal and keeps
+//!   writing cannot hold the reap inside one drain call.
 
 #![cfg(unix)]
 #![allow(dead_code)]
@@ -88,9 +97,19 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
+/// Read what is queued, never past `deadline`.
+///
+/// The loop continues while the writer keeps the slave writable, so it is bounded
+/// by the clock rather than by the writer: a caller that must observe its own
+/// deadline passes it here, or a writer that never pauses holds it for as long as
+/// it likes.
+fn read_some_until(fd: RawFd, output: &mut Vec<u8>, deadline: Option<Instant>) -> io::Result<bool> {
     let mut buffer = [0_u8; 4096];
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Still open, out of time: the same answer `EAGAIN` gives below.
+            return Ok(true);
+        }
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if read > 0 {
             output.extend_from_slice(&buffer[..read as usize]);
@@ -105,6 +124,57 @@ fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
             Some(libc::EAGAIN) => return Ok(true),
             _ if error.kind() == io::ErrorKind::Interrupted => continue,
             _ => return Err(error),
+        }
+    }
+}
+
+/// Read what is queued without a clock, for callers that poll first.
+fn read_some(fd: RawFd, output: &mut Vec<u8>) -> io::Result<bool> {
+    read_some_until(fd, output, None)
+}
+
+/// Drain the master for at most `slice`, and report whether the read end is still
+/// open.
+///
+/// A read takes only what is queued, so a caller that drains only queued output
+/// depends on the writer being slower than the reader: while a descendant keeps the
+/// slave open and writing, the caller can be held inside one drain for as long as
+/// the writer feeds it. Both halves are bounded here — the slice by the clock
+/// around `poll`, and each read loop by the same deadline — so control returns to
+/// the caller by its deadline rather than by the writer's behaviour;
+/// `Pty::reap_draining` is the caller that must observe its child and its own
+/// deadline in between.
+///
+/// `pty_driver` drives this directly with a descriptor that answers every read, so
+/// the bound is observed rather than inferred from a pty's timing.
+pub(crate) fn drain_slice(fd: RawFd, output: &mut Vec<u8>, slice: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + slice;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let timeout = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            // The slice expired: the clock above is the bound, not one poll's
+            // timeout, so this does not return from under it.
+            continue;
+        }
+        if !read_some_until(fd, output, Some(deadline))? {
+            return Ok(());
         }
     }
 }
@@ -164,7 +234,9 @@ fn terminal_user_flags(fd: RawFd) -> libc::tcflag_t {
 /// A child running against a fresh pty. Both ends stay in the parent so a test
 /// can inspect terminal state and any input the child left queued.
 pub struct Pty {
-    master: OwnedFd,
+    /// Released only by `Drop`, which closes it as the last resort for a child
+    /// that is still blocked writing to an unreaped terminal.
+    master: Option<OwnedFd>,
     slave: OwnedFd,
     child: Option<Child>,
     status: Option<ExitStatus>,
@@ -175,13 +247,58 @@ pub struct Pty {
     stderr: Option<std::process::ChildStderr>,
     /// The geometry this driver set, so a test can state what it expects.
     winsize: Geometry,
+    /// Everything this driver has read from the terminal, so a test that waits
+    /// for several needles cannot lose text read by an earlier wait.
+    received: Vec<u8>,
+    /// How far [`Pty::wait_for_text`] has matched, so each wait names a fresh
+    /// occurrence rather than text an earlier wait already consumed.
+    consumed: usize,
 }
+
+/// How long one drain call may keep `reap_draining` from observing its child:
+/// long enough to move a terminal buffer's worth of output, short enough that
+/// `try_wait` and the reap deadline are consulted many times a second.
+const DRAIN_SLICE: Duration = Duration::from_millis(20);
+
+/// How long `Drop` drains a killed child before it closes the master, and how
+/// long it then waits for the write that closing the master interrupts.
+const DROP_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+const DROP_CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        let mut output = std::mem::take(&mut self.received);
+        // Draining is what makes the wait terminate: the killed child may be in
+        // `write()` on its way out of `exit()`, which `wait4` cannot outlast.
+        if let Some(status) = self.reap_draining(&mut child, &mut output, DROP_DRAIN_DEADLINE) {
+            self.status = Some(status);
+            return;
+        }
+        // A child wedged in that write is not woken by `SIGKILL` alone (measured:
+        // two such children survived 23 hours). Closing the master fails the
+        // write with `EIO`, so `exit()` can finish.
+        self.master = None;
+        if let Some(status) = self.reap_draining(&mut child, &mut output, DROP_CLOSE_DEADLINE) {
+            self.status = Some(status);
+            return;
+        }
+        let message = format!(
+            "the pty child {} did not exit within {:?} of SIGKILL with the master closed; captured \
+             output: {:?}",
+            child.id(),
+            DROP_DRAIN_DEADLINE + DROP_CLOSE_DEADLINE,
+            String::from_utf8_lossy(&output)
+        );
+        // A panic from a `Drop` that runs during an unwind aborts the process, so
+        // the failure is reported and the suite continues to the next test there.
+        if std::thread::panicking() {
+            eprintln!("{message}");
+        } else {
+            panic!("{message}");
         }
     }
 }
@@ -282,7 +399,7 @@ impl Pty {
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
         set_nonblocking(master.as_raw_fd())?;
         Ok(Self {
-            master,
+            master: Some(master),
             slave,
             stdout: child.stdout.take(),
             stderr: child.stderr.take(),
@@ -291,6 +408,8 @@ impl Pty {
             baseline_flags,
             prompt: prompt.to_vec(),
             winsize: Geometry { rows: 24, cols: 80 },
+            received: Vec::new(),
+            consumed: 0,
         })
     }
 
@@ -376,12 +495,53 @@ impl Pty {
         panic!("the terminal was not restored within {deadline:?}");
     }
 
+    /// The master's descriptor, or `None` once `Drop` has released it.
+    fn master_fd(&self) -> Option<RawFd> {
+        self.master.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    /// Reap `child` within `limit`, draining the terminal the whole time, and
+    /// report its status. `None` means it did not exit in time.
+    ///
+    /// Each iteration drains for at most [`DRAIN_SLICE`], so a slave that keeps
+    /// writing cannot hold this loop inside the drain instead of reaching
+    /// `try_wait` and the deadline above it.
+    fn reap_draining(
+        &self,
+        child: &mut Child,
+        output: &mut Vec<u8>,
+        limit: Duration,
+    ) -> Option<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.master_fd() {
+                Some(fd) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = drain_slice(fd, output, remaining.min(DRAIN_SLICE));
+                }
+                // Nothing left to drain: the child's blocked write fails now, so
+                // only the reap is still worth waiting for.
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
     /// Poll until the prompt appears, returning everything read so far.
     pub fn wait_for_prompt(&mut self, deadline: Duration) -> io::Result<Vec<u8>> {
-        let fd = self.master.as_raw_fd();
         let start = Instant::now();
         let mut output = Vec::new();
         while start.elapsed() <= deadline {
+            let Some(fd) = self.master_fd() else {
+                return Err(io::Error::other("the pty master was closed"));
+            };
             let mut pollfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -414,6 +574,86 @@ impl Pty {
         ))
     }
 
+    /// Read everything the terminal delivers within `deadline`, stopping early
+    /// once `until` appears.
+    ///
+    /// Unlike [`Self::wait_for_prompt`] the bytes are returned **either way**, so
+    /// a caller that accumulates output cannot lose text to a poll timeout.
+    pub fn read_available(
+        &mut self,
+        deadline: Duration,
+        until: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        let start = Instant::now();
+        let mut output = Vec::new();
+        while start.elapsed() <= deadline {
+            let Some(fd) = self.master_fd() else {
+                self.received.extend_from_slice(&output);
+                return Ok(output);
+            };
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, 20) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let _ = read_some(fd, &mut output)?;
+            }
+            if let Some(needle) = until
+                && output.windows(needle.len()).any(|window| window == needle)
+            {
+                self.received.extend_from_slice(&output);
+                return Ok(output);
+            }
+            if self.reap_if_exited()? {
+                self.received.extend_from_slice(&output);
+                return Ok(output);
+            }
+        }
+        self.received.extend_from_slice(&output);
+        Ok(output)
+    }
+
+    /// Everything the terminal has delivered so far.
+    pub fn transcript(&self) -> String {
+        String::from_utf8_lossy(&self.received).into_owned()
+    }
+
+    /// Wait until `needle` appears **after the previous wait's match**, reading as
+    /// needed, and return the whole transcript.
+    ///
+    /// Every wait names a fresh boundary: a second wait for text the first one
+    /// already matched would otherwise be satisfied by the first occurrence, and a
+    /// test that then writes an answer would be answering a question the child has
+    /// not asked yet. One wait, one occurrence.
+    pub fn wait_for_text(&mut self, needle: &str, deadline: Duration) -> String {
+        assert!(!needle.is_empty(), "an empty needle names no boundary");
+        let start = Instant::now();
+        loop {
+            let text = self.transcript();
+            let fresh = &self.received[self.consumed..];
+            if let Some(found) = fresh
+                .windows(needle.len())
+                .position(|window| window == needle.as_bytes())
+            {
+                self.consumed += found + needle.len();
+                return text;
+            }
+            if start.elapsed() > deadline {
+                panic!("{needle:?} never appeared within {deadline:?}; output: {text}");
+            }
+            let _ = self.read_available(Duration::from_millis(100), None);
+        }
+    }
+
     /// Drive the child: wait for the prompt, perform `action`, then read until
     /// the child exits plus a short final drain. `deadline` bounds the whole
     /// interaction including reaping.
@@ -422,13 +662,15 @@ impl Pty {
         action: &Action,
         deadline: Duration,
     ) -> io::Result<(ExitStatus, Vec<u8>)> {
-        let fd = self.master.as_raw_fd();
         let start = Instant::now();
         let mut output = Vec::new();
         let mut prompt_seen = false;
         let mut acted = false;
         let mut payload_sent = 0usize;
         while self.child.is_some() {
+            let Some(fd) = self.master_fd() else {
+                return Err(io::Error::other("the pty master was closed"));
+            };
             if start.elapsed() > deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -492,9 +734,11 @@ impl Pty {
         output: &mut Vec<u8>,
         deadline: Duration,
     ) -> io::Result<ExitStatus> {
-        let fd = self.master.as_raw_fd();
         let start = Instant::now();
         while self.child.is_some() {
+            let Some(fd) = self.master_fd() else {
+                return Err(io::Error::other("the pty master was closed"));
+            };
             if start.elapsed() > deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -529,7 +773,9 @@ impl Pty {
     /// Send the whole payload, retrying only while the master would block. The
     /// child is alive in every caller, so a short retry loop is enough.
     pub fn write_all(&self, payload: &[u8]) {
-        let fd = self.master.as_raw_fd();
+        let Some(fd) = self.master_fd() else {
+            panic!("writing to a pty whose master was closed");
+        };
         let mut sent = 0;
         while sent < payload.len() {
             match write_some(fd, &payload[sent..]) {
@@ -551,7 +797,9 @@ impl Pty {
     }
 
     fn drain_after_exit(&self, output: &mut Vec<u8>) -> io::Result<()> {
-        let fd = self.master.as_raw_fd();
+        let Some(fd) = self.master_fd() else {
+            return Ok(());
+        };
         let end = Instant::now() + Duration::from_millis(500);
         loop {
             let mut pollfd = libc::pollfd {

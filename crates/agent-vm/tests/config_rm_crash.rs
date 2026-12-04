@@ -540,8 +540,13 @@ fn an_answered_first_use_review_cannot_record_across_the_crash() {
         let peer = loop {
             pty.write_all(b"y\r");
             if let Some((observed, checkpoint)) = gate.try_next(Duration::from_millis(100)) {
-                assert_eq!(observed, "approval-pending", "{stage}");
-                break checkpoint;
+                if observed == "approval-pending" {
+                    break checkpoint;
+                }
+                // The question's own boundaries (`question-rendered`,
+                // `input-discarded`) are passed here; the fence this row holds is
+                // the commit's `approval-pending`.
+                checkpoint.reply("continue");
             }
         };
 

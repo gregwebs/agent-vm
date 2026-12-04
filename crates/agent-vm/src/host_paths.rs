@@ -1865,6 +1865,7 @@ fn atomic_write_at(
         },
         random_temp_name,
     )
+    .map(|_| ())
 }
 
 /// [`atomic_write_at`] with a caller-chosen temporary-name prefix.
@@ -1892,6 +1893,7 @@ pub(crate) fn atomic_write_at_with_prefix(
         },
         || random_temp_name_with_prefix(temp_prefix),
     )
+    .map(|_| ())
 }
 
 /// [`atomic_write_at_with_prefix`] with a `before_rename` step, run after the
@@ -1904,7 +1906,7 @@ pub(crate) fn atomic_write_at_with_prefix(
 /// still the one it read under its lock. Returning `Err` leaves the temporary
 /// armed, so [`TempEntry`]'s `Drop` unlinks it and the destination keeps its old
 /// bytes, identity, mode and mtime.
-#[cfg_attr(not(test), allow(dead_code))] // the #737 project config writer
+#[allow(dead_code)] // the identity-returning variant is the one #739 uses
 pub(crate) fn atomic_write_at_with_prefix_and_pre_rename(
     parent: &OwnedFd,
     temp_prefix: &str,
@@ -1914,6 +1916,38 @@ pub(crate) fn atomic_write_at_with_prefix_and_pre_rename(
     path: &Path,
     before_rename: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    atomic_write_at_with_prefix_pre_rename_and_identity(
+        parent,
+        temp_prefix,
+        final_name,
+        data,
+        mode,
+        path,
+        before_rename,
+    )
+    .map(|_| ())
+}
+
+/// [`atomic_write_at_with_prefix_and_pre_rename`], also reporting the identity
+/// the published inode had while it was still the staged `0600` temporary.
+///
+/// The identity is measured by `fstat` on the temporary's own descriptor, after
+/// every byte, the mode and the flush and **before** the rename that publishes
+/// it. Measured there it needs no pathname re-open and no fallible step after the
+/// commit point, which is what a caller reporting "the revision I published"
+/// must have: a name-based re-read after the rename could observe a peer's
+/// replacement. `renameat` keeps the inode, so the identity that was staged is
+/// the identity that is now live.
+#[cfg_attr(not(test), allow(dead_code))] // the #739 `config edit` publication
+pub(crate) fn atomic_write_at_with_prefix_pre_rename_and_identity(
+    parent: &OwnedFd,
+    temp_prefix: &str,
+    final_name: &OsStr,
+    data: &[u8],
+    mode: u32,
+    path: &Path,
+    before_rename: impl FnOnce() -> Result<()>,
+) -> Result<FileIdentity> {
     atomic_write_with_steps(
         Replacement {
             parent,
@@ -1988,7 +2022,7 @@ pub(crate) fn atomic_write_at_with_prefix_and_fault(
     mode: u32,
     path: &Path,
     fault: WriteFault,
-) -> Result<()> {
+) -> Result<FileIdentity> {
     let steps = WriteSteps {
         write: |file: &mut std::fs::File, data: &[u8]| match fault {
             WriteFault::PartialWriteThenNoSpace => {
@@ -2025,7 +2059,7 @@ pub(crate) fn atomic_write_at_with_prefix_and_fault(
 fn atomic_write_with_random(
     replacement: Replacement<'_>,
     random_name: impl FnMut() -> Result<OsString>,
-) -> Result<()> {
+) -> Result<FileIdentity> {
     atomic_write_with_steps(
         replacement,
         random_name,
@@ -2042,7 +2076,7 @@ fn atomic_write_with_steps<W, C, N>(
     mut random_name: impl FnMut() -> Result<OsString>,
     mut steps: WriteSteps<W, C, N>,
     before_rename: impl FnOnce() -> Result<()>,
-) -> Result<()>
+) -> Result<FileIdentity>
 where
     W: FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     C: FnMut(&std::fs::File, u32) -> Result<()>,
@@ -2085,12 +2119,22 @@ where
             .with_context(|| format!("chmodding {display}"))?;
         file.flush()
             .with_context(|| format!("flushing {display}"))?;
+        // Measured on the staged descriptor, before the commit point: the caller
+        // that reports a published revision gets an identity no later pathname
+        // lookup or read can misattribute.
+        let staged = rfs::fstat(&file)
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("stating the temporary for {display}"))?;
+        let identity = FileIdentity {
+            dev: staged.st_dev as u64,
+            ino: staged.st_ino as u64,
+        };
         before_rename()?;
         (steps.rename)(parent, &cleanup.name, final_name)
             .map_err(|error| stage_failure(WriteStage::Rename, error))
             .with_context(|| format!("replacing {display}"))?;
         cleanup.armed = false;
-        return Ok(());
+        return Ok(identity);
     }
     Err(anyhow!("exhausted random temporary names for {display}"))
 }

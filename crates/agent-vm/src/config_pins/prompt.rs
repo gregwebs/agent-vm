@@ -1,7 +1,7 @@
 //! The interactive approval prompt for pending pinned sources (#736).
 //!
-//! Approval is a launch-only, foreground-only, terminal-only action (D3), so
-//! this module is split in two: the sequence of decisions in [`run`], which is
+//! Approval is a foreground-only, terminal-only action (D3), reached from a
+//! launch, `config approve` and `config edit`, so this module is split in two: the sequence of decisions in [`run`], which is
 //! pure over its inputs and therefore testable without a terminal, and the
 //! [`ApprovalTerminal`] operations it depends on, which the real implementation
 //! performs on file descriptors 0 and 2 and the tests fake.
@@ -24,6 +24,10 @@
 //! * Only `y`/`yes` approves. Empty input, EOF, a control byte, a missing final
 //!   newline and an over-long line all fail closed, and an absent answer is
 //!   reported as [`Outcome::NoAnswer`] rather than as a decline.
+//!
+//! [`ask`] is the one question sequence — verify foreground, render and flush,
+//! verify again, discard queued input, read — so `run` and `config edit`'s
+//! re-edit question cannot drift apart.
 //!
 //! The only store state this module reads is the [`DiffState`] its caller
 //! already collected; it never opens the store, prompts inside a lock, or
@@ -124,17 +128,7 @@ pub(crate) fn run(
     render.write_all(transcript.as_bytes())?;
     render.flush()?;
 
-    // Before the question exists, so a launch that lost the terminal during
-    // rendering never prints `[y/N]`.
-    terminal.verify_foreground()?;
-    render.write_all(question(reviews.len()).as_bytes())?;
-    render.flush()?;
-
-    // As late as possible: a process backgrounded while the question was being
-    // written must not read an answer the shell is about to consume.
-    terminal.verify_foreground()?;
-    terminal.discard_pending_input()?;
-    Ok(match terminal.read_answer()? {
+    Ok(match ask(terminal, render, &question(reviews.len()))? {
         Answer::Approve => Outcome::Approved(Reviewed {
             approved: reviews
                 .iter()
@@ -146,6 +140,51 @@ pub(crate) fn run(
         Answer::NoAnswer => Outcome::NoAnswer,
     })
 }
+
+/// Render one question and read one answer, in the one order this project asks
+/// about anything.
+///
+/// The sequence *is* the guarantee, which is why it is not a caller's job:
+///
+/// 1. foreground before the question exists, so a process that lost the terminal
+///    during a review never prints `[y/N]`;
+/// 2. the question, flushed before anything can read;
+/// 3. foreground again, as late as possible — a job backgrounded while the
+///    question was written must not read an answer the shell is about to consume;
+/// 4. queued input discarded, so bytes typed before the question appeared cannot
+///    answer it;
+/// 5. one answer read.
+///
+/// `render` is a parameter so a test can observe the order on a fake terminal and
+/// a writer that fails on its first byte; production passes stderr.
+pub(crate) fn ask(
+    terminal: &mut dyn ApprovalTerminal,
+    render: &mut dyn Write,
+    question: &str,
+) -> io::Result<Answer> {
+    terminal.verify_foreground()?;
+    render.write_all(question.as_bytes())?;
+    render.flush()?;
+    // Debug-only and a no-op without a configured gate: the boundary a test must
+    // be able to interpose at, because a job backgrounded while the question was
+    // written must be refused here and not merely "not read".
+    crate::config_gate::checkpoint(crate::config_gate::Stage::QuestionRendered)
+        .map_err(io::Error::other)?;
+    terminal.verify_foreground()?;
+    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)
+        .map_err(io::Error::other)?;
+    terminal.discard_pending_input()?;
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputDiscarded)
+        .map_err(io::Error::other)?;
+    terminal.read_answer()
+}
+
+/// The one re-edit question a failed `config edit` asks.
+#[cfg_attr(not(test), allow(dead_code))] // `config edit`'s re-edit question
+pub(crate) const REEDIT_QUESTION: &str = "Edit the project config again? [y/N] ";
 
 /// Split the pending candidates into the ones a review shows and the ones the
 /// locked read already approved.

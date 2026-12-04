@@ -417,10 +417,10 @@ mod tests {
             "the snapshot already spells the requested reference: {planned:?}"
         );
         // The control: the live snapshot publishes nothing, through the same path.
-        assert_eq!(
+        assert!(matches!(
             publish(&store, &snapshot, &planned).unwrap(),
-            ConfigSave::Unchanged
-        );
+            ConfigSave::Unchanged(_)
+        ));
 
         // The reproducer: a peer writes a different image after the snapshot and
         // before the command commits, and the plan is still `Unchanged`.

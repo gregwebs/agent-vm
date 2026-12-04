@@ -372,6 +372,12 @@ pub(crate) struct ConfigReport {
     /// The load's **one** leaf-visit counter, from `read_project_tier` through
     /// every source read and into the single catalog build (#735, D6).
     mount_work: config_mounts::MountExpansionWork,
+    /// The `(device, inode)` and byte digest of the project config this load read,
+    /// `None` when there was no project file. `config edit` compares it with the
+    /// revision it published; the comparison itself is enforced at the verified
+    /// read ([`read_project_document`]), not here.
+    #[cfg_attr(not(test), allow(dead_code))] // read by `config edit`
+    revision: Option<crate::config_pins::ProjectRevision>,
     /// The pin store state this load read, `Some` only when a `trust = false`
     /// source made it read one. R12: the launch's best-effort active-baseline
     /// recording observes **this** generation, never a fresh one taken after the
@@ -398,6 +404,14 @@ impl ConfigReport {
     /// The project config's `use_*` choices as authored (#739 `config show`).
     pub(crate) fn project_choices(&self) -> &ProjectChoices {
         &self.project_choices
+    }
+
+    /// The project config this load read, as an identity and a digest. `None`
+    /// means the load read no project file, which is a different answer from
+    /// "the file changed".
+    #[cfg_attr(not(test), allow(dead_code))] // read by `config edit`
+    pub(crate) fn revision(&self) -> Option<&crate::config_pins::ProjectRevision> {
+        self.revision.as_ref()
     }
 
     /// Every `trust = true` source this load read, so the ADR-0038 guest-write
@@ -2007,15 +2021,32 @@ impl ConfigConflict {
 /// `{ name = "home", path = "~/.config/agent-vm/config.toml", trust = true,
 /// allow = true }`, which is #733's shipped two-tier load.
 pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
-    let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
-    load_with_content_approval(paths, &mut policy)
+    load_expecting(paths, None)
 }
 
-/// [`load`] with the #736 pin policy supplied. Production passes
+/// [`load`] that refuses to decode a project config other than `expected`.
+///
+/// The comparison happens at the verified read
+/// ([`read_project_document`]) on the revision computed from the exact bytes the
+/// bounded descriptor read returned, **before** the TOML decode, the tier build
+/// or any source read. A caller that must not validate or approve bytes it did
+/// not publish (`config edit`) therefore cannot be handed a peer's decoded
+/// content on any path — including the malformed-TOML and pending-pin ones that
+/// never reach a success report.
+pub(crate) fn load_expecting(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<ConfigReport> {
+    let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
+    load_with_content_approval(paths, expected, &mut policy)
+}
+
+/// [`load_expecting`] with the #736 pin policy supplied. Production passes
 /// [`crate::config_pins::PinsContentPolicy`]; tests use the same policy (a real
 /// `pins.json` is written and approved) or one with an observation hook.
 pub(crate) fn load_with_content_approval(
     paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
     approval: &mut dyn config_authority::ContentApprovalPolicy,
 ) -> Result<ConfigReport> {
     // One leaf-visit counter for the whole load (#735, D6): project tool lists,
@@ -2035,6 +2066,7 @@ pub(crate) fn load_with_content_approval(
             project,
             paths.home.as_deref(),
             paths.project_root.as_deref(),
+            expected,
             &mut work,
         )?,
         None => ProjectRead::unavailable(),
@@ -2547,6 +2579,7 @@ pub(crate) fn load_with_content_approval(
             entries: reports,
         },
         project_choices,
+        revision: project_revision,
         mount_work: work,
         pins,
     })
@@ -2602,7 +2635,7 @@ pub(crate) fn inspect_pinned_sources(
     // authority-bearing tier build: an unrelated broken `mounts`, `[network]` or
     // tool declaration must not stop a review of a valid `[[sources]]` table
     // (#739 finding 6). Malformed TOML and an invalid source table stay refusals.
-    let Some(document) = read_project_document(project)? else {
+    let Some(document) = read_project_document(project, None)? else {
         return Ok(crate::config_pins::PinInspection::empty());
     };
     let sources = declared_sources(paths, document.declared.sources.as_ref(), &project.config)?;
@@ -3416,9 +3449,10 @@ fn read_project_tier(
     project: &crate::project_config::ProjectTierPaths,
     home: Option<&Path>,
     project_root: Option<&Path>,
+    expected: Option<&crate::config_pins::ProjectRevision>,
     work: &mut config_mounts::MountExpansionWork,
 ) -> Result<ProjectRead> {
-    let Some(document) = read_project_document(project)? else {
+    let Some(document) = read_project_document(project, expected)? else {
         return Ok(ProjectRead::absent(&project.config));
     };
     let path = project.config.as_path();
@@ -3457,18 +3491,74 @@ struct ProjectDocument {
 
 fn read_project_document(
     project: &crate::project_config::ProjectTierPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
 ) -> Result<Option<ProjectDocument>> {
+    let path = project.config.as_path();
+    let Some((verified, bytes)) = (match read_verified_bytes(project, expected) {
+        Ok(found) => found,
+        // A caller that named a revision asked a question about identity, and every
+        // step below is part of the answer: an unsafe route, unreadable metadata, a
+        // final symlink, an authority refusal and a failed bounded read all leave
+        // the same fact — the bytes this caller may validate cannot be established —
+        // so each is the conflict sentence and never "your config does not load".
+        // Nothing was decoded on any of these paths, so no statement about a file's
+        // content is available.
+        Err(_) if expected.is_some() => return Err(revision_conflict(path)),
+        Err(error) => return Err(error),
+    }) else {
+        return Ok(None);
+    };
+    let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
+    // The comparison is here, on the revision these exact bytes carry and before
+    // anything decodes them: a caller that named a revision learns that its bytes
+    // are gone instead of being handed a peer's content, a peer's pending batch or
+    // a peer's parse error.
+    if let Some(expected) = expected
+        && *expected != revision
+    {
+        return Err(revision_conflict(path));
+    }
+    let (text, document) = parse_toml_table(path, &bytes)?;
+    check_project_document(path, &document)?;
+    let mut raw = decode_raw_config(path, text)?;
+    // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
+    // read `ALIAS:image` as an OCI reference: both need the declared source list,
+    // which is only known after this read.
+    let declared = ProjectDeclarations {
+        sources: raw.sources.take(),
+        image: raw.image.take(),
+    };
+    Ok(Some(ProjectDocument {
+        raw,
+        declared,
+        verified,
+        revision,
+    }))
+}
+
+/// The verified descriptor and the bytes read through it.
+type VerifiedBytes = (config_authority::VerifiedProject, Vec<u8>);
+
+/// Every step that establishes *which* file this is, and nothing that judges its
+/// content.
+fn read_verified_bytes(
+    project: &crate::project_config::ProjectTierPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<Option<VerifiedBytes>> {
+    let path = project.config.as_path();
     // Every store-route outcome is named, including the one that checks nothing
-    // (`Unchecked`, reachable only from a hand-built test tier).
+    // (`Unchecked`, reachable only from a hand-built test tier). A measured
+    // absence is an answer for a plain load and a conflict for an expectation.
     match crate::project_config::check_store_route(project)? {
-        crate::project_config::StoreRoute::Absent => return Ok(None),
+        crate::project_config::StoreRoute::Absent => return missing(path, expected),
         crate::project_config::StoreRoute::Present
         | crate::project_config::StoreRoute::Unchecked => {}
     }
-    let path = project.config.as_path();
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return missing(path, expected);
+        }
         Err(error) => return Err(safe_io_error("reading metadata for", path, &error)),
     }
 
@@ -3495,28 +3585,101 @@ fn read_project_document(
     let bytes = opened
         .read_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|error| safe_anyhow_error("reading", path, &error))?;
-    let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
-    let (text, document) = parse_toml_table(path, &bytes)?;
-    refuse_retired_keys(&document, path)?;
-    refuse_misplaced_root_only_keys(&document, path)?;
+    Ok(Some((verified, bytes)))
+}
+
+/// A measured absence, which a plain load reports and an expectation refuses.
+fn missing(
+    path: &Path,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<Option<VerifiedBytes>> {
+    match expected {
+        // Absent is not "the file I published under a different name": the bytes
+        // this caller may validate are gone, so the answer is a conflict.
+        Some(_) => Err(revision_conflict(path)),
+        None => Ok(None),
+    }
+}
+
+/// The one sentence a load gives when the project config is not the revision its
+/// caller named. It never says "your config does not load": nothing was decoded,
+/// so no statement about the file's content is available or wanted.
+fn revision_conflict(path: &Path) -> anyhow::Error {
+    anyhow::Error::new(RevisionConflict(path.to_path_buf()))
+}
+
+/// [`load_expecting`]'s typed refusal: the file on disk is not the revision the
+/// caller named. A caller that must report it as a conflict — `config edit` —
+/// downcasts this instead of matching message text.
+#[derive(Debug)]
+pub(crate) struct RevisionConflict(std::path::PathBuf);
+
+impl std::fmt::Display for RevisionConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "config: {}: the config changed after it was saved; this run read different bytes and \
+             will not validate, report or approve them",
+            crate::one_line::quoted_path(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for RevisionConflict {}
+
+/// The pure checks both the store read and `config::check_project_candidate`
+/// share: every named placement site over one parsed table.
+///
+/// Deliberately no descriptor, route, authority token, revision or approval — a
+/// candidate has none of those — and no `RawConfig` decode: an unknown root key,
+/// a wrong-typed `image` or an unresolvable `ALIAS:` reference stays a load-time
+/// error, which is what makes them `saved-but-unloadable` rather than pre-save
+/// refusals (`config edit`).
+fn check_project_document(path: &Path, document: &toml::Table) -> Result<()> {
+    refuse_retired_keys(document, path)?;
+    refuse_misplaced_root_only_keys(document, path)?;
     // `[network]` is checked for a misplaced `sources` here: the project config
     // is a tier that may grant egress (ADR-0076 R3).
-    misplaced_sources(&document, true)
+    misplaced_sources(document, true)
         .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
-    let mut raw = decode_raw_config(path, text)?;
-    // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
-    // read `ALIAS:image` as an OCI reference: both need the declared source list,
-    // which is only known after this read.
-    let declared = ProjectDeclarations {
-        sources: raw.sources.take(),
-        image: raw.image.take(),
-    };
-    Ok(Some(ProjectDocument {
-        raw,
-        declared,
-        verified,
-        revision,
-    }))
+    Ok(())
+}
+
+/// Would this exact byte string be publishable config, judged only by what can be
+/// decided without a store?
+///
+/// `agent-vm config edit` calls this on its buffer before it publishes anything.
+/// It checks TOML validity, the retired and misplaced-key rules and the declared
+/// `[[sources]]` shape — the same pure helpers, and the same decoder
+/// ([`declared_sources`]), that the loader uses — and nothing that needs a
+/// revision, a route or an approval. Everything else is deliberately post-save:
+/// an accepted candidate may still fail to load, and `edit` says so with the file
+/// already live.
+#[cfg_attr(not(test), allow(dead_code))] // `config edit`'s pre-save check
+pub(crate) fn check_project_candidate(paths: &ConfigPaths, bytes: &[u8]) -> Result<()> {
+    let path = project_config_for_check(paths)?;
+    let (_, document) = parse_toml_table(path, bytes)?;
+    check_project_document(path, &document)?;
+    if let Some(listed) = document.get("sources") {
+        // The same decoder the loader runs: entry shape, alias syntax and
+        // duplication, lexical source paths. It opens no file, so a source whose
+        // path does not exist yet is accepted here.
+        declared_sources(paths, Some(listed), path)?;
+    }
+    Ok(())
+}
+
+/// The config path a candidate check reports against. A candidate needs the
+/// captured project the store has, because that is the base `~/` and `./` paths
+/// in its own `[[sources]]` resolve against.
+#[cfg_attr(not(test), allow(dead_code))] // `check_project_candidate`'s context
+fn project_config_for_check(paths: &ConfigPaths) -> Result<&Path> {
+    match &paths.project {
+        Some(project) => Ok(project.config.as_path()),
+        None => Err(anyhow!(
+            "config: $HOME is unset, so there is no project config to check"
+        )),
+    }
 }
 
 /// Read, verify, decode, and validate a **non-default** `trust = true` source
@@ -9810,6 +9973,287 @@ mod tests {
         assert_eq!(report.sources().entries().len(), limit);
     }
 
+    // -- #739 `config edit`: the pure pre-save candidate check ---------------
+
+    /// One row of the candidate table: a body, and whether publishing it is
+    /// refused before the save.
+    fn candidate(f: &SourcesFixture, body: &str) -> Result<()> {
+        check_project_candidate(&f.paths(), body.as_bytes())
+    }
+
+    fn source_file(f: &SourcesFixture, body: &str) -> PathBuf {
+        f.write_repo("conf/agent-vm.toml", body)
+    }
+
+    #[test]
+    fn the_candidate_check_accepts_what_needs_a_store_or_a_launch_to_judge() {
+        let f = SourcesFixture::new();
+        let existing = source_file(&f, "# a valid trusted source\n");
+        for (label, body) in [
+            (
+                "the seed",
+                crate::project_config::HOME_SOURCES_SEED.to_owned(),
+            ),
+            // A source selection whose alias is not declared is an OCI reference
+            // to the loader, so the check cannot refuse it without the store.
+            (
+                "nope:image",
+                format!(
+                    "image = \"nope:image\"\n{}",
+                    crate::project_config::HOME_SOURCES_SEED
+                ),
+            ),
+            (
+                "a source whose file does not exist yet",
+                "[[sources]]\nname = \"repo\"\npath = \"./conf/not-yet.toml\"\ntrust = true\n"
+                    .to_owned(),
+            ),
+            // Typed decode and launch resolution are deliberately post-save.
+            (
+                "an unknown root key",
+                format!(
+                    "unheard_of = 7\n{}",
+                    crate::project_config::HOME_SOURCES_SEED
+                ),
+            ),
+            ("a wrong-typed root image", "image = 7\n".to_owned()),
+            (
+                "an unresolved tool reference",
+                "use_tools = [\"repo:nope\"]\n".to_owned(),
+            ),
+            (
+                "an unresolved set choice",
+                "use_mounts = [\"repo:nope\"]\nuse_egress = [\"repo:nope\"]\n".to_owned(),
+            ),
+            (
+                "a trusted source that exists",
+                format!(
+                    "[[sources]]\nname = \"repo\"\npath = {:?}\ntrust = true\n",
+                    existing.display().to_string()
+                ),
+            ),
+        ] {
+            assert!(
+                candidate(&f, &body).is_ok(),
+                "{label} is accepted before the save: {:?}",
+                candidate(&f, &body)
+            );
+        }
+    }
+
+    #[test]
+    fn the_candidate_check_refuses_every_static_shape_it_names() {
+        let f = SourcesFixture::new();
+        let rows: [(&str, &str, &str); 10] = [
+            (
+                "invalid TOML",
+                "[[sources]\nname = \"repo\"\n",
+                "invalid TOML",
+            ),
+            (
+                "a retired key",
+                "allow_tools = []\n",
+                "allow_tools is retired",
+            ),
+            (
+                "a misplaced root-only key",
+                "[network]\nallow_lan = true\ndefault_tools = []\n",
+                "default_tools at [network]",
+            ),
+            (
+                "sources under [network]",
+                "[network]\nsources = []\n",
+                "sources",
+            ),
+            (
+                "an unknown key inside a source entry",
+                "[[sources]]\nname = \"repo\"\npath = \"./x.toml\"\nbogus = 1\n",
+                "sources[0]: unknown key",
+            ),
+            (
+                "a bad alias",
+                "[[sources]]\nname = \"Repo\"\npath = \"./x.toml\"\n",
+                "sources[0].name: an alias is",
+            ),
+            (
+                "a duplicate alias",
+                "[[sources]]\nname = \"repo\"\npath = \"./x.toml\"\n\
+                 [[sources]]\nname = \"repo\"\npath = \"./y.toml\"\n",
+                "already declared by sources[0]",
+            ),
+            (
+                "a non-boolean trust",
+                "[[sources]]\nname = \"repo\"\npath = \"./x.toml\"\ntrust = \"yes\"\n",
+                "sources[0].trust: must be true or false",
+            ),
+            (
+                "a non-boolean allow",
+                "[[sources]]\nname = \"repo\"\npath = \"./x.toml\"\nallow = \"yes\"\n",
+                "sources[0].allow: must be true or false",
+            ),
+            (
+                "a malformed source path",
+                "[[sources]]\nname = \"repo\"\npath = \" ./x.toml\"\n",
+                "sources[0].path:",
+            ),
+        ];
+        for (label, body, expected) in rows {
+            let error = candidate(&f, body).expect_err(label);
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{label}: {text}");
+        }
+    }
+
+    /// The check refuses exactly what the loader refuses at the same sites, so a
+    /// pre-save acceptance cannot come from a laxer reading of one document.
+    #[test]
+    fn the_candidate_check_and_the_loader_agree_on_every_static_shape() {
+        let f = SourcesFixture::new();
+        for (label, body) in [
+            ("invalid TOML", "[[sources]\nname = \"repo\"\n"),
+            ("a retired key", "allow_tools = []\n"),
+            (
+                "a misplaced root-only key",
+                "[network]\nallow_lan = true\ndefault_tools = []\n",
+            ),
+            ("sources under [network]", "[network]\nsources = []\n"),
+            (
+                "an unknown key inside a source entry",
+                "[[sources]]\nname = \"repo\"\npath = \"./x.toml\"\nbogus = 1\n",
+            ),
+            (
+                "a bad alias",
+                "[[sources]]\nname = \"Repo\"\npath = \"./x.toml\"\n",
+            ),
+            (
+                "a malformed source path",
+                "[[sources]]\nname = \"repo\"\npath = \" ./x.toml\"\n",
+            ),
+        ] {
+            f.write_project(body);
+            assert!(
+                candidate(&f, body).is_err(),
+                "{label}: the candidate check accepts it"
+            );
+            assert!(load(&f.paths()).is_err(), "{label}: the loader accepts it");
+        }
+    }
+
+    // -- #739 part C: the revision a load reports and the one it expects ------
+
+    fn revision_of(path: &Path) -> crate::config_pins::ProjectRevision {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(path).unwrap();
+        let identity = crate::host_paths::FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        crate::config_pins::ProjectRevision::of(identity, &std::fs::read(path).unwrap())
+    }
+
+    #[test]
+    fn the_report_carries_the_revision_it_read_and_an_absent_tier_carries_none() {
+        let f = SourcesFixture::new();
+        let body = crate::project_config::HOME_SOURCES_SEED;
+        f.write_project(body);
+        let report = load(&f.paths()).unwrap();
+        assert_eq!(report.revision(), Some(&revision_of(f.project_config())));
+
+        let absent = SourcesFixture::new();
+        let report = load(&absent.paths()).unwrap();
+        assert!(
+            report.revision().is_none(),
+            "no project file means no revision, not an empty one"
+        );
+    }
+
+    #[test]
+    fn load_expecting_reads_the_revision_it_names_and_refuses_any_other() {
+        let f = SourcesFixture::new();
+        let body = crate::project_config::HOME_SOURCES_SEED;
+        f.write_project(body);
+        let published = revision_of(f.project_config());
+        let report = load_expecting(&f.paths(), Some(&published)).expect("the live revision loads");
+        assert_eq!(report.revision(), Some(&published));
+
+        // Different bytes in the same inode: the digest half refuses.
+        let rewritten = format!("{body}# peer-marker\n");
+        std::fs::write(f.project_config(), &rewritten).unwrap();
+        let error = load_expecting(&f.paths(), Some(&published)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the config changed after it was saved"),
+            "{error:#}"
+        );
+        assert!(
+            !format!("{error:#}").contains("peer-marker"),
+            "the refusal never quotes the peer's content: {error:#}"
+        );
+
+        // The same bytes in a different inode: the identity half refuses, and the
+        // digest alone would have accepted this.
+        let replacement = f.project_config().with_extension("replacement");
+        std::fs::write(&replacement, body).unwrap();
+        std::fs::rename(&replacement, f.project_config()).unwrap();
+        assert_eq!(
+            crate::config_pins::ContentHash::of(body.as_bytes()),
+            crate::config_pins::ContentHash::of(&std::fs::read(f.project_config()).unwrap()),
+            "the control: byte-for-byte identical content"
+        );
+        let error = load_expecting(&f.paths(), Some(&published)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the config changed after it was saved"),
+            "{error:#}"
+        );
+
+        // And a genuinely matching revision still loads afterwards.
+        let fresh = revision_of(f.project_config());
+        load_expecting(&f.paths(), Some(&fresh)).expect("the replaced revision loads");
+    }
+
+    #[test]
+    fn an_absent_file_refuses_an_expectation_and_reports_absence_without_one() {
+        let f = SourcesFixture::new();
+        let body = crate::project_config::HOME_SOURCES_SEED;
+        f.write_project(body);
+        let published = revision_of(f.project_config());
+        std::fs::remove_file(f.project_config()).unwrap();
+        let error = load_expecting(&f.paths(), Some(&published)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the config changed after it was saved"),
+            "an absent file is a conflict, not a semantic failure: {error:#}"
+        );
+        assert!(
+            load_expecting(&f.paths(), None)
+                .unwrap()
+                .revision()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_malformed_replacement_refuses_as_a_conflict_before_the_decode() {
+        let f = SourcesFixture::new();
+        let body = crate::project_config::HOME_SOURCES_SEED;
+        f.write_project(body);
+        let published = revision_of(f.project_config());
+        std::fs::write(f.project_config(), "[[sources]\nname = \"repo\"\n").unwrap();
+        let error = load_expecting(&f.paths(), Some(&published)).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("the config changed after it was saved"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("invalid TOML"),
+            "the peer's parse error is never this run's answer: {text}"
+        );
+        // The control: without an expectation the same bytes are a parse error.
+        assert!(
+            format!("{:#}", load(&f.paths()).unwrap_err()).contains("invalid TOML"),
+            "the same bytes are a decode failure for a plain load"
+        );
+    }
+
     /// A valid TOML body of exactly `size` bytes: one comment line, so a fixture
     /// can be large without declaring anything.
     fn comment_config(size: usize) -> String {
@@ -15444,7 +15888,7 @@ args = 7
             &self,
             approval: &mut dyn config_authority::ContentApprovalPolicy,
         ) -> Result<ConfigReport> {
-            load_with_content_approval(&self.paths(), approval)
+            load_with_content_approval(&self.paths(), None, approval)
         }
     }
 

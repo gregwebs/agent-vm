@@ -4989,10 +4989,10 @@ fn ledger() -> Vec<Row> {
             // save that publishes them replaces the inode, mode and mtime anyway.
             name: r#"project-writer-unchanged-renames"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        if let ConfigFileState::Present { bytes, .. } = &live
+            old: r#"        if let ConfigFileState::Present { identity, bytes } = &live
             && bytes.as_bytes() == new_bytes
         {"#,
-            new: r#"        if let ConfigFileState::Present { bytes, .. } = &live
+            new: r#"        if let ConfigFileState::Present { identity, bytes } = &live
             && false
             && bytes.as_bytes() == new_bytes
         {"#,
@@ -5209,7 +5209,11 @@ fn ledger() -> Vec<Row> {
             old: r#"    store.save(snapshot, bytes)
 }"#,
             new: r#"    if plan.bytes().is_none() {
-        return Ok(ConfigSave::Unchanged);
+        return Ok(ConfigSave::Unchanged(
+            snapshot
+                .revision()
+                .expect("an unchanged plan has a measured revision"),
+        ));
     }
     store.save(snapshot, bytes)
 }"#,
@@ -6075,6 +6079,563 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
+        // `config edit` (#739 part C), plus the pty helper its PTY controls drain
+        // through. Each row removes one check the verb's own integration or PTY
+        // control names, so the control has to fail by that assertion: publication
+        // where it must refuse, an accepted unloadable catalog, a save after an
+        // interrupt (at the spawn and between the guard and the spawn), a retry that
+        // ignores a replaced lock, a retry that re-reads the store and one that
+        // reseeds from the operator's draft, a question read while this process
+        // lost the terminal's foreground, a scratch root admitted inside the store,
+        // and a drain that follows the writer.
+        Row {
+            // A static refusal publishes nothing. A mutant that skips the check
+            // writes the invalid bytes, so the row's "the live file is unchanged"
+            // assertion is what fails — not merely a non-zero exit.
+            name: r#"edit-skips-the-static-check"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Err(refusal) = config::check_project_candidate(paths, bytes) {"#,
+            new: r#"    if let Err(refusal) = config::check_project_candidate(paths, bytes)
+        .map(|_| ())
+        .or(Ok::<(), anyhow::Error>(()))
+    {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_static_refusal_publishes_nothing_and_keeps_the_edited_copy"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Both passes build the launch catalog. A mutant that accepts any
+            // `load` report publishes a config whose `ALIAS:tool` cannot resolve
+            // and exits 0.
+            name: r#"edit-accepts-an-unloadable-catalog"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    match report.into_launch_catalog() {"#,
+            new: r#"    match Ok::<(), anyhow::Error>(()) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_dangling_tool_reference_is_reported_and_the_catalog_is_built"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A delivery this process recorded vetoes publication even when the
+            // editor handled the signal and exited 0. Both halves of the section-6
+            // boundary are controls: a delivery **while the editor runs**, and a
+            // delivery **after the guard is installed and before the spawn** — the
+            // window a per-attempt reset placed after the spawn would erase, which
+            // the pre-spawn control observes and neither control can miss.
+            name: r#"edit-publishes-after-an-interrupt"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(signal) = arrived {"#,
+            new: r#"    if let Some(signal) = arrived.filter(|_| false) {"#,
+            run: Run::AgentTest(r#"config_cmd_pty"#, r#"an_interrupt_"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Closing an attempt's window is not a reset. A mutant that closes it
+            // again just before the retry moves the base to whatever the count reads
+            // *then* — after the question — so the delivery that arrived between the
+            // decision and the retry is erased and the second editor runs.
+            name: r#"edit-clears-the-window-before-the-retry"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                        draft = Some(bytes);"#,
+            new: r#"                        let _ = signals.close_attempt();
+                        draft = Some(bytes);"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_interrupt_after_the_decision_refuses_the_reedit_before_a_second_editor"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The arrival is counted against the next attempt before it has an
+            // editor. A mutant that skips that check starts the second editor and
+            // publishes its zero-exit bytes.
+            name: r#"edit-retry-spawns-despite-an-arrival"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(signal) = signals.pending() {"#,
+            new: r#"    if let Some(signal) = None::<libc::c_int> {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_interrupt_after_the_decision_refuses_the_reedit_before_a_second_editor"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The receipt's route is compared whole, not by levels alone: nothing
+            // else in it names `config.lock`, so dropping the lock starts a second
+            // editor and publishes this run's bytes under the peer's coordination
+            // epoch even though `config.toml` is untouched.
+            name: r#"edit-retry-ignores-the-lock-identity"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"            self.route.lock != observation.route.lock,"#,
+            new: r#"            false,"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_peer_that_replaces_only_the_lock_refuses_the_reedit"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The retry is bounded by the writer's **receipt**, not by the snapshot
+            // the advisory takes afterwards. A receipt compared only by revision
+            // accepts a `config.lock` replaced between the writer releasing its lock
+            // and that snapshot, so the retry starts a second editor and publishes
+            // under a coordination epoch this run never held.
+            name: r#"edit-retry-accepts-a-lock-replaced-before-the-advisory"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                Some(receipt) => receipt.change_since(&fresh),"#,
+            new: r#"                Some(receipt) => receipt.change_since(&fresh).filter(|_| fresh.revision() != Some(*receipt.revision())),"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_lock_replaced_before_the_advisory_refuses_the_reedit"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Admission refuses a scratch root inside the project's config store,
+            // and a store that does not exist yet is decided by the same rule. A
+            // mutant that skips the comparison admits the store directory itself
+            // and a name below an uncreated one, so the run puts the edited copy
+            // beside `config.lock` and `pins.json` instead of refusing.
+            name: r#"edit-admits-a-root-inside-the-store"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(refusal) = store_refusal(&spelled, store_dir) {"#,
+            new: r#"        if let Some(refusal) = store_refusal(&spelled, store_dir).filter(|_| false) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_scratch_root_inside_a_store_that_does_not_exist_yet_is_refused"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Admission judges the root's own owner and mode, and then every
+            // directory above it. A mutant that skips that second walk admits a
+            // root under a `0777` non-sticky parent, so the run hands the editor a
+            // name a peer can repoint for as long as the copy is held.
+            name: r#"edit-admits-a-root-under-an-open-parent"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(refusal) = parent_refusal(&path) {"#,
+            new: r#"        if let Some(refusal) = parent_refusal(&path).filter(|_| false) {"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_scratch_root_under_a_world_writable_parent_is_refused"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // One drain call is bounded by its own clock. Without that check the
+            // drain follows the writer: a descendant that keeps the slave open and
+            // writing holds `Drop` inside the drain instead of reaching `try_wait`.
+            name: r#"pty-drain-follows-the-writer"#,
+            path: r#"crates/agent-vm/tests/support/pty.rs"#,
+            old: r#"        if remaining.is_zero() {
+            return Ok(());
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"pty_driver"#,
+                r#"the_drop_returns_when_a_trickling_writer_outlasts_the_slice"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // One read call is bounded too, by the slice's own deadline. Without that
+            // check the read loop follows the writer byte for byte and never returns
+            // to the drain, so `reap_draining` never observes its caller's deadline.
+            name: r#"pty-read-follows-the-writer"#,
+            path: r#"crates/agent-vm/tests/support/pty.rs"#,
+            old: r#"        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Still open, out of time: the same answer `EAGAIN` gives below.
+            return Ok(true);
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"pty_driver"#,
+                r#"one_drain_call_returns_to_the_reaper_while_a_writer_never_pauses"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A pre-save retry re-reads the store too. A mutant that keeps the
+            // snapshot it started from never notices that a peer replaced the file,
+            // so it starts a second editor and reports a stale save instead of
+            // naming the replacement and keeping the operator's draft.
+            name: r#"edit-retry-skips-the-store-recheck"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let attempt_base = if attempt == 0 {"#,
+            new: r#"        let attempt_base = if cas.is_none() {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_refuses_a_replaced_file_and_keeps_the_draft"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The retry seeds the next editor from the bytes the operator wrote. A
+            // mutant that seeds from the file hands back the version they already
+            // corrected, which is the loss this verb exists to avoid.
+            name: r#"edit-retry-reseeds-from-the-file"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let seed = match draft.take() {
+            Some(draft) => draft,
+            None => match attempt_base.bytes() {
+                Some(bytes) => bytes.as_bytes().to_vec(),
+                None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+            },
+        };"#,
+            new: r#"        let seed = match attempt_base.bytes() {
+            Some(bytes) => bytes.as_bytes().to_vec(),
+            None => HOME_SOURCES_SEED.as_bytes().to_vec(),
+        };"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_retry_edits_the_operators_rejected_draft"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The held descriptor is not the path the editor was handed. A mutant that
+            // checks only the leaf under that descriptor still reads the original
+            // while the absolute path names another directory, so both displacement
+            // controls see an editor start on, or bytes read from, the wrong name.
+            name: r#"edit-scratch-checks-only-the-held-descriptor"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(why) = route_displacement(&self.path) {
+            return Some(why);
+        }
+        let Ok(absolute) = rustix::fs::statat(
+            rustix::fs::CWD,
+            self.path.as_path(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) else {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
+            );
+        };
+        if identity(&absolute) != identity(&ours) {
+            return Some(
+                "no longer names the scratch directory this run created, because a parent \
+                 directory was replaced",
+            );
+        }
+        let Some(parent) = self.path.parent() else {
+            return Some("has no parent directory to verify");
+        };
+        let (Ok(root), Ok(admitted)) = (
+            rustix::fs::statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW),
+            rustix::fs::fstat(&self.root),
+        ) else {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        };
+        if identity(&root) != identity(&admitted) {
+            return Some(
+                "is no longer under the temporary directory this run admitted, because a parent \
+                 directory was replaced",
+            );
+        }
+        None"#,
+            new: r#"        None"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_displaced_scratch_root"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Every component of the route the editor is handed must be a real
+            // directory. A mutant that stats only the whole path follows a symlinked
+            // ancestor, so a peer above the admitted root can substitute one and keep
+            // every identity below it.
+            name: r#"edit-scratch-follows-a-symlinked-ancestor"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(why) = route_displacement(&self.path) {
+            return Some(why);
+        }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_symlinked_ancestor_above_the_admitted_root_is_refused_before_the_editor"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Cleanup acts only on a directory whose name still denotes it. A mutant
+            // that proceeds anyway deletes the held copy's own bytes while reporting
+            // the copy as held, and leaves the peer's replacement to be named as the
+            // kept original.
+            name: r#"edit-cleanup-deletes-what-it-cannot-name"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if let Some(why) = self.displacement() {
+            let _ = writeln!(
+                std::io::stderr(),"#,
+            new: r#"        if let Some(why) = None::<&'static str> {
+            let _ = writeln!(
+                std::io::stderr(),"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_replacement_at_the_scratch_name_survives_the_cleanup_of_a_successful_run"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The edited copy must be owned by this user. A mutant that never compares
+            // accepts a copy another user could have written between `openat` and the
+            // read, which the foreign-owner fixture reports as a saved config.
+            name: r#"edit-accepts-a-foreign-owned-copy"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        if facts.uid != self.expected_owner() {"#,
+            new: r#"        if facts.uid != self.expected_owner() && false {"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_foreign_owned"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // What this run's approval commit recorded is its own fact. A mutant that
+            // renders "the approval this run recorded stands" for a review that
+            // recorded nothing makes a later failure claim an approval nobody made.
+            name: r#"edit-claims-an-approval-it-never-recorded"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Nothing => "no source was approved in this run".to_owned(),"#,
+            new: r#"            Self::Nothing => "the approval this run recorded stands".to_owned(),"#,
+            run: Run::AgentBin(r#"config_cmd::edit::tests::a_commit_is_reported"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A receipt that failed after the commit point is carried, not dropped:
+            // the approvals are on disk and the operator is owed both facts.
+            name: r#"edit-drops-the-receipt-error"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Recorded {
+                count,
+                receipt: Some(error),
+            } => format!(
+                "{count} source(s) were approved and recorded in this run, but the receipt could \
+                 not be printed: {error:#}"
+            ),"#,
+            new: r#"            Self::Recorded {
+                count,
+                receipt: Some(_),
+            } => format!("{count} source(s) were approved and recorded in this run"),"#,
+            run: Run::AgentBin(r#"config_cmd::edit::tests::a_commit_is_reported"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The marker check is not a pre-commit-only preflight: a removal staged
+            // while the operator answered must be reported by the reload, with what
+            // this run recorded beside it.
+            name: r#"edit-reload-skips-the-removal-marker"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        say(
+            err,
+            format_args!(
+                "config: {} {}; {}; {error:#}",
+                wrote.clause(),
+                crate::one_line::quoted_path(config_path),
+                commit.recorded()
+            ),
+        )?;
+        return Ok(Step::Done(1));
+    }
+"#,
+            new: r#""#,
+            run: Run::AgentTest(r#"config_cmd_pty"#, r#"a_removal_marker_after_the_commit"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A static refusal on a retry says nothing *more* was written, because an
+            // earlier save in the same run is live. A mutant that says "nothing was
+            // written" contradicts the file it just wrote.
+            name: r#"edit-retry-refusal-claims-nothing-was-written"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"        let written = if *wrote_ever {
+            "nothing more was written; the config this run saved earlier stands"
+        } else {
+            "nothing was written"
+        };"#,
+            new: r#"        let written = "nothing was written";"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_on_a_retry_says_nothing_more_was_written"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A read that cannot establish the published revision is a conflict. A
+            // mutant that lets it fall through reports the saved file's content as
+            // the reason, which was never decoded.
+            name: r#"edit-blames-the-content-of-an-unverifiable-read"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"        Err(_) if expected.is_some() => return Err(revision_conflict(path)),"#,
+            new: r#"        Err(_) if false => return Err(revision_conflict(path)),"#,
+            run: Run::AgentTest(r#"config_cmd"#, r#"a_replacement_that_cannot_be_verified"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // Creating the store's config from its own seed is named `created`, not
+            // `saved`: nothing of the operator's was published.
+            name: r#"edit-collapses-created-into-saved"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Created => "created","#,
+            new: r#"            Self::Created | Self::Unchanged => "saved","#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"edit_hands_the_editor_an_owner_only_copy"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The write flag is set only when the writer really wrote. A mutant that
+            // sets it for a verified no-op makes a later refusal claim an earlier
+            // save that never happened.
+            name: r#"edit-counts-a-no-op-as-a-write"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(receipt) = &receipt {
+        *wrote_ever = true;"#,
+            new: r#"    *wrote_ever = true;
+    if let Some(receipt) = &receipt {"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_static_refusal_after_a_no_op_claims_no_earlier_save"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // A no-op is `unchanged`, not `saved`: the writer was never called, so a
+            // sentence that says `saved` claims a publication this run did not make.
+            name: r#"edit-calls-a-no-op-saved"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"            Self::Unchanged => "unchanged","#,
+            new: r#"            Self::Unchanged => "saved","#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"an_unchanged_buffer_is_never_rewritten_and_the_writer_is_not_called"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The reload is a read, not an assumption: a mutant that reports it as
+            // healthy skips the second catalog build, which is the half of the row
+            // that only the reload can catch.
+            name: r#"edit-reload-reports-what-it-assumed"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    let observed = validate(paths, revision);"#,
+            new: r#"    let observed = Validation::Loads;"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"an_approved_source_whose_catalog_fails_only_after_the_approval_exits_one"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The reload's conflict sentence says only what that path knows: it never
+            // read the replacement, so it cannot say what the current bytes need.
+            name: r#"edit-claims-a-new-approval-is-needed"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"                    "config edit: {}: the config changed after {}; {}; this run did not approve or \
+                     validate the current bytes","#,
+            new: r#"                    "config edit: {}: the config changed after {}; {}; a new approval is \
+                     needed for the current bytes","#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"a_replacement_after_the_commit_refuses_the_reload_and_keeps_the_approval"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The removal marker outranks the revision comparison in the advisory: a
+            // mutant that compares first reports a conflict about bytes the removal
+            // has already unlinked, instead of the Part A sentence.
+            name: r#"edit-advisory-compares-before-the-marker"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    if let Some(tier) = paths.project.as_ref()
+        && let Err(error) = refuse_live_removal(tier, "edit")
+    {
+        return Err(Advisory::Removal(error));
+    }
+    // A store that cannot be read back at all has not established that the published"#,
+            new: r#"    // A store that cannot be read back at all has not established that the published"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_live_marker_with_the_config_already_unlinked_is_the_removal_report"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The question's flush discards every byte queued before it. A mutant
+            // that skips the flush leaves a prequeued `y` for the reader, which
+            // starts the second editor the row's counter counts.
+            name: r#"edit-question-skips-the-input-flush"#,
+            path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
+            old: r#"    terminal.discard_pending_input()?;
+"#,
+            new: r#""#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"queued_input_before_the_flush_cannot_answer_the_reedit_question"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // The foreground is verified again after the question is rendered, at
+            // the re-edit boundary. A mutant that goes straight to the input flush
+            // raises SIGTTOU and stops, which the row observes as a stopped child
+            // rather than as an unanswered read.
+            name: r#"edit-question-skips-the-foreground-recheck"#,
+            path: r#"crates/agent-vm/src/config_pins/prompt.rs"#,
+            old: r#"    terminal.verify_foreground()?;
+    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)"#,
+            new: r#"    // The boundary immediately before the flush: a test that means "the flush was
+    // never entered" observes this stage never arriving, which the refusal sentence
+    // alone cannot establish.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::InputFlush)"#,
+            run: Run::AgentTest(
+                r#"config_cmd_pty"#,
+                r#"losing_the_foreground_after_the_reedit_question"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
     ]
 }
 
@@ -6497,7 +7058,7 @@ fn judge(
             // The harness package holds only the crate this row mutates, so the
             // package scope is the target.
             Run::Crate(_) => None,
-            _ => Some(mutation_target(row.path)),
+            _ => Some(mutation_target(row)),
         };
         let artifacts = package_artifacts(text, &copy.join(package), target);
         let name = target.unwrap_or_else(|| package_name(package));
@@ -6659,8 +7220,16 @@ fn same_file(path: &str, package: &Path) -> bool {
 }
 
 /// The cargo target whose compilation carries a mutation in this file.
-fn mutation_target(path: &str) -> &str {
-    match path.strip_prefix("crates/agent-vm/tests/") {
+fn mutation_target(row: &Row) -> &str {
+    match row.path.strip_prefix("crates/agent-vm/tests/") {
+        // A `tests/support/` file is not a target: it is compiled into each test
+        // binary that `#[path]`-includes it, which the row names. Reading the
+        // support file as its own target reported "never compiled" for a mutation
+        // cargo had in fact rebuilt.
+        Some(stem) if stem.starts_with("support/") => match row.run {
+            Run::AgentTest(target, _) => target,
+            _ => "agent-vm",
+        },
         Some(stem) => stem.trim_end_matches(".rs"),
         None => "agent-vm",
     }

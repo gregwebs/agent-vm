@@ -1115,9 +1115,10 @@ impl fmt::Display for UnapprovedSources {
                 crate::one_line::quoted_path(source.key.as_path()),
             )?;
         }
-        // The alternate path is an eligible *launch*: `doctor`, help and the
-        // built-ins print this refusal too, and none of them can prompt. The
-        // batch commands are the non-interactive workflow this release ships.
+        // The alternate path is an eligible *launch* or a dispatched `config`
+        // verb: `doctor`, help and the built-ins print this refusal too, and none
+        // of them can prompt. `config edit` prints `config approve` as its own
+        // advice when it has no terminal, which is the same workflow.
         if count == 1 {
             formatter.write_str(
                 "review the change with `agent-vm config diff` and approve it with \

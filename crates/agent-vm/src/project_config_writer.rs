@@ -1,12 +1,16 @@
 //! Create-or-replace a project's host-managed `config.toml` under
 //! `$HOME/.config/agent-vm/projects/<64-hex-id>/` (#737 `image set-default`,
-//! #739 `agent-vm config show|rm`).
+//! #739 `agent-vm config show|rm|edit`).
 //!
 //! This module owns the *bytes-out* half of a project config write: a verified
 //! route, a permanent coordination inode, a raw snapshot, a
 //! compare-and-publish that refuses a base which is no longer live, and the pure
 //! editor that computes the exact bytes of a root `image` edit from the snapshot's
-//! bytes ([`plan_image_edit`]).
+//! bytes ([`plan_image_edit`]). A successful save also returns the **published
+//! revision**: the staged descriptor's identity and the digest of the bytes
+//! written, measured before the rename and handed back only after it succeeds, so
+//! a caller can validate and approve exactly what it published without a second
+//! pathname lookup.
 //!
 //! # The root `image` is spliced, never re-serialised (ADR-0078 D4)
 //!
@@ -104,9 +108,9 @@
 //! one syscall — a same-user in-place write landing between them is out of
 //! contract.
 
-// `image set-default` consumes the write path ([`ProjectConfigStore::existing_bytes`],
-// [`ProjectConfigStore::snapshot`], [`ProjectConfigStore::save`] and
-// [`plan_image_edit`]). The rest — the edit descriptions a caller reports from and
+// `image set-default` and `agent-vm config edit` consume the write path
+// ([`ProjectConfigStore::existing_bytes`], [`ProjectConfigStore::snapshot`],
+// [`ProjectConfigStore::save`] and [`plan_image_edit`]). The rest — the edit descriptions a caller reports from and
 // the interleaving seams — is test-only and marked so where it is declared; there is
 // no module-wide dead-code allowance, so a retired verb cannot hide here.
 
@@ -124,10 +128,11 @@ use rustix::io::Errno;
 
 use crate::boot_image::ImageRef;
 use crate::config_authority::{DirFacts, authority_dir_refusal, raw_mode_u32};
+use crate::config_pins::ProjectRevision;
 use crate::host_paths::{
     FileIdentity, FinalComponent, FlockWait, HostFileFacts, OpenNoFollowOutcome, OpenedDirFacts,
-    OpenedLock, ReadBoundedError, atomic_write_at_with_prefix_and_pre_rename, current_euid,
-    flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
+    OpenedLock, ReadBoundedError, atomic_write_at_with_prefix_pre_rename_and_identity,
+    current_euid, flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
     open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
 use crate::one_line::quoted_path;
@@ -528,10 +533,16 @@ impl ProjectConfigStore {
         if crate::config_pins::store::removal_pending(&store.fd) {
             return Ok(ConfigSave::Refused(ConfigConflict::RemovalPending));
         }
-        if let ConfigFileState::Present { bytes, .. } = &live
+        if let ConfigFileState::Present { identity, bytes } = &live
             && bytes.as_bytes() == new_bytes
         {
-            return Ok(ConfigSave::Unchanged);
+            // The under-lock verified bytes and the identity they were read from:
+            // no temporary was created, so this is the same evidence a staged
+            // publication carries, taken from the read that decided not to write.
+            return Ok(ConfigSave::Unchanged(ProjectRevision::of(
+                *identity,
+                bytes.as_bytes(),
+            )));
         }
         let veto: std::cell::Cell<Option<ConfigConflict>> = std::cell::Cell::new(None);
         let published = self.write_config(store, new_bytes, seams, || {
@@ -566,10 +577,25 @@ impl ProjectConfigStore {
             }
         });
         match published {
-            Ok(()) => Ok(match live {
-                ConfigFileState::Absent => ConfigSave::Created,
-                ConfigFileState::Present { .. } => ConfigSave::Replaced,
-            }),
+            Ok(identity) => {
+                // Built before the writer returned and only reported now, after the
+                // rename succeeded: the digest is of the exact bytes that were
+                // written and the identity is the staged descriptor's. The route and
+                // lock are the ones this write was serialized on, which is why they
+                // travel with it: a snapshot taken from here on is an observation,
+                // and may already name a different `config.lock`.
+                let receipt = PublicationReceipt {
+                    route: RouteIdentity {
+                        levels: locked.levels,
+                        lock: Some(locked.lock),
+                    },
+                    revision: ProjectRevision::of(identity, new_bytes),
+                };
+                Ok(match live {
+                    ConfigFileState::Absent => ConfigSave::Created(receipt),
+                    ConfigFileState::Present { .. } => ConfigSave::Replaced(receipt),
+                })
+            }
             // A conflict the final check observed is a typed answer, not an error:
             // #739 keeps the edited bytes and re-snapshots on it.
             Err(error) => match veto.get() {
@@ -582,14 +608,16 @@ impl ProjectConfigStore {
     /// Publish the replacement through the one `host_paths` writer core.
     ///
     /// Under `#[cfg(test)]` a seam substitutes one failing step of that same
-    /// algorithm, so the state a fault leaves behind is production's state.
+    /// algorithm, so the state a fault leaves behind is production's state. The
+    /// identity returned is the staged temporary's, measured before the rename and
+    /// therefore the inode now live at `config.toml`.
     fn write_config(
         &self,
         store: &DirLevel,
         data: &[u8],
         seams: &Seams<'_>,
         before_rename: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<FileIdentity> {
         let config = self.config_path();
         let name = OsStr::new(CONFIG_FILE);
         #[cfg(test)]
@@ -605,7 +633,7 @@ impl ProjectConfigStore {
             );
         }
         let _ = seams;
-        atomic_write_at_with_prefix_and_pre_rename(
+        atomic_write_at_with_prefix_pre_rename_and_identity(
             &store.fd,
             TEMP_PREFIX,
             name,
@@ -836,12 +864,71 @@ pub(crate) struct ConfigSnapshot {
     file: ConfigFileState,
 }
 
+/// Which of the three things a store observation records a later one found
+/// different.
+///
+/// A comparison that answered only "different" could not be reported honestly:
+/// `config edit` printed "the config was replaced" for a store whose only change
+/// was a replaced `config.lock`, while the file still held the bytes that run had
+/// just written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreChange {
+    /// A directory of the route from `$HOME` down to the store.
+    Route,
+    /// `config.lock`: a different coordination inode, or none where one was.
+    Lock,
+    /// `config.toml`: a different file, different bytes, or a different presence.
+    ConfigFile,
+    /// More than one of those.
+    Several,
+}
+
+impl StoreChange {
+    /// Which parts a comparison found different, from the three it compares.
+    fn of(route: bool, lock: bool, file: bool) -> Option<Self> {
+        match (route, lock, file) {
+            (false, false, false) => None,
+            (true, false, false) => Some(Self::Route),
+            (false, true, false) => Some(Self::Lock),
+            (false, false, true) => Some(Self::ConfigFile),
+            _ => Some(Self::Several),
+        }
+    }
+
+    /// The clause a refusal prints after the config's path: it names only the part
+    /// the comparison found different, never one it did not.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Route => "a directory above the config changed while you were editing",
+            Self::Lock => "the config.lock changed while you were editing",
+            Self::ConfigFile => "the config changed while you were editing",
+            Self::Several => {
+                "the config store changed in more than one place while you were editing"
+            }
+        }
+    }
+}
+
 impl ConfigSnapshot {
     /// The identity of the coordination lock this observation found, if the store
     /// already had one. `None` is a store whose first lock the save will create.
     #[cfg_attr(not(test), allow(dead_code))] // read by the writer's own tests
     pub(crate) fn lock_identity(&self) -> Option<FileIdentity> {
         self.route.lock
+    }
+
+    /// The revision this observation describes, or `None` for an absent file.
+    ///
+    /// Built from the identity and bytes this read measured, so a caller can
+    /// validate against exactly what it read without a second pathname lookup —
+    /// which a peer's replacement could answer differently.
+    pub(crate) fn revision(&self) -> Option<ProjectRevision> {
+        match &self.file {
+            ConfigFileState::Absent => None,
+            ConfigFileState::Present { identity, bytes } => {
+                Some(ProjectRevision::of(*identity, bytes.as_bytes()))
+            }
+        }
     }
 
     /// The bytes a replacement must be computed from, or `None` when the file does
@@ -851,6 +938,56 @@ impl ConfigSnapshot {
             ConfigFileState::Absent => None,
             ConfigFileState::Present { bytes, .. } => Some(bytes),
         }
+    }
+
+    /// Which parts of the store, coordination lock and file `earlier` recorded this
+    /// observation no longer describes, or `None` when it describes all of them.
+    ///
+    /// [`Self::revision`] is only the file: `(device, inode)` plus the digest of its
+    /// bytes. A retry that is comparing itself against a publication therefore needs
+    /// the route levels and `config.lock` too, or a peer that replaced just the lock
+    /// keeps the revision and the retry publishes under a coordination epoch this
+    /// run never held. Which of the three moved is reported rather than only that
+    /// one did, because a caller's sentence may name only what it found.
+    pub(crate) fn change_since(&self, earlier: &Self) -> Option<StoreChange> {
+        StoreChange::of(
+            self.route.levels != earlier.route.levels,
+            self.route.lock != earlier.route.lock,
+            self.file != earlier.file,
+        )
+    }
+}
+
+/// What a save was written **under**: the route levels and `config.lock` identity
+/// the writer verified while it held that lock, plus the revision it published.
+///
+/// A receipt is not an observation. [`ConfigSnapshot`] can be taken again at any
+/// time, and one taken after the writer released its lock may name a different
+/// `config.lock` — a coordination epoch this publication never held, because the
+/// lock it did hold was the one above. A caller that adopted such a later
+/// observation as its retry base would accept the epoch; so a save returns this,
+/// built from what it verified under the lock, and no caller reads the store to
+/// get one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationReceipt {
+    route: RouteIdentity,
+    revision: ProjectRevision,
+}
+
+impl PublicationReceipt {
+    /// The revision this write published: the token a review or a reload expects.
+    pub(crate) fn revision(&self) -> &ProjectRevision {
+        &self.revision
+    }
+
+    /// Which parts of the route, lock and file this write was made under
+    /// `observation` no longer describes, or `None` when it describes all of them.
+    pub(crate) fn change_since(&self, observation: &ConfigSnapshot) -> Option<StoreChange> {
+        StoreChange::of(
+            self.route.levels != observation.route.levels,
+            self.route.lock != observation.route.lock,
+            observation.revision() != Some(self.revision),
+        )
     }
 }
 
@@ -876,17 +1013,34 @@ pub(crate) enum ConfigRemove {
 }
 
 /// What a save did to `config.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigSave {
-    /// The file was absent and now holds the new bytes.
-    Created,
+    /// The file was absent and now holds the new bytes. The receipt is the route and
+    /// lock the writer held while it created it, and the revision the staged
+    /// descriptor and the written bytes carry.
+    Created(PublicationReceipt),
     /// The file was replaced by a descriptor-relative rename of a `0600` temporary.
-    Replaced,
-    /// The live bytes already equalled the new bytes: no temporary, no rename. Reached
-    /// only after the snapshot was found still live under the lock.
-    Unchanged,
+    Replaced(PublicationReceipt),
+    /// The live bytes already equalled the new bytes: no temporary, no rename, and so
+    /// no receipt. A caller keeps the base it brought, because this transition adopted
+    /// no coordination epoch of its own. Reached only after the snapshot was found
+    /// still live under the lock, so the revision is the under-lock read's own.
+    Unchanged(ProjectRevision),
     /// Nothing was written, and the base is no longer live.
     Refused(ConfigConflict),
+}
+
+impl ConfigSave {
+    /// The published revision, or `None` for a refusal. Every success variant names
+    /// the exact `(device, inode)` and byte digest a caller may validate or approve.
+    #[allow(dead_code)] // `image set-default` ignores it; `config edit` reads it
+    pub(crate) fn revision(&self) -> Option<ProjectRevision> {
+        match self {
+            Self::Created(receipt) | Self::Replaced(receipt) => Some(*receipt.revision()),
+            Self::Unchanged(revision) => Some(*revision),
+            Self::Refused(_) => None,
+        }
+    }
 }
 
 /// The two ways a base can stop being live, as values rather than messages: a
@@ -2584,10 +2738,10 @@ mod tests {
             "the snapshot is a read, so it creates nothing either: the store exists only \
              after the verified publish transition"
         );
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
@@ -2623,10 +2777,10 @@ mod tests {
 
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.bytes(), Some(OLD));
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
@@ -2762,9 +2916,8 @@ mod tests {
             .join()
             .unwrap()
             .unwrap();
-        assert_eq!(
-            save,
-            ConfigSave::Created,
+        assert!(
+            matches!(save, ConfigSave::Created(_)),
             "the peer published after the removal"
         );
         assert_eq!(
@@ -2827,10 +2980,10 @@ mod tests {
         let snapshot = store.snapshot().unwrap();
         let before = snapshot_state(&fixture);
 
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, OLD.as_bytes()).unwrap(),
-            ConfigSave::Unchanged
-        );
+            ConfigSave::Unchanged(_)
+        ));
         assert_untouched(&fixture, (&before.0, before.1, before.2));
     }
 
@@ -2865,7 +3018,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(mode_of(&fixture.store_dir()), 0o700);
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
@@ -2891,7 +3044,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(
             mode_of(store.config_path().parent().unwrap()),
             0o700,
@@ -2930,7 +3083,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode_of(&fixture.store_dir()), 0o755);
-        assert_eq!(outcome, ConfigSave::Created);
+        assert!(matches!(outcome, ConfigSave::Created(_)));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
 
@@ -3179,7 +3332,7 @@ mod tests {
             store
                 .snapshot()
                 .and_then(|snapshot| store.save(&snapshot, NEW.as_bytes()))
-                .map(|saved| saved == ConfigSave::Created),
+                .map(|saved| matches!(saved, ConfigSave::Created(_))),
         ] {
             let error = error.expect_err("a dangling alias must refuse");
             assert!(
@@ -3512,10 +3665,10 @@ mod tests {
         let first = store.snapshot().unwrap();
         let second = store.snapshot().unwrap();
 
-        assert_eq!(
+        assert!(matches!(
             store.save(&first, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
         assert_eq!(
             store
                 .save(&second, "image = \"example.com/second:5\"\n".as_bytes())
@@ -3553,7 +3706,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(outcome, ConfigSave::Replaced);
+        assert!(matches!(outcome, ConfigSave::Replaced(_)));
         assert_eq!(
             contended.get(),
             2,
@@ -3614,10 +3767,10 @@ mod tests {
         );
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.bytes(), None);
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(
@@ -3713,10 +3866,10 @@ mod tests {
         );
 
         // The bootstrap is the save's, and it happens exactly once.
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
         assert_eq!(
             entries(&fixture.store_dir()),
             vec![CONFIG_LOCK_FILE.to_owned(), CONFIG_FILE.to_owned()]
@@ -3764,7 +3917,7 @@ mod tests {
         let outcome = snapshot.map(|snapshot| store.save(&snapshot, NEW.as_bytes()));
         std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(outcome.unwrap().unwrap(), ConfigSave::Replaced);
+        assert!(matches!(outcome.unwrap().unwrap(), ConfigSave::Replaced(_)));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
     }
 
@@ -3824,10 +3977,10 @@ mod tests {
 
         let store = fixture.store();
         let snapshot = store.snapshot().unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created
-        );
+            ConfigSave::Created(_)
+        ));
 
         let through_alias = real_config.join("agent-vm/projects");
         assert_eq!(
@@ -3956,10 +4109,10 @@ mod tests {
         fixture.with_config(OLD);
         let store = fixture.store();
         let snapshot = store.snapshot().unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced
-        );
+            ConfigSave::Replaced(_)
+        ));
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
         assert_eq!(mode_of(&fixture.config()), 0o600);
         assert!(no_temporaries(&fixture.store_dir()));
@@ -4013,9 +4166,11 @@ mod tests {
         );
         assert_stage(&error, stage, errno);
         assert_untouched(&fixture, (&before.0, before.1, before.2));
-        assert_eq!(
-            store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Replaced,
+        assert!(
+            matches!(
+                store.save(&snapshot, NEW.as_bytes()).unwrap(),
+                ConfigSave::Replaced(_)
+            ),
             "{fault:?}: the healthy update control replaces the file"
         );
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
@@ -4053,9 +4208,11 @@ mod tests {
             "{fault:?}: only the coordination lock survives a failed create: {:?}",
             entries(&fixture.store_dir())
         );
-        assert_eq!(
-            store.save(&snapshot, NEW.as_bytes()).unwrap(),
-            ConfigSave::Created,
+        assert!(
+            matches!(
+                store.save(&snapshot, NEW.as_bytes()).unwrap(),
+                ConfigSave::Created(_)
+            ),
             "{fault:?}: the healthy create control creates the file"
         );
         assert_eq!(std::fs::read(fixture.config()).unwrap(), NEW.as_bytes());
@@ -5021,12 +5178,12 @@ mod tests {
 
             // Even handed the identical bytes, the writer publishes nothing: no rename,
             // so no new inode, mode or mtime.
-            assert_eq!(
+            assert!(matches!(
                 store
                     .save(&snapshot, snapshot.bytes().unwrap().as_bytes())
                     .unwrap(),
-                ConfigSave::Unchanged
-            );
+                ConfigSave::Unchanged(_)
+            ));
             assert_eq!(
                 std::fs::read(fixture.config()).unwrap(),
                 "image = \"example.com/app:new\"\ntools = []\n".as_bytes()
@@ -5060,10 +5217,10 @@ mod tests {
             bytes,
             "image = \"example.com/app:new\"\nallow_tools = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n".as_bytes()
         );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             // The saved bytes keep the retired key verbatim, and the image is the
@@ -5116,10 +5273,10 @@ mod tests {
                     "allow_tools = [\"probe\"]\n\nimage = {NEW:?}\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n"
                 )
             );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             let error = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
@@ -5149,10 +5306,10 @@ mod tests {
             bytes,
             "tools = []\n\nimage = \"example.com/app:new\"\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n".as_bytes()
         );
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Replaced
-            );
+                ConfigSave::Replaced(_)
+            ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
             let report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
@@ -5173,10 +5330,10 @@ mod tests {
 
             let plan = plan_image_edit(snapshot.bytes().map(str::as_bytes), &image(NEW)).unwrap();
             assert!(matches!(plan, ImageEditPlan::Create { .. }), "{plan:?}");
-            assert_eq!(
+            assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
-                ConfigSave::Created
-            );
+                ConfigSave::Created(_)
+            ));
             let report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
                 fixture.home.clone(),
                 &fixture.project,

@@ -1515,9 +1515,8 @@ fn with_legacy_notice(mut section: String, legacy: Option<&LegacyProjectConfig>)
     match legacy {
         Some(LegacyProjectConfig::Present(path)) => section.push_str(&format!(
             "\nnote: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\n\
-             To use it, review it and source it from this project's config: edit the file\n\
-             `agent-vm doctor` names as its `project:` row with your own editor (this version\n\
-             has no `config edit` command).",
+             To use it, review its content and source it from this project's config: run\n\
+             `agent-vm config edit` and add a `[[sources]]` entry for it.",
             crate::one_line::path(path)
         )),
         Some(LegacyProjectConfig::Unexaminable { path, kind }) => section.push_str(&format!(
@@ -2449,7 +2448,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "==> tool configuration\nfiller\nnote: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\nTo use it, review it and source it from this project's config: edit the file\n`agent-vm doctor` names as its `project:` row with your own editor (this version\nhas no `config edit` command).",
+                "==> tool configuration\nfiller\nnote: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\nTo use it, review its content and source it from this project's config: run\n`agent-vm config edit` and add a `[[sources]]` entry for it.",
                 crate::one_line::path(&path)
             )
         );

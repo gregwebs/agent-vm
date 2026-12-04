@@ -75,9 +75,8 @@ remains. Because silence would look like a bug, `doctor`'s
 
 ```text
 note: <path> is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.
-To use it, review it and source it from this project's config: edit the file
-`agent-vm doctor` names as its `project:` row with your own editor (this version
-has no `config edit` command).
+To use it, review its content and source it from this project's config: run
+`agent-vm config edit` and add a `[[sources]]` entry for it.
 ```
 
 or, when `lstat` fails with anything but `NotFound`,
@@ -206,8 +205,9 @@ the commands that treat it as fatal do so exactly as before.
 ## Consequences
 
 - **Breaking (0.8.0).** A repository that shipped `.agent-vm/config.toml` loses
-  its verbs. `doctor` names the file and the fix. `USAGE.md` documents the manual
-  migration; #739 will ship `agent-vm config edit`.
+  its verbs. `doctor` names the file and the fix. `USAGE.md` documents the
+  migration, which 0.8.19 runs through `agent-vm config edit` (ADR-0085
+  Decision 6) instead of a hand-written file.
 - The project tier is now a **per-project, per-host** file. A config that was
   committed for a team no longer travels with the repository: team-shared tools
   belong in the user tier, or in a file each user sources (#734).
@@ -262,9 +262,13 @@ the commands that treat it as fatal do so exactly as before.
   configuration) and `rm` (removal of the config, its pins and snapshots); part B
   adds `diff` (the read-only review, exit 1 when it prints) and `approve` (the
   interactive review and the digest-bound `--expect` form), per
-  [ADR-0085](0085-config-diff-and-approve-consent.md). `edit` is part C; until it
-  lands, edit the printed project-config path directly. `trust = false` sources are
-  approved by `config approve` or by answering an eligible launch's review prompt.
+  [ADR-0085](0085-config-diff-and-approve-consent.md). Part C ships `edit` in
+  0.8.19: it publishes the operator's bytes through the same writer and then
+  reviews them through the same commit, so changing this file no longer means
+  editing its printed path by hand — see
+  [USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config). `trust =
+  false` sources are approved by `config approve` or by answering an eligible
+  launch's review prompt.
   **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier
   ([ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md)).
 

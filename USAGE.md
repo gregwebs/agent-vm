@@ -100,6 +100,11 @@ access [--session ID] [--all]       show what the project's sandboxes refused,
                                     live and from the project refusal log
 config show                         print this project's effective configuration
                                     with source pins, image, mounts and network
+config diff [SOURCE...]             review pinned sources whose bytes changed
+config approve [--expect S=sha256:HEX]
+                                    record the reviewed source bytes
+config edit                         edit this project's config in $VISUAL, $EDITOR
+                                    or vi, then check, save and review it
 config rm                           remove this project's config and reset its
                                     source pin approvals
 ```
@@ -631,9 +636,9 @@ host's existing retained default, and running that command is the consent.
 `image set-default --image REF` writes `image = "REF"` in this project's
 host-managed config, so that reference wins over the project default and retained
 default at the next selection. It does not establish, adopt, move, or approve a
-default. To let the default tier select again, remove or change the project
-config's root `image` with your editor, or remove the whole project config with
-`agent-vm config rm` (`agent-vm config edit` follows in a later release).
+default. To let the default tier select again, change the project
+config's root `image` in `agent-vm config edit`, or remove the whole project
+config with `agent-vm config rm`.
 
 - A pull adopts only a host record that **exists**. With none, it re-verifies
   the project's own default and adopts no bookmark, so a launcher upgrade whose
@@ -3219,8 +3224,9 @@ may create the invoking project's verified `projects/<project-id>/config.toml`;
 it creates no other project's config. Interactive source approval may write pins
 only beside an existing project config. `agent-vm config show` reports the
 effective configuration, `config diff` reviews it, `config approve` records the
-review, and `agent-vm config rm` removes the config and its source pins; `config
-edit` ships in a later release. `config` is therefore a reserved name.
+review, `agent-vm config edit` edits it in your own editor and saves it with the
+same review, and `agent-vm config rm` removes the config and its source pins;
+`config` is therefore a reserved name.
 
 Both tiers are optional (an absent file is reported as `absent`; a present but
 empty one as `found, 0 tools`). With no `$HOME` at all, **both** are unavailable
@@ -3244,29 +3250,22 @@ If a repository still ships `.agent-vm/config.toml`, agent-vm ignores it and
 
 ```text
 note: /work/repo/.agent-vm/config.toml is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.
-To use it, review it and source it from this project's config: edit the file
-`agent-vm doctor` names as its `project:` row with your own editor (this version
-has no `config edit` command).
+To use it, review it and source it from this project's config: run
+`agent-vm config edit` and add the `[[sources]]` entry named below.
 ```
 
 The note does not change the exit status and appears whether the configuration
 loaded or failed. It disappears once the project config **sources** the file. To
-migrate today, by hand:
+migrate:
 
 1. review the in-repo file — it may have come from a branch you do not trust;
-2. add to the project config at the path `doctor` prints on its `project:` row
-   (`~/.config/agent-vm/projects/<project-id>/config.toml`, creating the
-   directory):
+2. run `agent-vm config edit` in that project and add a source entry inside the
+   existing file. A project with no config yet is created seeded with the `home`
+   source; add one table and leave the rest alone:
 
    ```toml
    # Top-level keys must precede the first [[sources]] header.
    image = "repo:image"          # optional: let the repo choose the boot image
-
-   [[sources]]
-   name = "home"
-   path = "~/.config/agent-vm/config.toml"
-   trust = true
-   allow = true
 
    [[sources]]
    name = "repo"
@@ -3276,13 +3275,14 @@ migrate today, by hand:
    `image = "repo:image"` is optional, and selects that file's image. Each of the
    source's `[[tools]]` declarations is then a launch verb — bare when the name
    is unique, otherwise as `repo:<verb>`;
-3. run an eligible foreground launch — a tool verb, `agent-vm run`, or `agent-vm
-   --` — and approve its review;
+3. answer the review the same run shows for the new `trust = false` source, or
+   run `agent-vm config approve` afterwards;
 4. run `agent-vm doctor` and confirm the verbs appear and the note is gone.
 
 A `trust = false` sourced file is content-pinned before its bytes are parsed.
-A digest not already approved refuses a non-interactive launch; an eligible
-foreground launch shows a review and asks once before it records the new bytes.
+A digest not already approved refuses a non-interactive launch; `config edit`
+shows a review and asks once before it records the new bytes (see
+[Editing the project config](#editing-the-project-config-agent-vm-config-edit)).
 Keep secrets out
 of a sourced file: the review deliberately shows its text and the protected
 project store retains an exact snapshot.
@@ -3290,8 +3290,7 @@ project store retains an exact snapshot.
 `agent-vm config diff` and `agent-vm config approve` review and record a pinned
 source without a launch (see
 [Managing the project config](#managing-the-project-config-agent-vm-config)).
-`agent-vm config edit` follows in a later release; until then, edit the printed
-project-config path directly. To *share* a team catalog, have the project config
+To *share* a team catalog, have the project config
 [source](#sources) it instead of copying definitions.
 
 ### Managing the project config (agent-vm config)
@@ -3329,6 +3328,9 @@ works while the configuration is broken or has unapproved source pins.
   refuses the whole batch and writes nothing. A source named twice, or a
   `trust = true` or undeclared name, is a usage error or a refusal before any
   store work.
+- `agent-vm config edit` edits this project's config in your own editor, then
+  checks, saves and reviews it (see
+  [Editing the project config](#editing-the-project-config-agent-vm-config-edit)).
 - `agent-vm config rm` removes this project's `config.toml` and resets its source
   pins: `pins.json` and every stored `pin-*.toml` snapshot are deleted. The
   project store directory, `config.lock`, `pins.lock`, and `github-repos.lock` stay — they are
@@ -3360,23 +3362,141 @@ unreadable and no review can record one: a review of the removed config that was
 already in flight is refused. A read that opens the pin store reports it as an
 interrupted removal instead of a healthy one, and a read opens the pin store only
 when a source is pinned — so the marker is visible for as long as `config.toml`
-exists. With the config already unlinked, `config show` and `doctor` report the
-healthy configuration they see (no project config, the implicit home source,
-nothing pinned) and exit 0, because nothing makes them open the store. A crash at
+exists. `config edit` also re-checks the marker after it saves and again before
+the reload that follows an approval, so an edit whose config pins nothing still
+notices a removal staged during the run, and an approval whose removal was staged
+while the operator answered is reported with that approval rather than as a
+healthy store. With the config already unlinked, `config show` and `doctor`
+report the healthy configuration they see (no project config, the implicit home
+source, nothing pinned) and exit 0, because nothing makes them open the store. A
+crash at
 any point therefore leaves no usable approval, and re-running `agent-vm config rm`
 finishes the removal; that command deletes whatever `config.toml` is there, so
 copy the file elsewhere first if you want to keep it. While the marker is live,
 `image set-default` refuses to publish a replacement config, naming this command.
 
 Exit status: `show` 0 for a printed report, `diff` 0/1/2 as above, `approve` 0
-when it records or finds nothing to do, 1 for a refusal or a store error, `rm` 0
-for a completed removal (including "nothing was removed") or 1 for a refusal or
-a failed reset; a usage error is 2 throughout.
+when it records or finds nothing to do, 1 for a refusal or a store error, `edit`
+0 when what it published — or found already correct — loads with nothing left to
+approve, 1 for every other outcome (the editor failed, a save was refused or the
+store no longer held the base, the config does not load, an approval was declined
+or could not be recorded, or its receipt could not be printed), `rm` 0 for a
+completed removal (including "nothing was removed") or 1 for a refusal or a
+failed reset; a usage error is 2 throughout.
 
-`approve` and `diff` also refuse while a `config rm` marker is live, naming the
-unfinished removal rather than reporting an ordinary project.
+`approve`, `diff` and `edit` also refuse while a `config rm` marker is live,
+naming the unfinished removal rather than reporting an ordinary project.
 
-`agent-vm config edit` is not in this release.
+### Editing the project config (agent-vm config edit)
+
+`agent-vm config edit` is the one procedure for changing this project's config:
+there is no second publication path and no second consent path, because it calls
+the same `ProjectConfigStore::save` and the same review commit as `config
+approve`.
+
+1. `$VISUAL`, then `$EDITOR`, is the editor. Both empty or unset means `vi` from
+   `PATH`, which needs a real foreground terminal on stdin; without one the
+   command refuses before creating anything. An explicit editor may be a GUI or a
+   headless command — it is run, and its failure is reported.
+2. The value is split into an argv, not run through a shell: words are separated
+   by whitespace, single quotes make everything literal, double quotes make
+   everything literal except backslash escapes, and a backslash outside quotes
+   escapes the next character. `$VAR`, `${...}`, backticks, `~` and `|` are
+   ordinary characters, and the buffer's path is appended **once**, as the last
+   argument. A pipeline, expansion or a `cd` belongs in a wrapper script; the
+   refusal for malformed quoting says so.
+3. The editor works on a private copy — an `0700` directory inside `$TMPDIR`
+   (or `/tmp`), and a `0600` file in it — seeded from the current file or, with
+   no project config, from the seed that declares only the implicit `home`
+   source (the example in [Sources](#sources)). `$TMPDIR` must be the system
+   sticky directory or one this user owns with no group or other write, and so
+   must every directory above it, with one addition: a parent root owns is
+   admitted when only root can write it too, which is what `/` and
+   `/private/var/folders` are. So `/tmp` under `/` keeps working and so does a
+   root under a directory this user owns `0700`, while a `0777` non-sticky
+   `$TMPDIR`, one under a directory its group or others can write, and one
+   under a directory another user owns are refused, naming the parent, its mode
+   or owner, and the remedy. `$TMPDIR` also may not be the project store
+   directory nor anything beneath it — that directory holds this project's
+   `config.toml`, `config.lock` and `pins.json`. Both rules are decided on
+   resolved routes rather than spellings: a symlink into the store is refused
+   as the store, a name below a store that does not exist yet is refused the
+   same way so it never waits for the store to be created, and a symlinked
+   parent is judged as the directory it leads to. Anything else refuses before
+   anything is created. The directory's path is checked against the descriptor
+   that holds it when the editor is handed the path and again when it exits:
+   the leaf name under that descriptor, every component of the absolute route
+   (a symlinked ancestor is refused, not followed), the directory the route
+   names and its parent must all be this run's directory, and **every** lookup
+   that fails to answer counts as a refusal rather than as agreement. A
+   directory renamed during the run, or a name above it replaced, therefore
+   ends the run before anything is published — the bytes were read through the
+   descriptor this run holds, not through that name. The store is never the
+   editor's input, and the store's config is never written until the copy has
+   been checked for TOML, retired and misplaced keys and every `[[sources]]`
+   entry's shape. That check needs no store, so an unparseable copy is refused
+   without writing — `nothing was written`, or `nothing more was written; the
+   config this run saved earlier stands` when an earlier attempt in this run
+   did publish.
+4. Only changed bytes replace the file, and an absent project config is created
+   even when the operator changed nothing — that run is named `created`. An
+   already-correct file is not rewritten and its inode is not replaced, so every
+   later sentence about that run says `unchanged` — never `saved`, which claims a
+   write it did not make, and never `nothing more was written` after a run that
+   wrote nothing in the first place.
+5. What was published — or the file already in place — is then read back with the
+   exact revision this run holds, and its launch catalog built. A load failure is
+   reported as `saved ...` (or `unchanged ...`), `but it does not load` with exit
+   1: the file is live and launches refuse. A pinned source whose bytes are not
+   approved is reviewed on this run's foreground terminal, and the commit records
+   exactly what it showed; a declined or unanswerable question records nothing,
+   and an approval whose receipt could not be printed still exits 1 on a healthy
+   reload. Without a foreground terminal the config is still live and the command
+   prints the `agent-vm config approve` command to run.
+
+   A read that cannot establish that revision — a replacement, or a file that is
+   no longer a regular file — is reported as a conflict, never as a verdict on the
+   bytes, and never with a claim about what the current bytes need: the run did not
+   read them. A live `config rm` marker is reported as that removal at each point
+   the run looks for one — before the first editor, after the save and before the
+   reload — which [Removal](#managing-the-project-config-agent-vm-config)
+   describes. A review too large to render is never asked for: the run prints the
+   digest of the exact bytes it read and the non-interactive `agent-vm config
+   approve --expect <source name>=sha256:DIGEST` form, because `config approve`
+   and `config diff` would refuse that review again rather than show it.
+6. Any failure after the directory exists keeps the whole directory holding your
+   bytes and prints its path — including a run whose editor could not be started,
+   because the run cannot tell how far the editor got; only a fully successful run
+   removes it. A static refusal, a saved-but-unloadable config and a declined
+   approval offer `Edit the project config again? [y/N]` on a foreground terminal
+   — without one, no question is asked and the refusal says so — which starts the
+   next editor on the bytes you last wrote, never on the file, and only while the
+   store still holds the `config.lock` and route this run started from or published
+   under, and the file at the revision it wrote. A file, lock or directory that
+   changed in the meantime is refused, naming which of the three moved, and your
+   copy is kept. Removal deletes the buffer and the directory through the
+   descriptors this run holds, never through the path handed to the editor, so a
+   directory put in that place by another process is not deleted; when the name no
+   longer denotes this run's directory the copy is kept, its path is printed, and
+   the message says that name is not verified to reach it.
+
+An interrupt (`SIGINT`, `SIGQUIT`) delivered to this process once it has installed
+its handler — while the editor runs or in the moments before it starts — vetoes
+the save even when the editor handles it and exits 0, and says `nothing was
+saved` — or `nothing more was saved` when an earlier attempt in this run
+published. A delivery that arrives before an editor starts says so
+(`SIGINT arrived before the editor started`), and a delivery that arrives after
+an attempt's editor has returned — while the run was validating, asking, or
+waiting for your answer about editing again — is counted against the next attempt,
+so asking for another edit after an interrupt does not start a second editor. A
+child that dies of a signal is reported by that signal. A
+copy left behind by `SIGTERM`/`SIGHUP` is not reported, because a process that
+dies to them runs no cleanup: that is the contract, not a bug.
+
+The editor must wait for its final write before it exits. An editor that
+daemonizes — including a GUI editor started without a wait flag, such as
+`code --wait` omitted — returns before the file is complete, and the bytes read
+at that moment are what is published.
 
 ### Sources
 

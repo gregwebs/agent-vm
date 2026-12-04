@@ -435,3 +435,106 @@ fn the_real_terminal_only_offers_itself_when_it_verifies() {
             .expect("detect and the foreground check agree");
     }
 }
+
+// ---- the shared question (#739 part C) ----
+//
+// `ask` is the one sequence `run` and `config edit`'s re-edit question both use,
+// so its order is stated here on a fake terminal and a sink that record into one
+// log: the sink cannot be reordered behind the terminal by accident because a
+// single log holds every step.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Clone)]
+struct Log(Rc<RefCell<Vec<&'static str>>>);
+
+impl Log {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn push(&self, step: &'static str) {
+        self.0.borrow_mut().push(step);
+    }
+
+    fn steps(&self) -> Vec<&'static str> {
+        self.0.borrow().clone()
+    }
+}
+
+struct LogTerminal(Log);
+
+impl ApprovalTerminal for LogTerminal {
+    fn verify_foreground(&mut self) -> io::Result<()> {
+        self.0.push("verify");
+        Ok(())
+    }
+
+    fn discard_pending_input(&mut self) -> io::Result<()> {
+        self.0.push("discard");
+        Ok(())
+    }
+
+    fn read_answer(&mut self) -> io::Result<Answer> {
+        self.0.push("read");
+        Ok(Answer::Decline)
+    }
+}
+
+/// A sink that records its calls, optionally failing on its first byte.
+struct LogSink {
+    log: Log,
+    fails: bool,
+}
+
+impl Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.log.push("write");
+        if self.fails {
+            return Err(io::Error::other("no question today"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.log.push("flush");
+        Ok(())
+    }
+}
+
+#[test]
+fn ask_verifies_renders_verifies_flushes_and_only_then_reads() {
+    let log = Log::new();
+    let mut terminal = LogTerminal(log.clone());
+    let mut sink = LogSink {
+        log: log.clone(),
+        fails: false,
+    };
+    assert_eq!(
+        ask(&mut terminal, &mut sink, REEDIT_QUESTION).unwrap(),
+        Answer::Decline
+    );
+    assert_eq!(
+        log.steps(),
+        vec!["verify", "write", "flush", "verify", "discard", "read"],
+        "the question is written and flushed before the second check, and nothing reads first"
+    );
+}
+
+#[test]
+fn ask_never_reads_when_the_question_cannot_be_written() {
+    let log = Log::new();
+    let mut terminal = LogTerminal(log.clone());
+    let mut sink = LogSink {
+        log: log.clone(),
+        fails: true,
+    };
+    assert!(ask(&mut terminal, &mut sink, REEDIT_QUESTION).is_err());
+    assert_eq!(
+        log.steps(),
+        vec!["verify", "write"],
+        "a failed render neither flushes nor reads"
+    );
+    assert!(!log.steps().contains(&"read"));
+}

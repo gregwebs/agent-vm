@@ -5,9 +5,10 @@
 //! catalog the ordinary entry path carried and re-reads only what its verb needs.
 //! It never calls `msb_install`, credential preflight or the runtime.
 //!
-//! This release ships `show`, `rm`, `diff` and `approve`. `edit` lands in the
-//! follow-up PR of the same issue, which is why the enum names only what exists:
-//! a registered verb this binary cannot run would be a lie in `--help`.
+//! This release ships `show`, `diff`, `approve`, `edit`, `rm` and `repos`.
+//! The enum names only what this binary runs: a registered verb it could not run
+//! would be a lie in `--help`. `edit` is a surface over the writer and the review
+//! commit, never a second publication or consent path (`config_cmd::edit`).
 
 use anyhow::{Result, anyhow};
 use clap::{Args as ClapArgs, Subcommand};
@@ -17,6 +18,8 @@ use crate::config_sources::SourceAlias;
 
 mod approve;
 mod diff;
+mod edit;
+mod editor;
 mod repos;
 mod rm;
 mod show;
@@ -60,6 +63,24 @@ pub(crate) enum ConfigCmd {
         #[arg(long, value_name = "SOURCE=sha256:HEX", value_parser = parse_expect)]
         expect: Vec<Expectation>,
     },
+    /// Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`.
+    ///
+    /// The editor works on a private copy, never on the store. On exit the copy
+    /// is checked without a store (TOML, retired and misplaced keys, the
+    /// `[[sources]]` shape) and published only if its bytes differ; an absent
+    /// project config is created. The config is then read back with the exact
+    /// revision this run holds and its catalog built, and a pinned source that
+    /// still needs approval is reviewed on a foreground terminal — a declined,
+    /// unanswerable or overlarge one is reported, not recorded.
+    ///
+    /// Exit status: 0 when the config this run published, or found already
+    /// correct, loads with nothing left to approve; 1 for every other outcome
+    /// (the editor failed, a save was refused or the store no longer held the
+    /// base, the config does not load, an approval was declined or could not be
+    /// recorded, or its receipt could not be printed); 2 for a usage error. Every
+    /// failure after the editor starts keeps the edited copy and prints its
+    /// directory.
+    Edit,
     /// Print this project's effective configuration.
     ///
     /// Shows the resolved `[[sources]]` with trust, allow and pin status, the
@@ -115,6 +136,7 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         ConfigCmd::Approve { expect } => approve::run(project, expect),
         ConfigCmd::Show => show::run(project),
         ConfigCmd::Rm => rm::run(project),
+        ConfigCmd::Edit => edit::run(project),
         ConfigCmd::Repos(repos_args) => repos::run(project, repos_args),
     }
 }
