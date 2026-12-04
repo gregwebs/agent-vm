@@ -1291,6 +1291,51 @@ fn a_tag_approved_at_another_digest_refuses_and_writes_nothing() {
 /// The same refusal when the plan would have published **nothing**: the config
 /// already spells the target exactly, so only the approval comparison can refuse.
 /// A no-op is not a licence to skip the check.
+/// #789 F4: the live removal marker is read **before** the image is acquired.
+///
+/// With a marker and a ref nothing can resolve, the operator must be told the
+/// removal is pending: every approval in the store is unreadable until it is
+/// finished, so a registry failure is the wrong diagnosis and the acquisition is
+/// work this run cannot use.
+#[test]
+fn a_pending_removal_is_reported_before_the_image_is_acquired() {
+    let h = Harness::new();
+    let store_dir = h.project_config().parent().unwrap().to_path_buf();
+    fs::create_dir_all(&store_dir).unwrap();
+    let marker = source_pins::marker_header(source_pins::STORE_ID, 2);
+    let pins_lock = store_dir.join("pins.lock");
+    fs::write(&pins_lock, marker).unwrap();
+    let before = file_facts(&h.project_config());
+
+    let out = h.set_default("localhost:1/unresolvable:latest");
+    let text = delivered(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("a source pin removal is pending in this project, so nothing was written"),
+        "the pending removal is the diagnosis: {text}"
+    );
+    assert!(
+        text.contains("run `agent-vm config rm` to finish it")
+            && text.contains("deletes this project's config file"),
+        "the sentence still names the command and what finishing it costs: {text}"
+    );
+    assert!(
+        !text.contains("acquiring the image"),
+        "the registry failure must not outrank a removed store's approvals: {text}"
+    );
+    assert_eq!(
+        file_facts(&h.project_config()),
+        before,
+        "nothing was written"
+    );
+    assert_eq!(
+        fs::read(&pins_lock).unwrap(),
+        marker.to_vec(),
+        "the marker is left exactly as the crashed removal wrote it"
+    );
+    h.no_fallback();
+}
+
 #[test]
 fn a_no_op_plan_against_a_moved_tag_still_refuses_and_writes_nothing() {
     let h = Harness::new();

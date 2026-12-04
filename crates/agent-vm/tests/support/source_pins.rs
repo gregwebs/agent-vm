@@ -111,6 +111,21 @@ pub fn lock_header(store_id: &str, epoch: u64) -> [u8; 144] {
     record
 }
 
+/// The 144-byte permanent lock record for a **staged removal marker**: a
+/// `rotating` generation with no previous manifest, which is the state
+/// `config rm` writes before it unlinks anything.
+///
+/// Reimplemented like [`lock_header`], so a change to the record's grammar or
+/// terminator breaks this oracle first rather than agreeing with the reader.
+pub fn marker_header(store_id: &str, epoch: u64) -> [u8; 144] {
+    let text = format!("v=1 state=rotating prev=none next={store_id}:{epoch}");
+    assert!(text.len() < 144, "the lock header text fits the record");
+    let mut record = [b' '; 144];
+    record[..text.len()].copy_from_slice(text.as_bytes());
+    record[143] = b'\n';
+    record
+}
+
 /// The snapshot file name for one generation and digest.
 pub fn snapshot_name(store_id: &str, hash: &str) -> String {
     format!("pin-{store_id}-{hash}.toml")
