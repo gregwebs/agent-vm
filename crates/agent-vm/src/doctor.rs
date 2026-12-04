@@ -3843,13 +3843,12 @@ credentials:
 
     const HOUR_MS: i64 = 3_600_000;
 
-    /// The report's own Anthropic read for a `$HOME`: no keychain candidate
-    /// exists here, because a `cfg(test)` build spawns no `security` unless a
-    /// test names one (#492, R12).
+    /// The report's own Anthropic read for a `$HOME`: the test seam names no
+    /// executable, so no keychain candidate exists here (#492, R12).
     fn claude_read(home: &Path) -> AnthropicHostRead {
         let mut env = crate::test_env::guard();
         env.set_var("HOME", home);
-        env.remove_var("AGENT_VM_TEST_SECURITY");
+        env.set_var("AGENT_VM_TEST_SECURITY", home.join("no-security"));
         read_anthropic(ReadBudget::Launch)
     }
 
@@ -3893,7 +3892,7 @@ credentials:
         let mut env = crate::test_env::guard();
         let home = tempfile::tempdir().unwrap();
         env.set_var("HOME", home.path());
-        env.remove_var("AGENT_VM_TEST_SECURITY");
+        env.set_var("AGENT_VM_TEST_SECURITY", home.path().join("no-security"));
         write_file(
             &home.path().join(".claude/.credentials.json"),
             br#"{"claudeAiOauth":{"accessToken":"CLAUDE","expiresAt":42}}"#,
@@ -4331,8 +4330,8 @@ substituted."#;
                 Some(bytes) => write_file(&credentials, bytes),
             }
             // The real acquisition path, read exactly once: `read_anthropic` is
-            // the report's own read (file location, plus the `cfg(test)` guard
-            // that only spawns `security` when a test names one), so a change to
+            // the report's own read (file location, plus the test seam that
+            // names an unspawnable `security`), so a change to
             // reading or parsing shows up here, and the keychain clause beside
             // the row is derived from the same read rather than assumed absent —
             // otherwise `!contains("macOS keychain")` below could never fail.

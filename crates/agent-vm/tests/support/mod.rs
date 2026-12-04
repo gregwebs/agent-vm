@@ -72,18 +72,18 @@ pub fn project_tempdir() -> tempfile::TempDir {
     dir
 }
 
-/// A `PATH` whose `security` finds nothing, plus the handle that keeps the stub
-/// alive for the child's lifetime.
+/// A `security` stub that finds no item, plus the handle that keeps it alive
+/// for the child's lifetime.
 ///
 /// For a harness that runs agent-vm with **no `$HOME`**: macOS resolves the
 /// login keychain from the passwd entry rather than from `$HOME` there, so a
 /// developer's real Claude Code login item would otherwise be read — and a
 /// usable one would change the launch path the test is asserting (#492, R12).
-/// A harness with a temp `$HOME` does not need this: `security` resolves
-/// `$HOME/Library/Keychains/login.keychain-db` and misses.
+/// The caller passes this path through `AGENT_VM_TEST_SECURITY`; it never
+/// shadows the system binary on `PATH`.
 ///
 /// Inert off macOS, where nothing reads a keychain.
-pub fn path_without_host_keychain() -> (tempfile::TempDir, String) {
+pub fn security_without_host_keychain() -> (tempfile::TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = tempfile::tempdir_in(workspace_tmpdir()).expect("create no-keychain stub dir");
@@ -95,12 +95,7 @@ pub fn path_without_host_keychain() -> (tempfile::TempDir, String) {
     std::fs::write(&stub, "#!/bin/sh\nexit 44\n").expect("write no-keychain stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
         .expect("make the no-keychain stub executable");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    (root, path)
+    (root, stub)
 }
 
 /// Run `cmd` to completion, killing it if it doesn't exit within `timeout`.

@@ -3,10 +3,9 @@
 //! (`oauth_refresh`) and the macOS keychain reader
 //! ([`crate::host_credential`], #492).
 //!
-//! The program is resolved on `PATH` rather than as an absolute path because
-//! that is also the tests' seam — a fake binary earlier on `PATH` stands in for
-//! `claude`, `codex` and `security`. It adds no authority: whoever can shadow
-//! `PATH` can already edit the host credential file directly.
+//! OAuth rotation programs are resolved on `PATH`, but the macOS keychain
+//! reader pins `/usr/bin/security`. Its tests use an explicit debug-only program
+//! override instead of a `PATH` shadow.
 //!
 //! **Every** return after a successful spawn goes through [`finalize`]: the
 //! child's process group is killed, the child is reaped, and both collectors get

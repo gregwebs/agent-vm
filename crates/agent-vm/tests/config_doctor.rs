@@ -710,13 +710,13 @@ fn a_malformed_config_does_not_block_db_reset() {
 #[test]
 fn a_missing_home_reports_an_unavailable_user_tier() {
     let h = Harness::new();
-    // With no `$HOME`, macOS resolves the *real* login keychain, so `security`
-    // must find nothing here (#492, R12).
-    let (_stub, path) = support::path_without_host_keychain();
+    // With no `$HOME`, macOS resolves the *real* login keychain, so the test
+    // seam must find nothing here (#492, R12).
+    let (_stub, security) = support::security_without_host_keychain();
     let out = h
         .base_command()
         .env_remove("HOME")
-        .env("PATH", path)
+        .env("AGENT_VM_TEST_SECURITY", security)
         .arg("doctor")
         .output()
         .expect("failed to run agent-vm doctor without HOME");
@@ -1017,11 +1017,11 @@ fn a_legacy_in_repo_config_gets_a_notice() {
         &no_home.project_root.join(".agent-vm/config.toml"),
         "[[tools]]\nname = \"legacy-only\"\n",
     );
-    let (_stub, path) = support::path_without_host_keychain();
+    let (_stub, security) = support::security_without_host_keychain();
     let out = no_home
         .base_command()
         .env_remove("HOME")
-        .env("PATH", path)
+        .env("AGENT_VM_TEST_SECURITY", security)
         .arg("doctor")
         .output()
         .expect("failed to run doctor without HOME");
@@ -2969,9 +2969,9 @@ fn a_secretspec_sourced_authorization_is_labelled_and_never_spawned() {
 }
 
 /// #492 / story 5. The real `doctor` names the location the Anthropic
-/// credential came from and what the other one holds. The fake `security`
-/// shadows `/usr/bin/security`, so this never reads a developer's own login item
-/// even though the harness's `$HOME` is a temp dir; and the *no-keychain* rows
+/// credential came from and what the other one holds. The test seam names the
+/// fake `security`, so this never reads a developer's own login item even though
+/// the harness's `$HOME` is a temp dir; and the *no-keychain* rows
 /// are pinned byte-identically by the rest of this file, which passes unchanged.
 #[cfg(target_os = "macos")]
 #[test]
@@ -3005,10 +3005,9 @@ fn doctor_names_the_keychain_when_it_wins() {
         ),
     );
 
-    let host_path = std::env::var("PATH").unwrap_or_default();
     let out = h
         .base_command()
-        .env("PATH", format!("{}:{host_path}", bin.display()))
+        .env("AGENT_VM_TEST_SECURITY", &security)
         .arg("doctor")
         .output()
         .expect("failed to run agent-vm doctor");

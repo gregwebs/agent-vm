@@ -133,11 +133,12 @@ impl Harness {
     /// `mount_home` wiring rather than silently no-op'ing under `--root`.
     fn run_shell_opts(&self, mounts: &[&str], root: bool, set_home: bool) -> Output {
         // `set_home == false` runs agent-vm with no `$HOME`, where macOS would
-        // resolve the *real* login keychain, so `security` must find nothing.
-        let (_stub, path) = support::path_without_host_keychain();
+        // resolve the *real* login keychain, so the test seam must find nothing.
+        let (_stub, security) = support::security_without_host_keychain();
         let mut cmd = Command::new(agent_vm_bin());
         cmd.env_clear()
-            .env("PATH", path)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("AGENT_VM_TEST_SECURITY", security)
             .env(
                 "AGENT_VM_STATE_DIR",
                 self.state.path().canonicalize().unwrap(),

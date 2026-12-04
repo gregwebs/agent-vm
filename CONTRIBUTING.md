@@ -995,7 +995,9 @@ There is no `--lib` target, so `--bin agent-vm` is required.
 #### Test seams
 
 Several debug-only seams are compiled out of release builds: `AGENT_VM_TEST_CREDENTIAL`
-(credential provisioning), `AGENT_VM_TEST_DEFAULT_IMAGE` (the boot-image
+(credential provisioning), `AGENT_VM_TEST_SECURITY` (the macOS keychain
+reader's test program; it is also compiled for unit tests, but never a shipped
+binary), `AGENT_VM_TEST_DEFAULT_IMAGE` (the boot-image
 default slot, so a boot-free CLI test that falls through to the default does not
 start a real multi-GB pull), `AGENT_VM_TEST_SECRETSPEC_FAKE` (a fake
 `secretspec serve --read-only` endpoint: it activates only when the variable names
@@ -1072,37 +1074,18 @@ approval. Do not "fix" such a row by deleting the approval or removing
 `$HOME/.config` afterwards — the test that asserts a first launch writes nothing,
 or that symlinks `.config`, is about the topology the deletion would destroy.
 
-The macOS keychain item Claude Code keeps its login in (#492) is a fourth seam. A
-fake `security` earlier on `PATH` is how a test controls it, exactly as a fake
-`claude` or `codex` stands in for those CLIs. Two rules keep a developer's *real*
-login item out of the suite:
-
-- **Unit (`cfg(test)`) builds cannot spawn `security` at all.** The program name
-  comes from `AGENT_VM_TEST_SECURITY` and there is no candidate when that variable
-  is unset, so a developer Mac's real item is unreachable by construction rather
-  than by a `PATH` comparison.
-- **A harness with a temp `$HOME` is already isolated** — `security` resolves
-  `$HOME/Library/Keychains/login.keychain-db` and answers "item not found" (exit
-  44). A harness that runs agent-vm with **no `$HOME`** is *not*: `security` falls
-  back to the passwd home and reads the real item, which can also change the
-  launch path the test asserts. Such a harness must use
-  `support::path_without_host_keychain()`.
+The macOS keychain item Claude Code keeps its login in (#492) has its own test
+seam. Production always invokes `/usr/bin/security`, never a `PATH` result.
+`AGENT_VM_TEST_SECURITY` names a fake only in unit or debug builds
+(`cfg(any(test, debug_assertions))`), so it cannot divert a shipped binary.
+Tests that invoke the reader must set it explicitly. A harness with no `$HOME`
+must use `support::security_without_host_keychain()` to pass an exit-44 stub
+through that seam, rather than risking a developer's login item.
 
 The only test that spends the real `/usr/bin/security` is the opt-in contract
 test, and it never addresses the real item: it creates its own keychain in a
 temp dir, names it explicitly on every operation, and deletes it (see
 `script/test/keychain-contract.sh` above).
-
-Check it on a Mac that holds a real item by shadowing `security` for the whole
-suite and looking for any invocation that had no `$HOME`:
-
-```sh
-trip=$(mktemp -d); log="$trip/log"
-printf '#!/bin/sh\nprintf "%%s\\n" "$HOME" >> %s\nexit 44\n' "$log" > "$trip/security"
-chmod 755 "$trip/security"
-PATH="$trip:$PATH" cargo test -p agent-vm          # expect no failures
-grep -c '^$' "$log"                               # expect 0: no harness ran without HOME
-```
 
 #### Acquisition and publication test fixtures
 
