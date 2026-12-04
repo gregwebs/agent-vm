@@ -483,9 +483,9 @@ fn guard_mutations(repo: &Path) -> Result<String, String> {
         .next()
         .unwrap_or_default();
     checks.check(
-        "the contract is run by ci-contracts.sh",
+        "the contract is assigned by ci-contracts.sh",
         true,
-        run_list.contains("bash \"$REPO_ROOT/script/test/config-mounts-contract.sh\""),
+        run_list.contains(":script/test/config-mounts-contract.sh'"),
     );
     for (array, label) in [
         ("syntax_check", "bash -n"),

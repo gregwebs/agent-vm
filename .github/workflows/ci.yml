@@ -27,16 +27,21 @@ permissions:
 # test 11m01s, release build 5m10s, single-binary contract 1m39s, clippy 0m43s.
 # They are split here, so a PR now costs roughly the longest leg instead.
 #
-# Each job carries its own cargo cache (Swatinem/rust-cache keys on the job id),
-# so the first run of a job is cold and later runs are not. Keep the split in
-# step with that: adding a step to the wrong job is how one leg becomes the new
-# critical path.
+# The Rust-heavy test, lint and macOS jobs carry their own cargo cache
+# (Swatinem/rust-cache keys on the job id), so the first run of a job is cold
+# and later runs are not. Contracts deliberately does not: its shard setup is
+# cheaper than restoring another independent cache. Keep the split in step with
+# that: adding a step to the wrong job is how one leg becomes the new critical
+# path.
 jobs:
   # The pre-build gate: runtime source provenance, harness contracts and the
-  # shell guard rail. It builds nothing of its own except the compatibility
-  # evidence crate, so it runs beside the build legs rather than in front of
-  # them — but it still gates: `build-and-test` below fails if it fails.
+  # shell guard rail. Its independent contract scripts are balanced across this
+  # matrix; `build-and-test` below still fails if any matrix child fails.
   contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -46,34 +51,34 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (2026-08-05)
-        with:
-          toolchain: "1.98.1"
-          components: rustfmt, clippy
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          # Keep the vendored path crates' artefacts. The action's defaults drop
-          # every crate without a registry source (`vendor/microsandbox/*`), so a
-          # warm run recompiled ~16 of them anyway; release-npm.yml sets these
-          # two for the same reason and documents it there.
-          cache-all-crates: "true"
-          cache-workspace-crates: "true"
-
       - name: Install build dependencies
         run: |
+          # The Ubuntu 24.04 image package manifest includes the preinstalled
+          # linter: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
           sudo apt-get update
-          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev shellcheck
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev
 
-      - name: Check runtime and launcher distribution contracts
-        run: bash script/test/ci-contracts.sh
+      - name: Check runtime and launcher distribution contracts (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: bash script/test/ci-contracts.sh --shard "$SHARD/$SHARDS"
+
+      - name: Install actionlint
+        if: matrix.shard == 1
+        run: |
+          actionlint_archive="$RUNNER_TEMP/actionlint_1.7.7_linux_amd64.tar.gz"
+          curl --fail --location --output "$actionlint_archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $actionlint_archive" |
+            sha256sum --check
+          tar --extract --gzip --file "$actionlint_archive" \
+            --directory "$RUNNER_TEMP" actionlint
 
       - name: actionlint
+        if: matrix.shard == 1
         run: |
-          "$HOME/go/bin/actionlint"
+          "$RUNNER_TEMP/actionlint"
 
   # One job per shard. `cargo test` runs a package's test binaries one at a
   # time, so the suite cost the sum of their wall clocks — 609s, 243s of it in
@@ -165,6 +170,12 @@ jobs:
       - name: Format check
         continue-on-error: true
         run: cargo fmt --all -- --check
+
+      - name: Test compatibility evidence
+        run: cargo test --locked -p msb-krun-compat-evidence
+
+      - name: Lint compatibility evidence
+        run: cargo clippy --locked -p msb-krun-compat-evidence --all-targets -- -D warnings
 
       # Gating lint. `--all-targets` covers the integration tests and every
       # workspace member, so a lint regression in test-only code fails the
