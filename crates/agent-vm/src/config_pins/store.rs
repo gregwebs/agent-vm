@@ -1579,6 +1579,14 @@ impl PinStore {
     /// a header this build cannot read is not a state the removal protocol leaves:
     /// both are left untouched rather than repaired by a sweep.
     ///
+    /// The manifest probe admits a sweep only on `ENOENT` — a manifest that is there
+    /// is not swept, and a probe that failed is not evidence of absence on a
+    /// destructive path, so it is propagated. Both `init` and `live` are accepted:
+    /// a commit that died before its `pins.json` rename leaves staged snapshot bytes
+    /// under either header, `pins.lock` is held here so nothing is mid-flight, and
+    /// neither header names an approval while no manifest exists. What this cannot
+    /// observe is *why* the bytes are there — a crashed removal and a crashed first
+    /// commit leave the same state — so nothing it reports claims a history.
     pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(LeftoverSweep::NoStore);
@@ -1605,14 +1613,14 @@ impl PinStore {
             }
         }
         dir.verify_anchored(Some(&lock))?;
-        if rustix::fs::statat(
-            &dir.store_fd,
-            OsStr::new(PINS_FILE),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .is_ok()
-        {
-            return Ok(LeftoverSweep::InUse);
+        match manifest_presence(&dir.store_fd) {
+            Ok(ManifestPresence::Present) => return Ok(LeftoverSweep::InUse),
+            Ok(ManifestPresence::Absent) => {}
+            Err(error) => {
+                return Err(WriteError::Unreadable(format!(
+                    "looking for {PINS_FILE} failed ({error})"
+                )));
+            }
         }
         match dir.read_lock_header() {
             Ok(Some(LockHeader::Init(_) | LockHeader::Live(_))) => {}
@@ -1624,6 +1632,31 @@ impl PinStore {
         let mut warnings = Vec::new();
         let swept = dir.sweep_all(&mut warnings);
         Ok(LeftoverSweep::Swept { swept, warnings })
+    }
+}
+
+/// Whether `pins.json` exists, as a value, so the destructive path's rule is one
+/// match instead of an `is_ok()` that would take any error for absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestPresence {
+    Present,
+    Absent,
+}
+
+fn manifest_presence(store_fd: &OwnedFd) -> Result<ManifestPresence, Errno> {
+    manifest_presence_of(
+        rustix::fs::statat(store_fd, OsStr::new(PINS_FILE), AtFlags::SYMLINK_NOFOLLOW).map(|_| ()),
+    )
+}
+
+/// The rule itself, separated so a test can state every arm: only `ENOENT` means
+/// the manifest is absent, and an error is not evidence of absence on the
+/// destructive path.
+pub(crate) fn manifest_presence_of(stat: Result<(), Errno>) -> Result<ManifestPresence, Errno> {
+    match stat {
+        Ok(()) => Ok(ManifestPresence::Present),
+        Err(Errno::NOENT) => Ok(ManifestPresence::Absent),
+        Err(error) => Err(error),
     }
 }
 

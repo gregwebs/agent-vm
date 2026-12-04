@@ -2390,3 +2390,76 @@ fn a_leftover_sweep_separates_removals_from_failures_and_temporaries() {
     assert_eq!(swept.failed, 0);
     assert!(swept.complete());
 }
+
+/// Only `ENOENT` says the manifest is absent. Any other lookup error is not
+/// evidence of absence on a path that is about to delete bytes.
+#[test]
+fn only_a_missing_manifest_admits_a_leftover_sweep() {
+    assert_eq!(manifest_presence_of(Ok(())), Ok(ManifestPresence::Present));
+    assert_eq!(
+        manifest_presence_of(Err(rustix::io::Errno::NOENT)),
+        Ok(ManifestPresence::Absent)
+    );
+    for error in [
+        rustix::io::Errno::ACCESS,
+        rustix::io::Errno::IO,
+        rustix::io::Errno::NOTDIR,
+        rustix::io::Errno::LOOP,
+    ] {
+        assert_eq!(
+            manifest_presence_of(Err(error)),
+            Err(error),
+            "{error:?} must not read as an absent manifest"
+        );
+    }
+
+    // And a manifest that is there is never swept: its snapshots are approvals.
+    let f = Fixture::new();
+    f.create_store_dir();
+    let generation = f.commit("/w/a.toml", b"foo\n", 1000).generation;
+    assert!(matches!(
+        f.store().sweep_leftovers().unwrap(),
+        LeftoverSweep::InUse
+    ));
+    assert!(
+        f.snapshot_path(generation, b"foo\n").exists(),
+        "an approval's snapshot was deleted by a cleanup pass"
+    );
+}
+
+/// A commit that died before its `pins.json` rename leaves staged snapshot bytes
+/// under an `init` header. `pins.lock` is held by the sweep, so nothing is
+/// mid-flight, and no manifest means no approval names those bytes — which is why
+/// the retry accepts both `init` and `live`.
+#[test]
+fn an_init_header_with_no_manifest_is_staged_bytes_too() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let generation = LiveGeneration {
+        store_id: StoreId::parse_hex("0123456789abcdef0123456789abcdef").unwrap(),
+        reset_epoch: 1,
+    };
+    f.write_lock_record(&LockHeader::Init(generation));
+    let staged = plant_snapshot(&f, 3);
+
+    let LeftoverSweep::Swept { swept, .. } = f.store().sweep_leftovers().unwrap() else {
+        panic!("an init header with no manifest is sweepable");
+    };
+    assert_eq!(swept.snapshots, 1);
+    assert!(!staged.exists());
+}
+
+/// A store that never committed or removed anything has no `pins.lock`, and the
+/// sweep creates nothing: it must not turn "nothing was removed" into a new inode.
+#[test]
+fn a_store_with_no_lock_is_not_touched_by_a_leftover_sweep() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let snapshot = plant_snapshot(&f, 4);
+    assert!(matches!(
+        f.store().sweep_leftovers().unwrap(),
+        LeftoverSweep::Untouched
+    ));
+    assert!(snapshot.exists(), "nothing was removed");
+    assert!(!f.lock_path().exists(), "the sweep created a lock");
+}
