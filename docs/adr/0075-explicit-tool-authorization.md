@@ -199,12 +199,13 @@ remaining producer was the built-in `shell` fallback, which declares no request,
 so the case could only carry an empty set. `ToolEgress` now has the one shape
 `Authorized` described. This section is otherwise the 0.8.2 record.
 
-A tool's requests remain its **own**: `tools = ["*"]` does not fold a sibling's
-requests in, so authorizing `shell` cannot grant another tool's destinations.
-**Superseded in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**
-`network_requests` fold over the launch's `tools` closure, and a declared
-`default_tools` contributor's requests reach the shell affordance; a built-in
-contributor's stay report metadata.
+As 0.8.2 shipped it, a tool's requests were its **own**: `tools = ["*"]` did not
+fold a sibling's requests in, so authorizing `shell` could not grant another
+tool's destinations. **Superseded in 0.8.6 by
+[ADR-0079](0079-declaration-is-the-launch-authority.md):** `network_requests`
+folded over the launch's `tools` closure, and a declared `default_tools`
+contributor's requests reached the shell affordance; a built-in contributor's
+stayed out of the grant.
 
 ## Decision 7: `tool:NAME` is removed from every egress grammar
 

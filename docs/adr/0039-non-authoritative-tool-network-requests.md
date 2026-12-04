@@ -123,10 +123,10 @@ textual tripwire address that separately.
 
 ## Consequences
 
-A request grants nothing by being declared: missing requests never block launch,
-an image label's requests stay display-only, and only ADR-0075's declared-tool
-expansion turns a folded set into exact hostname allowances — which is what makes
-TLS interception of those names possible on that launch. Nothing here captures a
+A request is not authority on its own: missing requests never block launch, an
+image label's requests stay display-only, and a declaration's folded set becomes
+exact hostname allowances through ADR-0075's expansion — which is what makes TLS
+interception of those names possible on that launch. Nothing here captures a
 credential or provisions anything. Coverage remains syntactic and lookup-free.
 Request values are publicly rendered metadata — `doctor`'s row and the image
 report print them — and **must not contain secrets**; `sk-test-sensitivevalue` is
