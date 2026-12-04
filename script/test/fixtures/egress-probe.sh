@@ -112,9 +112,16 @@ $worker \"\$@\"" probe-worker "$@" || rc=$?
     esac
 }
 
-http_get() { _probe_bounded 5 _http_get "HTTP_FAIL ${3:-usage}" "$@"; }
-http_public() { _probe_bounded 5 _http_public "HTTP_FAIL ${1:-usage}:${2:-}" "$@"; }
-dns_status() { _probe_bounded 3 _dns_status "DNS ${3:-} ${1:-} ${2:-} TIMEOUT" "$@"; }
+# The whole-case wall clock, in seconds. The shipped default is the Python
+# suites' 5 (3 for DNS); `EGRESS_PROBE_CASE_DEADLINE` overrides it, which the
+# boot-free host rows that assert *bytes* use to put this clock above their own
+# bound -- so a starved host is graded by the harness's kill, not by this number.
+# The deadline rows set nothing, so the default is what they still measure.
+_probe_case_deadline() { printf '%s' "${EGRESS_PROBE_CASE_DEADLINE:-$1}"; }
+
+http_get() { _probe_bounded "$(_probe_case_deadline 5)" _http_get "HTTP_FAIL ${3:-usage}" "$@"; }
+http_public() { _probe_bounded "$(_probe_case_deadline 5)" _http_public "HTTP_FAIL ${1:-usage}:${2:-}" "$@"; }
+dns_status() { _probe_bounded "$(_probe_case_deadline 3)" _dns_status "DNS ${3:-} ${1:-} ${2:-} TIMEOUT" "$@"; }
 
 # ---------------------------------------------------------------------------
 # HTTP
@@ -129,7 +136,7 @@ _http_get() {
         echo "HTTP_FAIL usage"
         return "$PROBE_USAGE"
     fi
-    deadline=$(( $(_probe_now) + 5 ))
+    deadline=$(( $(_probe_now) + $(_probe_case_deadline 5) ))
     local body status="" length="" line headers_done=0 expected_hex actual_hex cleanup
     { exec 3<>"/dev/tcp/$host/$port"; } 2>/dev/null || {
         echo "HTTP_FAIL $id"
@@ -186,7 +193,7 @@ _http_public() {
         echo "HTTP_FAIL usage"
         return "$PROBE_USAGE"
     fi
-    deadline=$(( $(_probe_now) + 5 ))
+    deadline=$(( $(_probe_now) + $(_probe_case_deadline 5) ))
     { exec 3<>"/dev/tcp/$ip/$port"; } 2>/dev/null || {
         echo "HTTP_FAIL $ip:$port"
         return "$PROBE_NET"
