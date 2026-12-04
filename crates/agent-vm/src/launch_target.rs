@@ -8,7 +8,7 @@ use crate::config::{CatalogEntry, PersistPath};
 use crate::config_mounts::ResolvedMountList;
 use crate::credential_provider::ProviderSet;
 use crate::credential_resolver::{RequestProvenance, RequestedServices};
-use crate::network_requests::{NetworkRequests, RequestTier};
+use crate::network_requests::NetworkRequests;
 use crate::secret_store::ServiceName;
 
 pub(crate) enum LaunchTarget {
@@ -101,21 +101,13 @@ impl LaunchTarget {
                     // effective `default_tools` closure brings (#749).
                     guest_env: entry.guest_env().clone(),
                     // #735: authorization is what makes a tool's own
-                    // `network_requests` authoritative egress. The compiled-in
-                    // defaults keep ADR-0039's non-authoritative report.
-                    // The folded requests, for the same reason as `guest_env`:
-                    // a built-in contributor's stay report-only, so the shipped
-                    // list grants no egress request on its own (#749 E5).
-                    tool_egress: Some(if entry.is_authorized_egress() {
-                        ToolEgress::Authorized {
-                            tool_name: tool.name().to_owned(),
-                            requests: entry.network_requests().clone(),
-                        }
-                    } else {
-                        ToolEgress::UnmetOnly {
-                            tier: RequestTier::from(tool.origin()),
-                            requests: entry.network_requests().clone(),
-                        }
+                    // `network_requests` authoritative egress. The folded
+                    // requests carry that authority, for the same reason as
+                    // `guest_env`; only a declaration makes any of them a grant,
+                    // so a closure no file authored carries none (#749 E5).
+                    tool_egress: entry.is_authorized_egress().then(|| ToolEgress {
+                        tool_name: tool.name().to_owned(),
+                        requests: entry.network_requests().clone(),
                     }),
                 };
                 let invocation = GuestInvocation {
@@ -133,49 +125,16 @@ impl LaunchTarget {
     }
 }
 
-/// What a launched tool's own `network_requests` are, per #735's two cases.
+/// A launched tool's own `network_requests`, as this launch's egress authority.
 ///
-/// The distinction is authority, not shape: an **authorized** tool's requests are
-/// granted as exact `tcp://HOST:PORT` allowances on this launch, while a
-/// compiled-in default's stay metadata under ADR-0036 default-deny and the
-/// ADR-0039 unmet report. A named enum rather than a boolean beside the requests,
-/// so a call site cannot grant without knowing which case it is in.
-pub(crate) enum ToolEgress {
-    /// A configuration file declared it, so its own
-    /// `network_requests` become hostname allowances for this launch.
-    Authorized {
-        tool_name: String,
-        requests: NetworkRequests,
-    },
-    /// Compiled-in defaults: non-authoritative, reported as unmet.
-    UnmetOnly {
-        tier: RequestTier,
-        requests: NetworkRequests,
-    },
-}
-
-impl ToolEgress {
-    /// The authorized form, as the egress authority's borrowed view.
-    pub(crate) fn authorized(&self) -> Option<crate::egress_policy::AuthorizedToolEgress<'_>> {
-        match self {
-            Self::Authorized {
-                tool_name,
-                requests,
-            } => Some(crate::egress_policy::AuthorizedToolEgress {
-                tool_name,
-                requests,
-            }),
-            Self::UnmetOnly { .. } => None,
-        }
-    }
-
-    /// The ADR-0039 report's inputs, for the non-authoritative case only.
-    pub(crate) fn unmet(&self) -> Option<(&NetworkRequests, RequestTier)> {
-        match self {
-            Self::Authorized { .. } => None,
-            Self::UnmetOnly { tier, requests } => Some((requests, *tier)),
-        }
-    }
+/// One shape, because #749 left one way to have any: a configuration file
+/// declared the tool, so its folded requests become exact `tcp://HOST:PORT`
+/// hostname allowances on this launch (#735). A tool no file declared carries
+/// none — the built-in `shell` declares no request — so the presence of this
+/// value is the authorization decision itself.
+pub(crate) struct ToolEgress {
+    tool_name: String,
+    requests: NetworkRequests,
 }
 
 /// Only the catalog facts already consumed by the shared launch pipeline.
@@ -232,11 +191,10 @@ impl CatalogGrant {
             // exactly as it did before the field existed (ADR-0017, E5).
             return Ok(Self::none());
         }
-        let tool_egress =
-            (!defaults.network_requests().is_empty()).then(|| ToolEgress::Authorized {
-                tool_name: crate::launch_target::DIRECT_RUN_VERB.to_owned(),
-                requests: defaults.network_requests().clone(),
-            });
+        let tool_egress = (!defaults.network_requests().is_empty()).then(|| ToolEgress {
+            tool_name: crate::launch_target::DIRECT_RUN_VERB.to_owned(),
+            requests: defaults.network_requests().clone(),
+        });
         Ok(Self {
             provisioned: defaults.provisioned(),
             required: ProviderSet::default(),
@@ -272,16 +230,17 @@ impl CatalogGrant {
     pub(crate) fn guest_env(&self) -> &BTreeMap<String, String> {
         &self.guest_env
     }
-    pub(crate) fn tool_egress(&self) -> Option<&ToolEgress> {
-        self.tool_egress.as_ref()
-    }
-
     /// The authorized-tool view the egress plan takes: `None` for a direct launch
-    /// and for the compiled-in defaults.
+    /// that authored no default request, and for a tool no file declared.
     pub(crate) fn authorized_tool_egress(
         &self,
     ) -> Option<crate::egress_policy::AuthorizedToolEgress<'_>> {
-        self.tool_egress.as_ref().and_then(ToolEgress::authorized)
+        self.tool_egress
+            .as_ref()
+            .map(|egress| crate::egress_policy::AuthorizedToolEgress {
+                tool_name: &egress.tool_name,
+                requests: &egress.requests,
+            })
     }
 }
 
@@ -373,7 +332,7 @@ mod tests {
         assert!(grant.persist().is_empty());
         assert!(grant.mounts().is_empty());
         assert!(grant.guest_env().is_empty());
-        assert!(grant.tool_egress().is_none());
+        assert!(grant.authorized_tool_egress().is_none());
         assert_eq!(invocation.program(), "claude");
         assert_eq!(invocation.argv(), ["x", "x", ""]);
         assert_eq!(invocation.guard(), ProgramGuard::Direct);
@@ -483,7 +442,7 @@ mod tests {
                 "argv stays literal: a suffix terminal flag is the guest's argument"
             );
             assert_eq!(grant.provisioned().iter().count(), 0);
-            assert!(grant.tool_egress().is_none());
+            assert!(grant.authorized_tool_egress().is_none());
             assert!(grant.guest_env().is_empty());
         }
     }
@@ -531,22 +490,13 @@ mod tests {
             assert_eq!(grant.mounts(), &mounts);
             assert_eq!(grant.guest_env(), &env);
             // Every starter entry is a configuration file's own, so its folded
-            // requests are authority. The form is `Some(Authorized)` even when the
-            // set is empty (`dsh`, `copilot`, `home:shell`): an empty grant is not
-            // the same thing as no tool egress at all.
-            let ToolEgress::Authorized {
-                requests: granted, ..
-            } = grant
-                .tool_egress()
-                .expect("a tool launch carries its egress")
-            else {
-                panic!("a declared starter entry must be authorized egress ({label})")
-            };
-            assert_eq!(*granted, requests, "{label}");
-            assert!(
-                grant.tool_egress().unwrap().unmet().is_none(),
-                "an authorized entry has no unmet-report inputs ({label})"
-            );
+            // requests are authority. The form is `Some` even when the set is
+            // empty (`dsh`, `copilot`, `home:shell`): an empty grant is not the
+            // same thing as no tool egress at all.
+            let granted = grant
+                .authorized_tool_egress()
+                .expect("a tool launch carries its egress");
+            assert_eq!(*granted.requests, requests, "{label}");
             assert_eq!(invocation.program(), command);
             assert_eq!(invocation.argv(), argv);
             assert_eq!(invocation.guard(), ProgramGuard::ImageContract);
@@ -559,8 +509,8 @@ mod tests {
     }
 
     /// V25(e), R5: lowering an authorized **source** entry carries every one of
-    /// its own and closure facets, and its requests arrive as `Authorized` egress
-    /// rather than the ADR-0039 metadata a compiled-in default keeps.
+    /// its own and closure facets, and its requests arrive as the egress plan's
+    /// authority rather than as the metadata a built-in keeps.
     #[test]
     fn authorized_source_entry_lowers_every_own_and_closure_facet() {
         use crate::credential_provider::CredentialProvider;
@@ -646,16 +596,16 @@ mod tests {
             ["APP_OWN", "HELPER_ENV"],
             "the launch's own env first, then its referenced helper's (#749 AC2)"
         );
-        let ToolEgress::Authorized {
-            tool_name,
-            requests,
-        } = grant.tool_egress().expect("an authorized tool has egress")
-        else {
-            panic!("a source authorization must lower as Authorized")
-        };
-        assert_eq!(tool_name, "app");
+        let granted = grant
+            .authorized_tool_egress()
+            .expect("an authorized tool has egress");
+        assert_eq!(granted.tool_name, "app");
         assert_eq!(
-            requests.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            granted
+                .requests
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             ["app.example", "tcp://app.example:8443", "helper.example"],
             "the closed fold, not the launched definition's own list"
         );
@@ -672,7 +622,7 @@ mod tests {
             grant: CatalogGrant::none(),
         }
         .into_parts();
-        assert!(grant.tool_egress().is_none());
+        assert!(grant.authorized_tool_egress().is_none());
     }
 }
 

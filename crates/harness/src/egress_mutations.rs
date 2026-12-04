@@ -4312,8 +4312,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"authorized-tool-egress-dropped"#,
             path: r#"crates/agent-vm/src/launch_target.rs"#,
-            old: r#"                    tool_egress: Some(if entry.is_authorized_egress() {"#,
-            new: r#"                    tool_egress: Some(if false {"#,
+            old: r#"                    tool_egress: entry.is_authorized_egress().then(|| ToolEgress {"#,
+            new: r#"                    tool_egress: false.then(|| ToolEgress {"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"an_authorized_tool_grants_its_exact_hostnames"#,

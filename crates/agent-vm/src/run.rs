@@ -1596,19 +1596,10 @@ pub(crate) async fn launch(
     network_plan
         .emit_launch_notices()
         .context("writing launch networking notices")?;
-    // Compare declarations to the authority just printed, before applying it.
-    // #735: an authorized tool's own requests were already granted as part of this
-    // launch's egress plan, so the ADR-0039 report would contradict it. Only the
-    // compiled-in defaults (non-authoritative) keep it.
-    if let Some((requests, tier)) = grant.tool_egress().and_then(|egress| egress.unmet()) {
-        for line in network_plan.request_report(requests, tier).lines() {
-            notices.emit(line)?;
-        }
-    }
-    // The image's own declarations (ADR-0060), compared to the same authority and
-    // also before it is applied. Non-authoritative in exactly the way the tool
-    // report is: the only consumer of a parsed request is rendering, and the
-    // display store it reads and writes is never an input to policy.
+    // The image's own declarations (ADR-0060), compared to the authority just
+    // printed and before it is applied. Non-authoritative: the only consumer of
+    // a parsed request is rendering, and the display store it reads and writes
+    // is never an input to policy.
     if let Some(source) = prepared.request_labels() {
         crate::image_requests::report_before_boot(
             source,
@@ -4799,12 +4790,10 @@ mod tests {
         assert!(select < discover);
         assert!(discover < position("mount::prepare("));
         assert!(discover < position("ensure_msb_home("));
-        let report = position("network_plan.request_report(");
-        assert!(notices < report && report < base_network);
-        // ADR-0060: the image report sits with the tool report, after the egress
-        // notices and before the policy is applied to the builder.
+        // ADR-0060: the image report follows the egress notices, before the
+        // policy is applied to the builder.
         let image = position("crate::image_requests::report_before_boot(");
-        assert!(report < image && image < base_network);
+        assert!(notices < image && image < base_network);
         assert!(base_network < credential_network);
         assert!(credential_network < build);
         assert!(build < create);

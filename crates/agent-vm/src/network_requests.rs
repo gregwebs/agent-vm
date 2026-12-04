@@ -1,14 +1,14 @@
-//! Tool `network_requests`: parsing and bounded reporting, plus one narrow route
-//! to authority.
+//! Tool `network_requests`: parsing and a bounded row, plus one narrow route to
+//! authority.
 //!
 //! Requests never flow into policy or provisioning **from here**. Since #735
 //! (ADR-0075) the one route by which a declared request becomes authority is the
 //! launched tool's own list, and only when a configuration file declared that
 //! tool (#749):
 //! `egress_reference::expand` re-enters the proved grammar to turn each request
-//! into an exact `tcp://HOST:PORT` allowance. The compiled-in defaults and every
-//! direct command keep ADR-0039's non-authoritative reporting, so this module's
-//! data-flow invariant is unchanged.
+//! into an exact `tcp://HOST:PORT` allowance. `doctor` renders the resolved list
+//! as its own bounded row, never as a launch notice, so this module's data-flow
+//! invariant is unchanged.
 use crate::egress_grammar::AllowanceError;
 use crate::egress_hostname::{CanonicalHostname, HostnameScope, PortNot53Or853};
 use crate::egress_policy::Allowance;
@@ -108,6 +108,8 @@ impl NetworkRequests {
         requests.extend(other.0.iter().cloned());
         Self(requests)
     }
+    /// The resolved list as one line, for `doctor`'s row: at most
+    /// [`MAX_REPORTED_REQUESTS`] entries plus a `+N more` count.
     pub(crate) fn bounded_display(&self) -> String {
         let (shown, hidden) = reported(self.iter());
         let mut entries: Vec<String> = shown.into_iter().map(ToString::to_string).collect();
@@ -175,78 +177,12 @@ fn reported<T>(items: impl ExactSizeIterator<Item = T>) -> (Vec<T>, usize) {
     let hidden = total.saturating_sub(shown.len());
     (shown, hidden)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RequestTier {
-    BuiltIn,
-    User,
-    Project,
-    /// A file the project config sources without `:trust` (ADR-0074).
-    Source,
-}
-impl RequestTier {
-    fn label(self) -> &'static str {
-        match self {
-            Self::BuiltIn => "built-in defaults",
-            Self::User => "user config",
-            Self::Project => "project config",
-            Self::Source => "sourced config",
-        }
-    }
-}
-/// One source for the coverage wording, shared by the tool report and the image
-/// report (ADR-0060).
+/// One source for the coverage wording, shared with the image report
+/// (ADR-0060). Tools grant their own requests on launch, so this module no
+/// longer renders a report of its own (ADR-0039, #783).
 pub(crate) const SCOPE: &str =
     "public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply)";
 pub(crate) const GRANT_HINT: &str = "==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names";
-pub(crate) struct RequestReport<'a> {
-    tier: RequestTier,
-    total: usize,
-    unmet: Vec<&'a NetworkRequest>,
-}
-impl<'a> RequestReport<'a> {
-    pub(crate) fn compose(
-        requests: &'a NetworkRequests,
-        tier: RequestTier,
-        covered: impl Fn(&NetworkRequest) -> bool,
-    ) -> Self {
-        Self {
-            tier,
-            total: requests.len(),
-            unmet: requests
-                .iter()
-                .filter(|request| !covered(request))
-                .collect(),
-        }
-    }
-    pub(crate) fn lines(&self) -> Vec<String> {
-        if self.total == 0 {
-            return Vec::new();
-        }
-        let tier = self.tier.label();
-        if self.unmet.is_empty() {
-            return vec![format!(
-                "==> Tool network requests ({tier}): all {} covered by this launch's {SCOPE}; requests never grant access",
-                self.total
-            )];
-        }
-        let mut lines = vec![format!(
-            "==> Tool network requests ({tier}): {} of {} not covered by this launch's {SCOPE}; requests never grant access and the launch continues",
-            self.unmet.len(),
-            self.total
-        )];
-        let (shown, hidden) = reported(self.unmet.iter());
-        lines.extend(
-            shown
-                .into_iter()
-                .map(|request| format!("==>   unmet: {request}")),
-        );
-        if hidden > 0 {
-            lines.push(format!("==>   … and {hidden} more not shown"));
-        }
-        lines.push(GRANT_HINT.to_owned());
-        lines
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -460,83 +396,37 @@ mod tests {
             "a.example,tcp://a.example:8443,b.example"
         );
     }
+    /// `doctor`'s one-line row, not a launch notice: the 8-entry budget and the
+    /// comma rendering are what make it bounded (ADR-0039), and it is the only
+    /// renderer left in this module.
     #[test]
-    fn report_composition_and_tiers() {
-        assert!(
-            RequestReport::compose(&parse(&[]), RequestTier::User, |_| false)
-                .lines()
-                .is_empty()
-        );
-        for (tier, label) in [
-            (RequestTier::BuiltIn, "built-in defaults"),
-            (RequestTier::User, "user config"),
-            (RequestTier::Project, "project config"),
-        ] {
-            let requests = parse(&["b.example", "a.example"]);
-            assert_eq!(
-                RequestReport::compose(&requests, tier, |_| true).lines(),
-                vec![format!(
-                    "==> Tool network requests ({label}): all 2 covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access"
-                )]
-            );
-            assert_eq!(RequestReport::compose(&requests, tier, |r| r.name().as_str() == "b.example").lines(), vec![format!("==> Tool network requests ({label}): 1 of 2 not covered by this launch's public or same-name grants (no lookup; DNS, private-answer and TLS client limits still apply); requests never grant access and the launch continues"), "==>   unmet: a.example".into(), "==>   to grant: --allow-egress HOST or tcp://HOST:PORT, or --allow-internet-egress; IP/CIDR, --allow-lan and --allow-host grants are not matched to names".into()]);
-        }
-    }
-    #[test]
-    fn report_bounds_and_bounded_display() {
+    fn bounded_display_bounds_the_doctors_row() {
         for n in [0, 8, 9, 64] {
             let raw: Vec<_> = (0..n).map(|i| format!("n{i:02}.example")).collect();
             let requests = NetworkRequests::parse(&raw).unwrap();
-            let lines = RequestReport::compose(&requests, RequestTier::Project, |_| false).lines();
-            assert_eq!(
-                lines.len(),
-                if n == 0 {
-                    0
-                } else {
-                    2 + n.min(8) + usize::from(n > 8)
-                }
-            );
             let mut expected = raw[..n.min(8)].join(",");
             if n > 8 {
                 expected.push_str(&format!(",+{} more", n - 8));
-                assert_eq!(lines[9], format!("==>   … and {} more not shown", n - 8));
             }
             assert_eq!(requests.bounded_display(), expected);
         }
-        let long = format!(
-            "{}.{}.{}.{}:65535",
-            "a".repeat(63),
-            "b".repeat(63),
-            "c".repeat(63),
-            "d".repeat(61)
-        );
-        assert!(
-            RequestReport::compose(&parse(&[&long]), RequestTier::Project, |_| false)
-                .lines()
-                .iter()
-                .all(|s| s.len() <= 300)
-        );
     }
+    /// Request values are publicly rendered metadata, not a secret filter: a
+    /// grammatical `sk-…` name prints unredacted (ADR-0039). Framing, not
+    /// credential detection.
     #[test]
-    fn report_suggestive_and_sensitive_names_are_metadata() {
-        let requests = parse(&[
+    fn bounded_display_renders_a_grammatical_secret_as_metadata() {
+        let display = parse(&[
             "allowed-by-user.example",
             "egress-policy-allowing.example",
             "sk-test-sensitivevalue",
-        ]);
-        let lines = RequestReport::compose(&requests, RequestTier::Project, |_| false).lines();
-        assert_eq!(lines[3], "==>   unmet: sk-test-sensitivevalue");
+        ])
+        .bounded_display();
         assert_eq!(
-            lines
-                .iter()
-                .filter(|s| s.contains("sk-test-sensitivevalue"))
-                .count(),
-            1
+            display,
+            "allowed-by-user.example,egress-policy-allowing.example,sk-test-sensitivevalue"
         );
-        for line in lines {
-            assert!(!line.starts_with("==> Egress policy:") && !line.starts_with("warning:"));
-            assert!(line.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
-        }
+        assert!(display.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
     }
     #[test]
     fn architecture_tripwire() {
