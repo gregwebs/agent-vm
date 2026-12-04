@@ -128,10 +128,12 @@ impl LaunchTarget {
 /// A launched tool's own `network_requests`, as this launch's egress authority.
 ///
 /// One shape, because #749 left one way to have any: a configuration file
-/// declared the tool, so its folded requests become exact `tcp://HOST:PORT`
-/// hostname allowances on this launch (#735). A tool no file declared carries
-/// none — the built-in `shell` declares no request — so the presence of this
-/// value is the authorization decision itself.
+/// authored the launch's closure — the tool's own, or a `default_tools` that
+/// names a declared tool even for the built-in `shell` affordance — so its
+/// folded requests become exact `tcp://HOST:PORT` hostname allowances on this
+/// launch (#735). A closure no file authored carries none: the fallback `shell`
+/// declares no request, so the presence of this value is the authorization
+/// decision itself.
 pub(crate) struct ToolEgress {
     tool_name: String,
     requests: NetworkRequests,

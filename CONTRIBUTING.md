@@ -605,7 +605,7 @@ refusal, the declaration and continued execution. NR rows record native
 diagnostics, not packet enforcement or provider-login success. Retain raw NR
 logs/version labels and complete cleanup receipts. The #328 report evidence
 (unmet/all-covered compiled-in Pi requests) is
-[historical](../docs/default-tool-network-requests.md#historical-328-evidence):
+[historical](docs/default-tool-network-requests.md#historical-328-evidence):
 a post-0.8.8 candidate cannot reproduce it, and it is not a live row. For #328,
 missing native prerequisites are V7 **NOT RUN**, which blocks merge/release
 acceptance until exact-candidate external evidence is supplied. Copilot

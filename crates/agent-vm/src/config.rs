@@ -774,11 +774,12 @@ pub(crate) struct CatalogEntry {
     /// [`Self::requested_names`] and [`Self::persist`] describe, and resolved over
     /// the same one visited mask. Empty for a direct launch.
     mounts: ResolvedMountList,
-    /// True iff a configuration file declared this entry: the one condition
-    /// under which its own `network_requests` are granted as egress on launch
-    /// (#735 R5, now #749: the declaration is the authority). False for the
-    /// synthesized `shell` fallback, which declares no request and keeps
-    /// ADR-0036 default-deny.
+    /// True iff a configuration file authored this entry's closure: the one
+    /// condition under which its folded `network_requests` are granted as egress
+    /// on launch (#735 R5, now #749: the declaration is the authority). For the
+    /// synthesized `shell` fallback it is false until `default_tools` names a
+    /// declared tool, and false means the fallback declares no request of its own
+    /// and keeps ADR-0036 default-deny.
     authorized_egress: bool,
     /// This launch's guest environment: the launched tool's own, then each
     /// effective `default_tools` contributor's, own first. Equal to the tool's
@@ -892,8 +893,8 @@ impl CatalogEntry {
         &self.mounts
     }
 
-    /// Whether a configuration file declares this entry, which is what makes its
-    /// own `network_requests` authoritative egress (#735/#749).
+    /// Whether a configuration file authored this entry's closure, which is what
+    /// makes its folded `network_requests` authoritative egress (#735/#749).
     pub(crate) fn is_authorized_egress(&self) -> bool {
         self.authorized_egress
     }
@@ -5676,8 +5677,9 @@ fn fold_closure(
 /// Which visited members contribute to a folded `network_requests` set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestMembers {
-    /// Every member, built-in included: a launch grants its whole closure's
-    /// requests.
+    /// Every visited member, built-in included. No built-in declares a request
+    /// since ADR-0083, so this and `Declared` select the same set today; the mode
+    /// is the launch route's intent, not a difference in output.
     Every,
     /// Only the members a configuration file declared: the shipped list's
     /// requests never enter the effective `default_tools` grant (E5).
@@ -5692,7 +5694,9 @@ enum RequestMembers {
 /// result cannot depend on traversal order. `env` is not authority and folds
 /// over every member. `network_requests` is authority, so the returned flag is
 /// true only when a *declared* member is visited: a built-in-only closure grants
-/// no egress on its own (E5).
+/// no egress on its own (E5), and its own requests are the only ones the set can
+/// then hold. (The fold still unions every visited member when a declared one is
+/// present, as [`RequestMembers::Every`] states.)
 fn fold_env_and_requests(
     definitions: &[Tool],
     visited: &[bool],
