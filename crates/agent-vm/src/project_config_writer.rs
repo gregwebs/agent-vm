@@ -213,6 +213,23 @@ impl ProjectConfigStore {
         Ok(self.read_config(store, &Seams::default())?.into_option())
     }
 
+    /// Read-only: is a `config rm` in this project staged and unfinished?
+    ///
+    /// [`Self::save`] answers the same question under `config.lock`, which is where
+    /// it must be authoritative. This one is the *ordering* rule (#789 F4):
+    /// `image set-default` reads it before it acquires an image, so an operator
+    /// whose ref cannot be resolved is told a removal is pending instead of a
+    /// registry failure, and the same check under the lock remains the fence for a
+    /// marker staged during acquisition. One `WalkMode::Open` walk, so it creates
+    /// nothing and a project with no store is simply not pending.
+    pub(crate) fn removal_pending(&self) -> Result<bool> {
+        let walk = self.walk(WalkMode::Open, DIR_MODE, &Seams::default())?;
+        let Some(store) = walk.store() else {
+            return Ok(false);
+        };
+        Ok(crate::config_pins::store::removal_pending(&store.fd))
+    }
+
     /// Capture the raw state a replacement is computed from. **A read**: it creates
     /// no directory, no lock and no file.
     ///
@@ -1073,7 +1090,9 @@ impl ConfigConflict {
                 "the project config store or its config.lock changed after it was read, so nothing was written"
             }
             Self::RemovalPending => {
-                "a source pin removal is pending in this project, so nothing was written; run `agent-vm config rm` to finish it, which also deletes this project's config file"
+                "a source pin removal is pending in this project, so nothing was written; run \
+                 `agent-vm config rm` to finish it, which also deletes this project's config file \
+                 if one is still there"
             }
         }
     }

@@ -38,7 +38,7 @@ use super::ImageRef;
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::project::ProjectDir;
 use crate::project_config_writer::{
-    ConfigSave, ConfigSnapshot, ImageEditPlan, ProjectConfigStore, plan_image_edit,
+    ConfigConflict, ConfigSave, ConfigSnapshot, ImageEditPlan, ProjectConfigStore, plan_image_edit,
 };
 use anyhow::{Result, anyhow, bail};
 
@@ -172,6 +172,18 @@ pub(crate) fn preflight(args: &Args, project: &Result<ProjectDir>) -> Result<()>
 
 fn preflight_with(home: &Path, project: &ProjectDir, reference: &ImageRef) -> Result<()> {
     let store = ProjectConfigStore::for_project(home, project);
+    // #789 F4: a pending removal is read *before* the image is acquired. Both
+    // checks are kept — `save` answers the same question under `config.lock`, which
+    // is the fence for a marker staged during acquisition — but only this order tells
+    // an operator with an unresolvable ref that a removal is pending rather than
+    // reporting the registry failure the acquisition hit first.
+    if store.removal_pending()? {
+        bail!(
+            "config: {}: {}",
+            crate::one_line::path(store.config_path()),
+            ConfigConflict::RemovalPending.reason()
+        );
+    }
     let existing = store.existing_bytes()?;
     plan(&store, existing.as_deref(), reference)?;
     crate::image_pin::preflight_project_default(reference, project)

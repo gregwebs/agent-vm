@@ -18,6 +18,13 @@ every commit that needs both locks, not an exception for `rm`: `config rm` and t
 approval commit both take `config.lock` then `pins.lock`, and neither holds
 `pins.lock` across an editor or a prompt.
 
+**Amended in 0.8.20 by #789 (F3, F4) and #829.** Decision 7's cleanup is a
+bounded pass that a rerun retries rather than one that finishes, and a completed
+removal no longer reports an unfinished cleanup as a failure; `image set-default`
+reads the removal marker before it acquires anything (Decision 6); and `config
+edit` re-asks its admission predicate at hand-off and hand-back, before the edited
+copy is read.
+
 ## Context
 
 `image set-default --image REF` saves the invoking project's explicit boot-image
@@ -93,9 +100,12 @@ and approval remain separate authorities.
    that own an `image` is beside `RawConfig`, which owns those schema field names.
 
 6. **Keep acquisition, approval, and config publication separate.**
-   `image set-default` acquires first, compares the acquired child with an
-   observed approval for the same project, canonical reference, and host platform,
-   then writes configuration. It writes no approval, retained default, or source
+   `image set-default` runs four stages in this order: **preflight** (a read-only
+   look at the project config, the removal marker and the approval authority, which
+   creates nothing and contacts no registry), **acquisition** of the typed target,
+   **the approval comparison** for the same project, canonical reference and host
+   platform, and **publication** under `config.lock` with the marker read again
+   there (#789 F4). It writes no approval, retained default, or source
    pin. The acquisition's cache publication barrier remains held during
    publication (and until the success notice is attempted); `config.lock` is then
    acquired beneath that barrier. No cache, OCI, pin, or source lock is acquired
@@ -127,8 +137,37 @@ and approval remain separate authorities.
    pinned) and exit 0, and the retry still completes the marker it finds. `show`
    does not open the store for its own sake: a damaged manifest must not block a
    project that declares no pinned source. After the unlink it unlinks `pins.json`
-   through the verified store descriptor, finalizes a new generation, and sweeps
-   every snapshot. `pins.lock` keeps its inode and no directory is removed.
+   through the verified store descriptor, attempts to finalize a new generation, and
+   then attempts the bounded cleanup of the snapshot bytes; a header write that
+   fails is reported and does not skip that cleanup. `pins.lock` keeps its inode
+   and no directory is removed.
+
+   The cleanup is one bounded pass — 2,048 entries scanned and 2,048 unlink
+   attempts, where an attempt is charged before it is made — because the
+   directory's population is not bounded by this protocol: a same-user peer or a
+   hostile project can add names, and a removal may not do unbounded work while
+   holding `config.lock` and `pins.lock`. By the time it runs, the revocation is
+   already complete — no `pins.json` names an approval, whether or not the header
+   write that finalizes the marker succeeded — so the leftovers are bytes nothing
+   names, and a pass that stops short does not fail the removal: it
+   exits 0. What it reports is what it did: the snapshots it removed (successful
+   unlinks only, temporaries counted apart), the names it could not remove, and —
+   for a pass that did not finish — why it stopped short. A rerun is another bounded pass from the directory's first entry, not a
+   cursor: it can make no progress at all against a directory padded with names
+   this cleanup does not own, and **byte reclamation is therefore not guaranteed
+   by a completed removal** — only the revocation is. The residue is tracked
+   separately (#834's reclamation ticket).
+
+   That rerun is `sweep_leftovers`: with no config and no marker (the state a crash
+   *inside* the cleanup leaves, since the marker is already finalized), `rm` takes
+   `pins.lock`, requires `pins.json` to be absent — only `ENOENT` counts, and any
+   other probe error refuses rather than admitting a sweep on the destructive path
+   — requires an `init` or `live` header (snapshots are written before the
+   `pins.json` rename, so a write that died before its rename leaves staged bytes
+   under whichever header was current, and the lock is held, so nothing is
+   mid-flight), and runs one more pass. It creates nothing (`pins.lock` must
+   already exist), so a project that never committed or removed anything keeps its
+   `nothing was removed` exit 0 and no new inode (#789 F3).
 
    Announcement precedes destruction because the reverse order is not a revocation:
    a marker written after the unlink leaves the crash window in which approvals are
@@ -147,7 +186,16 @@ and approval remain separate authorities.
    its rename and answers `ConfigConflict::RemovalPending`, naming `agent-vm config
    rm`. A config published over a half-finished removal could never be approved
    against, so the peer is told the removal is pending instead of being handed a
-   file that fails closed at its next read.
+   file that fails closed at its next read. `image set-default` reads the same
+   marker **before** it acquires anything — one `WalkMode::Open` walk, so it
+   creates nothing — and keeps the under-lock check above as the fence for a marker
+   staged during acquisition. Without that order an unresolvable reference reports
+   a registry failure and never mentions the removal that makes every approval in
+   the store unreadable (#789 F4). The fence bounds **publication**, not the
+   acquisition: preflight gives precedence only to a marker it observes, so a
+   marker staged later does not undo an acquisition that already ran or reorder its
+   diagnostic — the acquired content may already be in the cache, and an approval
+   or stale-base refusal can still be reported first.
 
    The order is therefore `config.lock` → `pins.lock`, and `pins.lock` is never
    held across an editor or a prompt. `rm` is the first protocol to need both
@@ -171,7 +219,7 @@ and approval remain separate authorities.
   config.lock changed after it was read, so nothing was written`, or — when a
   removal marker is live — `a source pin removal is pending in this project, so
   nothing was written; run `agent-vm config rm` to finish it, which also deletes
-  this project's config file`. Review the current project config and repeat the
+  this project's config file if one is still there`. Review the current project config and repeat the
   command against the intended root `image`, or finish the removal; the refused
   save changed nothing.
 - A resulting file can be valid TOML yet fail the configuration loader for an
@@ -233,6 +281,12 @@ and approval remain separate authorities.
   checked.
 - The captured project-root identity is not part of the publish fence. It cannot
   redirect the store, because publication is descriptor-bound.
+- A completed `config rm` does not guarantee that every snapshot file is gone. Its
+  cleanup is a bounded pass, and a rerun walks the directory from its first entry
+  again rather than continuing where the last one stopped, so a directory padded
+  with names the cleanup does not own can keep snapshot bytes indefinitely. Those
+  bytes are not authority: no `pins.json` names them and no marker is unfinalized.
+  Reclaiming them is tracked as its own ticket (#834).
 - There is no power-loss durability promise: the writer calls `File::flush`, not
   `fsync`, and `TempEntry` cleanup only attempts unlink.
 - POSIX mode checks do not predict ACLs, filesystem flags, or read-only mounts;

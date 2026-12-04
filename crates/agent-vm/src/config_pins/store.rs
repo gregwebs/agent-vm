@@ -88,7 +88,9 @@ const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Sweep bounds: entries inspected, and unlink attempts (not successes).
 const MAX_SWEEP_SCAN_ENTRIES: usize = 256;
 const MAX_SWEEP_UNLINKS: usize = 64;
-/// A reset removes every snapshot, so it gets a wider bounded pass.
+/// A reset or a removal removes every snapshot, so it gets a wider bounded pass.
+/// A pass stopped by this bound is resumed by the next `config rm`, so the bound
+/// delays the cleanup instead of failing a removal that is already complete.
 const MAX_RESET_SWEEP_ENTRIES: usize = 2048;
 
 /// A store that exists but cannot be used. Never a prompt and never a write.
@@ -386,6 +388,16 @@ pub(crate) enum WriteError {
     SnapshotUnwritable(String),
     /// A snapshot's bytes do not hash to the name it would be written under.
     SnapshotMismatch,
+    /// The debug-only `AGENT_VM_TEST_CONFIG_GATE` seam failed. Kept apart from
+    /// [`Self::Unreadable`] because the store is not what failed, and a message
+    /// that said so would be a false diagnostic about it. `stage` is the checkpoint
+    /// it failed at, so the message says which state the protocol had reached:
+    /// `marked` has the marker written and nothing unlinked, `manifest-unlinked` has
+    /// `pins.json` gone and the marker unfinalized.
+    TestGate {
+        stage: &'static str,
+        error: String,
+    },
 }
 
 impl WriteError {
@@ -447,6 +459,9 @@ impl WriteError {
             Self::SnapshotMismatch => {
                 "a source pin snapshot's bytes do not match its digest; nothing was approved".to_owned()
             }
+            Self::TestGate { stage, error } => format!(
+                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam failed at its {stage} checkpoint ({error}); this is a test-seam failure, not a fault in the source pin store"
+            ),
         };
         crate::one_line::text(&text).to_string()
     }
@@ -1290,7 +1305,7 @@ impl PinStore {
             }
         }
         let sweep = dir.sweep(&next, &mut warnings);
-        if !sweep {
+        if !sweep.complete() {
             warnings.push(format!(
                 "pin store cleanup for {} did not finish within the bounded pass; quiesce every agent-vm process for this project and remove the unused pin-*.toml files from that directory, keeping pins.json and pins.lock",
                 display(&dir.store_dir)
@@ -1381,7 +1396,7 @@ impl PinStore {
                 "the reset was recorded, but the source pin store lock could not be finalized ({error}); rerun any agent-vm command to finish recovery"
             ));
         }
-        let complete = dir.sweep_all(&mut warnings);
+        let complete = dir.sweep_all(&mut warnings).complete();
         Ok(ResetOutcome {
             generation: next,
             warnings,
@@ -1516,8 +1531,12 @@ impl PinStore {
             },
         )
         .map_err(|error| WriteError::Unreadable(error.to_string()))?;
-        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
-            .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked).map_err(|error| {
+            WriteError::TestGate {
+                stage: crate::config_gate::Stage::Marked.wire(),
+                error: error.to_string(),
+            }
+        })?;
         Ok(PinStart::Marked(PinMark {
             next,
             had_manifest: live_manifest.is_some(),
@@ -1525,20 +1544,30 @@ impl PinStore {
         }))
     }
 
-    /// Step 2 of `config rm`: delete the manifest and every snapshot through the
-    /// verified descriptor, then finalize the marker to `live(next)`.
+    /// Step 2 of `config rm`: unlink the manifest through the verified descriptor,
+    /// finalize the marker to `live(next)`, then attempt one bounded cleanup pass
+    /// over the snapshots of every generation — a snapshot from an earlier write
+    /// that no manifest names is still the bytes of an approval nobody
+    /// re-reviewed.
     ///
-    /// Keep `pins.lock`'s inode and the directory; sweep every snapshot of every
-    /// generation, because a snapshot from an earlier write that no manifest names
-    /// is still the bytes of an approval nobody re-reviewed. A refused or failed
-    /// step leaves the marker live, so the store stays fail-closed and the next
-    /// `config rm` finishes it.
+    /// The revocation is complete when the manifest is gone; the cleanup that
+    /// follows is hygiene over bytes nothing names, so it runs whether or not the
+    /// header write that finalizes the marker succeeded, and its bound may stop it
+    /// short ([`Self::sweep_leftovers`]). Keep `pins.lock`'s inode and the
+    /// directory. A refused or failed step before the finalize leaves the marker
+    /// rotating, so the store stays fail-closed and the next `config rm` finishes
+    /// it.
     pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
         let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
-        finish_removal_locked(&dir, &lock, Some(mark.next))
+        finish_removal_locked(
+            &dir,
+            &lock,
+            Some(mark.next),
+            self.injected_finalize_failure(),
+        )
     }
 
     /// Finish a removal that died after its marker was written: the fail-closed
@@ -1552,7 +1581,102 @@ impl PinStore {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
-        finish_removal_locked(&dir, &lock, None)
+        finish_removal_locked(&dir, &lock, None, self.injected_finalize_failure())
+    }
+
+    /// Retry a removal's snapshot sweep: the marker is finalized and `pins.json`
+    /// is gone, so every `pin-*.toml` left behind is bytes no approval names.
+    ///
+    /// Two states need this and neither has a marker to adopt: a kill between the
+    /// finalize and the sweep, and a pass the bound in [`MAX_RESET_SWEEP_ENTRIES`]
+    /// stopped. It runs one more bounded pass over the directory from its first
+    /// entry, which is not a cursor: a padded directory can make every pass stop
+    /// at the same place, so this may remove nothing. It creates nothing —
+    /// `pins.lock` must already exist, because a store that never committed or
+    /// removed anything has nothing of this protocol's to sweep.
+    ///
+    /// A `pins.json` makes it a live approval authority rather than leftovers, and
+    /// a header this build cannot read is not a state the removal protocol leaves:
+    /// both are left untouched rather than repaired by a sweep.
+    ///
+    /// The manifest probe admits a sweep only on `ENOENT` — a manifest that is there
+    /// is not swept, and a probe that failed is not evidence of absence on a
+    /// destructive path, so it is propagated. Both `init` and `live` are accepted:
+    /// snapshots are written before the `pins.json` rename, so a write that died
+    /// before its rename leaves staged bytes under whichever header was current,
+    /// `pins.lock` is held here so nothing is mid-flight, and neither header names
+    /// an approval while no manifest exists. What this cannot observe is *why* the
+    /// bytes are there, so nothing it reports claims a history.
+    pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
+        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+            return Ok(LeftoverSweep::NoStore);
+        };
+        let Some(lock) = open_verified_lock_if_present_at(
+            &dir.store_fd,
+            OsStr::new(LOCK_FILE),
+            dir.euid,
+            &dir.store_dir.join(LOCK_FILE),
+        )
+        .map_err(|error| WriteError::Unreadable(error_line(&error)))?
+        else {
+            return Ok(LeftoverSweep::Untouched);
+        };
+        match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
+            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+        {
+            FlockWait::Acquired => {}
+            FlockWait::TimedOut => {
+                return Err(WriteError::LockBusy(format!(
+                    "timed out after {}s waiting for pins.lock",
+                    COMMIT_LOCK_WAIT.as_secs()
+                )));
+            }
+        }
+        dir.verify_anchored(Some(&lock))?;
+        match manifest_presence(&dir.store_fd) {
+            Ok(ManifestPresence::Present) => return Ok(LeftoverSweep::InUse),
+            Ok(ManifestPresence::Absent) => {}
+            Err(error) => {
+                return Err(WriteError::Unreadable(format!(
+                    "looking for {PINS_FILE} failed ({error})"
+                )));
+            }
+        }
+        match dir.read_lock_header() {
+            Ok(Some(LockHeader::Init(_) | LockHeader::Live(_))) => {}
+            // A marker is a removal's own state, and finishing it is
+            // `complete_interrupted_removal`'s job, not a sweep's.
+            Ok(Some(LockHeader::Rotating { .. })) => return Err(WriteError::InterruptedRotation),
+            Ok(None) | Err(_) => return Ok(LeftoverSweep::Untouched),
+        }
+        let mut warnings = Vec::new();
+        let swept = dir.sweep_all(&mut warnings);
+        Ok(LeftoverSweep::Swept { swept, warnings })
+    }
+}
+
+/// Whether `pins.json` exists, as a value, so the destructive path's rule is one
+/// match instead of an `is_ok()` that would take any error for absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestPresence {
+    Present,
+    Absent,
+}
+
+fn manifest_presence(store_fd: &OwnedFd) -> Result<ManifestPresence, Errno> {
+    manifest_presence_of(
+        rustix::fs::statat(store_fd, OsStr::new(PINS_FILE), AtFlags::SYMLINK_NOFOLLOW).map(|_| ()),
+    )
+}
+
+/// The rule itself, separated so a test can state every arm: only `ENOENT` means
+/// the manifest is absent, and an error is not evidence of absence on the
+/// destructive path.
+pub(crate) fn manifest_presence_of(stat: Result<(), Errno>) -> Result<ManifestPresence, Errno> {
+    match stat {
+        Ok(()) => Ok(ManifestPresence::Present),
+        Err(Errno::NOENT) => Ok(ManifestPresence::Absent),
+        Err(error) => Err(error),
     }
 }
 
@@ -1590,6 +1714,7 @@ fn finish_removal_locked(
     dir: &VerifiedStoreDir,
     lock: &OpenedLock,
     expected_next: Option<LiveGeneration>,
+    fail_finalize: bool,
 ) -> Result<PinRemove, WriteError> {
     let Some(LockHeader::Rotating { next, .. }) = dir.read_lock_header()? else {
         return Err(WriteError::InterruptedRotation);
@@ -1612,9 +1737,14 @@ fn finish_removal_locked(
             )));
         }
     };
+    // `had_manifest` says a manifest was there when this step began; only a
+    // successful unlink says *this* invocation deleted it. A peer can remove it
+    // between the probe and the unlink, and the two facts are reported apart so
+    // no caller claims a deletion it did not do.
+    let mut deleted_manifest = false;
     if had_manifest {
         match rustix::fs::unlinkat(&dir.store_fd, OsStr::new(PINS_FILE), AtFlags::empty()) {
-            Ok(()) => {}
+            Ok(()) => deleted_manifest = true,
             Err(Errno::NOENT) => {}
             Err(error) => {
                 return Err(WriteError::Unreadable(format!(
@@ -1623,20 +1753,82 @@ fn finish_removal_locked(
             }
         }
     }
-    crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked)
-        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+    crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked).map_err(
+        |error| WriteError::TestGate {
+            stage: crate::config_gate::Stage::ManifestUnlinked.wire(),
+            error: error.to_string(),
+        },
+    )?;
     let mut warnings = Vec::new();
-    if let Err(error) = write_lock_header(&lock.file, &LockHeader::Live(next)) {
-        warnings.push(format!(
-            "the source pin store was cleared, but its lock could not be finalized ({error}); rerun `agent-vm config rm` in this project to finish recovery"
-        ));
-    }
-    let cleanup_complete = dir.sweep_all(&mut warnings);
+    let written = if fail_finalize {
+        Err(std::io::Error::other("injected finalization failure"))
+    } else {
+        write_lock_header(&lock.file, &LockHeader::Live(next))
+    };
+    let finalized = match written {
+        Ok(()) => true,
+        Err(error) => {
+            // Not finalized, and not established either: a failed write or truncate
+            // leaves a header nobody has read since. The known facts are the ones
+            // printed, and no caller may turn this into a finalized marker.
+            warnings.push(format!(
+                "the source pin store's manifest is gone, but writing its lock header failed ({error}); this command did not establish the header's state, so rerun `agent-vm config rm` in this project"
+            ));
+            false
+        }
+    };
+    // The revocation is complete here whether or not the header was finalized: no
+    // `pins.json` names an approval and nothing can commit across this state. What
+    // the sweep does is hygiene over bytes nothing names, so its bound may stop a
+    // pass short, and a seam that fails here (`#789` F5) leaves the cleanup undone
+    // rather than reporting a reset that already happened as a failure.
+    let swept = match crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted) {
+        Ok(()) => dir.sweep_all(&mut warnings),
+        Err(error) => {
+            let seam = format!(
+                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam failed at its sweep-started \
+                 checkpoint ({error})"
+            );
+            warnings.push(if finalized {
+                format!(
+                    "the removal finished, but {seam} and the bounded cleanup pass did not run; \
+                     rerun `agent-vm config rm` in this project to try another bounded pass"
+                )
+            } else {
+                format!(
+                    "{seam} and the bounded cleanup pass did not run; this command did not finalize \
+                     the removal's marker either — rerun `agent-vm config rm` in this project to try \
+                     another bounded pass"
+                )
+            });
+            SweepPass::not_run()
+        }
+    };
     Ok(PinRemove::Removed {
         had_manifest,
+        deleted_manifest,
+        swept,
+        finalized,
         warnings,
-        cleanup_complete,
     })
+}
+
+/// What [`PinStore::sweep_leftovers`] found and did.
+#[derive(Debug)]
+pub(crate) enum LeftoverSweep {
+    /// No store directory: nothing was looked at and nothing was created.
+    NoStore,
+    /// No `pins.lock`, or a header this build does not read as a removal's
+    /// state: the bytes are not this command's to sweep.
+    Untouched,
+    /// A `pins.json` is present, so the snapshots may be the bytes of live
+    /// approvals: not leftovers.
+    InUse,
+    /// One bounded pass over the leftovers.
+    Swept {
+        swept: SweepPass,
+        warnings: Vec<String>,
+    },
 }
 
 /// What `config rm` observed of the source pin store when it started.
@@ -1680,18 +1872,23 @@ pub(crate) struct PinMark {
 /// other writer survives leaving one behind, because a returned error unwinds its
 /// own stage. A missing or unreadable lock, or one this build cannot parse, is not
 /// a marker: only the state `config rm` writes refuses a publication.
-pub(crate) fn removal_pending(store_fd: impl std::os::fd::AsFd) -> bool {
-    let Ok(fd) = rustix::fs::openat(
-        store_fd.as_fd(),
+pub(crate) fn removal_pending(store_fd: &OwnedFd) -> bool {
+    // The verified, non-blocking open a lock read uses (#789 review): a
+    // `pins.lock` that is a FIFO or a device must answer "not a marker" instead of
+    // blocking the caller, and `O_NONBLOCK` plus the regular-file check is what
+    // makes that true. This runs in `image set-default`'s preflight before any
+    // acquisition and in `save` under `config.lock`, so a hang here would hang a
+    // command that writes nothing.
+    let Ok(Some(lock)) = open_verified_lock_if_present_at(
+        store_fd,
         OsStr::new(LOCK_FILE),
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
+        crate::host_paths::current_euid(),
+        Path::new(LOCK_FILE),
     ) else {
         return false;
     };
-    let file = std::fs::File::from(fd);
     matches!(
-        read_header_bytes(&file),
+        read_header_bytes(&lock.file),
         Ok(Some(LockHeader::Rotating { .. }))
     )
 }
@@ -1705,8 +1902,18 @@ pub(crate) enum PinRemove {
     /// snapshots were deleted.
     Removed {
         had_manifest: bool,
+        /// Whether this invocation unlinked the manifest itself. A manifest that
+        /// was there when the step began but gone at the unlink was removed by a
+        /// peer, so a caller may report its absence but not its deletion.
+        deleted_manifest: bool,
+        /// What the bounded cleanup pass did, as counts of what it removed and
+        /// of what it could not.
+        swept: SweepPass,
+        /// Whether this invocation finalized the marker. `false` means it did not
+        /// establish the header's state, so no caller may claim the removal
+        /// completed.
+        finalized: bool,
         warnings: Vec<String>,
-        cleanup_complete: bool,
     },
 }
 
@@ -2299,7 +2506,7 @@ impl VerifiedStoreDir {
 
     /// Remove snapshots the committed manifest no longer references, plus
     /// abandoned pin temporaries, within fixed scan and unlink bounds.
-    fn sweep(&self, next: &Current, warnings: &mut Vec<String>) -> bool {
+    fn sweep(&self, next: &Current, warnings: &mut Vec<String>) -> SweepPass {
         let live: std::collections::BTreeSet<String> = next
             .sources()
             .values()
@@ -2311,51 +2518,68 @@ impl VerifiedStoreDir {
             MAX_SWEEP_SCAN_ENTRIES,
             MAX_SWEEP_UNLINKS,
             |name| {
-                if name.starts_with(PIN_TMP_PREFIX) {
-                    return true;
+                if let Some(kind) = temporary(name) {
+                    return Some(kind);
                 }
-                is_snapshot_name(OsStr::new(name)) && !live.contains(&name.to_ascii_lowercase())
+                (is_snapshot_name(OsStr::new(name)) && !live.contains(&name.to_ascii_lowercase()))
+                    .then_some(Doomed::Snapshot)
             },
             warnings,
         )
     }
 
-    fn sweep_all(&self, warnings: &mut Vec<String>) -> bool {
+    fn sweep_all(&self, warnings: &mut Vec<String>) -> SweepPass {
         self.sweep_matching(
             MAX_RESET_SWEEP_ENTRIES,
             MAX_RESET_SWEEP_ENTRIES,
-            |name| name.starts_with(PIN_TMP_PREFIX) || is_snapshot_name(OsStr::new(name)),
+            |name| {
+                temporary(name)
+                    .or_else(|| is_snapshot_name(OsStr::new(name)).then_some(Doomed::Snapshot))
+            },
             warnings,
         )
     }
 
+    /// One bounded pass. The bound is charged per name **tried**, because that is
+    /// the work: a doomed name whose unlink fails is still work, and a pass that
+    /// counted only successes would not be bounded by a hostile directory.
+    /// `snapshots` and `temporaries` count successes only, so nothing here reports
+    /// an attempt as a removal; `unlinks_failed` and `read_errors` keep the two
+    /// ways a name can be missed apart, and `stop` is why the pass stopped.
     fn sweep_matching(
         &self,
         scan_cap: usize,
         unlink_cap: usize,
-        doomed: impl Fn(&str) -> bool,
+        doomed: impl Fn(&str) -> Option<Doomed>,
         warnings: &mut Vec<String>,
-    ) -> bool {
+    ) -> SweepPass {
+        let mut pass = SweepPass::none();
         let Ok(mut dir) = rustix::fs::Dir::read_from(&self.store_fd) else {
             warnings.push(format!(
                 "could not list {}: pin store cleanup did not run",
                 display(&self.store_dir)
             ));
-            return false;
+            pass.stop = SweepStop::NotRun;
+            return pass;
         };
         let mut scanned = 0_usize;
-        let mut unlinked = 0_usize;
-        let mut failed = 0_usize;
-        let mut complete = true;
+        let mut attempts = 0_usize;
         while let Some(entry) = dir.read() {
+            // The entry's own result first: a name the walk could not read is a
+            // fact of this pass whether or not the bound is due, so it may not be
+            // reported as the bound and may not hide behind it.
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    pass.read_errors += 1;
+                    pass.stop = SweepStop::ReadFailed;
+                    break;
+                }
+            };
             if scanned >= scan_cap {
-                complete = false;
+                pass.stop = SweepStop::Bound;
                 break;
             }
-            let Ok(entry) = entry else {
-                failed += 1;
-                continue;
-            };
             scanned += 1;
             let bytes = entry.file_name().to_bytes();
             if bytes == b"." || bytes == b".." {
@@ -2364,22 +2588,101 @@ impl VerifiedStoreDir {
             let Ok(name) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            if name.contains('/') || !doomed(name) {
+            if name.contains('/') {
                 continue;
             }
-            if unlinked >= unlink_cap {
-                complete = false;
+            let Some(kind) = doomed(name) else {
+                continue;
+            };
+            if attempts >= unlink_cap {
+                pass.stop = SweepStop::Bound;
                 break;
             }
-            unlinked += 1;
-            if rustix::fs::unlinkat(&self.store_fd, entry.file_name(), AtFlags::empty()).is_err() {
-                failed += 1;
+            attempts += 1;
+            match rustix::fs::unlinkat(&self.store_fd, entry.file_name(), AtFlags::empty()) {
+                Ok(()) => match kind {
+                    Doomed::Snapshot => pass.snapshots += 1,
+                    Doomed::Temporary => pass.temporaries += 1,
+                },
+                // A failed unlink does not stop the pass: the next name may still
+                // be removable, and the failure is reported by its own count.
+                Err(_) => pass.unlinks_failed += 1,
             }
         }
-        if failed > 0 {
-            complete = false;
+        pass
+    }
+}
+
+/// Which class of abandoned file a name is, when a pass may remove it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doomed {
+    /// `pin-<store id>-<digest>.toml`: the bytes of an approval.
+    Snapshot,
+    /// An abandoned `.agent-vm-pin-tmp-*`, never an approval's bytes.
+    Temporary,
+}
+
+fn temporary(name: &str) -> Option<Doomed> {
+    name.starts_with(PIN_TMP_PREFIX)
+        .then_some(Doomed::Temporary)
+}
+
+/// Why a cleanup pass stopped, when it stopped short of the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SweepStop {
+    /// Every name was listed and every doomed one was unlinked.
+    End,
+    /// The pass reached its scan or unlink bound first.
+    Bound,
+    /// A directory read failed, so the pass could not see the rest of the names.
+    ReadFailed,
+    /// The pass was not run at all; the warning that says so is the account.
+    NotRun,
+}
+
+/// What one bounded cleanup pass did.
+///
+/// Every count is a fact about this pass and none of them is an estimate:
+/// `snapshots` and `temporaries` are **successful** unlinks, `unlinks_failed` is
+/// doomed names the pass tried and could not remove, `read_errors` is directory
+/// reads that failed, and `stop` is why the pass stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SweepPass {
+    pub(crate) snapshots: usize,
+    pub(crate) temporaries: usize,
+    pub(crate) unlinks_failed: usize,
+    pub(crate) read_errors: usize,
+    pub(crate) stop: SweepStop,
+}
+
+impl SweepPass {
+    fn none() -> Self {
+        Self {
+            snapshots: 0,
+            temporaries: 0,
+            unlinks_failed: 0,
+            read_errors: 0,
+            stop: SweepStop::End,
         }
-        complete
+    }
+
+    /// A pass that was never run, for a stage that stopped before it.
+    fn not_run() -> Self {
+        Self {
+            stop: SweepStop::NotRun,
+            ..Self::none()
+        }
+    }
+
+    /// Whether this pass is the whole cleanup: the directory was read to its end
+    /// and every doomed name it found is gone.
+    pub(crate) fn complete(&self) -> bool {
+        self.stop == SweepStop::End && self.unlinks_failed == 0
+    }
+
+    /// How many names the pass actually removed.
+    pub(crate) fn removed(&self) -> usize {
+        self.snapshots + self.temporaries
     }
 }
 

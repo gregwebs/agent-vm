@@ -187,14 +187,15 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
         };
         let buffer = scratch.buffer_path();
         scratch.seed(&seed)?;
-        scratch.verify_name()?;
+        // Hand-off: the name the editor is about to be given must resolve to the
+        // directory this run created. The hand-back check lives inside `run_editor`,
+        // before it reads, because a check after the read cannot keep the promise
+        // its sentence makes — and nothing after the read depends on the name: the
+        // bytes are in memory, and the publication goes through the config store.
+        scratch.verify_name("the edited copy was not read")?;
 
         match run_editor(&command, &buffer, &signals, &mut err, wrote_ever, &scratch) {
             EditorOutcome::Edited(bytes) => {
-                // Hand-back: the name the editor was given must still be our
-                // directory, or the bytes we are about to read are not the ones
-                // it wrote.
-                scratch.verify_name()?;
                 match publish_and_report(
                     &store,
                     &paths,
@@ -354,6 +355,15 @@ fn run_editor(
                 if wrote_ever { " more" } else { "" }
             ),
         );
+        return EditorOutcome::Stop;
+    }
+    // Hand-back, and here rather than after the read: the editor's exit is the last
+    // moment this run can establish that the name still reaches the directory it
+    // handed over, and the read-back is the first thing that would use it. Running
+    // it before the read is also what keeps it from being skipped by a read-back
+    // error, and it is what makes "the edited copy was not read" true.
+    if let Err(error) = buffer_holder.verify_name("the edited copy was not read") {
+        let _ = say(err, format_args!("{error:#}"));
         return EditorOutcome::Stop;
     }
     match buffer_holder.read_buffer() {
@@ -1095,6 +1105,15 @@ fn parent_owner(measured: u32) -> u32 {
     measured
 }
 
+/// The remedy every admission refusal ends with, so the rule is stated once.
+///
+/// It constrains `$TMPDIR` **itself** as well as its parents: the root must be the
+/// system sticky directory or one only this user can write to, and no part of the
+/// route may be the project's config store or beneath it.
+const ADMISSION_REMEDY: &str = "set TMPDIR to a directory outside this project's config store that is either \
+     the system sticky directory or one only you can write to, whose parents only root or you own \
+     and only they can write to, or unset it to use /tmp for a fresh attempt";
+
 /// Why a directory above `root` cannot hand it the name it was given, or `None`
 /// when every one of them is admitted.
 ///
@@ -1113,11 +1132,26 @@ fn parent_owner(measured: u32) -> u32 {
 /// the store when it leads there (by [`store_refusal`], before this runs). A `..`
 /// cannot reach here, because a canonical route holds none.
 fn parent_refusal(root: &Path) -> Option<String> {
-    let route = Route::of(root);
-    // A root that does not exist yet has no run to protect; resolving it as itself
-    // refuses it first, with the sentence that names the missing path.
+    admit_walk(&Route::of(root), root, true)
+}
+
+/// The owner/mode walk both callers share, over a route resolved **once**.
+///
+/// `missing_is_admitted` is what separates the two questions: at admission a root
+/// that does not exist yet has no run to protect, and that answer is right; at a
+/// live hand-off or hand-back the directory is this run's own, so an unresolved
+/// route is a refusal. Resolving the path again inside this walk would let the
+/// second lookup answer differently from the first (#829).
+fn admit_walk(route: &Route, root: &Path, missing_is_admitted: bool) -> Option<String> {
     if !route.missing.is_empty() {
-        return None;
+        if missing_is_admitted {
+            return None;
+        }
+        return Some(format!(
+            "config edit: {} is not admitted, because the route to it no longer resolves; \
+             {ADMISSION_REMEDY}",
+            crate::one_line::quoted_path(root)
+        ));
     }
     let euid = crate::host_paths::current_euid();
     for (depth, ancestor) in route.base.ancestors().skip(1).enumerate() {
@@ -1125,8 +1159,7 @@ fn parent_refusal(root: &Path) -> Option<String> {
         else {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, cannot be \
-                 read; set TMPDIR to a directory whose parents root or you own, or unset it to \
-                 use /tmp",
+                 read; {ADMISSION_REMEDY}",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1134,8 +1167,7 @@ fn parent_refusal(root: &Path) -> Option<String> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, is not a \
-                 plain directory; set TMPDIR to a directory whose parents root or you own, or \
-                 unset it to use /tmp",
+                 plain directory; {ADMISSION_REMEDY}",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1158,9 +1190,8 @@ fn parent_refusal(root: &Path) -> Option<String> {
             format!("is writable by the group or by others (mode {mode:04o})")
         };
         return Some(format!(
-            "config edit: {} is not admitted, because the directory above it, {}, {why}; set \
-             TMPDIR to a directory whose parents only root or you can write to, or unset it to \
-             use /tmp",
+            "config edit: {} is not admitted, because the directory above it, {}, {why}; \
+             {ADMISSION_REMEDY}",
             crate::one_line::quoted_path(root),
             crate::one_line::quoted_path(ancestor)
         ));
@@ -1359,7 +1390,7 @@ impl Scratch {
             path,
             keep: true,
         };
-        scratch.verify_name()?;
+        scratch.verify_name("nothing was edited")?;
         Ok(scratch)
     }
 
@@ -1399,20 +1430,55 @@ impl Scratch {
 
     /// The path name handed to the editor must resolve, through the root this run
     /// admitted, to the directory this process created — at hand-off and again at
-    /// hand-back.
+    /// hand-back — and the route above it must still satisfy the rule that admitted
+    /// it.
     ///
     /// The descriptor is not enough on its own: a parent that is renamed or replaced
     /// leaves `statat(root_fd, name)` still finding the original directory while the
     /// absolute path the editor was given now resolves to another name, so the bytes
-    /// read through the descriptor would not be the bytes the editor wrote.
-    fn verify_name(&self) -> Result<()> {
+    /// read through the descriptor would not be the bytes the editor wrote. And the
+    /// identities are not enough either: a peer can put a directory that resolves the
+    /// same route *and is writable by others* above the held copy, which every
+    /// identity check accepts. Admission refused that route, so the hand-off asks the
+    /// same predicate that answered then (#829).
+    /// `consequence` is what the refusal stopped, and the caller supplies it
+    /// because only the caller knows which point it is: a hand-off and a hand-back
+    /// both refuse *before* the read, while the creation check has not offered to
+    /// read anything. A sentence that names the wrong consequence is the review's
+    /// finding against the first version of this check.
+    fn verify_name(&self, consequence: &'static str) -> Result<()> {
         if let Some(why) = self.displacement() {
             return Err(anyhow!(
-                "config edit: {} {why}; the edited copy was not read",
+                "config edit: {} {why}; {consequence}",
                 crate::one_line::quoted_path(&self.path)
             ));
         }
+        if let Some(refusal) = self.admission() {
+            return Err(anyhow!("{refusal}; {consequence}"));
+        }
         Ok(())
+    }
+
+    /// Why the route above this run's scratch directory is no longer the route
+    /// [`ScratchRoot::admit`] accepted, or `None` when it still is.
+    ///
+    /// The same [`parent_refusal`] the admission asks, asked again: a walk that only
+    /// required each ancestor to be a directory would accept a route a peer
+    /// replaced with one that resolves the same names while being writable by
+    /// others, which is the property the admission rule exists to establish. The
+    /// scratch directory's own mode is not the question — it is `0700` by
+    /// construction and verified where it is created — so this judges the way to
+    /// it.
+    ///
+    /// [`parent_refusal`] answers `None` for a path that does not resolve yet,
+    /// because a root that does not exist has no run to protect. That is the right
+    /// answer at admission and the wrong one at a live hand-off or hand-back: there
+    /// the directory is this run's own, so a route that no longer resolves is a
+    /// refusal rather than an admission. The route is resolved **once**, here, and
+    /// the same answer is used for the whole walk, so the two lookups cannot
+    /// disagree.
+    fn admission(&self) -> Option<String> {
+        admit_walk(&Route::of(&self.path), &self.path, false)
     }
 
     /// Why the path handed to the editor no longer names the directory this run
@@ -1654,6 +1720,17 @@ impl Drop for Scratch {
                 "config edit: the edited copy is still held, but {} {why}: that name is not \
                  verified to reach it, and the directory is not deleted",
                 crate::one_line::quoted_path(&self.path)
+            );
+            return;
+        }
+        // The same claim is withheld when the route above it stopped being one this
+        // run may hand an operator: the identities above still resolve, but a peer
+        // can now replace what the name reaches.
+        if let Some(refusal) = self.admission() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{refusal}; the edited copy is still held, but that name is not verified to \
+                 reach it any more, and the directory is not deleted"
             );
             return;
         }

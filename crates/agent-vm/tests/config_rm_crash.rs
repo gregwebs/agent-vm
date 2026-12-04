@@ -435,6 +435,160 @@ fn a_crash_at_each_removal_state_change_leaves_the_announced_state() {
     }
 }
 
+/// #789 F3: the crash the finding describes — a kill after the marker is
+/// finalized and inside the sweep.
+///
+/// The removal is complete there (no `pins.json`, a `live` header) and its
+/// cleanup is not, and unlike the three points above there is no marker left to
+/// adopt. So the retry cannot come from the marker: it has to be a command that
+/// looks for the leftovers themselves.
+#[test]
+fn a_kill_inside_the_sweep_is_swept_by_the_next_removal() {
+    let h = Harness::new();
+    let (digest, _body) = approved_fixture(&h);
+    let before = StoreBytes::read(&h, &digest);
+    assert!(
+        before.snapshot.is_some(),
+        "the fixture must have a snapshot to leave behind"
+    );
+
+    let mut gate = ConfigGate::new(&h.state_root);
+    let mut child = h.spawn_rm(&gate);
+    let checkpoint = loop {
+        let (observed, checkpoint) = gate.expect(CHILD_BOUND);
+        if observed == "sweep-started" {
+            break checkpoint;
+        }
+        checkpoint.reply("continue");
+    };
+    child.kill().expect("kill `config rm` inside the sweep");
+    child.wait().expect("reap `config rm`");
+    drop(checkpoint);
+
+    let crashed = StoreBytes::read(&h, &digest);
+    assert!(
+        crashed.header_is_live(),
+        "the marker was finalized before the sweep: {:?}",
+        String::from_utf8_lossy(&crashed.header)
+    );
+    assert!(crashed.config.is_none(), "the config left its unlink");
+    assert!(crashed.manifest.is_none(), "the manifest left its unlink");
+    assert!(
+        crashed.snapshot.is_some(),
+        "the crash landed before the snapshot was swept"
+    );
+
+    // The retry: no marker to adopt, no config to unlink, and the leftovers are
+    // the only thing left to finish.
+    let retried = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&retried);
+    assert_eq!(retried.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        reported_removals(&stderr),
+        1,
+        "the retry reports the one removal it made: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was removed"),
+        "the retry did not report the store as untouched: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not be removed") && !stderr.contains("cleanup pass"),
+        "every name was removed and the pass saw the end: {stderr}"
+    );
+    let finished = StoreBytes::read(&h, &digest);
+    assert!(
+        finished.snapshot.is_none(),
+        "the retry swept the snapshot the crash left: {stderr}"
+    );
+    assert_eq!(
+        finished.header, crashed.header,
+        "the retry adopts a finalized store and does not rotate again"
+    );
+}
+
+/// #789 F3: the 2,048-name bound is a delay, not a failure.
+///
+/// The revocation is complete once `pins.json` and the marker are gone, so a pass
+/// that stops at the bound exits 0 and names another pass instead of exiting 1 with
+/// manual-cleanup advice over a removal that already happened. It may not promise
+/// that a rerun finishes: a rerun walks the directory again from its first entry.
+#[test]
+fn a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal() {
+    let h = Harness::new();
+    let (digest, _body) = approved_fixture(&h);
+    // Snapshot-shaped names past the bound: not a store this release writes, but
+    // exactly the directory the finding measured.
+    for index in 0..2_100u32 {
+        let name = format!("pin-{}-{index:064x}.toml", source_pins::STORE_ID);
+        write(&h.store_dir().join(name), b"planted snapshot\n");
+    }
+    let planted = leftover_snapshots(&h);
+    assert_eq!(planted, 2_101, "2,100 planted plus the fixture's own");
+
+    let first = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&first);
+    assert_eq!(first.status.code(), Some(0), "{stderr}");
+    let removed = reported_removals(&stderr);
+    assert!(
+        (2_040..=2_048).contains(&removed),
+        "the pass removes what its bound allows and no more: {removed} of {planted} in {stderr}"
+    );
+    assert!(
+        stderr.contains("the bounded cleanup pass stopped at its bound")
+            && stderr.contains("rerun `agent-vm config rm` in this project to try another"),
+        "a bounded pass reports another pass, not a failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("quiesce every agent-vm process")
+            && !stderr.contains("could not be removed"),
+        "the revocation is finished, so nothing is left for the operator to do by hand: {stderr}"
+    );
+    let after_first = leftover_snapshots(&h);
+    assert_eq!(
+        after_first,
+        planted - removed,
+        "the count it printed is the number of files that actually left: {stderr}"
+    );
+    assert!(StoreBytes::read(&h, &digest).manifest.is_none());
+
+    // The rerun is the resume path: no config, no marker, leftovers only, and it
+    // reports its own pass rather than claiming the directory is now empty.
+    let second = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&second);
+    assert_eq!(second.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("`pin-*.toml` snapshot file(s)") && !stderr.contains("nothing was removed"),
+        "the rerun reports the pass it made: {stderr}"
+    );
+    assert_eq!(
+        leftover_snapshots(&h),
+        0,
+        "the second pass finished the sweep: {stderr}"
+    );
+}
+
+/// The count in the product's own removal line, so the assertion is about the
+/// number an operator reads rather than one this test assumes.
+fn reported_removals(stderr: &str) -> usize {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("`pin-*.toml` snapshot file(s)"))
+        .unwrap_or_else(|| panic!("a snapshot removal is reported: {stderr}"));
+    line.strip_prefix("config: removed ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("the removal line carries a count: {stderr}"))
+}
+
+/// How many `pin-*.toml` names the store directory holds.
+fn leftover_snapshots(h: &Harness) -> usize {
+    source_pins::entries(&h.store_dir())
+        .iter()
+        .filter(|entry| entry.starts_with("pin-") && entry.ends_with(".toml"))
+        .count()
+}
+
 /// #739 C1: a replacement `config.toml` published over a live marker does not
 /// make the removed approvals readable again. The peer here is a file the test
 /// writes, which is exactly what a peer's publication leaves in the store.
@@ -612,6 +766,60 @@ fn an_answered_first_use_review_cannot_record_across_the_crash() {
         );
         assert!(StoreBytes::read(&h, &digest).snapshot.is_none());
     }
+}
+
+/// #789 F5: a failure of the **test seam** is not a failure of the pin store.
+///
+/// The gate is debug-only, and the message a debug build prints when it cannot be
+/// driven used to be `WriteError::Unreadable`'s — "the source pin store could not
+/// be read" — which is a false diagnosis about a store that was never the reason.
+/// A release build has no seam at all, so the same environment removes the config
+/// and never mentions it.
+#[test]
+fn a_gate_that_cannot_be_driven_names_the_test_seam_not_the_pin_store() {
+    let h = Harness::new();
+    let (_digest, _body) = approved_fixture(&h);
+    // Nothing listens at this path: the seam's first `connect` is the failure.
+    let unlistening = h.state_root.join("no-such-gate.sock");
+    assert!(!unlistening.exists());
+    let mut cmd = h.base_command();
+    cmd.env("AGENT_VM_TEST_CONFIG_GATE", &unlistening)
+        .args(["config", "rm"]);
+    let out = support::run_with_timeout(cmd, CHILD_BOUND);
+    let stderr = stderr_of(&out);
+    if !cfg!(debug_assertions) {
+        // No seam: the removal is an ordinary one and must not name a test knob.
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(
+            !stderr.contains("AGENT_VM_TEST_CONFIG_GATE"),
+            "a release build has no gate to report: {stderr}"
+        );
+        return;
+    }
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("AGENT_VM_TEST_CONFIG_GATE")
+            && stderr.contains("this is a test-seam failure, not a fault in the source pin store"),
+        "the seam is named as the failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the source pin store could not be read"),
+        "the store was never the reason: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "test seam failed at its marked checkpoint (No such file or directory (os error 2))"
+        ),
+        "the seam's own error and the stage it was at are what is reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("its removal marker is written"),
+        "the state the failure left is reported, not that nothing happened: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was removed from this project"),
+        "the marker was written before the seam failed: {stderr}"
+    );
 }
 
 /// `rm` on a project that has nothing still creates nothing: no marker, no store

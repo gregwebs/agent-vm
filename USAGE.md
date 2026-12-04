@@ -3331,15 +3331,25 @@ works while the configuration is broken or has unapproved source pins.
 - `agent-vm config edit` edits this project's config in your own editor, then
   checks, saves and reviews it (see
   [Editing the project config](#editing-the-project-config-agent-vm-config-edit)).
-- `agent-vm config rm` removes this project's `config.toml` and resets its source
-  pins: `pins.json` and every stored `pin-*.toml` snapshot are deleted. The
+- `agent-vm config rm` removes this project's `config.toml` and revokes its
+  source pins: `pins.json` is unlinked and the stored `pin-*.toml` snapshots are
+  *attempted* in one bounded pass (below). The
   project store directory, `config.lock`, `pins.lock`, and `github-repos.lock` stay — they are
   permanent coordination inodes — and image approvals, `allowances.json`, and
   `github-repos.json` (use `agent-vm config repos revoke --all`) are untouched,
   because they are not project configuration. It asks no question, matching
   `secret rm`. Nothing stored exits 0 with `nothing was removed` and
   creates nothing; a refused write exits 1 with nothing removed, and an
-  unreadable or untrusted pin store refuses before anything is removed.
+  unreadable or untrusted pin store refuses before anything is removed. The
+  pass is bounded at 2,048 names scanned and 2,048 unlink attempts, so what it
+  did is what it reports: the snapshots it actually removed, the names it could
+  not remove, and — for a pass that did not finish — why it stopped short (its
+  bound, or a directory read that failed). A pass that stopped at its bound or on
+  an error still exits 0 — the revocation is complete — and names another
+  `agent-vm config rm`, which tries another bounded pass. That rerun is not a
+  cursor: it walks the directory from its first entry again and may remove
+  nothing, so a directory padded with names this cleanup does not own can leave
+  snapshot bytes on disk after a completed removal.
 - `agent-vm config repos [show]` inspects this project's host-managed GitHub
   repository approvals (`~/.config/agent-vm/projects/<project-id>/github-repos.json`)
   and compares them against `.git/config` / `.gitmodules` candidates in the
@@ -3355,25 +3365,38 @@ works while the configuration is broken or has unapproved source pins.
 
 Removal is a revocation barrier, not an unlink. Under `config.lock`, `rm` first
 writes the pin store's removal marker — a `rotating` record whose manifest still
-names the old generation — and only then unlinks `config.toml`, then `pins.json`
-and the snapshots, finalizing a new generation under `pins.lock` while
-`config.lock` is still held. From the marker on, every approval in that store is
-unreadable and no review can record one: a review of the removed config that was
-already in flight is refused. A read that opens the pin store reports it as an
-interrupted removal instead of a healthy one, and a read opens the pin store only
-when a source is pinned — so the marker is visible for as long as `config.toml`
-exists. `config edit` also re-checks the marker after it saves and again before
-the reload that follows an approval, so an edit whose config pins nothing still
-notices a removal staged during the run, and an approval whose removal was staged
-while the operator answered is reported with that approval rather than as a
-healthy store. With the config already unlinked, `config show` and `doctor`
-report the healthy configuration they see (no project config, the implicit home
-source, nothing pinned) and exit 0, because nothing makes them open the store. A
-crash at
-any point therefore leaves no usable approval, and re-running `agent-vm config rm`
-finishes the removal; that command deletes whatever `config.toml` is there, so
-copy the file elsewhere first if you want to keep it. While the marker is live,
-`image set-default` refuses to publish a replacement config, naming this command.
+names the old generation — and only then unlinks `config.toml`, then `pins.json`,
+attempts to finalize a new generation under `pins.lock` while `config.lock` is
+still held, and then attempts the bounded snapshot cleanup; a header write that
+fails is reported and does not skip that cleanup. The revocation is complete
+before the cleanup starts: no manifest names an approval, so the leftovers are
+bytes nothing names, whether or not the marker was finalized. From the marker
+on, every approval in that store is unreadable and no review can record one: a
+review of the removed config that was already in flight is refused. A read that
+opens the pin store reports it as an interrupted removal instead of a healthy
+one, and a read opens the pin store only when a source is pinned — so the marker
+is visible for as long as `config.toml` exists. `config edit` also re-checks the
+marker after it saves and again before the reload that follows an approval, so an
+edit whose config pins nothing still notices a removal staged during the run, and
+an approval whose removal was staged while the operator answered is reported with
+that approval rather than as a healthy store. With the config already unlinked,
+`config show` and `doctor` report the healthy configuration they see (no project
+config, the implicit home source, nothing pinned) and exit 0, because nothing
+makes them open the store. A crash at any point therefore leaves no usable
+approval, and re-running `agent-vm config rm` finishes the removal. That includes
+a crash after the marker is finalized and inside the snapshot cleanup, where no
+marker is left to adopt: with no `config.toml` and no marker, `rm` looks for the
+leftovers themselves, takes `pins.lock`, requires `pins.json` to be absent (only
+`ENOENT` counts) and the header to be `live` or `init`, and runs one more bounded
+pass. It creates nothing, so a project that never committed or removed anything
+still exits 0 with `nothing was removed`. Bytes can survive a completed removal;
+what cannot survive is an approval a launch could read. `config rm` deletes
+whatever `config.toml` is there, so copy the file elsewhere first if you want to
+keep it. While the marker is live, `image set-default` refuses to publish a
+replacement config, naming this command. When both apply — an unresolvable
+reference *and* a live marker — the marker decides: `set-default` reads it before
+it acquires anything, so the operator is told the removal is pending rather than
+being handed a registry failure for a reference that could not matter yet.
 
 Exit status: `show` 0 for a printed report, `diff` 0/1/2 as above, `approve` 0
 when it records or finds nothing to do, 1 for a refusal or a store error, `edit`
@@ -3424,20 +3447,24 @@ approve`.
    same way so it never waits for the store to be created, and a symlinked
    parent is judged as the directory it leads to. Anything else refuses before
    anything is created. The directory's path is checked against the descriptor
-   that holds it when the editor is handed the path and again when it exits:
-   the leaf name under that descriptor, every component of the absolute route
-   (a symlinked ancestor is refused, not followed), the directory the route
-   names and its parent must all be this run's directory, and **every** lookup
-   that fails to answer counts as a refusal rather than as agreement. A
-   directory renamed during the run, or a name above it replaced, therefore
-   ends the run before anything is published — the bytes were read through the
-   descriptor this run holds, not through that name. The store is never the
-   editor's input, and the store's config is never written until the copy has
-   been checked for TOML, retired and misplaced keys and every `[[sources]]`
-   entry's shape. That check needs no store, so an unparseable copy is refused
-   without writing — `nothing was written`, or `nothing more was written; the
-   config this run saved earlier stands` when an earlier attempt in this run
-   did publish.
+   that holds it **before the editor is handed the path and again when it exits,
+   before the edited copy is opened**: the leaf name under that descriptor,
+   every component of the absolute route (a symlinked ancestor is refused, not
+   followed), the directory the route names and its parent must all be this
+   run's directory, the ancestors must still pass the same owner/mode rule that
+   admitted `$TMPDIR` — a parent made writable by group or others during the
+   edit is refused with that parent, its mode and the remedy — and **every**
+   lookup that fails to answer counts as a refusal rather than as agreement. A
+   directory renamed during the run, a name above it replaced, or a route that
+   stopped being private therefore ends the run before reading the edited copy or
+   publishing this attempt: the bytes are read through the descriptor this run
+   holds, and only after the name still verifies as reaching it. The store is
+   never the editor's input, and the store's config is never written until the
+   copy has been checked for TOML, retired and misplaced keys and every
+   `[[sources]]` entry's shape. That check needs no store, so an unparseable
+   copy is refused without writing — `nothing was written`, or `nothing more was
+   written; the config this run saved earlier stands` when an earlier attempt in
+   this run did publish.
 4. Only changed bytes replace the file, and an absent project config is created
    even when the operator changed nothing — that run is named `created`. An
    already-correct file is not rewritten and its inode is not replaced, so every
