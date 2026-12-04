@@ -3879,12 +3879,20 @@ check_harness_negative() {
     printf 'guest %s output\n' "$(printf '\342\206\222')" >&2
     head -c "$oracle_bytes" /dev/zero | LC_ALL=C tr '\0' '\361' >&2
   } 2>"$WORK/probe-punct-stray.err" >/dev/null || result=$((result + 1))
+  # The rejection must be the stray-byte rule itself, not an unrelated count,
+  # notice or line failure: only that message names the property this control
+  # claims, so the fixture cannot pass by being rejected for another reason.
   if assert_concurrent_stderr "probe-punct-stray" "$WORK/probe-punct-stray.err" \
-    "$oracle_bytes" >/dev/null 2>&1; then
+    "$oracle_bytes" >"$WORK/probe-punct-stray.log" 2>&1; then
     echo "    FAIL: the concurrent oracle accepted notice punctuation on an unvetted line"
     result=$((result + 1))
+  elif ! grep -qF "no other non-ASCII byte on stderr" "$WORK/probe-punct-stray.log"; then
+    echo "    FAIL: the stray punctuation was rejected for a reason other than the stray-byte rule"
+    cat "$WORK/probe-punct-stray.log"
+    result=$((result + 1))
   fi
-  rm -f "$WORK/probe-punct.err" "$WORK/probe-punct-stray.err" || result=$((result + 1))
+  rm -f "$WORK/probe-punct.err" "$WORK/probe-punct-stray.err" \
+    "$WORK/probe-punct-stray.log" || result=$((result + 1))
   control_report "h12-vii notice-punctuation-allowed" "$ctl_before"
 
 
