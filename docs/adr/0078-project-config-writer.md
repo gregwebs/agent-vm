@@ -130,6 +130,21 @@ and approval remain separate authorities.
    through the verified store descriptor, finalizes a new generation, and sweeps
    every snapshot. `pins.lock` keeps its inode and no directory is removed.
 
+   The sweep is one bounded pass (2,048 scanned, 2,048 unlinked), because the
+   directory's population is not bounded by this protocol: a same-user peer or a
+   hostile project can add names, and a removal may not do unbounded work while
+   holding `config.lock` and `pins.lock`. By the time it runs, the approval
+   authority is already gone — no `pins.json` and a finalized marker — so the
+   leftovers are bytes nothing names. A pass stopped at the bound therefore does
+   not fail the removal: it exits 0, says how many names it swept and that the
+   next `agent-vm config rm` continues. That retry, and the retry of a crash
+   *inside* the sweep (where the marker is already finalized and no marker is left
+   to adopt), is `sweep_leftovers`: with no config and no marker, `rm` takes
+   `pins.lock`, requires `pins.json` to be absent, requires a `live` header, and
+   runs one more pass. It creates nothing (`pins.lock` must already exist), so a
+   project that never committed or removed anything keeps its `nothing was
+   removed` exit 0 and no new inode (#789 F3).
+
    Announcement precedes destruction because the reverse order is not a revocation:
    a marker written after the unlink leaves the crash window in which approvals are
    readable with no config to justify them, and a retried `rm` that finds no config
@@ -147,7 +162,12 @@ and approval remain separate authorities.
    its rename and answers `ConfigConflict::RemovalPending`, naming `agent-vm config
    rm`. A config published over a half-finished removal could never be approved
    against, so the peer is told the removal is pending instead of being handed a
-   file that fails closed at its next read.
+   file that fails closed at its next read. `image set-default` reads the same
+   marker **before** it acquires anything — one `WalkMode::Open` walk, so it
+   creates nothing — and keeps the under-lock check above as the fence for a marker
+   staged during acquisition. Without that order an unresolvable reference reports
+   a registry failure and never mentions the removal that makes every approval in
+   the store unreadable (#789 F4).
 
    The order is therefore `config.lock` → `pins.lock`, and `pins.lock` is never
    held across an editor or a prompt. `rm` is the first protocol to need both

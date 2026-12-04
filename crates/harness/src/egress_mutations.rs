@@ -4689,6 +4689,61 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #789 F3: the removal is complete once the marker is finalized, and a
+            // kill inside the sweep leaves no marker to adopt. A mutant that reports
+            // `Absent` there never sweeps the snapshot bytes the crash left, so the
+            // state the finding describes survives every retry.
+            name: r#"pin-removal-sweep-leftovers-unresumed"#,
+            path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
+            old: r#"            return sweep_leftovers(&pins, &config_path, &mut err);"#,
+            new: r#"            return Ok(0);"#,
+            run: Run::AgentTest(
+                r#"config_rm_crash"#,
+                r#"a_kill_inside_the_sweep_is_swept_by_the_next_removal"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #789 F3: the sweep's bound may stop a pass short of the last name, and
+            // that is not the removal failing. A mutant that turns a capped pass into
+            // exit 1 reports a finished revocation as a failure and hands the
+            // operator a manual step the next `config rm` performs.
+            name: r#"pin-removal-sweep-bound-exits-one"#,
+            path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
+            old: r#"            }
+            Ok(0)
+        }
+        PinOutcome::Failed { dir, reason } => {"#,
+            new: r#"            }
+            if cleanup_complete { Ok(0) } else { Ok(1) }
+        }
+        PinOutcome::Failed { dir, reason } => {"#,
+            run: Run::AgentTest(
+                r#"config_rm_crash"#,
+                r#"a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #789 F5: the seam failing is not the store failing. A mutant that maps
+            // the gate's refusal back onto `Unreadable` reports a pin store nobody
+            // read as unreadable, which is the false diagnosis the finding names.
+            name: r#"pin-gate-failure-blames-the-store"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
+            .map_err(|error| WriteError::TestGate(error.to_string()))?;"#,
+            new: r#"        crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
+            .map_err(|error| WriteError::Unreadable(error.to_string()))?;"#,
+            run: Run::AgentTest(
+                r#"config_rm_crash"#,
+                r#"a_gate_that_cannot_be_driven_names_the_test_seam_not_the_pin_store"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // #739 finding 1: only the candidates the prompt returned may be
             // inserted. A mutant that falls back to the inspection's pending list
             // records and receipts a source the operator was never shown.
@@ -5238,6 +5293,29 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"default_image_upgrade"#,
                 r#"an_alias_shaped_image_argument_is_a_usage_error_with_advice"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #789 F4: a pending removal is read before the image is acquired. A
+            // mutant that reads it and does not refuse leaves the marker's refusal to
+            // the under-lock check, which acquisition's registry failure reaches
+            // first: the operator is told a ref could not be pulled, not that every
+            // approval in the store is unreadable.
+            name: r#"set-default-marker-read-after-acquire"#,
+            path: r#"crates/agent-vm/src/boot_image/upgrade.rs"#,
+            old: r#"    if store.removal_pending()? {
+        bail!(
+            "config: {}: {}",
+            crate::one_line::path(store.config_path()),
+            ConfigConflict::RemovalPending.reason()
+        );
+    }"#,
+            new: r#"    let _ = store.removal_pending()?;"#,
+            run: Run::AgentTest(
+                r#"default_image_upgrade"#,
+                r#"a_pending_removal_is_reported_before_the_image_is_acquired"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6307,6 +6385,26 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
                 r#"a_retry_edits_the_operators_rejected_draft"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #829: admission refuses a root whose parents another user can write, and
+            // the hand-off has to re-establish that, not a weaker "every ancestor is
+            // a directory". A mutant that never asks lets a peer move the whole route
+            // under a `0777` directory: every identity below it still agrees.
+            name: r#"edit-hand-off-skips-the-admission-rule"#,
+            path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
+            old: r#"    fn admission(&self) -> Option<String> {
+        parent_refusal(&self.path)
+    }"#,
+            new: r#"    fn admission(&self) -> Option<String> {
+        None
+    }"#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"a_route_that_became_writable_by_others_is_refused_at_the_hand_off"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

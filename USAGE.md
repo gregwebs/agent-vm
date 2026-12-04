@@ -3339,7 +3339,11 @@ works while the configuration is broken or has unapproved source pins.
   because they are not project configuration. It asks no question, matching
   `secret rm`. Nothing stored exits 0 with `nothing was removed` and
   creates nothing; a refused write exits 1 with nothing removed, and an
-  unreadable or untrusted pin store refuses before anything is removed.
+  unreadable or untrusted pin store refuses before anything is removed. The
+  snapshots are deleted in bounded passes of 2,048 names, so a directory past
+  that bound takes more than one run: the removal is still complete and still
+  exits 0, and the next `agent-vm config rm` continues the cleanup and says how
+  many files it swept.
 - `agent-vm config repos [show]` inspects this project's host-managed GitHub
   repository approvals (`~/.config/agent-vm/projects/<project-id>/github-repos.json`)
   and compares them against `.git/config` / `.gitmodules` candidates in the
@@ -3371,9 +3375,14 @@ report the healthy configuration they see (no project config, the implicit home
 source, nothing pinned) and exit 0, because nothing makes them open the store. A
 crash at
 any point therefore leaves no usable approval, and re-running `agent-vm config rm`
-finishes the removal; that command deletes whatever `config.toml` is there, so
-copy the file elsewhere first if you want to keep it. While the marker is live,
-`image set-default` refuses to publish a replacement config, naming this command.
+finishes the removal — including a crash after the marker is finalized and inside
+the snapshot sweep, where no marker is left to adopt and the retry sweeps the
+leftover `pin-*.toml` files by looking for them. That command deletes whatever
+`config.toml` is there, so copy the file elsewhere first if you want to keep it.
+While the marker is live, `image set-default` refuses to publish a replacement
+config, naming this command — and it reads the marker *before* it acquires an
+image, so an unresolvable reference is reported as the pending removal it is
+rather than as a registry failure.
 
 Exit status: `show` 0 for a printed report, `diff` 0/1/2 as above, `approve` 0
 when it records or finds nothing to do, 1 for a refusal or a store error, `edit`
