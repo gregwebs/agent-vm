@@ -27,17 +27,25 @@ permissions:
 # test 11m01s, release build 5m10s, single-binary contract 1m39s, clippy 0m43s.
 # They are split here, so a PR now costs roughly the longest leg instead.
 #
-# Each job carries its own cargo cache (Swatinem/rust-cache keys on the job id),
-# so the first run of a job is cold and later runs are not. Keep the split in
-# step with that: adding a step to the wrong job is how one leg becomes the new
-# critical path.
+# Every Rust job carries its own cargo cache (Swatinem/rust-cache keys on the
+# job id), so the first run of a job is cold and later runs are not. Contracts
+# keeps one too: each shard still builds the harness and the mutation compile
+# sample, and restoring the shared cache is what keeps those warm-ups off the
+# critical path. Keep the split in step with that: adding a step to the wrong
+# job is how one leg becomes the new critical path, and adding a shard to the
+# same leg is how the harness build quietly costs three of them.
 jobs:
   # The pre-build gate: runtime source provenance, harness contracts, the shell
   # guard rail and a sample of the mutation ledger's compile check (#826). It
   # builds the harness, the compatibility evidence crate and that sample's
   # targets, so it runs beside the build legs rather than in front of them — but
-  # it still gates: `build-and-test` below fails if it fails.
+  # it still gates: `build-and-test` below fails if any matrix child fails. Its
+  # independent contract scripts are balanced across this matrix.
   contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -65,29 +73,44 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # The Ubuntu 24.04 image package manifest includes the preinstalled
+          # linter: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
           sudo apt-get update
-          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev shellcheck
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev
 
-      - name: Check runtime and launcher distribution contracts
+      - name: Check runtime and launcher distribution contracts (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
           # The mutation compile sample writes per-row logs and `results.json`
           # here, so a red row's evidence reaches the artifact below instead of
           # dying with the runner. `ci-contracts.sh` requires a fresh directory.
           EGRESS_MUTATIONS_EVIDENCE: ${{ runner.temp }}/mutation-compile-sample
-        run: bash script/test/ci-contracts.sh
+        run: bash script/test/ci-contracts.sh --shard "$SHARD/$SHARDS"
+
+      - name: Install actionlint
+        if: matrix.shard == 1
+        run: |
+          actionlint_archive="$RUNNER_TEMP/actionlint_1.7.7_linux_amd64.tar.gz"
+          curl --fail --location --output "$actionlint_archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $actionlint_archive" |
+            sha256sum --check
+          tar --extract --gzip --file "$actionlint_archive" \
+            --directory "$RUNNER_TEMP" actionlint
 
       - name: Keep the failing mutation rows' logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: mutation-compile-sample
+          name: mutation-compile-sample-${{ matrix.shard }}
           path: ${{ runner.temp }}/mutation-compile-sample
           if-no-files-found: ignore
 
       - name: actionlint
+        if: matrix.shard == 1
         run: |
-          "$HOME/go/bin/actionlint"
+          "$RUNNER_TEMP/actionlint"
 
   # One job per shard. `cargo test` runs a package's test binaries one at a
   # time, so the suite cost the sum of their wall clocks — 609s, 243s of it in
@@ -179,6 +202,12 @@ jobs:
       - name: Format check
         continue-on-error: true
         run: cargo fmt --all -- --check
+
+      - name: Test compatibility evidence
+        run: cargo test --locked -p msb-krun-compat-evidence
+
+      - name: Lint compatibility evidence
+        run: cargo clippy --locked -p msb-krun-compat-evidence --all-targets -- -D warnings
 
       # Gating lint. `--all-targets` covers the integration tests and every
       # workspace member, so a lint regression in test-only code fails the
