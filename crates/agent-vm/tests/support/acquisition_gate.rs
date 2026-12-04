@@ -14,13 +14,16 @@
 // Not every seam helper is used by every test binary that includes this module.
 #![allow(dead_code)]
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// One checkpoint the production acquisition routine reports.
@@ -118,7 +121,7 @@ const BOUND: Duration = Duration::from_secs(60);
 pub struct AcquisitionGate {
     path: PathBuf,
     received: Receiver<UnixStream>,
-    stop: std::sync::Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     acceptor: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -141,8 +144,8 @@ impl AcquisitionGate {
             .set_nonblocking(true)
             .expect("nonblocking gate listener");
         let (sender, received) = std::sync::mpsc::channel();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&stop);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
         let acceptor = std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -261,6 +264,119 @@ impl AcquisitionGate {
                 let _ = BufReader::new(stream).read_line(&mut line);
                 panic!("unexpected acquisition checkpoint {:?}", line.trim());
             }
+        }
+    }
+    /// Block until `stage` arrives, acknowledging only a checkpoint that
+    /// [`Self::is_optional`] allows on the way. Any other intervening stage fails
+    /// the test, so the required sequence stays strict.
+    pub fn expect_past_optional(&mut self, stage: AcquisitionStage) -> Checkpoint {
+        for _ in 0..OPTIONAL_ATTEMPTS {
+            match self.next() {
+                Some((observed, checkpoint)) if observed == stage => return checkpoint,
+                Some((observed, checkpoint)) if Self::is_optional(observed) => {
+                    checkpoint.reply(GateReply::Continue);
+                }
+                Some((observed, _)) => panic!(
+                    "expected the `{}` checkpoint, got `{}`",
+                    stage.wire(),
+                    observed.wire()
+                ),
+                None => panic!("no `{}` checkpoint arrived", stage.wire()),
+            }
+        }
+        panic!("`{}` never arrived", stage.wire())
+    }
+
+    /// A checkpoint whose arrival depends on wall-clock contention rather than on
+    /// the code path under test, so a loaded host produces one where an idle host
+    /// does not. A row may acknowledge it without weakening what it asserts.
+    fn is_optional(stage: AcquisitionStage) -> bool {
+        matches!(
+            stage,
+            AcquisitionStage::PublicationNoticeAttempted
+                | AcquisitionStage::ReferenceNoticeAttempted
+        )
+    }
+
+    /// Answer the peer's remaining optional checkpoints with `Continue` off the
+    /// test thread, so the peer cannot expire its bounded gate read while the test
+    /// waits for something else.
+    ///
+    /// Only the optional stages are answered: anything else is recorded and
+    /// [`Responder::finish`] fails the test, so this cannot silently absorb a
+    /// checkpoint the row was supposed to assert. `finish` also surfaces a panic in
+    /// the responder thread instead of leaving it unheard.
+    pub fn respond_to_optional(self) -> Responder {
+        let stop = Arc::new(AtomicBool::new(false));
+        let unexpected = Arc::new(std::sync::Mutex::new(None));
+        let flag = Arc::clone(&stop);
+        let seen = Arc::clone(&unexpected);
+        let handle = std::thread::spawn(move || {
+            let mut gate = self;
+            while !flag.load(Ordering::SeqCst) {
+                match gate.next_within(RESPONDER_POLL) {
+                    None => continue,
+                    Some((stage, checkpoint)) => {
+                        if Self::is_optional(stage) {
+                            checkpoint.reply(GateReply::Continue);
+                        } else {
+                            // Answer it so the peer is not wedged, and let the
+                            // test fail with the stage named.
+                            *seen.lock().expect("the unexpected-stage cell") = Some(stage);
+                            checkpoint.reply(GateReply::Continue);
+                        }
+                    }
+                }
+            }
+        });
+        Responder {
+            stop,
+            unexpected,
+            handle: Some(handle),
+        }
+    }
+}
+
+/// How many optional checkpoints one wait may acknowledge before it gives up.
+const OPTIONAL_ATTEMPTS: usize = 4;
+/// How long the responder waits for one checkpoint before re-checking its stop
+/// flag.
+const RESPONDER_POLL: Duration = Duration::from_millis(100);
+
+/// A gate thread answering the optional checkpoints. Dropping it stops the
+/// thread; [`Self::finish`] also judges what it saw.
+pub struct Responder {
+    stop: Arc<AtomicBool>,
+    unexpected: Arc<std::sync::Mutex<Option<AcquisitionStage>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Responder {
+    /// Stop the responder, join it, and fail the test if it answered a stage this
+    /// row was meant to assert (or if its thread panicked).
+    pub fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let handle = self.handle.take().expect("the responder thread");
+        assert!(handle.join().is_ok(), "the gate responder thread panicked");
+        let unexpected = self
+            .unexpected
+            .lock()
+            .expect("the unexpected-stage cell")
+            .take();
+        if let Some(stage) = unexpected {
+            panic!(
+                "the peer asked for `{}`, which this row does not answer unasserted",
+                stage.wire()
+            );
+        }
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -385,4 +501,76 @@ pub fn guard_path(cache: &microsandbox_image::GlobalCache, reference: &str) -> P
     cache
         .image_metadata_path(&reference.parse().expect("native reference"))
         .with_extension("agent-vm-acquire.lock")
+}
+
+/// The allowlist's own controls: the notice is what may be acknowledged, and any
+/// other stage still fails the row. Without these, "tolerates the notice" and
+/// "tolerates everything" look identical from the row.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer stand-in: one connection per checkpoint, as the production gate
+    /// makes, writing `stages` in order and reading one reply after each.
+    fn peer(gate: &AcquisitionGate, stages: &'static [&'static str]) -> JoinHandle<()> {
+        let path = gate.path.clone();
+        std::thread::spawn(move || {
+            for stage in stages {
+                let mut stream = UnixStream::connect(&path).expect("connect to the gate");
+                writeln!(stream, "{stage}").expect("write the stage");
+                stream.flush().expect("flush the stage");
+                let mut reply = String::new();
+                BufReader::new(stream)
+                    .read_line(&mut reply)
+                    .expect("read the reply");
+            }
+        })
+    }
+
+    fn gate(label: &str) -> (AcquisitionGate, std::path::PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("acquisition-gate-{label}-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("create the gate directory");
+        (AcquisitionGate::new(&directory), directory)
+    }
+
+    #[test]
+    fn an_optional_notice_is_acknowledged_before_a_required_stage() {
+        let (mut gate, directory) = gate("a");
+        let sender = peer(&gate, &["publication-notice-attempted", "before-lock"]);
+        gate.expect_past_optional(AcquisitionStage::BeforeLock)
+            .reply(GateReply::Continue);
+        sender.join().expect("the peer stand-in");
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[should_panic(expected = "got `snapshot`")]
+    fn an_unexpected_stage_still_fails_the_wait() {
+        let (mut gate, _directory) = gate("b");
+        let _sender = peer(&gate, &["snapshot", "before-lock"]);
+        gate.expect_past_optional(AcquisitionStage::BeforeLock)
+            .reply(GateReply::Continue);
+    }
+
+    #[test]
+    fn the_responder_answers_the_notice_and_reports_the_rest() {
+        let (gate, directory) = gate("c");
+        let sender = peer(&gate, &["publication-notice-attempted"]);
+        let responder = gate.respond_to_optional();
+        sender.join().expect("the peer stand-in");
+        responder.finish();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[should_panic(expected = "which this row does not answer unasserted")]
+    fn the_responder_fails_on_a_stage_it_was_not_meant_to_answer() {
+        let (gate, _directory) = gate("d");
+        let sender = peer(&gate, &["publication-notice-attempted", "snapshot"]);
+        let responder = gate.respond_to_optional();
+        sender.join().expect("the peer stand-in");
+        responder.finish();
+    }
 }
