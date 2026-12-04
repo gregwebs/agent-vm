@@ -1105,6 +1105,15 @@ fn parent_owner(measured: u32) -> u32 {
     measured
 }
 
+/// The remedy every admission refusal ends with, so the rule is stated once.
+///
+/// It constrains `$TMPDIR` **itself** as well as its parents: the root must be the
+/// system sticky directory or one only this user can write to, and no part of the
+/// route may be the project's config store or beneath it.
+const ADMISSION_REMEDY: &str = "set TMPDIR to a directory outside this project's config store that is either \
+     the system sticky directory or one only you can write to, whose parents only root or you own \
+     and only they can write to, or unset it to use /tmp for a fresh attempt";
+
 /// Why a directory above `root` cannot hand it the name it was given, or `None`
 /// when every one of them is admitted.
 ///
@@ -1123,11 +1132,26 @@ fn parent_owner(measured: u32) -> u32 {
 /// the store when it leads there (by [`store_refusal`], before this runs). A `..`
 /// cannot reach here, because a canonical route holds none.
 fn parent_refusal(root: &Path) -> Option<String> {
-    let route = Route::of(root);
-    // A root that does not exist yet has no run to protect; resolving it as itself
-    // refuses it first, with the sentence that names the missing path.
+    admit_walk(&Route::of(root), root, true)
+}
+
+/// The owner/mode walk both callers share, over a route resolved **once**.
+///
+/// `missing_is_admitted` is what separates the two questions: at admission a root
+/// that does not exist yet has no run to protect, and that answer is right; at a
+/// live hand-off or hand-back the directory is this run's own, so an unresolved
+/// route is a refusal. Resolving the path again inside this walk would let the
+/// second lookup answer differently from the first (#829).
+fn admit_walk(route: &Route, root: &Path, missing_is_admitted: bool) -> Option<String> {
     if !route.missing.is_empty() {
-        return None;
+        if missing_is_admitted {
+            return None;
+        }
+        return Some(format!(
+            "config edit: {} is not admitted, because the route to it no longer resolves; \
+             {ADMISSION_REMEDY}",
+            crate::one_line::quoted_path(root)
+        ));
     }
     let euid = crate::host_paths::current_euid();
     for (depth, ancestor) in route.base.ancestors().skip(1).enumerate() {
@@ -1135,8 +1159,7 @@ fn parent_refusal(root: &Path) -> Option<String> {
         else {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, cannot be \
-                 read; set TMPDIR to a directory whose parents only root or you own and only they \
-                 can write to, or unset it to use /tmp for a fresh attempt",
+                 read; {ADMISSION_REMEDY}",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1144,8 +1167,7 @@ fn parent_refusal(root: &Path) -> Option<String> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return Some(format!(
                 "config edit: {} is not admitted, because the directory above it, {}, is not a \
-                 plain directory; set TMPDIR to a directory whose parents only root or you own and \
-                 only they can write to, or unset it to use /tmp for a fresh attempt",
+                 plain directory; {ADMISSION_REMEDY}",
                 crate::one_line::quoted_path(root),
                 crate::one_line::quoted_path(ancestor)
             ));
@@ -1168,9 +1190,8 @@ fn parent_refusal(root: &Path) -> Option<String> {
             format!("is writable by the group or by others (mode {mode:04o})")
         };
         return Some(format!(
-            "config edit: {} is not admitted, because the directory above it, {}, {why}; set \
-             TMPDIR to a directory whose parents only root or you own and only they can write \
-             to, or unset it to use /tmp for a fresh attempt",
+            "config edit: {} is not admitted, because the directory above it, {}, {why}; \
+             {ADMISSION_REMEDY}",
             crate::one_line::quoted_path(root),
             crate::one_line::quoted_path(ancestor)
         ));
@@ -1453,17 +1474,11 @@ impl Scratch {
     /// because a root that does not exist has no run to protect. That is the right
     /// answer at admission and the wrong one at a live hand-off or hand-back: there
     /// the directory is this run's own, so a route that no longer resolves is a
-    /// refusal rather than an admission.
+    /// refusal rather than an admission. The route is resolved **once**, here, and
+    /// the same answer is used for the whole walk, so the two lookups cannot
+    /// disagree.
     fn admission(&self) -> Option<String> {
-        if !Route::of(&self.path).missing.is_empty() {
-            return Some(format!(
-                "config edit: {} is not admitted, because the route to it no longer resolves; set \
-                 TMPDIR to a directory whose parents only root or you own and only they can write \
-                 to, or unset it to use /tmp for a fresh attempt",
-                crate::one_line::quoted_path(&self.path)
-            ));
-        }
-        parent_refusal(&self.path)
+        admit_walk(&Route::of(&self.path), &self.path, false)
     }
 
     /// Why the path handed to the editor no longer names the directory this run

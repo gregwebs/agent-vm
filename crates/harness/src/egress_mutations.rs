@@ -6425,9 +6425,9 @@ fn ledger() -> Vec<Row> {
             // gates only `scratch-created` and bounds the child's wait for that reason.
             name: r#"edit-hand-off-skips-the-admission-rule"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"        parent_refusal(&self.path)
+            old: r#"        admit_walk(&Route::of(&self.path), &self.path, false)
     }"#,
-            new: r#"        let _ = parent_refusal(&self.path);
+            new: r#"        let _ = admit_walk(&Route::of(&self.path), &self.path, false);
         None
     }"#,
             run: Run::AgentTest(
