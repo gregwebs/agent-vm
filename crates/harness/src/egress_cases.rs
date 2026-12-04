@@ -1820,8 +1820,6 @@ const STARTER_COMMAND: &str =
     "mkdir -p ~/.config/agent-vm && agent-vm tools print > ~/.config/agent-vm/config.toml";
 const APPEND_COMMAND: &str =
     "agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml";
-/// The report header #750 retired: no launch may print it (ADR-0083).
-const RETIRED_REPORT_PREFIX: &str = "==> Tool network requests";
 
 /// The project a default row runs in: it must have no tool catalog of its own.
 pub fn prepare_default_request_project(work: &Path) -> Result<PathBuf, String> {
@@ -1904,12 +1902,11 @@ fn is_semantic_version(line: &str) -> bool {
 
 /// Host-only oracle for the three default rows, post-#750 (ADR-0083).
 ///
-/// The report they used to compare is unreachable from a launch: a declaration
-/// grants its own requests, and nothing shipped is declared. What is left is the
-/// behaviour around it — an undeclared template verb is refused with the commands
-/// that declare it (NR1), a declared `pi` launches (NR2), the no-config `shell`
-/// still starts under default deny (NR3) — and, in **every** row, that no tool
-/// network-request report printed.
+/// The report they used to compare is gone (#783): a declaration grants its own
+/// requests, and nothing shipped is declared. What is left is the behaviour
+/// around it — an undeclared template verb is refused with the commands that
+/// declare it (NR1), a declared `pi` launches (NR2), the no-config `shell` still
+/// starts under default deny (NR3).
 pub fn check_default_request_diagnostics(case: &Case, status: i32, text: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -1947,12 +1944,6 @@ pub fn check_default_request_diagnostics(case: &Case, status: i32, text: &str) -
         }
         other => failures.push(format!("{other} is not a default row")),
     }
-    if lines
-        .iter()
-        .any(|line| line.starts_with(RETIRED_REPORT_PREFIX))
-    {
-        failures.push("a tool network-request report printed: #750 retired it".to_owned());
-    }
     failures
 }
 
@@ -1964,7 +1955,7 @@ fn require(condition: bool, label: &str) -> Result<(), String> {
     }
 }
 
-/// Block B of `self_test`: the default-request report and its mutants.
+/// Block B of `self_test`: the three default rows and their mutants.
 ///
 /// This is the block that was deferred until `build_command` existed. Every
 /// mutation here changes the text it then rejects, so a check that stops
@@ -2105,13 +2096,6 @@ fn default_request_self_test_against(work: &Path) -> Result<(), String> {
                 "NR1 must fail a status that did not refuse",
             )?;
         }
-        // The retired report is a failure in every row, even a plausible one.
-        let reported =
-            format!("{text}{RETIRED_REPORT_PREFIX} (built-in defaults): all 5 covered\n");
-        require(
-            !check_default_request_diagnostics(&case, status, &reported).is_empty(),
-            "a tool network-request report must fail: #750 retired it",
-        )?;
         if case.case == "NR1" {
             // The fix is the refusal's whole content, so each half of it is
             // mutated on its own — and the append that would break an existing
@@ -2618,7 +2602,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_request_report_is_checked_in_both_directions() {
+    fn the_default_rows_are_checked_in_both_directions() {
         default_request_self_test().expect("block B passes");
     }
 

@@ -7992,20 +7992,10 @@ fn hostname_allowance_survives_the_credential_overlay() {
 const FETCHER: &str = "[[tools]]\nname = \"fetcher\"\ncommand = \"/bin/echo\"\ntools = []\n";
 const FETCH_REQUESTS: &str =
     "network_requests = [\"api.example.com\",\"tcp://git.corp.example:8443\"]\n";
-fn request_block(stderr: &str) -> Vec<&str> {
-    stderr
-        .lines()
-        .skip_while(|l| !l.starts_with("==> Tool network requests"))
-        .take_while(|l| l.starts_with("==> Tool network requests") || l.starts_with("==>   "))
-        .collect()
-}
-
 /// #735: an **authorized** user tool's own requests are granted by that
-/// authorization, so the ADR-0039 report is not printed at all — whatever the
-/// flags add. No launch can print one since #750 (see
-/// `requests_report_never_prints_for_a_declared_launch`).
+/// authorization, whatever the flags add.
 #[test]
-fn requests_of_an_authorized_tool_are_granted_and_unreported() {
+fn requests_of_an_authorized_tool_are_granted() {
     let h = Harness::warm();
     h.write_user(&format!("{FETCHER}{FETCH_REQUESTS}"));
     for flags in [
@@ -8016,12 +8006,8 @@ fn requests_of_an_authorized_tool_are_granted_and_unreported() {
         let out = h.launch("fetcher", &flags);
         let stderr = stderr_of(&out);
         assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
-        assert!(
-            request_block(&stderr).is_empty(),
-            "{flags:?}: a granted request is never reported: {stderr}"
-        );
-        // The grant is real authority, not just a report: both requests reach
-        // policy even when no flag names them. A bare name widens to every
+        // The grant is real authority: both requests reach policy even when no
+        // flag names them. A bare name widens to every
         // intercepted port, so the flagless launch is the one that pins ports.
         let rules = domain_rules_of(&normalized_config(&h, &out));
         let names: Vec<&str> = rules.iter().map(|(name, _)| name.as_str()).collect();
@@ -8100,17 +8086,14 @@ fn requests_rejected_before_state_both_tiers() {
     }
 }
 #[test]
-fn requests_report_never_prints_for_a_declared_launch() {
-    // Since #750 no launch can fall back to a compiled-in catalog, so no launch
-    // can leave a request unmet: a declared tool's requests are granted, and the
-    // ADR-0039 report is unreachable from here (its renderer is unit-tested
-    // only). What is still reachable is the *absence* of the report — including
-    // when the config is broken, where the launch never gets far enough to print
-    // one.
+fn a_declared_launch_grants_its_folded_requests() {
+    // Since #750 a launch has no compiled-in catalog to fall back to, so a
+    // declared tool's requests are granted rather than left unmet. What a
+    // launch that cannot load its config grants is nothing.
     let h = Harness::warm();
     // A project load error keeps the deferred-error clause alive: a broken config
-    // produces no request report at all. #738 P3 made a project `[mount_sets]`
-    // legal, so the broken fixture is a reference no file declares.
+    // produces no launch at all. #738 P3 made a project `[mount_sets]` legal, so
+    // the broken fixture is a reference no file declares.
     h.write_project(&format!(
         "mounts = [\"set:nope\"]\n{FETCHER}{FETCH_REQUESTS}"
     ));
@@ -8119,7 +8102,7 @@ fn requests_report_never_prints_for_a_declared_launch() {
         stderr.contains("no file this project reads declares mount set"),
         "{stderr}"
     );
-    assert!(!stderr.contains(CONFIG_MARKER) && request_block(&stderr).is_empty());
+    assert!(!stderr.contains(CONFIG_MARKER));
     // V10, third clause, amended by #749 AC2/AC3: a `tools` reference folds the
     // referenced tool's requests over the same closure as its credentials, so a
     // declared launch *grants* them rather than reporting them unmet. (A user
@@ -8133,7 +8116,6 @@ fn requests_report_never_prints_for_a_declared_launch() {
     let out = h.launch("home:shell", &[]);
     let stderr = stderr_of(&out);
     assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
-    assert!(request_block(&stderr).is_empty(), "{stderr}");
     assert!(
         domain_rules_of(&normalized_config(&h, &out))
             .iter()
@@ -8221,12 +8203,7 @@ fn requests_runtime_input_noninterference() {
                     );
                     // The grants must come from the winning user definition, so
                     // request granting and the credential overlay are exercised
-                    // in the same launch. An authorized tool's requests are
-                    // granted, so the ADR-0039 report is not printed at all.
-                    assert!(
-                        request_block(&stderr).is_empty(),
-                        "a granted request is never reported: {stderr}"
-                    );
+                    // in the same launch.
                     // `other.example` is a request and never a flag, so its
                     // presence is exactly the winning definition's grant.
                     let granted = domain_rules_of(&config);
@@ -8817,10 +8794,10 @@ fn saved_hostname_with_host_proxy_is_refused_before_state() {
 }
 
 /// T7: a persisted hostname grant and the authorized tool's own request for
-/// the same name collapse to one rule attributed to both tiers, so the report
-/// stays covered and the notice names both sources. The pre-#735 form proved
-/// this by *coverage* of an unmet report; #735 grants the tool's own requests
-/// too, so the surviving evidence is the merged rule and its two-source tag.
+/// the same name collapse to one rule attributed to both tiers, so the notice
+/// names both sources. The pre-#735 form proved this by *coverage* of an unmet
+/// report; #735 grants the tool's own requests too, so the evidence is the
+/// merged rule and its two-source tag.
 #[test]
 fn saved_hostname_grant_merges_with_the_authorized_tools_request() {
     for saved in [false, true] {
@@ -8840,10 +8817,6 @@ fn saved_hostname_grant_merges_with_the_authorized_tools_request() {
                 {"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}
             ]),
             "saved {saved}: one rule, whichever tiers grant it"
-        );
-        assert!(
-            !stderr.contains("Tool network requests"),
-            "a granted request is never reported: {stderr}"
         );
         let expected_tag = if saved {
             "==> Egress policy: allowing TLS to api.example.com (persisted grants and tool fetcher)\n"
@@ -9045,9 +9018,9 @@ const SHELL_FALLBACK_REQUESTS: [&str; 12] = [
 ];
 
 /// **AC1/AC5, the egress half.** Under the printed starter each verb's policy
-/// carries exactly its declared destinations as TCP/443 hostname allows, and no
-/// launch prints the ADR-0039 report — the starter's templates are authority now.
-/// This is the control of mutation row `closure-requests-fold-dropped`.
+/// carries exactly its declared destinations as TCP/443 hostname allows — the
+/// starter's templates are authority now. This is the control of mutation row
+/// `closure-requests-fold-dropped`.
 #[test]
 fn starter_tool_network_requests_are_granted() {
     let h = Harness::starter();
@@ -9055,10 +9028,6 @@ fn starter_tool_network_requests_are_granted() {
         let out = h.launch_default(tool);
         let text = stderr_of(&out);
         assert!(text.contains(CONFIG_MARKER), "{tool}: {text}");
-        assert!(
-            !text.contains("==> Tool network requests"),
-            "{tool}: a declared launch reports nothing: {text}"
-        );
         let config = normalized_config(&h, &out);
         assert_eq!(
             config["network"]["policy"]["rules"],
@@ -9097,11 +9066,6 @@ fn no_config_launches_grant_no_destination() {
     assert_eq!(
         normalized_config(&h, &out)["network"]["policy"],
         default_deny_policy()
-    );
-    assert!(
-        !stderr_of(&out).contains("==> Tool network requests"),
-        "{}",
-        stderr_of(&out)
     );
     for form in DIRECT_FORMS {
         let out = h.direct(DirectInvocation {
@@ -12857,9 +12821,9 @@ fn a_provisioned_definition_supplies_every_folded_facet() {
         Some("/agent-vm-state/persist/.project-pi")
     );
 
-    // The launched tool's own metadata is published and reported. Since #735 its
-    // declared request is also *granted*, so the positive control is the rule it
-    // produced — a stronger observation than the old unmet report.
+    // The launched tool's own metadata is published. Since #735 its declared
+    // request is also *granted*, so the positive control is the rule it
+    // produced.
     let published_env = env_pairs(&config);
     assert!(
         published_env.contains(&("HELPER_OWN_ENV", "present")),
@@ -12872,10 +12836,6 @@ fn a_provisioned_definition_supplies_every_folded_facet() {
             ("api.pi-inherited.example".to_owned(), vec![443]),
         ],
         "the helper's own request and its referenced tool's are both granted"
-    );
-    assert!(
-        request_block(&stderr).is_empty(),
-        "a granted request is never reported: {stderr}"
     );
 
     // The provisioned definition's metadata is.
@@ -13174,12 +13134,6 @@ fn tool_mount_inheritance_changes_binds_not_other_provisioning_rules() {
         ],
         "the opt-out must not change the granted requests either"
     );
-    for stderr in [&applied_stderr, &suppressed_stderr] {
-        assert!(
-            request_block(stderr).is_empty(),
-            "a granted request is never reported: {stderr}"
-        );
-    }
 }
 
 /// #396 AC-opt-out/AC-shell: a declared `shell` reaching same-tier tools through
@@ -14526,8 +14480,7 @@ fn tool_prefixed_entries_are_decided_by_the_allowance_grammar() {
 
 /// R5, D4 and V25(a) at the policy level: authorizing a tool makes its own
 /// `network_requests` exact `tcp://HOST:PORT` grants on that launch, each line
-/// naming the tool that supplied it, and the ADR-0039 report is replaced by the
-/// covered form because the grants are real.
+/// naming the tool that supplied it.
 #[test]
 fn an_authorized_tool_grants_its_exact_hostnames() {
     let h = Harness::warm();
@@ -14559,12 +14512,6 @@ fn an_authorized_tool_grants_its_exact_hostnames() {
              ==> Egress policy: allowing TLS to git.example.com on ports 8443 (tool fetcher)\n"
         ),
         "{stderr}"
-    );
-    // An authorized tool's requests are part of this launch's egress plan, so the
-    // ADR-0039 report would contradict it: nothing is printed at all.
-    assert!(
-        !stderr.contains("Tool network requests"),
-        "a granted request is never reported: {stderr}"
     );
 }
 
@@ -16385,10 +16332,6 @@ fn the_effective_defaults_grant_exactly_the_shell_and_an_authored_direct_route()
         [("sourced.example".to_owned(), vec![443, 8443])],
         "repo:shell grants its own exact host and ports, and never the project \
          default's host"
-    );
-    assert!(
-        request_block(&stderr).is_empty(),
-        "its own declared request is granted, not reported unmet: {stderr}"
     );
     let snap = snapshot(&state_dir(&stderr));
     assert!(snap.contains_key("link:.sourced"), "{snap:?}");
