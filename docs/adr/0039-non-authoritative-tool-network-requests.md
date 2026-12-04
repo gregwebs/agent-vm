@@ -10,13 +10,16 @@ of [#302](https://github.com/gregwebs/agent-vm/issues/302). Follows
 
 **Amended in 0.8.20 by [#783](https://github.com/gregwebs/agent-vm/issues/783):
 the report is deleted.** Tracing it before deleting found exactly one producer,
-`ToolEgress::UnmetOnly`, built at the single site that asked
-`!entry.is_authorized_egress()`. That predicate is the OR, over a launch's
-closure, of "this definition is not `ToolOrigin::BuiltIn`" (ADR-0079), so after
-[ADR-0083](0083-no-compiled-in-runtime-tools.md) it holds only for the built-in
-`shell` fallback — which `config.rs`'s tests pin as the only built-in left and as
-declaring no `network_requests`. The producer could therefore only ever carry an
-**empty** set, and the console report always rendered zero lines. Deleted with
+`ToolEgress::UnmetOnly`, built where `entry.is_authorized_egress()` was false.
+That predicate is the OR, over a launch's closure, of "this definition is a
+configuration file's own" (ADR-0079), so it is **false only for an all-built-in
+closure**. After [ADR-0083](0083-no-compiled-in-runtime-tools.md) the only
+built-in is the synthesized `shell` fallback — `config.rs`'s tests pin it as the
+only `ToolOrigin::BuiltIn` and its block as declaring no `network_requests` —
+and `carry_defaults` sets the same flag for that fallback as soon as
+`default_tools` names a declared tool, which is the authorized case and takes
+the other arm. So the unmet arm could only ever carry an **empty** set, and the
+console report always rendered zero lines. Deleted with
 it: the variant, `unmet()`, `RequestReport`, `RequestTier` and its `ToolOrigin`
 conversion, `Plan::request_report`, the launch's report block, and the tests that
 asserted its bytes. There is no successor, because a launch has no third state to
@@ -40,7 +43,8 @@ this ADR's scope to the compiled-in defaults. An *authorized* tool's
 `network_requests` became real egress (exact `tcp://HOST:PORT` grants), and the
 unmet report was printed only for a `ToolOrigin::BuiltIn` definition. The
 64-entry cap, the sorted deduplicated canonical set, the port-443 default, the
-IP/CIDR refusal and the reporting budget are unchanged.
+IP/CIDR refusal and the reporting budget are unchanged; the budget now bounds
+only `doctor`'s row (above).
 
 **Amended in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**
 the narrowing now runs the other way. A `[[tools]]` declaration is the authority,
@@ -63,9 +67,10 @@ canonical exact names and single ports in a sorted, deduplicated set. Cap
 do not cause conflicts. Existing catalog selection applies: user definitions
 win wholesale, and invalid shadowed project declarations still fail.
 
-A request never grants anything by being declared: since ADR-0079 a tool's
-declaration is what grants its own and its closure's requests. What is left of
-this record's rendering is
+A request is never authority on its own: since ADR-0079 a **declaration** is
+what makes a tool's folded requests a grant, through
+`egress_reference::expand` (ADR-0075, ADR-0018). Outside that route, a request is
+metadata. What is left of this record's rendering is
 [ADR-0060](0060-image-network-requests-reported-once-then-as-changes.md)'s image
 report, which compares an image label's requests to the same authority, and only
 that image report prints now. Its coverage is lookup-free syntactic coverage by
@@ -97,11 +102,13 @@ kernels unchanged; address/name classification, the 443 default and error
 mapping remain trusted adapters. Coverage is a read-only query with table and
 emitted-policy differential tests, not a proved boundary decision.
 
-“Requests never authorize” rests on a reviewed data-flow invariant plus tested
-runtime-input noninterference, not a type-level proof. The request path calls
-no resolver, socket, credential or provisioning subsystem. Runtime dumps
-cannot establish absence of host I/O; review and the textual tripwire address
-that separately.
+“Requests never authorize” is scoped to this module: the parse-and-display path
+calls no resolver, socket, credential or provisioning subsystem, and a reviewed
+data-flow invariant plus tested runtime-input noninterference hold it, not a
+type-level proof. The one route from parsed requests to policy is ADR-0075's
+declared-tool expansion, outside this module and on the launch's own authored
+closure. Runtime dumps cannot establish absence of host I/O; review and the
+textual tripwire address that separately.
 
 ## Rejected alternatives
 
@@ -116,8 +123,11 @@ that separately.
 
 ## Consequences
 
-Requests add no authority, TLS interception, credential capture or provisioning.
-Missing requests never block launch. Coverage remains syntactic and lookup-free.
+A request grants nothing by being declared: missing requests never block launch,
+an image label's requests stay display-only, and only ADR-0075's declared-tool
+expansion turns a folded set into exact hostname allowances — which is what makes
+TLS interception of those names possible on that launch. Nothing here captures a
+credential or provisions anything. Coverage remains syntactic and lookup-free.
 Request values are publicly rendered metadata — `doctor`'s row and the image
 report print them — and **must not contain secrets**; `sk-test-sensitivevalue` is
 grammatical and is printed, not redacted. This is framing protection, not
@@ -154,8 +164,8 @@ that tool's own requests as exact `tcp://HOST:PORT` hostname allowances
 - Expansion re-parses through the unchanged allowance grammar, so an expanded
   name is an ordinary hostname allowance and inherits this ADR's coverage,
   private-answer and TLS-client consequences unchanged.
-- The report text and its grant hint are unchanged. Requests still "never grant
-  access" on their own; USAGE states the one exception.
+- The report text and its grant hint were unchanged by #506. Requests still
+  "never grant access" on their own; USAGE states the one exception.
 - `network_requests.rs`'s data-flow tripwire is unchanged: the request path still
   reaches no resolver, socket, credential or provisioning subsystem. The
   reference path reads the *already parsed* request set from the user tier's own
