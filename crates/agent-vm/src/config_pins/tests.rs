@@ -1036,12 +1036,17 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
     // And the crash state is retryable: finishing it is what `config rm` does.
     let PinRemove::Removed {
         had_manifest,
+        swept,
         warnings,
         cleanup_complete,
     } = f.store().finish_removal(&mark).unwrap()
     else {
         panic!("a store with a manifest reports a removal");
     };
+    assert_eq!(
+        swept, 1,
+        "the one snapshot of the removed approval was swept"
+    );
     assert!(had_manifest);
     assert!(cleanup_complete);
     assert!(warnings.is_empty(), "{warnings:?}");

@@ -435,6 +435,131 @@ fn a_crash_at_each_removal_state_change_leaves_the_announced_state() {
     }
 }
 
+/// #789 F3: the crash the finding describes — a kill after the marker is
+/// finalized and inside the sweep.
+///
+/// The removal is complete there (no `pins.json`, a `live` header) and its
+/// cleanup is not, and unlike the three points above there is no marker left to
+/// adopt. So the retry cannot come from the marker: it has to be a command that
+/// looks for the leftovers themselves.
+#[test]
+fn a_kill_inside_the_sweep_is_swept_by_the_next_removal() {
+    let h = Harness::new();
+    let (digest, _body) = approved_fixture(&h);
+    let before = StoreBytes::read(&h, &digest);
+    assert!(
+        before.snapshot.is_some(),
+        "the fixture must have a snapshot to leave behind"
+    );
+
+    let mut gate = ConfigGate::new(&h.state_root);
+    let mut child = h.spawn_rm(&gate);
+    let checkpoint = loop {
+        let (observed, checkpoint) = gate.expect(CHILD_BOUND);
+        if observed == "sweep-started" {
+            break checkpoint;
+        }
+        checkpoint.reply("continue");
+    };
+    child.kill().expect("kill `config rm` inside the sweep");
+    child.wait().expect("reap `config rm`");
+    drop(checkpoint);
+
+    let crashed = StoreBytes::read(&h, &digest);
+    assert!(
+        crashed.header_is_live(),
+        "the marker was finalized before the sweep: {:?}",
+        String::from_utf8_lossy(&crashed.header)
+    );
+    assert!(crashed.config.is_none(), "the config left its unlink");
+    assert!(crashed.manifest.is_none(), "the manifest left its unlink");
+    assert!(
+        crashed.snapshot.is_some(),
+        "the crash landed before the snapshot was swept"
+    );
+
+    // The retry: no marker to adopt, no config to unlink, and the leftovers are
+    // the only thing left to finish.
+    let retried = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&retried);
+    assert_eq!(retried.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("swept 1 leftover source pin snapshot file(s)"),
+        "the retry says what it swept: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nothing was removed"),
+        "the retry did not report the store as untouched: {stderr}"
+    );
+    let finished = StoreBytes::read(&h, &digest);
+    assert!(
+        finished.snapshot.is_none(),
+        "the retry swept the snapshot the crash left: {stderr}"
+    );
+    assert!(finished.header_is_live(), "the retry did not rotate again");
+}
+
+/// #789 F3: the 2,048-name bound is a delay, not a failure.
+///
+/// The removal is complete once `pins.json` and the marker are gone, so a pass
+/// that stops at the bound exits 0 and names the rerun that continues it, instead
+/// of exiting 1 with manual-cleanup advice over a removal that already happened.
+#[test]
+fn a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal() {
+    let h = Harness::new();
+    let (digest, _body) = approved_fixture(&h);
+    // Snapshot-shaped names past the bound: not a store this release writes, but
+    // exactly the directory the finding measured.
+    for index in 0..2_100u32 {
+        let name = format!("pin-{}-{index:064x}.toml", source_pins::STORE_ID);
+        write(&h.store_dir().join(name), b"planted snapshot\n");
+    }
+    let planted = leftover_snapshots(&h);
+    assert_eq!(planted, 2_101, "2,100 planted plus the fixture's own");
+
+    let first = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&first);
+    assert_eq!(first.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the removal is complete")
+            && stderr.contains("stopped at its bound")
+            && stderr.contains("rerun `agent-vm config rm`"),
+        "a bounded pass is reported as a rerun, not as a failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("quiesce every agent-vm process"),
+        "the removal is finished, so nothing is left for the operator to do by hand: {stderr}"
+    );
+    let after_first = leftover_snapshots(&h);
+    assert!(
+        after_first > 0 && after_first < planted,
+        "one pass is bounded: {after_first} of {planted} left"
+    );
+    assert!(StoreBytes::read(&h, &digest).manifest.is_none());
+
+    // The rerun is the resume path: no config, no marker, leftovers only.
+    let second = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&second);
+    assert_eq!(second.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("swept") && stderr.contains("leftover source pin snapshot"),
+        "the rerun says it continued the sweep: {stderr}"
+    );
+    assert_eq!(
+        leftover_snapshots(&h),
+        0,
+        "the second pass finished the sweep: {stderr}"
+    );
+}
+
+/// How many `pin-*.toml` names the store directory holds.
+fn leftover_snapshots(h: &Harness) -> usize {
+    source_pins::entries(&h.store_dir())
+        .iter()
+        .filter(|entry| entry.starts_with("pin-") && entry.ends_with(".toml"))
+        .count()
+}
+
 /// #739 C1: a replacement `config.toml` published over a live marker does not
 /// make the removed approvals readable again. The peer here is a file the test
 /// writes, which is exactly what a peer's publication leaves in the store.

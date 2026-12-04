@@ -88,7 +88,9 @@ const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Sweep bounds: entries inspected, and unlink attempts (not successes).
 const MAX_SWEEP_SCAN_ENTRIES: usize = 256;
 const MAX_SWEEP_UNLINKS: usize = 64;
-/// A reset removes every snapshot, so it gets a wider bounded pass.
+/// A reset or a removal removes every snapshot, so it gets a wider bounded pass.
+/// A pass stopped by this bound is resumed by the next `config rm`, so the bound
+/// delays the cleanup instead of failing a removal that is already complete.
 const MAX_RESET_SWEEP_ENTRIES: usize = 2048;
 
 /// A store that exists but cannot be used. Never a prompt and never a write.
@@ -1290,7 +1292,7 @@ impl PinStore {
             }
         }
         let sweep = dir.sweep(&next, &mut warnings);
-        if !sweep {
+        if !sweep.complete {
             warnings.push(format!(
                 "pin store cleanup for {} did not finish within the bounded pass; quiesce every agent-vm process for this project and remove the unused pin-*.toml files from that directory, keeping pins.json and pins.lock",
                 display(&dir.store_dir)
@@ -1381,7 +1383,7 @@ impl PinStore {
                 "the reset was recorded, but the source pin store lock could not be finalized ({error}); rerun any agent-vm command to finish recovery"
             ));
         }
-        let complete = dir.sweep_all(&mut warnings);
+        let complete = dir.sweep_all(&mut warnings).complete;
         Ok(ResetOutcome {
             generation: next,
             warnings,
@@ -1554,6 +1556,71 @@ impl PinStore {
         let lock = lock_for_removal(&dir)?;
         finish_removal_locked(&dir, &lock, None)
     }
+
+    /// Resume a removal's snapshot sweep where it stopped: the marker is
+    /// finalized and `pins.json` is gone, so every `pin-*.toml` left behind is
+    /// bytes no approval names.
+    ///
+    /// Two states need this and neither has a marker to adopt: a kill between the
+    /// finalize and the sweep, and a pass the bound in [`MAX_RESET_SWEEP_ENTRIES`]
+    /// stopped. It is what makes that bound a delay rather than a permanent
+    /// leftover, and it creates nothing — `pins.lock` must already exist, because a
+    /// store that never committed or removed anything has nothing of this
+    /// protocol's to sweep.
+    ///
+    /// A `pins.json` makes it a live approval authority rather than leftovers, and
+    /// a header this build cannot read is not a state the removal protocol leaves:
+    /// both are left untouched rather than repaired by a sweep.
+    pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
+        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+            return Ok(LeftoverSweep::NoStore);
+        };
+        let Some(lock) = open_verified_lock_if_present_at(
+            &dir.store_fd,
+            OsStr::new(LOCK_FILE),
+            dir.euid,
+            &dir.store_dir.join(LOCK_FILE),
+        )
+        .map_err(|error| WriteError::Unreadable(error_line(&error)))?
+        else {
+            return Ok(LeftoverSweep::Untouched);
+        };
+        match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
+            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+        {
+            FlockWait::Acquired => {}
+            FlockWait::TimedOut => {
+                return Err(WriteError::LockBusy(format!(
+                    "timed out after {}s waiting for pins.lock",
+                    COMMIT_LOCK_WAIT.as_secs()
+                )));
+            }
+        }
+        dir.verify_anchored(Some(&lock))?;
+        if rustix::fs::statat(
+            &dir.store_fd,
+            OsStr::new(PINS_FILE),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+        {
+            return Ok(LeftoverSweep::InUse);
+        }
+        match dir.read_lock_header() {
+            Ok(Some(LockHeader::Init(_) | LockHeader::Live(_))) => {}
+            // A marker is a removal's own state, and finishing it is
+            // `complete_interrupted_removal`'s job, not a sweep's.
+            Ok(Some(LockHeader::Rotating { .. })) => return Err(WriteError::InterruptedRotation),
+            Ok(None) | Err(_) => return Ok(LeftoverSweep::Untouched),
+        }
+        let mut warnings = Vec::new();
+        let pass = dir.sweep_all(&mut warnings);
+        Ok(LeftoverSweep::Swept {
+            swept: pass.unlinked,
+            warnings,
+            complete: pass.complete,
+        })
+    }
 }
 
 /// Open (or create) and exclusively lock the permanent `pins.lock` for a removal.
@@ -1631,12 +1698,39 @@ fn finish_removal_locked(
             "the source pin store was cleared, but its lock could not be finalized ({error}); rerun `agent-vm config rm` in this project to finish recovery"
         ));
     }
-    let cleanup_complete = dir.sweep_all(&mut warnings);
+    // The removal is complete here: `pins.json` is gone and the marker names the
+    // new generation, so no approval is reachable. What the sweep does is hygiene
+    // over bytes nothing names, which is why its bound may stop a pass short: the
+    // next `config rm` resumes it ([`PinStore::sweep_leftovers`]) rather than the
+    // operator being handed the leftovers as a manual step.
+    crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted)
+        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+    let pass = dir.sweep_all(&mut warnings);
     Ok(PinRemove::Removed {
         had_manifest,
+        swept: pass.unlinked,
         warnings,
-        cleanup_complete,
+        cleanup_complete: pass.complete,
     })
+}
+
+/// What [`PinStore::sweep_leftovers`] found and did.
+#[derive(Debug)]
+pub(crate) enum LeftoverSweep {
+    /// No store directory: nothing was looked at and nothing was created.
+    NoStore,
+    /// No `pins.lock`, or a header this build does not read as a removal's
+    /// state: the bytes are not this command's to sweep.
+    Untouched,
+    /// A `pins.json` is present, so the snapshots may be the bytes of live
+    /// approvals: not leftovers.
+    InUse,
+    /// One bounded pass over the leftovers.
+    Swept {
+        swept: usize,
+        warnings: Vec<String>,
+        complete: bool,
+    },
 }
 
 /// What `config rm` observed of the source pin store when it started.
@@ -1705,6 +1799,8 @@ pub(crate) enum PinRemove {
     /// snapshots were deleted.
     Removed {
         had_manifest: bool,
+        /// How many leftover names this invocation's bounded sweep removed.
+        swept: usize,
         warnings: Vec<String>,
         cleanup_complete: bool,
     },
@@ -2299,7 +2395,7 @@ impl VerifiedStoreDir {
 
     /// Remove snapshots the committed manifest no longer references, plus
     /// abandoned pin temporaries, within fixed scan and unlink bounds.
-    fn sweep(&self, next: &Current, warnings: &mut Vec<String>) -> bool {
+    fn sweep(&self, next: &Current, warnings: &mut Vec<String>) -> SweepPass {
         let live: std::collections::BTreeSet<String> = next
             .sources()
             .values()
@@ -2320,7 +2416,7 @@ impl VerifiedStoreDir {
         )
     }
 
-    fn sweep_all(&self, warnings: &mut Vec<String>) -> bool {
+    fn sweep_all(&self, warnings: &mut Vec<String>) -> SweepPass {
         self.sweep_matching(
             MAX_RESET_SWEEP_ENTRIES,
             MAX_RESET_SWEEP_ENTRIES,
@@ -2335,13 +2431,16 @@ impl VerifiedStoreDir {
         unlink_cap: usize,
         doomed: impl Fn(&str) -> bool,
         warnings: &mut Vec<String>,
-    ) -> bool {
+    ) -> SweepPass {
         let Ok(mut dir) = rustix::fs::Dir::read_from(&self.store_fd) else {
             warnings.push(format!(
                 "could not list {}: pin store cleanup did not run",
                 display(&self.store_dir)
             ));
-            return false;
+            return SweepPass {
+                unlinked: 0,
+                complete: false,
+            };
         };
         let mut scanned = 0_usize;
         let mut unlinked = 0_usize;
@@ -2379,8 +2478,16 @@ impl VerifiedStoreDir {
         if failed > 0 {
             complete = false;
         }
-        complete
+        SweepPass { unlinked, complete }
     }
+}
+
+/// One bounded cleanup pass: how many names it removed, and whether it reached
+/// the end of the directory within its bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SweepPass {
+    unlinked: usize,
+    complete: bool,
 }
 
 fn dir_facts(facts: &crate::host_paths::OpenedDirFacts) -> DirFacts {

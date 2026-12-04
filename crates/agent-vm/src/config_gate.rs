@@ -6,6 +6,10 @@
 //! that under an in-process fault would test a rollback the process never gets to
 //! run, so the test kills the process at one of these points and inspects the bytes.
 //!
+//! The removal's fourth point is the sweep that follows the finalize
+//! ([`Stage::SweepStarted`], #789 F3): the removal is complete there and its
+//! hygiene is not, which is a different retry path from the three above.
+//!
 //! The fourth stage belongs to the other side of the same protocol: a review may
 //! have been answered before a removal starts, and the property is that it cannot
 //! record afterwards. Pausing a peer between its answer and its commit is what lets
@@ -32,6 +36,10 @@ pub(crate) enum Stage {
     ConfigUnlinked,
     /// `pins.json` is unlinked and the marker is not finalized.
     ManifestUnlinked,
+    /// The marker is finalized and the bounded snapshot sweep has not started: the
+    /// removal is complete and the leftover `pin-*.toml` bytes are not. A kill
+    /// here is the state the next `config rm` has to resume.
+    SweepStarted,
     /// An approval this process rendered and the operator answered is about to be
     /// recorded: the review is complete and the commit has not started.
     ApprovalPending,
@@ -87,6 +95,7 @@ impl Stage {
             Self::Marked => "marked",
             Self::ConfigUnlinked => "config-unlinked",
             Self::ManifestUnlinked => "manifest-unlinked",
+            Self::SweepStarted => "sweep-started",
             Self::ApprovalPending => "approval-pending",
             Self::RevisionVerified => "revision-verified",
             Self::EditorGuardInstalled => "editor-guard-installed",

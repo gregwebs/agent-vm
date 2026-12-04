@@ -15,8 +15,16 @@
 //! an absent config and exiting successfully — which is what a marker written
 //! *after* the unlink could not prevent.
 //!
+//! Step 3's snapshot sweep is bounded, and the bound is the one part of a removal
+//! that may still be unfinished when it exits 0: every approval is unreachable once
+//! `pins.json` and the marker are final, so what is left is hygiene over bytes
+//! nothing names. Two states need a resume and only one of them has a marker — a
+//! pass stopped at the bound, and a crash *after* the finalize — so the retry that
+//! resumes them looks for the leftovers themselves ([`sweep_leftovers`], #789 F3).
+//!
 //! The store directory and both lock inodes stay (ADR-0078 decision 7). An absent
-//! project is not created by `rm`: no marker, no directory, no lock.
+//! project is not created by `rm`: no marker, no directory, no lock, and the sweep
+//! it may run needs a `pins.lock` that is already there.
 //!
 //! A marker that is live also refuses a replacement `config.toml` publication
 //! ([`crate::project_config_writer`]), so a peer that would otherwise publish into
@@ -27,7 +35,8 @@ use std::io::Write as _;
 use anyhow::{Context as _, Result};
 
 use crate::config_pins::store::{
-    Damage, PinMark, PinObservation, PinRemove, PinStart, PinStore, Problem, WriteError,
+    Damage, LeftoverSweep, PinMark, PinObservation, PinRemove, PinStart, PinStore, Problem,
+    WriteError,
 };
 use crate::project_config_writer::{ConfigRemove, ProjectConfigStore};
 
@@ -95,13 +104,11 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             if let Observation::Pending = observation {
                 return complete_pending(&pins, &config_path, &mut err);
             }
-            writeln!(
-                err,
-                "config: no project config for this project at {}; nothing was removed",
-                crate::one_line::quoted_path(&config_path)
-            )
-            .context("writing `config rm` output")?;
-            return Ok(0);
+            // Otherwise this may still be a removal the sweep did not outlive: a
+            // kill after the marker was finalized, or a pass its bound stopped,
+            // leaves snapshot bytes with no marker left to resume them. This is
+            // the command that resumes them (#789 F3).
+            return sweep_leftovers(&pins, &config_path, &mut err);
         }
         ConfigRemove::Refused(conflict) => {
             writeln!(
@@ -130,6 +137,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
     match pins {
         PinOutcome::Done {
             had_manifest,
+            swept,
             warnings,
             cleanup_complete,
             dir,
@@ -156,11 +164,9 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             if !cleanup_complete {
                 writeln!(
                     err,
-                    "config: the source pin store in {} was cleared but its snapshot cleanup did not finish; quiesce every agent-vm process for this project and remove the leftover pin-*.toml files, keeping pins.json and pins.lock",
-                    crate::one_line::quoted_path(&dir)
+                    "config: the removal is complete, but its bounded snapshot cleanup removed {swept} leftover `pin-*.toml` file(s) and stopped at its bound; rerun `agent-vm config rm` in this project to sweep the rest",
                 )
                 .context("writing `config rm` output")?;
-                return Ok(1);
             }
             Ok(0)
         }
@@ -212,6 +218,7 @@ fn observation_of(observation: &Observation) -> PinObservation<'_> {
 enum PinOutcome {
     Done {
         had_manifest: bool,
+        swept: usize,
         warnings: Vec<String>,
         cleanup_complete: bool,
         dir: std::path::PathBuf,
@@ -230,10 +237,12 @@ fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
     match pins.finish_removal(mark) {
         Ok(PinRemove::Removed {
             had_manifest,
+            swept,
             warnings,
             cleanup_complete,
         }) => PinOutcome::Done {
             had_manifest,
+            swept,
             warnings,
             cleanup_complete,
             dir,
@@ -259,6 +268,7 @@ fn complete_pending(
     let dir = store_dir(pins);
     match pins.complete_interrupted_removal() {
         Ok(PinRemove::Removed {
+            swept,
             warnings,
             cleanup_complete,
             ..
@@ -276,11 +286,9 @@ fn complete_pending(
             if !cleanup_complete {
                 writeln!(
                     err,
-                    "config: the source pin store in {} was cleared but its snapshot cleanup did not finish; quiesce every agent-vm process for this project and remove the leftover pin-*.toml files, keeping pins.json and pins.lock",
-                    crate::one_line::quoted_path(&dir)
+                    "config: that removal's bounded snapshot cleanup removed {swept} leftover `pin-*.toml` file(s) and stopped at its bound; rerun `agent-vm config rm` in this project to sweep the rest",
                 )
                 .context("writing `config rm` output")?;
-                return Ok(1);
             }
             Ok(0)
         }
@@ -304,6 +312,80 @@ fn complete_pending(
             Ok(1)
         }
     }
+}
+
+/// Sweep what a finished removal left behind, and say what was swept.
+///
+/// The resume half of the removal's bounded cleanup (#789 F3): a kill after the
+/// marker was finalized, or a pass its bound stopped, leaves `pin-*.toml` files
+/// that no marker and no `pins.json` any more, so this is the invocation that
+/// finishes them. Exit 0 either way — every approval is already gone, and what
+/// is left is bytes no approval names — with the next run named when the pass
+/// stopped at the bound.
+fn sweep_leftovers(
+    pins: &PinStore,
+    config_path: &std::path::Path,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let dir = store_dir(pins);
+    match pins.sweep_leftovers() {
+        Ok(LeftoverSweep::Swept {
+            swept,
+            warnings,
+            complete,
+        }) => {
+            for warning in &warnings {
+                writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
+            }
+            if swept > 0 {
+                writeln!(
+                    err,
+                    "config: no project config for this project at {}; swept {swept} leftover source pin snapshot file(s) an earlier removal did not finish",
+                    crate::one_line::quoted_path(config_path)
+                )
+                .context("writing `config rm` output")?;
+            } else if complete {
+                write_nothing_removed(err, config_path)?;
+            }
+            if !complete {
+                writeln!(
+                    err,
+                    "config: the bounded snapshot cleanup of {} did not finish; rerun `agent-vm config rm` in this project to sweep the rest",
+                    crate::one_line::quoted_path(&dir)
+                )
+                .context("writing `config rm` output")?;
+            }
+            Ok(0)
+        }
+        Ok(LeftoverSweep::NoStore | LeftoverSweep::Untouched | LeftoverSweep::InUse) => {
+            write_nothing_removed(err, config_path)?;
+            Ok(0)
+        }
+        Err(error) => {
+            writeln!(
+                err,
+                "config: the source pin store in {} could not be swept for leftovers ({}); nothing was removed",
+                crate::one_line::quoted_path(&dir),
+                write_error_line(&error)
+            )
+            .context("writing `config rm` output")?;
+            Ok(1)
+        }
+    }
+}
+
+/// The one sentence `config rm` has always given a project with nothing: reused
+/// where a resumed sweep found nothing, so the wording has one owner.
+fn write_nothing_removed(
+    err: &mut impl std::io::Write,
+    config_path: &std::path::Path,
+) -> Result<()> {
+    writeln!(
+        err,
+        "config: no project config for this project at {}; nothing was removed",
+        crate::one_line::quoted_path(config_path)
+    )
+    .context("writing `config rm` output")
 }
 
 /// The store directory, for this command's messages.
