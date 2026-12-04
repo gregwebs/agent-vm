@@ -1247,6 +1247,109 @@ mod tests {
             Anthro::Ok(b"TOKEN".to_vec(), None)
         );
 
+        // At 320 digits, WIDE_NUMBER and 1e400 overflow f64: plain rejects,
+        // while arbitrary precision keeps a private Number map for selection.
+        const WIDE_NUMBER: &str = concat!(
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+            "99999999999999999999",
+        );
+
+        // A wide ignored number separates native overflow from private-Number
+        // dispatch, while the unified graph still selects the top-level token.
+        let wide_ignored =
+            format!(r#"{{"ignored":{WIDE_NUMBER},"claudeAiOauth":{{"accessToken":"TOKEN"}}}}"#);
+        let expected = match serde_json::from_slice::<serde_json::Value>(wide_ignored.as_bytes()) {
+            Ok(_) => Anthro::Ok(b"TOKEN".to_vec(), None),
+            Err(_) => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(wide_ignored.as_bytes()), expected);
+
+        // The huge ignored exponent uses the overflow split above.
+        let huge_ignored = br#"{"ignored":1e400,"claudeAiOauth":{"accessToken":"TOKEN"}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(huge_ignored) {
+            Ok(_) => Anthro::Ok(b"TOKEN".to_vec(), None),
+            Err(_) => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(huge_ignored), expected);
+
+        // A decimal at the selected access token reaches private-Number dispatch
+        // in the unified graph but is still not a bearer.
+        let decimal_at_access_token = br#"{"claudeAiOauth":{"accessToken":1.5}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(decimal_at_access_token) {
+            Ok(serde_json::Value::Object(_)) => Anthro::NoBearer,
+            _ => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(decimal_at_access_token), expected);
+
+        // A wide selected Anthropic expiry separates native overflow from
+        // private-Number dispatch while retaining the old `Value` answer.
+        let wide_anthropic_expiry =
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"TOKEN","expiresAt":{WIDE_NUMBER}}}}}"#);
+        let expected =
+            match serde_json::from_slice::<serde_json::Value>(wide_anthropic_expiry.as_bytes()) {
+                Ok(_) => Anthro::Ok(b"TOKEN".to_vec(), None),
+                Err(_) => Anthro::Malformed,
+            };
+        assert_eq!(new_anthropic(wide_anthropic_expiry.as_bytes()), expected);
+
+        // The huge selected Anthropic expiry uses the overflow split above.
+        let huge_anthropic_expiry =
+            br#"{"claudeAiOauth":{"accessToken":"TOKEN","expiresAt":1e400}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(huge_anthropic_expiry) {
+            Ok(_) => Anthro::Ok(b"TOKEN".to_vec(), None),
+            Err(_) => Anthro::Malformed,
+        };
+        assert_eq!(new_anthropic(huge_anthropic_expiry), expected);
+
+        // A wide selected Antigravity expiry separates native overflow from
+        // private-Number dispatch while retaining the old `Value` answer.
+        let wide_antigravity_expiry =
+            format!(r#"{{"antigravity":{{"access":"A","expires":{WIDE_NUMBER}}}}}"#);
+        let expected =
+            match serde_json::from_slice::<serde_json::Value>(wide_antigravity_expiry.as_bytes()) {
+                Ok(_) => Some((Some(b"A".to_vec()), None)),
+                Err(_) => None,
+            };
+        let new = crate::host_credential::antigravity(wide_antigravity_expiry.as_bytes())
+            .ok()
+            .map(|fields| {
+                (
+                    fields.access.map(|owner| owner.as_bytes().to_vec()),
+                    fields.expiry,
+                )
+            });
+        assert_eq!(new, expected);
+
+        // The huge selected Antigravity expiry uses the overflow split above.
+        let huge_antigravity_expiry = br#"{"antigravity":{"access":"A","expires":1e400}}"#;
+        let expected = match serde_json::from_slice::<serde_json::Value>(huge_antigravity_expiry) {
+            Ok(_) => Some((Some(b"A".to_vec()), None)),
+            Err(_) => None,
+        };
+        let new = crate::host_credential::antigravity(huge_antigravity_expiry)
+            .ok()
+            .map(|fields| {
+                (
+                    fields.access.map(|owner| owner.as_bytes().to_vec()),
+                    fields.expiry,
+                )
+            });
+        assert_eq!(new, expected);
+
         // A first-key Number object at Antigravity's `expires` is a number only
         // in the `arbitrary_precision` graph.
         let number_at_expires =
