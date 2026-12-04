@@ -739,6 +739,52 @@ fn an_answered_first_use_review_cannot_record_across_the_crash() {
     }
 }
 
+/// #789 F5: a failure of the **test seam** is not a failure of the pin store.
+///
+/// The gate is debug-only, and the message a debug build prints when it cannot be
+/// driven used to be `WriteError::Unreadable`'s — "the source pin store could not
+/// be read" — which is a false diagnosis about a store that was never the reason.
+/// A release build has no seam at all, so the same environment removes the config
+/// and never mentions it.
+#[test]
+fn a_gate_that_cannot_be_driven_names_the_test_seam_not_the_pin_store() {
+    let h = Harness::new();
+    let (_digest, _body) = approved_fixture(&h);
+    // Nothing listens at this path: the seam's first `connect` is the failure.
+    let unlistening = h.state_root.join("no-such-gate.sock");
+    assert!(!unlistening.exists());
+    let mut cmd = h.base_command();
+    cmd.env("AGENT_VM_TEST_CONFIG_GATE", &unlistening)
+        .args(["config", "rm"]);
+    let out = support::run_with_timeout(cmd, CHILD_BOUND);
+    let stderr = stderr_of(&out);
+    if !cfg!(debug_assertions) {
+        // No seam: the removal is an ordinary one and must not name a test knob.
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(
+            !stderr.contains("AGENT_VM_TEST_CONFIG_GATE"),
+            "a release build has no gate to report: {stderr}"
+        );
+        return;
+    }
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("AGENT_VM_TEST_CONFIG_GATE")
+            && stderr.contains("this is a test-seam failure, not a fault in the source pin store"),
+        "the seam is named as the failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the source pin store could not be read"),
+        "the store was never the reason: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "test seam refused to continue at its checkpoint (No such file or directory (os error 2))"
+        ),
+        "the seam's own error is what is reported, inside the seam's clause: {stderr}"
+    );
+}
+
 /// `rm` on a project that has nothing still creates nothing: no marker, no store
 /// directory, no lock, and it says so.
 #[test]

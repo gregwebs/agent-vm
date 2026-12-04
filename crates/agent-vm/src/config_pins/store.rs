@@ -388,6 +388,10 @@ pub(crate) enum WriteError {
     SnapshotUnwritable(String),
     /// A snapshot's bytes do not hash to the name it would be written under.
     SnapshotMismatch,
+    /// The debug-only `AGENT_VM_TEST_CONFIG_GATE` seam refused to continue. Kept
+    /// apart from [`Self::Unreadable`] because the store is not what failed, and a
+    /// message that said so would be a false diagnostic about it.
+    TestGate(String),
 }
 
 impl WriteError {
@@ -449,6 +453,9 @@ impl WriteError {
             Self::SnapshotMismatch => {
                 "a source pin snapshot's bytes do not match its digest; nothing was approved".to_owned()
             }
+            Self::TestGate(error) => format!(
+                "the debug-only AGENT_VM_TEST_CONFIG_GATE test seam refused to continue at its checkpoint ({error}); this is a test-seam failure, not a fault in the source pin store"
+            ),
         };
         crate::one_line::text(&text).to_string()
     }
@@ -1519,7 +1526,7 @@ impl PinStore {
         )
         .map_err(|error| WriteError::Unreadable(error.to_string()))?;
         crate::config_gate::checkpoint(crate::config_gate::Stage::Marked)
-            .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+            .map_err(|error| WriteError::TestGate(error.to_string()))?;
         Ok(PinStart::Marked(PinMark {
             next,
             had_manifest: live_manifest.is_some(),
@@ -1691,7 +1698,7 @@ fn finish_removal_locked(
         }
     }
     crate::config_gate::checkpoint(crate::config_gate::Stage::ManifestUnlinked)
-        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+        .map_err(|error| WriteError::TestGate(error.to_string()))?;
     let mut warnings = Vec::new();
     if let Err(error) = write_lock_header(&lock.file, &LockHeader::Live(next)) {
         warnings.push(format!(
@@ -1704,7 +1711,7 @@ fn finish_removal_locked(
     // next `config rm` resumes it ([`PinStore::sweep_leftovers`]) rather than the
     // operator being handed the leftovers as a manual step.
     crate::config_gate::checkpoint(crate::config_gate::Stage::SweepStarted)
-        .map_err(|error| WriteError::Unreadable(error.to_string()))?;
+        .map_err(|error| WriteError::TestGate(error.to_string()))?;
     let pass = dir.sweep_all(&mut warnings);
     Ok(PinRemove::Removed {
         had_manifest,
