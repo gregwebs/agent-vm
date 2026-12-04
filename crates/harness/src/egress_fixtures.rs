@@ -1407,7 +1407,7 @@ fn run_plan(args: RunArgs) -> Result<Outcome, String> {
 ///
 /// Three blocks of the Python's `self_test` live here: the receipt listeners with
 /// their absence bound, the HN/OP completion gate, and -- through
-/// `egress_cases::default_request_self_test` -- the default-request diagnostic
+/// `egress_cases::default_request_self_test` -- the default-row diagnostic
 /// mutants, which need the case catalogue.
 pub fn self_test() -> Result<(), String> {
     hostname::self_test();

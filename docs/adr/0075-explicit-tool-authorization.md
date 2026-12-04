@@ -10,8 +10,8 @@ keeps one egress-prefix claim, and the grammar re-entry now serves an authorized
 tool's requests),
 [ADR-0036](0036-default-deny-launch-egress.md) (the default-deny boundary moves
 to *authorization*, not launch),
-[ADR-0039](0039-non-authoritative-tool-network-requests.md) (the unmet report now
-belongs to the compiled-in defaults alone),
+[ADR-0039](0039-non-authoritative-tool-network-requests.md) (the unmet report then
+belonged to the compiled-in defaults alone; deleted in 0.8.20),
 [ADR-0040](0040-persisted-user-network-authority.md) (a fifth authority trigger),
 [ADR-0046](0046-verified-user-config-mounts.md) and
 [ADR-0048](0048-named-mount-sets-and-tier-local-tool-references.md) (a tool's
@@ -181,8 +181,8 @@ activation: an entry is either a verb or inert data.
 
 ## Decision 6: an authorized tool's `network_requests` are real egress
 
-`ToolEgress` has exactly two cases, named so a call site cannot grant without
-knowing which it is in:
+As 0.8.2 shipped it, `ToolEgress` had exactly two cases, named so a call site
+could not grant without knowing which it was in:
 
 - **`Authorized`** (an `allow_tools` entry, or `:trust` inheritance): the tool's own
   requests expand (through `egress_reference::expand`, preserving ADR-0018's
@@ -191,14 +191,21 @@ knowing which it is in:
   rendered as a `(tool <name>)` notice tag, and listed by `access egress` as
   `authorized tool`.
 - **`UnmetOnly`** (a compiled-in default): non-authoritative, and the only case
-  that prints ADR-0039's unmet report.
+  that printed ADR-0039's unmet report.
 
-A tool's requests remain its **own**: `tools = ["*"]` does not fold a sibling's
-requests in, so authorizing `shell` cannot grant another tool's destinations.
-**Superseded in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**
-`network_requests` fold over the launch's `tools` closure, and a declared
-`default_tools` contributor's requests reach the shell affordance; a built-in
-contributor's stay report metadata.
+**0.8.20 note:** `UnmetOnly` and that report are deleted
+([#783](https://github.com/gregwebs/agent-vm/issues/783)); after ADR-0083 its one
+remaining producer was the built-in `shell` fallback, which declares no request,
+so the case could only carry an empty set. `ToolEgress` now has the one shape
+`Authorized` described. This section is otherwise the 0.8.2 record.
+
+As 0.8.2 shipped it, a tool's requests were its **own**: `tools = ["*"]` did not
+fold a sibling's requests in, so authorizing `shell` could not grant another
+tool's destinations. **Superseded in 0.8.6 by
+[ADR-0079](0079-declaration-is-the-launch-authority.md):** `network_requests`
+folded over the launch's `tools` closure, and a declared `default_tools`
+contributor's requests reached the shell affordance; a built-in contributor's
+stayed out of the grant.
 
 ## Decision 7: `tool:NAME` is removed from every egress grammar
 

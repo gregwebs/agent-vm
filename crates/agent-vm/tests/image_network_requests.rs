@@ -577,13 +577,8 @@ fn a1_first_launch_reports_the_first_form_before_the_runtime_and_records_it() {
     let launches_before = h.sdk_launch_count();
     let out = h.launch_with(&tag, "codex", &[]);
     assert!(!out.status.success(), "the fake runtime never boots");
-    let text = stderr(&out);
-    // No tool report: `codex`'s requests are granted by its declaration, so
-    // nothing is unmet (#750). Only the image labels are reported.
-    assert!(
-        !text.contains("==> Tool network requests"),
-        "a declared launch reports no unmet request:\n{text}"
-    );
+    // `codex`'s own requests are granted by its declaration (#750), so only the
+    // image labels are reported.
     assert_eq!(
         image_lines(&out),
         [

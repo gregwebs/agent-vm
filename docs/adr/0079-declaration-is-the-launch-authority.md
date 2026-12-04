@@ -209,9 +209,11 @@ cannot reach.
   latency defect to measure then, not a reason to refuse real work now. This
   supersedes the earlier plan's per-load edge cap, which would have refused the
   363-tool chain #749 must keep usable.
-- **The shipped catalog's `network_requests` remain report-only.** The compiled-in
-  definitions are not authority, so a shell launch under the shipped catalog
-  grants no egress request from them; only an authored contributor does. Since
+- **The shipped catalog's `network_requests` stayed report-only.** The compiled-in
+  definitions were not authority, so a shell launch under the shipped catalog
+  granted no egress request from them; only an authored contributor did. Since
   0.8.8 ([ADR-0083](0083-no-compiled-in-runtime-tools.md)) there is no shipped
-  catalog to grant from: the starter's `default_tools` is the authored
-  contributor, and it grants the 12 destinations that record lists.
+  catalog to grant from, and 0.8.20 deleted the report that showed its requests
+  ([#783](https://github.com/gregwebs/agent-vm/issues/783)): the starter's
+  `default_tools` is the authored contributor, and it grants the 12 destinations
+  that record lists.

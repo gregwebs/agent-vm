@@ -1,6 +1,6 @@
 //! Launch networking configuration, validation, and lifecycle reporting.
 
-use crate::network_requests::{NetworkRequest, NetworkRequests, RequestReport, RequestTier};
+use crate::network_requests::NetworkRequest;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -449,15 +449,6 @@ impl Plan {
     /// Reads the authority being applied; requests cannot change it.
     pub(crate) fn covers(&self, request: &NetworkRequest) -> bool {
         self.egress.covers_tls(request.name(), request.port())
-    }
-
-    /// Reads the authority being applied; requests cannot change it.
-    pub(crate) fn request_report<'a>(
-        &self,
-        requests: &'a NetworkRequests,
-        tier: RequestTier,
-    ) -> RequestReport<'a> {
-        RequestReport::compose(requests, tier, |request| self.covers(request))
     }
 
     pub(crate) fn apply_to(&self, builder: SandboxBuilder) -> SandboxBuilder {

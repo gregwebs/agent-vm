@@ -599,12 +599,13 @@ Smoke includes the three default rows: NR1 (no config, so `pi` exits 2 with the
 commands that declare it), NR2 (the candidate's own `tools print` written to a
 private `$HOME`, so `pi --version` launches) and NR3 (no config: the default
 shell marker under default deny), alongside LC1/HC1/I1 positive controls and
-D1/L1 denials. Since 0.8.8 no launch prints a tool network-request report
-(ADR-0083), so each of the three fails on any `==> Tool network requests` line.
-NR rows record native diagnostics, not packet enforcement or provider-login
-success. Retain raw NR logs/version labels and complete cleanup receipts. The
-#328 report evidence (unmet/all-covered compiled-in Pi requests) is
-[historical](../docs/default-tool-network-requests.md#historical-328-evidence):
+D1/L1 denials. Since 0.8.8 no launch prints a tool network-request report, and
+0.8.20 deleted its renderer (ADR-0039, #783), so the three rows assert the
+refusal, the declaration and continued execution. NR rows record native
+diagnostics, not packet enforcement or provider-login success. Retain raw NR
+logs/version labels and complete cleanup receipts. The #328 report evidence
+(unmet/all-covered compiled-in Pi requests) is
+[historical](docs/default-tool-network-requests.md#historical-328-evidence):
 a post-0.8.8 candidate cannot reproduce it, and it is not a live row. For #328,
 missing native prerequisites are V7 **NOT RUN**, which blocks merge/release
 acceptance until exact-candidate external evidence is supplied. Copilot
