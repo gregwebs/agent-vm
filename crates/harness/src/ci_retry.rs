@@ -7,7 +7,11 @@ use std::{collections::HashSet, fs, path::PathBuf};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-const MAX_ATTEMPTS: u32 = 3;
+// Each abandoned attempt costs a ~15m01s pre-start wait; 12 attempts permit
+// eleven retry intervals, bounding a capacity trough at roughly 2h45m. This is
+// an attempt count, not an elapsed-time limit: #759 permits one request per
+// `run_attempt`, and requests are the thing that costs time.
+const MAX_ATTEMPTS: u32 = 12;
 const AGGREGATE_JOB: &str = "build-and-test";
 const CI_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
 const SWEEP_WINDOW_SECS: u64 = 2 * 60 * 60;
@@ -634,6 +638,19 @@ mod tests {
         let run = parse_run(&fixture("run-45821272486-attempt-1.json"), "run").unwrap();
         assert!(check_live((45821272486, 1), &run).unwrap().is_none());
     }
+    #[test]
+    fn attempt_cap_outlasts_a_two_hour_capacity_dip() {
+        const ABANDONED_ATTEMPT_WAIT_SECS: u32 = 15 * 60 + 1;
+        const TWO_HOURS_SECS: u32 = 2 * 60 * 60;
+
+        const {
+            assert!(
+                (MAX_ATTEMPTS - 1) * ABANDONED_ATTEMPT_WAIT_SECS > TWO_HOURS_SECS,
+                "the attempt cap must outlast one capacity trough"
+            );
+        }
+    }
+
     #[test]
     fn u9_window_boundary_is_inclusive() {
         assert!(age(100, 7300).unwrap().is_some());

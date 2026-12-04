@@ -1258,8 +1258,10 @@ Add a step to that job rather than a job of its own for the same reason.
 judges attempt 1 and a 30-minute sweep reaches later attempts. Its only request
 is `rerun-failed-jobs`, only when the failed jobs are abandoned zero-step legs
 and `build-and-test`. It never retries a fork, a superseded run, a leg that ran,
-or attempt 3; the sweep is limited to ten runs updated within two hours. Retry
-runs attach to `main`'s head commit and link their judgement in the summary; the
+or the `MAX_ATTEMPTS` cap: twelve attempts permit eleven ~15m01s retry intervals,
+bounding a capacity trough at roughly 2h45m. The sweep is limited to ten runs
+updated within two hours. Retry runs attach to `main`'s head commit and link
+their judgement in the summary; the
 maintainer watches for a red one because scheduled-run email follows the bot
 that last changed the cron. A read-only dry run is:
 
