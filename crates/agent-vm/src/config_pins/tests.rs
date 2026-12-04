@@ -1036,6 +1036,7 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
     // And the crash state is retryable: finishing it is what `config rm` does.
     let PinRemove::Removed {
         had_manifest,
+        deleted_manifest,
         swept,
         finalized,
         warnings,
@@ -1049,6 +1050,10 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
     );
     assert_eq!(swept.unlinks_failed, 0, "nothing was attempted and missed");
     assert!(had_manifest);
+    assert!(
+        deleted_manifest,
+        "this invocation unlinked the manifest it found"
+    );
     assert!(finalized);
     assert!(swept.complete());
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1110,6 +1115,7 @@ fn a_failed_removal_finalize_is_reported_as_unestablished() {
     };
     let PinRemove::Removed {
         had_manifest,
+        deleted_manifest,
         swept,
         finalized,
         warnings,
@@ -1118,6 +1124,10 @@ fn a_failed_removal_finalize_is_reported_as_unestablished() {
         panic!("a store with a manifest reports a removal");
     };
     assert!(had_manifest);
+    assert!(
+        deleted_manifest,
+        "the manifest is unlinked before the header write this test fails"
+    );
     assert!(
         !finalized,
         "a failed header write does not establish a finalized marker"

@@ -253,6 +253,8 @@ fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
     match pins.finish_removal(mark) {
         Ok(PinRemove::Removed {
             had_manifest,
+            // Reported by `complete_pending`, which reads `PinRemove` itself.
+            deleted_manifest: _,
             swept,
             warnings,
             finalized,
@@ -288,6 +290,7 @@ fn complete_pending(
     match pins.complete_interrupted_removal() {
         Ok(PinRemove::Removed {
             had_manifest,
+            deleted_manifest,
             swept,
             warnings,
             finalized,
@@ -298,14 +301,17 @@ fn complete_pending(
             // What the marker allowed is stated as what happened: a header this
             // invocation did not finalize is not described as finalized, and a
             // manifest that was already gone is not described as deleted.
-            let outcome = match (finalized, had_manifest) {
-                (true, _) => {
+            let outcome = match (finalized, had_manifest, deleted_manifest) {
+                (true, _, _) => {
                     "finished the source pin removal an earlier `config rm` started, so the approvals in"
                 }
-                (false, true) => {
+                (false, _, true) => {
                     "deleted the manifest an earlier `config rm` staged, but did not finalize its marker, so the approvals in"
                 }
-                (false, false) => {
+                (false, true, false) => {
+                    "found the manifest an earlier `config rm` staged already gone, and did not finalize its marker, so the approvals in"
+                }
+                (false, false, false) => {
                     "found no manifest and did not finalize the removal marker an earlier `config rm` staged, so the approvals in"
                 }
             };
@@ -440,9 +446,12 @@ fn write_sweep_report(
         ),
     };
     if swept.removed() == 0 {
+        // A rerun is not a cursor over the directory: a store whose marker a
+        // failed finalization left unreadable is not enumerated at all, so the
+        // sentence may not promise that the next attempt walks these names.
         writeln!(
             err,
-            "config: the bounded cleanup pass removed nothing and {why}; a rerun walks {} again and may also remove nothing",
+            "config: the bounded cleanup pass removed nothing and {why}; a rerun may walk {} again and may also remove nothing, and a store whose marker cannot be read is not walked at all",
             crate::one_line::quoted_path(dir)
         )
     } else {
@@ -530,6 +539,7 @@ mod tests {
 
         let PinRemove::Removed {
             had_manifest,
+            deleted_manifest,
             swept,
             finalized,
             warnings,
@@ -538,6 +548,7 @@ mod tests {
             panic!("the removal completes");
         };
         assert!(!had_manifest);
+        assert!(!deleted_manifest, "there was no manifest to delete");
         assert!(finalized, "the marker is finalized");
         assert_eq!(swept.snapshots + swept.temporaries, 0, "nothing to sweep");
         assert_eq!(swept.stop, SweepStop::End, "the pass saw the end");

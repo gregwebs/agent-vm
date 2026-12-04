@@ -1737,9 +1737,14 @@ fn finish_removal_locked(
             )));
         }
     };
+    // `had_manifest` says a manifest was there when this step began; only a
+    // successful unlink says *this* invocation deleted it. A peer can remove it
+    // between the probe and the unlink, and the two facts are reported apart so
+    // no caller claims a deletion it did not do.
+    let mut deleted_manifest = false;
     if had_manifest {
         match rustix::fs::unlinkat(&dir.store_fd, OsStr::new(PINS_FILE), AtFlags::empty()) {
-            Ok(()) => {}
+            Ok(()) => deleted_manifest = true,
             Err(Errno::NOENT) => {}
             Err(error) => {
                 return Err(WriteError::Unreadable(format!(
@@ -1801,6 +1806,7 @@ fn finish_removal_locked(
     };
     Ok(PinRemove::Removed {
         had_manifest,
+        deleted_manifest,
         swept,
         finalized,
         warnings,
@@ -1896,6 +1902,10 @@ pub(crate) enum PinRemove {
     /// snapshots were deleted.
     Removed {
         had_manifest: bool,
+        /// Whether this invocation unlinked the manifest itself. A manifest that
+        /// was there when the step began but gone at the unlink was removed by a
+        /// peer, so a caller may report its absence but not its deletion.
+        deleted_manifest: bool,
         /// What the bounded cleanup pass did, as counts of what it removed and
         /// of what it could not.
         swept: SweepPass,

@@ -4560,11 +4560,11 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config_pins/store.rs"#,
             old: r#"    if had_manifest {
         match rustix::fs::unlinkat(&dir.store_fd, OsStr::new(PINS_FILE), AtFlags::empty()) {
-            Ok(()) => {}
+            Ok(()) => deleted_manifest = true,
             Err(Errno::NOENT) => {}"#,
             new: r#"    if had_manifest {
         match Ok::<(), Errno>(()) {
-            Ok(()) => {}
+            Ok(()) => deleted_manifest = true,
             Err(Errno::NOENT) => {}"#,
             run: Run::AgentBin(
                 r#"config_pins::tests::the_removal_marker_alone_revokes_approvals_that_are_still_on_disk"#,
