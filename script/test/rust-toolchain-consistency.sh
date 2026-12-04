@@ -34,6 +34,8 @@ make_tree() {
     cp "$REPO_ROOT/Cargo.toml" "$dir/Cargo.toml"
     cp "$REPO_ROOT/.github/workflows/ci.yml" "$dir/.github/workflows/ci.yml"
     cp "$REPO_ROOT/.github/workflows/ci-retry.yml" "$dir/.github/workflows/ci-retry.yml"
+    cp "$REPO_ROOT/.github/workflows/mutation-ledger.yml" \
+        "$dir/.github/workflows/mutation-ledger.yml"
     cp "$REPO_ROOT/.github/workflows/verus.yml" "$dir/.github/workflows/verus.yml"
     cp "$REPO_ROOT/.github/workflows/release-npm.yml" "$dir/.github/workflows/release-npm.yml"
     cp "$REPO_ROOT/script/build/macos.sh" "$dir/script/build/macos.sh"

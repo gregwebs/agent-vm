@@ -32,10 +32,11 @@ permissions:
 # step with that: adding a step to the wrong job is how one leg becomes the new
 # critical path.
 jobs:
-  # The pre-build gate: runtime source provenance, harness contracts and the
-  # shell guard rail. It builds nothing of its own except the compatibility
-  # evidence crate, so it runs beside the build legs rather than in front of
-  # them — but it still gates: `build-and-test` below fails if it fails.
+  # The pre-build gate: runtime source provenance, harness contracts, the shell
+  # guard rail and a sample of the mutation ledger's compile check (#826). It
+  # builds the harness, the compatibility evidence crate and that sample's
+  # targets, so it runs beside the build legs rather than in front of them — but
+  # it still gates: `build-and-test` below fails if it fails.
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -69,7 +70,20 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
 
       - name: Check runtime and launcher distribution contracts
+        env:
+          # The mutation compile sample writes per-row logs and `results.json`
+          # here, so a red row's evidence reaches the artifact below instead of
+          # dying with the runner. `ci-contracts.sh` requires a fresh directory.
+          EGRESS_MUTATIONS_EVIDENCE: ${{ runner.temp }}/mutation-compile-sample
         run: bash script/test/ci-contracts.sh
+
+      - name: Keep the failing mutation rows' logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mutation-compile-sample
+          path: ${{ runner.temp }}/mutation-compile-sample
+          if-no-files-found: ignore
 
       - name: actionlint
         run: |

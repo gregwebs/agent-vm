@@ -130,6 +130,33 @@ if [[ "$guard_only" == false ]]; then
     # and skips when tmux is not on PATH.
     bash "$REPO_ROOT/script/test/access-prompt-tmux-oracle.sh"
     "$harness" egress-mutations --check-anchors
+    # #826: an anchor proves the find text is present, not that the replacement
+    # still compiles -- a row whose injection named a renamed API read as healthy
+    # for three commits. This build-checks a *sample* of the rows in every
+    # contracts run (a seeded ranking, so a different commit checks a different
+    # subset; it is not a bounded rotation and no row is guaranteed a turn), and
+    # `.github/workflows/mutation-ledger.yml` checks every row on a schedule plus
+    # `workflow_dispatch`. Each row is compiled, compiled rust-only (a proof row,
+    # whose verifier-side errors need the Verus gate) or shell-parsed (`bash -n`);
+    # the total names each. A successful build does not prove a row's filter still
+    # matches or its mutant still fails: the manual matrix answers that.
+    # Measured on a loaded 8-core host for six rows: 275 s warm, 825 s with an
+    # empty mutation target dir (the warm-ups are that run's cost, and the job's
+    # cargo cache is what keeps them from recurring). Four rows keeps this off the
+    # contracts leg's critical path; raise it with EGRESS_MUTATIONS_COMPILE_SAMPLE.
+    compile_sample="${EGRESS_MUTATIONS_COMPILE_SAMPLE:-4}"
+    compile_seed="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
+        fail 'cannot read HEAD; the mutation compile sample needs a seed'
+    # `+` keeps an empty array safe under `set -u` on bash 3.2, which is what
+    # `/bin/bash` is on a macOS host.
+    compile_evidence=()
+    if [[ -n "${EGRESS_MUTATIONS_EVIDENCE:-}" ]]; then
+        compile_evidence=(--evidence "$EGRESS_MUTATIONS_EVIDENCE")
+    fi
+    "$harness" egress-mutations --check-compiles \
+        --sample "$compile_sample" \
+        --sample-seed "$compile_seed" \
+        ${compile_evidence[@]+"${compile_evidence[@]}"}
     # #358 moved launch options before the tool verb; the manual migration sweep
     # found the last old-order caller (profiling/) only by reading, so pin it.
     bash "$REPO_ROOT/script/test/launch-argv-order.sh"
