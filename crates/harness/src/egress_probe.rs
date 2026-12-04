@@ -1972,11 +1972,17 @@ mod tests {
         // The setup runs after the library is sourced and before the case, which is
         // exactly where a mutated fixture would print from.
         let setup = "printf 'PROBE_DEADLINE 1\\n' >&2";
+        // The trickle is the point, so the fixture's own clock must not end it: a
+        // loaded host would expire the shipped 5 s deadline mid-frame and grade a
+        // stall as `HTTP_FAIL wire`, which is the fault this test is about.
         let result = probe_within(
             &format!("http_get 127.0.0.1 {port} wire"),
             setup,
-            &[],
-            Duration::from_secs(10),
+            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+            // Generous only so a starved host cannot turn the trickle into the
+            // bound: the fixture's clock is out of the picture above, and the
+            // assertion below says the harness did not kill this case.
+            Duration::from_secs(30),
         )
         .expect("a completed case is a verdict, whatever the fixture printed");
         let _ = peer.finish();
