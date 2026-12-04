@@ -758,13 +758,18 @@ fn keychain_view(read: &AnthropicHostRead) -> Option<KeychainView> {
 /// because its credential is the *fresher of two locations* rather than this
 /// file (#492).
 fn inspect_host_cred(path: &Path) -> HostCred {
-    let bytes = match crate::host_credential::read_file(path) {
+    let bytes = match crate::host_credential::read_secret_file(path) {
         Ok(bytes) => bytes,
         Err(unusable) => return HostCred::from(&unusable),
     };
+    inspect_host_cred_bytes(bytes)
+}
+
+fn inspect_host_cred_bytes(bytes: crate::secret_bytes::SecretBytes) -> HostCred {
     // Doctor never claimed to understand these providers' shapes — only whether
-    // their file is readable JSON.
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    // their file is readable JSON. Ignoring the tree keeps token strings out of
+    // parser-owned storage.
+    match serde_json::from_slice::<serde::de::IgnoredAny>(&bytes) {
         Ok(_) => HostCred::Present {
             expires_at_ms: None,
         },
@@ -3936,6 +3941,53 @@ credentials:
         // No keychain item is reachable from a `cfg(test)` build, so the clause
         // that would prove the source is absent — and the row is byte-identical.
         assert!(!text.contains("macOS keychain"), "{text}");
+    }
+
+    #[test]
+    fn single_location_credential_bytes_wipe_after_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let body = br#"{"tokens":{"access_token":"DOCTOR-WIPE-CANARY"}}"#;
+        write_file(&path, body);
+
+        let mut bytes = crate::host_credential::read_secret_file(&path).unwrap();
+        assert_eq!(bytes.as_bytes(), body);
+        crate::secret_bytes::assert_wipes_on_drop(&bytes);
+        let wiped = bytes.watch_wipe();
+
+        assert_eq!(
+            inspect_host_cred_bytes(bytes),
+            HostCred::Present {
+                expires_at_ms: None
+            }
+        );
+        assert_eq!(wiped.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn single_location_malformed_json_diagnostics_are_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+
+        for bytes in [
+            b"not valid json {{{".as_slice(),
+            br#"{"token":"unterminated"#.as_slice(),
+            br#"{"token":1e}"#.as_slice(),
+            br#"{"token":true} trailing"#.as_slice(),
+        ] {
+            write_file(&path, bytes);
+            let old_diagnostic = serde_json::from_slice::<serde_json::Value>(bytes)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                inspect_host_cred(&path),
+                HostCred::Unreadable {
+                    why: format!("not valid JSON: {old_diagnostic}"),
+                },
+                "input: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 
     #[test]

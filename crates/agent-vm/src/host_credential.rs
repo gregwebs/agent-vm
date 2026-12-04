@@ -33,14 +33,13 @@
 //! selected field is adopted from the parsed `String` without a copy, so earlier
 //! parser allocations are residuals and nothing was initialised in advance for it.
 //! Other host credential reads in this crate (the launcher's, `src/secrets.rs`) are
-//! outside this boundary entirely. So is doctor's generic raw read and tree —
-//! `doctor::inspect_host_cred` over `host_credential::read_file`, a plain
-//! `Vec<u8>` and `Value`, which is not one of the shared Anthropic reads below.
+//! outside this boundary entirely.
 //!
 //! What this boundary owns, by name:
 //!
 //! * the bytes of each host credential **file** read for this ticket, including
-//!   growth accepted up to the cap and the refused `cap + 1` fill;
+//!   doctor's three single-file inspections, growth accepted up to the cap and
+//!   the refused `cap + 1` fill;
 //! * the hook's `gh` **file bytes**, trimmed margins included, and the installed
 //!   `oauth_refresh` `Bearer`;
 //! * the raw keychain **stdout** capture, its post-sentinel drain tail, the raw
@@ -70,10 +69,6 @@
 //!   `rateLimitTier`); the projection is a policy, not a redaction, so a
 //!   malformed or vendor-mutated metadata value may still hold a secret and
 //!   passthrough copies it again.
-//! * **Doctor's generic read.** `doctor::inspect_host_cred` reads the three
-//!   single-file providers through `host_credential::read_file` into an ordinary
-//!   `Vec<u8>` and parses a `Value` from it; neither is this boundary. Its
-//!   Anthropic row is different: that one goes through the shared reads above.
 //! * **The detached stdout worker.** Its named bytes stay live until the
 //!   worker's guard drops or its result is dropped after transfer. Existing
 //!   bounded waits neither join nor cancel a reader a writer outside the killed
@@ -98,10 +93,11 @@ use std::time::Duration;
 
 use crate::{
     credential_provider::CredentialProvider,
-    host_paths::{
-        MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_regular_file, read_bounded_secret_file,
-    },
+    host_paths::{MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_secret_file},
 };
+
+#[cfg(test)]
+use crate::host_paths::read_bounded_regular_file;
 
 #[cfg(test)]
 pub(crate) use fields::AdoptionTap;
@@ -344,8 +340,7 @@ fn file_candidate(path: Option<PathBuf>) -> Candidate {
             outcome: Err(Unusable::HostPathUnavailable),
         };
     };
-    let outcome = read_candidate_file(&path, read_secret_file)
-        .and_then(|bytes| parse_anthropic(bytes.as_bytes()));
+    let outcome = read_secret_file(&path).and_then(|bytes| parse_anthropic(bytes.as_bytes()));
     Candidate {
         location: Location::File(path),
         outcome,
@@ -404,19 +399,25 @@ fn freshness(expires_at_ms: Option<i64>) -> i64 {
 
 /// `symlink_metadata` first so "absent" stays distinct from "unreadable":
 /// `doctor` has always rendered those two differently.
+//
+// The plain reader remains only as the shared-policy comparison in this
+// module's tests; production credential readers must use [`read_secret_file`].
+#[cfg(test)]
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, Unusable> {
     read_candidate_file(path, |path| {
         read_bounded_regular_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES)
     })
 }
 
-/// The Anthropic file's bytes in a wiping owner (#809).
+/// A candidate file's bytes in a wiping owner (#809).
 ///
-/// Same cap, same descriptor checks and diagnostics; only the storage rule
-/// differs. The caller need not be Anthropic for that rule to make sense, so
-/// the hook's other host credential files use it too.
-pub(crate) fn read_secret_file(path: &Path) -> anyhow::Result<SecretBytes> {
-    read_bounded_secret_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES)
+/// Same cap, descriptor checks and absence/error policy as [`read_file`]; only
+/// the storage rule differs. The caller need not be Anthropic for that rule to
+/// make sense, so the hook's other host credential files use it too.
+pub(crate) fn read_secret_file(path: &Path) -> Result<SecretBytes, Unusable> {
+    read_candidate_file(path, |path| {
+        read_bounded_secret_file(path, MAX_HOST_CREDENTIAL_FILE_BYTES)
+    })
 }
 
 /// The shared absence/error policy of a candidate file read.
@@ -808,19 +809,26 @@ mod tests {
     /// The file location's three readable outcomes, and the unreadable one,
     /// against a real filesystem.
     #[test]
-    fn the_file_location_distinguishes_absent_from_unreadable() {
+    fn candidate_readers_distinguish_absent_from_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent");
-        assert_eq!(read_file(&missing).unwrap_err(), Unusable::Absent);
+        for result in [
+            read_file(&missing).map(|_| ()),
+            read_secret_file(&missing).map(|_| ()),
+        ] {
+            assert_eq!(result.unwrap_err(), Unusable::Absent);
+        }
         // A directory is present but not a regular file: `unreadable`, which is
-        // the distinction `doctor` renders.
-        assert!(matches!(
-            read_file(dir.path()).unwrap_err(),
-            Unusable::HostCredentialUnreadable { .. }
-        ));
+        // the distinction `doctor` renders. The text is the same too: doctor
+        // prints it after `UNUSABLE - `.
+        let plain = read_file(dir.path()).unwrap_err();
+        let secret = read_secret_file(dir.path()).unwrap_err();
+        assert!(matches!(plain, Unusable::HostCredentialUnreadable { .. }));
+        assert_eq!(secret.to_string(), plain.to_string());
         let present = dir.path().join("present");
         std::fs::write(&present, b"{}").unwrap();
         assert_eq!(read_file(&present).unwrap(), b"{}");
+        assert_eq!(read_secret_file(&present).unwrap().as_bytes(), b"{}");
     }
 
     /// T9/R10: off macOS the keychain is never consulted, whatever `PATH` says.
