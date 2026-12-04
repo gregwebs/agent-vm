@@ -1399,12 +1399,17 @@ impl Scratch {
 
     /// The path name handed to the editor must resolve, through the root this run
     /// admitted, to the directory this process created — at hand-off and again at
-    /// hand-back.
+    /// hand-back — and the route above it must still satisfy the rule that admitted
+    /// it.
     ///
     /// The descriptor is not enough on its own: a parent that is renamed or replaced
     /// leaves `statat(root_fd, name)` still finding the original directory while the
     /// absolute path the editor was given now resolves to another name, so the bytes
-    /// read through the descriptor would not be the bytes the editor wrote.
+    /// read through the descriptor would not be the bytes the editor wrote. And the
+    /// identities are not enough either: a peer can put a directory that resolves the
+    /// same route *and is writable by others* above the held copy, which every
+    /// identity check accepts. Admission refused that route, so the hand-off asks the
+    /// same predicate that answered then (#829).
     fn verify_name(&self) -> Result<()> {
         if let Some(why) = self.displacement() {
             return Err(anyhow!(
@@ -1412,7 +1417,24 @@ impl Scratch {
                 crate::one_line::quoted_path(&self.path)
             ));
         }
+        if let Some(refusal) = self.admission() {
+            return Err(anyhow!("{refusal}; the edited copy was not read"));
+        }
         Ok(())
+    }
+
+    /// Why the route above this run's scratch directory is no longer the route
+    /// [`ScratchRoot::admit`] accepted, or `None` when it still is.
+    ///
+    /// The same [`parent_refusal`] the admission asks, asked again: a walk that only
+    /// required each ancestor to be a directory would accept a route a peer
+    /// replaced with one that resolves the same names while being writable by
+    /// others, which is the property the admission rule exists to establish. The
+    /// scratch directory's own mode is not the question — it is `0700` by
+    /// construction and verified where it is created — so this judges the way to
+    /// it.
+    fn admission(&self) -> Option<String> {
+        parent_refusal(&self.path)
     }
 
     /// Why the path handed to the editor no longer names the directory this run
@@ -1654,6 +1676,17 @@ impl Drop for Scratch {
                 "config edit: the edited copy is still held, but {} {why}: that name is not \
                  verified to reach it, and the directory is not deleted",
                 crate::one_line::quoted_path(&self.path)
+            );
+            return;
+        }
+        // The same claim is withheld when the route above it stopped being one this
+        // run may hand an operator: the identities above still resolve, but a peer
+        // can now replace what the name reaches.
+        if let Some(refusal) = self.admission() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{refusal}; the edited copy is still held, but that name is not verified to \
+                 reach it any more, and the directory is not deleted"
             );
             return;
         }

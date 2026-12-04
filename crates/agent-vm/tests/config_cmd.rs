@@ -1690,6 +1690,92 @@ fn a_displaced_scratch_root_is_refused_before_the_editor() {
     assert_eq!(std::fs::read(h.project_config()).unwrap(), before);
 }
 
+/// #829: admission refuses a root under a directory anyone else can write, because
+/// such a peer can replace the root's name. The hand-off must re-establish the same
+/// property, not a weaker "every ancestor is a directory".
+///
+/// This route satisfies every **identity** check: the peer moves the whole tree
+/// under a fresh `0777` directory, so the inodes the run holds and the names it
+/// walks are all unchanged and only the admission property moved. Nothing short of
+/// asking the same predicate notices it.
+#[test]
+fn a_route_that_became_writable_by_others_is_refused_at_the_hand_off() {
+    let h = Harness::new();
+    h.write_project(SEED_LITERAL.as_bytes());
+    let before = std::fs::read(h.project_config()).unwrap();
+    // The directory above `$TMPDIR`: ours, and only we can write to it.
+    let guardian = h.fixtures.path().join("guardian");
+    std::fs::create_dir(&guardian).unwrap();
+    make_private(&guardian);
+    let root = guardian.join("scratch-root");
+    std::fs::create_dir(&root).unwrap();
+    make_private(&root);
+
+    let fixture = Fixture::new(&h, "writable-route").body(SEED_LITERAL.as_bytes());
+    let gate = ConfigGate::new(h.fixtures.path());
+    let mut cmd = h.base_command();
+    cmd.args(["config", "edit"])
+        .env("EDITOR", &fixture.program)
+        .env("AGENT_VM_FIXTURE_OUT", &fixture.out)
+        .env("AGENT_VM_EDIT_BODY", &fixture.body)
+        .env("TMPDIR", &root);
+    gate.attach(&mut cmd);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gate = gate;
+    let checkpoint = gate.wait_for("scratch-created", Duration::from_secs(30));
+
+    // The replacement: the same directories, reached through a new one that anyone
+    // can write. Every `(device, inode)` the held descriptors compare still agrees.
+    let moved = h.fixtures.path().join("guardian-moved");
+    std::fs::rename(&guardian, &moved).unwrap();
+    std::fs::create_dir(&guardian).unwrap();
+    make_writable(&guardian, 0o777);
+    std::fs::rename(moved.join("scratch-root"), &root).unwrap();
+    assert_eq!(
+        mode_of(&root),
+        0o700,
+        "the root and everything below it is untouched: only the way to it moved"
+    );
+
+    release(checkpoint);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is not admitted, because the directory above it,")
+            && stderr.contains("is writable by the group or by others (mode 0777)"),
+        "the admission rule is the one the hand-off re-establishes: {stderr}"
+    );
+    assert!(
+        stderr.contains(&guardian.canonicalize().unwrap().display().to_string()),
+        "the sentence names the parent that changed: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "set TMPDIR to a directory whose parents only root or you can write to, or unset \
+             it to use /tmp"
+        ),
+        "the remedy is unchanged: {stderr}"
+    );
+    assert!(
+        stderr.contains("the edited copy was not read"),
+        "the hand-off refused, so nothing was read back: {stderr}"
+    );
+    assert!(
+        !fixture.receipt("argv").exists(),
+        "no editor may be handed a name a peer can repoint: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(h.project_config()).unwrap(),
+        before,
+        "nothing was published"
+    );
+}
+
 /// The same displacement while the editor runs: the bytes it wrote are not read,
 /// and the kept directory is named as a place the run cannot verify rather than
 /// reported as reaching them.
