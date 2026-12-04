@@ -498,8 +498,7 @@ fn golden_archive(host: &str) -> Vec<u8> {
         "size": manifest.len(),
         "platform": {"os": "linux", "architecture": host},
     });
-    let index = serde_json::to_vec(&serde_json::json!({"manifests": [descriptor]}))
-        .expect("golden index serializes");
+    let index = canonical_json_bytes(&serde_json::json!({"manifests": [descriptor]}));
     let mut archive = tar::Builder::new(Vec::new());
     append_golden(&mut archive, "index.json", &index);
     append_golden(
@@ -516,12 +515,11 @@ fn golden_archive(host: &str) -> Vec<u8> {
 }
 
 fn golden_config(host: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": host}))
-        .expect("golden config serializes")
+    canonical_json_bytes(&serde_json::json!({"os": "linux", "architecture": host}))
 }
 
 fn golden_manifest(config: &[u8]) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
+    canonical_json_bytes(&serde_json::json!({
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "config": {
             "mediaType": "application/vnd.oci.image.config.v1+json",
@@ -530,7 +528,28 @@ fn golden_manifest(config: &[u8]) -> Vec<u8> {
         },
         "layers": [],
     }))
-    .expect("golden manifest serializes")
+}
+
+// Canonicalize archive JSON to keep its byte golden stable across feature unification (#813).
+fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(&canonical(value)).expect("canonical JSON serializes")
+}
+
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
+        Value::Object(values) => {
+            let mut fields = values.iter().collect::<Vec<_>>();
+            fields.sort_unstable_by_key(|(name, _)| *name);
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name.clone(), canonical(value)))
+                    .collect(),
+            )
+        }
+        value => value.clone(),
+    }
 }
 
 fn append_golden(archive: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]) {
