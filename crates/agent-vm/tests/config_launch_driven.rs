@@ -9985,6 +9985,15 @@ fn archive_publication_cannot_cross_validated_sdk_consumption() {
     );
     waiting.reply(GateReply::Continue);
     before_consume.reply(GateReply::Continue);
+    // The import is still contended until the launch releases, and once that
+    // contention passes the barrier's one-second notice threshold -- routine on a
+    // loaded host -- the import pauses on its once-only notice checkpoint. That is
+    // expected behaviour under contention, not a fault; leaving it unanswered
+    // expires the peer's bounded gate read and surfaces as a publication-lock
+    // failure, which is not what this row is about. The responder acknowledges the
+    // notice and *only* the notice, and `finish` below fails the row if the peer
+    // asked for anything this row does not assert.
+    let import_responder = import_gate.respond_to_optional();
 
     // Create consumes the cache and fails (fixture runtime), releasing.
     gate.expect(AcquisitionStage::CreateReturned)
@@ -9996,6 +10005,7 @@ fn archive_publication_cannot_cross_validated_sdk_consumption() {
         &import_out,
         "the import after the launch released the barrier",
     );
+    import_responder.finish();
     let log = h.msb_log();
     assert!(
         log.lines().any(|line| {
@@ -10072,11 +10082,15 @@ fn archive_publication_cannot_cross_validated_sdk_consumption() {
     // The real shared attempt contended while our independent exclusive fd holds.
     waiting.reply(GateReply::Continue);
     drop(held);
-    gate.expect(AcquisitionStage::BeforeLock)
+    // The three stages still have to arrive in this order. The exclusive holder
+    // was held across `NOTICE_AFTER`, so a slow host also interleaves the
+    // once-only contention notice: that one checkpoint is acknowledged, and any
+    // other intervening stage still fails the row.
+    gate.expect_past_optional(AcquisitionStage::BeforeLock)
         .reply(GateReply::Continue);
-    gate.expect(AcquisitionStage::Snapshot)
+    gate.expect_past_optional(AcquisitionStage::Snapshot)
         .reply(GateReply::Continue);
-    gate.expect(AcquisitionStage::NativeOk)
+    gate.expect_past_optional(AcquisitionStage::NativeOk)
         .reply(GateReply::Continue);
     let blocked_out = blocked.wait();
     status_ok(

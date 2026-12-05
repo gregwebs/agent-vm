@@ -48,17 +48,53 @@
 //! [`Run::ReadAt`] control, and 10-50 s for a [`Run::AgentBin`] target, which
 //! relinks the whole `agent-vm` binary after `cargo clean -p agent-vm` -- that
 //! relink is #327's price and it is why the full ledger is a ~52 minute run while
-//! CI runs only `--check-anchors`. Every subprocess wait is bounded
+//! CI never runs the matrix. Every subprocess wait is bounded
 //! ([`CONTROL_BOUND`] per row, [`WARMUP_BOUND`] per warm-up), so a hung control
 //! fails a gate instead of hanging it.
 //!
-//! `--check-anchors` is what CI runs. It resolves *find text only*: it proves
-//! each pre-mutation anchor is present the expected number of times and never
-//! that a replacement compiles. A row whose injection names an API that has
-//! since been renamed therefore passes CI and controls nothing, reporting "the
-//! mutant was never compiled" only when someone runs it (#581). The guard is
-//! operational: after renaming or moving an API an injection calls, run that row
-//! with `--only <row> --evidence <fresh dir>` and require a `PASS` line.
+//! # Proving a replacement still compiles (#826)
+//!
+//! `--check-anchors` resolves *find text only*: it proves each pre-mutation anchor
+//! is present the expected number of times and never that a replacement compiles.
+//! A row whose injection names an API that has since been renamed therefore passes
+//! CI and controls nothing, reporting "the mutant was never compiled" only when
+//! someone runs it (#581, #826). `--check-compiles` closes that gap without the
+//! matrix's cost: it applies each selected row's replacement to the same
+//! disposable copy and builds the crate the mutation is in -- `cargo test
+//! --no-run` of the `agent-vm` bin or test target the row runs, `cargo build` of
+//! the harness for a harness source, `cargo build` of the `agent-vm` bin for a
+//! proof row, `bash -n` for a shell fixture.
+//!
+//! What it does **not** buy, said here so the total cannot be read as more:
+//!
+//! * `Run::Proof`'s 54 rows are checked `rust-only`. Plain Rust erases `verus!`
+//!   proof and spec code, so a verifier-side error survives this check; that is
+//!   the Verus gate's job, and the summary counts those rows separately.
+//! * A successful build says nothing about whether a row's test filter still
+//!   matches, whether the mutant still fails the intended assertion, or whether it
+//!   still changes the behaviour its name claims. Only the matrix answers that.
+//! * `bash -n` is a syntax parse of a shell fixture, not a compile.
+//!
+//! Why build the linked target rather than `cargo check`: `cargo check --test
+//! <target>` and `--tests` *do* select test code, so the blanket claim that a
+//! metadata check cannot see `#[cfg(test)]` is false. The reasons to link are
+//! narrower, and they cost: the artifact contract is then the matrix's own
+//! (`cargo test --no-run` is what a row builds), and a link error is caught.
+//! Measured after `cargo clean -p agent-vm` on an 8-core host under load,
+//! `check --test pty_driver` took 33 s and `test --no-run --test pty_driver` took
+//! 118 s -- so this is ~3.5x the price of a metadata check, and a hosted-CI
+//! benchmark could justify switching. The verdict requires cargo to report *that*
+//! artifact as compiled, so a stale fingerprint cannot answer for it either.
+//!
+//! Cost is the matrix's build without the run: warm-ups for the selected rows'
+//! crates compile once per run, then one `cargo clean -p` plus the crate rebuild
+//! per row. Six rows measured 275 s warm and 825 s with an empty mutation target
+//! directory on a loaded 8-core host. 430 rows is not a per-contracts-run price, so the mode is selectable
+//! three ways: `--only NAME`, `--sample N --sample-seed SEED` (a seeded ranking,
+//! not a bounded rotation: a row is likely to come up within `rows/N` changed
+//! seeds, and nothing guarantees it), and `--shard I/N` to fan the ledger over
+//! jobs. CI runs a sample in the contracts gate and the whole ledger on a
+//! schedule (`.github/workflows/mutation-ledger.yml`).
 
 use std::{
     collections::BTreeMap,
@@ -6797,26 +6833,40 @@ fn ledger() -> Vec<Row> {
 
 pub fn run(args: EgressMutationsArgs) -> Result<crate::Outcome, String> {
     let rows = ledger();
+    if args.check_anchors && args.check_compiles {
+        // Both modes report and exit 0 on success, so silently preferring one
+        // would make the other look like it ran and passed (#826).
+        return Err(
+            "usage: --check-anchors and --check-compiles are separate runs; do not combine them"
+                .to_owned(),
+        );
+    }
     if args.check_anchors {
-        return check_anchors(&rows).map(crate::Outcome::Report);
+        return check_anchors(&repo_root(), &rows).map(crate::Outcome::Report);
+    }
+    if args.check_compiles {
+        let selected = select(&rows, &args)?;
+        return check_compiles(&selected, args.evidence.as_deref()).map(crate::Outcome::Exit);
     }
     let Some(evidence) = args.evidence else {
-        return Err("usage: --evidence is required unless --check-anchors is used".to_owned());
+        return Err(
+            "usage: --evidence is required unless --check-anchors or --check-compiles is used"
+                .to_owned(),
+        );
     };
-    let selected: Vec<Row> = rows
-        .into_iter()
-        .filter(|row| {
-            args.only
-                .as_ref()
-                .is_none_or(|only| row.name.contains(only.as_str()))
-        })
-        .collect();
-    if selected.is_empty() {
+    let mut rows = rows;
+    rows.retain(|row| {
+        args.only
+            .as_ref()
+            .is_none_or(|only| row.name.contains(only.as_str()))
+    });
+    if rows.is_empty() {
         return Err(format!(
             "usage: --only {:?} matched no mutation",
             args.only.unwrap_or_default()
         ));
     }
+    let selected = rows;
     // Fail closed before spending the matrix: the `-proof` rows need the pinned
     // Verus release, and a missing toolchain would otherwise land as a bare FAIL
     // that is indistinguishable from a surviving mutant.
@@ -6830,11 +6880,88 @@ pub fn run(args: EgressMutationsArgs) -> Result<crate::Outcome, String> {
     matrix(&selected, &absolute(&evidence)?).map(crate::Outcome::Exit)
 }
 
+/// The rows one run covers: `--only`, then `--shard`, then a rotating `--sample`.
+///
+/// Every step is deterministic from its arguments alone, so a CI run and a local
+/// rerun of the same commit select the same rows.
+fn select(rows: &[Row], args: &EgressMutationsArgs) -> Result<Vec<Row>, String> {
+    let mut selected: Vec<Row> = rows
+        .iter()
+        .filter(|row| {
+            args.only
+                .as_ref()
+                .is_none_or(|only| row.name.contains(only.as_str()))
+        })
+        .copied()
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "usage: --only {:?} matched no mutation",
+            args.only.clone().unwrap_or_default()
+        ));
+    }
+    if let Some(shard) = &args.shard {
+        let (index, count) = parse_shard(shard)?;
+        selected = selected
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| position % count == index)
+            .map(|(_, row)| row)
+            .collect();
+    }
+    if let Some(sample) = args.sample {
+        let Some(seed) = args.sample_seed.as_deref() else {
+            return Err(
+                "usage: --sample needs --sample-seed (CI passes the commit sha)".to_owned(),
+            );
+        };
+        if sample == 0 {
+            return Err("usage: --sample 0 would check nothing".to_owned());
+        }
+        // A seeded ranking, not a prefix and not a bounded rotation: a different
+        // seed almost always picks a different subset, so the ledger's first N are
+        // not the only rows ever checked -- but nothing here guarantees a row a
+        // turn, and the docs say so. Reproduce one with `--only`.
+        selected.sort_by(|left, right| {
+            rotation_key(seed, left.name)
+                .cmp(&rotation_key(seed, right.name))
+                .then(left.name.cmp(right.name))
+        });
+        selected.truncate(sample);
+    }
+    Ok(selected)
+}
+
+/// `I/N`, as `--shard` spells it.
+fn parse_shard(shard: &str) -> Result<(usize, usize), String> {
+    let invalid = || format!("usage: --shard {shard:?} is not I/N (I < N, N > 0)");
+    let (index, count) = shard.split_once('/').ok_or_else(invalid)?;
+    let (index, count) = (
+        index.parse::<usize>().map_err(|_| invalid())?,
+        count.parse::<usize>().map_err(|_| invalid())?,
+    );
+    if count == 0 || index >= count {
+        return Err(invalid());
+    }
+    Ok((index, count))
+}
+
+/// The rotation position of one row: FNV-1a over `seed:name`. Any stable hash
+/// would do; this one needs no dependency.
+fn rotation_key(seed: &str, name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.bytes().chain(b":".iter().copied()).chain(name.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Prove every pre-mutation anchor is still there, and report the count CI
-/// prints. A replacement is never compiled here: the contracts job builds
-/// nothing, so this cannot say "every mutant builds".
-fn check_anchors(rows: &[Row]) -> Result<String, String> {
-    let root = repo_root();
+/// prints. A replacement is never compiled here -- that is `--check-compiles`,
+/// and the two are separate modes because this one has to stay cheap enough to
+/// run on every commit.
+fn check_anchors(root: &Path, rows: &[Row]) -> Result<String, String> {
     let mut sources: BTreeMap<&str, String> = BTreeMap::new();
     for row in rows {
         let text = match sources.get(row.path) {
@@ -6853,9 +6980,21 @@ fn check_anchors(rows: &[Row]) -> Result<String, String> {
                 row.name, row.anchors
             ));
         }
+        if row.old == row.new {
+            // A replacement identical to its find text is a no-op mutant: every
+            // other check reads it as healthy and only a full matrix run would
+            // report it as a surviving mutant (#826). Decidable in plain text, so
+            // no formatter is needed -- and a formatter would be guessing the
+            // module context of a snippet, which is a guess dressed as a check.
+            return Err(format!(
+                "FAIL: mutation replacement equals its find text: {}",
+                row.name
+            ));
+        }
     }
     Ok(format!(
-        "PASS: {} mutation anchors (find text only; a real run compiles each replacement)",
+        "PASS: {} mutation anchors (find text only; --check-compiles proves a replacement still \
+         builds)",
         rows.len()
     ))
 }
@@ -6865,12 +7004,29 @@ pub struct EgressMutationsArgs {
     /// Verify every anchor still names text that exists, then report the count.
     #[arg(long)]
     check_anchors: bool,
-    /// Directory for the per-row logs and `results.json`; it must be fresh.
+    /// Apply each selected row's replacement to a throwaway copy and require the
+    /// target the row runs to build. Proves a row that has stopped compiling
+    /// fails here instead of staying "healthy" until someone runs it (#826).
+    #[arg(long)]
+    check_compiles: bool,
+    /// Directory for the per-row logs and `results.json`; it must be fresh. For
+    /// `--check-compiles` it is optional and defaults under the mutation target.
     #[arg(long, value_name = "DIR")]
     evidence: Option<PathBuf>,
     /// Run only the rows whose name contains this string.
     #[arg(long, value_name = "NAME")]
     only: Option<String>,
+    /// `--check-compiles` on only N of the selected rows, chosen by
+    /// `--sample-seed`. Rotates the per-commit gate over the ledger.
+    #[arg(long, value_name = "N")]
+    sample: Option<usize>,
+    /// The rotation seed for `--sample`; CI passes the commit sha.
+    #[arg(long, value_name = "SEED")]
+    sample_seed: Option<String>,
+    /// `--check-compiles` on the rows whose position is `I mod N`, so the whole
+    /// ledger can be fanned over jobs.
+    #[arg(long, value_name = "I/N")]
+    shard: Option<String>,
 }
 
 /// The repository this binary was built in: the checkout whose sources the
@@ -7418,12 +7574,18 @@ fn control_argv(row: &Row) -> Vec<String> {
 /// [`Run::Crate`] row builds, and the harness package is the only one it mutates.
 fn build_argv(row: &Row) -> Vec<String> {
     debug_assert!(matches!(row.run, Run::Crate(_)));
+    build_argv_for(HARNESS_PACKAGE)
+}
+
+/// [`build_argv`] for a named package: the harness's own build, or the same
+/// command a `--check-compiles` row needs for a harness source it mutates.
+fn build_argv_for(package: &str) -> Vec<String> {
     vec![
         "cargo".to_owned(),
         "build".to_owned(),
         "--locked".to_owned(),
         "-p".to_owned(),
-        package_name(HARNESS_PACKAGE).to_owned(),
+        package_name(package).to_owned(),
         "--bins".to_owned(),
         "--message-format=json-render-diagnostics".to_owned(),
     ]
@@ -7660,9 +7822,684 @@ impl Drop for Lock {
     }
 }
 
+// --- Proving a replacement still compiles (#826) ----------------------------
+
+/// Build each selected row's replacement in the disposable copy, and fail the
+/// run when one of them no longer compiles.
+fn check_compiles(rows: &[Row], evidence: Option<&Path>) -> Result<i32, String> {
+    if rows.is_empty() {
+        return Err("usage: no mutation was selected".to_owned());
+    }
+    let root = repo_root();
+    // Canonicalize once: `manifest_path` comparisons are path comparisons, and
+    // `CARGO_MANIFEST_DIR/../..` is spelled with a `..`.
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let logs = match evidence {
+        Some(directory) => {
+            if let Ok(mut entries) = fs::read_dir(directory)
+                && entries.next().is_some()
+            {
+                return Err(format!(
+                    "usage: --evidence {} is not empty; use a fresh directory so runs cannot be \
+                     mixed",
+                    directory.display()
+                ));
+            }
+            fs::create_dir_all(directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+            directory.to_path_buf()
+        }
+        None => compile_logs(&root)?,
+    };
+    let started = Instant::now();
+    let copy = Disposable::create(&root)?;
+    let _lock = Lock::acquire(&root)?;
+    let harness_target = root.join(HARNESS_TARGET);
+    for (label, argv) in check_warmups(rows) {
+        let log = logs.join(format!("warmup-{label}.log"));
+        let warm_started = Instant::now();
+        let mut command = Process::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .current_dir(&copy.path)
+            .env("CARGO_TARGET_DIR", &harness_target);
+        let captured = bounded(&mut command, &log, WARMUP_BOUND)?;
+        println!(
+            "{}",
+            json!({
+                "warmup": label,
+                "command": argv,
+                "exit": captured.status,
+                "seconds": seconds(warm_started),
+            })
+        );
+        if captured.status != 0 || captured.timed_out {
+            return Err(format!(
+                "egress mutations: the disposable copy's {label} warm-up failed; see {}",
+                log.display()
+            ));
+        }
+    }
+    let mut results: Vec<Value> = Vec::new();
+    for row in rows {
+        results.push(check_row(row, &copy.path, &root, &logs));
+        write_results(&logs, &results)?;
+    }
+    let passed: Vec<&Value> = results
+        .iter()
+        .filter(|result| result["status"] == json!("PASS"))
+        .collect();
+    let count = |coverage: &str| {
+        passed
+            .iter()
+            .filter(|result| result["coverage"] == json!(coverage))
+            .count()
+    };
+    let failed = results.len() - passed.len();
+    println!(
+        "total: {} rows in {}s: {} compiled, {} compiled rust-only (proof code is erased), {} \
+         shell-parsed, {failed} failed",
+        results.len(),
+        seconds(started),
+        count("compiled"),
+        count("rust-only"),
+        count("shell-parsed"),
+    );
+    if failed > 0 {
+        println!("logs: {}", logs.display());
+    }
+    Ok(if failed == 0 { 0 } else { 1 })
+}
+
+/// Where a `--check-compiles` run writes its per-row logs when the caller names
+/// no evidence directory. Inside the mutation target, like every other artifact
+/// this ledger produces.
+fn compile_logs(root: &Path) -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let path = root.join(format!(
+        "target/egress-mutations/compile-logs/{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
+}
+
+/// The builds one `--check-compiles` run needs before its rows: the crates and
+/// targets those rows' checks build. A cold dependency graph is a build cost, not
+/// a row's verdict, so it compiles once here, outside every per-row bound.
+fn check_warmups(rows: &[Row]) -> Vec<(String, Vec<String>)> {
+    let mut targets: BTreeMap<&'static str, ()> = BTreeMap::new();
+    let mut bin_test = false;
+    let mut bin_build = false;
+    let mut harness = false;
+    for row in rows {
+        match compile_check(row) {
+            Ok(Check::AgentTarget { target, .. }) => {
+                if target == "agent-vm" {
+                    bin_test = true;
+                } else {
+                    targets.insert(target, ());
+                }
+            }
+            Ok(Check::AgentRustOnly) => bin_build = true,
+            Ok(Check::HarnessCrate) => harness = true,
+            Ok(Check::Shell) | Err(_) => {}
+        }
+    }
+    let mut warmups = Vec::new();
+    if bin_test || !targets.is_empty() {
+        let mut argv: Vec<String> = ["cargo", "test", "--locked", "-p", "agent-vm", "--no-run"]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        if bin_test {
+            argv.extend(["--bin".to_owned(), "agent-vm".to_owned()]);
+        }
+        for target in targets.keys() {
+            argv.extend(["--test".to_owned(), (*target).to_owned()]);
+        }
+        warmups.push(("agent-vm".to_owned(), argv));
+    }
+    if bin_build {
+        warmups.push((
+            "agent-vm-bin".to_owned(),
+            [
+                "cargo", "build", "--locked", "-p", "agent-vm", "--bin", "agent-vm",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+        ));
+    }
+    if harness {
+        warmups.push(("harness".to_owned(), build_argv_for(HARNESS_PACKAGE)));
+    }
+    warmups
+}
+
+/// What "still compiles" means for one row, and the contract that makes the
+/// answer trustworthy: which package to clean, which target directory to build
+/// in, and which artifact cargo must report.
+///
+/// This is deliberately *not* `Row::run.package()`: that describes the matrix's
+/// control, and a proof row's control is Verus in `target/verus` while its Rust
+/// precheck is a plain build in the mutation target.
+#[derive(Debug)]
+enum Check {
+    /// The `agent-vm` bin or test target the row runs: production code and every
+    /// `#[cfg(test)]` module in one build.
+    AgentTarget {
+        argv: Vec<String>,
+        target: &'static str,
+    },
+    /// A proof row's Rust half: `cargo build` of the bin. `verus!` proof and spec
+    /// code is erased here, so a verifier-side error survives this check -- that
+    /// is `Run::Proof`'s own gate, not this one.
+    AgentRustOnly,
+    /// A harness source: a `Run::Crate` row's crate, or a `Run::ReadAt` row whose
+    /// mutated file is harness Rust that the prebuilt control reads as text. It is
+    /// still Rust the crate has to compile.
+    HarnessCrate,
+    /// A shell fixture: `bash -n`, which is the same question for a language
+    /// without a compiler.
+    Shell,
+}
+
+/// The compile check for one row, or why this row has none: a path with no
+/// contract must fail the row rather than pass it unchecked (#826).
+fn compile_check(row: &Row) -> Result<Check, String> {
+    let cargo_test = |selector: [&str; 2]| -> Vec<String> {
+        [
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "agent-vm",
+            selector[0],
+            selector[1],
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect()
+    };
+    Ok(match row.run {
+        Run::AgentBin(_) => Check::AgentTarget {
+            argv: cargo_test(["--bin", "agent-vm"]),
+            target: "agent-vm",
+        },
+        Run::AgentTest(target, _) => Check::AgentTarget {
+            argv: cargo_test(["--test", target]),
+            target,
+        },
+        Run::Proof => Check::AgentRustOnly,
+        Run::Crate(_) => Check::HarnessCrate,
+        Run::ReadAt(_) if row.path.ends_with(".sh") => Check::Shell,
+        // The prebuilt controls read these files at run time, so the row's own
+        // control grades the *text* -- but the crate still has to compile it.
+        Run::ReadAt(_) if row.path.starts_with("crates/harness/") => Check::HarnessCrate,
+        Run::ReadAt(_) if row.path.starts_with("crates/agent-vm/") => Check::AgentTarget {
+            argv: cargo_test(["--bin", "agent-vm"]),
+            target: "agent-vm",
+        },
+        Run::ReadAt(_) => {
+            return Err(format!(
+                "no compile contract for {}: teach `--check-compiles` what this row mutates",
+                row.path
+            ));
+        }
+    })
+}
+
+impl Check {
+    /// The package `cargo clean -p` removes, or `None` where nothing is built.
+    fn package(&self) -> Option<&'static str> {
+        match self {
+            Self::AgentTarget { .. } | Self::AgentRustOnly => Some(AGENT_PACKAGE),
+            Self::HarnessCrate => Some(HARNESS_PACKAGE),
+            Self::Shell => None,
+        }
+    }
+
+    /// The cargo target whose compilation carries the mutation, or `None` for a
+    /// package-wide artifact.
+    fn artifact_target(&self) -> Option<&'static str> {
+        match self {
+            Self::AgentTarget { target, .. } => Some(target),
+            Self::AgentRustOnly => Some("agent-vm"),
+            Self::HarnessCrate | Self::Shell => None,
+        }
+    }
+
+    fn argv(&self, row: &Row) -> Vec<String> {
+        match self {
+            Self::AgentTarget { argv, .. } => argv.clone(),
+            Self::AgentRustOnly => [
+                "cargo",
+                "build",
+                "--locked",
+                "-p",
+                "agent-vm",
+                "--bin",
+                "agent-vm",
+                "--message-format=json-render-diagnostics",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+            // `Run::Crate`'s build, which is also the crate a `ReadAt` row's Rust
+            // lives in.
+            Self::HarnessCrate => build_argv_for(HARNESS_PACKAGE),
+            Self::Shell => vec!["bash".to_owned(), "-n".to_owned(), row.path.to_owned()],
+        }
+    }
+
+    /// The coverage this row's check buys, in the run's own vocabulary.
+    fn coverage(&self) -> &'static str {
+        match self {
+            Self::AgentTarget { .. } | Self::HarnessCrate => "compiled",
+            // Named so the summary cannot be read as "the ledger verifies".
+            Self::AgentRustOnly => "rust-only",
+            Self::Shell => "shell-parsed",
+        }
+    }
+
+    fn describe(&self, row: &Row) -> String {
+        let argv = self.argv(row);
+        match self {
+            Self::AgentRustOnly => format!(
+                "{} (rust-only: proof and spec code is erased here)",
+                argv.join(" ")
+            ),
+            _ => argv.join(" "),
+        }
+    }
+}
+
+/// Apply one replacement, build it, and judge the build. The copy is restored
+/// whatever happened, because every later row reads the same tree.
+///
+/// The status starts at `FAIL` and is only ever *earned*: a row that could not be
+/// read, anchored, written or restored is a failure with its own message, never a
+/// silent skip.
+fn check_row(row: &Row, copy: &Path, root: &Path, logs: &Path) -> Value {
+    let file = copy.join(row.path);
+    let log = logs.join(format!("{}.log", row.name));
+    let started = Instant::now();
+    let mut result = json!({
+        "mutation": row.name,
+        "check": Value::Null,
+        "status": "FAIL",
+        "exit": Value::Null,
+        "seconds": 0.0,
+        "evidence": log.to_string_lossy(),
+    });
+    let check = match compile_check(row) {
+        Ok(check) => check,
+        Err(reason) => {
+            result["reason"] = json!(reason);
+            println!("{result}");
+            return result;
+        }
+    };
+    result["check"] = json!(check.describe(row));
+    result["coverage"] = json!(check.coverage());
+    let original = match fs::read_to_string(&file) {
+        Ok(original) => original,
+        Err(error) => {
+            result["reason"] = json!(format!("{}: {error}", file.display()));
+            println!("{result}");
+            return result;
+        }
+    };
+    if original.matches(row.old).count() != row.anchors {
+        result["reason"] = json!(format!("stale or ambiguous mutation anchor: {}", row.name));
+        println!("{result}");
+        return result;
+    }
+    let written = fs::write(&file, original.replace(row.old, row.new));
+    let verdict = written
+        .map_err(|error| format!("{}: {error}", file.display()))
+        .and_then(|()| build_mutation(row, &check, copy, root, &log));
+    // Restoring the copy is not optional: every later row reads the same tree.
+    let restored = fs::write(&file, &original);
+    match (verdict, restored) {
+        (Ok((exit, reason)), Ok(())) => {
+            result["status"] = json!(if reason.is_none() { "PASS" } else { "FAIL" });
+            result["exit"] = exit;
+            if let Some(reason) = reason {
+                result["reason"] = json!(reason);
+            }
+        }
+        (Ok(_), Err(error)) => {
+            result["reason"] = json!(format!(
+                "restoring {} after the row: {error}",
+                file.display()
+            ));
+        }
+        (Err(failure), _) => result["reason"] = json!(failure),
+    }
+    result["seconds"] = json!(seconds(started));
+    println!("{result}");
+    result
+}
+
+/// The build itself: `cargo clean -p`, the target the check names, and the rules
+/// that keep a stale artifact from answering "compiles" for a source it never
+/// saw. Every compiling check builds in the one mutation target, so the warm-up
+/// and the rows agree about where the artifacts are.
+fn build_mutation(
+    row: &Row,
+    check: &Check,
+    copy: &Path,
+    root: &Path,
+    log: &Path,
+) -> Result<(Value, Option<String>), String> {
+    let argv = check.argv(row);
+    let target = root.join(HARNESS_TARGET);
+    let mut header = json!({
+        "cwd": copy.to_string_lossy(),
+        "command": argv,
+        "CARGO_TARGET_DIR": target.to_string_lossy(),
+        "coverage": check.coverage(),
+    });
+    header["mutation"] = json!(row.name);
+    fs::write(log, format!("{header}\n")).map_err(|error| format!("{}: {error}", log.display()))?;
+    let mut build = Process::new(&argv[0]);
+    build
+        .args(&argv[1..])
+        .current_dir(copy)
+        .env("CARGO_TARGET_DIR", &target);
+    let Some(package) = check.package() else {
+        // `bash -n`: parse the mutated shell and report its status. Nothing is
+        // cleaned or fingerprinted because nothing is compiled.
+        let parsed = bounded(&mut build, log, CONTROL_BOUND)?;
+        let exit = json!(parsed.status);
+        let reason = (parsed.status != 0 || parsed.timed_out)
+            .then(|| format!("the replacement is not valid shell: {}", row.name));
+        return Ok((exit, reason));
+    };
+    let name = package_name(package);
+    let mut clean = Process::new("cargo");
+    clean
+        .args(["clean", "-p", name])
+        .current_dir(copy)
+        .env("CARGO_TARGET_DIR", &target);
+    let cleaned = bounded(&mut clean, log, CONTROL_BOUND)?;
+    append_log(
+        log,
+        &format!("# cargo clean -p {name}: exit {}\n", cleaned.status),
+    )?;
+    if cleaned.status != 0 {
+        return Err("cargo clean -p failed; the replacement might not be rebuilt".to_owned());
+    }
+    let built = bounded(&mut build, log, CONTROL_BOUND)?;
+    append_log(
+        log,
+        &format!("# {}: exit {}\n", argv.join(" "), built.status),
+    )?;
+    let exit = json!(built.status);
+    let text = fs::read_to_string(log).unwrap_or_default();
+    if built.timed_out {
+        return Ok((
+            exit,
+            Some("the build did not finish inside its bound".to_owned()),
+        ));
+    }
+    if let Some(failure) = compile_failure(&text) {
+        return Ok((
+            exit,
+            Some(format!("the replacement does not compile: {failure}")),
+        ));
+    }
+    if built.status != 0 {
+        return Ok((
+            exit,
+            Some("the build failed without a recognizable compile error".to_owned()),
+        ));
+    }
+    let target_name = check.artifact_target();
+    let artifacts = package_artifacts(&text, &copy.join(package), target_name);
+    let name = target_name.unwrap_or_else(|| package_name(package));
+    if artifacts.iter().any(fresh) {
+        return Ok((
+            exit,
+            Some(format!(
+                "cargo reused a fresh {name} artifact; the replacement was never compiled"
+            )),
+        ));
+    }
+    if !artifacts.iter().any(|message| !fresh(message)) {
+        return Ok((
+            exit,
+            Some(format!(
+                "cargo reported no {name} compilation; the replacement was never compiled"
+            )),
+        ));
+    }
+    Ok((exit, None))
+}
+
 /// The exit status a failed command asks for, when it asks for one of its own:
 /// an inconclusive refusal (another run, a missing toolchain) is not the same
 /// answer as a surviving mutant.
 pub fn failure_status(error: &str) -> Option<i32> {
     error.starts_with("egress mutations: ").then_some(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(
+        only: Option<&str>,
+        sample: Option<usize>,
+        seed: Option<&str>,
+        shard: Option<&str>,
+    ) -> EgressMutationsArgs {
+        EgressMutationsArgs {
+            check_anchors: false,
+            check_compiles: true,
+            evidence: None,
+            only: only.map(str::to_owned),
+            sample,
+            sample_seed: seed.map(str::to_owned),
+            shard: shard.map(str::to_owned),
+        }
+    }
+
+    /// Eight rows, so a shard or sample can be a strict subset.
+    fn synthetic() -> Vec<Row> {
+        (0..8)
+            .map(|index| Row {
+                name: Box::leak(format!("row-{index}").into_boxed_str()),
+                path: "crates/agent-vm/src/main.rs",
+                old: "a",
+                new: "b",
+                run: Run::ReadAt(&[]),
+                markers: &[],
+                anchors: 1,
+            })
+            .collect()
+    }
+
+    fn names(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|row| row.name.to_owned()).collect()
+    }
+
+    #[test]
+    fn every_shard_is_a_disjoint_partition_of_the_selection() {
+        let rows = synthetic();
+        let mut seen: Vec<String> = Vec::new();
+        for index in 0..4 {
+            let shard = format!("{index}/4");
+            let part = select(&rows, &args(None, None, None, Some(&shard))).expect("a valid shard");
+            assert_eq!(part.len(), 2, "shard {shard} was not a quarter");
+            for name in names(&part) {
+                assert!(!seen.contains(&name), "{name} ran in two shards");
+                seen.push(name);
+            }
+        }
+        assert_eq!(seen.len(), rows.len(), "a shard dropped a row");
+    }
+
+    #[test]
+    fn a_sample_is_stable_for_its_seed_and_moves_with_it() {
+        let rows = synthetic();
+        let first = select(&rows, &args(None, Some(3), Some("commit-a"), None)).expect("seeded");
+        let again = select(&rows, &args(None, Some(3), Some("commit-a"), None)).expect("seeded");
+        assert_eq!(
+            names(&first),
+            names(&again),
+            "the same seed must pick the same rows"
+        );
+        assert_eq!(first.len(), 3);
+        // A different commit moves the window: over several seeds the sample must
+        // not stay pinned to the ledger's first three rows.
+        let mut observed: Vec<String> = Vec::new();
+        for seed in ["commit-b", "commit-c", "commit-d", "commit-e", "commit-f"] {
+            let sample = select(&rows, &args(None, Some(3), Some(seed), None)).expect("seeded");
+            for name in names(&sample) {
+                if !observed.contains(&name) {
+                    observed.push(name);
+                }
+            }
+        }
+        assert_eq!(
+            observed.len(),
+            rows.len(),
+            "rotation never reached every row"
+        );
+    }
+
+    fn row(name: &'static str, path: &'static str, old: &'static str, new: &'static str) -> Row {
+        Row {
+            name,
+            path,
+            old,
+            new,
+            run: Run::ReadAt(&[]),
+            markers: &[],
+            anchors: 1,
+        }
+    }
+
+    /// A scratch tree under `target/`, so a control that reads files never
+    /// touches the checkout.
+    fn fixture(label: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("egress-anchors-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create the fixture");
+        path
+    }
+
+    /// The negative control for the literal no-op rule: a replacement equal to
+    /// its find text is a mutation nothing would notice, and a real replacement
+    /// over the same anchor still passes.
+    #[test]
+    fn a_no_op_replacement_is_refused_and_a_real_one_accepted() {
+        let root = fixture("no-op");
+        fs::write(root.join("src.rs"), "let guard = 1;\n").expect("write the fixture");
+        let real = row("real", "src.rs", "let guard = 1;", "let guard = 2;");
+        check_anchors(&root, std::slice::from_ref(&real)).expect("a real replacement passes");
+        let no_op = row("no-op", "src.rs", "let guard = 1;", "let guard = 1;");
+        let error = check_anchors(&root, &[no_op]).expect_err("a no-op replacement");
+        assert!(
+            error.contains("replacement equals its find text"),
+            "{error}"
+        );
+        let stale = row("stale", "src.rs", "let guard = 9;", "let guard = 2;");
+        let error = check_anchors(&root, &[stale]).expect_err("an absent anchor");
+        assert!(error.contains("stale or ambiguous"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The negative control for the compile verdict: the two shapes cargo reports
+    /// a failed build in, and the two it must not read as one.
+    #[test]
+    fn a_failed_build_is_recognized_and_a_failed_control_is_not() {
+        assert_eq!(
+            compile_failure("error[E0308]: mismatched types\n...").as_deref(),
+            Some("error[E0308]")
+        );
+        assert_eq!(
+            compile_failure("error: could not compile `agent-vm` (bin \"agent-vm\")").as_deref(),
+            Some("cargo could not compile the mutated target")
+        );
+        // A failed *proof* also makes cargo exit non-zero; it compiled.
+        assert!(
+            compile_failure(
+                "error: could not compile `agent-vm`\nverification results:: 3 verified, 1 errors"
+            )
+            .is_none()
+        );
+        assert!(compile_failure("test result: FAILED. 3 passed; 1 failed").is_none());
+    }
+
+    /// Every class of row has a compile contract, and the six rows whose mutated
+    /// file is harness Rust get the harness build rather than a shell parse.
+    #[test]
+    fn every_row_shape_has_a_compile_contract() {
+        let shell = row("shell", "script/test/fixtures/egress-probe.sh", "a", "b");
+        assert!(matches!(compile_check(&shell), Ok(Check::Shell)));
+        let data = row("data", "crates/harness/src/egress_run.rs", "a", "b");
+        assert!(matches!(compile_check(&data), Ok(Check::HarnessCrate)));
+        let agent = row("agent", "crates/agent-vm/src/config.rs", "a", "b");
+        assert!(matches!(
+            compile_check(&agent),
+            Ok(Check::AgentTarget {
+                target: "agent-vm",
+                ..
+            })
+        ));
+        let unmapped = row("unmapped", "docs/adr/0001-x.md", "a", "b");
+        let error = compile_check(&unmapped).expect_err("an unmapped path");
+        assert!(error.contains("no compile contract"), "{error}");
+
+        // A proof row's Rust half, and the whole contract around it: the crate it
+        // cleans, the target cargo must report, the build it runs and the coverage
+        // it claims. Removing any of those has to fail this control.
+        let mut proof = row("proof", "crates/agent-vm/src/config.rs", "a", "b");
+        proof.run = Run::Proof;
+        let check = compile_check(&proof).expect("a proof row has a compile contract");
+        assert!(matches!(check, Check::AgentRustOnly));
+        assert_eq!(check.coverage(), "rust-only");
+        assert_eq!(check.package(), Some("crates/agent-vm/Cargo.toml"));
+        assert_eq!(check.artifact_target(), Some("agent-vm"));
+        assert_eq!(
+            check.argv(&proof),
+            vec![
+                "cargo",
+                "build",
+                "--locked",
+                "-p",
+                "agent-vm",
+                "--bin",
+                "agent-vm",
+                "--message-format=json-render-diagnostics",
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_refuses_what_it_cannot_honour() {
+        let rows = synthetic();
+        let unseeded = select(&rows, &args(None, Some(2), None, None)).expect_err("no seed");
+        assert!(unseeded.contains("--sample needs --sample-seed"));
+        let empty = select(&rows, &args(None, Some(0), Some("seed"), None)).expect_err("zero");
+        assert!(empty.contains("--sample 0"));
+        for shard in ["4/4", "0/0", "1", "a/b", "/4", "0/"] {
+            let refused =
+                select(&rows, &args(None, None, None, Some(shard))).expect_err("a malformed shard");
+            assert!(refused.contains("is not I/N"), "{shard}: {refused}");
+        }
+        let unmatched = select(&rows, &args(Some("no such row"), None, None, None))
+            .expect_err("an unmatched --only");
+        assert!(unmatched.contains("matched no mutation"));
+    }
 }

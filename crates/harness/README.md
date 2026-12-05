@@ -11,6 +11,17 @@ Python, so building and testing the repository needs no `python3` on the host.
   run`.
 - **Boot-free checks are `#[test]`s**, run by `script/test/ci-contracts.sh` via
   `cargo test -p agent-vm-harness --locked`.
+- **The mutation ledger has three modes.** `--check-anchors` (in
+  `ci-contracts.sh`) proves each row's find text is still present.
+  `--check-compiles` builds what each selected row mutates, so a replacement that
+  has stopped compiling fails instead of reading as healthy (#826): a seeded
+  `--sample` in each contracts run, every row on a schedule in
+  `.github/workflows/mutation-ledger.yml` (`--shard`ed, `workflow_dispatch`-able).
+  Its total names each row's coverage — compiled, compiled rust-only (a proof
+  row, which only the Verus gate verifies) or shell-parsed — and says nothing
+  about whether a mutant still fails the assertion it names. The full matrix
+  (`--evidence DIR`) answers that, requires each control to fail, and is a manual
+  native run, not a CI gate.
 - **PTY, terminal-mode and signal primitives live in `src/pty.rs`.** Three drivers
   run on them now (`detached-run`, `launcher-standin`, `direct-terminal`), all on
   the same interface: open a pseudoterminal, save/raw/restore

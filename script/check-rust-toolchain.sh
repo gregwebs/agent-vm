@@ -305,6 +305,7 @@ main() {
     check_cargo_toml
     check_ci_yml .github/workflows/ci.yml
     check_ci_yml .github/workflows/ci-retry.yml
+    check_ci_yml .github/workflows/mutation-ledger.yml
     check_verus_yml
     check_release_npm
     check_macos_rust_toolchain_var

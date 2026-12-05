@@ -1,0 +1,87 @@
+name: Mutation ledger
+
+# #826: `harness egress-mutations --check-anchors` (in the `contracts` job) proves
+# a row's find text is present, never that its replacement compiles. A row whose
+# injection named a renamed API stayed "healthy" for three commits that way. That
+# gate now build-checks a sample of the rows in each contracts run; this workflow
+# is the other half of the issue's direction -- **every** row, scheduled.
+#
+# Coverage, stated plainly: a row is compiled (`cargo test --no-run` of the target
+# it runs, `cargo build` for a harness source), compiled rust-only (a proof row;
+# `verus!` proof and spec code is erased, so the Verus gate is what verifies
+# those), or shell-parsed (`bash -n`). A successful build does not prove a row's
+# filter still matches or that its mutant still fails the assertion it names; the
+# matrix (`--evidence DIR`) answers that and stays a manual native run.
+#
+# A full pass is 430 rows of `cargo clean -p` plus a rebuild each, so it is fanned
+# over `--shard` jobs. `workflow_dispatch` runs it on demand, which is how an API
+# refactor is checked without waiting for the schedule; the per-commit sample in
+# `script/test/ci-contracts.sh` is the fast signal.
+on:
+  schedule:
+    # 03:17 UTC, off the hour so it does not queue behind every other nightly.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ledger:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # The pin is the literal `script/check-rust-toolchain.sh` checks against
+      # `rust-toolchain.toml`, so this job cannot drift from the canonical one.
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (2026-08-05)
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # The mutation target dir holds the vendored path crates' artefacts,
+          # which the action's defaults drop (see ci.yml for the same reason).
+          cache-all-crates: "true"
+          cache-workspace-crates: "true"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev
+
+      - name: Build the harness
+        run: cargo build --locked -p agent-vm-harness --bins
+
+      # The shard index and count go through the environment: a matrix value
+      # interpolated into a `run` body is a template expansion zizmor flags.
+      - name: Compile every mutation row in shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: |
+          ./target/debug/harness egress-mutations --check-compiles \
+            --shard "$SHARD/$SHARDS" \
+            --evidence target/mutation-ledger-evidence
+
+      # The logs and per-row `results.json` are the evidence for a red shard: a
+      # printed path disappears with the runner.
+      - name: Keep the failing rows' logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mutation-ledger-shard-${{ matrix.shard }}
+          path: target/mutation-ledger-evidence
+          if-no-files-found: warn
