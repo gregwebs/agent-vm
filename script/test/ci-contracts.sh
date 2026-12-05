@@ -190,6 +190,8 @@ syntax_check=(
     script/test/cpu-commitment-native-contract.sh
     script/check-rust-toolchain.sh
     script/test/rust-toolchain-consistency.sh
+    script/test/fixtures/fake-awk.sh
+    script/test/fixtures/fake-cmp.sh
     script/test/fixtures/fake-plutil.sh
     script/test/standard-release-pin.sh
     script/test/standard-release-pin-test.sh
@@ -266,6 +268,8 @@ shellcheck_files=(
     script/test/cpu-commitment-native-contract.sh
     script/check-rust-toolchain.sh
     script/test/rust-toolchain-consistency.sh
+    script/test/fixtures/fake-awk.sh
+    script/test/fixtures/fake-cmp.sh
     script/test/fixtures/fake-plutil.sh
     script/test/standard-release-pin.sh
     script/test/standard-release-pin-test.sh
