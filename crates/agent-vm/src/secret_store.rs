@@ -608,6 +608,26 @@ impl SecretValue {
         }
     }
 
+    /// Validate an existing wiping owner without copying its bytes.
+    pub(crate) fn parse_bytes(bytes: crate::secret_bytes::SecretBytes) -> Result<Self> {
+        if !secret_value_is_acceptable_bytes(bytes.as_bytes()) {
+            let rejection =
+                value_rejection(bytes.as_bytes()).unwrap_or(ValueRejection::NonPrintable);
+            return Err(anyhow!(rejection.message()));
+        }
+        match String::from_utf8(bytes.into_vec()) {
+            Ok(text) => Ok(Self(Zeroizing::new(text))),
+            // Unreachable: every byte that passes the predicate is printable
+            // ASCII, hence valid UTF-8. The returned buffer is still wiped
+            // rather than dropped un-zeroized.
+            Err(error) => {
+                let mut rejected = error.into_bytes();
+                rejected.zeroize();
+                Err(anyhow!(ValueRejection::NonPrintable.message()))
+            }
+        }
+    }
+
     /// Consume the value into the runtime's own resolver at handoff. This is
     /// the third and last audited path (write, phase-1 availability read, and
     /// this move into `microsandbox::CredentialResolver`), and it hands over
