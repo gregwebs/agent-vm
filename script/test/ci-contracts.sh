@@ -24,7 +24,7 @@ self_relative="${self_path#"$REPO_ROOT"/}"
 
 usage() {
     cat <<'EOF'
-Usage: script/test/ci-contracts.sh [--guard-only]
+Usage: script/test/ci-contracts.sh [--guard-only] [--shard I/N]
 
 Run the CI pre-build gate: runtime source provenance, harness contracts, and the
 shell guard rail.
@@ -36,16 +36,118 @@ shell guard rail.
                 runtime provenance checks, every contract, and the
                 mutation-anchor check, so it can be green while the `contracts`
                 CI job is red.
+  --shard I/N   Run contract shard I of N. The current contract plan has three
+                shards; a malformed, out-of-range, or different shard count
+                fails rather than silently running nothing.
 EOF
 }
 
+# One entry per independently runnable contract script, as
+# "<shard>:<repo-relative script path>". The measured slow paths are isolated:
+# persisted-network is 169s, egress-default-deny plus build-provenance is 163s,
+# and the remaining controls are 157s. Keep this as the sole dispatch list so a
+# contract cannot be added to a shard without being visible to this self-check.
+contract_shard_count=3
+contract_scripts=(
+    '3:script/test/runtime-provenance.sh'
+    '3:script/check-runtime-provenance.sh'
+    '3:script/test/msb-krun-compat-contract.sh'
+    '3:script/test/build-workflow.sh'
+    '3:script/test/rust-toolchain-consistency.sh'
+    '3:script/test/retry-abandoned-legs-contract.sh'
+    '3:script/test/standard-release-pin.sh'
+    '3:script/test/standard-release-pin-test.sh'
+    '3:script/test/no-image-source-dependency.sh'
+    '3:script/test/no-image-source-dependency-test.sh'
+    '3:script/test/adr-number-uniqueness.sh'
+    '3:script/test/adr-number-uniqueness-test.sh'
+    '3:script/test/chrome-example-contract.sh'
+    '3:script/test/chrome-example-contract-test.sh'
+    '3:script/test/e2e-image-cleanup-contract.sh'
+    '3:script/test/reclaim-docker-cache-contract.sh'
+    '3:script/test/e2e-image-pins-contract.sh'
+    '3:script/test/e2e-release-contract.sh'
+    '2:script/test/egress-default-deny-contract.sh'
+    '3:script/test/config-dir-guard-contract.sh'
+    '3:script/test/config-mounts-contract.sh'
+    '3:script/test/pin-store-upgrade-contract.sh'
+    '2:script/test/build-provenance-contract.sh'
+    '1:script/test/persisted-network-contract.sh'
+    '3:script/test/cpu-commitment-native-contract.sh'
+    '3:script/test/access-prompt-tmux-oracle.sh'
+    '3:script/test/launch-argv-order.sh'
+)
+
+validate_contract_scripts() {
+    local entry shard script prior index
+    local -a counts
+    counts=(0 0 0)
+
+    # A deletion must fail the guard-only seam rather than making a shard green
+    # by running no contracts. The 27 entries include three controls added after
+    # #549's original 24-script measurement.
+    [[ ${#contract_scripts[@]} -eq 27 ]] ||
+        fail "contract script list has ${#contract_scripts[@]} entries, expected 27"
+
+    for ((index = 0; index < ${#contract_scripts[@]}; index++)); do
+        entry="${contract_scripts[index]}"
+        shard="${entry%%:*}"
+        script="${entry#*:}"
+        [[ "$shard" =~ ^[1-9][0-9]*$ && "$script" == script/*.sh ]] ||
+            fail "malformed contract script entry: $entry"
+        ((shard <= contract_shard_count)) ||
+            fail "contract script entry has out-of-range shard: $entry"
+        for prior in "${contract_scripts[@]:0:index}"; do
+            [[ "${prior#*:}" != "$script" ]] ||
+                fail "contract script is assigned more than once: $script"
+        done
+        counts[shard - 1]=$((counts[shard - 1] + 1))
+    done
+
+    for ((index = 0; index < contract_shard_count; index++)); do
+        ((counts[index] > 0)) || fail "contract shard $((index + 1)) has no scripts"
+    done
+}
+
 guard_only=false
-if (($#)); then
-    [[ $# -eq 1 && "$1" == --guard-only ]] || {
-        usage >&2
-        exit 2
-    }
-    guard_only=true
+shard_spec=""
+while (($#)); do
+    case "$1" in
+        --guard-only)
+            [[ "$guard_only" == false ]] || { usage >&2; exit 2; }
+            guard_only=true
+            shift
+            ;;
+        --shard)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            [[ -z "$shard_spec" ]] || { usage >&2; exit 2; }
+            shard_spec="$2"
+            shift 2
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+shard_index=""
+if [[ -n "$shard_spec" ]]; then
+    if ! [[ "$shard_spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+        fail "malformed shard '$shard_spec'; expected I/N"
+    fi
+    shard_index="${BASH_REMATCH[1]}"
+    shard_count="${BASH_REMATCH[2]}"
+    if ((shard_count != contract_shard_count || shard_index > shard_count)); then
+        fail "shard '$shard_spec' is outside the $contract_shard_count-shard contract plan"
+    fi
+fi
+
+validate_contract_scripts
+
+run_guard_rails=false
+if [[ "$guard_only" == true || -z "$shard_index" || "$shard_index" == 1 ]]; then
+    run_guard_rails=true
 fi
 
 if [[ "$guard_only" == false ]]; then
@@ -55,9 +157,15 @@ if [[ "$guard_only" == false ]]; then
     # reads; cargo itself is asked where the binaries went, because
     # CARGO_TARGET_DIR and a configured build.target both move them.
     cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p agent-vm-harness --bins
-    cargo clippy --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
-        -p agent-vm-harness --all-targets -- -D warnings
-    cargo test --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p agent-vm-harness
+    # The harness checks are not per-shard work: `lint` runs the workspace clippy
+    # and the `test` shards run the harness unit tests, so a matrix would pay for
+    # three identical runs. An unsharded local gate keeps them, so it still
+    # stands alone as the whole story.
+    if [[ -z "$shard_index" ]]; then
+        cargo clippy --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
+            -p agent-vm-harness --all-targets -- -D warnings
+        cargo test --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p agent-vm-harness
+    fi
     harness_target="$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r .target_directory)" || fail 'cannot read the cargo target directory'
     export HARNESS_BIN_DIR="${HARNESS_BIN_DIR:-$harness_target/debug}"
@@ -65,71 +173,28 @@ if [[ "$guard_only" == false ]]; then
     [[ -x "$harness" ]] ||
         fail "harness not found at $harness; run: cargo build --locked -p agent-vm-harness --bins"
 
-    # --- Runtime source provenance and harness contracts ---------------------
-    bash "$REPO_ROOT/script/test/runtime-provenance.sh"
-    "$REPO_ROOT/script/check-runtime-provenance.sh"
-    cargo test --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p msb-krun-compat-evidence
-    cargo clippy --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
-        -p msb-krun-compat-evidence --all-targets -- -D warnings
-    "$REPO_ROOT/script/test/msb-krun-compat-contract.sh"
-    bash "$REPO_ROOT/script/test/build-workflow.sh"
-    bash "$REPO_ROOT/script/test/rust-toolchain-consistency.sh"
-    # ci-retry.yml cannot execute before merge, so its fake-gh boundary contract
-    # belongs here in the pre-merge, full contracts gate.
-    bash "$REPO_ROOT/script/test/retry-abandoned-legs-contract.sh"
-    bash "$REPO_ROOT/script/test/standard-release-pin.sh"
-    bash "$REPO_ROOT/script/test/standard-release-pin-test.sh"
-    bash "$REPO_ROOT/script/test/no-image-source-dependency.sh"
-    bash "$REPO_ROOT/script/test/no-image-source-dependency-test.sh"
-    # #780: two PRs took 0080 and both landed green, because nothing looked at
-    # the ADR number space. The guard also contradicts a file whose title names a
-    # different number than its file name does.
-    bash "$REPO_ROOT/script/test/adr-number-uniqueness.sh"
-    bash "$REPO_ROOT/script/test/adr-number-uniqueness-test.sh"
-    bash "$REPO_ROOT/script/test/chrome-example-contract.sh"
-    bash "$REPO_ROOT/script/test/chrome-example-contract-test.sh"
-    # #400's native driver and guest probe: the boot-free controls prove the
-    # exact-byte, resize, restoration, prompt and guest-signal oracles reject a
-    # broken stand-in, so a later native run's evidence means something. Detached,
-    # like the other PTY controls, so no ambient terminal can help a case pass.
-    # `harness direct-terminal` is the whole driver now (#699 deleted the Python
-    # one and its contract script); the stand-in it drives is `harness
-    # launcher-standin` (#698).
-    "$harness" detached-run "$harness" direct-terminal --self-test
-    # #455's sweep contract is boot-free and cheap, so it goes first: the
-    # released-image control below can hang on a host for a pre-existing reason
-    # (its reentrant-sigterm teardown), and then a plain run of this script never
-    # reaches it. CI runs the whole list either way.
-    bash "$REPO_ROOT/script/test/e2e-image-cleanup-contract.sh"
-    # #473: reclaiming the build cache is an operator step, so what CI guards is
-    # that reporting prunes nothing, that `--prune` is one prune between two
-    # reads, and that a failed observation never reads as an empty cache. Cheap
-    # and boot-free, so it sits with #455's contract above.
-    bash "$REPO_ROOT/script/test/reclaim-docker-cache-contract.sh"
-    # #543: the pins environment and its one ambient-override call site are
-    # boot-free contract material, so they are checked here before the released
-    # image control (which can hang for the pre-existing #479 reason).
-    bash "$REPO_ROOT/script/test/e2e-image-pins-contract.sh"
-    bash "$REPO_ROOT/script/test/e2e-release-contract.sh"
-    bash "$REPO_ROOT/script/test/egress-default-deny-contract.sh"
-    bash "$REPO_ROOT/script/test/config-dir-guard-contract.sh"
-    bash "$REPO_ROOT/script/test/config-mounts-contract.sh"
-    # #532 S1: the USAGE upgrade/rollback text is the operator's only copy of
-    # the procedure, so the text itself is executed here rather than retyped.
-    bash "$REPO_ROOT/script/test/pin-store-upgrade-contract.sh"
-    bash "$REPO_ROOT/script/test/build-provenance-contract.sh"
-    bash "$REPO_ROOT/script/test/persisted-network-contract.sh"
-    # VM-free: drives the selector and manifest helpers against a failing fake
-    # `docker`, so it stops before any isolated build. It was in both guard lists
-    # but never executed, which made a contract nobody ran (ADR-0072 port, #686).
-    bash "$REPO_ROOT/script/test/cpu-commitment-native-contract.sh"
-    # Mutation anchors must still name lines that exist; otherwise the
-    # mutation evidence is stale and only a hand-run would notice (#305 N9).
-    # #501 slice 3: the access prompt's byte frames are checked against a real
-    # emulator, not against the tracker that built them. The script says so loudly
-    # and skips when tmux is not on PATH.
-    bash "$REPO_ROOT/script/test/access-prompt-tmux-oracle.sh"
-    "$harness" egress-mutations --check-anchors
+    scripts_run=0
+    for entry in "${contract_scripts[@]}"; do
+        shard="${entry%%:*}"
+        script="${entry#*:}"
+        if [[ -z "$shard_index" || "$shard" == "$shard_index" ]]; then
+            echo "ci-contracts: shard ${shard}/${contract_shard_count}: bash $script"
+            bash "$REPO_ROOT/$script"
+            scripts_run=$((scripts_run + 1))
+        fi
+    done
+    ((scripts_run > 0)) || fail "contract shard $shard_spec ran no scripts"
+
+    # The compatibility evidence compiles the same dependency tree `lint` already
+    # builds, so CI's `lint` job owns it and a matrix does not pay for three
+    # identical runs. An unsharded local gate keeps it, so the script still
+    # stands alone as the whole story of this leg.
+    if [[ -z "$shard_index" ]]; then
+        cargo test --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p msb-krun-compat-evidence
+        cargo clippy --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
+            -p msb-krun-compat-evidence --all-targets -- -D warnings
+    fi
+
     # #826: an anchor proves the find text is present, not that the replacement
     # still compiles -- a row whose injection named a renamed API read as healthy
     # for three commits. This build-checks a *sample* of the rows in every
@@ -144,26 +209,34 @@ if [[ "$guard_only" == false ]]; then
     # empty mutation target dir (the warm-ups are that run's cost, and the job's
     # cargo cache is what keeps them from recurring). Four rows keeps this off the
     # contracts leg's critical path; raise it with EGRESS_MUTATIONS_COMPILE_SAMPLE.
-    compile_sample="${EGRESS_MUTATIONS_COMPILE_SAMPLE:-4}"
-    compile_seed="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
-        fail 'cannot read HEAD; the mutation compile sample needs a seed'
-    # `+` keeps an empty array safe under `set -u` on bash 3.2, which is what
-    # `/bin/bash` is on a macOS host.
-    compile_evidence=()
-    if [[ -n "${EGRESS_MUTATIONS_EVIDENCE:-}" ]]; then
-        compile_evidence=(--evidence "$EGRESS_MUTATIONS_EVIDENCE")
+    # It takes shard 2, which carries the fewest scripts, rather than joining the
+    # leg's longest shard.
+    if [[ -z "$shard_index" || "$shard_index" == 2 ]]; then
+        compile_sample="${EGRESS_MUTATIONS_COMPILE_SAMPLE:-4}"
+        compile_seed="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
+            fail 'cannot read HEAD; the mutation compile sample needs a seed'
+        # `+` keeps an empty array safe under `set -u` on bash 3.2, which is what
+        # `/bin/bash` is on a macOS host.
+        compile_evidence=()
+        if [[ -n "${EGRESS_MUTATIONS_EVIDENCE:-}" ]]; then
+            compile_evidence=(--evidence "$EGRESS_MUTATIONS_EVIDENCE")
+        fi
+        "$harness" egress-mutations --check-compiles \
+            --sample "$compile_sample" \
+            --sample-seed "$compile_seed" \
+            ${compile_evidence[@]+"${compile_evidence[@]}"}
     fi
-    "$harness" egress-mutations --check-compiles \
-        --sample "$compile_sample" \
-        --sample-seed "$compile_seed" \
-        ${compile_evidence[@]+"${compile_evidence[@]}"}
-    # #358 moved launch options before the tool verb; the manual migration sweep
-    # found the last old-order caller (profiling/) only by reading, so pin it.
-    bash "$REPO_ROOT/script/test/launch-argv-order.sh"
 
+    # These harness controls are not scripts, so they share the third shard with
+    # the related small controls. Both still run in a full, unsharded local gate.
+    if [[ -z "$shard_index" || "$shard_index" == 3 ]]; then
+        "$harness" detached-run "$harness" direct-terminal --self-test
+        "$harness" egress-mutations --check-anchors
+    fi
 fi
 
 # --- Shell guard rail --------------------------------------------------------
+if [[ "$run_guard_rails" == true ]]; then
 # Guard rail for the shell this workflow runs: every script the commands above
 # execute, the scripts those invoke in turn, scripts other jobs in this workflow
 # run, and the fixtures they use belong in both lists. Scripts only other
@@ -491,9 +564,12 @@ shellcheck "${present[@]}" || fail "shellcheck reported findings"
 # this script relies on) always answer first.
 bash "$REPO_ROOT/script/test/no-host-python.sh"
 bash "$REPO_ROOT/script/test/no-host-python-test.sh"
+fi
 
 if [[ "$guard_only" == true ]]; then
     echo "shell and host-Python guard rails passed"
+elif [[ -n "$shard_index" ]]; then
+    echo "ci contract shard $shard_spec passed"
 else
     echo "ci provenance/contract checks and guard rails passed"
 fi
