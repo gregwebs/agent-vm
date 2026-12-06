@@ -19,7 +19,7 @@ a [single binary](macos-build.md#build-a-single-binary) with `./script/build/mac
 ```bash
 cargo build
 
-# Write the starter tool config. A new file, so `>` is safe here (0.8.8):
+# Write the starter tool config. A new file, so `>` is safe here:
 mkdir -p ~/.config/agent-vm
 agent-vm tools print > ~/.config/agent-vm/config.toml
 
@@ -28,6 +28,16 @@ agent-vm setup            # acquires the selected image and verifies it boots
 cd ~/your-project
 agent-vm --allow-internet-egress claude
 ```
+
+**What that starter grants.** A declaration is authority (ADR-0079), so the
+pasted starter grants what it declares: `agent-vm claude` gets Claude's three
+hosts, and `agent-vm shell` gets exactly 12 destinations — the union over the six
+`default_tools` names, Pi's 11 folded through `tools` plus
+`models.opencode.ai`
+([the list](docs/default-tool-network-requests.md#the-starters-twelve-destinations)).
+That is narrower than `--allow-internet-egress`. A config that declares no
+`default_tools` provisions nothing on a shell launch; a direct command gets the
+authored list only.
 
 See [Ports & egress](#ports--egress) for narrower grants and their risks.
 
@@ -40,16 +50,16 @@ bundled build.
 
 ```text
 $ agent-vm --version
-agent-vm 0.3.4 (08f515f2c4f8a1c3c9d2b7e6a5f4c3b2a1908f7e)
+agent-vm 0.8.20 (08f515f2c4f8a1c3c9d2b7e6a5f4c3b2a1908f7e)
 ```
 
 `--version`/`-V` print the release number and the Git commit the binary was
 built from, measured once at build time:
 
 ```text
-agent-vm 0.3.4 (08f515f..., dirty)         tracked files differ from the commit
-agent-vm 0.3.4 (08f515f..., state unknown) Git/status could not be measured
-agent-vm 0.3.4 (unknown)                  built without Git metadata
+agent-vm 0.8.20 (08f515f..., dirty)         tracked files differ from the commit
+agent-vm 0.8.20 (08f515f..., state unknown) Git/status could not be measured
+agent-vm 0.8.20 (unknown)                  built without Git metadata
 ```
 
 The revision is always a full object id. The value is baked into the binary, so
@@ -124,6 +134,13 @@ nothing. Booting a VM because someone typed the binary name to see what it does
 is the wrong answer, so the affordance is `agent-vm shell`. Help, version and
 invalid argv are never launches either, so none of them can ask for an approval.
 
+**Flags belong to the subcommand they follow.** `agent-vm image pull --image REF`
+works; `agent-vm --image REF image pull` and `agent-vm image --image REF pull` do
+not. The rule is positional: an unknown or spaced flag *before* the tool verb is
+an unknown-option usage error (status 2), while a token *after* the verb is
+forwarded to the tool verbatim (and a built-in verb rejects it). A flag agent-vm
+does not have is an unknown option before the verb; after it, the tool sees it.
+
 ### Running under herdr
 
 [herdr](https://herdr.dev/tui/docs/agents/) shows a terminal sprite for the
@@ -160,129 +177,7 @@ A replacement catalog labels only what it declares.
   [detection manifests](https://herdr.dev/tui/docs/agents/#detection-manifests)).
   Check which manifest is active with `herdr server agent-manifests --json`.
 
-### Changed in 0.8.8: no built-in tool without a config
-
-One breaking change for a first run, from
-[#750](https://github.com/gregwebs/agent-vm/issues/750). The shipped definitions
-in [`crates/agent-vm/src/default-tools.toml`](crates/agent-vm/src/default-tools.toml)
-are **templates** now: `agent-vm tools print` renders them, and nothing in them
-launches until a config file declares it — except the `shell` block, which the
-runtime also reads as its synthesized fallback.
-
-**1. The compiled-in catalog is gone.** With no readable `[[tools]]` declaration
-there are no agent verbs. The bare `shell` fallback and `run`/`--` remain, so
-`agent-vm --help` and `agent-vm doctor` list one verb until you write a file. A
-shipped name that no config declares is refused with the commands that declare
-it, because clap's "unrecognized subcommand" reads as a typo.
-
-**2. `default_tools` may name only declared tools.** It already resolved inside
-the declaring file; a shipped name that file does not declare is now a config
-error rather than a reference into a catalog that no longer exists.
-
-**3. `setup` on a broken config verifies no tool.** It still acquires and boots
-the image (and says so), warns that the configuration could not be read, and
-then fails with that config error in its own words rather than reporting
-success. It establishes no project default: the eligible use after the fix does.
-
-**The migration is one command**, on a machine that has no
-`~/.config/agent-vm/config.toml` yet:
-
-```bash
-mkdir -p ~/.config/agent-vm
-agent-vm tools print > ~/.config/agent-vm/config.toml
-```
-
-`>` is for a file that does not exist yet. To add tools to a file that already
-holds settings — an image reference, `[network]` — append only the names it
-lacks with `>>` (drop `claude` from the example if the file declares it), and
-put a `default_tools = [...]` line above its tables; if it already has that
-line, edit it there rather than adding a second one:
-
-```bash
-agent-vm tools print pi claude codex >> ~/.config/agent-vm/config.toml
-```
-
-**The egress consequence, stated up front.** A declaration is authority
-(ADR-0079), so the pasted starter grants what it declares: `agent-vm claude`
-gets Claude's three hosts, and `agent-vm shell` gets exactly 12 destinations —
-the union over the six `default_tools` names, Pi's 11 folded through `tools`
-plus `models.opencode.ai`
-([the list](docs/default-tool-network-requests.md#the-starters-twelve-destinations)).
-That is narrower than the quick start's `--allow-internet-egress` and it is
-granted, not reported. A config that declares no `default_tools` provisions
-nothing on a shell launch; a direct command gets the authored list only.
-
-### Changed in 0.8.9: `config` is reserved
-
-`agent-vm config` is a built-in now (#739), so `config` can no longer be a tool
-name. Before this release a `[[tools]]` block named `config` launched like any
-other verb; now that config is refused at load:
-
-```text
-config: "…/config.toml" declaration [N] tool "config": name `config` is reserved: `agent-vm config` manages this project's configuration (show, diff, approve and rm). Rename this tool (for example `config-tool`) and launch it by the new name.
-```
-
-Rename the tool and update every `default_tools`, `tools = [...]` and launch that
-named it. This is deliberate: `agent-vm config rm` must not be shadowed by a tool
-that could be reached instead, and the built-in must work when the very
-configuration it manages cannot load. See
-[Managing the project config](#managing-the-project-config-agent-vm-config).
-
-### Changed in 0.8.6: `allow_tools` is gone, and the declaration is the verb
-
-**1. `allow_tools` is retired.** Every `[[tools]]` declaration launches itself,
-so there is no allow list to keep. The key is refused wherever it is readable,
-with one migration sentence: delete it, or set `allow = false` on a source that
-must supply nothing automatically; move the automatic grants you still want to
-`default_tools = [...]` before the first table header (the shell always gets
-them, a direct command only when you write the key); settle a bare name two
-sources declare with `use_tools` in the project config; launch one file's tool
-as `<alias>:<tool>`; and after editing a pinned source, approve its changed
-bytes again.
-
-**2. `tools = ["*"]` is retired, and so is `shell`'s implicit one.** A `tools`
-list names tools in the same file, and an omitted list is `[]` for every tool,
-`shell` included. What `agent-vm shell` provisions automatically is
-`default_tools`, not a wildcard.
-
-A user config that declares `default_tools` is authority-bearing (ADR-0040's
-fifth trigger), so a symlinked or group-writable one is refused — the same rule
-`mounts`, `[network]`, `[mount_sets]` and `[egress_sets]` already had.
-
-### Changed in 0.8.2: `tool:NAME` is gone
-
-One breaking config change, from [#735](https://github.com/gregwebs/agent-vm/issues/735).
-
-**`tool:NAME` is no longer an egress reference.** A declared tool grants its
-own `network_requests` when it launches, so the reference had nothing left to
-do. `set:NAME` is unchanged and is now the only reference.
-
-| before | now |
-|---|---|
-| `allow_egress = ["tool:fetcher"]` | the `[[tools]]` block (and `default_tools = ["fetcher"]` if it should be automatic) |
-| `--allow-egress tool:fetcher` | launch the declared tool; it grants its own requests |
-| `[egress_sets] agents = ["tool:fetcher"]` | list the destinations literally |
-| `--allow-egress tool:8443` (a numeric suffix) | unchanged meaning: the literal hostname `tool` on port 8443 |
-
-A persisted `tool:codex` now fails the load with
-`network.allow_egress[0]: port must be a decimal number 1-65535`; a flag entry
-fails before launch with the same reason at its own position. Neither echoes the
-entry, so remove the line the position names and declare the tool instead.
-
-### Changed in 0.7.57: `image refresh` is now `image pull`
-
-The command was renamed; behavior is unchanged. There is no alias:
-`agent-vm image refresh` with any arguments, including `--help`, and
-`agent-vm help image refresh` are usage errors (status 2) that acquire,
-approve and record nothing.
-
-| before | now |
-|---|---|
-| `agent-vm image refresh` | `agent-vm image pull` |
-| `agent-vm image refresh --image REF` | `agent-vm image pull --image REF` |
-| `agent-vm image refresh --help` | `agent-vm image pull --help` |
-| `==> refresh [i/n] <label> (<platform>): …` result rows | `==> pull [i/n] <label> (<platform>): …` |
-| `==> image refresh: N succeeded, M failed` | `==> image pull: N succeeded, M failed` |
+### Pulling in-use images
 
 `image pull` is not `docker pull`:
 
@@ -295,41 +190,6 @@ approve and record nothing.
 
 An image that exists only in Docker becomes launchable by `image import`,
 not by a pull.
-
-### Changed in 0.7.0: image operations moved under `image`
-
-`pull` and `upgrade` are gone; there are no aliases or hidden spellings, and a
-configured tool may now use either name.
-
-| before | now |
-|---|---|
-| `agent-vm pull [--image REF]` | `agent-vm image pull [--image REF]` |
-| `agent-vm upgrade --image REF` | `agent-vm image set-default --image REF` |
-| `agent-vm pull --help` | `agent-vm image pull --help` |
-
-Flags follow their subcommand: `agent-vm image pull --image REF` works,
-`agent-vm --image REF image pull` and `agent-vm image --image REF pull`
-do not. The rule is positional: an unknown or spaced flag *before* the tool
-verb is an unknown-option usage error (status 2), while a token *after* the
-verb is forwarded to the tool verbatim (and a built-in verb rejects it). There
-is no compatibility alias for a flag agent-vm no longer has: before the verb it
-is an unknown option, after it the tool sees it.
-
-`image pull` is **boot-free native acquisition** of this project's in-use OCI
-references on the host platform. Without `--image`, it pulls the ambient
-boot operation and every recorded boot/output holder; repeated acquired
-references run once. When adopting host default H, the ambient operation
-acquires H instead of unheld project default D; D is not re-resolved. A
-still-held D is pulled independently. `--image REF` pulls one member of
-the ambient-reference/held-reference set without changing boot selection or
-adopting a default. `AGENT_VM_IMAGE_TAG` chooses the ambient boot reference, not
-a pull filter. Pull resolves each source, reuses unchanged cached layers
-and approves its validated host child without asking or reading stdin. It
-creates no sandbox and boots no guest. Launches never check tags for movement.
-Local rootfs/disk targets remain refused; launch them with
-`agent-vm --image PATH <tool>` instead.
-
-### Pulling in-use images
 
 Every pull invocation freezes its worklist before any registry request: the
 ambient next-launch operation plus every record holding the Boot or Output role
@@ -380,7 +240,7 @@ that could not be written are lost and one fixed warning is attempted. A consent
 render that cannot be written still refuses its own operation before any save,
 with `the image approval change for this pull operation could not be shown;
 this operation committed no approval or project-default change` — even when a
-sibling already committed. Publication diagnostics are unchanged.
+sibling already committed.
 
 `--image REF` targets only references currently in use by this project on the
 host platform; a reference outside that set is refused before any registry
@@ -394,10 +254,10 @@ request (status 1), naming no value:
 with acquisition before publication. Pull and set-default accept
 only OCI references; a local rootfs/disk path is rejected with advice to launch
 it explicitly (`agent-vm --image PATH <tool>`). Local-path **launches** remain
-supported. `setup` now enforces the same OCI-only acquisition rule for its
+supported. `setup` enforces the same OCI-only acquisition rule for its
 image (local-path launches are still fine), while its optional verification
-guest is separate and unchanged. A bare `image pull` with no override still
-reacquires your retained digest, not the tag it was originally selected from.
+guest is separate and unchanged. A bare `image pull` with no override reacquires
+your retained digest, not the tag it was originally selected from.
 
 Bare `image pull` performs the ambient boot operation plus recorded
 boot/output holders, with the adoption substitution described above; its
@@ -447,10 +307,10 @@ The independent [image repository](https://github.com/gregwebs/agent-vm-images)
 publishes one standard image, `ghcr.io/gregwebs/agent-vm-standard`, containing
 Debian facilities and all six agents (dsh, pi, codex, opencode, claude, copilot).
 Image versions are independent of launcher versions. There is no hourly or
-`latest` recommendation, launcher-version promotion floor, or 14-day retention
-policy. The tool-free base is a local source building block, not a public product.
+`latest` recommendation and no launcher-version promotion floor. The tool-free
+base is a local source building block, not a public product.
 
-This launcher initially recommends the v0.1.3 multiarch index:
+This launcher recommends the v0.1.3 multiarch index:
 
 ```text
 ghcr.io/gregwebs/agent-vm-standard@sha256:04701db70ef6c2c75078ca39a85ce4b4c15b04cacfea47836c2e5d113c4d42de
@@ -614,7 +474,7 @@ approvals that hold no role (see [Active image set](#active-image-set)).
 `image build` and `image import` work the same way, and are the verbs that
 approve the bytes they were asked to publish: they render the old/new digests,
 never ask, and approve exactly their own result reference. There is no
-`--yes` on any verb (it was removed in 0.7.47); passing it is a usage error.
+`--yes` on any verb; passing it is a usage error.
 Declining is done by not running the command. See
 [Retained default and staging boundaries](#retained-default-and-staging-boundaries).
 
@@ -623,7 +483,7 @@ Declining is done by not running the command. See
 Each project keeps its own **default boot image** once it has one, recorded with
 its approvals in `image-pins.json`. The host's retained default is only the
 *starting choice* when no higher-precedence image source wins. `image set-default`
-now saves a higher-precedence project-config reference; it does not change either
+saves a higher-precedence project-config reference; it does not change either
 default record.
 
 A project establishes its default on its first **default-tier** preparation — a
@@ -654,6 +514,11 @@ config with `agent-vm config rm`.
   the default, never establishes or adopts. Outcome preservation and exit status
   follow [Pulling in-use images](#pulling-in-use-images), not an
   invocation-wide promise to keep the previous default on failure.
+- An adopting pull says so. `Adopting the host's default boot image
+  (<platform>) in this project:` with the old and new digests goes to stderr,
+  `==> this project now uses the host's default boot image` goes to stdout
+  before the operation's row, and the row reads
+  `default=adopted sha256:<old> -> sha256:<new>`.
 - To re-verify a project default, make it the ambient selection
   (`AGENT_VM_IMAGE_TAG="$(agent-vm image show | sed -n 's/^Image: //p')" agent-vm
   image pull`); typing it as `--image` only works while it is also the
@@ -681,9 +546,9 @@ config with `agent-vm config rm`.
 - `agent-vm image show` reports `Source: project default` with
   `File: $HOME/.config/agent-vm/image-pins.json` when the project's own default
   won, and `doctor` prints a `project default:` row.
-- Nothing here requires a reset or a migration: each project's first
-  default-tier use under 0.7.47 establishes its default from the retained digest
-  it already followed, so it boots the content it booted before.
+- Nothing here requires a reset or a migration: a project's first
+default-tier use establishes its default from the retained digest it already
+followed, so it boots the content it booted before.
 
 See [ADR-0067](docs/adr/0067-project-default-boot-image.md).
 
@@ -758,59 +623,6 @@ platforms; `doctor` adds a host-platform active-images summary. See
 
 See [ADR-0068](docs/adr/0068-active-image-set.md).
 
-#### Behavior changes in 0.7.55
-
-Commands below use the current name; before 0.7.57 the command was
-`image refresh`.
-
-No reset or migration is needed. `image pull` now pulls the invocation's
-in-use references instead of one selection. See
-[Pulling in-use images](#pulling-in-use-images) for the contract.
-
-| Change | What changed |
-|---|---|
-| membership | A bare pull covers the ambient boot operation plus every recorded Boot/Output holder in this project on this host platform. Retained approvals holding no role are no longer targets. |
-| adoption substitution | An ambient default-tier operation that adopts host default H acquires H instead of the unheld project default D; D is not re-resolved. A still-held D is pulled independently. |
-| `--image` | `--image REF` is a **filter** over the ambient-reference/held-reference set, never a selection override, and it never establishes or adopts a default. A reference outside that set is refused (status 1) before any registry request; use `agent-vm setup --image REF --no-verify` to acquire a new boot reference. |
-| environment | `AGENT_VM_IMAGE_TAG` is read independently of `--image`; it chooses the ambient boot reference and does not narrow the worklist. An empty value is unset; a non-Unicode value is status 1 with a typed diagnostic. |
-| partial progress | Each operation is its own atomic save. A failure preserves only that operation's approval, roles and project-default transaction; later operations still run and the exit status is 1. Pre-worklist refusals report nothing per target. |
-| reporting | One result row per planned operation (`==> pull [i/n] … ; default=…`) plus a summary, on stdout. A closed output sink warns once instead of failing a committed approval; a failed consent render still refuses its own operation with an operation-scoped reason. |
-| broken config | A bare pull with an unreadable configuration still refuses, but the allowed recoveries are now narrower: a known `AGENT_VM_IMAGE_TAG` selection, or `--image REF` for a recorded holder. An arbitrary typed reference is refused. |
-
-#### Behavior changes in 0.7.51
-
-Historical (superseded by 0.7.55 above where they differ). No reset or
-migration is needed. These were the user-visible changes:
-
-| Change | What changed |
-|---|---|
-| retirement | Known role switches retire references only when both roles are known-absent. A legacy approval claimed as output retains unknown boot protection until a successful boot claim in that scope, and vice versa. |
-| growth | Until both role slots have been claimed once, retained approvals can exceed the two current holders. After both resolve, claims retire known-inactive records; a pull can add inactive approvals pending the next claim. |
-| return | Returning to a retired reference creates fresh cache-first approval authority, not restoration of its former approval; content may be identical. Select a digest for immutable identity. |
-| revisions | Revision values now draw from one global write sequence, rather than per-key 1, 2, 3. Treat them as opaque tokens. Metadata-only saves advance the sequence without replacing existing approval tokens. |
-| writes | First warm claims, scope resolution and justified cleanup now need `image-pins.json` writable. Complete no-op use remains read-only. Old files need no reset. |
-| reporting | A committed build/import exits 0 even when its completion notice or postcommit test checkpoint cannot be reported. The success warning is not a failed publication. |
-
-#### Behavior changes in 0.7.47
-
-Historical 0.7.47 behavior. The `image set-default` entries are superseded by
-[Setting this project's boot image](#setting-this-projects-boot-image); the
-migration history remains here. No reset or migration is needed. These are the user-visible changes, each with a
-replacement command or its new output:
-
-| # | Change | Replacement command or new output |
-|---|---|---|
-| B1 | `image set-default --image B` followed by a launch in an **established** project boots that project's own default, not B. Before, every project moved to B. | Run `agent-vm image pull` in that project to adopt B. The set-default notice names this command when the invoking project keeps its own default. Also stated in `image set-default --help`. |
-| B2 | A bare `image pull` in an established project whose default differs from the host record **adopts** the host record. Before, a default-tier pull only re-verified its digest. | Still valid in 0.7.55 when the reference is ambient or held: pass it with `AGENT_VM_IMAGE_TAG=<ref> agent-vm image pull`, with `<ref>` the `Image:` line of `agent-vm image show`. |
-| B3 | `image pull` never asks. A moved mutable tag's approval is replaced without a prompt, even without a terminal, and stdin is never read. Before, a terminal prompt was required, and a non-terminal run failed with status 1. The render text changes from `Replace the approved image for … in this project?` plus `Approve this exact image change? [y/N]` to `Replacing the approved image for … in this project:` (old/new digests unchanged). | To keep an approval, do not run `image pull` for that reference, or select it by digest (`repo@sha256:…`). |
-| B4 | `--yes` is removed from `image pull` and `image set-default`. Passing it exits 2 (`unexpected argument`). | Drop the flag. Both verbs now do what `--yes` did, without it. |
-| B5 | `image set-default` no longer approves its typed tag in the invoking project. A later `--image repo:b` launch in that project first-pins the tag (cache-first) instead of consuming an approval set-default made. | **Superseded in 0.7.55:** use `agent-vm setup --image repo:b --no-verify` to acquire and approve a new boot reference; it claims Boot without editing configuration. |
-| B6 | After upgrading, a project that has not yet booted the default tier is not established. Until its first default-tier launch, `setup` or `image pull`, it follows the host record, so a `set-default` in that window changes what it boots (as before). | Launch it, or run `agent-vm image pull` in it, before changing the host default. |
-| B7 | The first default-tier use of each project writes `image-pins.json` (to record its default), even when its approval is already warm. A launch that 0.7.46 ran read-only now fails if the store is unwritable, or reports a full store when it is at its bounds (4096 records, 4 MiB). | Keep `$HOME/.config/agent-vm/` writable. For a full store, see "Damaged or reset approvals". |
-| B8 | `image show` may print `Source: project default` with `File: $HOME/.config/agent-vm/image-pins.json`. `doctor` prints a new `project default:` row, and its `selected (without --image):` row may read `project default [<path>]`. | New output; parsers must accept the new label and row. In 0.7.56, `doctor` also adds the `active images:` row and `image pins` lists this project's approvals; see [Inspecting approved images](#inspecting-approved-images). |
-| B9 | A bare `image pull` (no `--image`, no `AGENT_VM_IMAGE_TAG`) with a tool configuration that cannot be read fails (status 1) with a fixed error. Before, it warned and fell back to the default boot image. With `--image REF` or `AGENT_VM_IMAGE_TAG` it still warns and works. `setup` still warns and falls back, but a `setup` made while the configuration is unreadable no longer establishes the project's default; the next default-tier use with a readable configuration does. | Fix the configuration (`agent-vm doctor` reports what is wrong), or set `AGENT_VM_IMAGE_TAG` to the intended boot reference. **Superseded in 0.7.55:** an arbitrary `--image REF` is refused — see [Pulling in-use images](#pulling-in-use-images). |
-| B10 | New notices: `image set-default` prints two sentences (host starting choice, then the invoking project). An adopting pull prints `==> this project now uses the host's default boot image` on stdout. | New output. |
-
 #### If an approved image is reported unavailable
 
 An approval names one digest, and a launch reads exactly that digest out of the
@@ -821,14 +633,14 @@ makes from a warm cache, a publication's read-back and an explicit pull all
 leave one, and a launch whose digest key no longer holds the approved content
 restores that key from it and boots offline.
 
-The evidence only exists from the version that wrote it. An approval created by
-an **older** agent-vm has none until a launch validates its content again, so if
-something overwrites that digest key *before* any newer launch touches it, nothing
-on this host recorded what the key held and it cannot be repaired. The launch then
-stops with `the approved image content is not available` and tells you to fetch
-the digest or restore the cache; it never falls back to the tag. Reacquiring the
-approved digest (or moving the cache back) is the only recovery for that case;
-afterwards a launch records the evidence and the same overwrite is repairable.
+An approval that carries no content evidence has none until a launch validates
+its content again: if something overwrites that digest key before then, nothing
+on this host recorded what the key held and it cannot be repaired. The launch
+then stops with `the approved image content is not available` and tells you to
+fetch the digest or restore the cache; it never falls back to the tag.
+Reacquiring the approved digest (or moving the cache back) is the only recovery
+for that case; afterwards a launch records the evidence and the same overwrite
+is repairable.
 
 #### Damaged or reset approvals
 
@@ -847,11 +659,11 @@ evidence.
 
 #### Upgrading from host-wide approvals
 
-agent-vm 0.7.39 keeps approvals per project. It refuses an older host-wide
-`image-pins.json` (version 1) instead of guessing which project each approval
-belonged to. Until you upgrade it, OCI launches, `setup`, `image pull`,
-`image set-default`, `image build` and `image import` fail; local rootfs/disk
-launches bypass approval.
+A host-wide `image-pins.json` (version 1) holds approvals with no project
+attribution, and agent-vm refuses it instead of guessing which project each
+approval belonged to. While one is in place, OCI launches, `setup`,
+`image pull`, `image set-default`, `image build` and `image import` fail; local
+rootfs/disk launches bypass approval.
 
 Close every agent-vm session and command, then run (needs `jq`, `cmp`, `pgrep`,
 `mktemp`):
@@ -1135,10 +947,10 @@ that project.
 
 #### Retained default and staging boundaries
 
-The [retained default](#the-retained-default) keeps its existing digest-only
+The [retained default](#the-retained-default) keeps its digest-only
 storage: `default-image.json` never records a source tag, platform or tool
-metadata. Historically, `image set-default` stored its approved host child there;
-that behavior is superseded by [ADR-0078](docs/adr/0078-project-config-writer.md).
+metadata; `image set-default` writes the project config instead
+([ADR-0078](docs/adr/0078-project-config-writer.md)).
 Establishment is per project (see
 [Project default boot images](#project-default-boot-images)): an absent host
 record is initialized only from the initial recommendation, after successful
@@ -1148,7 +960,7 @@ project default.
 `image build` and `image import` approve exactly the one **result reference**
 they name — a build's `--tag`, or an import's `--tag` or its inferred `--docker`
 source — at the content they published, for this host's platform, with no
-prompt (issue #391), as `image pull` now also does (ADR-0067). The command
+prompt (issue #391), as `image pull` does (ADR-0067). The command
 that supplied the bytes is the consent, so a
 rebuild or a re-import is immediately what the next launch of that reference
 boots. The change is rendered on stderr before it is committed:
@@ -1174,8 +986,8 @@ slots are resolved, any successful claim retires an approval that holds no role,
 and the alias this import published is then what that reference's next pin
 acquires cache-first (a changed valid cache alias can supply different content;
 no historical approval is restored). Neither verb moves a retained default or a project default
-— the recovery of an interrupted run of 0.7.46 or earlier is the one exception,
-below — and a default-tier launch keeps booting its own digest (issue #392).
+— the store's own journal recovery, below, is the one exception —
+and a default-tier launch keeps booting its own digest (issue #392).
 
 Because approval is part of the operation, both verbs need a usable `HOME` and a
 readable approval store, checked before Docker runs and before anything is
@@ -1271,7 +1083,8 @@ Output is tab-separated, sorted by canonical reference then rendered
 platform, with one approval per row. DIGEST is the full approved child
 digest; REVISION is its opaque global approval token, not a replacement
 count. ROLES and UNRESOLVED each use `boot`, `output`, `boot+output` or
-`none`, joined in boot/output order. A legacy approval can show `none` with
+`none`, joined in boot/output order. An approval whose roles were never recorded
+can show `none` with
 `boot+output` unresolved, or with one slot unresolved after the other slot
 was claimed. **No held role does not mean safe to drop.** Only both
 known-absent roles justify retirement; listing changes nothing.
@@ -1293,7 +1106,7 @@ contain private registry names; its diagnostic logs never include the
 listing. It is offline, needs no healthy configuration, runtime or cache,
 and creates no file, directory or lock. It reports recorded approvals, not
 availability, running guests or the source a new launch would select;
-`image show` retains that last meaning unchanged.
+`image show` reports that last one.
 
 In the boot-image section, `doctor` reports this project's host platform only:
 
@@ -1504,11 +1317,9 @@ the minimal boot contract.
 
 #### Explicit builds and archive import
 
-**Changed in 0.5.0:** `agent-vm build` is now `agent-vm image build` (same
-options and behavior, except the completion notice is printed on stdout).
-There is no alias: `agent-vm build` now fails as an unknown command, and a
-configured tool may now be named `build` — with such a tool,
-`agent-vm build …` launches it instead. A tool named `image` is refused as reserved.
+`agent-vm build` is not a verb: builds go through `agent-vm image build`, whose
+completion notice goes to stdout. A configured tool may be named `build`, and
+`agent-vm build …` then launches it; `image` is a reserved tool name.
 
 ```text
 Dockerfile/context → image build → completed anonymous OCI archive
@@ -1627,8 +1438,7 @@ not serialized, and a rollback can revert that writer's commit.
 
 An approval this binary establishes carries content evidence for its digest, so a
 digest key an archive later overwrites is repaired from it on the next launch; an
-approval written by an older agent-vm has none, so that one overwrite is not
-repairable. See
+approval that carries none cannot repair that overwrite. See
 [If an approved image is reported unavailable](#if-an-approved-image-is-reported-unavailable).
 
 Build prints the `--image` value to launch with on stdout. Import prints the
@@ -1864,12 +1674,12 @@ The direct runner takes them in the same position: `agent-vm [launch options] ru
 or the equivalent `agent-vm [launch options] -- PROGRAM [ARG…]` — see
 [Direct commands](#direct-commands).
 
-> **Changed in 0.4.0:** launch options moved before the tool verb. Write
-> `agent-vm --mount ~/ref pi`, not `agent-vm pi --mount ~/ref`. Old-order flags are now
-> forwarded to the tool **without a warning**, so update scripts. `agent-vm <tool> --help` now
-> shows the tool's help; use `agent-vm --help` for launch options and `agent-vm help <tool>`
-> for examples. A `--` after the verb is forwarded too, so `agent-vm pi -- -- …` becomes
-> `agent-vm pi -- …`.
+> **A flag after the verb belongs to the tool.** Write
+> `agent-vm --mount ~/ref pi`, not `agent-vm pi --mount ~/ref`: the second form
+> forwards the flag to Pi **without a warning**. `agent-vm <tool> --help` shows
+> the tool's help; use `agent-vm --help` for launch options and `agent-vm help
+> <tool>` for examples. A `--` after the verb is forwarded too, so
+> `agent-vm pi -- -- …` becomes `agent-vm pi -- …`.
 
 Available launch options:
 
@@ -2071,9 +1881,9 @@ fresh-state guarantee. Image-capability furniture such as the Chrome DevTools MC
 entry in `claude.json` is retained: it belongs to the image, not to a catalog
 entry.
 
-> **Changed in 0.7.3: `run` is reserved.** A tool declared with `name = "run"`
-> is refused with a rename diagnostic. Rename it (for example `run-tool`) and
-> launch it by the new name, or use `agent-vm run PROGRAM` for a direct launch.
+> **`run` is reserved.** A tool declared with `name = "run"` is refused with a
+> rename diagnostic. Rename it (for example `run-tool`) and launch it by the new
+> name, or use `agent-vm run PROGRAM` for a direct launch.
 
 **Input.** When the launch streams — stdin is a pipe, a file or a heredoc, or
 `-T`/a redirected stdout selected streaming despite a terminal — the program owns
@@ -2089,7 +1899,7 @@ Bytes are forwarded unchanged, including NUL and non-UTF-8 bytes: the Unicode
 rule above is a rule for argv, not for stdin. Host EOF closes the guest's stdin,
 so an empty input and a command that waits for EOF both terminate normally.
 
-That ownership is exclusive to a direct launch: a `shell` launch keeps the legacy
+That ownership is exclusive to a direct launch: a `shell` launch keeps its own
 ordering, so a hook that reads stdin can block there. On a direct launch the
 image seed hooks, the IPv6-nameserver strip and the project's
 `.agent-vm.runtime.sh` run with stdin at `/dev/null` and see EOF, while their
@@ -2254,10 +2064,10 @@ Limits worth stating plainly:
 - `rw` exposes shared `config` and `hooks`: a hook the guest writes runs on the host the next
   time Git runs there.
 
-Upgrading from 0.7.36: the old workaround, a **writable** `mounts = ["…/main/.git"]` entry or
-`--mount …/main/.git`, is now refused on a default launch: the automatic read-only bind and
-that declaration disagree at one guest path. The refusal is deliberate (an equivalent
-declaration merges, a different one is refused), and there is a remedy for every intention:
+A **writable** `mounts = ["…/main/.git"]` entry (or `--mount …/main/.git`) is
+refused on a default launch: the automatic read-only bind and that declaration
+disagree at one guest path. The refusal is deliberate (an equivalent declaration
+merges, a different one is refused), and there is a remedy for every intention:
 
 - history only — make the entry `:ro`, or drop it and let the automatic bind do the work;
 - write access — add `--git-mount=rw`, which is the *same* declaration as a writable entry, so
@@ -2285,7 +2095,7 @@ see [Config mounts (user config)](#config-mounts-user-config).
 |---|---|
 | `HOST[:GUEST]`, `:rw` | directory, live writable bind |
 | `:ro` | directory or regular file, read-only bind |
-| `:follow-links`, `:ro:follow-links` | read-only discovery of resolved directory targets (unchanged; see below) |
+| `:follow-links`, `:ro:follow-links` | read-only discovery of resolved directory targets (see below) |
 | `:fork` | directory root copied once into project state; nested link text preserved |
 | `:fork:follow-links` | directory root copied once; symlink targets materialized into the copy |
 | `:exclude=REL` | only with `:fork`; repeatable, normalized seed omissions |
@@ -2369,8 +2179,8 @@ automatically.
 
 Fork identity is versioned, and the current version is **v3** (the [host Pi
 credential rule](#host-pi-credential-files-are-never-mounted) did not exist in
-v2). Every fork from an earlier build is therefore re-copied once from its
-source; the old directory is not deleted, and the launcher prints its exact
+v2). A fork from an earlier build is therefore re-copied once from its source;
+the old directory is not deleted, and the launcher prints its exact
 path — `A fork from an earlier agent-vm build is no longer used: … It may
 contain a copy of a host credential file — remove it` — so nothing is left
 buried in state. **That notice repeats on every launch until the printed
@@ -2493,7 +2303,7 @@ config mounts still apply. It disables the automatic selection and its
 preparation only. Explicit `--mount` (including `--mount set:NAME`, which still
 applies a [named set](#named-mount-sets)), credentials, persisted
 paths, agent-vm's own project/state mounts, egress authority, and every config
-check (schema, mount sets, references and cycles, file trust) are unchanged: a
+check (schema, mount sets, references and cycles, file trust) still apply: a
 broken or untrusted mount config still fails the launch, because that is a
 `config::load` error and the flag cannot run before it. It is also a usage error
 on a built-in verb (`agent-vm --no-config-mounts doctor`), like every other launch
@@ -2534,10 +2344,10 @@ written straight into the defaults list or a tool list has no set to name.
 header when `--mount` still mounts something. Expect no section at all when
 there is nothing to report: no declared mount, nothing withheld.
 
-> **Added in 0.7.4.** ADR-0046 records why the file-trust rule, the merge rule
-> and the preflight order are what they are. Named mount sets arrived in 0.7.13
-> (below); tool-specific mount lists arrived in 0.7.15
-> ([below](#tool-specific-config-mounts)).
+> ADR-0046 records why the file-trust rule, the merge rule and the preflight
+> order are what they are. Named mount sets are the next section;
+> tool-specific mount lists are in
+> [Tool-specific config mounts](#tool-specific-config-mounts).
 
 ### Named mount sets
 
@@ -2600,7 +2410,7 @@ and `..` is kept lexical rather than normalized. A valid bare word is **refused*
 in both routes — `mounts = ["agent"]` names neither the set nor the path — with a
 sentence that offers `set:NAME` for the set and `./NAME` (config) or an absolute
 path (`--mount`) for the path. Everything else goes to the path grammar and is
-refused as it always was (`~x`, `$X`, `a b`).
+refused there (`~x`, `$X`, `a b`).
 
 **Everything is validated at load, whether or not anything selects it.** Unknown
 names, an invalid definition and a set-reference cycle are config errors, in an
@@ -2658,14 +2468,14 @@ preflight, naming `mount_sets["NAME"][I] in "<file>"`, unless an already
 initialized `:fork` copy is reusable. A sets-only config is authority-bearing
 exactly like one with `mounts`, in every tier: a set table loads in the user
 config, the project config and a sourced file, and selects nothing until a launch
-names it. Only the compiled-in catalog still refuses one, by presence. Project
+names it. Only the built-in config still refuses one, by presence. Project
 sites resolve through the same scope `--mount` does — `set:NAME` for the one file
 that declares it, `set:ALIAS:NAME` to name the holder outright.
 
-> **Added in 0.7.13.** ADR-0048 is the accepted design for named sets,
+> ADR-0048 is the accepted design for named sets,
 > [ADR-0046](docs/adr/0046-verified-user-config-mounts.md) the verified-file rule
-> they inherit. Tool-level `mounts` and tier-local tool mount inheritance arrived
-> in 0.7.15 — see [Tool-specific config mounts](#tool-specific-config-mounts).
+> they inherit. Tool-level `mounts` and tier-local tool mount inheritance are
+> [Tool-specific config mounts](#tool-specific-config-mounts).
 
 ### Tool-specific config mounts
 
@@ -2717,13 +2527,13 @@ explicit --mount
 
 #### `tools` inherits mounts, including for the shell
 
-> **A declared `shell` no longer has an implicit wildcard.** Its `tools` list is
-> `[]` unless you write one, so the mounts it carries are its own; the effective
+> **A declared `shell` has no implicit wildcard.** Its `tools` list is `[]`
+> unless you write one, so the mounts it carries are its own; the effective
 > `default_tools` grant belongs to the bare shell route (a project entry or the
 > built-in fallback), and that grant is what can expose the host paths and Pi
-> fork your agent tools select. The wildcard is retired, not merely changed:
-> `tools = ["*"]` is refused. `tools = []` and `--no-config-mounts` keep their
-> effects, and the built-in fallback's own list is empty.
+> fork your agent tools select. `tools = ["*"]` is refused. `tools = []` and
+> `--no-config-mounts` keep their effects, and the built-in fallback's own list
+> is empty.
 
 #### Complete copyable catalog
 
@@ -2861,14 +2671,14 @@ absolute: a relative `AGENT_VM_STATE_DIR` is refused, and a relative
 [Recovering from a forward-migrated microsandbox db](#recovering-from-a-forward-migrated-microsandbox-db)).
 
 `ro` and `:fork` are fine under this guard; a bind strictly inside the directory
-is also allowed. Pi's separate policy still applies. **0.3.0 breaks launching
-from `$HOME` for everyone**, not just Pi users. Run from a project directory,
-mount read-only or a narrower source, or relocate `AGENT_VM_STATE_DIR` when
-state or guest home exposes authority. Forking a broad home copies everything,
-so prefer a narrower source.
+is also allowed. Pi's separate policy still applies. **Launching from `$HOME` is
+refused for everyone**, not just Pi users. Run from a project directory, mount
+read-only or a narrower source, or relocate `AGENT_VM_STATE_DIR` when state or
+guest home exposes authority. Forking a broad home copies everything, so prefer
+a narrower source.
 
-**Project configs are protected too (0.8.0).** Each project's config now lives
-*inside* this directory
+**Project configs are protected too.** Each project's config lives *inside* this
+directory
 (`~/.config/agent-vm/projects/<project-id>/config.toml`), where "a bind strictly
 inside is allowed" would otherwise let a guest write a later launch's project
 config. So `projects/` and **every** project's directory are measured as routes
@@ -2879,9 +2689,8 @@ project's directory (say `projects/<project-id>/sub`) is still allowed, and
 
 Every launch also refuses a regular `config.toml` or `allowances.json` with
 more than one hard link (or any link count other than one), even without network
-settings — and, since 0.8.0, every measured
-`projects/<project-id>/config.toml`, `pins.json`, and (since 0.8.17)
-`github-repos.json`. Review the file's launch-authorizing
+settings — and every measured `projects/<project-id>/config.toml`, `pins.json`,
+and `github-repos.json`. Review the file's launch-authorizing
 contents, then remove its other names before launching. Non-launch verbs still
 work. Because every project is measured, an unrelated project's uninspectable
 route or hard-linked config also blocks launches: that is deliberate, because
@@ -2895,7 +2704,7 @@ them would leave authority unmeasured.
 aliases remain #322/#321. See [ADR-0038](docs/adr/0038-config-dir-exposure-guard.md)
 for the trusted boundary and accepted gaps.
 
-**Two more host-only stores are guarded (0.7.43).** The same rule now covers
+**Two more host-only stores are guarded.** The same rule covers
 `MSB_HOME` (where the runtime writes every sandbox's refusal log) and this
 project's `<state root>/<hash>.sessions` directory (where `agent-vm access`
 reads them). In addition, a bind **in any mode** — `:ro` and `:fork` included —
@@ -2909,12 +2718,12 @@ See [ADR-0064](docs/adr/0064-read-only-refusal-feed.md) and
 ### Moving the state root
 
 If your state root is inside the project you launch from, or under a writable
-`--mount`, every launch from there now refuses with a message naming
+`--mount`, every launch from there refuses with a message naming
 `<hash>.sessions` and this section. Move it once:
 
-1. **Stop every session of the affected projects.** An older agent-vm installs
-   no guard, so a guest of a *running* session can still write `.sessions` while
-   you move its state.
+1. **Stop every session of the affected projects.** A running session launched
+   before this guard existed still lets its guest write `.sessions` while you
+   move its state.
 2. Choose a state root outside every project you launch from, for example
    `export AGENT_VM_STATE_DIR=~/.avm`. Launching from, or mounting, a narrower
    directory works too, and needs no move.
@@ -3022,9 +2831,9 @@ included, enables it.
 | `AGENT_VM_MEMORY_GIB` / `AGENT_VM_CPUS` | same as `--memory` / `--cpus`; an invalid environment-sourced value is refused without being shown |
 | `AGENT_VM_ROOT` | same as `--root` (accepted: `1`/`true`/`yes`/`on`) |
 
-`AGENT_VM_BASE_IMAGE`, `AGENT_VM_LAYER` and `AGENT_VM_YES` are no longer read.
-They are ordinary unread environment variables now — a launch that still
-exports one boots normally.
+`AGENT_VM_BASE_IMAGE`, `AGENT_VM_LAYER` and `AGENT_VM_YES` are not read at all.
+They are ordinary unread environment variables, and a launch that exports one
+boots normally.
 
 ## Shared microsandbox image cache
 
@@ -3048,7 +2857,7 @@ left over in a shell profile opts you in on the next run.
 What stays private: `db/`, `tls/`, `secrets/`, and `sandboxes/` remain under
 `MSB_HOME`; only the cache is shared. `libkrunfw` is
 unaffected (resolved via `MSB_PATH`, not the cache override), so the
-shadowing protection above is unchanged.
+shadowing protection above still holds.
 
 Caveat: only enable this when the other `msb`'s version is close to the
 vendored fork's — the on-disk cache format (erofs/vmdk/manifest schema) is
@@ -3081,7 +2890,7 @@ when `credentials.yaml` is unusable — the only state in which it can claim one
 those names — and that row's path actually came from `AGENT_VM_STATE_DIR`,
 `XDG_STATE_HOME` or `XDG_CACHE_HOME`: the row keeps its label, names that
 variable, and says the value is not shown (#353). A `$HOME`-derived path prints
-as it always did, and `--reset-msb-db` names the db it moves, because that
+unredacted, and `--reset-msb-db` names the db it moves, because that
 recovery command needs the path. This is the first
 thing to run when an in-VM agent comes up signed out. See
 [Credentials](#credentials).
@@ -3217,9 +3026,8 @@ so one project has one id across every store. `<project root>` is the canonical
 current directory, so a symlinked cwd names the same project as the real path.
 
 A repository config is **not** auto-loaded: `<project root>/.agent-vm/config.toml`
-is read only when the host-managed project config declares it as a source; no
-backwards-compatible auto-loading is kept (see [Legacy in-repo
-`.agent-vm/config.toml`](#legacy-in-repo-agent-vmconfigtoml)). `image set-default`
+is read only when the host-managed project config declares it as a source (see
+[In-repo `.agent-vm/config.toml`](#in-repo-agent-vmconfigtoml)). `image set-default`
 may create the invoking project's verified `projects/<project-id>/config.toml`;
 it creates no other project's config. Interactive source approval may write pins
 only beside an existing project config. `agent-vm config show` reports the
@@ -3243,7 +3051,7 @@ store inside the project you are launching from, is refused before the file is
 opened. Every refusal names the file. That is stricter than the user tier, whose
 verified read is triggered by the presence of an authority field.
 
-### Legacy in-repo `.agent-vm/config.toml`
+### In-repo `.agent-vm/config.toml`
 
 If a repository still ships `.agent-vm/config.toml`, agent-vm ignores it and
 `agent-vm doctor` says so at the end of `==> tool configuration`:
@@ -3256,7 +3064,7 @@ To use it, review it and source it from this project's config: run
 
 The note does not change the exit status and appears whether the configuration
 loaded or failed. It disappears once the project config **sources** the file. To
-migrate:
+source it:
 
 1. review the in-repo file — it may have come from a branch you do not trust;
 2. run `agent-vm config edit` in that project and add a source entry inside the
@@ -3567,11 +3375,11 @@ path = "./.agent-vm/config.toml"
   written after a table header (`[network]`, `[[tools]]`, `[[sources]]`): TOML
   scopes it into that table, where nothing reads it, so the refusal names the
   header and says the line belongs above the first one.
-- **BREAKING (0.8.3): the old string list is refused.** `sources = ["repo
-  ./x.toml"]` and `sources = ["home:trust ~/.config/agent-vm/config.toml"]` no
-  longer load; each string entry reports the `[[sources]]` migration instead.
+- **A string list is refused.** `sources = ["repo
+  ./x.toml"]` and `sources = ["home:trust ~/.config/agent-vm/config.toml"]` do
+  not load; each string entry reports the `[[sources]]` table form instead.
   Convert `"<alias>:trust <path>"` to a table with `trust = true` (and add
-  `allow = true` if you relied on that file's top-level `image`, `mounts`,
+  `allow = true` if you rely on that file's top-level `image`, `mounts`,
   `[network]` or `default_tools`), and `"<alias> <path>"` to a table without
   attributes.
 - **An omitted `sources` key** means the single implicit entry `{ name = "home",
@@ -3653,7 +3461,7 @@ than truncating a large review; approving reloads once, so a still-unapproved
 hash is a fresh refusal rather than a second question.
 
 The refusal names `agent-vm config diff` and `agent-vm config approve`. Both
-ship in this release: `diff` prints the same review without a terminal, and
+work without a terminal: `diff` prints the same review, and
 `approve --expect SOURCE=sha256:HEX` records the digest it printed. An eligible
 foreground launch remains the review-and-ask path. The review is exact config
 text, not a redacted secret view: never place secrets in a sourced config. No
@@ -3764,10 +3572,9 @@ herdr_agent = "mytool"               # optional; herdr pane label for a launch o
   all-dots spelling (`.`/`..`), no leading `-`, and not one of the reserved
   subcommands `image`, `setup`, `msb`, `clipboard`, `doctor`, `secret`, `tools`,
   `config`, `_intercept-hook`, `run`, `help`. Names are case-sensitive. Naming a
-  tool `claude` is normal — that is the point. `pull` and `upgrade` are no longer
-  reserved (they were removed as built-ins in 0.7.0), so a configured tool may use
-  them. `tools` is reserved since 0.7.30 (`agent-vm tools print`, #510); `config`
-  since 0.8.9 (`agent-vm config`, #739).
+  tool `claude` is normal — that is the point. `pull` and `upgrade` are not
+  reserved, so a configured tool may use them. `tools` is reserved (`agent-vm
+  tools print`, #510) and so is `config` (`agent-vm config`, #739).
 - `command` — required, nonempty, NUL-free. The guest command name; it is
   never executed by `doctor`.
 - `args` — optional, the default argv prepended to the user's own args unless
@@ -3918,7 +3725,7 @@ differing `network_requests` list is a conflict rather than a merge.
 
 The top-level `image` is **not** merged: the project config's own `image` wins,
 and otherwise the first `allow = true` source in `[[sources]]` order supplies the
-fallback (ADR-0076). There is no compiled-in catalog to fall back to any more: no
+fallback (ADR-0076). There is no compiled-in catalog to fall back to: no
 readable tier declaring a tool leaves only the `shell` fallback and `run`/`--`,
 and an image-only file is a supported way to have no tools.
 
@@ -3995,7 +3802,7 @@ error. Which of the two `pi`s runs bare is the project's declaration: a project
 `pi` wins the bare name; otherwise the bare name is in conflict, so launch
 `home:pi` or `repo:pi` (or settle a `default_tools` entry with `use_tools`).
 
-Migration, per file that fails:
+The fix, per file that fails:
 
 ```toml
 # Before — the project relied on the user config's `pi`.
@@ -4443,7 +4250,7 @@ commands. Running `/login` *inside* the guest cannot work — the OAuth
 hook accepts only a refresh grant carrying the placeholder refresh
 token, so an authorization-code exchange is rejected and Claude Code
 reports a bare `OAuth error: Request failed with status code 400`.
-A Claude launch with no usable host credential now fails before boot
+A Claude launch with no usable host credential fails before boot
 rather than starting a signed-out agent.
 
 Run `agent-vm doctor` to see what was found on the host, when the Claude
@@ -4748,8 +4555,9 @@ because removing them would change launcher configuration. Same-uid inspection
 of the launcher, including Linux `/proc/<pid>/environ`'s initial environment
 block, is out of scope ([ADR-0025](docs/adr/0025-yaml-credential-shielding.md)).
 
-**Migration since 0.3.9:** an exported `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` is no
-longer copied into the guest. To use them through shielding:
+**Exported keys stay on the host.** An exported
+`ANTHROPIC_API_KEY`/`OPENAI_API_KEY` is not copied into the guest. To use one
+through shielding:
 
 ```yaml
 credentials:
@@ -4798,8 +4606,8 @@ credentials:
 in your SecretSpec manifest (default: `apiKey.name`). Everything else about the
 entry — `required`, `apiKey`, `inject`, the origin/header/format rules, the
 ownership rules for `apiKey.name` and replacement of a same-named built-in —
-works exactly as for the other two sources. `source: keychain` may now be written
-literally; it is still the default.
+works exactly as for the other two sources. `source: keychain` may be written
+literally; it is the default.
 
 The `secretspec:` table is allowed only with `source: secretspec`, and only in
 user configuration: no project file can select this source. `executable` and
@@ -5590,37 +5398,22 @@ loop, a permission failure) is `unknown`, not claimed gone. A damaged, untrusted
 unreadable or replaced file makes `doctor` exit nonzero *after* every later
 section has printed.
 
-> **Upgrade note (0.7.31): `tool:PORT` hostnames.** An `allow_egress` entry that
-> starts with `tool:` in any ASCII case — other than a `tool://…` URL, which is
-> still refused as an unsupported scheme — is now an **egress reference**, not an
-> allowance. Before
-> 0.7.31, `tool:8443` meant the hostname `tool` on port 8443. The texts whose
-> meaning changes are exactly every ASCII-case variant of `tool:P` for canonical
-> decimal `P` in 1–65535 except 53 and 853.
-> This is **not fail-closed**: if your user config declares a tool named `P`
-> that has `network_requests`, the entry now silently grants *that tool's*
-> requests — possibly different hosts and ports. If it declares no such tool,
-> the entry is an error instead. Texts that were previously invalid (`tool:0`,
-> `tool:0443`, `tool:53`, `tool:65536`) can now resolve too, for a tool of that
-> name. Rewrite such entries as `tcp://tool:P` **before upgrading** to keep the
-> old meaning. See [Egress references](#egress-references).
->
-> **Reverted in 0.8.2.** `tool:NAME` was removed
-> ([ADR-0075](docs/adr/0075-explicit-tool-authorization.md)), so `tool:P`
-> means the hostname `tool` on port `P` again — exactly the pre-0.7.31 reading,
-> and `tool:NAME` is a port error. Nothing is re-granted silently: an entry naming
-> a tool is now a load error naming its position.
-
-> **Upgrade note (0.7.32): `set:PORT` hostnames.** An `allow_egress` entry that starts with `set:` in any ASCII case — other than a `set://…` URL, which is still refused as an unsupported scheme — is now an **egress set reference**, not an allowance. Before 0.7.32, `set:8443` meant the hostname `set` on port 8443. The texts whose meaning changes are exactly every ASCII-case variant of `set:P` for canonical decimal `P` in 1–65535 except 53 and 853, and texts that were previously invalid (`set:0`, `set:0443`, `set:53`, `set:65536`) can now resolve too.
-> Unlike the `tool:` note above, this one **is fail-closed**: an existing entry names a set, and a file that does not declare one is refused. A trusted user file that declares no `[egress_sets]` refuses the entry as an unknown set; with no user file at all it was "no egress sets" (since 0.8.7 both cases are the one `no file this project reads …` refusal — see below); against an unsafe (symlinked or writable) tools-only file it is the egress-reference refusal. Nothing is silently re-granted — only a later edit that declares a set of that name can grant anything. Rewrite such entries as `tcp://set:P` to keep the old meaning. See [Egress sets](#egress-sets).
->
-> **Updated in 0.8.7 (#738):** a `set:NAME` reference is resolved by the project scope — the project's own set, then a `use_egress` choice, then the one file that declares the name — and `set:ALIAS:NAME` names a holder outright. A bare name that reaches no file is now one refusal, `no file this project reads declares an egress set of that name`, with or without a user config file; the fail-closed property is unchanged. See [Egress sets](#egress-sets).
->
-> **Also in 0.7.32: `egress_sets` is a reserved set name.** The new field is a top-level field, so it is reserved in **both** named-set tables. An existing `[mount_sets]` set called `egress_sets` is now refused at load — `mount_sets[0]: egress_sets is not a mount set; a top-level egress_sets must be written before the first table header (keys after [mount_sets] belong to it)` — and it is not a `set:` in `allow_egress` that also breaks, so the fix is local: rename the mount set. This fails closed; nothing is renamed or silently dropped on your behalf.
+> **`tool:` and `set:` in an allowance.** `tool:NAME` is not an egress reference:
+> a declared tool grants its own `network_requests` when it launches
+> ([ADR-0075](docs/adr/0075-explicit-tool-authorization.md)), so an entry naming
+> a tool is a load error naming its position, and `tool:8443` is the hostname
+> `tool` on port 8443. `set:NAME` **is** a reference, in any ASCII case, and it
+> fails closed: `set:8443` names the egress set `8443`, and a file this project
+> reads must declare it; a `set://…` URL is refused as an unsupported scheme.
+> Write `tcp://tool:8443` or `tcp://set:8443` when you mean the hostnames.
+> `egress_sets` is a top-level field name, so it is reserved in **both** named-set
+> tables and is refused at load —
+> `mount_sets[0]: egress_sets is not a mount set; a top-level egress_sets must be
+> written before the first table header (keys after [mount_sets] belong to it)`.
+> See [Egress references](#egress-references) and [Egress sets](#egress-sets).
 
 Tool-launch guest egress is **denied by default**, including DNS query authorization.
-Before **0.2.0**, the guest reached the public internet by default; agents that
-call provider APIs now need `--allow-internet-egress`, or a TLS hostname
+Agents that call provider APIs need `--allow-internet-egress`, or a TLS hostname
 allowance (`--allow-egress api.example.com`) narrower than the whole internet.
 Grants compose independently. CLI grants apply only to this launch; persisted
 grants come from the user config.
@@ -5844,8 +5637,13 @@ network_requests = ["api.example.com", "git.example.com:8443"]
 - **The bare `shell` route is reserved**: a project `shell` claims it, otherwise
   the shipped fallback does. A user or sourced `shell` is `home:shell` /
   `repo:shell`. See [The `shell` fallback](#the-shell-fallback).
-- **`allow_tools` is refused**, at every readable site, with the migration text
-  in [Changed in 0.8.6](#changed-in-086-allow_tools-is-gone-and-the-declaration-is-the-verb).
+- **`allow_tools` is refused**, at every readable site. Every `[[tools]]`
+  declaration launches itself, so there is no allow list to keep: delete the key,
+  or set `allow = false` on a source that must supply nothing automatically. Move
+  the automatic grants you still want to `default_tools = [...]`, settle a bare
+  name two sources declare with `use_tools` in the project config, launch one
+  file's tool as `<alias>:<tool>`, and approve a pinned source again after
+  editing it.
 - **A shipped template is not a declaration.** Nothing compiled in is
   launchable, so there is no catalog for a declaration to opt out of; a
   `default_tools` entry names a tool the declaring file must declare.
@@ -5900,8 +5698,8 @@ user config therefore cannot grant automatically; declare the list in a regular
 
 #### Declared tools grant their own `network_requests`
 
-`tool:NAME` **is gone** (see the [migration note](#changed-in-082-toolname-is-gone)).
-A declared tool's own requests become this launch's exact `tcp://HOST:PORT`
+`tool:NAME` is not an egress reference; `set:NAME` is the only one. A declared
+tool's own requests become this launch's exact `tcp://HOST:PORT`
 hostname allowances, with no second declaration:
 
 ```toml
@@ -5959,10 +5757,10 @@ only the ones a flag added.
 
 ### Egress references
 
-`set:NAME` is now the only egress reference. It grants the compiled closure of a
+`set:NAME` is the only egress reference. It grants the compiled closure of a
 `[egress_sets]` entry — see [Egress sets](#egress-sets). The
 verified-read requirement, entry-level attribution, the closure budget and the
-"declaring grants nothing" rule are all unchanged.
+"declaring grants nothing" rule all apply to it.
 
 ### Egress sets
 
@@ -6022,7 +5820,7 @@ user config.toml (one verified read)
 Rules:
 
 - **Sets live in any file.** A project config and every sourced file may declare
-  `[egress_sets]`, and the built-in catalog still refuses one by presence, empty
+  `[egress_sets]`, and the built-in config refuses one by presence, empty
   table included: `egress_sets cannot be declared by the built-in config; declare
   sets in a project or sourced config and select them with set:NAME`. A sourced
   file's `set:NAME` resolves inside that file; the project config and the command
@@ -6144,9 +5942,6 @@ persisted egress references in "/path/to/project/config.toml" [network]:
   set:home:corp (user config "/home/u/.config/agent-vm/config.toml") -> tcp://git.home.example:443
 ```
 
-Upgrading is where this can surprise you: see the
-[0.7.32 upgrade note](#ports--egress).
-
 ### DNS and launch behavior
 
 | grants | DNS queries |
@@ -6200,9 +5995,7 @@ of it: a tool's `network_requests` fold over its own `tools` closure, and a
 are authority: the launch grants each name as an exact hostname allowance (see
 [Tool authorization](#tool-authorization-the-declaration-is-the-verb)), so
 nothing is unmet, and with no declaration there is no tool whose requests could
-be reported (ADR-0083). ADR-0039's renderer and its `built-in defaults` label
-were deleted in 0.8.20
-([#783](https://github.com/gregwebs/agent-vm/issues/783)); `agent-vm doctor` is
+be reported (ADR-0083). `agent-vm doctor` is
 where a resolved tool's list is visible, as `network_requests=…` with `(own N)`
 when its closure adds more than it declares.
 
