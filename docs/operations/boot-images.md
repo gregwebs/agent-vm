@@ -1121,7 +1121,10 @@ marker/wrapper.
 
 **Failures:** a missing/unrunnable Bash yields an image-contract diagnostic; a
 missing selected program prints a contract message and exits **127**. There is
-never an install, a fallback image, or host execution.
+never an install, a fallback image, or host execution. The guarded program is
+the launched tool's own `command`: for `agent-vm shell -- <cmd>` that is the
+interactive shell itself, while `<cmd>` is that shell's payload, so a missing
+payload command is bash's own **127**, not this contract's.
 
 Minimal example:
 

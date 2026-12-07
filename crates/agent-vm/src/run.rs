@@ -3533,6 +3533,13 @@ impl AgentShellLine<'_> {
     /// is missing, not a regular file, or not executable by this guest user
     /// exits through the normal teardown with the contract message and
     /// [`image_contract::MISSING_PROGRAM_EXIT`] (#258).
+    ///
+    /// Only the launched tool's own program is guarded. For `agent-vm shell -- <cmd>`
+    /// that program is the interactive shell itself; the user's words are that
+    /// shell's `-c` payload and are deliberately **not** looked up here (#140). A
+    /// payload is an arbitrary shell program — a pipeline, a builtin, a relative
+    /// path, another `bash -c` — so a presence check could only refuse legitimate
+    /// commands; a payload command that is missing answers with bash's own 127.
     fn program_guard(&self) -> String {
         match self.guard {
             ProgramGuard::ImageContract => self.image_contract_guard(),
@@ -5690,6 +5697,27 @@ mod tests {
         );
         assert!(
             line.contains("exec -- 'codex' 'exec' 'don'\\''t'"),
+            "got: {line}"
+        );
+    }
+
+    /// #140: the guard covers the launched tool's program, not the interactive
+    /// shell's payload. For `agent-vm shell -- echo hi` the guarded program is the
+    /// shell itself and `echo hi` stays inside the `-c` argument, so a payload
+    /// command that does not exist answers with bash's own 127 rather than the
+    /// image-contract refusal (which would have to guess at a shell program).
+    #[test]
+    fn the_shell_payload_is_not_pre_checked_by_the_program_guard() {
+        let catalog = default_catalog();
+        let shell_args = inner_argv(
+            tool(&catalog, "shell"),
+            vec!["echo".to_string(), "hi".to_string()],
+        );
+        let line = shell_line("/work/proj", "alpine:3.22", "bash", &shell_args);
+        assert!(line.contains("_avm_command='bash'"), "got: {line}");
+        assert!(!line.contains("_avm_command='echo'"), "got: {line}");
+        assert!(
+            line.contains(r#"exec -- 'bash' '-O' 'histappend' '-c' ''\''echo'\'' '\''hi'\'''"#),
             "got: {line}"
         );
     }
