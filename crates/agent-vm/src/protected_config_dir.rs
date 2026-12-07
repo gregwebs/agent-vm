@@ -1464,9 +1464,9 @@ fn remedy(bind: CoreBind, root: &Path, purpose: StorePurpose, home: Option<&Path
     // A store that is not the per-`$HOME` authority dir is agent-vm's own state
     // (ADR-0064). There is no narrower project directory to offer when the
     // state root itself sits inside the project, so the remedy is the documented
-    // move (USAGE, "Moving the state root").
+    // move (docs/operations/troubleshooting.md, "Moving the state root").
     if purpose != StorePurpose::LaunchAuthority && bind == CoreBind::ProjectDir {
-        return "Move agent-vm's state root outside the project (see \"Moving the state root\" in USAGE.md), or run agent-vm from a directory that does not contain it.";
+        return "Move agent-vm's state root outside the project (see \"Moving the state root\" in docs/operations/troubleshooting.md), or run agent-vm from a directory that does not contain it.";
     }
     match bind {
         CoreBind::ProjectDir if Some(root) == home => {

@@ -10992,7 +10992,7 @@ const N1_ACCESS: &str =
 const CORRUPT_MESSAGE: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json is damaged; restore its intended records from backup or deliberately move it aside to reset approvals";
 
 /// The literal v1 refusal, likewise pinned.
-const N1_V1: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json uses the host-wide version 1 format, which this agent-vm no longer reads: approvals are now per project. Archiving it resets approvals, and mutable tags may then resolve to newer content; see \"Upgrading from host-wide approvals\" in USAGE.md";
+const N1_V1: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json uses the host-wide version 1 format, which this agent-vm no longer reads: approvals are now per project. Archiving it resets approvals, and mutable tags may then resolve to newer content; see \"Upgrading from host-wide approvals\" in docs/operations/image-pins.md";
 
 /// The architecture this host is *not*, so a foreign record can never be this
 /// host's by accident.
@@ -12517,10 +12517,10 @@ fn pins_usage_example_matches_literal_output() {
     // The USAGE console example, extracted by its command line rather than
     // retyped, must be those same bytes: a byte slice up to the closing fence, so
     // no line-ending normalization can hide a difference.
-    let usage = include_str!("../../../USAGE.md");
+    let usage = include_str!("../../../docs/operations/image-pins.md");
     let section = usage
-        .split_once("### Inspecting approved images")
-        .expect("USAGE has the shipped section")
+        .split_once("## Inspecting approved images")
+        .expect("the image-pins page has the shipped section")
         .1;
     let after_command = section
         .split_once("$ agent-vm image pins\n")

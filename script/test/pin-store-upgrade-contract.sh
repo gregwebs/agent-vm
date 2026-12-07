@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Contract test for the USAGE upgrade/rollback procedure (#532, spec R13).
+# Contract test for the documented upgrade/rollback procedure (#532, spec R13).
 #
-# The blocks in USAGE are the only place the operator-facing procedure exists:
+# The blocks in docs/operations/image-pins.md are the only place the operator-facing procedure exists:
 # npm installs ship no scripts, so the text itself is the program. This runs that
 # text verbatim — extracted by marker, never retyped — against fixture HOMEs,
 # including fault injection for every command whose failure must stop it. A
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd)"
-DOC="${1:-$REPO_ROOT/USAGE.md}"
+DOC="${1:-$REPO_ROOT/docs/operations/image-pins.md}"
 OUTER_SH="${PIN_CONTRACT_SH:-/bin/sh}"
 INNER_BASH="${PIN_CONTRACT_BASH:-/bin/bash}"
 

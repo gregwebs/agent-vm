@@ -707,7 +707,7 @@ fn check_socket_path_len(socket_path: &Path, sandbox_name: &str) -> Result<()> {
 /// msb reading that file, so agent-vm must never set `MSB_CONFIG_PATH`.
 /// When the flag is unset/falsey, `config.json` is never read or written —
 /// flipping the flag off later does NOT revert an already-written
-/// `config.json`; see USAGE.md's *Reverting is a manual step*.
+/// `config.json`; see docs/operations/troubleshooting.md's *Reverting is a manual step*.
 ///
 /// Idempotent. Returns the path that was pinned.
 /// Set the process-wide MSB_HOME before Tokio starts, without creating it.
@@ -729,7 +729,7 @@ pub fn ensure_msb_home(dir: &Path) -> Result<()> {
     // `~/.microsandbox/cache` a separately-installed msb uses. Off by
     // default; when unset/falsey we do NOT read or write config.json at all
     // (today's behaviour). db/tls/secrets/sandboxes stay private under
-    // MSB_HOME. See doc comment above + USAGE.md's *Shared microsandbox
+    // MSB_HOME. See doc comment above + docs/operations/troubleshooting.md's *Shared microsandbox
     // image cache*.
     if crate::env_flag::enabled(SHARE_MSB_CACHE_ENV) {
         let cache_dir = resolve_shared_cache_dir()?;
