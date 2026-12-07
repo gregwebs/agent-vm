@@ -33,7 +33,7 @@
 # instead of `agent-vm`. It is host-only metadata and never reaches the guest.
 # Each shipped agent's hint is its own name; `dsh` and `shell` omit it because
 # neither is an agent herdr recognizes, and a wrong label is worse than none.
-# See "Running under herdr" in USAGE.md.
+# See "Running under herdr" in docs/operations/troubleshooting.md.
 #
 # The rule that makes a tool's `env` safe — publication order, precedence, and
 # the HOME/USER/LOGNAME rejection — is documented in ADR-0016. This file only

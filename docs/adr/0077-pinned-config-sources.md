@@ -226,7 +226,7 @@ its exact `config.toml`, `pins.json` and route remain fail-closed.
   existing source row. It does not claim that the active snapshot is available.
 - Users must keep secrets out of sourced configuration, and change the project
   config with `agent-vm config edit`
-  ([USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config)) rather
+  ([USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config-edit)) rather
   than by editing the printed path by hand.
   **Amended in 0.8.15:** `config diff` and `config approve` (ADR-0085) now provide
   the advertised batch workflow. **Amended in 0.8.19:** `config edit` ships

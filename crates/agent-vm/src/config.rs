@@ -9564,19 +9564,64 @@ mod tests {
 
     /// The published guidance cannot drift from the shipped catalog.
     ///
-    /// The block between the markers in `USAGE.md` is a **complete** replacement
+    /// The block between the markers in `docs/operations/mounts.md` is a **complete** replacement
     /// catalog, so every non-mount field must still equal the compiled default for
     /// that tool: dropping a credential, an argv flag, an env pair or the shell's
     /// `interactive_shell` would let a reader paste a config that silently changes
     /// what their agents do. The mounts are the only intended difference, and their
     /// shape is asserted too.
     ///
+    /// Every field name the typed schema accepts appears in `USAGE.md`'s
+    /// reference tables, so a new field cannot ship undocumented.
+    ///
+    /// The names come from serde's own unknown-field error — the schema is the
+    /// only list, and nothing is restated here.
+    #[test]
+    fn usage_documents_every_config_field() {
+        let usage = include_str!("../../../USAGE.md");
+        let fields = |error: toml::de::Error| -> Vec<String> {
+            let text = error.to_string();
+            let list = text
+                .split("expected one of ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no field list in {text}"));
+            list.split(',')
+                .map(|name| name.trim().trim_matches('`').to_owned())
+                .filter(|name| !name.is_empty())
+                .collect()
+        };
+        let root = fields(
+            toml::from_str::<RawConfig>("unknown = 1")
+                .err()
+                .expect("an unknown root field is refused"),
+        );
+        assert!(root.contains(&"tools".to_owned()), "{root:?}");
+        let tool = fields(
+            toml::from_str::<RawTool>("name = \"t\"\ncommand = \"t\"\nunknown = 1")
+                .err()
+                .expect("an unknown tool field is refused"),
+        );
+        assert!(tool.contains(&"herdr_agent".to_owned()), "{tool:?}");
+
+        let mut missing: Vec<&String> = root
+            .iter()
+            .chain(tool.iter())
+            .filter(|field| !usage.contains(&format!("`{field}`")))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "USAGE.md does not document these config fields: {missing:?}"
+        );
+    }
+
     /// Deliberately loaded through the ordinary verified fixture path — never by
     /// reading the documented paths on the host, which would make a doc test depend
     /// on the operator's filesystem.
     #[test]
     fn documented_tool_mount_catalog_preserves_shipped_nonmount_fields() {
-        const USAGE: &str = include_str!("../../../USAGE.md");
+        const USAGE: &str = include_str!("../../../docs/operations/mounts.md");
         const START: &str = "<!-- tool-mount-catalog -->";
         const END: &str = "<!-- /tool-mount-catalog -->";
         let start = USAGE.find(START).expect("the documented catalog marker") + START.len();

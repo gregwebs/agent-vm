@@ -399,7 +399,7 @@ running for the separate agentd image build.
 
 ### Sharing the OCI image cache with a Homebrew `msb`
 
-This is not macOS-specific — see [Shared microsandbox image cache](USAGE.md#shared-microsandbox-image-cache)
+This is not macOS-specific — see [Shared microsandbox image cache](docs/operations/troubleshooting.md#shared-microsandbox-image-cache)
 in the usage guide, which covers agent-vm on any platform alongside any
 separately-installed `msb` (Homebrew, a distro package, `cargo install`,
 etc.).

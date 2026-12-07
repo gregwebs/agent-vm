@@ -1,14 +1,14 @@
-//! The launch-notice examples in `USAGE.md`, pinned byte for byte, a submodule
+//! The launch-notice examples in `docs/operations/egress.md`, pinned byte for byte, a submodule
 //! of `egress_policy::tests` so the shared helpers (`resolve_saved_with_tools`,
 //! `reference_tools`, `empty_cli`, `REFERENCE_USER_FILE`) are in scope.
 //!
 //! Each block below is one stated launch's notice. The `==> Egress authority:`
-//! header is elided in USAGE (it only names the reader's own config path); every
+//! header is elided in the doc (it only names the reader's own config path); every
 //! other line, in order, is the build's own bytes.
 
 use super::*;
 
-/// The notice as USAGE prints it: every line except the authority header.
+/// The notice as the doc prints it: every line except the authority header.
 fn notice(text: &str) -> String {
     text.lines()
         .filter(|line| !line.starts_with("==> Egress authority: "))
@@ -22,7 +22,7 @@ fn notice_of(authority: &EgressAuthority) -> String {
     notice(&String::from_utf8(out).unwrap())
 }
 
-/// USAGE § Egress references: one reference, three tiers.
+/// the egress page § Egress references: one reference, three tiers.
 #[test]
 fn usage_reference_examples_print_these_bytes() {
     let sets = reference_sets(&[("fetcher", &["api.example.com:443", "git.example.com:8443"])]);
@@ -75,7 +75,7 @@ fn usage_reference_examples_print_these_bytes() {
     );
 }
 
-/// USAGE § Egress sets: the `[egress_sets]` fixture declared there.
+/// the egress page § Egress sets: the `[egress_sets]` fixture declared there.
 fn usage_set_namespace() -> crate::egress_reference::EgressNamespace {
     crate::egress_reference::test_support::user_namespace(
         std::path::Path::new(REFERENCE_USER_FILE),
@@ -87,7 +87,7 @@ fn usage_set_namespace() -> crate::egress_reference::EgressNamespace {
     )
 }
 
-/// USAGE § Egress sets, notices: `[network] allow_egress = ["set:agents"]`, and
+/// the egress page § Egress sets, notices: `[network] allow_egress = ["set:agents"]`, and
 /// the same key naming a tool and the set that nests it.
 #[test]
 fn usage_set_examples_print_these_bytes() {

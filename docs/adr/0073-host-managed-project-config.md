@@ -266,7 +266,7 @@ the commands that treat it as fatal do so exactly as before.
   0.8.19: it publishes the operator's bytes through the same writer and then
   reviews them through the same commit, so changing this file no longer means
   editing its printed path by hand — see
-  [USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config). `trust =
+  [USAGE](../../USAGE.md#editing-the-project-config-agent-vm-config-edit). `trust =
   false` sources are approved by `config approve` or by answering an eligible
   launch's review prompt.
   **Amended in 0.8.7:** #738 landed too — sets are declarations in every tier

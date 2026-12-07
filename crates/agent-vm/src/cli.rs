@@ -2182,6 +2182,46 @@ mod tests {
         }
     }
 
+    /// The published reference is the only place a new flag becomes findable.
+    ///
+    /// Every long option clap accepts, on any command and at any depth, must be
+    /// spelled `--flag` in `USAGE.md`. Internal subcommands (`_...`) and clap's
+    /// own `--help`/`--version` are excluded: they are hidden and are not user
+    /// surface.
+    #[test]
+    fn usage_names_every_cli_option() {
+        use clap::CommandFactory as _;
+        let usage = include_str!("../../../USAGE.md");
+
+        fn walk(command: clap::Command, usage: &str, missing: &mut Vec<String>) {
+            for arg in command.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let Some(long) = arg.get_long() else { continue };
+                if matches!(long, "help" | "version") {
+                    continue;
+                }
+                if !usage.contains(&format!("--{long}")) {
+                    missing.push(format!("--{long}"));
+                }
+            }
+            for sub in command.get_subcommands() {
+                if sub.get_name().starts_with('_') {
+                    continue;
+                }
+                walk(sub.clone(), usage, missing);
+            }
+        }
+
+        let mut missing = Vec::new();
+        walk(Cli::command(), usage, &mut missing);
+        assert!(
+            missing.is_empty(),
+            "USAGE.md does not document: {missing:?}"
+        );
+    }
+
     /// C1: the report's `--all`/`--session` beside a verb are refused, not
     /// accepted-and-dropped.
     ///

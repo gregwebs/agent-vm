@@ -693,7 +693,7 @@ fn legacy() -> anyhow::Error {
         "image pin authority at $HOME/.config/agent-vm/image-pins.json uses the host-wide \
          version 1 format, which this agent-vm no longer reads: approvals are now per \
          project. Archiving it resets approvals, and mutable tags may then resolve to newer \
-         content; see \"Upgrading from host-wide approvals\" in USAGE.md"
+         content; see \"Upgrading from host-wide approvals\" in docs/operations/image-pins.md"
     )
 }
 fn full() -> anyhow::Error {
@@ -2954,7 +2954,7 @@ mod tests {
             let text = format!("{error:#}");
             assert!(text.contains("host-wide version 1 format"), "{text}");
             assert!(text.contains("image-pins.json"), "{text}");
-            assert!(text.contains("USAGE.md"), "{text}");
+            assert!(text.contains("image-pins.md"), "{text}");
             assert!(!text.contains("damaged"), "{text}");
         }
         assert_eq!(std::fs::read(store.record()).unwrap(), bytes);
@@ -3207,7 +3207,7 @@ mod tests {
     /// every OCI command fails until they run it. So the message must carry the
     /// three facts R7 names — the format it found, that archiving resets
     /// approvals, and that a mutable tag may resolve to newer content — and the
-    /// USAGE section it points at must exist, holding exactly the one upgrade
+    /// documented section it points at must exist, holding exactly the one upgrade
     /// and one rollback block an operator is told to paste.
     ///
     /// The section name is taken *from the error*, not restated here, so
@@ -3229,16 +3229,16 @@ mod tests {
             .filter(|quoted| quoted.contains("Upgrading"))
             .unwrap_or_else(|| panic!("the message must quote the section it names: {message}"));
 
-        let usage = include_str!("../../../../USAGE.md");
+        let usage = include_str!("../../../../docs/operations/image-pins.md");
         let heading = usage
             .lines()
             .find(|line| line.trim_start_matches('#').trim() == section);
         assert!(
             heading.is_some(),
-            "USAGE.md has no {section:?} heading for the refusal that quotes it"
+            "image-pins.md has no {section:?} heading for the refusal that quotes it"
         );
         assert!(
-            heading.unwrap().starts_with("###"),
+            heading.unwrap().starts_with("##"),
             "{section:?} must be a section of its own: {}",
             heading.unwrap()
         );
@@ -3250,7 +3250,7 @@ mod tests {
                 assert_eq!(
                     usage.matches(&tag).count(),
                     1,
-                    "USAGE.md must carry exactly one {tag}"
+                    "image-pins.md must carry exactly one {tag}"
                 );
             }
         }
@@ -4789,7 +4789,7 @@ mod tests {
     /// the two were swapped (plan §7's N1 literals).
     const N1_DAMAGED: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json is damaged; restore its intended records from backup or deliberately move it aside to reset approvals";
     const N1_ACCESS: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json could not be accessed or saved";
-    const N1_V1: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json uses the host-wide version 1 format, which this agent-vm no longer reads: approvals are now per project. Archiving it resets approvals, and mutable tags may then resolve to newer content; see \"Upgrading from host-wide approvals\" in USAGE.md";
+    const N1_V1: &str = "image pin authority at $HOME/.config/agent-vm/image-pins.json uses the host-wide version 1 format, which this agent-vm no longer reads: approvals are now per project. Archiving it resets approvals, and mutable tags may then resolve to newer content; see \"Upgrading from host-wide approvals\" in docs/operations/image-pins.md";
     const N1_MALFORMED: &[u8] = b"not json";
 
     /// `project_pins` returns a snapshot type without `Debug` on purpose, so
