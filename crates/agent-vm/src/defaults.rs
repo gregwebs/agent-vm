@@ -29,7 +29,8 @@ pub const CHROME_MCP_CAPABILITY_PATH: &str = "/etc/agent-vm-capabilities/chrome-
 /// the launcher writes (`secrets::chrome_mcp_entry`) must name the same path.
 pub const CHROME_MCP_WRAPPER_PATH: &str = "/usr/local/bin/agent-vm-chrome-mcp";
 
-/// Writable OCI-upper capacity for every sandbox, in mebibytes.
+/// Writable OCI-upper capacity for every sandbox, in mebibytes: the **default** the
+/// `--root-disk` option (`AGENT_VM_ROOT_DISK_GIB`) replaces, not a fixed capacity.
 ///
 /// v0.6.15 unified the writable overlay for an OCI rootfs into
 /// `SandboxBuilder::root_disk()` (the pre-0.6.0 `oci_upper_size()` alias is
@@ -39,6 +40,21 @@ pub const CHROME_MCP_WRAPPER_PATH: &str = "/usr/local/bin/agent-vm-chrome-mcp";
 /// constant. 16 GiB preserves the headroom the pre-migration `gw` fork's
 /// hard-coded ext4-overlay-size patch gave every sandbox.
 pub const WRITABLE_UPPER_MIB: u32 = 16 * 1024;
+
+/// [`WRITABLE_UPPER_MIB`] in the GiB unit `--root-disk` is typed in, so the flag's
+/// default and the capacity constant cannot drift apart.
+pub const WRITABLE_UPPER_GIB: u32 = WRITABLE_UPPER_MIB / 1024;
+
+/// The largest `--root-disk` value the MiB field can hold. clap's range parser refuses
+/// anything above it, which is what makes [`root_disk_mib`]'s multiplication exact:
+/// there is no second bound for a caller to forget.
+pub const MAX_ROOT_DISK_GIB: u32 = u32::MAX / 1024;
+
+/// The writable-upper capacity, in the MiB unit the runtime takes.
+pub fn root_disk_mib(root_disk_gib: u32) -> u32 {
+    debug_assert!(root_disk_gib <= MAX_ROOT_DISK_GIB);
+    root_disk_gib * 1024
+}
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +121,22 @@ mod tests {
                     "sha256:bbfd3732893d5f76eb3dfd3d2e5f7779982b98adaa0be6b73be8084300f88a3b"
                 ),
             ]
+        );
+    }
+
+    /// The two units cannot drift, and the largest accepted value still fits the MiB
+    /// field the runtime takes — the bound clap's range parser enforces.
+    #[test]
+    fn the_root_disk_units_agree_and_its_maximum_fits() {
+        assert_eq!(super::WRITABLE_UPPER_GIB, 16);
+        assert_eq!(
+            super::root_disk_mib(super::WRITABLE_UPPER_GIB),
+            super::WRITABLE_UPPER_MIB
+        );
+        assert_eq!(super::root_disk_mib(1), 1024);
+        assert_eq!(
+            super::root_disk_mib(super::MAX_ROOT_DISK_GIB),
+            u32::MAX - 1023
         );
     }
 }

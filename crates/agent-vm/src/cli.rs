@@ -1542,8 +1542,10 @@ fn numeric_launch_env_refusal(
         let Some(value_name) = option.get_value_names().and_then(|names| names.first()) else {
             return false;
         };
-        matches!(env, "AGENT_VM_MEMORY_GIB" | "AGENT_VM_CPUS")
-            && invalid_arg == &format!("--{long} <{value_name}>")
+        matches!(
+            env,
+            "AGENT_VM_MEMORY_GIB" | "AGENT_VM_CPUS" | "AGENT_VM_ROOT_DISK_GIB"
+        ) && invalid_arg == &format!("--{long} <{value_name}>")
     })?;
     let env = option.get_env()?.to_str()?;
     let flag = format!("--{}", option.get_long()?);
@@ -1579,7 +1581,8 @@ fn command_without_launch_env(command: &clap::Command) -> clap::Command {
 }
 
 /// A launch option's environment binding (`AGENT_VM_MEMORY_GIB`, `AGENT_VM_CPUS`,
-/// `AGENT_VM_IMAGE_TAG`) lives on the top-level command, so clap reads and
+/// `AGENT_VM_ROOT_DISK_GIB`, `AGENT_VM_IMAGE_TAG`) lives on the top-level command, so clap
+/// reads and
 /// validates it for every verb. A malformed value must still fail a launch,
 /// but must not take down a built-in that never reads it — `doctor` reports an
 /// unreadable `AGENT_VM_IMAGE_TAG` itself. So retry without those bindings,
@@ -4906,7 +4909,12 @@ mod tests {
 
     fn clear_launch_env() -> crate::test_env::EnvGuard {
         let mut env = crate::test_env::guard();
-        for name in ["AGENT_VM_MEMORY_GIB", "AGENT_VM_CPUS", "AGENT_VM_IMAGE_TAG"] {
+        for name in [
+            "AGENT_VM_MEMORY_GIB",
+            "AGENT_VM_CPUS",
+            "AGENT_VM_ROOT_DISK_GIB",
+            "AGENT_VM_IMAGE_TAG",
+        ] {
             env.remove_var(name);
         }
         env
@@ -5360,6 +5368,7 @@ mod tests {
             [
                 ("memory".to_string(), None, OptionShape::RequiredValue),
                 ("cpus".to_string(), None, OptionShape::RequiredValue),
+                ("root-disk".to_string(), None, OptionShape::RequiredValue),
                 ("no-git".to_string(), None, OptionShape::Flag),
                 ("repo".to_string(), None, OptionShape::RequiredValue),
                 (
@@ -5823,6 +5832,87 @@ mod tests {
             ceiling(2, 4),
             "--memory outranks AGENT_VM_MEMORY_GIB"
         );
+    }
+
+    /// #531: `--root-disk` is carried as the GiB value it was typed in, defaults to
+    /// the writable-upper capacity, and both of its refusals — zero, and a size the
+    /// MiB field cannot hold — are clap's own range parser while parsing, so no
+    /// launch route reaches a builder with an unbootable disk. A value the
+    /// environment supplied is refused without being echoed.
+    #[test]
+    fn the_root_disk_is_bounded_and_carried_while_parsing() {
+        let mut env = clear_launch_env();
+        let root_disk_of = |dispatch: Dispatch| match dispatch {
+            Dispatch::Launch { args, .. } => args.root_disk,
+            _ => panic!("expected a launch"),
+        };
+
+        for tokens in [vec!["agent-vm", "mytool"], vec!["agent-vm", "run", "p"]] {
+            assert_eq!(
+                root_disk_of(parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))).unwrap()),
+                crate::defaults::WRITABLE_UPPER_GIB,
+                "{tokens:?} defaults to the writable-upper capacity"
+            );
+        }
+
+        let typed = root_disk_of(
+            parse_from(
+                argv_of(&["agent-vm", "--root-disk", "3", "mytool"]),
+                Ok(report_from(MYTOOL)),
+            )
+            .unwrap(),
+        );
+        assert_eq!(typed, 3);
+
+        env.set_var("AGENT_VM_ROOT_DISK_GIB", "4");
+        let from_env = root_disk_of(
+            parse_from(argv_of(&["agent-vm", "mytool"]), Ok(report_from(MYTOOL))).unwrap(),
+        );
+        assert_eq!(
+            from_env, 4,
+            "AGENT_VM_ROOT_DISK_GIB is the same as the flag"
+        );
+        let flag_wins = root_disk_of(
+            parse_from(
+                argv_of(&["agent-vm", "--root-disk", "3", "mytool"]),
+                Ok(report_from(MYTOOL)),
+            )
+            .unwrap(),
+        );
+        assert_eq!(flag_wins, 3, "--root-disk outranks AGENT_VM_ROOT_DISK_GIB");
+        env.remove_var("AGENT_VM_ROOT_DISK_GIB");
+
+        for options in [vec!["--root-disk", "0"], vec!["--root-disk", "4194304"]] {
+            // A known-direct route returns clap's usage error rather than exiting,
+            // so this is the only route an in-process test can assert it on; the
+            // tool route reaches the same text through `error.exit()`.
+            for (route, _) in launch_route_spellings(&options)
+                .into_iter()
+                .filter(|(_, direct)| *direct)
+            {
+                let mut tokens = vec!["agent-vm"];
+                tokens.extend(route.iter().map(String::as_str));
+                let error = usage_error(parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))));
+                let text = error.to_string();
+                assert_eq!(error.exit_code(), 2, "{tokens:?}");
+                assert!(text.contains("invalid value"), "{tokens:?}: {text}");
+                assert!(text.contains("--root-disk <GIB>"), "{tokens:?}: {text}");
+                assert!(text.contains("is not in 1..=4194303"), "{tokens:?}: {text}");
+            }
+        }
+
+        // The environment's own refusal names the flag and the variable, never the value.
+        env.set_var("AGENT_VM_ROOT_DISK_GIB", "CANARY_ROOT_DISK");
+        let error = usage_error(parse_from(
+            argv_of(&["agent-vm", "mytool"]),
+            Ok(report_from(MYTOOL)),
+        ));
+        let text = error.to_string();
+        assert!(
+            text.contains("refused `--root-disk` from `AGENT_VM_ROOT_DISK_GIB`"),
+            "{text}"
+        );
+        assert!(!text.contains("CANARY_ROOT_DISK"), "{text}");
     }
 
     #[test]
