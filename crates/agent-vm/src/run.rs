@@ -461,6 +461,7 @@ Examples:
   agent-vm shell <command>                         run one command, then exit
   agent-vm --dockerfile ./Dockerfile shell         build this Dockerfile, then boot it
   agent-vm --memory 16 --cpus 4 <tool>             a higher resource ceiling
+  agent-vm --root-disk 64 <tool>                   more writable scratch inside the image
   agent-vm --mount ~/ref:ro <tool>                 read-only extra mount
   agent-vm --mount /etc/hosts:/host-hosts:ro <tool>
                                                    read-only single-file bind
@@ -513,6 +514,7 @@ Networking (deny-by-default; flags compose):
 
 Environment:
   AGENT_VM_MEMORY_GIB / AGENT_VM_CPUS   same as --memory / --cpus
+  AGENT_VM_ROOT_DISK_GIB                same as --root-disk
   AGENT_VM_IMAGE_TAG                    same as --image (outranks configured images)
   AGENT_VM_ROOT                         same as --root (1|true|yes|on)
   AGENT_VM_INSECURE_REGISTRY            allow plain-HTTP registry pulls (1|true|yes|on)
@@ -559,6 +561,25 @@ pub struct Args {
         help_heading = "Sandbox resources"
     )]
     cpus: u8,
+
+    /// Writable root-disk size, in GiB.
+    ///
+    /// The writable OCI upper layer — everything the guest writes outside a bind
+    /// mount, such as `/tmp`, `/var` or `/usr` — is created at this size on every
+    /// launch and discarded with the sandbox. `$HOME`, the project and every
+    /// `--mount` are host binds and draw nothing from it, so a build cache that
+    /// must survive a launch belongs in one of those instead.
+    #[arg(
+        long,
+        env = "AGENT_VM_ROOT_DISK_GIB",
+        default_value_t = crate::defaults::WRITABLE_UPPER_GIB,
+        // The single bound for both refusals: zero (an upper that cannot hold a
+        // filesystem) and anything the MiB field cannot represent.
+        value_parser = clap::value_parser!(u32).range(1..=crate::defaults::MAX_ROOT_DISK_GIB as i64),
+        value_name = "GIB",
+        help_heading = "Sandbox resources"
+    )]
+    pub(crate) root_disk: u32,
 
     /// Don't inject host gh/git credentials into the guest.
     ///
@@ -1430,7 +1451,7 @@ pub(crate) async fn launch(
         // requires an OCI image to already be set, hence chained right
         // after `.image(...)`; NOT the deprecated `oci_upper_size()`
         // alias, which just forwards to this same call.
-        .root_disk(crate::defaults::WRITABLE_UPPER_MIB)
+        .root_disk(crate::defaults::root_disk_mib(args.root_disk))
         .registry(|r| if is_local_registry { r.insecure() } else { r })
         .pull_policy(prepared.pull_policy())
         .workdir(krun_workdir);
@@ -4742,7 +4763,11 @@ mod tests {
         ] {
             let line = long_help
                 .lines()
-                .find(|line| line.contains(var))
+                .find(|line| {
+                    line.trim_start()
+                        .strip_prefix(var)
+                        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                })
                 .unwrap_or_else(|| panic!("{var} missing from launch_after_long_help"));
             assert!(
                 line.contains(&rendered),

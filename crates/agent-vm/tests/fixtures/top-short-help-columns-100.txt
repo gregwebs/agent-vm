@@ -26,8 +26,9 @@ Options:
   -V, --version  Print version
 
 Sandbox resources:
-      --memory <GIB>  Maximum sandbox memory, in GiB [env: AGENT_VM_MEMORY_GIB] [default: 8]
-      --cpus <N>      Maximum vCPU count for the sandbox [env: AGENT_VM_CPUS] [default: 2]
+      --memory <GIB>     Maximum sandbox memory, in GiB [env: AGENT_VM_MEMORY_GIB] [default: 8]
+      --cpus <N>         Maximum vCPU count for the sandbox [env: AGENT_VM_CPUS] [default: 2]
+      --root-disk <GIB>  Writable root-disk size, in GiB [env: AGENT_VM_ROOT_DISK_GIB] [default: 16]
 
 GitHub access:
       --no-git             Don't inject host gh/git credentials into the guest

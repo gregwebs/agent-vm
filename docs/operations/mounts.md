@@ -813,7 +813,8 @@ Env-var knobs (all opt-in), in three shapes. A row that lists an
 accepted-value set is a boolean switch: its value is parsed — trimmed and
 ASCII-case-insensitive — and only a listed value turns the knob on, so a
 typo leaves it off. A row that stands in for a flag taking an argument
-(`RUST_LOG`, `AGENT_VM_IMAGE_TAG`, `AGENT_VM_MEMORY_GIB`/`AGENT_VM_CPUS`)
+(`RUST_LOG`, `AGENT_VM_IMAGE_TAG`, `AGENT_VM_MEMORY_GIB`/`AGENT_VM_CPUS`,
+`AGENT_VM_ROOT_DISK_GIB`)
 uses its value as-is. Everything else is presence-only: any value, empty
 included, enables it.
 
@@ -828,6 +829,7 @@ included, enables it.
 | `AGENT_VM_NOTIFY_TERMINAL` | terminal a notification click opens: `terminal` (default), `ghostty`, `wezterm` or `alacritty`. Any other value opens Terminal and prints one launch warning |
 | `AGENT_VM_IMAGE_TAG` | override the OCI image (same as `--image`; outranks any config `image`; an empty value counts as unset) |
 | `AGENT_VM_MEMORY_GIB` / `AGENT_VM_CPUS` | same as `--memory` / `--cpus`; an invalid environment-sourced value is refused without being shown |
+| `AGENT_VM_ROOT_DISK_GIB` | same as `--root-disk`; an invalid environment-sourced value is refused without being shown |
 | `AGENT_VM_ROOT` | same as `--root` (accepted: `1`/`true`/`yes`/`on`) |
 
 `AGENT_VM_BASE_IMAGE`, `AGENT_VM_LAYER` and `AGENT_VM_YES` are not read at all.

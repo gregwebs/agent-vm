@@ -7615,6 +7615,95 @@ fn a_refused_resource_ceiling_is_refused_before_the_runtime_prologue() {
     );
 }
 
+/// #531: `--root-disk`'s bound is clap's own range parser, so a zero or
+/// unrepresentable size is a usage refusal (status 2) on every route, before the
+/// MSB prologue and every launch-side write. Nothing about it is a launch-time
+/// check: no boot, no state, no image.
+#[test]
+fn a_refused_root_disk_is_a_usage_error_before_the_runtime_prologue() {
+    for raw in ["0", "4194304"] {
+        let options = ["--root-disk", raw];
+        let mut routes: Vec<(Harness, Output)> = Vec::new();
+        // The catalog tool route renders clap's message and exits 2 itself.
+        let tool = Harness::cold_starter();
+        let out = tool.launch("claude", &options);
+        routes.push((tool, out));
+        // Both direct spellings answer the same usage error (#398).
+        for form in DIRECT_FORMS {
+            let direct = Harness::new();
+            let out = direct.direct(DirectInvocation {
+                form,
+                options: &options,
+                vector: &["claude"],
+                envs: &[],
+            });
+            routes.push((direct, out));
+        }
+        for (harness, out) in routes {
+            let stderr = stderr_of(&out);
+            assert_eq!(out.status.code(), Some(2), "{raw}: {stderr}");
+            assert!(stderr.contains("--root-disk <GIB>"), "{raw}: {stderr}");
+            assert!(stderr.contains("is not in 1..=4194303"), "{raw}: {stderr}");
+            assert!(
+                !stderr.lines().any(|line| line.starts_with("==> ")),
+                "{raw}: a refused launch prints no notice: {stderr}"
+            );
+            assert_eq!(
+                harness.msb_log(),
+                "",
+                "{raw}: the refusal must precede the MSB identity probe"
+            );
+            let hash = project_hash(&harness.project_root);
+            for absent in [
+                hash.clone(),
+                format!("{hash}.mounts"),
+                "msb-home".to_string(),
+            ] {
+                assert!(
+                    !harness.state_root.join(&absent).exists(),
+                    "{raw}: a refused launch must not create {absent}"
+                );
+            }
+        }
+    }
+}
+
+/// #531: the writable root disk defaults to the capacity the constant names,
+/// `--root-disk` reaches the builder in MiB, its environment binding does too,
+/// and the flag outranks the environment.
+#[test]
+fn the_root_disk_reaches_the_builder_and_cli_beats_env() {
+    let harness = Harness::warm();
+    let root_disk_mib = |options: &[&str], envs: &[(&str, &str)]| {
+        let mut argv = vec!["--image", BOGUS_IMAGE, "--no-git"];
+        argv.extend_from_slice(options);
+        let out = harness.direct(DirectInvocation {
+            form: Form::Separator,
+            options: &argv,
+            vector: &["claude"],
+            envs,
+        });
+        assert_eq!(out.status.code(), Some(125), "{}", stderr_of(&out));
+        normalized_config(&harness, &out)["image"]["Oci"]["root_disk"]["size_mib"].clone()
+    };
+
+    assert_eq!(
+        root_disk_mib(&[], &[]),
+        serde_json::json!(16 * 1024),
+        "the default is the writable-upper capacity"
+    );
+    assert_eq!(
+        root_disk_mib(&[], &[("AGENT_VM_ROOT_DISK_GIB", "4")]),
+        serde_json::json!(4 * 1024),
+        "the environment binding is the same as the flag"
+    );
+    assert_eq!(
+        root_disk_mib(&["--root-disk", "3"], &[("AGENT_VM_ROOT_DISK_GIB", "0")]),
+        serde_json::json!(3 * 1024),
+        "--root-disk outranks AGENT_VM_ROOT_DISK_GIB"
+    );
+}
+
 /// The refusal assertions every route shares: the fixed text, no notice line, and
 /// no MSB or launch-side side effect at all.
 fn assert_refused_without_launch_state(
@@ -9559,6 +9648,7 @@ fn bare_argv_keeps_help_independent_of_launch_env() {
             ("AGENT_VM_MEMORY_GIB", std::ffi::OsString::from("4")),
             ("AGENT_VM_MEMORY_GIB", "abc".into()),
             ("AGENT_VM_CPUS", "abc".into()),
+            ("AGENT_VM_ROOT_DISK_GIB", "abc".into()),
             (
                 "AGENT_VM_IMAGE_TAG",
                 std::ffi::OsString::from_vec(vec![0xff]),

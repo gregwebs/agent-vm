@@ -297,3 +297,17 @@ Pass `--root` (or set `AGENT_VM_ROOT=1`) to run the guest as uid 0 with
 
 See [`docs/adr/0001-non-root-guest-via-native-user.md`](../adr/0001-non-root-guest-via-native-user.md)
 for the full design rationale.
+
+## `No space left on device`
+
+The writable root disk — the image's own filesystem outside every bind mount, so
+`/tmp`, `/var` and `/usr` — is 16 GiB by default. `--root-disk <GIB>`
+(`AGENT_VM_ROOT_DISK_GIB`) sizes it for one launch.
+
+It holds no build cache, by design: each launch creates it and discards it with
+the sandbox, so raising it buys scratching room, not anything that survives.
+`$HOME`, the project directory and every `--mount` are host binds and draw
+nothing from it, so a cache that must outlive the launch belongs in one of those
+— a writable `--mount`, or the build tool's own cache directory pointed at the
+project (for example `CARGO_TARGET_DIR`, or `npm_config_cache` from a project
+runtime hook).

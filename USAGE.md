@@ -124,6 +124,14 @@ Launch options go before the tool verb or the runner:
 |---|---|
 | `--memory <GIB>` | maximum VM memory in GiB (default 8; env `AGENT_VM_MEMORY_GIB`). Boots at 512 MiB, then the commitment follows the guest's use up to this ceiling — see [Resource commitment](docs/operations/resources.md) |
 | `--cpus <N>` | maximum vCPUs (default 2; env `AGENT_VM_CPUS`). Boots with 1 online vCPU and scales on sustained saturation |
+| `--root-disk <GIB>` | writable root-disk size in GiB (default 16; env `AGENT_VM_ROOT_DISK_GIB`) |
+
+`--root-disk` sizes the writable OCI upper layer: what the guest writes outside a
+bind mount, such as `/tmp`, `/var` or `/usr`. It is created at that size on every
+launch and discarded with the sandbox, so it holds no build cache across launches.
+`$HOME`, the project and every `--mount` are host binds and draw nothing from it,
+so a cache belongs in one of those — see
+[`No space left on device`](docs/operations/troubleshooting.md#no-space-left-on-device).
 
 #### GitHub access
 
@@ -1157,6 +1165,7 @@ including empty, enables it.
 | `AGENT_VM_NOTIFY_TERMINAL` | terminal a notification click opens: `terminal` (default), `ghostty`, `wezterm` or `alacritty`; any other value opens Terminal with one warning |
 | `AGENT_VM_IMAGE_TAG` | override the OCI image (same as `--image`; outranks any config `image`; empty counts as unset) |
 | `AGENT_VM_MEMORY_GIB` / `AGENT_VM_CPUS` | same as `--memory` / `--cpus`; an invalid value is refused without being shown |
+| `AGENT_VM_ROOT_DISK_GIB` | same as `--root-disk`; an invalid value is refused without being shown |
 | `AGENT_VM_ROOT` | same as `--root` (accepted: `1`/`true`/`yes`/`on`) |
 | `AGENT_VM_SHARE_MSB_CACHE` | share only the OCI image cache with other `msb` installs (accepted: `1`/`true`/`yes`/`on`). See [Troubleshooting](docs/operations/troubleshooting.md#shared-microsandbox-image-cache) |
 | `AGENT_VM_MSB_CACHE_DIR` | point the image cache at another directory (with the shared-cache opt-in) |
