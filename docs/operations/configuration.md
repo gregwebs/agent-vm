@@ -2,55 +2,71 @@
 
 Sources, the project config, tool definitions, and the shipped catalog.
 
-## In-repo `.agent-vm/config.toml`
+## In-repo `config/agent-vm.toml`
 
-If a repository still ships `.agent-vm/config.toml`, agent-vm ignores it and
-`agent-vm doctor` says so at the end of `==> tool configuration`:
+A repository config is **not** auto-loaded. The suggested repository path is
+`./config/agent-vm.toml`, named as a source in the project config:
+
+```toml
+# Top-level keys must precede the first [[sources]] header.
+image = "repo:image"          # optional: let the repo choose the boot image
+
+[[sources]]
+name = "repo"
+path = "./config/agent-vm.toml"
+```
+
+`image = "repo:image"` is optional and selects that file's image. Each of the
+source's `[[tools]]` declarations is then a launch verb — bare when the name is
+unique, otherwise as `repo:<verb>`.
+
+A repository that still ships the legacy `.agent-vm/config.toml` gets a note at
+the end of `==> tool configuration`, because that path is never read:
 
 ```text
-note: /work/repo/.agent-vm/config.toml is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.
-To use it, review it and source it from this project's config: run
-`agent-vm config edit` and add the `[[sources]]` entry named below.
+note: /work/repo/.agent-vm/config.toml is not auto-loaded; a repository config is read only when this
+project's config sources it. To use it, review its content, move it to
+./config/agent-vm.toml, and source that file: run `agent-vm config edit`
+and add a `[[sources]]` entry for it.
 ```
 
 The note does not change the exit status and appears whether the configuration
-loaded or failed. It disappears once the project config **sources** the file. To
-source it:
+loaded or failed. It disappears once the project config sources that path: either
+the moved `./config/agent-vm.toml` (no legacy file is left to report) or the
+legacy path itself, for a project that already sourced it. To keep a legacy
+catalog:
 
-1. review the in-repo file — it may have come from a branch you do not trust;
-2. run `agent-vm config edit` in that project and add a source entry inside the
-   existing file. A project with no config yet is created seeded with the `home`
-   source; add one table and leave the rest alone:
+1. review the file — it may have come from a branch you do not trust;
+2. move it to `./config/agent-vm.toml` (the note is about the legacy path, not
+   about repository configs in general);
+3. run `agent-vm config edit` in that project and add the source entry inside
+   the existing project config. A project with no config yet is created seeded
+   with the `home` source; add one table and leave the rest alone:
 
    ```toml
-   # Top-level keys must precede the first [[sources]] header.
-   image = "repo:image"          # optional: let the repo choose the boot image
-
    [[sources]]
    name = "repo"
-   path = "./.agent-vm/config.toml"
+   path = "./config/agent-vm.toml"
+   trust = false
+   allow = false
    ```
 
-   `image = "repo:image"` is optional, and selects that file's image. Each of the
-   source's `[[tools]]` declarations is then a launch verb — bare when the name
-   is unique, otherwise as `repo:<verb>`;
-3. answer the review the same run shows for the new `trust = false` source, or
+4. answer the review the same run shows for the new `trust = false` source, or
    run `agent-vm config approve` afterwards;
-4. run `agent-vm doctor` and confirm the verbs appear and the note is gone.
+5. run `agent-vm doctor` and confirm the verbs appear and the note is gone.
 
 A `trust = false` sourced file is content-pinned before its bytes are parsed.
 A digest not already approved refuses a non-interactive launch; `config edit`
 shows a review and asks once before it records the new bytes (see
 [Editing the project config](#editing-the-project-config-agent-vm-config-edit)).
-Keep secrets out
-of a sourced file: the review deliberately shows its text and the protected
-project store retains an exact snapshot.
+Keep secrets out of a sourced file: the review deliberately shows its text and
+the protected project store retains an exact snapshot.
 
 `agent-vm config diff` and `agent-vm config approve` review and record a pinned
 source without a launch (see
 [Managing the project config](#managing-the-project-config-agent-vm-config)).
-To *share* a team catalog, have the project config
-[source](#sources) it instead of copying definitions.
+To *share* a team catalog, have the project config [source](#sources) it instead
+of copying definitions.
 
 ## Managing the project config (agent-vm config)
 
@@ -62,7 +78,7 @@ works while the configuration is broken or has unapproved source pins.
 - `agent-vm config show` prints the effective configuration: the resolved
   `[[sources]]` with `trust`, `allow` and `pin=approved sha256:<hex>`, the
   authorized image, `default_tools`, the project's `use_tools`/`use_mounts`/
-  `use_egress` choices, the effective top-level `mounts`, and `[network]` with the
+  `use_egress` authorizations, the effective top-level `mounts`, and `[network]` with the
   **complete** resolved `allow_egress` set. It is read-only and offline, never
   prints a CLI or environment override, and exits 0. A load or catalog error
   prints the header and the error and exits 1; a pending source's error names
@@ -302,7 +318,7 @@ allow = true                                    # adopt this file's top-level ke
 
 [[sources]]
 name = "repo"
-path = "./.agent-vm/config.toml"
+path = "./config/agent-vm.toml"
 ```
 
 - **`name`** (required, `[a-z][a-z0-9_-]{0,31}`, unique): the file's stable
@@ -385,9 +401,9 @@ Adoption is ordered, and the project config always outranks what it sourced:
   deduplicate; differing ones are a load error naming both files.
 - **`[network]`**: `allow_egress` entries union in the same order; group booleans
   OR-union across the sources and an explicit project boolean overrides them.
-  A `set:[ALIAS:]NAME` reference resolves through the project scope: a `use_egress`
-  choice, then the one source that declares the name, and `set:ALIAS:NAME` names
-  its source outright.
+  A `set:[ALIAS:]NAME` reference resolves through the project scope: the source
+  `use_egress` authorizes, then the one source that declares the name, and
+  `set:ALIAS:NAME` names its source outright.
 - **`default_tools`**: each `allow = true` source's list contributes in
   `[[sources]]` order, after the project config's own list. A source entry names
   a tool that source declares; the effective grant is the union of every
@@ -428,9 +444,9 @@ user:    /home/me/.config/agent-vm/config.toml (found, 2 tools)
 project: /home/me/.config/agent-vm/projects/3f9c…/config.toml (found, 0 tools)
 sources:
   home /home/me/.config/agent-vm/config.toml (found, 2 tools) [trust=true, allow=true]
-  repo /work/app/.agent-vm/config.toml (found, 1 tool) [trust=false, allow=false, pin=approved sha256:<hex>; inert: image, mounts, [network]]
+  repo /work/app/config/agent-vm.toml (found, 1 tool) [trust=false, allow=false, pin=approved sha256:<hex>; inert: image, mounts, [network]]
 resolved: declared tools; launch-verb order
-  1. pi -> "pi"; …; source=sourced:repo:/work/app/.agent-vm/config.toml
+  1. pi -> "pi"; …; source=sourced:repo:/work/app/config/agent-vm.toml
 default_tools: pi -> provisioned for `shell` and a direct command
 note: the bare `shell` verb is the built-in fallback, because no project entry
 claims that route; a `shell` you declared stays reachable as its
@@ -438,9 +454,9 @@ claims that route; a `shell` you declared stays reachable as its
 …
 ==> boot image
 …
-project: ghcr.io/team/app:7 [repo:image /work/app/.agent-vm/config.toml]
+project: ghcr.io/team/app:7 [repo:image /work/app/config/agent-vm.toml]
 source team: ghcr.io/team/other:1 [/work/app/team.toml]  (inert; allow = false — to select it, write image = "team:image" in the project config or set allow = true)
-selected (without --image): ghcr.io/team/app:7 (from repo:image in /work/app/.agent-vm/config.toml)
+selected (without --image): ghcr.io/team/app:7 (from repo:image in /work/app/config/agent-vm.toml)
 ```
 
 When the project config sources nothing at the user path, the user row reads
@@ -537,7 +553,7 @@ persisted paths even while the user's `pi` holds the bare name. The same holds
 transitively, and a reference cycle is a fixed point rather than an
 error. Which of the two `pi`s runs bare is the project's declaration: a project
 `pi` wins the bare name; otherwise the bare name is in conflict, so launch
-`home:pi` or `repo:pi` (or settle a `default_tools` entry with `use_tools`).
+`home:pi` or `repo:pi` (or authorize a source for a `default_tools` entry with `use_tools`).
 
 The fix, per file that fails:
 

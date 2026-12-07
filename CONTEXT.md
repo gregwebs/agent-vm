@@ -604,9 +604,9 @@ keys — and its `default_tools` contributes only when `allow = true`. A source
 therefore needs no opt-out from anything shipped: there is no compiled-in catalog
 for a declaration to replace since 0.8.8 (#750,
 [ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)). A
-project `use_tools` choice may settle which source a bare `default_tools` entry
-means; a project `use_mounts`/`use_egress` choice settles which source a bare
-`set:NAME` means, and settles the flags too. Sourcing is **flat**: only the project config may declare
+project `use_tools` authorization names the source a bare `default_tools` entry
+resolves to; a project `use_mounts`/`use_egress` authorization names the source a
+bare `set:NAME` resolves to, and applies to the flags too. Sourcing is **flat**: only the project config may declare
 sources. An
 omitted key means the single implicit `{ name = "home", path =
 "~/.config/agent-vm/config.toml", trust = true, allow = true }`.
@@ -1194,9 +1194,10 @@ command, args, `interactive_shell`, env, credentials, `persist`, `mounts` and
 `network_requests` (ADR-0079, superseding ADR-0075's `allow_tools`, which is
 refused). The top-level **`default_tools`** grant is what `agent-vm shell`
 provisions automatically, and what a direct command receives only when a config
-wrote the key; a project `use_tools` list settles which source a bare
-`default_tools` name means. A project `use_mounts`/`use_egress` list settles which
-source a bare `set:NAME` means, in the project config and on both flags.
+wrote the key; a project `use_tools` list authorizes which source a bare
+`default_tools` name resolves to. A project `use_mounts`/`use_egress` list
+authorizes the source a bare `set:NAME` resolves to, in the project config and on
+both flags.
 
 **Network request**: a tool declaration's statement of a TLS destination (exact
 name + port) it expects to contact. For a **declared** tool it is authority: the
@@ -1209,7 +1210,7 @@ request is different and stays non-authoritative: reported, never granted.
 
 **Egress reference**: an `allow_egress` entry (persisted or `--allow-egress`)
 that stands for other allowances. `set:[ALIAS:]NAME` is an **Egress set** lookup:
-the project config resolves its own set first, then a `use_egress` choice, then
+the project config resolves its own set first, then the source `use_egress` authorizes, then
 the one file that declares the name, and a qualified spelling names the holder;
 a sourced file resolves `set:NAME` inside itself (#738). The built-in catalog
 declares no set, so nothing resolves there. `set:NAME` implemented in #511.

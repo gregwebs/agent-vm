@@ -813,9 +813,10 @@ fn tool_configuration_section(stdout: &str) -> String {
 /// The exact R7 bytes for an ignored in-repo config.
 fn legacy_note(path: &Path) -> String {
     format!(
-        "note: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\n\
-         To use it, review its content and source it from this project's config: run\n\
-         `agent-vm config edit` and add a `[[sources]]` entry for it.",
+        "note: {} is not auto-loaded; a repository config is read only when this\n\
+         project's config sources it. To use it, review its content, move it to\n\
+         ./config/agent-vm.toml, and source that file: run `agent-vm config edit`\n\
+         and add a `[[sources]]` entry for it.",
         path.display()
     )
 }

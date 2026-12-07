@@ -433,7 +433,7 @@ Rules:
 - **Nesting and forward references.** A set may list literals and `set:NAME`, and
   may name a set declared before or after it. In a sourced file each name
   resolves against **that file's own `[egress_sets]`**; in the project config a
-  bare name resolves to the project's own set first, then a `use_egress` choice,
+  bare name resolves to the project's own set first, then the source `use_egress` authorizes,
   then the one source that declares it, and a qualified `set:ALIAS:NAME` always
   names its holder. A tool is not a set
   member: launch the declared tool instead

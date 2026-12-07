@@ -243,9 +243,9 @@ The launch verbs come from a tool configuration resolved on every invocation.
 [ADR-0015](docs/adr/0015-config-driven-tools.md).
 
 > The project tier is **host-managed**: it lives under `$HOME`, not in the
-> repository, and running `agent-vm` in a directory never trusts that
-> directory's `.agent-vm/config.toml`. See
-> [ADR-0073](docs/adr/0073-host-managed-project-config.md).
+> repository, and running `agent-vm` in a directory never auto-loads a file in
+> that directory. A repository config is read only when the project config
+> sources it. See [ADR-0073](docs/adr/0073-host-managed-project-config.md).
 
 ### Where the files live
 
@@ -253,7 +253,7 @@ The launch verbs come from a tool configuration resolved on every invocation.
 |---|---|
 | user | `$HOME/.config/agent-vm/config.toml` |
 | project | `$HOME/.config/agent-vm/projects/<project-id>/config.toml` |
-| repo | `<project root>/.agent-vm/config.toml` — read only when the project config names it in `[[sources]]` |
+| repo | `<project root>/config/agent-vm.toml` — the suggested repository path, read only when the project config names it in `[[sources]]` |
 
 `<project-id>` is the 64-character lowercase hex SHA-256 of the canonical
 project path, the same id `image-pins.json` and `allowances.json` use.
@@ -287,18 +287,18 @@ second publication path and no second consent path.
 
 ### The repo file
 
-`.agent-vm/config.toml` in a repository is **not** auto-loaded, and its presence
-is reported by `agent-vm doctor`. To use one, name it as a source in the
-project config:
+A repository config is **not** auto-loaded. Put it at `./config/agent-vm.toml`
+and name it as a source in the project config:
 
 ```toml
 [[sources]]
 name = "repo"
-path = ".agent-vm/config.toml"
+path = "./config/agent-vm.toml"
 ```
 
-See [Sources](#sources) and
-[configuration](docs/operations/configuration.md#in-repo-agent-vmconfigtoml).
+The legacy `.agent-vm/config.toml` is never read either; `agent-vm doctor`
+reports it and suggests moving it. See [Sources](#sources) and
+[configuration](docs/operations/configuration.md#in-repo-configagent-vmtoml).
 
 ### Top-level fields
 
@@ -308,9 +308,9 @@ Root-only keys must precede the first table header.
 |---|---|---|---|
 | `image` | any | string | the boot image for every session in this project. An OCI reference, except the project config's `ALIAS:image`, which selects a source's `image`. See [Selecting the boot image](#selecting-the-boot-image) |
 | `default_tools` | any, root-only | array of tool names | tools provisioned automatically: the bare `shell` route and, for a direct command, the authored list. Presence makes the file authority-bearing. See [`default_tools`](#default_tools-the-automatic-grant) |
-| `use_tools` | project | array | settles which file a bare `default_tools` name means when several declare it (`repo:pi`) |
-| `use_mounts` | project | array | settles which file a bare `set:NAME` in a mount list means |
-| `use_egress` | project | array | settles which file a bare `set:NAME` in `[network]` or `--allow-egress` means |
+| `use_tools` | project | array | authorizes the source whose declaration a bare `default_tools` name resolves to when several declare it (`repo:pi`) |
+| `use_mounts` | project | array | authorizes the source whose `[mount_sets]` entry a bare `set:NAME` in a mount list resolves to |
+| `use_egress` | project | array | authorizes the source whose `[egress_sets]` entry a bare `set:NAME` in `[network]` or `--allow-egress` resolves to |
 | `mounts` | user, project, trusted/`allow = true` sources | array of strings | mounts for every launch in this project. Grammar in [Mounts](#mounts) |
 | `mount_sets` | any | table of arrays | named mount lists, selected by `set:NAME`. Declaring one mounts nothing |
 | `egress_sets` | any | table of arrays | named egress lists, selected by `set:NAME`. Declaring one grants nothing |
@@ -403,8 +403,8 @@ image = "ghcr.io/gregwebs/agent-vm-standard:v0.1.3"
 # an entry may name its source explicitly: default_tools = ["repo:mytool"].
 default_tools = ["mytool"]
 
-# Optional, project config only: settle which file a bare default_tools name
-# means when two of them declare it.
+# Optional, project config only: authorize which source a bare default_tools
+# name resolves to when two of them declare it.
 # use_tools = ["repo:mytool"]
 
 # Optional top-level mounts are adopted from the verified user or project config,
@@ -503,8 +503,9 @@ A `[[tools]]` block **is** the authorization. Declaring it makes
   declaration launches itself, so there is no allow list to keep: delete the
   key, or set `allow = false` on a source that must supply nothing
   automatically. Move the automatic grants you still want to `default_tools`,
-  settle a bare name two sources declare with `use_tools`, launch one file's
-  tool as `<alias>:<tool>`, and approve a pinned source again after editing it.
+  authorize one source for a name two sources declare with `use_tools`, launch
+  one file's tool as `<alias>:<tool>`, and approve a pinned source again after
+  editing it.
 - **A shipped template is not a declaration.** Nothing compiled in is
   launchable, so a `default_tools` entry names a tool the declaring file must
   declare.
@@ -520,14 +521,16 @@ automatically. It is the one key that grants something no launch asked for:
   requested names, `persist`, `mounts`, tool `env` and `network_requests`.
 - **A direct command gets the authored list only**, and only when a readable
   config wrote the key. The shipped list never reaches a direct command.
-- **A project entry resolves project-local first**, then the project's
-  `use_tools` choice, then the one other file that declares the name; otherwise
-  the entry is a config error naming both candidates. The user config's own list
-  and a source's list resolve inside that file.
-- **`use_mounts`/`use_egress` are the same shape for a lookup.** They say which
-  source settles a bare `set:NAME` in a mount list or `[network]`, in the project
-  config **and** on `--mount`/`--allow-egress`. Unlike `use_tools`, they settle
-  no route: a set reference is a lookup any number of files may make.
+- **A project entry resolves project-local first**, then through the source
+  `use_tools` authorizes, then the one other file that declares the name;
+  otherwise the entry is a config error naming both candidates. The user
+  config's own list and a source's list resolve inside that file.
+- **`use_mounts`/`use_egress` are the same authorization for a lookup.** They
+  authorize which source answers a bare `set:NAME` in a mount list or
+  `[network]`, in the project config **and** on
+  `--mount`/`--allow-egress`. Unlike `use_tools`, they choose per reference
+  rather than for a route: a set reference is a lookup any number of files may
+  make.
 - **A contributor must pass its own read.** A blocked contributor refuses the
   shell launch with its verdict rather than shrinking the grant.
 
