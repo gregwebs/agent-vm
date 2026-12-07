@@ -1519,9 +1519,10 @@ fn render_name_conflicts(conflicts: &[crate::config::NameConflict]) -> String {
 fn with_legacy_notice(mut section: String, legacy: Option<&LegacyProjectConfig>) -> String {
     match legacy {
         Some(LegacyProjectConfig::Present(path)) => section.push_str(&format!(
-            "\nnote: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\n\
-             To use it, review its content and source it from this project's config: run\n\
-             `agent-vm config edit` and add a `[[sources]]` entry for it.",
+            "\nnote: {} is not auto-loaded; a repository config is read only when this\n\
+             project's config sources it. To use it, review its content, move it to\n\
+             ./config/agent-vm.toml, and source that file: run `agent-vm config edit`\n\
+             and add a `[[sources]]` entry for it.",
             crate::one_line::path(path)
         )),
         Some(LegacyProjectConfig::Unexaminable { path, kind }) => section.push_str(&format!(
@@ -2453,7 +2454,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "==> tool configuration\nfiller\nnote: {} is not auto-loaded; agent-vm never reads an in-repo .agent-vm/config.toml.\nTo use it, review its content and source it from this project's config: run\n`agent-vm config edit` and add a `[[sources]]` entry for it.",
+                "==> tool configuration\nfiller\nnote: {} is not auto-loaded; a repository config is read only when this\nproject's config sources it. To use it, review its content, move it to\n./config/agent-vm.toml, and source that file: run `agent-vm config edit`\nand add a `[[sources]]` entry for it.",
                 crate::one_line::path(&path)
             )
         );

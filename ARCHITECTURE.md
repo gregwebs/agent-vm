@@ -229,8 +229,9 @@ A launch is one pass, and the ordering is load-bearing:
 ### Tool configuration drives the CLI and the guest-HOME links
 
 `config.rs` reads the project's own
-`$HOME/.config/agent-vm/projects/<project-id>/config.toml` (host-managed, never
-the repository's `.agent-vm/config.toml`; see
+`$HOME/.config/agent-vm/projects/<project-id>/config.toml` (host-managed; a
+repository config is read only when this project's config sources it, and the
+legacy `.agent-vm/config.toml` is only reported; see
 [ADR-0073](docs/adr/0073-host-managed-project-config.md)), then its ordered
 `[[sources]]` catalogs. A `trust = true` source uses the verified route/read;
 every `trust = false` source is route-read once, bounded, hashed and looked up
@@ -243,10 +244,10 @@ sourced one also wins it, a sourced one is always reachable as `<alias>:<name>`,
 and two files declaring one name leave the bare name in conflict. The top-level
 `default_tools` decides what `agent-vm shell` provisions automatically (and what
 a direct command gets when a config wrote the key), and the project's
-`use_tools` settles which source a bare default name means (ADR-0079).
+`use_tools` authorizes the source a bare default name resolves to (ADR-0079).
 Neither key is a reference namespace. A project `use_mounts`/`use_egress` list
-settles a bare `set:[ALIAS:]NAME` lookup instead — in the project config and on
-both flags, because a lookup takes no route away from another file. Each
+authorizes a bare `set:[ALIAS:]NAME` lookup instead — in the project config and
+on both flags, because a lookup takes no route away from another file. Each
 launch winner's closure is resolved over the definitions that share its
 **declaring file** (#395), so a project `helper` that names `pi` gets the
 project's `pi` whichever file owns the bare name — and a name that only another file
