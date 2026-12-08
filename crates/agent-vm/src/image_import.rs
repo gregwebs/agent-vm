@@ -234,6 +234,12 @@ pub(crate) async fn run(
 /// though native registry resolution treats them alike.
 fn completion_notice(tag: &ResultReference, selection: Result<BootImage>) -> Option<String> {
     match selection {
+        // ADR-0087 R26: a project Dockerfile selection builds its own image, so it
+        // never "already selects" an imported reference even under the same text.
+        Ok(selected) if selected.project_dockerfile_paths().is_some() => Some(format!(
+            "{}\nRun `agent-vm image show` to see the currently configured image.",
+            launch_notice(tag)
+        )),
         Ok(selected) if selected.reference().as_str() == tag.as_str() => None,
         // A retained/recommended fallback is not an image the user configured,
         // so there is nothing to point at: keep only the launch guidance.

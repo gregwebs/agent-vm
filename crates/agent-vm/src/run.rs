@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use microsandbox::Sandbox;
 
-use crate::boot_image::{self, ImageArgs};
-use crate::config::{self, ConfiguredImages, Tool};
+use crate::boot_image::ImageArgs;
+use crate::config::{self, Tool};
 use crate::credential_provider;
 use crate::credential_resolver::{CredentialPreflight, MissingCredentialPolicy};
 use crate::direct_input::{GuestInputStatus, InputFailure, InputPump, InputSource};
@@ -779,9 +779,9 @@ pub struct Args {
     /// The build context is the Dockerfile's own directory; both are resolved from the
     /// current directory. Every such launch builds (Docker's build cache is the only
     /// reuse) and boots exactly what it built, without an image approval. Cannot be
-    /// combined with --image; AGENT_VM_IMAGE_TAG and config `image` are ignored for
-    /// this launch. There is deliberately no environment variable or config setting:
-    /// only typing it builds. For build options or a reusable name, use
+    /// combined with --image; AGENT_VM_IMAGE_TAG and a project config `image` or
+    /// `dockerfile` are ignored for this launch. No environment variable or user
+    /// config can request a build. For build options or a reusable name, use
     /// `agent-vm image build` and --image.
     #[arg(long = "dockerfile", value_name = "FILE", help_heading = "Image")]
     pub(crate) dockerfile: Option<PathBuf>,
@@ -874,7 +874,7 @@ impl Args {
 #[allow(clippy::too_many_arguments)] // eight distinct launch inputs from one Dispatch; grouping them is a separate refactor
 pub(crate) async fn launch(
     target: LaunchTarget,
-    images: &ConfiguredImages,
+    plan: crate::boot_plan::BootPlan,
     user_network: Option<&crate::user_network::UserNetwork>,
     user_mounts: Option<&crate::config_mounts::UserMounts>,
     set_scopes: &crate::set_scope::SetScopes,
@@ -899,27 +899,10 @@ pub(crate) async fn launch(
     // instead of sharing a stricter rule.
     let direct_launch = invocation.guard() == ProgramGuard::Direct;
     let provisioned = grant.provisioned();
-    // ADR-0061: a typed --dockerfile selects a launch build, and only a launch has it.
-    // `requested()?` is evaluated unconditionally: it is the wiring check that
-    // `reconcile` ran (a supplied value with no agreed origin is a bug, not a
-    // selection), and it still rejects a malformed `--image`/`AGENT_VM_IMAGE_TAG`
-    // before anything else runs. A well-formed one is then *ignored*, because
-    // `--dockerfile` outranks it. The typed `--image` conflict is a separate,
-    // explicit check (`launch_build()`), not something `requested()` reports.
-    // Resolving the Dockerfile reads the file system but writes nothing.
-    let requested = args.image.requested()?;
-    let launch_build = args
-        .launch_build()?
-        .map(crate::launch_build::LaunchBuild::resolve)
-        .transpose()?;
-    let boot = match &launch_build {
-        Some(build) => build.boot_image(),
-        None => boot_image::select(
-            requested,
-            boot_image::ConfiguredTiers::Read(images),
-            project,
-        )?,
-    };
+    // ADR-0087: the selection, its pin decision and (for a launch build) its
+    // recipe were decided in `main` before any side effect. This function never
+    // selects, checks, prompts or reopens the Dockerfile.
+    let boot = plan.boot().clone();
     // `--no-config-mounts` is read once, here, because the network plan below
     // moves one of `args`' fields out: the policy is a plain `Copy` decision
     // with no bearing on the plan's order, and the selection it feeds cannot
@@ -934,9 +917,6 @@ pub(crate) async fn launch(
         Some(set_scopes),
         grant.authorized_tool_egress(),
     )?;
-    // The one output policy for this selection: explicit sources render their
-    // escaped reference; the default tier renders a fixed label and redacts the
-    // reference from every notice, debug dump, progress line and error chain.
     let label = boot.label();
     // `--allow-missing-credentials` moves the *availability* of a YAML
     // credential and nothing else; see `MissingCredentialPolicy`. Derived once
@@ -1103,21 +1083,17 @@ pub(crate) async fn launch(
             repo_scan_roots: &mount_plan.repo_scan_roots,
         })?;
 
-    // These checks open/create Microsandbox state, so they must remain after
-    // the side-effect-free mount rejection boundary.
-    crate::msb_install::ensure_msb_home(&crate::msb_install::msb_home_dir()?)?;
-    // Fail fast if the private msb.db was forward-migrated by a newer build.
-    // See src/msb_preflight.rs and issue #30.
+    // R13's one runtime-state boundary: materialize the admitted state (and, for
+    // a launch only, record an already-inactive Dockerfile digest) where by-name
+    // `ensure_msb_home` used to run — after the mount and repository refusals.
+    let plan = plan.prepare_runtime(&mut std::io::stderr())?;
     crate::msb_preflight::ensure_db_not_ahead().await?;
     crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
     let mut notices = LaunchNotices::to_stderr();
-    // ADR-0061 §8: after every side-effect-free rejection and the cache preflight,
-    // before the Pi migration, banner, session state, credential sessions and
-    // snapshots — a failed build leaves nothing of this session behind.
-    let built = match &launch_build {
+    let built = match plan.build() {
         Some(build) => {
             notices.emit(build.notice())?;
-            Some(build.build(&label).await?)
+            Some(build.build(plan.runtime(), &label).await?)
         }
         None => None,
     };
@@ -4805,7 +4781,7 @@ mod tests {
         let build = position("let config = builder.build().await");
         let create = position("Sandbox::create_with_pull_progress(config)");
         assert!(plan < position("mount::prepare("));
-        assert!(plan < position("ensure_msb_home("));
+        assert!(plan < position("plan.prepare_runtime("));
         assert!(plan < notices);
         // #735: the launched tool's authorized egress is part of that same call,
         // so the plan cannot be built before the grant is read.
@@ -4814,14 +4790,14 @@ mod tests {
         // boundary that inspects sources and publishes forks.
         let select = position("mount_selection::select(");
         assert!(select < position("mount::prepare("));
-        assert!(select < position("ensure_msb_home("));
+        assert!(select < position("plan.prepare_runtime("));
         // ADR-0062: discovery reads host Git metadata and writes nothing, so it
         // belongs after the pure selection and on the near side of the boundary
         // whose fork publication is the first possible host mutation.
         let discover = position("git_metadata::discover(");
         assert!(select < discover);
         assert!(discover < position("mount::prepare("));
-        assert!(discover < position("ensure_msb_home("));
+        assert!(discover < position("plan.prepare_runtime("));
         // ADR-0060: the image report follows the egress notices, before the
         // policy is applied to the builder.
         let image = position("crate::image_requests::report_before_boot(");
@@ -10561,13 +10537,20 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 .find(needle)
                 .unwrap_or_else(|| panic!("launch step {needle} is present"))
         };
-        let requested = position("args.image.requested()?");
-        let resolve = position("LaunchBuild::resolve");
+        // ADR-0087: selection, the pin decision and (for a launch build) its
+        // recipe are decided in `main` by `boot_plan::for_launch`, so `launch`
+        // starts from the carried plan and never selects again.
+        assert!(
+            !production.contains("args.image.requested()?")
+                && !production.contains("LaunchBuild::resolve"),
+            "launch must not select or resolve a launch build"
+        );
+        let carried = position("let boot = plan.boot()");
         let mount_prep = position("mount::prepare(");
-        let msb_home = position("ensure_msb_home(");
+        let msb_home = position("plan.prepare_runtime(");
         let db_ahead = position("ensure_db_not_ahead(");
         let socket_fit = position("ensure_socket_paths_fit(");
-        let build = position("Some(build.build(&label).await?)");
+        let build = position("Some(build.build(plan.runtime(), &label).await?)");
         let migrate = position("migrate_legacy_pi_home()");
         let banner = position("notices.emit(launch_banner(");
         let dirs = position("session.ensure_dirs(");
@@ -10577,8 +10560,8 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         let pull_policy = position(".pull_policy(prepared.pull_policy())");
 
         assert!(
-            requested < resolve,
-            "requested() must precede LaunchBuild::resolve"
+            carried < mount_prep,
+            "the carried plan is used before mount preparation"
         );
         assert!(
             position("git_metadata::discover(") < mount_prep,

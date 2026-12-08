@@ -10,8 +10,8 @@ use std::path::Path;
 use proptest::prelude::*;
 
 use super::*;
-use crate::config_pins::{Current, LiveGeneration, StoreId};
-use crate::config_sources::{Declaration, SourceAlias, SourceScope};
+use crate::config_pins::{Current, LiveGeneration, PinKey, StoreId};
+use crate::config_sources::{Declaration, SourceScope};
 
 const PATH: &str = "/w/app/conf/agent-vm.toml";
 
@@ -21,6 +21,16 @@ fn key() -> PinKey {
 
 fn hash(bytes: &[u8]) -> ContentHash {
     ContentHash::of(bytes)
+}
+
+/// The fixture pinned file as a diagnostic names it: the `repo` alias and the
+/// one lexical path every fixture uses.
+fn subject() -> PinSubjectDisplay {
+    PinSubjectDisplay::new(
+        crate::config_pins::PinAlias::Source(crate::config_sources::SourceAlias::for_test("repo")),
+        std::path::PathBuf::from(PATH),
+        crate::config_pins::PinRecordKey::source(key()),
+    )
 }
 
 /// The context line `PendingSource::for_tests` fixtures render: their alias is
@@ -335,8 +345,7 @@ fn an_unavailable_active_snapshot_shows_the_candidate_as_new() {
 fn a_review_names_the_declaration_scope_and_allow_value_of_its_source() {
     let state = empty_state();
     let mut source = PendingSource::for_tests(key(), b"a = 1\n".to_vec());
-    source.alias = SourceAlias::for_test("team");
-    source.declared = Declaration::Entry(3);
+    source.subject = PinSubject::source_for_test("team", Declaration::Entry(3), false);
     source.scope = SourceScope::External;
     let review = PendingReview::of(&source, &state);
     let transcript = render_review(std::slice::from_ref(&review)).expect("within every cap");
@@ -363,7 +372,7 @@ fn a_review_names_the_declaration_scope_and_allow_value_of_its_source() {
 fn an_allowing_source_warns_that_approving_adopts_its_top_level_keys() {
     let state = empty_state();
     let mut source = PendingSource::for_tests(key(), b"a = 1\n".to_vec());
-    source.allow = true;
+    source.subject = PinSubject::source_for_test("repo", Declaration::Entry(0), true);
     let review = PendingReview::of(&source, &state);
     let transcript = render_review(std::slice::from_ref(&review)).expect("within every cap");
     assert!(
@@ -581,6 +590,65 @@ proptest! {
     }
 }
 
+// ---- U16: a Dockerfile review names `:dockerfile` literally ----
+
+/// A pending Dockerfile: the same path and candidate as the source fixture, with
+/// the one subject no `[[sources]]` entry can produce.
+fn dockerfile_pending(candidate: &[u8]) -> PendingSource {
+    let mut source = PendingSource::for_tests(key(), candidate.to_vec());
+    source.subject = PinSubject::Dockerfile;
+    source.display_path = std::path::PathBuf::from(PATH);
+    source.key = crate::config_pins::PinRecordKey::dockerfile(key());
+    source
+}
+
+#[test]
+fn a_dockerfile_review_states_the_subject_the_scope_and_the_gap() {
+    let state = empty_state();
+    let pending = dockerfile_pending(b"FROM scratch\n");
+    let review = PendingReview::of(&pending, &state);
+    let transcript = render_review(std::slice::from_ref(&review)).expect("within every cap");
+    assert!(
+        transcript.starts_with(&format!("==> dockerfile {PATH}: never approved\n")),
+        "{transcript}"
+    );
+    assert!(
+        transcript
+            .contains("==> declared: project config dockerfile :dockerfile, scope checkout\n"),
+        "{transcript}"
+    );
+    // D4: the revision states what the approval does not cover.
+    assert!(
+        transcript.contains(
+            "==> approving lets every launch in this project build and boot this Dockerfile; its \
+build context, .dockerignore and FROM images are not covered by this approval\n"
+        ),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("allow ="),
+        "a Dockerfile has no allow value: {transcript}"
+    );
+    assert!(
+        transcript.contains(&format!("--- {PATH}\t(")),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains(&format!("+++ {PATH}\t(current sha256:")),
+        "{transcript}"
+    );
+    // The source fixture's own row is unchanged, so the two cannot drift.
+    assert!(review_source_line().starts_with(&format!("==> source {PATH}: ")));
+}
+
+/// The same fixture as a source, to hold both spellings side by side.
+fn review_source_line() -> String {
+    let state = empty_state();
+    let pending = PendingSource::for_tests(key(), b"FROM scratch\n".to_vec());
+    let review = PendingReview::of(&pending, &state);
+    render_review(std::slice::from_ref(&review)).expect("within every cap")
+}
+
 // ---- V15: caps refuse the whole review ----
 
 #[test]
@@ -591,7 +659,7 @@ fn a_line_over_the_character_cap_refuses_the_whole_review() {
     assert_eq!(
         render(&empty_state(), &over),
         Err(TooLarge {
-            key: key(),
+            subject: subject(),
             candidate: hash(&over),
             cap: Cap::LineChars
         })
@@ -608,7 +676,7 @@ fn too_many_rendered_lines_in_one_source_refuses() {
     assert_eq!(
         render(&empty_state(), &candidate),
         Err(TooLarge {
-            key: key(),
+            subject: subject(),
             candidate: hash(&candidate),
             cap: Cap::SourceLines
         })
@@ -636,7 +704,7 @@ fn too_many_changed_regions_in_one_source_refuses() {
     assert_eq!(
         render(&state(PATH, &base, &[&base], &[&base]), &candidate),
         Err(TooLarge {
-            key: key(),
+            subject: subject(),
             candidate: hash(&candidate),
             cap: Cap::ChangedRegions
         })
@@ -665,7 +733,7 @@ fn too_many_rendered_lines_across_the_review_refuses() {
     assert_eq!(
         render_review(&reviews),
         Err(TooLarge {
-            key: key(),
+            subject: subject(),
             candidate: third_hash,
             cap: Cap::ReviewLines
         })
@@ -684,7 +752,7 @@ fn a_review_over_the_byte_cap_refuses() {
     assert_eq!(
         render(&empty_state(), &candidate),
         Err(TooLarge {
-            key: key(),
+            subject: subject(),
             candidate: hash(&candidate),
             cap: Cap::ReviewBytes
         })

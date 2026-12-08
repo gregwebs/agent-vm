@@ -1198,6 +1198,7 @@ while ordinary `setup` intentionally creates a verification guest.
 | Harness | Runs on CI | Notes |
 |---|---|---|
 | `cargo test -p agent-vm` (per shard: `script/test/ci-test-shard.sh`) | yes (`ci.yml`, 3 shard jobs) | `#[ignore]`d e2e excluded; the shard runner deals the integration test targets and gives the unit tests and doctests to the lightest shard |
+| `cargo check --release -p agent-vm` | yes (`ci.yml`) | type-check only; the release *binary* configuration, which has neither `cfg(test)` nor `debug_assertions`. A debug-only gate set cannot see it: a `#[cfg(debug_assertions)]` item compiled into an unconditional caller breaks `--release` while every debug gate stays green |
 | `cargo check --release -p agent-vm --tests` | yes (`ci.yml`) | type-check only; pins that the release test profile still compiles under the test cfg, since CI's run is the debug profile |
 | `script/test/e2e.sh` | **no** | native installed registry/archive joins; custom/all additionally require Apple Silicon and Docker; `custom-image` includes the always-run host-pin A/B rows |
 | `cargo test --test image_pin_approval` | yes (`cargo test -p agent-vm`) | boot-free compiled-CLI approval matrix: prompt-free pull on a terminal and a pipe, removed `--yes`, frozen candidate, CAS/stale revision, S1 journal recovery, project-default establishment and pull adoption, cache-loss digest reacquisition, build/import result approval, the active image set (one-off Boot switching and retirement, a warm changed-alias return after retirement, a literal old-v2 claim then a byte-identical no-op, and committed-success warnings for an unreported checkpoint or notice). No VM evidence |
@@ -1286,7 +1287,8 @@ actually consults the host). `build-and-test`
 aggregates them and is the
 one check to require on a branch; it fails if any leg did. The release build
 is `main`-only because nothing in CI consumes `target/release/agent-vm`;
-`cargo check --release --tests` still runs on every commit.
+the release binary and release test profiles are type-checked on every commit
+(`cargo check --release -p agent-vm` and `--tests`).
 
 `mutation-ledger.yml` is the only other workflow that gates this code: it checks
 that every mutation row still compiles, nightly on `main` and on

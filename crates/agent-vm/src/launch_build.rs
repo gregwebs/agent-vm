@@ -4,6 +4,8 @@
 //! ```text
 //! resolve   d/Dockerfile → /home/u/p/d/Dockerfile (canonical)
 //!           tag = agent-vm.invalid/dockerfile/3f9a…e1:latest   (sha256 of canonical bytes)
+//!           (the project route hashes its load-validated lexical path instead
+//!           and never re-resolves it: ADR-0087 R19)
 //!           context = /home/u/p/d                           (typed parent, absolute)
 //! probe     docker buildx build -f /home/u/p/d/Dockerfile --platform linux/arm64
 //!           --provenance=false --sbom=false
@@ -34,6 +36,7 @@ use crate::image_build::{self, BuildOptions, DockerBuild, ProbeRun, ProbeUnrepor
 use crate::image_pin::{BuiltImage, ManifestDigest, ProbedCache};
 use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
 use crate::one_line;
+use std::os::fd::AsFd as _;
 
 const REPOSITORY: &str = "agent-vm.invalid/dockerfile";
 const LAUNCH_BUILD_HINT: &str = "this needs a working Docker with buildx and a builder that \
@@ -56,14 +59,86 @@ impl std::fmt::Display for DockerfileImageConflict {
 
 impl std::error::Error for DockerfileImageConflict {}
 
+/// Where this launch build came from, for every user-facing sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BuildOrigin {
+    /// `--dockerfile FILE`, as typed (ADR-0061).
+    Typed(PathBuf),
+    /// The project config's `dockerfile` (ADR-0087).
+    ProjectConfig(PathBuf),
+}
+
+impl std::fmt::Display for BuildOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Typed(typed) => write!(formatter, "--dockerfile {}", one_line::path(typed)),
+            Self::ProjectConfig(path) => write!(
+                formatter,
+                "project config dockerfile {}",
+                one_line::path(path)
+            ),
+        }
+    }
+}
+
+/// The bytes one launch build builds, and where its context comes from.
+///
+/// `Typed` is ADR-0061's unchanged host-client route. `Approved` is the project
+/// route: the approved buffer is staged, and the context is the **held**
+/// descriptor the load admitted — never re-walked from a lexical route, never
+/// derived from `dockerfile.path().parent()`.
+#[allow(clippy::large_enum_variant)] // one recipe per launch; the approved arm owns the plan's
+// identity, staging admission and bytes, and boxing it would separate them
+pub(crate) enum Recipe {
+    Typed {
+        dockerfile: PathBuf,
+        context: PathBuf,
+    },
+    Approved {
+        dockerfile: crate::config_pins::ApprovedDockerfile,
+        context: crate::config_pins::HeldContext,
+    },
+}
+
+impl std::fmt::Debug for Recipe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Typed {
+                dockerfile,
+                context,
+            } => formatter
+                .debug_struct("Typed")
+                .field("dockerfile", dockerfile)
+                .field("context", context)
+                .finish(),
+            Self::Approved { context, .. } => formatter
+                .debug_struct("Approved")
+                .field("context", context)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// One resolved launch build. Paths are absolute and lexically joined to the cwd,
 /// never re-canonicalized, so Docker reads what the user named.
+///
+/// It is carried by `Dispatch::Launch` and consumed by `run::launch`; nothing
+/// here selects, prompts or checks a pin. `boot_plan` is the single selection
+/// owner for both recipes.
 #[derive(Debug)]
 pub(crate) struct LaunchBuild {
-    typed: PathBuf,      // display only
-    dockerfile: PathBuf, // cwd.join(typed)
-    context: PathBuf,    // parent of `dockerfile` (the typed parent, ADR-0061 §3)
+    origin: BuildOrigin,
+    recipe: Recipe,
     result: ResultReference,
+}
+
+/// Where a build runs.
+pub(crate) enum BuildRuntime {
+    /// By-name `MSB_HOME/tmp` staging (`image build`, typed `--dockerfile`).
+    Ordinary,
+    /// The materialized runtime state, whose descriptor-relative staging a
+    /// project build must use.
+    Project(crate::image_staging::MaterializedRuntime),
 }
 
 impl LaunchBuild {
@@ -88,9 +163,6 @@ impl LaunchBuild {
         let shown = one_line::path(typed);
         let metadata = std::fs::metadata(&dockerfile)
             .with_context(|| format!("resolving --dockerfile {shown}"))?;
-        let canonical = dockerfile
-            .canonicalize()
-            .with_context(|| format!("resolving --dockerfile {shown}"))?;
         if !metadata.is_file() {
             bail!(
                 "--dockerfile {shown} is not a regular file; pass the Dockerfile itself (e.g. --dockerfile DIR/Dockerfile)"
@@ -100,34 +172,78 @@ impl LaunchBuild {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cwd.to_path_buf());
+        let result = result_reference(&dockerfile)?;
         Ok(Self {
-            typed: typed.to_path_buf(),
-            dockerfile,
-            context,
-            result: internal_reference(&canonical)?,
+            origin: BuildOrigin::Typed(typed.to_path_buf()),
+            recipe: Recipe::Typed {
+                dockerfile,
+                context,
+            },
+            result,
         })
     }
 
-    pub(crate) fn boot_image(&self) -> BootImage {
-        BootImage::launch_build(self.result.image_ref().clone(), self.typed.clone())
+    /// The project route (ADR-0087): the approved bytes and the descriptor the
+    /// load retained.
+    ///
+    /// It never materializes or re-walks a context route. The admitted staging
+    /// root is *not* part of the recipe: the plan that admitted it carries it, so
+    /// a build cannot be handed a route nothing admitted (M15).
+    pub(crate) fn approved(
+        dockerfile: crate::config_pins::ApprovedDockerfile,
+        context: crate::config_pins::HeldContext,
+    ) -> Result<Self> {
+        let result = project_result_reference(dockerfile.dockerfile().path())?;
+        Ok(Self {
+            origin: BuildOrigin::ProjectConfig(dockerfile.dockerfile().path().to_path_buf()),
+            recipe: Recipe::Approved {
+                dockerfile,
+                context,
+            },
+            result,
+        })
     }
 
-    /// `==> Building --dockerfile d/Dockerfile (context /abs/d)`; one line, measured paths escaped.
-    /// Goes to stderr only (`LaunchNotices::to_stderr`): Docker's stdout is the archive file and
-    /// nothing in this path writes to the launcher's stdout (R18).
+    /// The typed recipe's context directory, for tests and diagnostics.
+    #[cfg(test)]
+    pub(crate) fn recipe_context(&self) -> Option<&Path> {
+        match &self.recipe {
+            Recipe::Typed { context, .. } => Some(context),
+            Recipe::Approved { .. } => None,
+        }
+    }
+
+    /// The typed launch build's selection. A project recipe has no `BootImage`
+    /// here: `boot_plan` creates the one project `BootImage` beside it.
+    pub(crate) fn boot_image(&self) -> Option<BootImage> {
+        match (&self.recipe, &self.origin) {
+            (Recipe::Typed { .. }, BuildOrigin::Typed(typed)) => Some(BootImage::launch_build(
+                self.result.image_ref().clone(),
+                typed.clone(),
+            )),
+            (Recipe::Typed { .. }, BuildOrigin::ProjectConfig(path)) => Some(
+                BootImage::launch_build(self.result.image_ref().clone(), path.clone()),
+            ),
+            (Recipe::Approved { .. }, _) => None,
+        }
+    }
+
+    /// `==> Building {origin} (context {ctx})`; one line, measured paths escaped.
+    /// Goes to stderr only (`LaunchNotices::to_stderr`): Docker's stdout is the
+    /// archive file and nothing in this path writes to the launcher's stdout (R18).
     pub(crate) fn notice(&self) -> String {
-        format!(
-            "==> Building --dockerfile {} (context {})",
-            one_line::path(&self.typed),
-            one_line::path(&self.context)
-        )
+        let context = match &self.recipe {
+            Recipe::Typed { context, .. } => one_line::path(context),
+            Recipe::Approved { context, .. } => one_line::path(context.path()),
+        };
+        format!("==> Building {} (context {context})", self.origin)
     }
 
     /// Docker could not be run at all.
     fn running_docker(&self) -> String {
         format!(
-            "running `docker buildx build` for --dockerfile {}; {LAUNCH_BUILD_HINT}",
-            one_line::path(&self.typed)
+            "running `docker buildx build` for {}; {LAUNCH_BUILD_HINT}",
+            self.origin
         )
     }
 
@@ -135,20 +251,59 @@ impl LaunchBuild {
     /// verdict is final (ADR-0061 §11, ADR-0071 §5).
     fn build_failed(&self, exit: i32) -> anyhow::Error {
         anyhow!(
-            "docker buildx build failed (exit {exit}) for --dockerfile {}; nothing was booted; {LAUNCH_BUILD_HINT}",
-            one_line::path(&self.typed)
+            "docker buildx build failed (exit {exit}) for {}; nothing was booted; {LAUNCH_BUILD_HINT}",
+            self.origin
         )
     }
 
     /// Probe → (cached: done) → export → publish → verify. Runs before the banner
     /// (ADR-0061 §8, ADR-0071).
-    pub(crate) async fn build(&self, label: &ImageLabel) -> Result<BuiltImage> {
+    pub(crate) async fn build(
+        &self,
+        runtime: &BuildRuntime,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
+        match (&self.recipe, runtime) {
+            (
+                Recipe::Typed {
+                    dockerfile,
+                    context,
+                },
+                BuildRuntime::Ordinary,
+            ) => self.build_typed(dockerfile, context, label).await,
+            (
+                Recipe::Approved {
+                    dockerfile,
+                    context,
+                    ..
+                },
+                BuildRuntime::Project(runtime),
+            ) => {
+                self.build_approved(dockerfile, context, runtime, label)
+                    .await
+            }
+            (Recipe::Typed { .. }, BuildRuntime::Project(_)) => Err(anyhow!(
+                "internal: a typed --dockerfile build cannot use the project runtime state"
+            )),
+            (Recipe::Approved { .. }, BuildRuntime::Ordinary) => Err(anyhow!(
+                "internal: a project Dockerfile build needs the materialized runtime state"
+            )),
+        }
+    }
+
+    /// ADR-0061's unchanged body: by-name staging, the ordinary client.
+    async fn build_typed(
+        &self,
+        dockerfile: &Path,
+        context: &Path,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
         let target = ImageTarget::resolve().await?;
         let staging = target.stage()?;
         let options = BuildOptions::default();
         let docker = DockerBuild {
-            dockerfile: Some(self.dockerfile.as_os_str()),
-            context: self.context.as_os_str(),
+            dockerfile: Some(dockerfile.as_os_str()),
+            context: context.as_os_str(),
             options: &options,
         };
         let reported = match image_build::probe(&docker, &staging.probe_metadata_path())
@@ -174,15 +329,88 @@ impl LaunchBuild {
             .publish(
                 staging.path(),
                 &self.result,
-                PublishPurpose::LaunchBuild { typed: &self.typed },
+                PublishPurpose::LaunchBuild {
+                    origin: &self.origin,
+                },
             )
             .await
-            .with_context(|| {
-                format!(
-                    "publishing the --dockerfile {} build result",
-                    one_line::path(&self.typed)
-                )
-            })?;
+            .with_context(|| format!("publishing the {} build result", self.origin))?;
+        self.verify_published(published, probed, label).await
+    }
+
+    /// ADR-0087 §5: agent-vm hands Docker only the approved buffer and the held
+    /// context. That the host's Docker consumes them faithfully is gap G1.
+    ///
+    /// Every pathname comes from the staging capability, which revalidates the
+    /// admitted chain before rendering it and again after each child exits; a
+    /// mismatch refuses the build and its output is never used (R19 (a)-(c)).
+    async fn build_approved(
+        &self,
+        dockerfile: &crate::config_pins::ApprovedDockerfile,
+        context: &crate::config_pins::HeldContext,
+        runtime: &crate::image_staging::MaterializedRuntime,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
+        let target = ImageTarget::resolve().await?;
+        // Read-only admission ran before consent; materialization is the one
+        // creation point, and it has already happened.
+        let staging = runtime.stage()?;
+        let staged = staging.write_dockerfile(dockerfile.bytes())?;
+        let metadata = staging.metadata_arg()?;
+        let options = BuildOptions::default();
+        let context_fd = context.duplicate()?;
+        let docker = image_build::HeldBuild::new(&staged, context_fd.as_fd(), &options);
+        let exit = image_build::probe_held(&docker, &metadata)
+            .await
+            .with_context(|| self.running_docker())?;
+        // The chain is checked again now that the child is gone, before its output
+        // is believed.
+        let reported = if exit != 0 {
+            staging.revalidate_for_build()?;
+            return Err(self.build_failed(exit));
+        } else {
+            match staging.read_probe_metadata()? {
+                Ok(bytes) => image_build::reported_digest(&bytes).map_err(|reason| {
+                    tracing::debug!(%reason, "project probe reported no usable digest");
+                    reason
+                }),
+                Err(reason) => Err(reason),
+            }
+        };
+        let probed = match reuse(&self.result, reported, label).await {
+            Reuse::Cached(built) => return Ok(built),
+            Reuse::Export { probed } => probed,
+        };
+        let writer = staging.export_writer()?;
+        let exit = image_build::export_held(&docker, writer)
+            .await
+            .with_context(|| self.running_docker())?;
+        if exit != 0 {
+            staging.revalidate_for_build()?;
+            return Err(self.build_failed(exit));
+        }
+        let archive = staging.archive_for_publish()?;
+        let published = target
+            .publish(
+                &archive,
+                &self.result,
+                PublishPurpose::LaunchBuild {
+                    origin: &self.origin,
+                },
+            )
+            .await
+            .with_context(|| format!("publishing the {} build result", self.origin))?;
+        self.verify_published(published, probed, label).await
+    }
+
+    /// The write-once read-back every route shares: the result must be the digest
+    /// this launch built, cache-only, never acquired from a registry.
+    async fn verify_published(
+        &self,
+        published: crate::image_publish::Published,
+        probed: Option<ManifestDigest>,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
         if let Some(probed) = &probed
             && probed != published.digest()
         {
@@ -193,17 +421,17 @@ impl LaunchBuild {
             );
         }
         #[allow(clippy::disallowed_methods)]
-        // A launch build boots its own result unpinned; typing --dockerfile is the consent (ADR-0061 §6).
+        // A launch build boots its own result unpinned; the approval is the
+        // Dockerfile pin, not the result (ADR-0061 §6, ADR-0087 D8).
         let built = crate::image_pin::read_back_unpinned(&published, label)
             .await
             .with_context(|| {
                 format!(
-                    "verifying the --dockerfile {} build result in the image cache",
-                    one_line::path(&self.typed)
+                    "verifying the {} build result in the image cache",
+                    self.origin
                 )
             })?;
         Ok(built)
-        // `staging` drops on every return above (success or `?`), removing the temp dir (R18).
     }
 }
 
@@ -261,11 +489,42 @@ async fn reuse(
     }
 }
 
-/// `agent-vm.invalid/dockerfile/<sha256 hex of the canonical path's bytes>:latest`.
-fn internal_reference(canonical: &Path) -> Result<ResultReference> {
+/// `agent-vm.invalid/dockerfile/<sha256 hex of the resolved path's bytes>:latest`
+/// for the typed route.
+///
+/// `lexical_path` is the path `--dockerfile` named. ADR-0061's typed route reads
+/// the file the name resolves to, so the reference is derived from that
+/// resolution.
+pub(crate) fn result_reference(lexical_path: &Path) -> Result<ResultReference> {
+    let canonical = lexical_path.canonicalize().with_context(|| {
+        format!(
+            "resolving {} for its launch build reference",
+            one_line::path(lexical_path)
+        )
+    })?;
+    reference_of_path(&canonical)
+}
+
+/// The same internal tag for the project route (ADR-0087 R19/R13), derived from
+/// the path the **load** validated.
+///
+/// The project route never re-reads its Dockerfile, so nothing after the load may
+/// re-resolve its name either: selection and the approved recipe compute this tag
+/// from the same `ProjectDockerfile`'s normalized lexical path, so a rename or a
+/// swapped symlinked parent between the load, the consent and the build cannot
+/// change the tag or make a held build fail.
+pub(crate) fn project_result_reference(validated_path: &Path) -> Result<ResultReference> {
+    debug_assert!(
+        validated_path.is_absolute(),
+        "a project path was normalized and made absolute by the load"
+    );
+    reference_of_path(validated_path)
+}
+
+fn reference_of_path(path: &Path) -> Result<ResultReference> {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::ffi::OsStrExt as _;
-    let hex: String = Sha256::digest(canonical.as_os_str().as_bytes())
+    let hex: String = Sha256::digest(path.as_os_str().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -282,6 +541,50 @@ mod tests {
     use crate::image_publish::{ImageTarget, PublishPurpose};
     use microsandbox::sandbox::PullPolicy;
 
+    /// M2: the project tag is a pure function of the path the load validated, and
+    /// nothing after the load re-resolves it. A rename between the load and the
+    /// recipe cannot change the tag or fail a held build.
+    #[test]
+    fn a_project_reference_is_its_validated_lexical_path_and_a_rename_cannot_move_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // Canonical, so the typed route's resolution below is the identity and the
+        // only difference under test is what happens after a rename.
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let dockerfile = real.join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+
+        // The typed route resolves the name it is about to read; on a path with no
+        // symlink that is the same value.
+        let from_load = project_result_reference(&dockerfile).unwrap();
+        assert_eq!(
+            from_load.as_str(),
+            result_reference(&dockerfile).unwrap().as_str()
+        );
+
+        // The consent was committed for this path and the file is renamed away
+        // before the recipe is built: the project tag is unchanged, and it is
+        // still computable. The typed route, which reads the name, is not.
+        std::fs::rename(&dockerfile, real.join("Dockerfile.moved")).unwrap();
+        assert_eq!(
+            project_result_reference(&dockerfile).unwrap().as_str(),
+            from_load.as_str()
+        );
+        assert!(
+            result_reference(&dockerfile).is_err(),
+            "the typed route still resolves the name it reads"
+        );
+
+        // A different path is a different tag, so the two agreements above are
+        // not one value that ignores its input.
+        assert_ne!(
+            project_result_reference(&real.join("Dockerfile.moved"))
+                .unwrap()
+                .as_str(),
+            from_load.as_str()
+        );
+    }
+
     #[test]
     fn resolve_from_paths_contexts_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -297,9 +600,12 @@ mod tests {
 
         // Relative Dockerfile in cwd
         let resolved = LaunchBuild::resolve_from(Path::new("Dockerfile"), cwd).unwrap();
-        assert_eq!(resolved.dockerfile, dockerfile);
-        assert_eq!(resolved.context, cwd);
-        assert_eq!(resolved.typed, Path::new("Dockerfile"));
+        assert_eq!(
+            resolved.recipe_context(),
+            Some(cwd),
+            "the typed context is the Dockerfile's parent"
+        );
+        assert_eq!(resolved.origin.to_string(), "--dockerfile Dockerfile");
 
         // Relative ./Dockerfile in cwd (same canonical path -> same tag)
         let resolved_dot = LaunchBuild::resolve_from(Path::new("./Dockerfile"), cwd).unwrap();
@@ -307,13 +613,16 @@ mod tests {
 
         // Relative sub/Dockerfile
         let resolved_sub = LaunchBuild::resolve_from(Path::new("sub/Dockerfile"), cwd).unwrap();
-        assert_eq!(resolved_sub.dockerfile, sub_dockerfile);
-        assert_eq!(resolved_sub.context, sub);
+        assert_eq!(resolved_sub.recipe_context(), Some(sub.as_path()));
 
         // Absolute Dockerfile
         let resolved_abs = LaunchBuild::resolve_from(&sub_dockerfile, cwd).unwrap();
-        assert_eq!(resolved_abs.dockerfile, sub_dockerfile);
-        assert_eq!(resolved_abs.context, sub);
+        assert_eq!(
+            resolved_abs.result.as_str(),
+            resolved_sub.result.as_str(),
+            "the same file resolved relatively and absolutely is one build"
+        );
+        assert_eq!(resolved_abs.recipe_context(), Some(sub.as_path()));
 
         // Symlink: link/Dockerfile -> ../real/Dockerfile
         let real_dir = cwd.join("real");
@@ -327,10 +636,13 @@ mod tests {
         std::os::unix::fs::symlink("../real/Dockerfile", &link_dockerfile).unwrap();
 
         let resolved_link = LaunchBuild::resolve_from(Path::new("link/Dockerfile"), cwd).unwrap();
-        assert_eq!(resolved_link.context, link_dir); // typed parent
+        assert_eq!(resolved_link.recipe_context(), Some(link_dir.as_path())); // typed parent
         // `-f` gets the typed path, never the canonical one: Docker reads what the
         // user named, and a broken link target must fail there rather than here.
-        assert_eq!(resolved_link.dockerfile, link_dockerfile);
+        assert_eq!(
+            resolved_link.origin.to_string(),
+            "--dockerfile link/Dockerfile"
+        );
         let resolved_real = LaunchBuild::resolve_from(Path::new("real/Dockerfile"), cwd).unwrap();
         assert_eq!(resolved_link.result.as_str(), resolved_real.result.as_str()); // same canonical bytes -> same tag
     }
@@ -416,13 +728,16 @@ mod tests {
                 ..Default::default()
             },
         );
-        let result = internal_reference(Path::new("/p/Dockerfile")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dockerfile = dir.path().join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+        let result = result_reference(&dockerfile).unwrap();
         let published = target
             .publish(
                 &written.path,
                 &result,
                 PublishPurpose::LaunchBuild {
-                    typed: Path::new("Dockerfile"),
+                    origin: &BuildOrigin::Typed(PathBuf::from("Dockerfile")),
                 },
             )
             .await
@@ -476,7 +791,10 @@ mod tests {
         let msb_home = tempfile::tempdir().unwrap();
         env.set_var("MSB_HOME", msb_home.path());
 
-        let result = internal_reference(Path::new("/p/Dockerfile")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dockerfile = dir.path().join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+        let result = result_reference(&dockerfile).unwrap();
         let label = ImageLabel::for_result_reference(result.as_str());
         let probed = ManifestDigest::parse(&format!("sha256:{}", "b".repeat(64))).unwrap();
 
@@ -497,7 +815,10 @@ mod tests {
         let msb_home = tempfile::tempdir().unwrap();
         env.set_var("MSB_HOME", msb_home.path());
 
-        let result = internal_reference(Path::new("/p/Dockerfile")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dockerfile = dir.path().join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+        let result = result_reference(&dockerfile).unwrap();
         let label = ImageLabel::for_result_reference(result.as_str());
 
         match reuse(&result, Err(ProbeUnreported::NoDigest), &label).await {
@@ -520,7 +841,10 @@ mod tests {
         // A cache whose shared barrier cannot be opened. The fault is undone on
         // drop for the rest of this test binary.
         let _fault = crate::image_acquire::PublicationLockFault::install(target.cache_dir());
-        let result = internal_reference(Path::new("/p/Dockerfile")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dockerfile = dir.path().join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+        let result = result_reference(&dockerfile).unwrap();
         let label = ImageLabel::for_result_reference(result.as_str());
         let probed = ManifestDigest::parse(&format!("sha256:{}", "c".repeat(64))).unwrap();
 
@@ -540,7 +864,9 @@ mod tests {
         std::fs::write(&file, b"FROM scratch\n").unwrap();
 
         let resolved = LaunchBuild::resolve_from(Path::new("Dockerfile"), cwd).unwrap();
-        let boot = resolved.boot_image();
+        let boot = resolved
+            .boot_image()
+            .expect("a typed launch build has a selection");
         assert_eq!(boot.label().text(), "--dockerfile Dockerfile");
         assert!(!boot.is_default());
         assert!(!boot.label().is_redacted());

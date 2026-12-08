@@ -5874,8 +5874,8 @@ fn image_pull_help_describes_in_use_targets_not_booting() {
     let harness = Harness::new();
     const SHORT: &str = "Pull one in-use OCI reference without changing boot selection";
     const PULL_SHORT: &str = "Pull this project's in-use OCI references without booting a VM";
-    const PULL_LONG: &str = "Re-resolve and approve the ambient boot operation and all recorded boot/output holders without asking. When adopting the host default, that operation acquires it instead of the old unheld project default; a held old default is pulled independently. Use --image REF to pull one in-use reference without changing selection or adopting a default. Keep successful approvals if another target fails; exit 1 if any target fails.";
-    const FLAG_LONG: &str = "Pull one OCI reference currently in use by this project on the host platform, without changing boot selection or adopting a default.\n\nWithout --image, pull the ambient boot operation and all recorded boot/output holders. When adopting the host default, that operation supersedes the old unheld project default; a held old default is pulled independently. AGENT_VM_IMAGE_TAG selects the ambient boot reference; it does not restrict the pull to one target. An empty value counts as unset. A reference outside this set is refused; use setup --image REF --no-verify to acquire a new boot reference. See USAGE.md → \"Pulling in-use images\".";
+    const PULL_LONG: &str = "Re-resolve and approve the ambient boot operation and all recorded boot/output holders without asking. When adopting the host default, that operation acquires it instead of the old unheld project default; a held old default is pulled independently. A project config `dockerfile` is a launch build, not a reference: a bare pull prints \"launch build: nothing to pull\" and pulls only the held references. Use --image REF to pull one in-use reference without changing selection or adopting a default. Keep successful approvals if another target fails; exit 1 if any target fails.";
+    const FLAG_LONG: &str = "Pull one OCI reference currently in use by this project on the host platform, without changing boot selection or adopting a default.\n\nWithout --image, pull the ambient boot operation and all recorded boot/output holders. When adopting the host default, that operation supersedes the old unheld project default; a held old default is pulled independently. A project config `dockerfile` is a launch build rather than a reference, so a bare pull prints \"launch build: nothing to pull\" and pulls only the held references; with --image it is no ambient reference at all. AGENT_VM_IMAGE_TAG selects the ambient boot reference; it does not restrict the pull to one target. An empty value counts as unset. A reference outside this set is refused; use setup --image REF --no-verify to acquire a new boot reference. See USAGE.md → \"Pulling in-use images\".";
     for args in [
         vec!["image", "pull", "-h"],
         vec!["image", "pull", "--help"],
@@ -16159,13 +16159,8 @@ fn pin_store(h: &Harness) -> PathBuf {
 }
 
 /// The recorded `active` digest for the fixture's only source.
-fn recorded_active(store: &Path) -> String {
-    let bytes = source_pins::manifest_bytes(store).expect("the store has a manifest");
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest JSON");
-    manifest["sources"][0]["active"]
-        .as_str()
-        .expect("an active digest")
-        .to_owned()
+fn recorded_active(store: &Path, source: &Path) -> String {
+    source_pins::active_digest(store, source)
 }
 
 /// A launch with **no stdin at all**: an approval prompt would read EOF and
@@ -16202,7 +16197,7 @@ fn a_stamped_pin_launches_and_the_branch_it_reads_becomes_the_baseline() {
         !stderr.contains("[y/N]"),
         "an approved source never prompts"
     );
-    assert_eq!(recorded_active(&store), v1);
+    assert_eq!(recorded_active(&store, &source), v1);
 
     // (b) v2 is approved but not active; the file on disk is v2. The launch
     // reads it without a question and records it as the baseline.
@@ -16212,7 +16207,11 @@ fn a_stamped_pin_launches_and_the_branch_it_reads_becomes_the_baseline() {
     pins.approve_bytes(&source, pin_source("\"--v1\"").as_bytes())
         .approve_bytes_keeping_active(&source, pin_source("\"--v2\"").as_bytes())
         .write();
-    assert_eq!(recorded_active(&store), v1, "v1 stays the baseline");
+    assert_eq!(
+        recorded_active(&store, &source),
+        v1,
+        "v1 stays the baseline"
+    );
     let out = pinned_launch(&h, "echoer");
     let stderr = stderr_of(&out);
     assert_eq!(debug_guest_command(&stderr), "/bin/echo --v2", "{stderr}");
@@ -16221,7 +16220,7 @@ fn a_stamped_pin_launches_and_the_branch_it_reads_becomes_the_baseline() {
         "an approved branch never prompts"
     );
     assert_eq!(
-        recorded_active(&store),
+        recorded_active(&store, &source),
         v2,
         "the launch recorded the branch it read"
     );
@@ -16232,7 +16231,7 @@ fn a_stamped_pin_launches_and_the_branch_it_reads_becomes_the_baseline() {
     let stderr = stderr_of(&out);
     assert_eq!(debug_guest_command(&stderr), "/bin/echo --v1", "{stderr}");
     assert!(!stderr.contains("[y/N]"), "{stderr}");
-    assert_eq!(recorded_active(&store), v1);
+    assert_eq!(recorded_active(&store, &source), v1);
 
     // (d) a byte nobody approved refuses and names the baseline it differs from.
     write(&source, &pin_source("\"--v3\""));

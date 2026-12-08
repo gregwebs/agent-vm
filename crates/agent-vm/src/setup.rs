@@ -21,11 +21,17 @@
 //! # Which image it verifies
 //!
 //! Setup verifies *the boot image this configuration would select*
-//! ([`crate::boot_image::select`], the same function a launch uses):
-//! `--image` / `AGENT_VM_IMAGE_TAG`, else the user config `image`, else the
-//! project config `image`, else the default boot image. It never builds an
-//! image and never invokes Docker; a missing program in the verified image is
-//! the image's owner's to fix, not a build to run.
+//! ([`crate::boot_plan::for_setup`], the same selection a launch makes):
+//! `--image` / `AGENT_VM_IMAGE_TAG`, else the project config's `dockerfile` or
+//! `image`, else an `allow = true` source's `image` (the default user config
+//! among them), else this project's or the host's default record, else the
+//! initial recommendation. The one exception is
+//! the project config's `dockerfile` (ADR-0087): setup builds its approved bytes
+//! and verifies the result, because that is the image a launch here boots. Setup
+//! never prompts and writes no pin state, so a pending Dockerfile pin refuses
+//! rather than asking. Any other selection never builds an image and never
+//! invokes Docker; a missing program in the verified image is the image's
+//! owner's to fix, not a build to run.
 //!
 //! # What "verify" means
 //!
@@ -60,10 +66,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Args as ClapArgs;
-use microsandbox::{ExecOutput, MicrosandboxError, Sandbox, sandbox::PullPolicy};
+use microsandbox::{ExecOutput, MicrosandboxError, Sandbox};
 
 use crate::boot_image;
-use crate::config::{self, Catalog, ConfiguredImages, LaunchCatalog};
+use crate::config::{self, Catalog, LaunchCatalog};
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::image_pin::{PreparedSelection, prepare_selected};
 use crate::project::ProjectDir;
@@ -142,8 +148,8 @@ fn verification_targets(catalog: &LaunchCatalog) -> Vec<VerifyTarget> {
 pub async fn run(
     args: Args,
     catalog: Catalog,
-    images: ConfiguredImages,
     images_read: bool,
+    plan: crate::boot_plan::RuntimePlan,
     project: &ProjectDir,
 ) -> Result<()> {
     // setup also reaches connect_and_migrate (via Sandbox::builder/build and
@@ -151,36 +157,22 @@ pub async fn run(
     // the boot path. See src/msb_preflight.rs and issue #30.
     crate::msb_preflight::ensure_db_not_ahead().await?;
 
-    // Resolve the verification targets *before* pulling, so a broken config
-    // still pulls and boots the image — setup's recovery path must not be
-    // blocked by a config typo. A catalog that could not be built leaves nothing
-    // to verify: no tool was read, so no command is probed (#750).
     // A configuration that could not be *loaded* leaves the configured tiers
-    // unknown, so the default-tier selection below is provisional and
-    // establishes nothing (R3). A catalog that could not be built still carries
-    // readable tiers, so this selection is unchanged — but it is equally
-    // provisional: R3 names `Catalog::Broken`, not just an unreadable TOML, so a
-    // broken catalog withholds establishment too.
-    let tiers = if images_read {
-        match &catalog {
-            Catalog::Ready(_) => boot_image::ConfiguredTiers::Read(&images),
-            Catalog::Broken(_) => boot_image::ConfiguredTiers::ReadFromBrokenCatalog(&images),
-        }
-    } else {
-        boot_image::ConfiguredTiers::Unreadable
-    };
-    // The two failures are different and are reported as such: an unreadable
-    // *image* setting falls back to `--image`/the default image and stays
-    // provisional, while a catalog that could not be built read its image
-    // settings fine and owes the user its own error — and a failing status. A
-    // config typo must not stop the boot, but `setup` must not report success
-    // for a configuration it could not build either.
+    // unknown, so the preflight's default-tier selection is provisional and
+    // establishes nothing (R3); say what that selection came from. A catalog
+    // that could not be built still carries readable tiers, so its selection is
+    // unchanged — but it is equally provisional: R3 names `Catalog::Broken`, not
+    // just an unreadable TOML, so a broken catalog withholds establishment too.
     if !images_read {
         println!(
             "==> Falling back to --image/AGENT_VM_IMAGE_TAG or the default boot image: \
              the configured image settings could not be read"
         );
     }
+    // Resolve the verification targets *before* pulling, so a broken config
+    // still pulls and boots the image — setup's recovery path must not be
+    // blocked by a config typo. A catalog that could not be built leaves nothing
+    // to verify: no tool was read, so no command is probed (#750).
     let (targets, config_failure) = match catalog {
         Catalog::Ready(catalog) => (verification_targets(&catalog), None),
         Catalog::Broken(error) => {
@@ -193,27 +185,41 @@ pub async fn run(
         }
     };
 
-    // The one image selection for this session (D1), shared with launch/pull.
-    let boot = boot_image::select(args.image.requested()?, tiers, project)?;
+    // The image was decided in `main`'s preflight (`boot_plan::for_setup`), so
+    // nothing here re-selects, re-checks a pin or reopens the Dockerfile.
+    let boot = plan.boot().clone();
     let label = boot.label();
-    let image = boot.reference().as_str().to_string();
 
-    // Documented OCI-only setup policy, checked *before* the native acquisition
-    // so a rejected local target causes no registry request, sandbox, marker or
-    // adoption. Setup may already have created runtime state by now; only
-    // `image pull` promises pre-prologue rejection.
-    OciTarget::parse(&image).map_err(target_error)?;
-
-    println!(
-        "==> Acquiring {} into the microsandbox image cache",
-        label.text()
-    );
-    // The one ordinary preparation, shared with a launch: an existing approval
-    // is consumed as its approved child, an absent one acquires cache-first and
-    // commits the first pin before anything is created. The returned value holds
-    // the shared publication barrier across the acquisition and, when
-    // verification is requested, across the SDK's verify create.
-    let prepared = prepare_selected(&boot, project).await?;
+    let prepared = match plan.build() {
+        // The project config's approved Dockerfile: built here, from the
+        // admitted staging route, and verified like any other image. The
+        // preflight already decided its consent against the store, so this is
+        // the same approval a launch would use.
+        Some(build) => {
+            println!("{}", build.notice());
+            let built = build.build(plan.runtime(), &label).await?;
+            crate::image_pin::prepare_unpinned(&built, &label).await?
+        }
+        None => {
+            let image = boot.reference().as_str().to_string();
+            // Documented OCI-only setup policy, checked *before* the native
+            // acquisition so a rejected local target causes no registry request,
+            // sandbox, marker or adoption. Setup may already have created runtime
+            // state by now; only `image pull` promises pre-prologue rejection.
+            OciTarget::parse(&image).map_err(target_error)?;
+            println!(
+                "==> Acquiring {} into the microsandbox image cache",
+                label.text()
+            );
+            // The one ordinary preparation, shared with a launch: an existing
+            // approval is consumed as its approved child, an absent one acquires
+            // cache-first and commits the first pin before anything is created.
+            // The returned value holds the shared publication barrier across the
+            // acquisition and, when verification is requested, across the SDK's
+            // verify create.
+            prepare_selected(&boot, project).await?
+        }
+    };
 
     if !args.no_verify {
         verify_image(&boot, &targets, prepared).await?;
@@ -248,13 +254,20 @@ async fn verify_image(
     let image = prepared.sdk_reference();
     println!("==> Verifying {}", label.text());
     println!("==> Booting throwaway sandbox (this is the first VM cold-start; ~3s on a warm host)");
-    // The native acquisition above already landed the new manifest, so
-    // IfMissing is fine here.
-    let is_local = crate::pull::is_plain_http_registry(image);
+    // The create's registry and pull decisions come from the preparation, not
+    // from a second reading of the reference: a build result is cache-only
+    // (`Never`, so its `agent-vm.invalid` name is never resolved as a registry)
+    // and an OCI selection keeps its existing `IfMissing`/`.insecure()` policy.
     let config = Sandbox::builder("agent-vm-setup-verify")
         .image(image)
-        .registry(|r| if is_local { r.insecure() } else { r })
-        .pull_policy(PullPolicy::IfMissing)
+        .registry(|r| {
+            if prepared.registry_is_insecure(image) {
+                r.insecure()
+            } else {
+                r
+            }
+        })
+        .pull_policy(prepared.pull_policy())
         .cpus(1)
         .memory(512)
         .replace()

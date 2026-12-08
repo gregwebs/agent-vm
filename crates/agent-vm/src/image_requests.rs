@@ -527,6 +527,9 @@ pub(crate) fn report_before_boot(
 /// writes, or reads the display store.
 pub(crate) enum CachedLabels {
     LocalPath,
+    /// The selection builds an image on every launch, so its requests are known
+    /// only after that build ran (ADR-0087 R22).
+    LaunchBuild,
     NotCached,
     Unreadable,
     ApprovalUnreadable,
@@ -545,6 +548,13 @@ pub(crate) fn doctor_section(cached: &CachedLabels) -> String {
         }
         CachedLabels::NotCached => {
             out.push_str("not cached; doctor does not acquire images");
+            return out;
+        }
+        CachedLabels::LaunchBuild => {
+            out.push_str(
+                "the selected image is built on every launch, so its network requests are known \
+                 only after that build runs",
+            );
             return out;
         }
         CachedLabels::Unreadable => {

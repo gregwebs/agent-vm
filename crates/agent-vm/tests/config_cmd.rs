@@ -329,7 +329,7 @@ fn rm_removes_config_and_resets_pin_bytes() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("config: removed"), "{stderr}");
     assert!(
-        stderr.contains("reset the source pin approvals"),
+        stderr.contains("reset the pinned-file approvals"),
         "{stderr}"
     );
 
@@ -457,7 +457,7 @@ fn diff_prints_the_review_and_exits_one_for_a_changed_source() {
     );
     assert!(stdout.contains("+new_key = true\n"), "{stdout}");
     assert!(
-        stderr.contains("1 pinned source(s) differ from the approved version: repo"),
+        stderr.contains("1 pinned file(s) differ from the approved version: repo"),
         "{stderr}"
     );
 }
@@ -499,7 +499,7 @@ fn approve_without_a_terminal_refuses_and_writes_nothing() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("agent-vm config approve --expect SOURCE=sha256:HEX"),
+        stderr.contains("agent-vm config approve --expect ALIAS=sha256:HEX"),
         "{stderr}"
     );
     assert!(
@@ -650,6 +650,304 @@ fn diff_reports_a_read_failure_as_status_two() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("error:"), "{stderr}");
     assert!(out.stdout.is_empty(), "a failure prints no transcript");
+}
+
+// ===========================================================================
+// ADR-0087 slice A: the project config's `dockerfile` on the review surfaces
+// ===========================================================================
+//
+// Slice A parses, validates and hashes `dockerfile` and names it on every review
+// surface. Nothing here selects or builds it: those rows belong to slice B.
+
+/// A project with a Dockerfile **and** a `[[sources]]` entry literally named
+/// `dockerfile`, so the two spellings that R15 keeps apart are both live.
+fn dockerfile_and_named_source(h: &Harness) -> (PathBuf, PathBuf) {
+    let source = h.project_root.join("dockerfile.toml");
+    write(&source, b"# the source named dockerfile\n");
+    let dockerfile = h.project_root.join("Dockerfile");
+    write(&dockerfile, b"FROM scratch\n");
+    h.write_project(
+        b"dockerfile = \"Dockerfile\"\n\
+          [[sources]]\nname = \"dockerfile\"\npath = \"./dockerfile.toml\"\n",
+    );
+    (source, dockerfile)
+}
+
+#[test]
+fn the_review_surfaces_distinguish_the_dockerfile_from_a_source_named_dockerfile() {
+    let h = Harness::new();
+    let (source, dockerfile) = dockerfile_and_named_source(&h);
+    let source_digest = source_pins::sha256_hex(&std::fs::read(&source).unwrap());
+    let dockerfile_digest = source_pins::sha256_hex(&std::fs::read(&dockerfile).unwrap());
+
+    // An unqualified diff reviews every declared pin and names each subject by
+    // its typed alias.
+    let all = h.run(&["config", "diff"]);
+    let stdout = stdout_of(&all);
+    let stderr = stderr_of(&all);
+    assert_eq!(all.status.code(), Some(1), "{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "==> source {}: never approved\n",
+            source.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("==> declared: sources[0] dockerfile, scope checkout, allow = false\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "==> dockerfile {}: never approved\n",
+            dockerfile.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "--- {}\t(never approved: empty)\n",
+            dockerfile.display()
+        )),
+        "the Dockerfile diff is a review like any other: {stdout}"
+    );
+    assert!(
+        stdout.contains("==> declared: project config dockerfile :dockerfile, scope checkout\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr
+            .contains("2 pinned file(s) differ from the approved version: dockerfile, :dockerfile"),
+        "{stderr}"
+    );
+
+    // A selected-only diff inspects exactly the named pin and says it skipped
+    // the rest.
+    let selected = h.run(&["config", "diff", ":dockerfile"]);
+    let stdout = stdout_of(&selected);
+    let stderr = stderr_of(&selected);
+    assert_eq!(selected.status.code(), Some(1), "{stderr}");
+    assert!(stdout.contains("==> dockerfile "), "{stdout}");
+    assert!(!stdout.contains("==> source "), "{stdout}");
+    assert!(
+        stderr.contains("other pinned files were not inspected"),
+        "{stderr}"
+    );
+
+    // `--expect` must name both, exactly once each, and the receipts keep the
+    // two spellings apart.
+    let missing = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":dockerfile=sha256:{dockerfile_digest}"),
+    ]);
+    let stderr = stderr_of(&missing);
+    assert_eq!(missing.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the trust = false source dockerfile is not named by --expect"),
+        "{stderr}"
+    );
+
+    let approved = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("dockerfile=sha256:{source_digest}"),
+        "--expect",
+        &format!(":dockerfile=sha256:{dockerfile_digest}"),
+    ]);
+    let stderr = stderr_of(&approved);
+    assert_eq!(approved.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("==> approved dockerfile"),
+        "receipt 1: {stderr:?}"
+    );
+    assert!(
+        stderr.contains(&source_digest),
+        "receipt digest: {stderr:?}"
+    );
+    assert!(
+        stderr.contains(source.to_str().unwrap()),
+        "receipt path: {stderr:?} vs {:?}",
+        source
+    );
+    assert!(
+        stderr.contains(&format!(":dockerfile {}", dockerfile.display())),
+        "dockerfile receipt path: {stderr:?} vs {:?}",
+        dockerfile
+    );
+    assert!(
+        stderr.contains(&dockerfile_digest),
+        "dockerfile receipt digest {dockerfile_digest}: {stderr:?}"
+    );
+
+    // A named clean diff certifies only what it read.
+    let clean = h.run(&["config", "diff", ":dockerfile"]);
+    let stderr = stderr_of(&clean);
+    assert_eq!(clean.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the selected pinned file(s) match an approved version"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("other pinned files were not inspected"),
+        "{stderr}"
+    );
+
+    // L1: the same alias named twice is still one *selected* pin, so a clean
+    // diff cannot certify the pinned source it never read.
+    let repeated_diff = h.run(&["config", "diff", ":dockerfile", ":dockerfile"]);
+    let stderr = stderr_of(&repeated_diff);
+    assert_eq!(repeated_diff.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the selected pinned file(s) match an approved version"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("other pinned files were not inspected"),
+        "a repeated alias must not hide the skipped pin: {stderr}"
+    );
+
+    // A repeated alias is a usage error before any store work.
+    let repeated = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":dockerfile=sha256:{dockerfile_digest}"),
+        "--expect",
+        &format!(":dockerfile=sha256:{dockerfile_digest}"),
+    ]);
+    let stderr = stderr_of(&repeated);
+    assert_eq!(repeated.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(":dockerfile is named more than once in --expect"),
+        "{stderr}"
+    );
+
+    // A stale Dockerfile digest refuses with the Dockerfile's own sentence.
+    let wrong = "0".repeat(64);
+    write(&dockerfile, b"FROM busybox\n");
+    let stale = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("dockerfile=sha256:{source_digest}"),
+        "--expect",
+        &format!(":dockerfile=sha256:{wrong}"),
+    ]);
+    let stderr = stderr_of(&stale);
+    assert_eq!(stale.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the project dockerfile (:dockerfile) is sha256:")
+            && stderr.contains("run `agent-vm config diff :dockerfile`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_named_pin_without_a_project_config_is_trouble() {
+    let h = Harness::new();
+    // An empty project config file is absent configuration: nothing is declared.
+    let plain = h.run(&["config", "diff"]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr_of(&plain));
+
+    for named in [":dockerfile", "repo"] {
+        let out = h.run(&["config", "diff", named]);
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{named}: {stderr}");
+        assert!(
+            stderr.contains("no project config for this project at"),
+            "{named}: {stderr}"
+        );
+        assert!(
+            stderr.contains(named),
+            "the named pin is echoed: {named}: {stderr}"
+        );
+    }
+
+    let digest = "0".repeat(64);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":dockerfile=sha256:{digest}"),
+    ]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(":dockerfile is not a pinned file here"),
+        "{stderr}"
+    );
+
+    // No `HOME` at all: the project tier is unavailable rather than merely
+    // config-less, and the named alias is still what the refusal echoes (L5).
+    let mut cmd = h.base_command();
+    cmd.env_remove("HOME");
+    cmd.args([
+        "config",
+        "approve",
+        "--expect",
+        &format!(":dockerfile=sha256:{digest}"),
+    ]);
+    let out = run_with_timeout(cmd, Duration::from_secs(30));
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("no project config for this project at")
+            && stderr.contains(":dockerfile is not a pinned file here"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_oversized_review_names_its_alias_and_the_exact_expect_set() {
+    // An unqualified diff inspected every declared pin, so its advice can print
+    // the whole exact-set command; a selected-only diff must not invent digests
+    // it never read (ADR-0087 R15).
+    let h = Harness::new();
+    let a = h.project_root.join("a.toml");
+    let b = h.project_root.join("b.toml");
+    write(
+        &a,
+        format!("image = \"{}\"\n", "x".repeat(5_000)).as_bytes(),
+    );
+    write(&b, b"# b\n");
+    h.write_project(
+        b"[[sources]]\nname = \"a\"\npath = \"./a.toml\"\n\
+          [[sources]]\nname = \"b\"\npath = \"./b.toml\"\n",
+    );
+    let a_digest = source_pins::sha256_hex(&std::fs::read(&a).unwrap());
+    let b_digest = source_pins::sha256_hex(&std::fs::read(&b).unwrap());
+
+    let out = h.run(&["config", "diff"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(out.stdout.is_empty(), "nothing of the review is shown");
+    assert!(
+        stderr.contains(&format!(
+            "--expect a=sha256:{a_digest} --expect b=sha256:{b_digest}"
+        )),
+        "{stderr}"
+    );
+
+    let selected = h.run(&["config", "diff", "a"]);
+    let stderr = stderr_of(&selected);
+    assert_eq!(selected.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "this review's own digest is `a=sha256:{a_digest}`"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("b=sha256:{b_digest}")),
+        "a selected-only refusal never invents an uninspected digest: {stderr}"
+    );
+    assert!(
+        stderr.contains("run `agent-vm config diff` to review and collect every declared pin's"),
+        "{stderr}"
+    );
 }
 
 // ===========================================================================

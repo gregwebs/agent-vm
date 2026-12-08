@@ -136,13 +136,16 @@ pub fn snapshot_path(store: &Path, hash: &str) -> PathBuf {
     store.join(snapshot_name(STORE_ID, hash))
 }
 
-/// One `pins.json` source line under construction.
+/// One `pins.json` record under construction.
 struct Record {
     /// The last-active digest: what a review diffs against.
     active: String,
     /// Every approved digest, in the order the fixture named them.
     approved: Vec<String>,
 }
+
+/// A record's identity on the v2 wire: its purpose and its normalized path.
+type RecordKey = (&'static str, String);
 
 /// The hand-built store a fixture states, then writes once.
 ///
@@ -152,7 +155,7 @@ struct Record {
 pub struct Pins {
     home: PathBuf,
     project: PathBuf,
-    records: BTreeMap<String, Record>,
+    records: BTreeMap<RecordKey, Record>,
 }
 
 impl Pins {
@@ -177,10 +180,28 @@ impl Pins {
     /// written from these bytes.
     pub fn approve_bytes(&mut self, source: &Path, bytes: &[u8]) -> &mut Self {
         let hash = sha256_hex(bytes);
-        self.approve_hash(source, &hash, bytes);
-        let key = pin_key(source);
+        self.approve_hash("source", source, &hash, bytes);
+        let key = ("source", pin_key(source));
         self.records.get_mut(&key).expect("just inserted").active = hash;
         self
+    }
+
+    /// Approve a project `dockerfile`'s bytes and make them active (ADR-0087
+    /// R11's `purpose: "dockerfile"` record). The v2 wire is keyed by
+    /// `(purpose, path)`, so a source at the same path stays a different record.
+    pub fn approve_dockerfile_bytes(&mut self, dockerfile: &Path, bytes: &[u8]) -> &mut Self {
+        let hash = sha256_hex(bytes);
+        self.approve_hash("dockerfile", dockerfile, &hash, bytes);
+        let key = ("dockerfile", pin_key(dockerfile));
+        self.records.get_mut(&key).expect("just inserted").active = hash;
+        self
+    }
+
+    /// Approve the file at `dockerfile` and make those bytes active.
+    pub fn approve_dockerfile(&mut self, dockerfile: &Path) -> &mut Self {
+        let bytes = std::fs::read(dockerfile)
+            .unwrap_or_else(|error| panic!("read {} for approval: {error}", dockerfile.display()));
+        self.approve_dockerfile_bytes(dockerfile, &bytes)
     }
 
     /// Approve `source`'s current bytes **without** moving the active baseline.
@@ -190,17 +211,23 @@ impl Pins {
         let bytes = std::fs::read(source)
             .unwrap_or_else(|error| panic!("read {} for approval: {error}", source.display()));
         let hash = sha256_hex(&bytes);
-        self.approve_hash(source, &hash, &bytes)
+        self.approve_hash("source", source, &hash, &bytes)
     }
 
     /// Approve `bytes` for `source` without moving the baseline.
     pub fn approve_bytes_keeping_active(&mut self, source: &Path, bytes: &[u8]) -> &mut Self {
         let hash = sha256_hex(bytes);
-        self.approve_hash(source, &hash, bytes)
+        self.approve_hash("source", source, &hash, bytes)
     }
 
-    fn approve_hash(&mut self, source: &Path, hash: &str, bytes: &[u8]) -> &mut Self {
-        let key = pin_key(source);
+    fn approve_hash(
+        &mut self,
+        purpose: &'static str,
+        source: &Path,
+        hash: &str,
+        bytes: &[u8],
+    ) -> &mut Self {
+        let key = (purpose, pin_key(source));
         let record = self.records.entry(key).or_insert_with(|| Record {
             active: hash.to_owned(),
             approved: Vec::new(),
@@ -243,11 +270,16 @@ impl Pins {
         store
     }
 
-    /// The exact compact JSON a real writer produces: sources sorted by key,
-    /// approvals sorted by digest, no whitespace.
+    /// The exact compact JSON a real writer produces: records sorted by
+    /// `(purpose, path)`, approvals sorted by digest, no whitespace.
+    ///
+    /// ADR-0087 R11: this build writes v2, and every record names its purpose.
+    /// The v1 wire is still *read*, and the unit tests beside the decoder cover
+    /// that literal; this oracle is the independent writer for what the real
+    /// writer now emits.
     fn manifest(&self) -> String {
         let mut sources: Vec<String> = Vec::new();
-        for (path, record) in &self.records {
+        for ((purpose, path), record) in &self.records {
             let mut approved: Vec<&String> = record.approved.iter().collect();
             approved.sort();
             let approvals: Vec<String> = approved
@@ -259,14 +291,14 @@ impl Pins {
                 })
                 .collect();
             sources.push(format!(
-                r#"{{"path":{},"active":"{}","approved":[{}]}}"#,
+                r#"{{"purpose":"{purpose}","path":{},"active":"{}","approved":[{}]}}"#,
                 json_string(path),
                 record.active,
                 approvals.join(",")
             ));
         }
         format!(
-            r#"{{"v":1,"store_id":"{STORE_ID}","reset_epoch":{RESET_EPOCH},"sources":[{}]}}"#,
+            r#"{{"v":2,"store_id":"{STORE_ID}","reset_epoch":{RESET_EPOCH},"records":[{}]}}"#,
             sources.join(",")
         )
     }
@@ -286,12 +318,19 @@ impl Pins {
         let text = std::fs::read_to_string(store.join("pins.json")).expect("read the manifest");
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("the oracle's manifest is JSON");
-        assert_eq!(parsed["v"], 1);
+        assert_eq!(parsed["v"], 2);
         assert_eq!(parsed["store_id"], STORE_ID);
         assert_eq!(parsed["reset_epoch"], RESET_EPOCH);
-        let sources = parsed["sources"].as_array().expect("a sources array");
+        let sources = parsed["records"].as_array().expect("a records array");
         assert_eq!(sources.len(), self.records.len());
         for line in sources {
+            let purpose = line["purpose"].as_str().expect("a purpose");
+            let path = line["path"].as_str().expect("a path");
+            let key = (purpose, path.to_owned());
+            assert!(
+                self.records.contains_key(&key),
+                "the oracle names the purpose it wrote: {purpose} {path}"
+            );
             let active = line["active"].as_str().expect("an active digest");
             let approved: Vec<&str> = line["approved"]
                 .as_array()
@@ -306,6 +345,33 @@ impl Pins {
             assert!(!approved.is_empty(), "a source has an approved digest");
         }
     }
+}
+
+/// The `active` digest the manifest records for one `(purpose, path)`, read the
+/// way this oracle writes the wire.
+///
+/// One reader for the tests that assert on what a launch recorded, so a wire
+/// change is one edit here and not a search across the suite.
+pub fn active_digest_for(store: &Path, purpose: &str, path: &Path) -> String {
+    let bytes = manifest_bytes(store).expect("the store has a manifest");
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest JSON");
+    let wanted = path.to_str().expect("a UTF-8 fixture path");
+    manifest["records"]
+        .as_array()
+        .expect("a records array")
+        .iter()
+        .find(|record| {
+            record["purpose"].as_str() == Some(purpose) && record["path"].as_str() == Some(wanted)
+        })
+        .unwrap_or_else(|| panic!("no {purpose} record for {wanted}"))["active"]
+        .as_str()
+        .expect("an active digest")
+        .to_owned()
+}
+
+/// [`active_digest_for`] for a source record.
+pub fn active_digest(store: &Path, path: &Path) -> String {
+    active_digest_for(store, "source", path)
 }
 
 /// Stamp one source approved-and-active from its current bytes, returning the
@@ -477,7 +543,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(store.join("pins.json")).unwrap(),
             format!(
-                r#"{{"v":1,"store_id":"{STORE_ID}","reset_epoch":1,"sources":[{{"path":{},"active":"{hash}","approved":[{{"sha256":"{hash}","approved_ms":1000,"active_ms":1000}}]}}]}}"#,
+                r#"{{"v":2,"store_id":"{STORE_ID}","reset_epoch":1,"records":[{{"purpose":"source","path":{},"active":"{hash}","approved":[{{"sha256":"{hash}","approved_ms":1000,"active_ms":1000}}]}}]}}"#,
                 json_string(source.to_str().unwrap())
             )
         );

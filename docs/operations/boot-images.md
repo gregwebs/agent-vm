@@ -9,7 +9,7 @@ Selecting, approving, inspecting, and building the boot image.
 | | `docker pull REF` | `agent-vm image pull` |
 |---|---|---|
 | store | Docker daemon | agent-vm's image cache; Docker never runs |
-| target | any `REF`, positional | bare: the ambient boot operation and recorded Boot/Output holders; `--image REF`: one reference already in use, without changing selection or adopting a default. No positional `REF` |
+| target | any `REF`, positional | bare: the ambient boot operation and recorded Boot/Output holders; `--image REF`: one reference already in use, without changing selection or adopting a default. No positional `REF`. A project `dockerfile` is a build, not a reference: a bare pull prints `launch build: nothing to pull` and refreshes only the held references |
 | side effect | none beyond the store | approves each pulled child digest (image pin); a bare pull may establish or adopt the project default |
 | new reference | pulled | refused; `setup --image REF --no-verify` acquires a new one |
 
@@ -23,6 +23,18 @@ retained approval holding no role is not a target just because it is retained.
 The ambient operation runs first, the rest follow in canonical reference order.
 Each operation resolves its own source once, renders its own change, and saves
 its own approval: there is no batch transaction.
+
+When this project's next launch builds its config's `dockerfile`
+([the project config `dockerfile`](#the-project-config-dockerfile)), the ambient
+operation is that build — so a bare pull prints
+`==> pull: project config dockerfile <path>: launch build: nothing to pull` and
+plans only the held references. It selects no other image, establishes or adopts
+no project default, and never contacts `agent-vm.invalid`. `image pull --image REF`
+treats the build as no ambient reference, so only a reference already recorded as
+held is a member. If the project config cannot load while its own document
+declares `dockerfile`, the pull refuses with that load error — even with
+`AGENT_VM_IMAGE_TAG` or `--image` — unless the filtered reference is independently
+proven held.
 
 One result row is printed per planned operation, then a summary:
 
@@ -79,15 +91,18 @@ request (status 1), naming no value:
 with acquisition before publication. Pull and set-default accept
 only OCI references; a local rootfs/disk path is rejected with advice to launch
 it explicitly (`agent-vm --image PATH <tool>`). Local-path **launches** remain
-supported. `setup` enforces the same OCI-only acquisition rule for its
+supported. `setup` enforces the same OCI-only acquisition rule for an acquired
 image (local-path launches are still fine), while its optional verification
-guest is separate and unchanged. A bare `image pull` with no override reacquires
+guest is separate and unchanged. A project config `dockerfile` is neither: it is
+a launch build, so `setup` builds and verifies it and a bare pull reports it as
+nothing to pull. A bare `image pull` with no override reacquires
 your retained digest, not the tag it was originally selected from.
 
 Bare `image pull` performs the ambient boot operation plus recorded
 boot/output holders, with the adoption substitution described above; its
 `--image` is a target filter, not a selection override.
-`agent-vm setup` acquires the selected image and, unless `--no-verify` is given,
+`agent-vm setup` acquires the selected image — or builds the project config's
+approved `dockerfile` — and, unless `--no-verify` is given,
 boots a throwaway sandbox and verifies **every tool your configuration
 declares** by running its `command` with `--version` (a direct argv exec,
 never a shell string). A command your configuration does not name is not
@@ -160,13 +175,16 @@ catalog never changes it). First present source wins:
 | launch build | `--dockerfile FILE` (builds and boots; cannot be combined with `--image`; outranks `AGENT_VM_IMAGE_TAG`, config `image` and the default) |
 | command line | `--image REF` |
 | environment | `AGENT_VM_IMAGE_TAG=REF` (an empty value counts as unset) |
-| project config | top-level `image = "REF"` in `~/.config/agent-vm/projects/<project-id>/config.toml`, or `image = "ALIAS:image"` naming a [config source](../../USAGE.md#sources) |
+| project config | top-level `image = "REF"` in `~/.config/agent-vm/projects/<project-id>/config.toml`, `image = "ALIAS:image"` naming a [config source](configuration.md#sources), or `dockerfile = "PATH"` — a launch build of that approved file; never both |
 | fallback source | the top-level `image = "REF"` of the **first `allow = true` source in `[[sources]]` order** that declares one — by default the implicit `home` source, `~/.config/agent-vm/config.toml`; used only when the project config sets no image |
 | default | this project's own default once established (see [Project default boot images](#project-default-boot-images)); before that the host's retained digest (see [The retained default](#the-retained-default)), or the initial recommendation when nothing is retained |
 
 `agent-vm shell`, `agent-vm claude` and `agent-vm mytool` all boot the same
 image. `image pull` acquires that same selection without booting;
-`setup` acquires it and optionally boots a verification guest.
+`setup` acquires it and optionally boots a verification guest. A project
+`dockerfile` is the one selection that is built rather than acquired:
+`setup` builds and verifies it, and a bare `image pull` reports it as nothing
+to pull.
 
 **Config-file `image` values are OCI references** — with one exception, the
 project config's `ALIAS:image` source selection. The runtime treats a
@@ -185,11 +203,15 @@ a pull of `docker.io/library/ALIAS:image`. To use an image that really is tagged
 rootfs or disk image is still bootable **from the command line**, where you
 typed it.
 
-**No launch builds an image or runs Docker, except for an explicit `--dockerfile FILE` launch build.**
-Selection and acquisition only. An image that fails to acquire is a launch failure — there is no
-fallback image and no implicit local build. Passing `--dockerfile FILE` builds the Dockerfile
-with context set to its parent directory, publishes it to agent-vm's native cache under an internal
-name, and boots the resulting image without an approval pin.
+**No launch builds an image or runs Docker, except for an explicit
+`--dockerfile FILE` launch build and a project config `dockerfile` that wins this
+selection.** Selection and acquisition otherwise only. An image that fails to
+acquire is a launch failure — there is no fallback image and no implicit local
+build. A typed `--dockerfile FILE` builds the Dockerfile with context set to its
+parent directory, publishes it to agent-vm's native cache under an internal name,
+and boots the resulting image without an approval pin. The project config's
+`dockerfile` builds the file it read, after approving its exact bytes (see
+[the project config `dockerfile`](#the-project-config-dockerfile)).
 
 **A missing program fails; agent-vm never installs it.** If the selected image
 does not contain the tool's `command`, the launch prints a contract diagnostic
@@ -228,9 +250,12 @@ selection of a reference, agent-vm acquires and validates the image, commits
 the first pin, and only then hands `repo@approved-digest` to the SDK. The pin
 therefore records measured content, not a successful boot: a later builder,
 credential or runtime failure leaves it in place, and no launch consumes bytes
-it did not approve. A first pin asks nothing. `setup` prepares the same way;
-its verification guest boots the approved child (or the first pin it just
-committed), and `--no-verify` stops after preparation without a VM.
+it did not approve. A first pin asks nothing. `setup` prepares an acquired
+selection the same way; its verification guest boots the approved child (or the
+first pin it just committed), and `--no-verify` stops after preparation without a
+VM. A project `dockerfile` is built and published first, and its verification
+guest boots the published digest cache-only (see
+[the project config `dockerfile`](#the-project-config-dockerfile)).
 
 What this buys:
 
@@ -574,6 +599,22 @@ file-backed source, escaped the same way:
 These are the [selection table](#selecting-the-boot-image) rows in the same
 order; `AGENT_VM_IMAGE_TAG=""` counts as unset, exactly as for a launch.
 
+A project `dockerfile` selection is the seventh form, because it names the file
+rather than a fixed label, and it adds a `Pin:` row — the Dockerfile pin's state
+as this command observed it:
+
+```text
+$ agent-vm image show
+Image: agent-vm.invalid/dockerfile/9f2c…:latest
+Source: project config dockerfile /work/app/docker/Dockerfile
+File: /home/me/.config/agent-vm/projects/3f9c…/config.toml
+Pin: approved sha256:5b1e…
+```
+
+`Pin: not checked (overridden)` means an override wins this selection, so no
+pin was read; `Pin: not checked` means the command has no selection to check
+(`config show`).
+
 `Image:` reports the selected **source**, not the approved guest content. The
 digest a launch would actually consume is a separate project approval and is not
 printed here.
@@ -722,7 +763,8 @@ zero-byte file receives no final newline. The reference therefore wins
 at the project-config position in [selection precedence](#selecting-the-boot-image),
 ahead of both default records. It affects this project only; it does not write
 `default-image.json`, establish or move a project default, or change another
-project.
+project. A project that declares `dockerfile` is refused before anything is
+acquired or written: its selection is a build, and one slot cannot name both.
 
 The order is deliberately:
 
@@ -1006,17 +1048,18 @@ the Dockerfile's canonical path>:latest`. Either way this launch boots exactly
 the content it just built, not whatever that name holds later. A build that
 changed shows Docker's progress twice: the digest run, then the export.
 
-A launch build writes no `image-pins.json` entry and prompts for nothing: typing
-the flag is the consent to build and boot that result, so there is no approval to
-review and no `--yes`. Nothing else can trigger one — there is no
-`AGENT_VM_DOCKERFILE`, no `image = …`-style config key and no catalog field, so a
-repository, a tool declaration or an environment variable you inherit can never
-start an unrequested build.
+A typed launch build writes no `image-pins.json` entry and prompts for nothing:
+typing the flag is the consent to build and boot that result, so there is no
+approval to review and no `--yes`. The project config's `dockerfile` is the only
+second trigger, and it *is* pinned (below). There is still no
+`AGENT_VM_DOCKERFILE` and no catalog field, so a repository, a tool declaration
+or an environment variable you inherit can never start an unrequested build.
 
 `--dockerfile` and `--image` cannot be combined: that argv is a usage error
 (status 2). `AGENT_VM_IMAGE_TAG`, a user or project config `image`, and the
 default boot image are ignored rather than conflicting, since `--dockerfile`
-outranks every one of them. `setup` does not accept the flag.
+outranks every one of them. `setup` does not accept the typed flag; it builds a
+project config `dockerfile` of its own instead.
 
 Docker's own progress and its build output go to **stderr**, and the launcher's
 stdout is untouched, so `agent-vm --dockerfile F run build >out.log` keeps
@@ -1059,6 +1102,115 @@ credentials are resolved, so a missing credential is reported after the build.
 The build is also **not** credential-shielded guest execution: Docker inherits
 ordinary host environment and credentials, so trust the Dockerfile and its
 context exactly as you would for `image build`.
+
+#### The project config `dockerfile`
+
+A project can declare its own launch build in its host-managed config:
+
+```toml
+# ~/.config/agent-vm/projects/<project-id>/config.toml
+dockerfile = "docker/Dockerfile"
+```
+
+Nothing else in the config may declare it: it is refused in the user config, in
+every config source and in the compiled-in catalog, and it cannot be combined
+with a root `image` (one slot, two answers). A mount or egress set may not be
+named `dockerfile` either — that name is reserved to the root key; rename the
+set.
+
+**Which file.** The path obeys the [source](configuration.md#sources) route rules:
+`~/` expands; a relative spelling is anchored at this project's root and must
+stay inside the checkout, while a file outside it needs an absolute or `~/`
+spelling; no trailing `/`, `/.` or `/..`; the final component may not be a
+symbolic link (a link in the route is followed); the file must be regular
+UTF-8 text, at most 1 MiB, and (inside a checkout) not hard-linked. Every
+declared pinned file — the Dockerfile plus each declared source, `trust = true`
+and `trust = false` alike — shares a 4 MiB budget. A missing, unreadable or refused Dockerfile makes the project
+config fail to load for *every* command that loads it: there is no fallback
+image. `config edit` still saves such a file and reports it as unloadable.
+
+**The Dockerfile pin.** The file's exact bytes are a pin in the same store as
+[source pins](configuration.md#reviewing-a-source-whose-digest-needs-approval),
+recorded under the alias `:dockerfile`. A changed or never-approved file stops a
+launch exactly as a changed `trust = false` source does: a foreground direct or
+tool launch shows the review and asks; you can also review and approve it
+without launching:
+
+```sh
+agent-vm config diff :dockerfile
+# One --expect per declared pin: the Dockerfile-only form is
+agent-vm config approve --expect :dockerfile=sha256:HEX
+# and a project with pinned sources too needs each of them named as well.
+```
+
+`config diff` includes `:dockerfile` with or without naming it, even when a
+`--image` override would win the next launch; `config diff :dockerfile` reviews
+it alone. `config approve --expect` must name `:dockerfile` exactly once, like
+every declared pinned source, and the alias keeps a source named `dockerfile`
+distinct from it. Approving the Dockerfile approves no source and vice versa:
+each consent stands only for its own file. Reverting the file to an approved
+version needs no review — the launch stages that version and marks it active
+again. Neither `setup` nor bare `image pull` ever prompts: `setup` refuses a
+pending pin, while a bare pull does not read the Dockerfile pin at all — it
+reports `launch build: nothing to pull` and refreshes only the held references.
+
+A pin approves *this file's bytes and nothing else*: the build context's contents,
+`.dockerignore` and the `FROM` images are **not** approved, so a branch can still
+change the image through them. Docker is handed a private copy of the approved
+bytes as `-f`, with the Dockerfile's directory as the working directory and
+context `.`; a later rewrite of the original path cannot change what is built.
+One consequence: Docker looks for `<name>.dockerignore` beside the `-f` file it
+is given, so a per-Dockerfile `docker/Dockerfile.dockerignore` is **not** found.
+Put the ignore rules in the context root's `.dockerignore`, which does apply.
+The review transcript and the stored snapshot are the exact Dockerfile text, so
+they are not a secret-safe view (ADR-0077 D4): never put a secret in the
+Dockerfile.
+
+**Overrides.** `--image`, `AGENT_VM_IMAGE_TAG` and a typed `--dockerfile` all
+win, and none of them reads or changes the Dockerfile pin. A typed
+`--dockerfile` with a typed `--image` is still a usage error.
+
+**Every command that observes it.**
+
+| command | behaviour |
+|---|---|
+| launch | every launch builds the approved bytes and needs a working Docker; `==> Building project config dockerfile <path> (context <dir>)` precedes the boot |
+| `setup` | builds and verifies the selection like any other image (`--no-verify` skips only the guest); a pending pin refuses, and a config that failed to load while declaring one refuses instead of falling back |
+| `image pull` | bare: prints `launch build: nothing to pull` and refreshes the held references; `--image REF` filters rather than selecting a build |
+| `image show`, `doctor` | report `project config dockerfile <path>` and a `Pin:` row (`Pin: approved sha256:…`, `Pin: pending …`, or `not checked` for an override) |
+| `config show` | reports the Dockerfile and its pin read-only; it never reads the *Dockerfile* pin store and prints `Pin: not checked` (source approvals it does read) |
+| `image set-default` | refuses a project that declares `dockerfile`, before acquiring anything |
+
+**If you downgrade.** `pins.json` is schema v2 and records a purpose per file. A
+binary older than this release rejects the store as newer and fails closed. To
+recover an old client, run `agent-vm config rm` with a v2-capable binary: that
+removes this project's config plus **both** its source and Dockerfile approvals.
+An old binary's `config rm` leaves the config, the manifest and the snapshots
+untouched.
+
+**Accepted limits.** A Docker build runs as the host process, and the host user
+is responsible for securing their own Docker setup. agent-vm's guarantee ends at
+the inputs it hands over: the staged approved copy as `-f`, the held context as
+the child's working directory and the staged `--metadata-file`. Which `docker`
+runs, its config, credential helpers, plugins, builder, buildx state, the native
+image cache and the opt-in shared msb cache are used exactly as on any other
+launch build and are not checked (gap G1). After agent-vm's last staging
+check, the native importer reopens the staged archive by pathname, including
+while it waits for the image-cache publication lock; that window is a known gap
+tracked in [gregwebs/agent-vm#851](https://github.com/gregwebs/agent-vm/issues/851)
+(G2). And agent-vm's state directory must not be an alias of the checkout or the
+build context: it refuses a state route that passes through either, or one under
+a Linux bind mount of either's subdirectory, but it cannot detect a FUSE,
+NFS/SMB-loopback or overlay re-export of one (G3). Because **every enclosing git
+worktree** counts as the checkout, a worktree at `$HOME/.git` makes a state
+directory under `$HOME` refuse; set `AGENT_VM_STATE_DIR` outside it. The rows that
+need a privileged real-mount host — the excluded topology, a real firmlink
+fixture and an injected ACL API failure — are owned by the `s1-docker` CI job
+(G4); see
+[ADR-0087](../adr/0087-project-config-dockerfile-pin.md#accepted-gaps).
+
+A Dockerfile in `$HOME` makes the whole home directory the build context. Keep it
+in a project directory.
 
 ## Boot image contract
 

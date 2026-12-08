@@ -67,6 +67,12 @@ pub(crate) enum AmbientRefresh {
     NotNeeded,
     /// The image a launch here would boot (env > project > `:trust` user > default).
     Selected(BootImage),
+    /// The next launch here builds the project config's `dockerfile` (ADR-0087):
+    /// an operation, never a reference — it supplies no target, no
+    /// establishment and no adoption. Bare pull says "nothing to pull" and
+    /// still refreshes the held references; a filtered pull treats it as no
+    /// ambient reference.
+    LaunchBuild(ImageLabel),
     /// A filtered target that could not be proven must not invent a selection;
     /// an unfiltered invocation refuses the command with this error instead.
     Unavailable(anyhow::Error),
@@ -216,7 +222,9 @@ fn plan_filtered(
 ) -> Result<RefreshPlan> {
     let ambient_reference = match &ambient {
         AmbientRefresh::Selected(boot) => Some(canonical_of(boot.reference().as_str())?),
-        AmbientRefresh::NotNeeded | AmbientRefresh::Unavailable(_) => None,
+        AmbientRefresh::NotNeeded
+        | AmbientRefresh::LaunchBuild(_)
+        | AmbientRefresh::Unavailable(_) => None,
     };
     let member = filter_is_member(
         &snapshot,
@@ -261,15 +269,22 @@ fn plan_unfiltered(
     offer: Option<AdoptionOffer>,
     snapshot: RefreshScopeSnapshot,
 ) -> Result<RefreshPlan> {
+    // ADR-0087 R21: a launch build has no ambient reference at all. It is not an
+    // OCI target, so it establishes and adopts nothing and the project default's
+    // key is never even measured; the held references are still planned.
     let boot = match ambient {
-        AmbientRefresh::Selected(boot) => boot,
+        AmbientRefresh::Selected(boot) => Some(boot),
+        AmbientRefresh::LaunchBuild(_) => None,
         AmbientRefresh::Unavailable(error) => return Err(error),
         AmbientRefresh::NotNeeded => bail!(
             "internal error: a bare refresh cannot skip its ambient selection, which supplies the \
              project default"
         ),
     };
-    let ambient_action = project_default::establishment(&boot)?;
+    let ambient_action = match &boot {
+        Some(boot) => project_default::establishment(boot)?,
+        None => DefaultAction::None,
+    };
     // Only the operation that may establish or adopt needs the existing default
     // record to be healthy, and it needs that decided before the worklist is
     // frozen: a damaged record is a command-level refusal, not a failed target.
@@ -278,43 +293,45 @@ fn plan_unfiltered(
     }
     let mut used: Vec<CanonicalOciReference> = Vec::new();
     let mut targets = Vec::new();
-    let adopting = match &offer {
-        Some(offer) => !same_reference(
+    let adopting = match (&offer, &boot) {
+        (Some(offer), Some(boot)) => !same_reference(
             offer.image().reference().as_str(),
             boot.reference().as_str(),
         )?,
-        None => false,
+        _ => false,
     };
-    // The ambient operation's label, whichever shape it takes: an adoption is
-    // still the default-tier operation and stays redacted.
-    let label = boot.label();
-    if adopting {
-        let offer = offer.expect("checked just above");
-        let host_target = oci_target(offer.image().reference().as_str())?;
-        let key = PinKey::new(&project, &host_target)?;
-        used.push(key.reference.clone());
-        targets.push(RefreshTarget {
-            predecessor: snapshot.predecessor(&key),
-            operation: RefreshOperation::Adopt {
-                established: boot,
-                offer,
-            },
-            label,
-            platform: platform.render(),
-        });
-    } else {
-        let ambient_target = oci_target(boot.reference().as_str())?;
-        let key = PinKey::new(&project, &ambient_target)?;
-        used.push(key.reference.clone());
-        targets.push(RefreshTarget {
-            predecessor: snapshot.predecessor(&key),
-            operation: RefreshOperation::Content {
-                target: ambient_target,
-                default_action: ambient_action,
-            },
-            label,
-            platform: platform.render(),
-        });
+    if let Some(boot) = boot {
+        // The ambient operation's label, whichever shape it takes: an adoption is
+        // still the default-tier operation and stays redacted.
+        let label = boot.label();
+        if adopting {
+            let offer = offer.expect("checked just above");
+            let host_target = oci_target(offer.image().reference().as_str())?;
+            let key = PinKey::new(&project, &host_target)?;
+            used.push(key.reference.clone());
+            targets.push(RefreshTarget {
+                predecessor: snapshot.predecessor(&key),
+                operation: RefreshOperation::Adopt {
+                    established: boot,
+                    offer,
+                },
+                label,
+                platform: platform.render(),
+            });
+        } else {
+            let ambient_target = oci_target(boot.reference().as_str())?;
+            let key = PinKey::new(&project, &ambient_target)?;
+            used.push(key.reference.clone());
+            targets.push(RefreshTarget {
+                predecessor: snapshot.predecessor(&key),
+                operation: RefreshOperation::Content {
+                    target: ambient_target,
+                    default_action: ambient_action,
+                },
+                label,
+                platform: platform.render(),
+            });
+        }
     }
     let mut holders: Vec<_> = snapshot
         .pins()
@@ -702,5 +719,90 @@ mod tests {
         assert!(!member(&foreign_platform, None));
         assert!(snapshot.covers_project(&project));
         assert!(!snapshot.covers_platform(&variant_platform));
+    }
+
+    fn held_snapshot(project: &ProjectId, platform: &HostLinuxPlatform) -> RefreshScopeSnapshot {
+        RefreshScopeSnapshot::for_tests(
+            project,
+            platform.clone(),
+            vec![
+                (
+                    pin(project, "example.com/team/b:tag", 'd', 1),
+                    HeldRoles::new(RoleMask::BOOT),
+                ),
+                (
+                    pin(project, "example.com/team/o:tag", 'e', 2),
+                    HeldRoles::new(RoleMask::OUTPUT),
+                ),
+                (pin(project, "example.com/team/u:tag", 'f', 3), None),
+            ],
+        )
+    }
+
+    /// ADR-0087 R21, U23: a launch build supplies no ambient target, so a bare
+    /// refresh plans the held references and nothing else — and it never reads
+    /// the host record, which is the only `default_health` caller here. A
+    /// relative `$HOME` makes that read fail, so a plan that succeeds with it
+    /// proves the launch-build arm never reached it.
+    #[test]
+    fn a_launch_build_plans_held_references_without_reading_the_host_default() {
+        let mut env = crate::test_env::guard();
+        env.set_var("HOME", "relative-home");
+        let project = ProjectId::for_tests('a');
+        let platform = HostLinuxPlatform::host();
+        let snapshot = held_snapshot(&project, &platform);
+        let label =
+            crate::boot_image::ImageLabel::for_tests("project config dockerfile /work/Dockerfile");
+        let plan = plan_unfiltered(
+            project,
+            platform,
+            AmbientRefresh::LaunchBuild(label),
+            None,
+            snapshot,
+        )
+        .expect("a launch build plans no ambient operation and reads no host record");
+        let targets = plan.into_targets();
+        let labels: Vec<&str> = targets.iter().map(|target| target.label().text()).collect();
+        // Two holders, in canonical byte order; no ambient operation and no
+        // default action of any kind.
+        assert_eq!(
+            labels,
+            vec!["the recorded boot image", "the latest output image"]
+        );
+    }
+
+    /// U23: a filtered pull treats the launch build as no ambient reference, so
+    /// only a proven holder is a member and nothing adopts or establishes.
+    #[test]
+    fn a_filtered_launch_build_is_a_member_only_by_its_held_roles() {
+        let project = ProjectId::for_tests('a');
+        let platform = HostLinuxPlatform::host();
+        let snapshot = held_snapshot(&project, &platform);
+        let label =
+            crate::boot_image::ImageLabel::for_tests("project config dockerfile /work/Dockerfile");
+        let held = OciTarget::parse("example.com/team/o:tag").unwrap();
+        let plan = plan_filtered(
+            &project,
+            &platform,
+            AmbientRefresh::LaunchBuild(label.clone()),
+            held,
+            held_snapshot(&project, &platform),
+        )
+        .expect("a held reference is a member without any ambient match");
+        assert_eq!(plan.into_targets().len(), 1);
+
+        // An ambient-only reference has no ambient match here, so it is refused
+        // exactly as any non-member is — the build cannot lend it membership.
+        let unrecorded = OciTarget::parse("example.com/team/c:tag").unwrap();
+        let error = plan_filtered(
+            &project,
+            &platform,
+            AmbientRefresh::LaunchBuild(label),
+            unrecorded,
+            snapshot,
+        )
+        .err()
+        .expect("the build is no ambient reference");
+        assert_eq!(format!("{error}"), NOT_A_MEMBER_REASON);
     }
 }

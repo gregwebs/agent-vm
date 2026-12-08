@@ -78,10 +78,10 @@ crates/agent-vm/src/
 ├── image_build.rs          # explicit user Dockerfile export
 ├── image_cmd.rs            # image verb group: read-only `show`, `pull`, `set-default`, build/import
 ├── image_import.rs         # daemon/archive import
-├── image_publish.rs        # staging, native publication, requested-reference rollback
+├── image_publish.rs        # native publication, requested-reference rollback
+├── image_staging.rs        # the project Dockerfile's admission, runtime state and staging leaf (#846)
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-<<<<<<< HEAD
 ├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801)
 │   ├── show.rs             #   the effective configuration, read-only
 │   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
@@ -110,6 +110,7 @@ crates/agent-vm/src/
 │   └── builtin_print.rs    #   built-in definitions re-emitted as user-config TOML (#510)
 ├── config_pins.rs          # manifest, hashes, approval witness and snapshots
 │   ├── store.rs            #   verified pin-store reads, locks, generations and commits
+│   ├── dockerfile.rs       #   the Dockerfile pin: load value, check, approved-bytes witness
 │   ├── diff.rs             #   bounded escaped review transcript
 │   └── prompt.rs           #   foreground-terminal approval input
 ├── pins_cmd.rs             # the one review/commit path: launch gate, `approve`, `--expect`,
@@ -238,7 +239,10 @@ every `trust = false` source is route-read once, bounded, hashed and looked up
 by `PinsContentPolicy` before UTF-8 or TOML decoding. Only the private
 match-witness-backed `ApprovedSourceContent` reaches parsing, so an unapproved
 file supplies neither declarations nor inert facts; see
-[ADR-0077](docs/adr/0077-pinned-config-sources.md). Every `[[tools]]` declaration
+[ADR-0077](docs/adr/0077-pinned-config-sources.md). The same store holds the
+project `dockerfile`'s pin, purpose-qualified and read only when that Dockerfile
+wins the boot selection (ADR-0087); the load hashes the file but never reads its
+pin. Every `[[tools]]` declaration
 is a **launch verb**: a project declaration wins the bare name, a unique user or
 sourced one also wins it, a sourced one is always reachable as `<alias>:<name>`,
 and two files declaring one name leave the bare name in conflict. The top-level
@@ -291,9 +295,9 @@ closures, which never link together in one launch. See
 
 This module resolves declarative config only. It never builds an image: the
 **boot image** is selected separately by `crates/agent-vm/src/boot_image.rs`
-(one image per session, independent of the catalog), and no launch invokes
-Docker or composes anything. Config warnings are never logged — doctor renders
-them explicitly.
+(one image per session, independent of the catalog), and whether that selection
+is acquired or built is decided by `boot_plan` (ADR-0061, ADR-0087). Config
+warnings are never logged — doctor renders them explicitly.
 `doctor --reset-msb-db` never reads config, so a broken file cannot block db
 recovery. There is still no arrow from this module to credential *capture*,
 Docker, or guest state; it resolves the provisioning set and the launch
@@ -1211,8 +1215,9 @@ The **saved selection is not the image cache.** A record names exact content; ms
 owns the bytes and may refetch a missing layer. The records are not project or
 launcher-version artifacts: they live with the user-scoped settings, so a new
 project, a cleared cache or a new `AGENT_VM_STATE_DIR` leaves them alone. Boot
-precedence is launch build, command-line `--image`, `AGENT_VM_IMAGE_TAG`, root
-project-config `image`, the first allowed source image, then the default slot.
+precedence is a typed `--dockerfile`, command-line `--image`,
+`AGENT_VM_IMAGE_TAG`, root project-config `dockerfile` (a launch build of an
+approved file) or `image`, the first allowed source image, then the default slot.
 The default slot is, in order, the **project's own default**, the host's
 **retained default**, and the initial recommendation. A project establishes its
 default write-once on its first successful default-tier preparation, after the
@@ -1291,6 +1296,9 @@ reference, not the digest. See
 image pull [--image REF]
   → the same boot_image selector; a bare pull with an unreadable
     tool configuration fails, --image/env still warn and work
+  → a project dockerfile selection is a launch build: print
+    "launch build: nothing to pull", select/establish/adopt no default,
+    and refresh the held references only
   → image_pin::refresh(boot, adoption offer)
       → established project and a different host record: adopt it
           resolve the host record once → render old/new digests if they differ
@@ -1304,7 +1312,7 @@ image pull [--image REF]
 ```
 
 No sandbox, guest disk, VM execution, Docker/buildx, curl/wget or alternate
-download backend is on this path; a nonbootable OCI image with the right host
+download backend is on this path (a launch build is reported, never run); a nonbootable OCI image with the right host
 platform pulls successfully. Layer reuse is native: an unchanged manifest
 downloads no layer blob and never deletes old artifacts to force freshness.
 A pull is not a launch-time probe and records no marker: a launch makes no
@@ -1556,13 +1564,42 @@ barrier), it boots that with no export, publication or tag move. Otherwise it
 publishes through the same `image_publish` path — one exclusive-barrier
 `load_archive` under `agent-vm.invalid/dockerfile/<sha256 of the canonical
 Dockerfile path>:latest` — then reads that reference back cache-only and boots
-`repo@digest` under the shared barrier. It adds no lock edge and no approval:
-nothing is written to the pin store, and the SDK create for it uses
-`PullPolicy::Never`, so the internal name is never resolved as a registry. See
+`repo@digest` under the shared barrier. A typed `--dockerfile` adds no lock edge
+and no approval, and the SDK create always uses `PullPolicy::Never`, so the
+internal name is never resolved as a registry.
+
+The **project config's `dockerfile`** (ADR-0087) is the second trigger and the
+one that is pinned. Its exact bytes are a Dockerfile pin in the same store, under
+`purpose: "dockerfile"`; whether a launch builds it is decided after the parse
+and before herdr, credentials or runtime state: duplicate the context descriptor
+the load retained, read-only admit agent-vm's own staging route, then review and
+commit the Dockerfile pin. The approved buffer is written as a private `0600`
+copy and handed to Docker as `-f`, with the held context as the child's working
+directory and context `.`, so a later rewrite of the original file cannot change
+what is built and the original path is never re-read. The staged copy and probe
+metadata are removed with the staging leaf. `setup` builds and verifies the
+approved bytes too (a pending pin refuses, since setup never prompts); bare
+`image pull` reports `launch build: nothing to pull` and still refreshes the held
+references; `image set-default` refuses a project that declares one. What Docker
+does with those inputs is the host's Docker setup (accepted gap G1); the
+importer's pathname reopen after the last staging check is
+[#851](https://github.com/gregwebs/agent-vm/issues/851) (G2); a non-bind
+alias of the checkout as the state root is not detected (G3); and the
+real-mount rows belong to the `s1-docker` job (G4). Admission is
+read-only and runs before consent: every component of the state route is proved
+controlled (owner, mode and, on macOS, its extended ACL) and excluded from the
+checkout, every enclosing Git worktree and the held context — by identity, on
+macOS across APFS firmlink spellings, and on Linux by the descriptor's mount
+position including every mount reachable below an excluded root. Where exclusion
+cannot be established the route is refused. A real bind topology, a real
+firmlink fixture and an injected ACL failure are argued or checked by
+construction rather than shown
+([the gaps](docs/adr/0087-project-config-dockerfile-pin.md#accepted-gaps)). See
 [ADR-0047](docs/adr/0047-host-wide-oci-image-approval.md) for the decision and
-its rejected alternatives, and
+its rejected alternatives,
 [ADR-0063](docs/adr/0063-project-scoped-oci-image-approval.md) for the project
-scope that amends it.
+scope that amends it, and
+[ADR-0087](docs/adr/0087-project-config-dockerfile-pin.md) for this route.
 
 ### Same-cache publication barrier and reference guards
 
@@ -2245,6 +2282,7 @@ directories the user never asked for. The state-root precedence is in
 | Launch builds skip an unchanged export (amends ADR-0061 §5) | [ADR-0071](docs/adr/0071-launch-builds-skip-an-unchanged-export.md) |
 | Project-config writer | [ADR-0078](docs/adr/0078-project-config-writer.md) |
 | Host-managed GitHub repository allow-list (#801) | [ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md) |
+| Project config `dockerfile` approved by a content pin (amends ADR-0035, ADR-0061, ADR-0077) | [ADR-0087](docs/adr/0087-project-config-dockerfile-pin.md) |
 
 ## Deliberate non-goals
 

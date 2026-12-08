@@ -66,8 +66,8 @@ use crate::config_authority::{
 use crate::config_pins::{
     Approval, ContentHash, Current, DecodeFailure, EncodeFailure, KeyState, LOCK_FILE,
     LOCK_HEADER_RECORD_BYTES, LiveGeneration, MAX_APPROVED_PER_SOURCE, MAX_LOCK_HEADER_BYTES,
-    MAX_PIN_STORE_BYTES, MAX_PINNED_KEYS, MAX_SNAPSHOT_BYTES, PIN_TMP_PREFIX, PINS_FILE, PinKey,
-    ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
+    MAX_PIN_STORE_BYTES, MAX_PINNED_KEYS, MAX_SNAPSHOT_BYTES, PIN_TMP_PREFIX, PINS_FILE,
+    PinRecordKey, ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
 };
 use crate::host_paths::{
     FileIdentity, FlockWait, HostFileFacts, OpenedLock, ReadBoundedError,
@@ -502,7 +502,7 @@ impl From<Problem> for WriteError {
 /// keeps those out of every debug and error path. The identity and the digest
 /// stay, so a failed assertion still says which approval was in flight.
 pub(crate) struct ApprovalCandidate {
-    pub(crate) key: PinKey,
+    pub(crate) key: PinRecordKey,
     pub(crate) hash: ContentHash,
     /// The exact reviewed bytes; re-hashed before any snapshot write.
     pub(crate) bytes: Vec<u8>,
@@ -528,8 +528,16 @@ impl std::fmt::Debug for ApprovalCandidate {
 #[derive(Debug, Default)]
 pub(crate) struct CommitBatch {
     pub(crate) approve: Vec<ApprovalCandidate>,
-    pub(crate) activate: Vec<(PinKey, ContentHash)>,
-    pub(crate) retained_keys: Vec<PinKey>,
+    /// Digests this batch makes active. Activation is consent-free by design, so
+    /// only a launch's own consent commit or its post-materialization recording
+    /// names one (ADR-0087 R16).
+    pub(crate) activate: Vec<(PinRecordKey, ContentHash)>,
+    /// Digests this batch only **relies on**: each must still be approved under
+    /// the lock, or the batch publishes nothing, but none becomes active. A
+    /// review's witnesses are the source case (#739); `config approve` never moves
+    /// a baseline (ADR-0087 R16).
+    pub(crate) witness: Vec<(PinRecordKey, ContentHash)>,
+    pub(crate) retained_keys: Vec<PinRecordKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,7 +548,7 @@ pub(crate) enum ReceiptKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Receipt {
-    pub(crate) key: PinKey,
+    pub(crate) key: PinRecordKey,
     pub(crate) hash: ContentHash,
     pub(crate) kind: ReceiptKind,
 }
@@ -598,7 +606,7 @@ impl std::fmt::Debug for DiffState {
 /// (B7); the digest a pre-lock inspection named can be stale, and a review that
 /// fetched that one would mislabel a baseline the store still holds.
 pub(crate) struct DiffRequest<'a> {
-    pub(crate) key: &'a PinKey,
+    pub(crate) key: &'a PinRecordKey,
     pub(crate) candidate: &'a [u8],
 }
 
@@ -644,6 +652,13 @@ impl PinStore {
                 root_id: project.identity(),
             },
         })
+    }
+
+    /// The tier this store reads and writes, for this crate's Dockerfile-pin
+    /// tests, which must build a `ProjectDockerfile` over the same store.
+    #[cfg(test)]
+    pub(crate) fn tier_for_tests(&self) -> ProjectTierPaths {
+        self.route.clone()
     }
 
     /// The store directory this pin state lives in, for a caller's messages.
@@ -1189,7 +1204,7 @@ impl PinStore {
         if next.generation() != target {
             next = Current {
                 generation: target,
-                sources: next.sources().clone(),
+                records: next.records().clone(),
             };
         }
         let receipts = next.apply_batch(batch, now_ms)?;
@@ -2390,9 +2405,15 @@ impl VerifiedStoreDir {
                 let probe = opened
                     .prefix(64)
                     .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+                // The schema boundary is the decoder's (`Current::decode`), not the
+                // lock header's: a known-schema manifest that is merely too large is
+                // damage the removal can recover, and only a version above this
+                // build's own is `Newer` (ADR-0087 R11, M6).
                 return Err(match leading_version(&probe) {
-                    Some(v) if v > 1 => Problem::Newer { v },
-                    Some(v) if v < 1 => Problem::Damaged(Damage::OlderVersion(v)),
+                    Some(v) if v > crate::config_pins::SCHEMA_VERSION => Problem::Newer { v },
+                    Some(v) if v < crate::config_pins::LEGACY_SCHEMA_VERSION => {
+                        Problem::Damaged(Damage::OlderVersion(v))
+                    }
                     _ => Problem::Damaged(Damage::TooLarge),
                 });
             }
@@ -2508,7 +2529,7 @@ impl VerifiedStoreDir {
     /// abandoned pin temporaries, within fixed scan and unlink bounds.
     fn sweep(&self, next: &Current, warnings: &mut Vec<String>) -> SweepPass {
         let live: std::collections::BTreeSet<String> = next
-            .sources()
+            .records()
             .values()
             .flat_map(|state| state.approved.iter())
             .map(|approval| snapshot_name(next.generation().store_id, &approval.hash))
@@ -2778,7 +2799,7 @@ impl Current {
     ) -> Result<Vec<Receipt>, WriteError> {
         let mut receipts = Vec::new();
         let mut batch_hashes: std::collections::BTreeMap<
-            PinKey,
+            PinRecordKey,
             std::collections::BTreeSet<ContentHash>,
         > = std::collections::BTreeMap::new();
         for candidate in &batch.approve {
@@ -2787,7 +2808,7 @@ impl Current {
                 .or_default()
                 .insert(candidate.hash);
         }
-        let retained: std::collections::BTreeSet<PinKey> =
+        let retained: std::collections::BTreeSet<PinRecordKey> =
             batch.retained_keys.iter().cloned().collect();
 
         // Every `activate` names a digest a load already used, so this batch only
@@ -2795,7 +2816,7 @@ impl Current {
         // recently active digest while the review was open; the manifest read
         // under this lock is the authority, and a batch that cannot honour what it
         // assumed must publish nothing.
-        for (key, hash) in &batch.activate {
+        for (key, hash) in batch.activate.iter().chain(batch.witness.iter()) {
             if !matches!(
                 self.lookup(key, hash),
                 crate::config_pins::Lookup::Approved { .. }
@@ -2806,17 +2827,17 @@ impl Current {
 
         for candidate in &batch.approve {
             let already = self
-                .sources
+                .records
                 .get(&candidate.key)
                 .is_some_and(|state| state.is_approved(&candidate.hash));
             if !already {
-                if !self.sources.contains_key(&candidate.key)
-                    && self.sources.len() >= MAX_PINNED_KEYS
+                if !self.records.contains_key(&candidate.key)
+                    && self.records.len() >= MAX_PINNED_KEYS
                 {
                     self.evict_key(&retained, &batch_hashes)?;
                 }
                 let state = self
-                    .sources
+                    .records
                     .entry(candidate.key.clone())
                     .or_insert_with(|| KeyState {
                         active: candidate.hash,
@@ -2841,8 +2862,16 @@ impl Current {
                 }
                 Self::evict_approval(state, &candidate.key, &batch_hashes);
             } else if candidate.activate {
-                let state = self.sources.get_mut(&candidate.key).expect("checked above");
-                if state.active != candidate.hash {
+                // M5: someone else recorded this digest between the review and
+                // this commit. A source's fresh approval still activates — the
+                // review's consent is what activation records. A Dockerfile's does
+                // not: only a launch's runtime preparation may move a Dockerfile
+                // active digest (R16), so a peer-won Dockerfile candidate leaves
+                // the peer's choice where it is.
+                let state = self.records.get_mut(&candidate.key).expect("checked above");
+                if candidate.key.purpose() != crate::config_pins::PinPurpose::Dockerfile
+                    && state.active != candidate.hash
+                {
                     state.active = candidate.hash;
                     if let Some(approval) = state.approval_mut(&candidate.hash) {
                         approval.active_ms = now_ms;
@@ -2873,11 +2902,11 @@ impl Current {
 
     fn evict_key(
         &mut self,
-        retained: &std::collections::BTreeSet<PinKey>,
-        batch: &std::collections::BTreeMap<PinKey, std::collections::BTreeSet<ContentHash>>,
+        retained: &std::collections::BTreeSet<PinRecordKey>,
+        batch: &std::collections::BTreeMap<PinRecordKey, std::collections::BTreeSet<ContentHash>>,
     ) -> Result<(), WriteError> {
         let victim = self
-            .sources
+            .records
             .iter()
             .filter(|(key, _)| !retained.contains(*key) && !batch.contains_key(*key))
             .min_by(|(left_key, left), (right_key, right)| {
@@ -2889,7 +2918,7 @@ impl Current {
         let Some(victim) = victim else {
             return Err(WriteError::Full);
         };
-        self.sources.remove(&victim);
+        self.records.remove(&victim);
         Ok(())
     }
 
@@ -2899,8 +2928,8 @@ impl Current {
     /// with a deterministic tie-break.
     fn evict_approval(
         state: &mut KeyState,
-        key: &PinKey,
-        batch: &std::collections::BTreeMap<PinKey, std::collections::BTreeSet<ContentHash>>,
+        key: &PinRecordKey,
+        batch: &std::collections::BTreeMap<PinRecordKey, std::collections::BTreeSet<ContentHash>>,
     ) {
         let protected = batch.get(key);
         while state.approved.len() > MAX_APPROVED_PER_SOURCE {

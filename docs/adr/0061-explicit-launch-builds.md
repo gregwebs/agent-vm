@@ -9,6 +9,10 @@ rule and [ADR-0043](0043-image-command-group-and-daemon-import.md)'s command
 group placement. §5 amended in **0.7.73** by
 [ADR-0071](0071-launch-builds-skip-an-unchanged-export.md): a launch build whose
 probed digest is already cached boots it without re-exporting.
+Decisions 1, 6 and 13 and the rejected "config key" alternative amended in
+**0.8.22** by [ADR-0087](0087-project-config-dockerfile-pin.md): the project
+config's `dockerfile` is a second trigger, approved by a Dockerfile pin;
+`image show` reports it.
 
 ## Context
 
@@ -35,6 +39,10 @@ coupling to catalog declarations.
    it: no environment variable (`AGENT_VM_DOCKERFILE`), no user or project config
    key, no catalog field. It is rejected on `setup`, which has no image
    selection.
+
+   _Amended in 0.8.22 by [ADR-0087](0087-project-config-dockerfile-pin.md): the
+   project config may declare a `dockerfile` of its own, and `setup` builds and
+   verifies that approved file. The typed flag stays a launch-only option._
 2. **Cannot be combined with `--image`; outranks everything else.**
    `--dockerfile` together with a *typed* `--image` is a usage error (status 2)
    on every route. `AGENT_VM_IMAGE_TAG`, a user or project config `image`, and
@@ -61,6 +69,11 @@ coupling to catalog declarations.
    `~/.config/agent-vm`: no `image-pins.json` entry, no retained default, no
    approval read. Typing the flag is the consent, for that launch. For a named,
    reusable image, use `agent-vm image build` and `--image`.
+
+   _Amended in 0.8.22 by [ADR-0087](0087-project-config-dockerfile-pin.md): the
+   project config's `dockerfile` is pinned — its exact bytes are approved through
+   the source review surfaces — because the repository, not the operator, still
+   changes the file. This typed flag keeps its no-pin rule._
 7. **The launch boots the published digest, not the moving tag.** Publishing
    takes the exclusive publication barrier and releases it before the read-back,
    so a multi-minute build never blocks any other publisher. The read-back then
@@ -106,11 +119,21 @@ coupling to catalog declarations.
     inspection verbs refuse a launch-build selection as an internal error, since
     no verb but a launch can hold one.
 
+    _Amended in 0.8.22 by [ADR-0087](0087-project-config-dockerfile-pin.md): a
+    project `dockerfile` selection is a normal selection, so `image show`,
+    `doctor` and `config show` report it and its pin. Only the typed flag's
+    internal selection stays uninspectable._
+
 ## Alternatives rejected
 
 - **An environment variable or config key.** Rejected: a repository-supplied
   `.agent-vm/config.toml` or an inherited variable would recreate exactly the
   implicit build ADR-0035 removed.
+
+  _Partly reversed in 0.8.22 by [ADR-0087](0087-project-config-dockerfile-pin.md):
+  the host-managed project config may declare `dockerfile`, because a repository
+  cannot write it and its bytes are pinned. An environment variable and a
+  repository-supplied config stay refused._
 - **Hold the publication barrier from the start of the build through create.**
   Rejected: it would block every `image build`, `image import` and launch
   preparation on the host for the length of a Docker build.

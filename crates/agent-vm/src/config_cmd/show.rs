@@ -68,7 +68,12 @@ fn render(
     } else {
         sources
     };
-    let image = describe_image_tiers(report.images());
+    // R22: `config show` has no selection and never manufactures one, so it reads
+    // no Dockerfile store and renders the pure `Pin: not checked` row.
+    let image = describe_image_tiers(
+        report.images(),
+        &crate::boot_image::TierPinObservation::NoUsableSelection,
+    );
     let choices = report.project_choices().clone();
     let mounts = render_mounts(&report);
     let network = report

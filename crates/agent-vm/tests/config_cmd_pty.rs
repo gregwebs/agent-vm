@@ -838,21 +838,17 @@ fn the_oversize_advice_is_executed_by_approving_the_printed_digest() {
     );
     let digest = source_pins::sha256_hex(source.as_bytes());
     assert!(
-        output.contains(&format!("--expect <source name>=sha256:{digest}")),
-        "the advice names the exact bytes this run read: {output}"
+        output.contains(&format!("--expect repo=sha256:{digest}")),
+        "the advice names the typed alias and the exact bytes this run read: {output}"
     );
     assert!(
         !output.contains("run `agent-vm config approve` on a foreground terminal"),
         "that command repeats this refusal, so it is not the remedy: {output}"
     );
     // The advice is followed exactly as printed.
+    let printed = printed_approve(&output);
     let mut approve = h.base_command();
-    approve.args([
-        "config",
-        "approve",
-        "--expect",
-        &format!("repo=sha256:{digest}"),
-    ]);
+    approve.args(printed.iter().skip(1));
     let approved = support::run_with_timeout(approve, Duration::from_secs(60));
     assert_eq!(
         approved.status.code(),
@@ -868,6 +864,82 @@ fn the_oversize_advice_is_executed_by_approving_the_printed_digest() {
     let (mut pty, _gate) = h.spawn_edit(&noop, &[]);
     let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
     assert_eq!(status.code(), Some(0), "{output}");
+}
+
+/// M4: `config approve --expect` decides the **complete** declared set, so a
+/// project with another pinned source cannot be approved by the one-flag command
+/// this advice used to print. The sentence names every source the run inspected,
+/// and the row executes that line as printed.
+#[test]
+fn the_oversize_advice_names_the_complete_set_in_a_mixed_project() {
+    let h = Harness::new();
+    let oversize = format!("# {}\n", "a".repeat(5_000));
+    let small = b"image = \"example.com/team/tools:1\"\n";
+    write(&h.source(), oversize.as_bytes());
+    write(&h.project_root.join("conf/other.toml"), small);
+    write(
+        &h.project_config(),
+        b"[[sources]]\nname = \"repo\"\npath = \"./conf/agent-vm.toml\"\n\
+          [[sources]]\nname = \"other\"\npath = \"./conf/other.toml\"\n",
+    );
+    let noop = script(&h, "noop-oversize-mixed", "#!/bin/sh\nexit 0\n");
+    let (mut pty, _gate) = h.spawn_edit(&noop, &[]);
+    let (status, output) = wait_for_exit_text(&mut pty, INTERACTION);
+    assert_eq!(status.code(), Some(1), "{output}");
+    let printed = printed_approve(&output).join(" ");
+    for (alias, body) in [("repo", oversize.as_bytes()), ("other", small)] {
+        assert!(
+            printed.contains(&format!(
+                "--expect {alias}=sha256:{}",
+                source_pins::sha256_hex(body)
+            )),
+            "the advice must name {alias} or it cannot approve the batch: {printed}"
+        );
+    }
+    assert!(
+        output.contains("adds `--expect :dockerfile=sha256:HEX`"),
+        "the advice says what a project with a Dockerfile needs as well: {output}"
+    );
+    let mut approve = h.base_command();
+    approve.args(
+        printed_approve(&output)
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>(),
+    );
+    let approved = support::run_with_timeout(approve, Duration::from_secs(60));
+    assert_eq!(
+        approved.status.code(),
+        Some(0),
+        "{}: {printed}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let manifest =
+        String::from_utf8_lossy(&source_pins::manifest_bytes(&h.store_dir()).expect("a manifest"))
+            .into_owned();
+    for body in [oversize.as_bytes(), small] {
+        assert!(
+            manifest.contains(&source_pins::sha256_hex(body)),
+            "both sources are approved: {manifest}"
+        );
+    }
+}
+
+/// The `agent-vm config approve ...` command one diagnostic quotes, as words.
+///
+/// The rows that execute the advice read it from here rather than rebuilding it,
+/// so a message that stops being followable fails the row instead of passing it.
+fn printed_approve(output: &str) -> Vec<String> {
+    let opening = "`agent-vm config approve ";
+    let start = output
+        .find(opening)
+        .unwrap_or_else(|| panic!("the diagnostic quotes no approve command: {output}"))
+        + 1;
+    let rest = &output[start..];
+    let end = rest
+        .find('`')
+        .unwrap_or_else(|| panic!("the quoted command is not closed: {output}"));
+    rest[..end].split_whitespace().map(str::to_owned).collect()
 }
 
 /// Wait for the child's exit, returning its status and everything it printed.

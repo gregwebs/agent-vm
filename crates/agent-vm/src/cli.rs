@@ -223,7 +223,8 @@ struct Cli {
 /// they are generated per catalog entry (see [`launch_subcommand`]).
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
-    /// Acquire and verify the boot image (run once first).
+    /// Acquire and verify the boot image (run once first); builds and verifies
+    /// the project's approved Dockerfile when its config declares one.
     Setup(setup::Args),
 
     /// Forward arguments to the bundled `msb` with agent-vm's MSB_HOME/MSB_PATH

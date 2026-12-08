@@ -316,6 +316,12 @@ impl DeclaredSources {
     pub(crate) fn by_alias(&self, alias: &SourceAlias) -> Option<&SourceEntry> {
         self.entries.iter().find(|entry| &entry.alias == alias)
     }
+
+    /// The declared entry for one normalized lexical path, for the refusals that
+    /// ask whether two pinned files are the same file (ADR-0087 R5).
+    pub(crate) fn by_path(&self, path: &Path) -> Option<&SourceEntry> {
+        self.entries.iter().find(|entry| entry.path() == path)
+    }
 }
 
 /// The project's declared source aliases, with the one the default user file
@@ -469,7 +475,7 @@ const TILDE_SPELLING: &str = "only \"~/\" is expanded; write \"~/PATH\", \"./PAT
 const NOT_A_BOOL: &str = "must be true or false";
 const SELF_SOURCE: &str = "the project config cannot source itself";
 const DIRECTORY_ASSERTION: &str =
-    "the path names a directory (it ends with \"/\", \"/.\" or \"/..\"); a source must name a file";
+    "the path names a directory (it ends with \"/\", \"/.\" or \"/..\"); it must name a file";
 
 fn list_error(file: &Path, index: usize, refusal: &str) -> anyhow::Error {
     anyhow!(
@@ -529,15 +535,7 @@ fn entry(
     let Some(spelled) = raw_path.as_str() else {
         return Err(field_error(file, index, KEY_PATH, "must be a string"));
     };
-    if spelled.is_empty() {
-        return Err(field_error(file, index, KEY_PATH, EMPTY_PATH));
-    }
-    if spelled.starts_with(char::is_whitespace) || spelled.ends_with(char::is_whitespace) {
-        return Err(field_error(file, index, KEY_PATH, PATH_WHITESPACE));
-    }
-    if spelled.chars().any(char::is_control) {
-        return Err(field_error(file, index, KEY_PATH, CONTROL_CHARACTER));
-    }
+    check_spelling(spelled).map_err(|refusal| field_error(file, index, KEY_PATH, refusal))?;
     let path = resolve_spelled(spelled, context.home, context.project_root)
         .map_err(|refusal| field_error(file, index, KEY_PATH, refusal))?;
 
@@ -614,6 +612,73 @@ pub(crate) fn normalize_lexical_absolute(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// A pinned file's path as the project config spelled it, resolved lexically.
+///
+/// Produced only by [`resolve_pinned_path`], so a caller that has one has
+/// already passed the spelling dialect and cannot re-derive a second form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpelledPath {
+    pub(crate) path: PathBuf,
+    /// Whether the spelling was relative to the captured checkout. Diagnostics
+    /// name the difference between a relative escape and an external route.
+    pub(crate) spelled_relative: bool,
+}
+
+/// The `[[sources]]` `path` dialect, for any pinned file the project config
+/// names (ADR-0087 D6).
+///
+/// The same rules sources use, because a Dockerfile is read through the same
+/// untrusted route: spelling, `~/` expansion and lexical normalization. The one
+/// deliberate difference is the directory assertion, which reads the **raw**
+/// spelling: `Dockerfile/.` names a directory whatever the component walk would
+/// make of it, and the walk would otherwise silently accept it.
+pub(crate) fn resolve_pinned_path(
+    spelled: &str,
+    context: &ResolveContext<'_>,
+) -> std::result::Result<SpelledPath, &'static str> {
+    check_spelling(spelled)?;
+    refuse_directory_spelling(spelled)?;
+    let path = resolve_spelled(spelled, context.home, context.project_root)?;
+    Ok(SpelledPath {
+        path,
+        spelled_relative: !(spelled.starts_with("~/") || spelled.starts_with('/')),
+    })
+}
+
+/// The spelling rules every pinned path shares: non-empty, no surrounding
+/// whitespace, no control character.
+fn check_spelling(spelled: &str) -> std::result::Result<(), &'static str> {
+    if spelled.is_empty() {
+        return Err(EMPTY_PATH);
+    }
+    if spelled.starts_with(char::is_whitespace) || spelled.ends_with(char::is_whitespace) {
+        return Err(PATH_WHITESPACE);
+    }
+    if spelled.chars().any(char::is_control) {
+        return Err(CONTROL_CHARACTER);
+    }
+    Ok(())
+}
+
+/// Refuse a spelling that **names a directory** before anything normalizes it.
+///
+/// `resolve_spelled` reads a trailing `/` and an absolute `/.` or `/..` off the
+/// raw spelling already, but `Path::components` drops an interior-final `.`, so
+/// a relative or `~/` suffix of `/.`, `/..` or the bare `.`/`..` would otherwise
+/// resolve to its parent directory and be read as a file that is not one.
+fn refuse_directory_spelling(spelled: &str) -> std::result::Result<(), &'static str> {
+    if spelled.len() > 1 && spelled.ends_with('/') {
+        return Err(DIRECTORY_ASSERTION);
+    }
+    if spelled == "." || spelled == ".." {
+        return Err(DIRECTORY_ASSERTION);
+    }
+    if spelled.ends_with("/.") || spelled.ends_with("/..") {
+        return Err(DIRECTORY_ASSERTION);
+    }
+    Ok(())
 }
 
 fn resolve_spelled(
@@ -1154,6 +1219,85 @@ mod tests {
                 "{spelled:?}: {message}"
             );
         }
+    }
+
+    /// U5: the pinned-file dialect reads the directory assertion off the **raw**
+    /// spelling, so `.`/`..` and a relative or `~/` suffix of them are refused
+    /// before `Path::components` would normalize them into their parent.
+    #[test]
+    fn resolve_pinned_path_refuses_every_directory_spelling_before_normalizing() {
+        let context = TestContext::new();
+        let resolve = context.resolve();
+        for spelled in [
+            "/",
+            "//",
+            "/a/",
+            "/a/.",
+            "/a/..",
+            ".",
+            "..",
+            "./",
+            "../",
+            "a/.",
+            "a/..",
+            "~/",
+            "~/.",
+            "~/..",
+            "~/.config/agent-vm/",
+            "",
+        ] {
+            let error = super::resolve_pinned_path(spelled, &resolve).unwrap_err();
+            assert!(
+                error.contains("the path names a directory") || error.contains("the path is empty"),
+                "{spelled:?}: {error}"
+            );
+        }
+        // The rest of the source dialect applies unchanged, and a file spelling
+        // is normalized exactly once.
+        let normalized = super::resolve_pinned_path("/a//b/./Dockerfile", &resolve).unwrap();
+        assert_eq!(normalized.path, Path::new("/a/b/Dockerfile"));
+        assert!(!normalized.spelled_relative);
+        let relative = super::resolve_pinned_path("./Dockerfile", &resolve).unwrap();
+        assert_eq!(relative.path, Path::new("/w/app/Dockerfile"));
+        assert!(relative.spelled_relative);
+        let home = super::resolve_pinned_path("~/Dockerfile", &resolve).unwrap();
+        assert_eq!(home.path, Path::new("/h/Dockerfile"));
+        assert!(!home.spelled_relative);
+        // `..` stays lexical, exactly as for a source path.
+        let parent = super::resolve_pinned_path("../shared/Dockerfile", &resolve).unwrap();
+        assert_eq!(parent.path, Path::new("/w/app/../shared/Dockerfile"));
+        // The spelling rules are the source ones.
+        for (spelled, clause) in [
+            (" Dockerfile", "starts or ends with whitespace"),
+            ("Dockerfile ", "starts or ends with whitespace"),
+            ("Dock\u{7}erfile", "control character"),
+            ("~user/Dockerfile", "only \"~/\" is expanded"),
+        ] {
+            let error = super::resolve_pinned_path(spelled, &resolve).unwrap_err();
+            assert!(error.contains(clause), "{spelled:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn by_path_finds_a_declared_entry_by_its_normalized_lexical_path() {
+        let context = TestContext::new();
+        let listed = context.parse_ok(
+            "[[sources]]\nname = \"repo\"\npath = \"./r.toml\"\n\
+             [[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\n",
+        );
+        assert_eq!(
+            listed
+                .by_path(Path::new("/w/app/r.toml"))
+                .map(|entry| entry.alias().clone()),
+            Some(SourceAlias::for_test("repo"))
+        );
+        assert_eq!(
+            listed
+                .by_path(Path::new("/h/.config/agent-vm/config.toml"))
+                .map(|entry| entry.alias().clone()),
+            Some(SourceAlias::home())
+        );
+        assert!(listed.by_path(Path::new("/w/app/other.toml")).is_none());
     }
 
     #[test]

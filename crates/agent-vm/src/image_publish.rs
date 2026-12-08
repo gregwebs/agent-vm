@@ -144,7 +144,11 @@ pub(crate) struct ImageTarget {
 #[derive(Clone, Copy)]
 pub(crate) enum PublishPurpose<'a> {
     Approval,
-    LaunchBuild { typed: &'a Path },
+    /// A launch build, named by its origin: `--dockerfile …` or the project
+    /// config's `dockerfile`.
+    LaunchBuild {
+        origin: &'a crate::launch_build::BuildOrigin,
+    },
 }
 
 impl ImageTarget {
@@ -185,14 +189,19 @@ impl ImageTarget {
             .prefix("image-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(&root)
-            .with_context(|| format!("creating image staging under {}", root.display()))?;
+            .with_context(|| {
+                format!(
+                    "creating image staging under {}",
+                    crate::one_line::path(&root)
+                )
+            })?;
         let path = directory.path().join("result.tar");
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)
-            .with_context(|| format!("creating staged archive {}", path.display()))?;
+            .with_context(|| format!("creating staged archive {}", crate::one_line::path(&path)))?;
         Ok(Staging {
             _directory: directory,
             file,
@@ -348,10 +357,9 @@ fn published_identity<'a>(
         })
         .with_context(|| match purpose {
             PublishPurpose::Approval => approval_not_updated(&escape_str(requested)),
-            PublishPurpose::LaunchBuild { typed } => format!(
-                "the --dockerfile {} build result was published to agent-vm's image cache, but its \
-                 digest could not be confirmed; nothing was booted",
-                crate::one_line::path(typed)
+            PublishPurpose::LaunchBuild { origin } => format!(
+                "the {origin} build result was published to agent-vm's image cache, but its digest \
+                 could not be confirmed; nothing was booted"
             ),
         })
 }
@@ -646,12 +654,12 @@ mod publication_tests {
         assert!(shown.contains("\\x1b"), "the escape is visible: {shown}");
 
         // Launch build purpose uses the launch sentence and never mentions approval.
-        let launch_typed = Path::new("sub/Dockerfile");
+        let launch_typed = crate::launch_build::BuildOrigin::Typed(PathBuf::from("sub/Dockerfile"));
         let error = published_identity(
             [],
             "docker.io/library/app:dev",
             PublishPurpose::LaunchBuild {
-                typed: launch_typed,
+                origin: &launch_typed,
             },
         )
         .unwrap_err();
@@ -695,6 +703,8 @@ mod publication_tests {
         assert!(!probe.exists());
         assert!(!stage_dir.exists(), "staging dir must be removed on drop");
     }
+
+    // --- The project Dockerfile's admitted staging (ADR-0087 Phase 5) ---------
 
     #[test]
     fn shell_arg_of_a_non_ascii_result_reference() {

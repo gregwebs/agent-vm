@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config_sources::{Declaration, SourceAlias, SourceEntry, SourceScope};
@@ -43,6 +43,7 @@ use crate::project_config::ProjectTierPaths;
 use self::store::ObservedStore;
 
 pub(crate) mod diff;
+pub(crate) mod dockerfile;
 pub(crate) mod prompt;
 pub(crate) mod store;
 
@@ -227,6 +228,13 @@ impl PinKey {
     /// Normalizes once more (an entry built by hand must not be able to create a
     /// second spelling) and refuses a path no pin record could name.
     pub(crate) fn for_source(path: &Path) -> Result<Self, KeyRefusal> {
+        Self::normalized(path)
+    }
+
+    /// The key for any pinned file the project config names (ADR-0087 D6): the
+    /// same lexical rule as a source, because a pin key is a path and not a
+    /// source field.
+    pub(crate) fn normalized(path: &Path) -> Result<Self, KeyRefusal> {
         let Some(text) = path.to_str() else {
             return Err(KeyRefusal::NotUtf8);
         };
@@ -279,6 +287,57 @@ impl fmt::Display for PinKey {
     }
 }
 
+/// What a pinned file is for (ADR-0087 Decision 1).
+///
+/// One store holds both kinds, and the kind is part of the record's identity:
+/// the same path may be a `[[sources]]` entry and the project's Dockerfile at
+/// once, and neither approval may count as the other's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PinPurpose {
+    Source,
+    Dockerfile,
+}
+
+/// One record's identity in the pin store: what the pinned file is for, and its
+/// normalized lexical path.
+///
+/// Deliberately not `Display` and deliberately without a path accessor for
+/// diagnostics: a user-facing line names a pinned file through its typed alias
+/// and its escaped lexical path ([`PinSubjectDisplay`]), so `:dockerfile` and a
+/// source named `dockerfile` can never be confused in output.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PinRecordKey {
+    purpose: PinPurpose,
+    path: PinKey,
+}
+
+impl PinRecordKey {
+    pub(crate) fn source(path: PinKey) -> Self {
+        Self {
+            purpose: PinPurpose::Source,
+            path,
+        }
+    }
+
+    pub(crate) fn dockerfile(path: PinKey) -> Self {
+        Self {
+            purpose: PinPurpose::Dockerfile,
+            path,
+        }
+    }
+
+    pub(crate) fn purpose(&self) -> PinPurpose {
+        self.purpose
+    }
+
+    /// The lexical path, for store comparisons and for the display value a
+    /// diagnostic is built from — never rendered by itself.
+    pub(crate) fn path(&self) -> &PinKey {
+        &self.path
+    }
+}
+
 /// Why a path cannot be a pin key. Fixed clauses: a key is never echoed in a
 /// diagnostic until the caller has escaped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +361,194 @@ impl KeyRefusal {
                 "the source path contains a control character, so agent-vm cannot pin it"
             }
         }
+    }
+
+    /// The same clause for the project `dockerfile` (ADR-0087 R4), so its
+    /// declaration is refused with a typed value-free error instead of a panic
+    /// ([`Self::clause`] names a source because that is its caller).
+    pub(crate) fn dockerfile_clause(self) -> &'static str {
+        match self {
+            Self::NotUtf8 => "the Dockerfile path is not valid UTF-8, so agent-vm cannot pin it",
+            Self::NotNormalized => {
+                "the Dockerfile path is not in normalized absolute form, so agent-vm cannot pin it"
+            }
+            Self::TooLong => {
+                "the Dockerfile path is longer than 4096 bytes, so agent-vm cannot pin it"
+            }
+            Self::Control => {
+                "the Dockerfile path contains a control character, so agent-vm cannot pin it"
+            }
+        }
+    }
+}
+
+/// How one pinned file is named on a command line and in review output.
+///
+/// One alias type for every pinned file, so `config diff`, `config approve
+/// --expect` and the review transcript take and print one spelling instead of a
+/// per-kind grammar. A source keeps its own validated `[[sources]]` name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PinAlias {
+    Source(SourceAlias),
+    /// The project config's Dockerfile (ADR-0087 D3): the one alias no
+    /// `[[sources]]` entry can spell, so a source named `dockerfile` and
+    /// `:dockerfile` stay distinct everywhere.
+    Dockerfile,
+}
+
+impl PinAlias {
+    /// The Dockerfile's alias, exactly as a command line writes it.
+    pub(crate) const DOCKERFILE: &'static str = ":dockerfile";
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Source(alias) => alias.as_str(),
+            Self::Dockerfile => Self::DOCKERFILE,
+        }
+    }
+
+    /// The one alias grammar `config diff` and `config approve --expect` take:
+    /// `:dockerfile`, or a `[[sources]]` name.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw == Self::DOCKERFILE {
+            return Some(Self::Dockerfile);
+        }
+        SourceAlias::parse(raw).map(Self::Source)
+    }
+}
+
+impl fmt::Display for PinAlias {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// What one pinned file is: the metadata a review and a refusal describe it by.
+///
+/// The per-source `alias`/`declared`/`allow` triple, named as a value so one
+/// review path describes a pinned file without a second transcript per kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PinSubject {
+    Source {
+        alias: SourceAlias,
+        declared: Declaration,
+        allow: bool,
+    },
+    /// The project config's `dockerfile` (ADR-0087): named by one fixed phrase,
+    /// because no `[[sources]]` entry can produce it.
+    Dockerfile,
+}
+
+impl PinSubject {
+    pub(crate) fn alias(&self) -> PinAlias {
+        match self {
+            Self::Source { alias, .. } => PinAlias::Source(alias.clone()),
+            Self::Dockerfile => PinAlias::Dockerfile,
+        }
+    }
+
+    /// `{declaration} {alias}`: the subject half of a refusal's line.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Source {
+                alias, declared, ..
+            } => format!("{declared} {alias}"),
+            Self::Dockerfile => format!("project dockerfile {}", PinAlias::DOCKERFILE),
+        }
+    }
+
+    pub(crate) fn is_dockerfile(&self) -> bool {
+        matches!(self, Self::Dockerfile)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_for_test(alias: &str, declared: Declaration, allow: bool) -> Self {
+        Self::Source {
+            alias: SourceAlias::for_test(alias),
+            declared,
+            allow,
+        }
+    }
+}
+
+/// A pinned file named for a diagnostic: its typed alias and its lexical path.
+///
+/// Every user-facing line about a pinned file is built from one of these, so no
+/// diagnostic has to turn a store key back into a path (which would print the
+/// store's spelling of `:dockerfile` and could not escape it), and the record
+/// key travels beside the human spelling for the store call that follows.
+pub(crate) struct PinSubjectDisplay {
+    alias: PinAlias,
+    path: PathBuf,
+    key: PinRecordKey,
+}
+
+impl PinSubjectDisplay {
+    pub(crate) fn new(alias: PinAlias, path: PathBuf, key: PinRecordKey) -> Self {
+        Self { alias, path, key }
+    }
+
+    pub(crate) fn alias(&self) -> &PinAlias {
+        &self.alias
+    }
+
+    /// The escaped lexical path, as a diagnostic renders it.
+    pub(crate) fn escaped_path(&self) -> String {
+        diff::escape_review_line(self.path.as_os_str().as_encoded_bytes())
+    }
+
+    /// The same path in `one_line::quoted_path` form, for the sentences that
+    /// wrap it in a quoted `config: "path":` frame.
+    pub(crate) fn quoted_path(&self) -> String {
+        crate::one_line::quoted_path(&self.path).to_string()
+    }
+
+    /// The record key: for the store, never for output.
+    pub(crate) fn key(&self) -> &PinRecordKey {
+        &self.key
+    }
+}
+
+impl Clone for PinSubjectDisplay {
+    fn clone(&self) -> Self {
+        Self {
+            alias: self.alias.clone(),
+            path: self.path.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for PinSubjectDisplay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinSubjectDisplay")
+            .field("alias", &self.alias)
+            .field("path", &self.path)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl PartialEq for PinSubjectDisplay {
+    fn eq(&self, other: &Self) -> bool {
+        self.alias == other.alias && self.path == other.path && self.key == other.key
+    }
+}
+
+impl Eq for PinSubjectDisplay {}
+
+impl PartialOrd for PinSubjectDisplay {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PinSubjectDisplay {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.alias
+            .cmp(&other.alias)
+            .then_with(|| self.path.cmp(&other.path))
     }
 }
 
@@ -341,7 +588,7 @@ pub(crate) fn is_snapshot_name(name: &std::ffi::OsStr) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Current {
     generation: LiveGeneration,
-    sources: std::collections::BTreeMap<PinKey, KeyState>,
+    records: std::collections::BTreeMap<PinRecordKey, KeyState>,
 }
 
 /// An approved digest and the two clock facts the review UI reports.
@@ -375,7 +622,7 @@ impl Current {
     pub(crate) fn empty(generation: LiveGeneration) -> Self {
         Self {
             generation,
-            sources: std::collections::BTreeMap::new(),
+            records: std::collections::BTreeMap::new(),
         }
     }
 
@@ -383,23 +630,23 @@ impl Current {
         self.generation
     }
 
-    pub(crate) fn sources(&self) -> &std::collections::BTreeMap<PinKey, KeyState> {
-        &self.sources
+    pub(crate) fn records(&self) -> &std::collections::BTreeMap<PinRecordKey, KeyState> {
+        &self.records
     }
 
-    pub(crate) fn key_state(&self, key: &PinKey) -> Option<&KeyState> {
-        self.sources.get(key)
+    pub(crate) fn key_state(&self, key: &PinRecordKey) -> Option<&KeyState> {
+        self.records.get(key)
     }
 
-    pub(crate) fn is_approved(&self, key: &PinKey, hash: &ContentHash) -> bool {
-        self.sources
+    pub(crate) fn is_approved(&self, key: &PinRecordKey, hash: &ContentHash) -> bool {
+        self.records
             .get(key)
             .is_some_and(|state| state.is_approved(hash))
     }
 
-    /// What one read's digest means for this key (R6).
-    pub(crate) fn lookup(&self, key: &PinKey, hash: &ContentHash) -> Lookup {
-        match self.sources.get(key) {
+    /// What one read's digest means for this (purpose, path) identity (R6).
+    pub(crate) fn lookup(&self, key: &PinRecordKey, hash: &ContentHash) -> Lookup {
+        match self.records.get(key) {
             Some(state) if state.is_approved(hash) => Lookup::Approved {
                 active: state.active == *hash,
             },
@@ -412,8 +659,13 @@ impl Current {
 
     /// Record a launch's active digest. A missing or evicted key/approval is
     /// **not** recreated: activation is not an approval.
-    pub(crate) fn mark_active(&mut self, key: &PinKey, hash: &ContentHash, now_ms: i64) -> bool {
-        let Some(state) = self.sources.get_mut(key) else {
+    pub(crate) fn mark_active(
+        &mut self,
+        key: &PinRecordKey,
+        hash: &ContentHash,
+        now_ms: i64,
+    ) -> bool {
+        let Some(state) = self.records.get_mut(key) else {
             return false;
         };
         if !state.is_approved(hash) {
@@ -429,8 +681,12 @@ impl Current {
         true
     }
 
-    /// Decode strict JSON, enforcing every R2 rule. `v` is probed first so a
-    /// later release's file is `Newer` rather than damage.
+    /// Decode strict JSON, dispatching on `v` alone (ADR-0087 R11).
+    ///
+    /// V1 and v2 have separate decoders and v2 never retries as v1: a v2 file
+    /// this build cannot read is damage, not a legacy store. Only a version
+    /// above this build's own is `Newer`, so a v1 store stays readable and the
+    /// first mutating transaction republishes it as v2.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeFailure> {
         #[derive(Deserialize)]
         struct VersionProbe {
@@ -438,38 +694,81 @@ impl Current {
         }
         let probe: VersionProbe =
             serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
-        if probe.v > SCHEMA_VERSION {
-            return Err(DecodeFailure::Newer { v: probe.v });
+        match probe.v {
+            LEGACY_SCHEMA_VERSION => {
+                let file: RawPinFileV1 =
+                    serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
+                Self::from_v1(file).map_err(DecodeFailure::Invalid)
+            }
+            SCHEMA_VERSION => {
+                let file: RawPinFileV2 =
+                    serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
+                Self::from_v2(file).map_err(DecodeFailure::Invalid)
+            }
+            v if v > SCHEMA_VERSION => Err(DecodeFailure::Newer { v }),
+            v => Err(DecodeFailure::OlderVersion(v)),
         }
-        if probe.v < SCHEMA_VERSION {
-            return Err(DecodeFailure::OlderVersion(probe.v));
-        }
-        let file: RawPinFile =
-            serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
-        Self::from_raw(file).map_err(DecodeFailure::Invalid)
     }
 
-    fn from_raw(file: RawPinFile) -> Result<Self, &'static str> {
-        if file.reset_epoch < 1 {
-            return Err("reset_epoch is zero");
-        }
-        let store_id =
-            StoreId::parse_hex(&file.store_id).ok_or("store_id is not 32 lowercase hex")?;
+    /// A v1 store names paths only, so every record it holds is a source. A
+    /// literal `/:dockerfile/…` path in v1 is a source path and never
+    /// authorizes a Dockerfile record.
+    fn from_v1(file: RawPinFileV1) -> Result<Self, &'static str> {
+        let generation = decode_generation(&file.store_id, file.reset_epoch)?;
         if file.sources.len() > MAX_PINNED_KEYS {
-            return Err("more than 64 pinned source keys");
+            return Err("more than 64 pinned keys");
         }
-        let mut sources = std::collections::BTreeMap::new();
-        for line in file.sources {
-            let key = PinKey::from_stored(&line.path)
-                .map_err(|_| "a source path is not normalized absolute UTF-8")?;
-            if sources.contains_key(&key) {
-                return Err("a duplicate source path");
+        let mut records = Vec::with_capacity(file.sources.len());
+        for record in file.sources {
+            let (path, line) = record.into_line();
+            let key = PinRecordKey::source(
+                PinKey::from_stored(&path)
+                    .map_err(|_| "a pinned path is not normalized absolute UTF-8")?,
+            );
+            records.push((key, line));
+        }
+        Self::from_lines(generation, records)
+    }
+
+    fn from_v2(file: RawPinFileV2) -> Result<Self, &'static str> {
+        let generation = decode_generation(&file.store_id, file.reset_epoch)?;
+        if file.records.len() > MAX_PINNED_KEYS {
+            return Err("more than 64 pinned keys");
+        }
+        let mut records = Vec::with_capacity(file.records.len());
+        for record in file.records {
+            let path = PinKey::from_stored(&record.path)
+                .map_err(|_| "a pinned path is not normalized absolute UTF-8")?;
+            let key = PinRecordKey {
+                purpose: record.purpose,
+                path,
+            };
+            records.push((
+                key,
+                RawLine {
+                    active: record.active,
+                    approved: record.approved,
+                },
+            ));
+        }
+        Self::from_lines(generation, records)
+    }
+
+    /// The one validation of record contents, shared by both wire versions.
+    fn from_lines(
+        generation: LiveGeneration,
+        lines: Vec<(PinRecordKey, RawLine)>,
+    ) -> Result<Self, &'static str> {
+        let mut records = std::collections::BTreeMap::new();
+        for (key, line) in lines {
+            if records.contains_key(&key) {
+                return Err("a duplicate (purpose, path) record");
             }
             if line.approved.is_empty() {
-                return Err("a source has no approved digests");
+                return Err("a pin has no approved digests");
             }
             if line.approved.len() > MAX_APPROVED_PER_SOURCE {
-                return Err("a source has more than 16 approved digests");
+                return Err("a pin has more than 16 approved digests");
             }
             let active = ContentHash::parse_hex(&line.active)
                 .ok_or("a last-active hash is not 64 lowercase hex")?;
@@ -478,7 +777,7 @@ impl Current {
                 let hash = ContentHash::parse_hex(&raw.sha256)
                     .ok_or("an approved hash is not 64 lowercase hex")?;
                 if approved.iter().any(|approval| approval.hash == hash) {
-                    return Err("a source repeats an approved digest");
+                    return Err("a pin repeats an approved digest");
                 }
                 if raw.approved_ms < 0 || raw.active_ms < 0 {
                     return Err("an approval clock is negative");
@@ -490,31 +789,31 @@ impl Current {
                 });
             }
             if !approved.iter().any(|approval| approval.hash == active) {
-                return Err("a source's active hash is not one of its approved digests");
+                return Err("a pin's active hash is not one of its approved digests");
             }
-            sources.insert(key, KeyState { active, approved });
+            records.insert(key, KeyState { active, approved });
         }
         Ok(Self {
-            generation: LiveGeneration {
-                store_id,
-                reset_epoch: file.reset_epoch,
-            },
-            sources,
+            generation,
+            records,
         })
     }
 
-    /// Canonical compact JSON: sources sorted by key, approvals by digest.
+    /// Canonical compact JSON v2: records sorted by `(purpose, path)`,
+    /// approvals by digest. Every column, including the purpose, is written for
+    /// every record, so a store written here is read by this version and a
+    /// v2-aware successor only.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, EncodeFailure> {
-        if self.sources.len() > MAX_PINNED_KEYS {
+        if self.records.len() > MAX_PINNED_KEYS {
             return Err(EncodeFailure::TooManyKeys);
         }
-        let mut raw = RawPinFile {
+        let mut raw = RawPinFileV2 {
             v: SCHEMA_VERSION,
             store_id: self.generation.store_id.hex(),
             reset_epoch: self.generation.reset_epoch,
-            sources: Vec::with_capacity(self.sources.len()),
+            records: Vec::with_capacity(self.records.len()),
         };
-        for (key, state) in &self.sources {
+        for (key, state) in &self.records {
             if state.approved.is_empty() {
                 return Err(EncodeFailure::EmptyApprovals);
             }
@@ -534,8 +833,9 @@ impl Current {
                 })
                 .collect();
             approved.sort_by(|left, right| left.sha256.cmp(&right.sha256));
-            raw.sources.push(RawSource {
-                path: key.as_str().to_owned(),
+            raw.records.push(RawRecordV2 {
+                purpose: key.purpose,
+                path: key.path.as_str().to_owned(),
                 active: state.active.hex(),
                 approved,
             });
@@ -548,7 +848,23 @@ impl Current {
     }
 }
 
-const SCHEMA_VERSION: u32 = 1;
+/// The version this build writes, and the newest it reads. The bounded readers
+/// classify an oversized manifest by this boundary too, so "too large" and
+/// "written by a newer agent-vm" cannot disagree between the decoder and them.
+pub(crate) const SCHEMA_VERSION: u32 = 2;
+/// The one legacy version still readable; its records are all sources.
+pub(crate) const LEGACY_SCHEMA_VERSION: u32 = 1;
+
+fn decode_generation(store_id: &str, reset_epoch: u64) -> Result<LiveGeneration, &'static str> {
+    if reset_epoch < 1 {
+        return Err("reset_epoch is zero");
+    }
+    let store_id = StoreId::parse_hex(store_id).ok_or("store_id is not 32 lowercase hex")?;
+    Ok(LiveGeneration {
+        store_id,
+        reset_epoch,
+    })
+}
 
 /// Why a `pins.json` byte sequence is not a store this build reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -576,26 +892,83 @@ pub(crate) enum PendingReason {
     Changed { last_active: ContentHash },
 }
 
+/// One selected project Dockerfile's pin, as a read-only view reports it (R22).
+///
+/// `Selected(PinState)` is the only `TierPinObservation` variant that reads the
+/// Dockerfile store; `config show` and an overriding launch never get here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinState {
+    /// The digest is approved; `active` is whether it is the key's recorded
+    /// last-active one.
+    Approved { hash: ContentHash, active: bool },
+    Pending {
+        hash: ContentHash,
+        reason: PendingReason,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
     Approved { active: bool },
     Unapproved(PendingReason),
 }
 
-/// One `pins.json` source line, strictly.
+/// One v1 `pins.json`, strictly: a map from path to approvals, so every record
+/// it can express is a source.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawPinFile {
+struct RawPinFileV1 {
     v: u32,
     store_id: String,
     reset_epoch: u64,
-    sources: Vec<RawSource>,
+    sources: Vec<RawRecordV1>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawSource {
+struct RawRecordV1 {
     path: String,
+    active: String,
+    approved: Vec<RawApproval>,
+}
+
+impl RawRecordV1 {
+    fn into_line(self) -> (String, RawLine) {
+        (
+            self.path,
+            RawLine {
+                active: self.active,
+                approved: self.approved,
+            },
+        )
+    }
+}
+
+/// One v2 `pins.json`, strictly. The purpose is required on every record and
+/// unknown purposes are refused by the enum, so a record cannot be read as the
+/// wrong kind.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawPinFileV2 {
+    v: u32,
+    store_id: String,
+    reset_epoch: u64,
+    records: Vec<RawRecordV2>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecordV2 {
+    purpose: PinPurpose,
+    path: String,
+    active: String,
+    approved: Vec<RawApproval>,
+}
+
+/// The approved/active half of one record, identical in both wire versions.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawLine {
     active: String,
     approved: Vec<RawApproval>,
 }
@@ -678,13 +1051,13 @@ impl Unavailable {
 /// policy never looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourcePin {
-    key: PinKey,
+    key: PinRecordKey,
     hash: ContentHash,
     active: bool,
 }
 
 impl SourcePin {
-    pub(crate) fn key(&self) -> &PinKey {
+    pub(crate) fn key(&self) -> &PinRecordKey {
         &self.key
     }
 
@@ -706,17 +1079,21 @@ impl SourcePin {
 /// [`Current`] lookup. No crate code can pair arbitrary bytes with a
 /// `SourcePin`; it must present a match this module observed.
 mod match_witness {
-    use super::{ContentHash, Current, Lookup, PinKey, SourcePin};
+    use super::{ContentHash, Current, Lookup, PinRecordKey, SourcePin};
 
     pub(crate) struct ApprovedHashMatch {
-        key: PinKey,
+        key: PinRecordKey,
         hash: ContentHash,
         active: bool,
     }
 
     impl ApprovedHashMatch {
         /// The one constructor: the lookup itself decides membership.
-        pub(super) fn find(current: &Current, key: &PinKey, hash: &ContentHash) -> Option<Self> {
+        pub(super) fn find(
+            current: &Current,
+            key: &PinRecordKey,
+            hash: &ContentHash,
+        ) -> Option<Self> {
             match current.lookup(key, hash) {
                 Lookup::Approved { active } => Some(Self {
                     key: key.clone(),
@@ -737,6 +1114,9 @@ mod match_witness {
     }
 }
 
+pub(crate) use dockerfile::{
+    ApprovedDockerfile, DeclaredPinInventory, HeldContext, ProjectDockerfile, UnapprovedDockerfile,
+};
 pub(crate) use match_witness::ApprovedHashMatch;
 
 /// One pinned source awaiting approval: the exact bytes that were read, and
@@ -753,12 +1133,14 @@ pub(crate) use match_witness::ApprovedHashMatch;
 /// the content itself; the review transcript and the stored snapshot are the two
 /// deliberate places the exact text appears.
 #[allow(dead_code)] // `pins_cmd`'s review reads the metadata methods
+#[derive(Clone)]
 pub(crate) struct PendingSource {
-    pub(crate) alias: SourceAlias,
-    pub(crate) declared: Declaration,
+    pub(crate) subject: PinSubject,
     pub(crate) scope: SourceScope,
-    pub(crate) allow: bool,
-    pub(crate) key: PinKey,
+    /// The lexical path the read named, escaped for every diagnostic. Kept
+    /// beside the record key so no message turns a store key back into a path.
+    pub(crate) display_path: PathBuf,
+    pub(crate) key: PinRecordKey,
     pub(crate) hash: ContentHash,
     pub(crate) reason: PendingReason,
     pub(crate) candidate: Vec<u8>,
@@ -768,10 +1150,9 @@ impl fmt::Debug for PendingSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PendingSource")
-            .field("alias", &self.alias)
-            .field("declared", &self.declared)
+            .field("subject", &self.subject)
             .field("scope", &self.scope)
-            .field("allow", &self.allow)
+            .field("display_path", &self.display_path)
             .field("key", &self.key)
             .field("hash", &self.hash)
             .field("reason", &self.reason)
@@ -798,12 +1179,15 @@ impl PendingSource {
     /// with the metadata no diff assertion reads.
     pub(crate) fn for_tests(key: PinKey, candidate: Vec<u8>) -> Self {
         Self {
-            alias: SourceAlias::for_test("repo"),
-            declared: Declaration::Entry(0),
+            subject: PinSubject::Source {
+                alias: SourceAlias::for_test("repo"),
+                declared: Declaration::Entry(0),
+                allow: false,
+            },
             scope: SourceScope::Checkout,
-            allow: false,
+            display_path: PathBuf::from(key.as_str()),
             hash: ContentHash::of(&candidate),
-            key,
+            key: PinRecordKey::source(key),
             reason: PendingReason::NeverApproved,
             candidate,
         }
@@ -812,9 +1196,18 @@ impl PendingSource {
 
 #[allow(dead_code)] // the review and commit read these
 impl PendingSource {
-    /// The key the review and the commit name.
-    pub(crate) fn key(&self) -> &PinKey {
+    /// The record key the review and the commit name.
+    pub(crate) fn key(&self) -> &PinRecordKey {
         &self.key
+    }
+
+    /// This pending read as the display value a diagnostic renders.
+    pub(crate) fn display(&self) -> PinSubjectDisplay {
+        PinSubjectDisplay::new(
+            self.subject.alias(),
+            self.display_path.clone(),
+            self.key.clone(),
+        )
     }
 
     /// The exact bytes that were read, hashed and offered for review.
@@ -828,14 +1221,15 @@ impl PendingSource {
 }
 
 /// One `trust = false` source's inspection outcome, approved or pending.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[allow(dead_code)] // `pins_cmd` and `doctor` read the inspection detail
 pub(crate) struct InspectedSource {
-    pub(crate) alias: SourceAlias,
-    pub(crate) declared: Declaration,
+    pub(crate) subject: PinSubject,
     pub(crate) scope: SourceScope,
-    pub(crate) allow: bool,
-    pub(crate) key: PinKey,
+    /// The lexical path this read opened, for every diagnostic (see
+    /// [`PendingSource::display_path`]).
+    pub(crate) display_path: PathBuf,
+    pub(crate) key: PinRecordKey,
     pub(crate) hash: ContentHash,
     pub(crate) status: InspectedStatus,
 }
@@ -859,12 +1253,12 @@ pub(crate) struct PinInspection {
     observed: Option<ObservedStore>,
     entries: Vec<InspectedSource>,
     pending: Vec<PendingSource>,
-    all_declared_keys: BTreeSet<PinKey>,
+    all_declared_keys: BTreeSet<PinRecordKey>,
     /// Every declared `trust = false` alias and key, in file order, whether or
     /// not this inspection selected it. `--expect` needs the whole set to
     /// verify equality rather than a conjunction over the flags it was given
     /// (#739 finding 5).
-    declared: Vec<(SourceAlias, PinKey)>,
+    declared: Vec<(PinAlias, PinRecordKey)>,
     /// The project config this inspection read, so a commit can fence on it.
     revision: Option<ProjectRevision>,
 }
@@ -878,8 +1272,8 @@ impl PinInspection {
         observed: Option<ObservedStore>,
         entries: Vec<InspectedSource>,
         pending: Vec<PendingSource>,
-        all_declared_keys: BTreeSet<PinKey>,
-        declared: Vec<(SourceAlias, PinKey)>,
+        all_declared_keys: BTreeSet<PinRecordKey>,
+        declared: Vec<(PinAlias, PinRecordKey)>,
         revision: Option<ProjectRevision>,
     ) -> Self {
         Self {
@@ -921,9 +1315,9 @@ impl PinInspection {
         }
     }
 
-    /// Every declared `trust = false` alias, in file order. `--expect` verifies
-    /// set equality against exactly this list.
-    pub(crate) fn declared(&self) -> &[(SourceAlias, PinKey)] {
+    /// Every declared pinned file's alias, in declaration order (the Dockerfile
+    /// last). `--expect` verifies set equality against exactly this list.
+    pub(crate) fn declared(&self) -> &[(PinAlias, PinRecordKey)] {
         &self.declared
     }
 
@@ -939,23 +1333,23 @@ impl PinInspection {
         self.observed
     }
 
-    /// Every inspected pinned source's alias and the digest this read hashed, in
+    /// Every inspected pinned file's alias and the digest this read hashed, in
     /// declaration order — approved or pending, and **without** approving
     /// anything. The read-only inventory `config approve --expect` names
     /// unchanged aliases from (#739 finding 5).
     #[cfg_attr(not(test), allow(dead_code))] // consumed by #739 part B
-    pub(crate) fn digest_inventory(&self) -> Vec<(&SourceAlias, &ContentHash)> {
+    pub(crate) fn digest_inventory(&self) -> Vec<(PinAlias, &ContentHash)> {
         self.entries
             .iter()
-            .map(|entry| (&entry.alias, &entry.hash))
+            .map(|entry| (entry.subject.alias(), &entry.hash))
             .collect()
     }
 
     /// The digest this inspection read for `alias`, if it inspected it.
-    pub(crate) fn digest_of(&self, alias: &SourceAlias) -> Option<&ContentHash> {
+    pub(crate) fn digest_of(&self, alias: &PinAlias) -> Option<&ContentHash> {
         self.entries
             .iter()
-            .find(|entry| &entry.alias == alias)
+            .find(|entry| &entry.subject.alias() == alias)
             .map(|entry| &entry.hash)
     }
 
@@ -967,7 +1361,7 @@ impl PinInspection {
         &self.pending
     }
 
-    pub(crate) fn all_declared_keys(&self) -> &BTreeSet<PinKey> {
+    pub(crate) fn all_declared_keys(&self) -> &BTreeSet<PinRecordKey> {
         &self.all_declared_keys
     }
 }
@@ -988,7 +1382,7 @@ pub(crate) struct UnapprovedSources {
     observed: Option<ObservedStore>,
     entries: Vec<InspectedSource>,
     pending: Vec<PendingSource>,
-    all_declared_keys: BTreeSet<PinKey>,
+    all_declared_keys: BTreeSet<PinRecordKey>,
     /// The aliases of the sources `pending` holds, so the launch preflight can
     /// tell a verb the approval can make dispatchable from one it cannot.
     pending_aliases: BTreeSet<crate::config_sources::SourceAlias>,
@@ -1005,7 +1399,7 @@ impl UnapprovedSources {
         observed: Option<ObservedStore>,
         entries: Vec<InspectedSource>,
         pending: Vec<PendingSource>,
-        all_declared_keys: BTreeSet<PinKey>,
+        all_declared_keys: BTreeSet<PinRecordKey>,
         revision: Option<ProjectRevision>,
     ) -> Self {
         Self {
@@ -1013,7 +1407,14 @@ impl UnapprovedSources {
             store_dir,
             observed,
             entries,
-            pending_aliases: pending.iter().map(|source| source.alias.clone()).collect(),
+            pending_aliases: pending
+                .iter()
+                .filter_map(|source| match &source.subject {
+                    PinSubject::Source { alias, .. } => Some(alias.clone()),
+                    // The Dockerfile is not a launch verb's source.
+                    PinSubject::Dockerfile => None,
+                })
+                .collect(),
             pending,
             all_declared_keys,
             revision,
@@ -1040,7 +1441,7 @@ impl UnapprovedSources {
         &self.pending
     }
 
-    pub(crate) fn all_declared_keys(&self) -> &BTreeSet<PinKey> {
+    pub(crate) fn all_declared_keys(&self) -> &BTreeSet<PinRecordKey> {
         &self.all_declared_keys
     }
 
@@ -1078,7 +1479,7 @@ pub(crate) struct ReviewBatch<'a> {
     pub(crate) revision: Option<ProjectRevision>,
     pub(crate) entries: &'a [InspectedSource],
     pub(crate) pending: &'a [PendingSource],
-    pub(crate) all_declared_keys: &'a BTreeSet<PinKey>,
+    pub(crate) all_declared_keys: &'a BTreeSet<PinRecordKey>,
 }
 
 impl fmt::Display for UnapprovedSources {
@@ -1109,10 +1510,9 @@ impl fmt::Display for UnapprovedSources {
             };
             writeln!(
                 formatter,
-                "  {} {} {}: {status}",
-                source.declared,
-                source.alias,
-                crate::one_line::quoted_path(source.key.as_path()),
+                "  {} {}: {status}",
+                source.subject.label(),
+                crate::one_line::quoted_path(&source.display_path),
             )?;
         }
         // The alternate path is an eligible *launch* or a dispatched `config`
@@ -1242,7 +1642,7 @@ impl crate::config_authority::ContentApprovalPolicy for PinsContentPolicy {
     ) -> anyhow::Result<crate::config_authority::ContentApproval<'a>> {
         use crate::config_authority::{ApprovedSourceContent, ContentApproval};
 
-        let key = PinKey::for_source(entry.path()).map_err(|refusal| {
+        let path = PinKey::for_source(entry.path()).map_err(|refusal| {
             anyhow::anyhow!(
                 "config: {}: {}: {}",
                 crate::one_line::quoted_path(project.path()),
@@ -1250,6 +1650,7 @@ impl crate::config_authority::ContentApprovalPolicy for PinsContentPolicy {
                 refusal.clause()
             )
         })?;
+        let key = PinRecordKey::source(path);
         let hash = ContentHash::of(bytes);
         if self.pins.is_none() {
             let project = self.project.as_ref().ok_or_else(|| {
@@ -1260,7 +1661,7 @@ impl crate::config_authority::ContentApprovalPolicy for PinsContentPolicy {
         let pins = self.pins.as_ref().expect("the pin state was just loaded");
         #[cfg(test)]
         if let Some(looked_up) = self.looked_up.as_mut() {
-            looked_up(&key, &hash);
+            looked_up(key.path(), &hash);
         }
         match pins.current.lookup(&key, &hash) {
             Lookup::Approved { .. } => {
@@ -1278,10 +1679,13 @@ impl crate::config_authority::ContentApprovalPolicy for PinsContentPolicy {
                 // rather than becoming an unreadable diff (V22).
                 std::str::from_utf8(bytes).map_err(|_| crate::config::utf8_error(entry.path()))?;
                 Ok(ContentApproval::Pending(PendingSource {
-                    alias: entry.alias().clone(),
-                    declared: entry.declared(),
+                    subject: PinSubject::Source {
+                        alias: entry.alias().clone(),
+                        declared: entry.declared(),
+                        allow: entry.is_allowed(),
+                    },
                     scope,
-                    allow: entry.is_allowed(),
+                    display_path: entry.path().to_path_buf(),
                     key,
                     hash,
                     reason,
@@ -1293,5 +1697,100 @@ impl crate::config_authority::ContentApprovalPolicy for PinsContentPolicy {
 
     fn observed(&self) -> Option<ObservedStore> {
         self.pins.as_ref().map(LoadPins::observed)
+    }
+}
+
+/// One Dockerfile read's pin decision (ADR-0087 D7), from the one store read
+/// that made it.
+///
+/// Both arms are built only inside [`PinsContentPolicy::check_dockerfile`], so
+/// the reported digest, the candidate bytes and the observation are the ones the
+/// store was asked about.
+#[allow(clippy::large_enum_variant)] // one lookup per act; both arms own the read they came from
+pub(crate) enum DockerfileLookup {
+    /// The digest is approved: the membership, the full observation and the
+    /// Dockerfile from that one read.
+    Approved(dockerfile::DockerfileApprovalMatch),
+    /// The digest needs review: the candidate bytes, the row the inspection
+    /// reports and that same read's observation.
+    Pending(Box<UnapprovedDockerfile>),
+}
+
+impl DockerfileLookup {
+    /// The inspection row this lookup reports, whichever arm it is.
+    pub(crate) fn entry(&self) -> &InspectedSource {
+        match self {
+            Self::Approved(matched) => matched.entry(),
+            Self::Pending(unapproved) => unapproved.entry(),
+        }
+    }
+
+    /// The pending candidate, when this lookup found one.
+    pub(crate) fn pending(&self) -> Option<&PendingSource> {
+        match self {
+            Self::Approved(_) => None,
+            Self::Pending(unapproved) => Some(unapproved.pending()),
+        }
+    }
+}
+
+impl PinsContentPolicy {
+    /// The project Dockerfile's pin for one read (ADR-0087 D7): the same single
+    /// lock-free store read the sources use, qualified by purpose.
+    ///
+    /// Non-UTF-8 cannot reach here: the load refuses a Dockerfile it cannot
+    /// review as text before this value exists.
+    pub(crate) fn check_dockerfile(
+        &mut self,
+        dockerfile: &ProjectDockerfile,
+    ) -> anyhow::Result<DockerfileLookup> {
+        let hash = dockerfile.hash();
+        let key = dockerfile.key().clone();
+        if self.pins.is_none() {
+            let project = self.project.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("internal: a project Dockerfile without a project config store")
+            })?;
+            self.pins = Some(LoadPins::read(project)?);
+        }
+        let pins = self.pins.as_ref().expect("the pin state was just loaded");
+        #[cfg(test)]
+        if let Some(looked_up) = self.looked_up.as_mut() {
+            looked_up(key.path(), &hash);
+        }
+        let observed = pins.observed();
+        let row = |status| InspectedSource {
+            subject: PinSubject::Dockerfile,
+            scope: dockerfile.scope(),
+            display_path: dockerfile.path().to_path_buf(),
+            key: key.clone(),
+            hash,
+            status,
+        };
+        match pins.current.lookup(&key, &hash) {
+            Lookup::Approved { active } => Ok(DockerfileLookup::Approved(
+                dockerfile::DockerfileApprovalMatch::new(
+                    dockerfile.clone(),
+                    row(InspectedStatus::Approved { active }),
+                    SourcePin { key, hash, active },
+                    observed,
+                ),
+            )),
+            Lookup::Unapproved(reason) => Ok(DockerfileLookup::Pending(Box::new(
+                UnapprovedDockerfile::new(
+                    dockerfile.clone(),
+                    row(InspectedStatus::Pending(reason)),
+                    PendingSource {
+                        subject: PinSubject::Dockerfile,
+                        scope: dockerfile.scope(),
+                        display_path: dockerfile.path().to_path_buf(),
+                        key,
+                        hash,
+                        reason,
+                        candidate: dockerfile.bytes().to_vec(),
+                    },
+                    observed,
+                ),
+            ))),
+        }
     }
 }

@@ -2024,6 +2024,9 @@ enum ImageRefusal {
     InvalidToml,
     NotAString,
     MisplacedImage(MisplacedSite),
+    /// The root declares `dockerfile`, which already decides this project's
+    /// image; `image` and `dockerfile` cannot both be set (ADR-0087 R3/R23).
+    DockerfileDeclared,
     NoValueSpan,
     WouldNotRead,
 }
@@ -2102,6 +2105,14 @@ impl std::fmt::Display for ImageEditRefusal {
                 )?;
                 self.write_location(formatter)
             }
+            ImageRefusal::DockerfileDeclared => {
+                formatter.write_str(
+                    "the project config declares dockerfile, which builds this project's image (a \
+                     project config cannot set both); remove dockerfile with `agent-vm config \
+                     edit` to boot an image instead; nothing was written",
+                )?;
+                self.write_location(formatter)
+            }
             ImageRefusal::NoValueSpan => formatter.write_str(
                 "the TOML parser reported no byte range for the root \"image\" value, so it cannot \
                  be replaced without rewriting the file; nothing was written",
@@ -2153,6 +2164,20 @@ pub(crate) fn plan_image_edit(
             .map(|span| position(text, span.start.min(text.len()))),
     })?;
     let root = document.as_table();
+    // ADR-0087 R23: a project config that declares `dockerfile` already decides
+    // the image a launch boots, so this command refuses before it looks for a
+    // root `image` (or would insert one): the key's own position is the refusal's.
+    if let Some(dockerfile) = root.get("dockerfile") {
+        let location = root
+            .key("dockerfile")
+            .and_then(|key| key.span())
+            .or_else(|| dockerfile.as_value().and_then(toml_edit::Value::span))
+            .map(|span| position(text, span.start));
+        return Err(match location {
+            Some(location) => ImageEditRefusal::at(ImageRefusal::DockerfileDeclared, location),
+            None => ImageEditRefusal::new(ImageRefusal::DockerfileDeclared),
+        });
+    }
     let (bytes, edit) = match root.get("image") {
         Some(toml_edit::Item::Value(toml_edit::Value::String(current)))
             if current.value() == reference.as_str() =>
@@ -4712,6 +4737,41 @@ mod tests {
         }
 
         // -- the update path: only the value token changes -----------------------
+
+        /// ADR-0087 R23: a root `dockerfile` already decides this project's image,
+        /// so the edit refuses at that key without locating, replacing or inserting
+        /// a root `image` — with or without an `image` already present, and whatever
+        /// type the Dockerfile key holds.
+        #[test]
+        fn a_root_dockerfile_refuses_the_image_edit_at_its_own_key() {
+            let cases = [
+                ("dockerfile = \"docker/Dockerfile\"\n", 1, 1),
+                (
+                    "dockerfile = \"docker/Dockerfile\"\nimage = \"example.com/app:old\"\n",
+                    1,
+                    1,
+                ),
+                ("\n\ndockerfile = 7\n", 3, 1),
+            ];
+            for (existing, line, column) in cases {
+                assert_eq!(
+                    refusal(existing),
+                    (
+                        ImageRefusal::DockerfileDeclared,
+                        Some(Position { line, column })
+                    ),
+                    "the key's own position is the refusal's: {existing:?}"
+                );
+            }
+            // The exact sentence: what it refuses, why, and that nothing was written.
+            let refusal = plan("dockerfile = \"Dockerfile\"\n").unwrap_err();
+            assert_eq!(
+                format!("{refusal}"),
+                "the project config declares dockerfile, which builds this project's image (a \
+                 project config cannot set both); remove dockerfile with `agent-vm config edit` \
+                 to boot an image instead; nothing was written (line 1, column 1)"
+            );
+        }
 
         #[test]
         fn an_update_replaces_only_the_value_token() {

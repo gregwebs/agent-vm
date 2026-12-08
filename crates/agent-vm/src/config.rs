@@ -622,6 +622,80 @@ pub(crate) enum Catalog {
     Broken(anyhow::Error),
 }
 
+/// What one load can say about the project config's `dockerfile`, read from the
+/// exact verified document whose root table parsed (ADR-0087 R20/R21).
+///
+/// A failed load is not automatically a Dockerfile failure: the document is
+/// classified first, so `setup` and bare `image pull` can tell "this project
+/// declares a Dockerfile, so do not fall back" from an unrelated failure whose
+/// existing recovery still applies. A document that never parsed has no
+/// classification at all (A9): its broken-config recovery is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredSlot {
+    /// The verified root document declared `dockerfile`. `revision` identifies
+    /// those exact bytes, so a diagnostic can say which config was classified
+    /// without re-reading it.
+    Dockerfile {
+        revision: crate::config_pins::ProjectRevision,
+    },
+    /// The verified root document parsed and did not declare `dockerfile`.
+    NoDockerfile,
+}
+
+impl DeclaredSlot {
+    pub(crate) fn declares_dockerfile(&self) -> bool {
+        matches!(self, Self::Dockerfile { .. })
+    }
+}
+
+/// A failed load, with the `dockerfile` classification its own verified read
+/// produced. `Unclassified` is a load that cannot be known to declare one:
+/// absent, unreadable, unsafe, or not parseable TOML.
+#[derive(Debug)]
+pub(crate) enum LoadFailure {
+    Classified {
+        error: anyhow::Error,
+        slot: DeclaredSlot,
+    },
+    Unclassified(anyhow::Error),
+}
+
+impl LoadFailure {
+    pub(crate) fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Classified { error, .. } | Self::Unclassified(error) => error,
+        }
+    }
+
+    /// The classification, when this load read a parsed project document.
+    pub(crate) fn slot(&self) -> Option<&DeclaredSlot> {
+        match self {
+            Self::Classified { slot, .. } => Some(slot),
+            Self::Unclassified(_) => None,
+        }
+    }
+
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Classified { error, .. } | Self::Unclassified(error) => error,
+        }
+    }
+}
+
+impl From<anyhow::Error> for LoadFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Unclassified(error)
+    }
+}
+
+impl std::fmt::Display for LoadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.error())
+    }
+}
+
+impl std::error::Error for LoadFailure {}
+
 /// The name the built-in `shell` fallback claims, and the one tool name whose
 /// omitted `tools` defaults to the wildcard. One const so the catalog's
 /// fallback and the `tools` default cannot drift apart.
@@ -1818,9 +1892,9 @@ pub(crate) struct ConfiguredImages {
     user_overridden_by: Option<crate::config_sources::SourceAlias>,
     /// The winning fallback, whatever source supplied it.
     fallback: Option<FallbackImage>,
-    /// The project config's selection: its own `OCI_REF`, or a source's image via
-    /// `ALIAS:image`.
-    project: Option<ConfiguredImage>,
+    /// The project config's selection: its own `OCI_REF`, a source's image via
+    /// `ALIAS:image`, or the Dockerfile it builds (ADR-0087 D2 — never both).
+    project: Option<ProjectSlot>,
     /// Every other declared source image, in `[[sources]]` order.
     source_images: Vec<SourceImageReport>,
 }
@@ -1842,7 +1916,44 @@ impl ConfiguredImages {
     }
 
     pub(crate) fn project(&self) -> Option<&ConfiguredImage> {
-        self.project.as_ref()
+        match self.project.as_ref() {
+            Some(ProjectSlot::Image(image)) => Some(image),
+            Some(ProjectSlot::Dockerfile(_)) | None => None,
+        }
+    }
+
+    /// The project Dockerfile, when the project config declares one.
+    pub(crate) fn project_dockerfile(&self) -> Option<&crate::config_pins::ProjectDockerfile> {
+        match self.project.as_ref() {
+            Some(ProjectSlot::Dockerfile(dockerfile)) => Some(dockerfile),
+            Some(ProjectSlot::Image(_)) | None => None,
+        }
+    }
+
+    /// Whether the project config answers the boot-image question at all — with
+    /// its own image, its `ALIAS:image`, or the Dockerfile it builds.
+    pub(crate) fn project_is_set(&self) -> bool {
+        self.project.is_some()
+    }
+
+    /// The Dockerfile iff `boot` selected it; `None` for every other selection.
+    ///
+    /// An internal error when `boot` names a Dockerfile these tiers do not
+    /// carry: that would mean a selection was made from a different report.
+    pub(crate) fn selected_dockerfile(
+        &self,
+        boot: &crate::boot_image::BootImage,
+    ) -> anyhow::Result<Option<&crate::config_pins::ProjectDockerfile>> {
+        let Some((selected, _)) = boot.project_dockerfile_paths() else {
+            return Ok(None);
+        };
+        match self.project_dockerfile() {
+            Some(dockerfile) if dockerfile.path() == selected => Ok(Some(dockerfile)),
+            _ => Err(anyhow::anyhow!(
+                "internal error: the selection names a project dockerfile these configured \
+                 tiers do not carry"
+            )),
+        }
     }
 
     /// Source images the `project:` row does not show, for `doctor` (ADR-0076
@@ -1858,6 +1969,14 @@ impl ConfiguredImages {
     /// (`CODING_STANDARDS.md` → *Types*).
     #[cfg(test)]
     pub(crate) fn for_test(fixture: ImageTierFixture) -> Self {
+        let project = match (fixture.project, fixture.project_dockerfile) {
+            (Some(_), Some(_)) => {
+                panic!("a project cannot select an image and a dockerfile at once")
+            }
+            (Some(image), None) => Some(ProjectSlot::Image(image)),
+            (None, Some(dockerfile)) => Some(ProjectSlot::Dockerfile(Box::new(dockerfile))),
+            (None, None) => None,
+        };
         Self {
             fallback: fixture.user.clone().map(|image| FallbackImage {
                 alias: crate::config_sources::SourceAlias::home(),
@@ -1865,11 +1984,22 @@ impl ConfiguredImages {
                 is_default_user_config: true,
             }),
             user: fixture.user,
-            project: fixture.project,
+            project,
             source_images: fixture.source_images,
             ..Self::default()
         }
     }
+}
+
+/// The project config's answer to the boot-image question (ADR-0087 D2).
+///
+/// `dockerfile` **occupies** the project `image` slot: a project config that
+/// declared both is refused at the document, so these two answers are mutually
+/// exclusive by construction rather than by a checked invariant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectSlot {
+    Image(ConfiguredImage),
+    Dockerfile(Box<crate::config_pins::ProjectDockerfile>),
 }
 
 /// Named image tiers for test fixtures built through
@@ -1879,6 +2009,9 @@ impl ConfiguredImages {
 pub(crate) struct ImageTierFixture {
     pub(crate) user: Option<ConfiguredImage>,
     pub(crate) project: Option<ConfiguredImage>,
+    /// A declared project Dockerfile instead of a project image; naming both is a
+    /// fixture bug the constructor refuses.
+    pub(crate) project_dockerfile: Option<crate::config_pins::ProjectDockerfile>,
     pub(crate) source_images: Vec<SourceImageReport>,
 }
 
@@ -2014,6 +2147,24 @@ pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
     load_expecting(paths, None)
 }
 
+/// [`load`] for the dispatch path, keeping the `dockerfile` classification the
+/// verified project read produced. The classification is carried beside the
+/// error for `setup` and `image pull`, whose recovery must not fall back while
+/// the project declares a Dockerfile (R20/R21).
+pub(crate) fn load_for_dispatch(
+    paths: &ConfigPaths,
+) -> std::result::Result<ConfigReport, LoadFailure> {
+    let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
+    let mut declared = None;
+    match load_capturing(paths, None, &mut policy, &mut declared) {
+        Ok(report) => Ok(report),
+        Err(error) => Err(match declared {
+            Some(slot) => LoadFailure::Classified { error, slot },
+            None => LoadFailure::Unclassified(error),
+        }),
+    }
+}
+
 /// [`load`] that refuses to decode a project config other than `expected`.
 ///
 /// The comparison happens at the verified read
@@ -2039,6 +2190,19 @@ pub(crate) fn load_with_content_approval(
     expected: Option<&crate::config_pins::ProjectRevision>,
     approval: &mut dyn config_authority::ContentApprovalPolicy,
 ) -> Result<ConfigReport> {
+    let mut declared = None;
+    load_capturing(paths, expected, approval, &mut declared)
+}
+
+/// [`load_with_content_approval`], reporting the exact-read `dockerfile`
+/// classification through `declared` — even when this load then fails for a
+/// later reason. `None` means no project document parsed.
+fn load_capturing(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+    approval: &mut dyn config_authority::ContentApprovalPolicy,
+    declared: &mut Option<DeclaredSlot>,
+) -> Result<ConfigReport> {
     // One leaf-visit counter for the whole load (#735, D6): project tool lists,
     // then each source in `[[sources]]` order. It is moved into the report so
     // the single catalog build continues from exactly here.
@@ -2051,15 +2215,21 @@ pub(crate) fn load_with_content_approval(
         // authorizes its own top-level `mounts` and `[network]` (ADR-0076 R3).
         verified: project_verified,
         revision: project_revision,
-    } = match &paths.project {
-        Some(project) => read_project_tier(
-            project,
-            paths.home.as_deref(),
-            paths.project_root.as_deref(),
-            expected,
-            &mut work,
-        )?,
-        None => ProjectRead::unavailable(),
+    } = {
+        let read = match &paths.project {
+            Some(project) => read_project_tier(
+                project,
+                paths.home.as_deref(),
+                paths.project_root.as_deref(),
+                expected,
+                &mut work,
+            ),
+            None => ProjectTierRead::unavailable(),
+        };
+        // Captured before any later `?`, so a source, Dockerfile or catalog
+        // failure still reports what this document declared (R20/R21).
+        *declared = read.declared;
+        read.project?
     };
     // Captured before the load resolves (and consumes) the choices: `show` must
     // report the file's own spellings, not a re-derived form.
@@ -2095,28 +2265,46 @@ pub(crate) fn load_with_content_approval(
             })
             .unwrap_or_default(),
     };
-    let (sources, project_image) = match &paths.project {
+    let (sources, project_image, declared_dockerfile) = match &paths.project {
         Some(project) => {
             let sources = declared_sources(paths, declared.sources.as_ref(), &project.config)?;
             let image =
                 classify_project_image(declared.image.as_deref(), &sources, &project.config)?;
-            (sources, image)
+            // Validation only: nothing is opened here, so `config edit`'s
+            // pre-save check and the load decide the same spellings (R4, R5).
+            let dockerfile = declared_dockerfile(
+                paths,
+                declared.dockerfile.as_deref(),
+                &sources,
+                &project.config,
+            )?;
+            (sources, image, dockerfile)
         }
         // A missing project tier carries no declarations, so both tiers are
         // `UnavailableHome` and nothing is sourced.
-        None => (crate::config_sources::DeclaredSources::implicit(None), None),
+        None => (
+            crate::config_sources::DeclaredSources::implicit(None),
+            None,
+            None,
+        ),
     };
     let project_config_path = paths
         .project
         .as_ref()
         .map(|project| project.config.as_path());
     let verified_project = project_verified.as_ref();
+    let dockerfile_record = declared_dockerfile
+        .as_ref()
+        .map(DeclaredDockerfile::record_key);
 
     // R7, before any `trust = false` file is opened: the 64-key store bound and
     // every declared pin key. A path that cannot be pinned is refused here,
     // before `pins.json` is read (V27). The set is retained for the gate's
-    // `CommitBatch::retained_keys`, so no store write can evict a live key.
-    let all_declared_keys = declared_pin_keys(sources.entries(), project_config_path)?;
+    // `CommitBatch::retained_keys`, so no store write can evict a live key, and
+    // it is the complete declared inventory one load or inspection computes
+    // (R8): every purpose-qualified source key plus the Dockerfile's.
+    let all_declared_keys =
+        declared_pin_keys(sources.entries(), dockerfile_record, project_config_path)?;
     // The checkout boundary is measured once, from the captured root, and only
     // when a route can consult it. `None` means no captured root (test routes)
     // or no untrusted source to read. Its root identity is the capture's, so a
@@ -2128,16 +2316,40 @@ pub(crate) fn load_with_content_approval(
         paths.route().checkout_boundary()?
     };
 
+    // One aggregate budget for every pinned file: the per-file ceiling and the
+    // list bound alone would let a legal list multiply the parse cost.
+    let mut budget = SourceBytes::fresh();
+    // The declared Dockerfile is read first (ADR-0087 R6): a missing, refused or
+    // oversize Dockerfile must fail the load before any source prompt could be
+    // offered, and its bytes share the same budget as every source. Nothing here
+    // reads `pins.json` for it (R7).
+    let project_dockerfile = match (declared_dockerfile.as_ref(), &paths.project) {
+        (Some(declared), Some(store)) => {
+            let project = verified_project.ok_or_else(|| {
+                anyhow!("internal: a declared Dockerfile without a verified project config")
+            })?;
+            let revision = project_revision.ok_or_else(|| {
+                anyhow!("internal: a declared Dockerfile without a project revision")
+            })?;
+            Some(read_project_dockerfile(
+                declared,
+                project,
+                store,
+                paths.route(),
+                boundary.as_ref(),
+                &mut budget,
+                revision,
+            )?)
+        }
+        _ => None,
+    };
+
     // One read per declared source, in `[[sources]]` order. The default user
     // config is recognised **lexically** (never by canonical equality) and is
     // the only `trust = true` route with ADR-0040's dotfile compatibility.
     let mut reads: Vec<SourceRead> = Vec::with_capacity(sources.entries().len());
     let mut inspected: Vec<crate::config_pins::InspectedSource> = Vec::new();
     let mut pending: Vec<crate::config_pins::PendingSource> = Vec::new();
-    // One aggregate budget for every source: the per-file ceiling and the list
-    // bound alone would let a legal list multiply the parse cost. Pinned bytes
-    // are charged here too (D1), so one load can never read more than one load.
-    let mut budget = SourceBytes::fresh();
     for entry in sources.entries() {
         let is_default_user = entry.is_trusted() && Some(entry.path()) == paths.user.as_deref();
         let read = if is_default_user {
@@ -2200,10 +2412,13 @@ pub(crate) fn load_with_content_approval(
             } => {
                 if let (Some(pin), Some(scope)) = (pin.as_ref(), scope) {
                     inspected.push(crate::config_pins::InspectedSource {
-                        alias: entry.alias().clone(),
-                        declared: entry.declared(),
+                        subject: crate::config_pins::PinSubject::Source {
+                            alias: entry.alias().clone(),
+                            declared: entry.declared(),
+                            allow: entry.is_allowed(),
+                        },
                         scope,
-                        allow: entry.is_allowed(),
+                        display_path: entry.path().to_path_buf(),
                         key: pin.key().clone(),
                         hash: pin.hash(),
                         status: crate::config_pins::InspectedStatus::Approved {
@@ -2215,10 +2430,9 @@ pub(crate) fn load_with_content_approval(
             }
             SourceReadOutcome::Pending(source) => {
                 inspected.push(crate::config_pins::InspectedSource {
-                    alias: source.alias.clone(),
-                    declared: source.declared,
+                    subject: source.subject.clone(),
                     scope: source.scope,
-                    allow: source.allow,
+                    display_path: source.display_path.clone(),
                     key: source.key.clone(),
                     hash: source.hash,
                     status: crate::config_pins::InspectedStatus::Pending(source.reason),
@@ -2288,7 +2502,37 @@ pub(crate) fn load_with_content_approval(
             .map(|read| read.alias.clone()),
     );
 
-    let images = resolve_images(project_image, &sources, &reads, project_config_path)?;
+    // ADR-0087 R13: the declared inventory the pending Dockerfile's advice needs,
+    // computed once the sources are read (S4 — the lookup itself needs only its
+    // own candidate). The Dockerfile is last in declaration order.
+    let project_dockerfile = {
+        let mut dockerfile = project_dockerfile;
+        if let Some(dockerfile) = dockerfile.as_mut() {
+            let mut inventory: Vec<(
+                crate::config_pins::PinAlias,
+                Option<crate::config_pins::ContentHash>,
+            )> = inspected
+                .iter()
+                .map(|entry| (entry.subject.alias(), Some(entry.hash)))
+                .collect();
+            inventory.push((
+                crate::config_pins::PinAlias::Dockerfile,
+                Some(dockerfile.hash()),
+            ));
+            dockerfile.set_declared(
+                crate::config_pins::DeclaredPinInventory::new(inventory),
+                all_declared_keys.clone(),
+            );
+        }
+        dockerfile
+    };
+    let images = resolve_images(
+        project_image,
+        project_dockerfile,
+        &sources,
+        &reads,
+        project_config_path,
+    )?;
     // An `allow = false` source's `image` is inert only when the project config
     // does not select it with `ALIAS:image` (ADR-0076 R5.1).
     let inert_images: BTreeSet<crate::config_sources::SourceAlias> = images
@@ -2584,40 +2828,61 @@ pub(crate) fn load_with_content_approval(
 #[cfg_attr(not(test), allow(dead_code))] // #739's `config diff|approve`
 pub(crate) enum SourceSelection {
     All,
-    Only(std::collections::BTreeSet<crate::config_pins::PinKey>),
-    /// By source name: the spelling `config diff` and `config approve --expect`
-    /// take, so a command line never has to carry an escaped path.
-    Aliases(std::collections::BTreeSet<crate::config_sources::SourceAlias>),
+    /// By record, with the display value a diagnostic names each one by. Only a
+    /// test builds this today: production selects by alias.
+    Only(std::collections::BTreeSet<crate::config_pins::PinSubjectDisplay>),
+    /// By typed alias: the spelling `config diff` and `config approve --expect`
+    /// take, so a command line never has to carry an escaped path, and
+    /// `:dockerfile` names the project's Dockerfile.
+    Aliases(std::collections::BTreeSet<crate::config_pins::PinAlias>),
 }
 
 impl SourceSelection {
     fn includes(
         &self,
         entry: &crate::config_sources::SourceEntry,
-        key: &crate::config_pins::PinKey,
+        key: &crate::config_pins::PinRecordKey,
     ) -> bool {
         match self {
             Self::All => true,
-            Self::Only(keys) => keys.contains(key),
-            Self::Aliases(aliases) => aliases.contains(entry.alias()),
+            Self::Only(subjects) => subjects.iter().any(|subject| subject.key() == key),
+            Self::Aliases(aliases) => {
+                aliases.contains(&crate::config_pins::PinAlias::Source(entry.alias().clone()))
+            }
+        }
+    }
+
+    /// Whether the project Dockerfile is selected. `Only` names records, so it
+    /// decides this the same way it decides a source.
+    fn includes_dockerfile(&self, key: &crate::config_pins::PinRecordKey) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(subjects) => subjects.iter().any(|subject| subject.key() == key),
+            Self::Aliases(aliases) => aliases.contains(&crate::config_pins::PinAlias::Dockerfile),
         }
     }
 }
 
-/// Read only what a review needs: the project tier, the declared sources, and
-/// every selected `trust = false` route through the same read/pin path as
-/// `load`.
+/// Read only what a review needs: the project tier, the declared sources and
+/// Dockerfile, and every selected route through the same read/pin path as `load`.
 ///
-/// Deliberately stops before trusted-source reads, `resolve_images`, the
-/// catalog build and any adoption, so a pinned file can be inspected and
-/// approved even while its `image`/`sources` references are unresolved or its
-/// unapproved TOML is malformed. It never prompts and never writes: the
-/// store is opened for reading only, and an absent store stays absent.
+/// Deliberately stops before trusted-source reads, `resolve_images`, the catalog
+/// build and any adoption, so a pinned file can be inspected and approved even
+/// while its `image`/`sources` references are unresolved or its unapproved TOML is
+/// malformed. It never prompts and never writes: the store is opened for reading
+/// only, and an absent store stays absent.
+///
+/// The complete declared inventory is computed first (ADR-0087 R8), so every
+/// review batch protects it, even one that selects only `:dockerfile` and even
+/// when a selected read then fails. The Dockerfile is read **last**, through the
+/// same budget as the sources, and only when the selection includes it.
 #[cfg_attr(not(test), allow(dead_code))] // #739's `config diff|approve`
 pub(crate) fn inspect_pinned_sources(
     paths: &ConfigPaths,
     selection: &SourceSelection,
 ) -> Result<crate::config_pins::PinInspection> {
+    use crate::config_pins::{PinAlias, PinKey, PinRecordKey};
+
     let Some(project) = paths.project.as_ref() else {
         return Ok(crate::config_pins::PinInspection::empty());
     };
@@ -2625,52 +2890,82 @@ pub(crate) fn inspect_pinned_sources(
     // authority-bearing tier build: an unrelated broken `mounts`, `[network]` or
     // tool declaration must not stop a review of a valid `[[sources]]` table
     // (#739 finding 6). Malformed TOML and an invalid source table stay refusals.
-    let Some(document) = read_project_document(project, None)? else {
+    let Some(document) = read_project_document(project, None).document? else {
         return Ok(crate::config_pins::PinInspection::empty());
     };
     let sources = declared_sources(paths, document.declared.sources.as_ref(), &project.config)?;
-    let all_declared_keys = declared_pin_keys(sources.entries(), Some(&project.config))?;
-    let declared: Vec<(
-        crate::config_sources::SourceAlias,
-        crate::config_pins::PinKey,
-    )> = sources
+    let declared_dockerfile = declared_dockerfile(
+        paths,
+        document.declared.dockerfile.as_deref(),
+        &sources,
+        &project.config,
+    )?;
+    let dockerfile_record = declared_dockerfile
+        .as_ref()
+        .map(DeclaredDockerfile::record_key);
+    let all_declared_keys =
+        declared_pin_keys(sources.entries(), dockerfile_record, Some(&project.config))?;
+    let mut declared: Vec<(PinAlias, PinRecordKey)> = sources
         .entries()
         .iter()
         .filter(|entry| !entry.is_trusted())
         .filter_map(|entry| {
-            crate::config_pins::PinKey::for_source(entry.path())
-                .ok()
-                .map(|key| (entry.alias().clone(), key))
+            PinKey::for_source(entry.path()).ok().map(|key| {
+                (
+                    PinAlias::Source(entry.alias().clone()),
+                    PinRecordKey::source(key),
+                )
+            })
         })
         .collect();
+    if let Some(record) = dockerfile_record {
+        // Last, in every list: the Dockerfile is the project's own file, not a
+        // source, and `--expect` advice follows the order a reviewer reads.
+        declared.push((PinAlias::Dockerfile, record.clone()));
+    }
     let revision = document.revision;
 
-    // Reject an unknown selection before opening any source file: a typo must
-    // not look like an approval of something else.
+    // Reject an unknown selection before opening any file: a typo must not look
+    // like an approval of something else.
     match selection {
-        SourceSelection::Only(keys) => {
-            for key in keys {
-                if !all_declared_keys.contains(key) {
+        SourceSelection::Only(subjects) => {
+            for subject in subjects {
+                if !all_declared_keys.contains(subject.key()) {
                     return Err(anyhow!(
-                        "config: {}: {} is not a declared trust = false source; nothing was inspected",
+                        "config: {}: {} ({}) is not a declared pinned file; nothing was inspected",
                         crate::one_line::quoted_path(&project.config),
-                        crate::one_line::quoted_path(key.as_path()),
+                        subject.quoted_path(),
+                        subject.alias(),
                     ));
                 }
             }
         }
         SourceSelection::Aliases(aliases) => {
             for alias in aliases {
-                let declared = sources
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.alias() == alias && !entry.is_trusted());
-                if !declared {
-                    return Err(anyhow!(
-                        "config: {}: no trust = false source is named {}; nothing was inspected",
-                        crate::one_line::quoted_path(&project.config),
-                        alias.as_str(),
-                    ));
+                match alias {
+                    PinAlias::Dockerfile if dockerfile_record.is_none() => {
+                        return Err(anyhow!(
+                            "config: {}: {:?} names the project dockerfile, and this project's \
+                             config declares none; nothing was inspected",
+                            crate::one_line::quoted_path(&project.config),
+                            ":dockerfile",
+                        ));
+                    }
+                    PinAlias::Dockerfile => {}
+                    PinAlias::Source(alias) => {
+                        let declared = sources
+                            .entries()
+                            .iter()
+                            .any(|entry| entry.alias() == alias && !entry.is_trusted());
+                        if !declared {
+                            return Err(anyhow!(
+                                "config: {}: no trust = false source is named {}; nothing was \
+                                 inspected",
+                                crate::one_line::quoted_path(&project.config),
+                                alias.as_str(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2690,7 +2985,7 @@ pub(crate) fn inspect_pinned_sources(
     let verified = &verified;
     {
         for entry in sources.entries().iter().filter(|entry| !entry.is_trusted()) {
-            let key = crate::config_pins::PinKey::for_source(entry.path()).map_err(|refusal| {
+            let key = PinKey::for_source(entry.path()).map_err(|refusal| {
                 anyhow!(
                     "config: {}: {}: {}",
                     crate::one_line::quoted_path(&project.config),
@@ -2698,6 +2993,7 @@ pub(crate) fn inspect_pinned_sources(
                     refusal.clause()
                 )
             })?;
+            let key = PinRecordKey::source(key);
             if !selection.includes(entry, &key) {
                 continue;
             }
@@ -2712,10 +3008,13 @@ pub(crate) fn inspect_pinned_sources(
                 config_authority::ContentApproval::Approved(approved) => {
                     let pin = approved.pin();
                     entries.push(crate::config_pins::InspectedSource {
-                        alias: entry.alias().clone(),
-                        declared: entry.declared(),
+                        subject: crate::config_pins::PinSubject::Source {
+                            alias: entry.alias().clone(),
+                            declared: entry.declared(),
+                            allow: entry.is_allowed(),
+                        },
                         scope: read.scope,
-                        allow: entry.is_allowed(),
+                        display_path: entry.path().to_path_buf(),
                         key: pin.key().clone(),
                         hash: pin.hash(),
                         status: crate::config_pins::InspectedStatus::Approved {
@@ -2725,10 +3024,9 @@ pub(crate) fn inspect_pinned_sources(
                 }
                 config_authority::ContentApproval::Pending(source) => {
                     entries.push(crate::config_pins::InspectedSource {
-                        alias: source.alias.clone(),
-                        declared: source.declared,
+                        subject: source.subject.clone(),
                         scope: source.scope,
-                        allow: source.allow,
+                        display_path: source.display_path.clone(),
                         key: source.key.clone(),
                         hash: source.hash,
                         status: crate::config_pins::InspectedStatus::Pending(source.reason),
@@ -2738,7 +3036,29 @@ pub(crate) fn inspect_pinned_sources(
             }
         }
     }
-    // Read the store only when there was a pinned source to judge: a damaged
+    // The Dockerfile last, through the same budget: a selected-only inspection of
+    // it needs its bytes and its own pin, and an unselected one is never opened
+    // (S4), so `config diff` cannot fail on a file it was not asked about.
+    if let (Some(declared_dockerfile), Some(record)) =
+        (declared_dockerfile.as_ref(), dockerfile_record)
+        && selection.includes_dockerfile(record)
+    {
+        let dockerfile = read_project_dockerfile(
+            declared_dockerfile,
+            verified,
+            project,
+            paths.route(),
+            boundary.as_ref(),
+            &mut budget,
+            revision,
+        )?;
+        let lookup = policy.check_dockerfile(&dockerfile)?;
+        entries.push(lookup.entry().clone());
+        if let Some(candidate) = lookup.pending() {
+            pending.push(candidate.clone());
+        }
+    }
+    // Read the store only when there was a pinned file to judge: a damaged
     // manifest must not block a project that declares none. Absent stays absent;
     // no lock is created.
     if !all_declared_keys.is_empty() {
@@ -2792,6 +3112,7 @@ pub(crate) fn approve_all_pinned(paths: &ConfigPaths) {
             })
             .collect(),
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: inspection.all_declared_keys().iter().cloned().collect(),
     };
     store
@@ -3057,13 +3378,37 @@ fn refuse_retired_keys(document: &toml::Table, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// ADR-0087 R2: only the project config may declare a launch build.
+///
+/// Read off the parsed root table's **presence**, before typed decoding, so
+/// `dockerfile = 7`, `[dockerfile]` and a valid string are refused with one
+/// value-free sentence and the value never reaches a decoder. Every non-project
+/// readable tier calls this: the default user config, a trusted source, an
+/// approved `trust = false` source and the built-in catalog.
+fn refuse_non_project_dockerfile(document: &toml::Table, path: &Path) -> Result<()> {
+    if !document.contains_key("dockerfile") {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "config: {}: dockerfile: only the project config may declare a launch build; delete the \
+         key here, or move it to this project's config with `agent-vm config edit`",
+        crate::one_line::quoted_path(path)
+    ))
+}
+
 /// The keys #749 admits at the **document root** only, so a later assignment —
 /// swallowed by a table header — is refused rather than silently ignored.
 ///
 /// The site itself comes from [`crate::config_schema::misplaced_key`], the one
 /// classifier the writer also reads; this list is the reader's *policy* (which
 /// keys must sit at the root), never a second list of top-level names.
-const ROOT_ONLY_KEYS: [&str; 4] = ["default_tools", "use_egress", "use_mounts", "use_tools"];
+const ROOT_ONLY_KEYS: [&str; 5] = [
+    "default_tools",
+    "dockerfile",
+    "use_egress",
+    "use_mounts",
+    "use_tools",
+];
 
 /// Refuse a root-only key that landed inside a table (#749).
 ///
@@ -3358,6 +3703,7 @@ fn read_default_user_source(
     // when the file would also fail the verified read.
     refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
+    refuse_non_project_dockerfile(&document, path)?;
     // Authority is decided by the *presence* of an authority-bearing field, from
     // the same verified read the bytes came from, before any of it is parsed.
     // Presence, not contents: `mounts = []`, an empty `[network]`, an empty
@@ -3441,29 +3787,50 @@ fn read_project_tier(
     project_root: Option<&Path>,
     expected: Option<&crate::config_pins::ProjectRevision>,
     work: &mut config_mounts::MountExpansionWork,
-) -> Result<ProjectRead> {
-    let Some(document) = read_project_document(project, expected)? else {
-        return Ok(ProjectRead::absent(&project.config));
-    };
-    let path = project.config.as_path();
-    let verified = document.verified;
-    let revision = document.revision;
-    let (report, contents) = build_tier(
-        path,
-        document.raw,
-        TierAuthority::Project(verified.authorized()),
-        FileTierKind::Project,
-        home,
-        project_root,
-        work,
-    )?;
-    Ok(ProjectRead {
-        report,
-        contents,
-        declared: document.declared,
-        verified: Some(verified),
-        revision: Some(revision),
-    })
+) -> ProjectTierRead {
+    let read = read_project_document(project, expected);
+    let declared = read.declared;
+    let project = (|| -> Result<ProjectRead> {
+        let Some(document) = read.document? else {
+            return Ok(ProjectRead::absent(&project.config));
+        };
+        let path = project.config.as_path();
+        let verified = document.verified;
+        let revision = document.revision;
+        let (report, contents) = build_tier(
+            path,
+            document.raw,
+            TierAuthority::Project(verified.authorized()),
+            FileTierKind::Project,
+            home,
+            project_root,
+            work,
+        )?;
+        Ok(ProjectRead {
+            report,
+            contents,
+            declared: document.declared,
+            verified: Some(verified),
+            revision: Some(revision),
+        })
+    })();
+    ProjectTierRead { project, declared }
+}
+
+/// One project-tier read: its outcome, plus the `dockerfile` classification the
+/// parsed root document produced before anything that could refuse it.
+struct ProjectTierRead {
+    project: Result<ProjectRead>,
+    declared: Option<DeclaredSlot>,
+}
+
+impl ProjectTierRead {
+    fn unavailable() -> Self {
+        Self {
+            project: Ok(ProjectRead::unavailable()),
+            declared: None,
+        }
+    }
 }
 
 /// The verified, decoded project document: everything the loader and the
@@ -3479,13 +3846,23 @@ struct ProjectDocument {
     revision: crate::config_pins::ProjectRevision,
 }
 
+/// One project-document read: the outcome, and the classification of the root
+/// table it parsed. `declared` is `Some` exactly when that verified root table
+/// parsed, so a document whose every later check fails still says whether it
+/// declared a Dockerfile (ADR-0087 R20/R21).
+struct ProjectDocumentRead {
+    document: Result<Option<ProjectDocument>>,
+    declared: Option<DeclaredSlot>,
+}
+
 fn read_project_document(
     project: &crate::project_config::ProjectTierPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
-) -> Result<Option<ProjectDocument>> {
+) -> ProjectDocumentRead {
     let path = project.config.as_path();
-    let Some((verified, bytes)) = (match read_verified_bytes(project, expected) {
-        Ok(found) => found,
+    let (verified, bytes) = match read_verified_bytes(project, expected) {
+        Ok(Some(found)) => found,
+        Ok(None) => return ProjectDocumentRead::absent(),
         // A caller that named a revision asked a question about identity, and every
         // step below is part of the answer: an unsafe route, unreadable metadata, a
         // final symlink, an authority refusal and a failed bounded read all leave
@@ -3493,10 +3870,10 @@ fn read_project_document(
         // so each is the conflict sentence and never "your config does not load".
         // Nothing was decoded on any of these paths, so no statement about a file's
         // content is available.
-        Err(_) if expected.is_some() => return Err(revision_conflict(path)),
-        Err(error) => return Err(error),
-    }) else {
-        return Ok(None);
+        Err(_) if expected.is_some() => {
+            return ProjectDocumentRead::failed(revision_conflict(path));
+        }
+        Err(error) => return ProjectDocumentRead::failed(error),
     };
     let revision = crate::config_pins::ProjectRevision::of(verified.file_identity(), &bytes);
     // The comparison is here, on the revision these exact bytes carry and before
@@ -3506,24 +3883,59 @@ fn read_project_document(
     if let Some(expected) = expected
         && *expected != revision
     {
-        return Err(revision_conflict(path));
+        return ProjectDocumentRead::failed(revision_conflict(path));
     }
-    let (text, document) = parse_toml_table(path, &bytes)?;
-    check_project_document(path, &document)?;
-    let mut raw = decode_raw_config(path, text)?;
-    // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
-    // read `ALIAS:image` as an OCI reference: both need the declared source list,
-    // which is only known after this read.
-    let declared = ProjectDeclarations {
-        sources: raw.sources.take(),
-        image: raw.image.take(),
+    // The classification comes from this exact verified root, immediately after
+    // it parses and before every static check, typed decode and tier build — so
+    // `dockerfile = 7` and `dockerfile` + `image` still say the project declared
+    // one, while a config that never parses stays unclassified (A9).
+    let (text, document) = match parse_toml_table(path, &bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => return ProjectDocumentRead::failed(error),
     };
-    Ok(Some(ProjectDocument {
-        raw,
-        declared,
-        verified,
-        revision,
-    }))
+    let declared = if document.contains_key("dockerfile") {
+        DeclaredSlot::Dockerfile { revision }
+    } else {
+        DeclaredSlot::NoDockerfile
+    };
+    let document = (|| -> Result<Option<ProjectDocument>> {
+        check_project_document(path, &document)?;
+        let mut raw = decode_raw_config(path, text)?;
+        // Taken before `build_tier`, which would refuse `sources` (flat sourcing) and
+        // read `ALIAS:image` as an OCI reference: both need the declared source list,
+        // which is only known after this read.
+        let declared = ProjectDeclarations {
+            sources: raw.sources.take(),
+            image: raw.image.take(),
+            dockerfile: raw.dockerfile.take(),
+        };
+        Ok(Some(ProjectDocument {
+            raw,
+            declared,
+            verified,
+            revision,
+        }))
+    })();
+    ProjectDocumentRead {
+        document,
+        declared: Some(declared),
+    }
+}
+
+impl ProjectDocumentRead {
+    fn absent() -> Self {
+        Self {
+            document: Ok(None),
+            declared: None,
+        }
+    }
+
+    fn failed(error: anyhow::Error) -> Self {
+        Self {
+            document: Err(error),
+            declared: None,
+        }
+    }
 }
 
 /// The verified descriptor and the bytes read through it.
@@ -3628,11 +4040,30 @@ impl std::error::Error for RevisionConflict {}
 fn check_project_document(path: &Path, document: &toml::Table) -> Result<()> {
     refuse_retired_keys(document, path)?;
     refuse_misplaced_root_only_keys(document, path)?;
+    refuse_image_with_dockerfile(document, path)?;
     // `[network]` is checked for a misplaced `sources` here: the project config
     // is a tier that may grant egress (ADR-0076 R3).
     misplaced_sources(document, true)
         .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
     Ok(())
+}
+
+/// A project config that declares both boots nothing: `dockerfile` builds the
+/// image this project boots, so `image` would be a second, contradictory answer
+/// (ADR-0087 R3).
+///
+/// Shared with `config edit`'s pre-save check, which is why it is here and not in
+/// the load: the editor refuses to publish such a file at all, leaving the
+/// previous bytes in place.
+fn refuse_image_with_dockerfile(document: &toml::Table, path: &Path) -> Result<()> {
+    if !(document.contains_key("dockerfile") && document.contains_key("image")) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "config: {}: dockerfile and image cannot both be set: dockerfile builds the image this \
+         project boots; delete one of them",
+        crate::one_line::quoted_path(path)
+    ))
 }
 
 /// Would this exact byte string be publishable config, judged only by what can be
@@ -3650,12 +4081,16 @@ pub(crate) fn check_project_candidate(paths: &ConfigPaths, bytes: &[u8]) -> Resu
     let path = project_config_for_check(paths)?;
     let (_, document) = parse_toml_table(path, bytes)?;
     check_project_document(path, &document)?;
-    if let Some(listed) = document.get("sources") {
-        // The same decoder the loader runs: entry shape, alias syntax and
-        // duplication, lexical source paths. It opens no file, so a source whose
-        // path does not exist yet is accepted here.
-        declared_sources(paths, Some(listed), path)?;
-    }
+    // The same decoder the loader runs: entry shape, alias syntax and
+    // duplication, lexical source paths. It opens no file, so a source whose
+    // path does not exist yet is accepted here.
+    let sources = declared_sources(paths, document.get("sources"), path)?;
+    // The Dockerfile's spelling and its R5 collisions with those sources are
+    // purely lexical too, so a pre-save check can decide them. Whether the file
+    // exists, is a symlink or is UTF-8 is the load's answer, reported after the
+    // save (R27).
+    let raw = document.get("dockerfile").and_then(toml::Value::as_str);
+    declared_dockerfile(paths, raw, &sources, path)?;
     Ok(())
 }
 
@@ -3708,6 +4143,7 @@ fn read_trusted_source(
     let (text, document) = parse_toml_table(path, &bytes)?;
     refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
+    refuse_non_project_dockerfile(&document, path)?;
     if document.contains_key("sources") {
         return Err(sources_refusal(path));
     }
@@ -3766,6 +4202,7 @@ fn read_source_tier(
             let (text, document) = parse_toml_table(path, approved.bytes())?;
             refuse_retired_keys(&document, path)?;
             refuse_misplaced_root_only_keys(&document, path)?;
+            refuse_non_project_dockerfile(&document, path)?;
             if document.contains_key("sources") {
                 return Err(sources_refusal(path));
             }
@@ -3819,14 +4256,56 @@ fn read_untrusted_bytes(
         boundary,
         MAX_CONFIG_FILE_BYTES,
     )
-    .map_err(|error| untrusted_read_error(project, entry, route, error))?;
+    .map_err(|error| untrusted_read_error(project, &RouteSubject::source(entry), route, error))?;
     budget.charge(entry.path(), read.bytes.len())?;
     check_not_self_source(Some(project), read.identity, entry)?;
     Ok(read)
 }
 
-/// Render one untrusted route refusal, naming the project config, the entry and
-/// its declared path, and nothing the walker did not already publish.
+/// What one untrusted route refusal is about, in the words that differ between a
+/// `[[sources]]` entry and the project's Dockerfile (ADR-0087 D6).
+///
+/// One renderer for both, so the confinement sentences cannot drift apart, and
+/// the noun it carries keeps a Dockerfile refusal from calling itself a source.
+struct RouteSubject {
+    /// `sources[0] repo`, or the Dockerfile's fixed `dockerfile`.
+    label: String,
+    /// `source` or `dockerfile`, for the sentences that name the kind.
+    noun: &'static str,
+    path: std::path::PathBuf,
+    spelled_relative: bool,
+    /// The tail of the `not found` sentence, after `"{path}: not found; "`.
+    not_found: String,
+}
+
+impl RouteSubject {
+    fn source(entry: &crate::config_sources::SourceEntry) -> Self {
+        Self {
+            label: format!("{} {}", entry.declared(), entry.alias()),
+            noun: "source",
+            path: entry.path().to_path_buf(),
+            spelled_relative: entry.is_spelled_relative(),
+            not_found: format!(
+                "the project config sources it as {} {}",
+                entry.declared(),
+                entry.alias()
+            ),
+        }
+    }
+
+    fn dockerfile(path: &Path, spelled_relative: bool) -> Self {
+        Self {
+            label: "dockerfile".to_owned(),
+            noun: "dockerfile",
+            path: path.to_path_buf(),
+            spelled_relative,
+            not_found: "the project config names it as its dockerfile".to_owned(),
+        }
+    }
+}
+
+/// Render one untrusted route refusal, naming the project config, the subject and
+/// its path, and nothing the walker did not already publish.
 ///
 /// A relative spelling that leaves the project gets its own refusal (D9): its
 /// spelling is a statement about the checkout, so leaving it is not an external
@@ -3834,50 +4313,65 @@ fn read_untrusted_bytes(
 /// boundary and then left it.
 fn untrusted_read_error(
     project: &config_authority::VerifiedProject,
-    entry: &crate::config_sources::SourceEntry,
+    subject: &RouteSubject,
     route: &crate::project_config::RouteAnchor,
     error: crate::project_config::UntrustedReadError,
 ) -> anyhow::Error {
     use crate::project_config::UntrustedReadError;
     let project_config = crate::one_line::quoted_path(project.path());
-    let declared = entry.declared();
-    let alias = entry.alias();
-    let path = crate::one_line::quoted_path(entry.path());
+    let RouteSubject {
+        label,
+        noun,
+        path,
+        spelled_relative,
+        not_found,
+    } = subject;
+    let noun = *noun;
+    let path = crate::one_line::quoted_path(path);
     match error {
-        UntrustedReadError::NotFound => {
-            anyhow!("config: {path}: not found; the project config sources it as {declared}")
-        }
-        UntrustedReadError::EscapesCheckout if relative_spelling_leaves_root(entry, route) => {
+        UntrustedReadError::NotFound => anyhow!("config: {path}: not found; {not_found}"),
+        UntrustedReadError::EscapesCheckout
+            if relative_spelling_leaves_root(*spelled_relative, subject.path.as_path(), route) =>
+        {
             anyhow!(
-                "config: {project_config}: {declared} {alias} {path}: a relative source path stays \
+                "config: {project_config}: {label} {path}: a relative {noun} path stays \
              inside the project directory; the file outside it must be named with an absolute or \
              ~/ path in the project config"
             )
         }
         UntrustedReadError::EscapesCheckout => anyhow!(
-            "config: {project_config}: {declared} {alias} {path}: checkout source resolves outside \
+            "config: {project_config}: {label} {path}: checkout {noun} resolves outside \
              the project directory; refusing to read it (use an explicit absolute or ~/ path in \
-             the project config if you intend to source a host file outside the checkout)"
+             the project config if you intend to read a host file outside the checkout)"
         ),
         UntrustedReadError::RootReplaced => anyhow!(
-            "config: {project_config}: {declared} {alias} {path}: the path changed while it was \
+            "config: {project_config}: {label} {path}: the path changed while it was \
              being read: a directory in the route, or the project directory, was replaced; \
              refusing to read it — rerun the command"
         ),
         UntrustedReadError::CheckoutHardLinked(links) => anyhow!(
-            "config: {project_config}: {declared} {alias} {path}: checkout source has {links} \
+            "config: {project_config}: {label} {path}: checkout {noun} has {links} \
              hard links, so a second name could be outside the project directory; refusing to \
              read it"
         ),
         UntrustedReadError::TooLarge => anyhow!(
-            "config: {project_config}: {declared} {alias} {path}: the source is larger than \
+            "config: {project_config}: {label} {path}: the {noun} is larger than \
              {MAX_CONFIG_FILE_BYTES} byte(s); refusing to read it"
         ),
         UntrustedReadError::NotRegular => anyhow!(
-            "config: {project_config}: {declared} {alias} {path}: the source is not a regular \
+            "config: {project_config}: {label} {path}: the {noun} is not a regular \
              file; refusing to read it"
         ),
-        UntrustedReadError::Io(error) => safe_anyhow_error("reading", entry.path(), &error),
+        // ADR-0087 D6: a Dockerfile is named by its own path, so the walk refuses
+        // a final symlink and says what to write instead. A source route follows
+        // the link, so this arm is unreachable for one.
+        UntrustedReadError::FinalSymlink => anyhow!(
+            "config: {project_config}: {label} {path}: a symbolic link; agent-vm does not \
+             follow one for a Dockerfile — name the file it points to"
+        ),
+        UntrustedReadError::Io(error) => {
+            safe_anyhow_error("reading", subject.path.as_path(), &error)
+        }
     }
 }
 
@@ -3888,16 +4382,17 @@ fn untrusted_read_error(
 /// checkout and it left. A relative symlink whose *target* is outside keeps the
 /// checkout refusal, because the entry itself claimed nothing outside.
 fn relative_spelling_leaves_root(
-    entry: &crate::config_sources::SourceEntry,
+    spelled_relative: bool,
+    path: &Path,
     route: &crate::project_config::RouteAnchor,
 ) -> bool {
     let crate::project_config::RouteAnchor::Captured { root, .. } = route else {
         return false;
     };
-    if !entry.is_spelled_relative() {
+    if !spelled_relative {
         return false;
     }
-    entry.path().strip_prefix(root).is_ok_and(|suffix| {
+    path.strip_prefix(root).is_ok_and(|suffix| {
         matches!(
             suffix.components().next(),
             Some(std::path::Component::ParentDir)
@@ -3913,37 +4408,195 @@ fn relative_spelling_leaves_root(
 /// `CommitBatch::retained_keys`, so a full store never evicts a live key.
 fn declared_pin_keys(
     entries: &[crate::config_sources::SourceEntry],
+    dockerfile: Option<&crate::config_pins::PinRecordKey>,
     project_config: Option<&Path>,
-) -> Result<std::collections::BTreeSet<crate::config_pins::PinKey>> {
-    use crate::config_pins::{MAX_PINNED_KEYS, PinKey};
+) -> Result<std::collections::BTreeSet<crate::config_pins::PinRecordKey>> {
+    use crate::config_pins::{MAX_PINNED_KEYS, PinKey, PinRecordKey};
     let untrusted: Vec<&crate::config_sources::SourceEntry> =
         entries.iter().filter(|entry| !entry.is_trusted()).collect();
-    if untrusted.is_empty() {
+    if untrusted.is_empty() && dockerfile.is_none() {
         return Ok(std::collections::BTreeSet::new());
     }
     let project_config = project_config
-        .ok_or_else(|| anyhow!("internal: trust = false sources without a project config path"))?;
+        .ok_or_else(|| anyhow!("internal: pinned files without a project config path"))?;
     let quoted = crate::one_line::quoted_path(project_config);
-    if untrusted.len() > MAX_PINNED_KEYS {
+    // The Dockerfile's record counts against the same bound as every source: a
+    // full store must not become fuller because one record is the project's.
+    let declared = untrusted.len() + usize::from(dockerfile.is_some());
+    if declared > MAX_PINNED_KEYS {
         return Err(anyhow!(
-            "config: {quoted}: declares {} pinned (trust = false) sources, which exceeds the limit \
-             of {MAX_PINNED_KEYS} pinned sources per project; remove unused sources or consolidate \
-             them",
-            untrusted.len(),
+            "config: {quoted}: declares {declared} pinned files (trust = false sources and the \
+             dockerfile), which exceeds the limit of {MAX_PINNED_KEYS} pinned files per project; \
+             remove unused sources or consolidate them",
         ));
     }
-    untrusted
-        .iter()
-        .map(|entry| {
-            PinKey::for_source(entry.path()).map_err(|refusal| {
-                anyhow!(
-                    "config: {quoted}: {}: {}",
-                    entry.declared(),
-                    refusal.clause()
-                )
-            })
-        })
-        .collect()
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in untrusted {
+        let key = PinKey::for_source(entry.path()).map_err(|refusal| {
+            anyhow!(
+                "config: {quoted}: {}: {}",
+                entry.declared(),
+                refusal.clause()
+            )
+        })?;
+        keys.insert(PinRecordKey::source(key));
+    }
+    if let Some(dockerfile) = dockerfile {
+        keys.insert(dockerfile.clone());
+    }
+    Ok(keys)
+}
+
+/// The project config's `dockerfile` declaration, validated but not yet read.
+///
+/// Pure over the captured route and the declared sources: it opens no file, so
+/// `config edit`'s pre-save check runs the same spelling and collision rules the
+/// load will.
+struct DeclaredDockerfile {
+    key: crate::config_pins::PinRecordKey,
+    path: PathBuf,
+    /// Whether the declaration was relative to the captured checkout. Kept for
+    /// the walker's refusal wording; the route is read lexically either way.
+    spelled_relative: bool,
+}
+
+impl DeclaredDockerfile {
+    /// The purpose-qualified record this declaration pins.
+    ///
+    /// Measured here, once, so no later constructor has to turn a path into a
+    /// key: a path no record could name (too long, control character) is a
+    /// classified declaration refusal ([`KeyRefusal`]), not a panic.
+    fn record_key(&self) -> &crate::config_pins::PinRecordKey {
+        &self.key
+    }
+}
+
+/// Validate the project config's `dockerfile` against the route and the declared
+/// sources (ADR-0087 R4/R5), opening nothing.
+fn declared_dockerfile(
+    paths: &ConfigPaths,
+    raw: Option<&str>,
+    sources: &crate::config_sources::DeclaredSources,
+    project_config: &Path,
+) -> Result<Option<DeclaredDockerfile>> {
+    use crate::config_sources::{ResolveContext, resolve_pinned_path};
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let quoted = crate::one_line::quoted_path(project_config);
+    let Some(project) = &paths.project else {
+        return Err(sources_unresolvable(project_config));
+    };
+    let crate::project_config::RouteAnchor::Captured { home, root, .. } = &project.route else {
+        return Err(sources_unresolvable(project_config));
+    };
+    let spelled = resolve_pinned_path(
+        raw,
+        &ResolveContext {
+            project_config: &project.config,
+            home,
+            project_root: root,
+        },
+    )
+    .map_err(|clause| anyhow!("config: {quoted}: dockerfile: {clause}"))?;
+    // R5: the two consents are separate, so the two files must be. Lexical
+    // comparison only: a same-inode Dockerfile beside a differently spelled
+    // source is the walked read's business, not a consent question.
+    if let Some(entry) = sources.by_path(&spelled.path) {
+        return Err(anyhow!(
+            "config: {quoted}: dockerfile: this file is already sourced by {}; a Dockerfile and a \
+             config source need separate files",
+            entry.declared()
+        ));
+    }
+    if spelled.path == project_config {
+        return Err(anyhow!(
+            "config: {quoted}: dockerfile: this file is the project config; a Dockerfile and the \
+             config that names it must be different files"
+        ));
+    }
+    // R4's record bound: a path no pin record could name is refused here, with a
+    // fixed clause, so `record_key` never has to decide it (and never panics).
+    let key = crate::config_pins::PinKey::normalized(&spelled.path).map_err(|refusal| {
+        anyhow!(
+            "config: {quoted}: dockerfile: {}",
+            refusal.dockerfile_clause()
+        )
+    })?;
+    Ok(Some(DeclaredDockerfile {
+        key: crate::config_pins::PinRecordKey::dockerfile(key),
+        path: spelled.path,
+        spelled_relative: spelled.spelled_relative,
+    }))
+}
+
+/// Read the declared Dockerfile once through the confined untrusted walk
+/// (ADR-0087 R4/D6): no final symlink, at most 1 MiB charged to the load's shared
+/// budget, and never a second read of the path.
+fn read_project_dockerfile(
+    declared: &DeclaredDockerfile,
+    project: &config_authority::VerifiedProject,
+    store: &crate::project_config::ProjectTierPaths,
+    route: &crate::project_config::RouteAnchor,
+    boundary: Option<&crate::project_config::CheckoutBoundary>,
+    budget: &mut SourceBytes,
+    revision: crate::config_pins::ProjectRevision,
+) -> Result<crate::config_pins::ProjectDockerfile> {
+    use crate::project_config::{FinalSymlink, UntrustedRoute};
+
+    let subject = RouteSubject::dockerfile(&declared.path, declared.spelled_relative);
+    let read = crate::project_config::read_untrusted_route(
+        UntrustedRoute {
+            path: &declared.path,
+            spelled_relative: declared.spelled_relative,
+            final_symlink: FinalSymlink::Refuse,
+            retain_parent: true,
+        },
+        route,
+        boundary,
+        MAX_CONFIG_FILE_BYTES,
+        |_| {},
+    )
+    .map_err(|error| untrusted_read_error(project, &subject, route, error))?;
+    budget.charge(&declared.path, read.bytes.len())?;
+    // R5 through an alias: the opened file may be the project config under
+    // another spelling, which no lexical comparison can see.
+    if read.identity == project.file_identity() {
+        return Err(anyhow!(
+            "config: {}: dockerfile {}: this file is the project config; a Dockerfile and the \
+             config that names it must be different files",
+            crate::one_line::quoted_path(&store.config),
+            crate::one_line::quoted_path(&declared.path)
+        ));
+    }
+    std::str::from_utf8(&read.bytes).map_err(|_| {
+        anyhow!(
+            "config: {}: dockerfile {}: not valid UTF-8; agent-vm reviews a Dockerfile as text",
+            crate::one_line::quoted_path(&store.config),
+            crate::one_line::quoted_path(&declared.path)
+        )
+    })?;
+    let Some(context) = read.parent else {
+        return Err(anyhow!(
+            "internal: the Dockerfile route retained no parent descriptor"
+        ));
+    };
+    Ok(crate::config_pins::ProjectDockerfile::new(
+        crate::config_pins::dockerfile::ProjectDockerfileParts {
+            config: store.config.clone(),
+            store: store.clone(),
+            key: declared.key.clone(),
+            path: declared.path.clone(),
+            scope: read.scope,
+            bytes: read.bytes,
+            context,
+            context_identity: read.parent_identity,
+            revision,
+            declared: crate::config_pins::DeclaredPinInventory::default(),
+            retained_keys: std::collections::BTreeSet::new(),
+        },
+    ))
 }
 
 /// The project config's read: the tier report and contents every tier shares, plus
@@ -3967,6 +4620,9 @@ struct ProjectRead {
 struct ProjectDeclarations {
     sources: Option<toml::Value>,
     image: Option<String>,
+    /// The project config's `dockerfile`, taken out before `build_tier` for the
+    /// same reason as `sources`: reading it needs the declared source list.
+    dockerfile: Option<String>,
 }
 
 impl ProjectRead {
@@ -4070,6 +4726,7 @@ fn classify_project_image(
 /// other declared image is reported, with what outranked it, for `doctor`.
 fn resolve_images(
     project: Option<ProjectImage>,
+    project_dockerfile: Option<crate::config_pins::ProjectDockerfile>,
     declared: &crate::config_sources::DeclaredSources,
     reads: &[SourceRead],
     project_config: Option<&Path>,
@@ -4108,7 +4765,21 @@ fn resolve_images(
             Some(image.authorized_by(&alias))
         }
     };
-    let selected = project.as_ref().and_then(ConfiguredImage::via);
+    let project = match (project, project_dockerfile) {
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "internal: the project config selected both an image and a dockerfile"
+            ));
+        }
+        (Some(image), None) => Some(ProjectSlot::Image(image)),
+        (None, Some(dockerfile)) => Some(ProjectSlot::Dockerfile(Box::new(dockerfile))),
+        (None, None) => None,
+    };
+    // Only an image slot carries an `ALIAS:image` selection to attribute.
+    let selected = match project.as_ref() {
+        Some(ProjectSlot::Image(image)) => image.via(),
+        Some(ProjectSlot::Dockerfile(_)) | None => None,
+    };
     let project_is_set = project.is_some();
     // First-wins in `[[sources]]` order: the earlier entry keeps the fallback even
     // when a later one declares an identical image.
@@ -4720,6 +5391,7 @@ fn builtin_raw_config(text: &str) -> Result<RawConfig> {
     let (text, document) = parse_toml_table(path, text.as_bytes())?;
     refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
+    refuse_non_project_dockerfile(&document, path)?;
     if document.contains_key("sources") {
         return Err(sources_refusal(path));
     }
@@ -5864,8 +6536,9 @@ fn launch_closure(
 /// Held here rather than in `config_mounts` because this module owns the schema the
 /// names come from: the test beside `RawConfig` proves each one is still accepted at
 /// the top level, so a renamed field cannot leave a stale reservation behind.
-pub(crate) const TOP_LEVEL_FIELDS: [&str; 11] = [
+pub(crate) const TOP_LEVEL_FIELDS: [&str; 12] = [
     "default_tools",
+    "dockerfile",
     "egress_sets",
     "image",
     "mounts",
@@ -5971,6 +6644,10 @@ struct RawConfig {
     /// verified read.
     #[serde(default)]
     sources: Option<toml::Value>,
+    /// Project config only (ADR-0087): a launch build, approved by a Dockerfile
+    /// pin. Every other tier refuses the key by presence, before this decode.
+    #[serde(default)]
+    dockerfile: Option<String>,
     /// #749: the automatic grants a launch receives. The shell affordance always
     /// gets the effective list; a direct command gets it only when a file wrote
     /// the key (E5). Root-only, so the placement gate refuses a later assignment
@@ -7606,6 +8283,7 @@ mod tests {
     fn reserved_set_names_are_the_top_level_fields() {
         let fields = [
             ("default_tools", "[]"),
+            ("dockerfile", "\"Dockerfile\""),
             ("egress_sets", "{}"),
             ("image", "\"agent-vm-standard:local\""),
             ("mounts", "[]"),
@@ -7622,8 +8300,16 @@ mod tests {
             // `sources` and the three `use_*` keys are the project config's own
             // (flat sourcing, ADR-0074; project-only choices, #749 and #738);
             // every other field still loads in the user tier.
+            // `dockerfile` is the project config's own and is read at load, so
+            // the fixture must be a project that has the file it names.
             let result = if matches!(name, "sources" | "use_tools" | "use_mounts" | "use_egress") {
                 SourcesFixture::new().with_project(&format!("{name} = {value}\n"))
+            } else if name == "dockerfile" {
+                // Read at load, so the fixture must hold the file it names.
+                let fixture = SourcesFixture::new();
+                fixture.write_repo("Dockerfile", "FROM scratch\n");
+                fixture.write_project(&format!("{name} = {value}\n"));
+                fixture.load()
             } else {
                 Fixture::new().user(&format!("{name} = {value}\n")).load()
             };
@@ -15975,8 +16661,13 @@ args = 7
                         .unwrap_or_else(|| panic!("{label}: an approved pin is reported"));
                     assert!(pin.active(), "{label}");
                     assert_eq!(
-                        pin.key().as_path(),
-                        crate::config_sources::normalize_lexical_absolute(&path).unwrap(),
+                        pin.key(),
+                        &crate::config_pins::PinRecordKey::source(
+                            crate::config_pins::PinKey::for_source(
+                                &crate::config_sources::normalize_lexical_absolute(&path).unwrap()
+                            )
+                            .unwrap()
+                        ),
                         "{label}"
                     );
                 } else {
@@ -16441,7 +17132,10 @@ args = 7
             .downcast_ref::<crate::config_pins::UnapprovedSources>()
             .expect("a typed pending refusal");
         assert_eq!(unapproved.pending().len(), 1);
-        assert!(unapproved.pending()[0].allow);
+        assert!(matches!(
+            unapproved.pending()[0].subject,
+            crate::config_pins::PinSubject::Source { allow: true, .. }
+        ));
         assert!(format!("{error:#}").contains("agent-vm config approve"));
     }
 
@@ -17272,8 +17966,8 @@ args = 7
         let unapproved = f.pending_error();
         assert_eq!(unapproved.pending().len(), 2);
         assert_eq!(unapproved.entries().len(), 2);
-        assert_eq!(unapproved.pending()[0].alias.as_str(), "one");
-        assert_eq!(unapproved.pending()[1].alias.as_str(), "two");
+        assert_eq!(unapproved.pending()[0].subject.alias().as_str(), "one");
+        assert_eq!(unapproved.pending()[1].subject.alias().as_str(), "two");
         let rendered = format!("{unapproved}");
         assert!(rendered.contains("2 pinned sources are not approved"));
         let one = rendered.find("one.toml").unwrap();
@@ -17312,7 +18006,8 @@ args = 7
         // The project config does not exist; a store read would fail the load
         // with a store error if it were attempted first.
         let project = Path::new("/nonexistent/store/config.toml");
-        let error = super::declared_pin_keys(&[entry], Some(project)).expect_err("unpinnable");
+        let error =
+            super::declared_pin_keys(&[entry], None, Some(project)).expect_err("unpinnable");
         assert!(
             error.to_string().contains("cannot pin it"),
             "the key refusal, not a store error: {error}"
@@ -17478,17 +18173,23 @@ args = 7
 
         // A `~` spelling would point outside the project; this one does not even
         // need to exist, because the key is rejected first.
-        let missing =
-            crate::config_pins::PinKey::for_source(Path::new("/nonexistent/x.toml")).unwrap();
+        let missing = std::path::PathBuf::from("/nonexistent/x.toml");
+        let subject = crate::config_pins::PinSubjectDisplay::new(
+            crate::config_pins::PinAlias::Source(crate::config_sources::SourceAlias::for_test(
+                "missing",
+            )),
+            missing.clone(),
+            crate::config_pins::PinRecordKey::source(
+                crate::config_pins::PinKey::for_source(&missing).unwrap(),
+            ),
+        );
         let error = inspect_pinned_sources(
             &f.paths(),
-            &SourceSelection::Only(std::collections::BTreeSet::from([missing])),
+            &SourceSelection::Only(std::collections::BTreeSet::from([subject])),
         )
         .expect_err("unknown key");
         assert!(
-            error
-                .to_string()
-                .contains("is not a declared trust = false source"),
+            error.to_string().contains("is not a declared pinned file"),
             "{error}"
         );
         assert!(
@@ -17512,7 +18213,7 @@ args = 7
         let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::All)
             .expect("inspection stops before the tier build");
         assert_eq!(inspection.pending().len(), 1);
-        assert_eq!(inspection.pending()[0].alias.as_str(), "team");
+        assert_eq!(inspection.pending()[0].subject.alias().as_str(), "team");
         // The loader still refuses the same file: inspection skipped the check,
         // it did not weaken it.
         let error = format!(
@@ -17563,12 +18264,15 @@ args = 7
             source_table("a", &a, false, false),
             source_table("b", &b, false, false)
         ));
-        let alias =
-            |name: &str| std::collections::BTreeSet::from([SourceAlias::parse(name).unwrap()]);
+        let alias = |name: &str| {
+            std::collections::BTreeSet::from([crate::config_pins::PinAlias::Source(
+                SourceAlias::parse(name).unwrap(),
+            )])
+        };
         let inspection = inspect_pinned_sources(&f.paths(), &SourceSelection::Aliases(alias("a")))
             .expect("alias selection");
         assert_eq!(inspection.pending().len(), 1);
-        assert_eq!(inspection.pending()[0].alias.as_str(), "a");
+        assert_eq!(inspection.pending()[0].subject.alias().as_str(), "a");
         assert_eq!(
             inspection.digest_inventory().len(),
             1,
@@ -19928,6 +20632,439 @@ args = 7
         assert!(
             error.contains(&holders.team.display().to_string())
                 && error.contains("both declare the same guest path"),
+            "{error}"
+        );
+    }
+
+    // ---- ADR-0087 slice A: the project config's `dockerfile` ----
+    //
+    // The grammar, the path rules and the load. Nothing here selects the
+    // Dockerfile: slice B wires selection and the launch build, and these rows
+    // only prove what the load reads, refuses and retains.
+
+    /// A project config declaring a Dockerfile, with the file beside the
+    /// checkout root.
+    fn dockerfile_project(body: &str) -> SourcesFixture {
+        let fixture = SourcesFixture::new();
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        fixture.write_project(body);
+        fixture
+    }
+
+    #[test]
+    fn image_and_dockerfile_together_are_refused_statically() {
+        // R3: one slot, two answers. Refused by the document, so the load and
+        // `config edit`'s pre-save check cannot disagree.
+        let fixture = dockerfile_project(
+            "dockerfile = \"Dockerfile\"\nimage = \"docker.io/library/alpine:3\"\n",
+        );
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains("dockerfile and image cannot both be set")
+                && error.contains("delete one of them"),
+            "{error}"
+        );
+        let candidate = super::check_project_candidate(
+            &fixture.paths(),
+            b"dockerfile = \"Dockerfile\"\nimage = \"docker.io/library/alpine:3\"\n",
+        )
+        .expect_err("a pre-save check refuses the same pair");
+        assert!(
+            candidate.to_string().contains("cannot both be set"),
+            "{candidate}"
+        );
+        // Deleting either one is accepted by the same check: it is the pair, not
+        // the keys.
+        super::check_project_candidate(&fixture.paths(), b"dockerfile = \"Dockerfile\"\n")
+            .expect("a Dockerfile alone is publishable");
+    }
+
+    #[test]
+    fn only_the_project_config_may_declare_a_dockerfile() {
+        // R2: presence in the parsed root table, before typed decoding, so a
+        // number, a table and a valid string read the same and no value is
+        // echoed.
+        for body in ["dockerfile = 7\n", "[dockerfile]\n", "dockerfile = \"D\"\n"] {
+            // The default user config.
+            let fixture = SourcesFixture::new();
+            fixture.write_user(body);
+            let error = fixture.load().unwrap_err().to_string();
+            assert!(
+                error.contains("only the project config may declare a launch build"),
+                "user {body}: {error}"
+            );
+            // A trusted source, outside the checkout as ADR-0076 requires.
+            let fixture = SourcesFixture::new();
+            let source = fixture.base().join("trusted.toml");
+            std::fs::write(&source, body).unwrap();
+            fixture.write_project(&source_table("a", &source, true, true));
+            let error = fixture.load().unwrap_err().to_string();
+            assert!(
+                error.contains("only the project config may declare a launch build"),
+                "trusted {body}: {error}"
+            );
+            // An approved `trust = false` source.
+            let fixture = SourcesFixture::new();
+            let source = fixture.write_repo("conf/a.toml", body);
+            fixture.write_project(&source_table("a", &source, false, false));
+            let error = fixture.load().unwrap_err().to_string();
+            assert!(
+                error.contains("only the project config may declare a launch build"),
+                "untrusted {body}: {error}"
+            );
+            // The built-in catalog, as an embedded definition would carry it.
+            let error = super::tools_from_builtin_text(&format!("{body}[tools]\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("only the project config may declare a launch build"),
+                "builtin {body}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dockerfile_inside_a_table_is_a_root_only_refusal() {
+        // U3: the key belongs at the root; a later header swallows it, and the
+        // refusal names the canonical site instead of reading the value.
+        for body in [
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\ndockerfile = \"Dockerfile\"\n",
+            "mounts = []\n[network]\ndockerfile = \"Dockerfile\"\n",
+        ] {
+            let fixture = SourcesFixture::new();
+            fixture.write_repo("Dockerfile", "FROM scratch\n");
+            fixture.write_project(body);
+            let error = fixture.load().unwrap_err().to_string();
+            assert!(
+                error.contains("dockerfile at"),
+                "{body}: a misplaced root-only key: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_dockerfile_fails_the_load() {
+        // R6: no fallback image, and the sentence names the file the project
+        // config declared.
+        let fixture = SourcesFixture::new();
+        fixture.write_project("dockerfile = \"Dockerfile\"\n");
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains("not found; the project config names it as its dockerfile"),
+            "{error}"
+        );
+    }
+
+    /// ADR-0087 R20/R21 (Phase 6): the classification `setup` and bare
+    /// `image pull` decide from comes from the exact verified root document, not
+    /// from a second read — and a document that never parsed is not classified
+    /// at all, so its existing broken-config recovery is unchanged.
+    #[test]
+    fn a_failed_project_load_is_classified_by_what_its_own_root_declared() {
+        use crate::config::DeclaredSlot;
+
+        let declared = |fixture: &SourcesFixture| {
+            let failure =
+                load_for_dispatch(&fixture.paths()).expect_err("the fixture's load fails");
+            (failure.error().to_string(), failure.slot().copied())
+        };
+
+        // `dockerfile = 7`: the typed decode fails, but the root's presence is
+        // already known, so the project is classified as declaring one.
+        let wrong_type = dockerfile_project("dockerfile = 7\n");
+        let (error, slot) = declared(&wrong_type);
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(matches!(slot, Some(DeclaredSlot::Dockerfile { .. })));
+
+        // `dockerfile` + `image`: refused by the static check, still classified.
+        let conflict = dockerfile_project(
+            "dockerfile = \"Dockerfile\"\nimage = \"docker.io/library/alpine:3\"\n",
+        );
+        let (error, slot) = declared(&conflict);
+        assert!(error.contains("dockerfile and image cannot both be set"));
+        assert!(matches!(slot, Some(DeclaredSlot::Dockerfile { .. })));
+
+        // A declared Dockerfile that is missing: the read refused, the document
+        // parsed, so the project still declares one.
+        let missing = SourcesFixture::new();
+        missing.write_project("dockerfile = \"Dockerfile\"\n");
+        let (error, slot) = declared(&missing);
+        assert!(error.contains("not found"));
+        assert!(matches!(slot, Some(DeclaredSlot::Dockerfile { .. })));
+
+        // A parsed project that declares no Dockerfile: existing recovery.
+        let plain = SourcesFixture::new();
+        plain.write_project("tools = []\nimage = 7\n");
+        let (_, slot) = declared(&plain);
+        assert!(matches!(slot, Some(DeclaredSlot::NoDockerfile)));
+
+        // A document that is not TOML cannot be known to declare anything.
+        let unparseable = SourcesFixture::new();
+        unparseable.write_project("dockerfile = \"Dockerfile\"\n[[[\n");
+        let (_, slot) = declared(&unparseable);
+        assert!(slot.is_none(), "a parse failure is unclassified");
+    }
+
+    #[test]
+    fn a_dockerfile_symlink_is_refused_but_an_intermediate_one_is_read() {
+        // D6: the final component is the file the approval names, so a link
+        // there would let the approved name and the built file part ways. A
+        // link in the route is followed, exactly as for a source.
+        let fixture = SourcesFixture::new();
+        std::fs::create_dir_all(fixture.repo("real")).unwrap();
+        std::fs::write(fixture.repo("real/Dockerfile"), "FROM scratch\n").unwrap();
+        std::os::unix::fs::symlink(
+            fixture.base().join("real/Dockerfile"),
+            fixture.repo("Dockerfile"),
+        )
+        .unwrap();
+        fixture.write_project("dockerfile = \"Dockerfile\"\n");
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains("a symbolic link")
+                && error.contains("agent-vm does not follow one for a Dockerfile"),
+            "{error}"
+        );
+
+        // An intermediate symlink is a route, not the final name.
+        let fixture = SourcesFixture::new();
+        fixture.write_repo("real/Dockerfile", "FROM scratch\n");
+        std::os::unix::fs::symlink(fixture.repo("real"), fixture.repo("conf")).unwrap();
+        fixture.write_project("dockerfile = \"conf/Dockerfile\"\n");
+        fixture.load().expect("an intermediate link is followed");
+    }
+
+    #[test]
+    fn a_dockerfile_must_be_regular_utf8_text_within_the_shared_budget() {
+        // R4: the same read rules as a source, and the same budget.
+        let fixture = SourcesFixture::new();
+        std::fs::create_dir_all(fixture.repo("bin")).unwrap();
+        std::fs::write(fixture.repo("bin/Dockerfile"), [0xff_u8, 0xfe]).unwrap();
+        fixture.write_project("dockerfile = \"bin/Dockerfile\"\n");
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains("not valid UTF-8") && error.contains("reviews a Dockerfile as text"),
+            "{error}"
+        );
+
+        let fixture = SourcesFixture::new();
+        let big = "a".repeat(MAX_CONFIG_FILE_BYTES as usize + 1);
+        fixture.write_repo("Dockerfile", &big);
+        fixture.write_project("dockerfile = \"Dockerfile\"\n");
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("larger than {MAX_CONFIG_FILE_BYTES} byte(s)")),
+            "{error}"
+        );
+
+        // Charged to the same total as the sources, so a legal Dockerfile can
+        // still be the file that crosses it: five ~900 KiB trusted sources plus
+        // it exceed 4 MiB although every file is under the 1 MiB ceiling.
+        let fixture = SourcesFixture::new();
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        let mut tables = String::new();
+        for index in 0..5 {
+            let path = fixture.base().join(format!("source-{index}.toml"));
+            std::fs::write(&path, format!("# {}\n", "x".repeat(900 * 1024))).unwrap();
+            tables.push_str(&source_table(&format!("s{index}"), &path, true, false));
+        }
+        fixture.write_project(&format!("dockerfile = \"Dockerfile\"\n{tables}"));
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "the declared sources read more than {MAX_SOURCE_BYTES_TOTAL} bytes in total"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_dockerfile_cannot_be_a_source_or_the_project_config() {
+        // R5: the consents are separate, so the files must be.
+        let fixture = SourcesFixture::new();
+        let source = fixture.write_repo("conf/a.toml", &one_tool("a"));
+        fixture.write_project(&format!(
+            "dockerfile = \"conf/a.toml\"\n{}",
+            source_table("a", &source, false, false)
+        ));
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(
+            error.contains("this file is already sourced by sources[0]")
+                && error.contains("need separate files"),
+            "{error}"
+        );
+
+        // By spelling, and then through an alias by opened identity.
+        let fixture = SourcesFixture::new();
+        let config = fixture.project_config().to_path_buf();
+        fixture.write_project(&format!("dockerfile = {:?}\n", config.to_str().unwrap()));
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(error.contains("this file is the project config"), "{error}");
+
+        // Through a second name: the spelling differs, the opened file is the
+        // project config, and only the identity check can see it. The alias is a
+        // directory link outside the checkout, so the route is a legal external
+        // read; the file it reaches is the config.
+        let fixture = SourcesFixture::new();
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        fixture.write_project("dockerfile = \"Dockerfile\"\n");
+        let alias = fixture.base().join("store-alias");
+        std::os::unix::fs::symlink(fixture.project_config().parent().unwrap(), &alias).unwrap();
+        let spelled = alias.join("config.toml");
+        fixture.write_project(&format!("dockerfile = {:?}\n", spelled.to_str().unwrap()));
+        let error = fixture.load().unwrap_err().to_string();
+        assert!(error.contains("this file is the project config"), "{error}");
+    }
+
+    #[test]
+    fn a_pending_or_damaged_pin_store_never_blocks_a_dockerfile_only_load() {
+        // R7: the load hashes the Dockerfile and never reads `pins.json` for it.
+        let fixture = dockerfile_project("dockerfile = \"Dockerfile\"\n");
+        let store = fixture.project_config().parent().unwrap().to_path_buf();
+        std::fs::write(store.join(crate::config_pins::PINS_FILE), b"{\"v\":2,").unwrap();
+        fixture
+            .load()
+            .expect("a damaged store is not the Dockerfile's business");
+    }
+
+    #[test]
+    fn the_dockerfile_occupies_the_project_image_slot_and_joins_the_inventory() {
+        // D2/R8/U12: one slot, and the complete purpose-qualified inventory is
+        // built even though nothing selects the Dockerfile yet.
+        let fixture = SourcesFixture::new();
+        let source = fixture.base().join("allowed.toml");
+        std::fs::write(
+            &source,
+            format!("image = \"docker.io/library/alpine:3\"\n{}", one_tool("a")),
+        )
+        .unwrap();
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        fixture.write_project(&format!(
+            "dockerfile = \"Dockerfile\"\n{}",
+            source_table("a", &source, true, true)
+        ));
+        let report = fixture.load().expect("the project loads");
+        assert!(report.images().project().is_none());
+        let dockerfile = report
+            .images()
+            .project_dockerfile()
+            .expect("the Dockerfile occupies the project slot");
+        assert_eq!(
+            dockerfile.path(),
+            fixture.repo("Dockerfile").as_path(),
+            "the path is the normalized lexical declaration"
+        );
+        assert_eq!(
+            dockerfile.hash(),
+            crate::config_pins::ContentHash::of(b"FROM scratch\n"),
+            "the load hashes the exact bytes it read"
+        );
+        // The allowed source's own image is reported as outranked, not selected.
+        let row = report
+            .images()
+            .source_images()
+            .iter()
+            .find(|row| row.alias().as_str() == "a")
+            .expect("the source image is reported");
+        assert!(
+            matches!(row.status(), SourceImageStatus::OverriddenByProject),
+            "{:?}",
+            row.status()
+        );
+
+        // The same fixture through the inspection: the inventory names every
+        // declared pinned file, source first and Dockerfile last.
+        let inspection =
+            super::inspect_pinned_sources(&fixture.paths(), &super::SourceSelection::All)
+                .expect("inspection");
+        let declared = inspection.declared();
+        assert_eq!(
+            declared.len(),
+            1,
+            "trusted sources are not pinned: {declared:?}"
+        );
+        assert_eq!(declared[0].0, crate::config_pins::PinAlias::Dockerfile);
+
+        // With a pinned source as well, the inventory is the source first and
+        // the Dockerfile last.
+        let fixture = SourcesFixture::new();
+        let source = fixture.write_repo("conf/a.toml", &one_tool("a"));
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        fixture.write_project(&format!(
+            "dockerfile = \"Dockerfile\"\n{}",
+            source_table("a", &source, false, false)
+        ));
+        let inspection =
+            super::inspect_pinned_sources(&fixture.paths(), &super::SourceSelection::All)
+                .expect("inspection");
+        let declared = inspection.declared();
+        assert_eq!(declared.len(), 2, "{declared:?}");
+        assert_eq!(
+            declared[0].0,
+            crate::config_pins::PinAlias::Source(
+                crate::config_sources::SourceAlias::parse("a").unwrap()
+            )
+        );
+        assert_eq!(declared[1].0, crate::config_pins::PinAlias::Dockerfile);
+        assert_eq!(
+            inspection.all_declared_keys().len(),
+            2,
+            "the purpose-qualified inventory holds both records"
+        );
+    }
+
+    #[test]
+    fn inspection_reads_the_dockerfile_last_and_only_when_selected() {
+        // S4/U13: a selected-only inspection of a source must not open the
+        // Dockerfile, and `:dockerfile` must work while the source is changed.
+        let fixture = SourcesFixture::new();
+        let source = fixture.write_repo("conf/a.toml", &one_tool("a"));
+        fixture.write_repo("Dockerfile", "FROM scratch\n");
+        fixture.write_project(&format!(
+            "dockerfile = \"Dockerfile\"\n{}",
+            source_table("a", &source, false, false)
+        ));
+        let selection = |alias: crate::config_pins::PinAlias| {
+            super::SourceSelection::Aliases(std::collections::BTreeSet::from([alias]))
+        };
+        let dockerfile_only = super::inspect_pinned_sources(
+            &fixture.paths(),
+            &selection(crate::config_pins::PinAlias::Dockerfile),
+        )
+        .expect("the Dockerfile alone inspects");
+        assert_eq!(dockerfile_only.pending().len(), 1);
+        assert!(dockerfile_only.pending()[0].subject.is_dockerfile());
+        assert_eq!(dockerfile_only.entries().len(), 1);
+        assert_eq!(
+            dockerfile_only.all_declared_keys().len(),
+            2,
+            "the batch still protects every declared pin"
+        );
+
+        let source_only = super::inspect_pinned_sources(
+            &fixture.paths(),
+            &selection(crate::config_pins::PinAlias::Source(
+                crate::config_sources::SourceAlias::parse("a").unwrap(),
+            )),
+        )
+        .expect("the source alone inspects");
+        assert_eq!(source_only.pending().len(), 1);
+        assert!(!source_only.pending()[0].subject.is_dockerfile());
+
+        // A project with no Dockerfile refuses the name rather than silently
+        // inspecting nothing.
+        let fixture = SourcesFixture::new();
+        let source = fixture.write_repo("conf/a.toml", &one_tool("a"));
+        fixture.write_project(&source_table("a", &source, false, false));
+        let error = super::inspect_pinned_sources(
+            &fixture.paths(),
+            &selection(crate::config_pins::PinAlias::Dockerfile),
+        )
+        .expect_err("no declared dockerfile");
+        assert!(
+            error
+                .to_string()
+                .contains("names the project dockerfile, and this project's config declares none"),
             "{error}"
         );
     }

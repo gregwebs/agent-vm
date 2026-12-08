@@ -4466,21 +4466,43 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"pin-unapproved-allow-true-adopted"#,
             path: r#"crates/agent-vm/src/config_pins.rs"#,
-            old: r#"        let pins = self.pins.as_ref().expect("the pin state was just loaded");
+            old: r#"        let key = PinRecordKey::source(path);
+        let hash = ContentHash::of(bytes);
+        if self.pins.is_none() {
+            let project = self.project.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("internal: a trust = false source without a project config store")
+            })?;
+            self.pins = Some(LoadPins::read(project)?);
+        }
+        let pins = self.pins.as_ref().expect("the pin state was just loaded");
         #[cfg(test)]"#,
-            new: r#"        let pins = self.pins.as_mut().expect("the pin state was just loaded");
-        pins.current.sources.insert(
-            key.clone(),
-            KeyState {
-                active: hash,
-                approved: vec![Approval {
+            new: r#"        let key = PinRecordKey::source(path);
+        let hash = ContentHash::of(bytes);
+        if self.pins.is_none() {
+            let project = self.project.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("internal: a trust = false source without a project config store")
+            })?;
+            self.pins = Some(LoadPins::read(project)?);
+        }
+        {
+            let pins = self.pins.as_mut().expect("the pin state was just loaded");
+            let state = pins
+                .current
+                .records
+                .entry(key.clone())
+                .or_insert_with(|| KeyState {
+                    active: hash,
+                    approved: Vec::new(),
+                });
+            if !state.is_approved(&hash) {
+                state.approved.push(Approval {
                     hash,
                     approved_ms: 0,
                     active_ms: 0,
-                }],
-            },
-        );
-        let pins = &*pins;
+                });
+            }
+        }
+        let pins = self.pins.as_ref().expect("the pin state was just loaded");
         #[cfg(test)]"#,
             run: Run::AgentBin(r#"approved_untrusted_bytes_adopt_and_changed_bytes_do_not"#),
             markers: &[r#"test result: FAILED"#],
@@ -4495,7 +4517,7 @@ fn ledger() -> Vec<Row> {
         boundary,
         MAX_CONFIG_FILE_BYTES,
     )
-    .map_err(|error| untrusted_read_error(project, entry, route, error))?;
+    .map_err(|error| untrusted_read_error(project, &RouteSubject::source(entry), route, error))?;
     budget.charge(entry.path(), read.bytes.len())?;
     check_not_self_source(Some(project), read.identity, entry)?;
     Ok(read)"#,
@@ -4516,6 +4538,8 @@ fn ledger() -> Vec<Row> {
         scope: crate::config_sources::SourceScope::Checkout,
         bytes: read.bytes().to_vec(),
         identity: read.identity(),
+        parent: None,
+        parent_identity: read.identity(),
     })"#,
             run: Run::AgentBin(
                 r#"an_untrusted_checkout_escape_discloses_nothing_and_creates_no_store"#,
@@ -4846,8 +4870,8 @@ fn ledger() -> Vec<Row> {
             // silently commits over an eviction the answer never covered.
             name: r#"config-approve-witness-fence-skipped"#,
             path: r#"crates/agent-vm/src/pins_cmd.rs"#,
-            old: r#"    let mut activate: Vec<(PinKey, ContentHash)> = reviewed.witnesses.clone();"#,
-            new: r#"    let mut activate: Vec<(PinKey, ContentHash)> = Vec::new();"#,
+            old: r#"        witness: reviewed.witnesses.clone(),"#,
+            new: r#"        witness: Vec::new(),"#,
             run: Run::AgentBin(
                 r#"config_cmd::tests::a_filtered_candidate_evicted_before_the_commit_refuses_and_writes_nothing"#,
             ),
@@ -5659,8 +5683,19 @@ fn ledger() -> Vec<Row> {
             // Root-only placement is the reader's policy list.
             name: r#"use-set-misplaced-accepted"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"const ROOT_ONLY_KEYS: [&str; 4] = ["default_tools", "use_egress", "use_mounts", "use_tools"];"#,
-            new: r#"const ROOT_ONLY_KEYS: [&str; 3] = ["default_tools", "use_egress", "use_tools"];"#,
+            old: r#"const ROOT_ONLY_KEYS: [&str; 5] = [
+    "default_tools",
+    "dockerfile",
+    "use_egress",
+    "use_mounts",
+    "use_tools",
+];"#,
+            new: r#"const ROOT_ONLY_KEYS: [&str; 4] = [
+    "default_tools",
+    "dockerfile",
+    "use_egress",
+    "use_tools",
+];"#,
             run: Run::AgentBin(r#"config::tests::use_set_keys_are_root_only_and_reserved"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6687,8 +6722,12 @@ fn ledger() -> Vec<Row> {
             // the reason, which was never decoded.
             name: r#"edit-blames-the-content-of-an-unverifiable-read"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"        Err(_) if expected.is_some() => return Err(revision_conflict(path)),"#,
-            new: r#"        Err(_) if false => return Err(revision_conflict(path)),"#,
+            old: r#"        Err(_) if expected.is_some() => {
+            return ProjectDocumentRead::failed(revision_conflict(path));
+        }"#,
+            new: r#"        Err(_) if false => {
+            return ProjectDocumentRead::failed(revision_conflict(path));
+        }"#,
             run: Run::AgentTest(r#"config_cmd"#, r#"a_replacement_that_cannot_be_verified"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

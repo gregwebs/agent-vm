@@ -165,10 +165,15 @@ enum ResetOutcome {
     NothingToMove { checked: PathBuf },
 }
 
-pub fn run(args: Args, project: Result<ProjectDir>) -> Result<()> {
+pub fn run(
+    args: Args,
+    project: Result<ProjectDir>,
+    declared: Option<crate::config::DeclaredSlot>,
+) -> Result<()> {
     run_to(
         args,
         project,
+        declared,
         &mut std::io::stdout(),
         gather_credential_store,
     )
@@ -219,6 +224,7 @@ fn describe_credential_store(report: &Result<Availability>) -> (String, Option<a
 fn run_to(
     args: Args,
     project: Result<ProjectDir>,
+    declared: Option<crate::config::DeclaredSlot>,
     out: &mut impl std::io::Write,
     gather_store: impl FnOnce() -> Result<Availability>,
 ) -> Result<()> {
@@ -267,13 +273,20 @@ fn run_to(
                 let (section, failure, catalog) = describe_config(report);
                 (section, failure, catalog, Some(images), Some(listed))
             }
-            Err(error) => (
-                format!("==> tool configuration\nerror: {error:#}"),
-                load_failure,
-                None,
-                None,
-                None,
-            ),
+            // M8: the load's own classification, not a second unclassified read.
+            // A project whose verified document declares `dockerfile` has no
+            // fallback image, so the diagnosis says so beside the failure; every
+            // other failure keeps the existing broken-config recovery.
+            Err(error) => {
+                let mut section = format!("==> tool configuration\nerror: {error:#}\n");
+                if declared.is_some_and(|declared| declared.declares_dockerfile()) {
+                    section.push_str(
+                        "note: the project config declares dockerfile, so no other image can be \
+                         selected for this project until it loads; nothing was built or proved\n",
+                    );
+                }
+                (section, load_failure, None, None, None)
+            }
         };
         // ADR-0073: an in-repo `.agent-vm/config.toml` is never read, so its
         // presence is reported rather than silently ignored — unless the project
@@ -367,13 +380,21 @@ fn run_to(
         // section above already reports that error. Nothing here changes the exit
         // status or writes anything.
         if let Some(boot) = selection {
-            let cached = match crate::msb_install::cache_dir_for(&msb_home) {
-                Ok(cache_dir) => crate::image_pin::cached_request_labels(
-                    &boot,
-                    project.as_ref().ok(),
-                    &cache_dir,
-                ),
-                Err(_) => crate::image_requests::CachedLabels::LocationUnknown,
+            // R22: a launch build's requests are known only after that build, so
+            // the label view is decided before the cache location is consulted —
+            // an unknown location must not mask the answer the selection already
+            // gives.
+            let cached = if boot.project_dockerfile_paths().is_some() {
+                crate::image_requests::CachedLabels::LaunchBuild
+            } else {
+                match crate::msb_install::cache_dir_for(&msb_home) {
+                    Ok(cache_dir) => crate::image_pin::cached_request_labels(
+                        &boot,
+                        project.as_ref().ok(),
+                        &cache_dir,
+                    ),
+                    Err(_) => crate::image_requests::CachedLabels::LocationUnknown,
+                }
             };
             write_line(out, "")?;
             write_line(out, &crate::image_requests::doctor_section(&cached))?;
@@ -1616,6 +1637,7 @@ fn describe_boot_image(
         Some(images) => boot_image::ConfiguredTiers::ReadFromBrokenCatalog(images),
         None => boot_image::ConfiguredTiers::Unreadable,
     };
+    let env_override_present = env_override.is_some();
     let observation = boot_image::observe(env_override, tiers, project);
     let default_row = describe_default_observation(&observation.default);
     let project_default_row = describe_project_default_observation(&observation.project_default);
@@ -1651,7 +1673,31 @@ fn describe_boot_image(
         out.push_str(&active_row);
         return (out, failure.or(active_failure), None);
     };
-    out.push_str(&describe_image_tiers(images));
+    // R22: one caller-supplied observation. An env override wins the selection,
+    // so a project that declares a Dockerfile has its pin overridden; otherwise
+    // the actual selection's pin is read once. A store that cannot be read is
+    // still rendered as its own row **and** fails the diagnosis: `image show`
+    // exits 1 for the same store, so a healthy exit here would tell automation
+    // the opposite of what the next launch will do.
+    let (pin_observation, pin_failure) = match &observation.selected {
+        Ok(selected) if selected.project_dockerfile_paths().is_some() => {
+            match crate::boot_image::tier_pin_observation(images, selected) {
+                Ok(observation) => (observation, None),
+                Err(error) => (
+                    crate::boot_image::TierPinObservation::Unreadable,
+                    Some(error),
+                ),
+            }
+        }
+        _ if env_override_present && images.project_is_set() => {
+            (crate::boot_image::TierPinObservation::Overridden, None)
+        }
+        _ => (
+            crate::boot_image::TierPinObservation::NoUsableSelection,
+            None,
+        ),
+    };
+    out.push_str(&describe_image_tiers(images, &pin_observation));
     out.push_str(&format!("default: {default_row}\n"));
     out.push_str(&format!("project default: {project_default_row}\n"));
     out.push_str(&active_row);
@@ -1681,7 +1727,7 @@ fn describe_boot_image(
         Err(error) => out.push_str(&format!("selected (without --image): error: {error:#}")),
     }
     let selection = observation.selected.as_ref().ok().cloned();
-    (out, failure.or(active_failure), selection)
+    (out, failure.or(active_failure).or(pin_failure), selection)
 }
 
 /// The `active images:` row: the host platform's recorded roles and its
@@ -1773,12 +1819,17 @@ fn describe_project_default_observation(
 /// source in `[[sources]]` order. Each other declared image says what outranked
 /// it, and an `allow = false` one says how to select it instead — it changes
 /// nothing, and the row must not claim the project already asks for it.
-pub(crate) fn describe_image_tiers(images: &ConfiguredImages) -> String {
+pub(crate) fn describe_image_tiers(
+    images: &ConfiguredImages,
+    pin: &crate::boot_image::TierPinObservation,
+) -> String {
     use crate::config::SourceImageStatus;
 
     let mut out = if images.user().is_some() {
         let note = if images.project().is_some() {
             Some("overridden by the project image".to_owned())
+        } else if images.project_is_set() {
+            Some("overridden by the project dockerfile".to_owned())
         } else {
             images
                 .user_overridden_by()
@@ -1794,10 +1845,20 @@ pub(crate) fn describe_image_tiers(images: &ConfiguredImages) -> String {
     } else {
         format!("user:    {}\n", describe_configured_image(images.user()))
     };
-    out.push_str(&format!(
-        "project: {}\n",
-        describe_configured_image(images.project())
-    ));
+    match images.project_dockerfile() {
+        Some(dockerfile) => {
+            out.push_str(&format!(
+                "project: dockerfile {} [{}]\n",
+                crate::one_line::path(dockerfile.path()),
+                crate::one_line::path(dockerfile.config())
+            ));
+            out.push_str(&pin.row());
+        }
+        None => out.push_str(&format!(
+            "project: {}\n",
+            describe_configured_image(images.project())
+        )),
+    }
     for row in images.source_images() {
         let alias = row.alias();
         let status = match row.status() {
@@ -2512,7 +2573,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        run_to(ordinary(), Ok(captured), &mut out, || {
+        run_to(ordinary(), Ok(captured), None, &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -2532,7 +2593,7 @@ mod tests {
         let mut out = RecordingWriter::default();
         let flushed = out.flushed.clone();
         let submissions = out.submissions.clone();
-        run_to(ordinary(), captured(), &mut out, || {
+        run_to(ordinary(), captured(), None, &mut out, || {
             assert_eq!(flushed.get(), 1);
             let submissions = submissions.borrow();
             let prefix = std::str::from_utf8(&submissions[0]).unwrap();
@@ -2553,7 +2614,7 @@ mod tests {
     fn run_to_keeps_tail_on_unavailable() {
         let _fixture = RunFixture::new();
         let mut successful = Vec::new();
-        run_to(ordinary(), captured(), &mut successful, || {
+        run_to(ordinary(), captured(), None, &mut successful, || {
             Ok(Availability::Reachable)
         })
         .unwrap();
@@ -2564,7 +2625,7 @@ mod tests {
             crate::secret_store::KeychainFailure::Unresponsive,
         ] {
             let mut out = RecordingWriter::default();
-            let error = run_to(ordinary(), captured(), &mut out, || {
+            let error = run_to(ordinary(), captured(), None, &mut out, || {
                 Ok(Availability::Unavailable(failure))
             })
             .unwrap_err();
@@ -2590,7 +2651,7 @@ mod tests {
                 fail_flush_at: Some(flush),
                 ..Default::default()
             };
-            let error = run_to(ordinary(), captured(), &mut out, || {
+            let error = run_to(ordinary(), captured(), None, &mut out, || {
                 Ok(Availability::Unavailable(
                     crate::secret_store::KeychainFailure::AccessDenied,
                 ))
@@ -2609,7 +2670,7 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let error = run_to(ordinary(), captured(), &mut out, || {
+        let error = run_to(ordinary(), captured(), None, &mut out, || {
             panic!("gather after failed output")
         })
         .unwrap_err();
@@ -2631,9 +2692,13 @@ mod tests {
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = RecordingWriter::default();
-            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
-                panic!("reset discovered inventory")
-            })
+            run_to(
+                Args { reset_msb_db: true },
+                captured(),
+                None,
+                &mut out,
+                || panic!("reset discovered inventory"),
+            )
             .unwrap();
             assert_eq!(out.flushed.get(), 1);
             assert!(
@@ -2648,7 +2713,7 @@ mod tests {
     fn run_to_pins_ordinary_and_reset_bytes() {
         let fixture = RunFixture::new();
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), &mut out, || {
+        run_to(ordinary(), captured(), None, &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -2758,9 +2823,13 @@ not cached; doctor does not acquire images
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = Vec::new();
-            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
-                panic!("reset gather")
-            })
+            run_to(
+                Args { reset_msb_db: true },
+                captured(),
+                None,
+                &mut out,
+                || panic!("reset gather"),
+            )
             .unwrap();
             let mut text = fixture.normalize(std::str::from_utf8(&out).unwrap());
             if has_db {
@@ -2828,7 +2897,7 @@ credentials:
 
     fn run_ordinary() -> String {
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), &mut out, || {
+        run_to(ordinary(), captured(), None, &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -5688,7 +5757,10 @@ credentials:
             )),
             ..Default::default()
         });
-        let rows = describe_image_tiers(&images);
+        let rows = describe_image_tiers(
+            &images,
+            &crate::boot_image::TierPinObservation::NoUsableSelection,
+        );
         assert_eq!(
             rows,
             "user:    localhost:1/u:latest [/h/.config/agent-vm/config.toml]  (overridden by the project image)\n\
@@ -5710,7 +5782,10 @@ credentials:
             )],
             ..Default::default()
         });
-        let rows = describe_image_tiers(&images);
+        let rows = describe_image_tiers(
+            &images,
+            &crate::boot_image::TierPinObservation::NoUsableSelection,
+        );
         assert_eq!(
             rows,
             "user:    none\n\
@@ -5728,7 +5803,10 @@ credentials:
             )],
             ..Default::default()
         });
-        let rows = describe_image_tiers(&images);
+        let rows = describe_image_tiers(
+            &images,
+            &crate::boot_image::TierPinObservation::NoUsableSelection,
+        );
         assert!(!rows.contains('\u{1b}'), "{rows}");
         assert!(rows.contains("\\x1b"), "{rows}");
 
@@ -5776,7 +5854,10 @@ credentials:
             ..Default::default()
         });
         assert_eq!(
-            describe_image_tiers(&images),
+            describe_image_tiers(
+                &images,
+                &crate::boot_image::TierPinObservation::NoUsableSelection
+            ),
             "user:    localhost:1/u:latest [/h/.config/agent-vm/config.toml]\n\
              project: none\n\
              source home: localhost:1/team:latest [/w/app/home.toml]  (selected fallback; allow = true)\n\

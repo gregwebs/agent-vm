@@ -197,7 +197,9 @@ mod tests {
                 &written.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -257,7 +259,9 @@ mod tests {
                 &written.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -336,7 +340,9 @@ mod tests {
                 &published_a.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -384,7 +390,9 @@ mod tests {
                 &written_a.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -396,7 +404,9 @@ mod tests {
                 &written_b.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -515,7 +525,9 @@ mod tests {
                 &written1.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -527,7 +539,9 @@ mod tests {
                 &written2.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -578,7 +592,9 @@ mod tests {
                 &written1.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -591,7 +607,9 @@ mod tests {
                 &written2.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await
@@ -636,7 +654,9 @@ mod tests {
                 &written.path,
                 &tag_ref,
                 PublishPurpose::LaunchBuild {
-                    typed: std::path::Path::new("Dockerfile"),
+                    origin: &crate::launch_build::BuildOrigin::Typed(std::path::PathBuf::from(
+                        "Dockerfile",
+                    )),
                 },
             )
             .await

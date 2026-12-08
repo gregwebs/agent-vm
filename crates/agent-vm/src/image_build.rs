@@ -29,7 +29,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -327,6 +329,160 @@ pub(crate) async fn probe(build: &DockerBuild<'_>, metadata: &Path) -> std::io::
     Ok(ProbeRun::Built(reported))
 }
 
+/// The project route's build: the same `docker` discovery and environment
+/// (ADR-0087 Decision 3), a **held** context directory, and staged pathnames.
+///
+/// `context` is the descriptor the load admitted, never a lexical route: the
+/// child `fchdir`s to it and is given context `.`, so a rename of the route it
+/// was named by cannot change which directory Docker reads. `dockerfile` is the
+/// staging capability, not a path: each spawn renders `-f` from it, so the
+/// pathname is re-proved for the spawn that uses it (M14/R19).
+pub(crate) struct HeldBuild<'a> {
+    dockerfile: &'a crate::image_staging::StagedDockerfile,
+    context: std::os::fd::BorrowedFd<'a>,
+    options: &'a BuildOptions,
+}
+
+impl<'a> HeldBuild<'a> {
+    pub(crate) fn new(
+        dockerfile: &'a crate::image_staging::StagedDockerfile,
+        context: std::os::fd::BorrowedFd<'a>,
+        options: &'a BuildOptions,
+    ) -> Self {
+        Self {
+            dockerfile,
+            context,
+            options,
+        }
+    }
+}
+
+/// The S1 harness's child-exec barrier (spec R25).
+///
+/// The harness installs the child end of a socket pair before the spawn; the
+/// held build's `pre_exec` signals after `fchdir` and waits for one release byte
+/// immediately before `exec`. Only a debug build arms it: the arming state and
+/// the async-signal-safe helpers compile away under `--release`, so the closure
+/// performs only `fchdir` there.
+///
+/// The protocol and the errnos are compiled under **both** profiles (M12, the
+/// release-build regression): `pre_exec` cannot allocate after `fork`, so a
+/// failure crosses back as a bare errno and [`barrier_failure`] names it in the
+/// parent. Those two halves must agree in every profile a build can produce, so
+/// the errnos live outside the debug-only state rather than disappearing with it.
+pub(crate) mod child_exec_barrier {
+    use std::os::fd::RawFd;
+
+    /// The line the child writes once it is in the held directory.
+    #[cfg(debug_assertions)]
+    pub(crate) const READY: &[u8] = b"exec\n";
+    /// The controller's release byte: exec.
+    #[cfg(debug_assertions)]
+    pub(crate) const GO: u8 = b'g';
+    /// The errno a child returns when it cannot signal readiness. A bare number
+    /// because `pre_exec` may not allocate (M12); `EPIPE` says "nobody is
+    /// listening", which is what a dead controller end is.
+    pub(crate) const SIGNAL_FAILED_ERRNO: i32 = libc::EPIPE;
+    /// The errno a child returns when the controller aborts it before exec.
+    pub(crate) const ABORTED_ERRNO: i32 = libc::ECANCELED;
+
+    /// The process-global channel: one held spawn at a time, for tests only.
+    #[cfg(debug_assertions)]
+    static CHILD_END: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    /// Arm the barrier for the next held spawn; the caller owns the controller
+    /// end and must keep the descriptor open until the child is released.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn install(fd: RawFd) {
+        CHILD_END.store(fd, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn disarm() {
+        CHILD_END.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed descriptor, or `None` when nothing is armed. Statically `None`
+    /// in a release build, which has no barrier to attribute an errno to.
+    pub(crate) fn armed() -> Option<RawFd> {
+        #[cfg(debug_assertions)]
+        {
+            match CHILD_END.load(std::sync::atomic::Ordering::SeqCst) {
+                -1 => None,
+                fd => Some(fd),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+
+    /// Serializes the tests that drive the one process-global channel: the abort
+    /// test and the S1 harness share this lock, so a run of one can never cross
+    /// wires with a run of the other. A poisoned lock is recovered: the guard
+    /// that held it disarms on drop, so the poison cannot mean a live barrier.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        match ONE.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// An armed channel held for the length of one spawn: it keeps the child end
+    /// open until the spawn has happened and disarms on drop, so an error path
+    /// cannot leave a stale descriptor armed for the next test.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) struct Armed {
+        _child: std::os::unix::net::UnixStream,
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    impl Armed {
+        pub(crate) fn new(child: std::os::unix::net::UnixStream) -> Self {
+            use std::os::fd::AsRawFd as _;
+            install(child.as_raw_fd());
+            Self { _child: child }
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+}
+
+/// The project route's export: the same `type=oci,dest=-` output as
+/// [`export_archive`], with the child in the held context directory.
+pub(crate) async fn export_held(
+    build: &HeldBuild<'_>,
+    archive: std::fs::File,
+) -> std::io::Result<i32> {
+    run_status(
+        held_command(build, Output::OciArchive)?,
+        Stdio::null(),
+        Stdio::from(archive),
+    )
+    .await
+}
+
+/// The project route's probe: the build itself with no image written anywhere,
+/// with the child in the held context directory. Only a zero exit makes the
+/// probe metadata — which the caller reads through the staging capability —
+/// matter.
+pub(crate) async fn probe_held(build: &HeldBuild<'_>, metadata: &Path) -> std::io::Result<i32> {
+    run_status(
+        held_command(build, Output::Probe { metadata })?,
+        Stdio::null(),
+        Stdio::null(),
+    )
+    .await
+}
+
 /// Run `command` with the caller's `stdin`/`stdout` and stderr inherited,
 /// returning Docker's exit status. The probe and the export differ only in the
 /// descriptors and the output group, so neither can drift on how the child is
@@ -341,8 +497,40 @@ async fn run_status(
         .stdout(stdout)
         .stderr(Stdio::inherit())
         .status()
-        .await?;
+        .await
+        .map_err(barrier_failure)?;
     Ok(crate::msb_cmd::exit_code_from_status(status))
+}
+
+/// Name a child-exec barrier failure on the parent side (M12).
+///
+/// `pre_exec` runs between `fork` and `exec`, where allocating — as
+/// `io::Error::other` with a string payload does — can deadlock a
+/// multithreaded parent inside the allocator. So the child returns a bare errno
+/// and the sentence lives here, where allocation is ordinary.
+fn barrier_failure(error: std::io::Error) -> std::io::Error {
+    match barrier_reason(error.raw_os_error()) {
+        Some(reason) => std::io::Error::new(error.kind(), format!("{reason}: {error}")),
+        None => error,
+    }
+}
+
+/// The sentence for one barrier errno, or `None` when it is not the barrier's.
+///
+/// Only a spawn that had a barrier armed can carry one of these errnos: an
+/// unrelated `EPIPE` from a plain spawn is its own error, and a release build
+/// arms nothing at all, so the mapper claims nothing there.
+fn barrier_reason(errno: Option<i32>) -> Option<&'static str> {
+    child_exec_barrier::armed()?;
+    match errno {
+        Some(child_exec_barrier::SIGNAL_FAILED_ERRNO) => {
+            Some("the child-exec barrier's signal failed")
+        }
+        Some(child_exec_barrier::ABORTED_ERRNO) => {
+            Some("the child-exec barrier was aborted before exec")
+        }
+        _ => None,
+    }
 }
 
 /// Docker's verdict on the launch-build probe. A nonzero exit is the build's own
@@ -407,21 +595,126 @@ struct ProbeMetadata {
 }
 
 /// The pure half: the digest a probe's metadata bytes report.
-fn reported_digest(metadata: &[u8]) -> Result<ManifestDigest, ProbeUnreported> {
+pub(crate) fn reported_digest(metadata: &[u8]) -> Result<ManifestDigest, ProbeUnreported> {
     let parsed: ProbeMetadata =
         serde_json::from_slice(metadata).map_err(ProbeUnreported::Malformed)?;
     let digest = parsed.digest.ok_or(ProbeUnreported::NoDigest)?;
     ManifestDigest::parse(&digest).map_err(|_| ProbeUnreported::InvalidDigest)
 }
 
-/// `docker buildx build` with agent-vm's bounded option surface plus the flags
-/// that make the output one anonymous host-platform OCI image. Values cross
-/// `Command::arg`, never a shell. `output` is the one thing that varies between
-/// the launch-build probe and the export (ADR-0071 §4).
-///
-/// Deliberately no Docker `-t`: the result reference is supplied only to the
-/// importer's tags, so there is one image and no Docker-store alias.
+/// `docker buildx build` for the typed and explicit routes: agent-vm's bounded
+/// option surface plus the flags that make the output one anonymous
+/// host-platform OCI image. Values cross `Command::arg`, never a shell.
+/// `output` is the one thing that varies between the launch-build probe and the
+/// export (ADR-0071 §4).
 fn build_command(build: &DockerBuild<'_>, output: Output<'_>) -> tokio::process::Command {
+    map_command(build.dockerfile, build.context, build.options, output)
+}
+
+/// The project route's command: the same argv as [`build_command`], with context
+/// `.` plus one `pre_exec` `fchdir` to the held directory.
+///
+/// A pathname argument is deliberately not rendered from the held route here: the
+/// staging chain owns those renders (R19), and this seam only decides the working
+/// directory and the context operand.
+fn held_command(
+    build: &HeldBuild<'_>,
+    output: Output<'_>,
+) -> std::io::Result<tokio::process::Command> {
+    let context = build.context.try_clone_to_owned()?;
+    // One render per spawn: the staged entry is re-proved for the child that is
+    // about to read it, never handed over as a pathname a caller kept.
+    let dockerfile = build
+        .dockerfile
+        .render()
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+    let mut command = map_command(
+        Some(dockerfile.as_os_str()),
+        OsStr::new("."),
+        build.options,
+        output,
+    );
+    #[cfg(debug_assertions)]
+    let barrier = child_exec_barrier::armed();
+    // SAFETY: this closure runs between `fork` and `exec` and calls only
+    // async-signal-safe functions on descriptors it owns: `fchdir(2)` into the
+    // held context, and — only when the debug-build S1 harness armed it — one
+    // `write(2)` of the ready line and one blocking `read(2)` of the release
+    // byte. It allocates nothing, locks nothing and logs nothing.
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            if libc::fchdir(context.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(debug_assertions)]
+            if let Some(fd) = barrier {
+                // M12: the child may not allocate after `fork`, so a failure can
+                // only carry an errno; [`barrier_failure`] names it in the parent.
+                if !write_all(fd, child_exec_barrier::READY) {
+                    return Err(std::io::Error::from_raw_os_error(
+                        child_exec_barrier::SIGNAL_FAILED_ERRNO,
+                    ));
+                }
+                if read_one(fd) != Some(child_exec_barrier::GO) {
+                    return Err(std::io::Error::from_raw_os_error(
+                        child_exec_barrier::ABORTED_ERRNO,
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+/// Debug-build-only helpers for the barrier: raw syscalls only, because they run
+/// between `fork` and `exec`.
+#[cfg(debug_assertions)]
+fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is a live slice this call owns and `fd` is a
+        // descriptor this process holds for the child's lifetime.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written <= 0 {
+            return false;
+        }
+        bytes = &bytes[written as usize..];
+    }
+    true
+}
+
+#[cfg(debug_assertions)]
+fn read_one(fd: i32) -> Option<u8> {
+    let mut byte = 0_u8;
+    loop {
+        // SAFETY: `byte` is a live `u8`, the length is 1, and `fd` is as above.
+        let read = unsafe { libc::read(fd, std::ptr::from_mut(&mut byte).cast(), 1) };
+        if read == 1 {
+            return Some(byte);
+        }
+        if read == 0 {
+            return None;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
+/// One `docker buildx build` argv for every route. `dockerfile` and `context` are
+/// the only values the routes answer differently.
+fn map_command(
+    dockerfile: Option<&OsStr>,
+    context: &OsStr,
+    options: &BuildOptions,
+    output: Output<'_>,
+) -> tokio::process::Command {
+    let build = DockerBuild {
+        dockerfile,
+        context,
+        options,
+    };
+    let build = &build;
     let mut command = tokio::process::Command::new("docker");
     command.args(["buildx", "build"]);
     if let Some(builder) = &build.options.builder {
@@ -474,6 +767,156 @@ fn build_command(build: &DockerBuild<'_>, output: Output<'_>) -> tokio::process:
     }
     command.arg(build.context);
     command
+}
+
+// Only a debug build can run this evidence: the barrier it synchronizes on is
+// compiled away under `--release`, so the harness has nothing to wait for there.
+#[cfg(all(test, debug_assertions))]
+mod s1_held_context;
+
+/// M12: the held spawn's child-exec barrier may not allocate after `fork`, so a
+/// failure crosses back as a bare errno and the parent names it. This drives the
+/// *production* seam — `probe_held`, the real `pre_exec` and `run_status` — with
+/// a stand-in `docker` that must never be executed when the barrier aborts.
+#[cfg(all(test, debug_assertions))]
+mod child_exec_barrier_abort {
+    use super::*;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Abort the child after its readiness line: the spawn must fail with the
+    /// parent-side sentence, and the stand-in `docker` must never run.
+    #[test]
+    fn an_aborted_held_spawn_is_named_by_the_parent() {
+        let _serialized = child_exec_barrier::test_lock();
+        let mut env = crate::test_env::guard();
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let ran = root.path().join("docker-ran");
+        write_script(
+            &bin,
+            "docker",
+            &format!(
+                "#!/bin/sh
+touch {}
+exit 0
+",
+                ran.to_str().expect("a UTF-8 fixture path")
+            ),
+        );
+        env.set_var(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                bin.to_str().expect("a UTF-8 fixture path")
+            ),
+        );
+
+        // The production staging path, so `-f` is the capability a launch passes:
+        // the runtime state is materialized and the leaf staged as a launch does.
+        let context_dir = root.path().join("context");
+        std::fs::create_dir(&context_dir).unwrap();
+        let context = std::fs::File::open(&context_dir).unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        env.set_var("AGENT_VM_STATE_DIR", &state);
+        env.remove_var("AGENT_VM_SHARE_MSB_CACHE");
+        let held = crate::config_pins::HeldContext::new(
+            std::fs::File::open(&context_dir).unwrap().into(),
+            context_dir.clone(),
+        );
+        let admitted = crate::image_staging::AdmittedStagingRoot::for_project(&held, None).unwrap();
+        let runtime = admitted.materialize_runtime_state().unwrap();
+        let staging = runtime.stage().unwrap();
+        let staged = staging.write_dockerfile(b"FROM scratch\n").unwrap();
+        let metadata = staging.metadata_arg().unwrap();
+        let options = BuildOptions::default();
+        let build = HeldBuild::new(&staged, context.as_fd(), &options);
+
+        let (controller, child) = UnixStream::pair().unwrap();
+        // Bounded waits: a controller that is never read from fails its own
+        // deadline instead of parking the suite.
+        controller
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("read timeout");
+        controller
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .expect("write timeout");
+        let _armed = child_exec_barrier::Armed::new(child);
+
+        let abort = std::thread::spawn(move || {
+            use std::io::{BufRead as _, Write as _};
+            let mut reader = std::io::BufReader::new(&controller);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("the readiness line");
+            assert_eq!(line.as_bytes(), child_exec_barrier::READY);
+            (&controller).write_all(b"x").expect("abort the child");
+            (&controller).flush().unwrap();
+        });
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(probe_held(&build, &metadata))
+            .expect_err("an aborted barrier fails the spawn");
+        abort.join().expect("the controller ran");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("the child-exec barrier was aborted before exec"),
+            "{shown}"
+        );
+        assert!(!ran.exists(), "an aborted spawn never exec'd docker");
+    }
+
+    /// The two errnos the child can return map to their own sentences **while a
+    /// barrier is armed**; with none armed they are ordinary spawn errors, and so
+    /// is every other errno. This is the parent half of the agreement the
+    /// release build checks by compiling: a release profile arms nothing, so it
+    /// must attribute nothing.
+    #[test]
+    fn barrier_errnos_are_named_only_while_a_barrier_is_armed() {
+        let _serialized = child_exec_barrier::test_lock();
+        let shown =
+            |errno: i32| barrier_failure(std::io::Error::from_raw_os_error(errno)).to_string();
+        let plain = |errno: i32| std::io::Error::from_raw_os_error(errno).to_string();
+        // No barrier: the barrier's own errnos are what they are on the wire.
+        assert_eq!(
+            shown(child_exec_barrier::ABORTED_ERRNO),
+            plain(child_exec_barrier::ABORTED_ERRNO)
+        );
+        assert_eq!(
+            shown(child_exec_barrier::SIGNAL_FAILED_ERRNO),
+            plain(child_exec_barrier::SIGNAL_FAILED_ERRNO)
+        );
+
+        let (_controller, child) = UnixStream::pair().unwrap();
+        let _armed = child_exec_barrier::Armed::new(child);
+        assert!(
+            shown(child_exec_barrier::ABORTED_ERRNO)
+                .contains("the child-exec barrier was aborted before exec"),
+            "{}",
+            shown(child_exec_barrier::ABORTED_ERRNO)
+        );
+        assert!(
+            shown(child_exec_barrier::SIGNAL_FAILED_ERRNO)
+                .contains("the child-exec barrier's signal failed"),
+            "{}",
+            shown(child_exec_barrier::SIGNAL_FAILED_ERRNO)
+        );
+        // Armed, but not the barrier's errno: passed through unchanged.
+        assert_eq!(shown(libc::ENOENT), plain(libc::ENOENT));
+    }
 }
 
 /// The Linux platform Docker should export for: the host architecture, even on
