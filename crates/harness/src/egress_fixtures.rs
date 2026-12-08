@@ -1186,6 +1186,11 @@ struct RunArgs {
     /// The numeric subset the readiness sweep runs.
     #[arg(long)]
     smoke: bool,
+    /// The work root. For a run: absolute and not yet existing. A run refuses
+    /// a relative path, an existing one, and one whose `state/` leaves no room
+    /// for the runtime's control socket; its default is a fresh short root under
+    /// `/tmp` on Darwin. `--print-plan` differs: it takes a relative root or an
+    /// existing one, and defaults to `/var/tmp/av302.PLAN`.
     #[arg(long)]
     work: Option<PathBuf>,
     /// The candidate binary; `AGENT_VM_BIN` when the flag is absent.
@@ -1397,6 +1402,7 @@ fn run_plan(args: RunArgs) -> Result<Outcome, String> {
             .or_else(|| environment("AGENT_VM_EGRESS_REBIND_NAME")),
         lan2: args.lan2.or_else(|| environment("AGENT_VM_EGRESS_LAN2")),
         smoke: args.smoke,
+        work: args.work,
     };
     Ok(Outcome::Exit(egress_run::orchestrate(&request)?))
 }

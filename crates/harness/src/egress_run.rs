@@ -49,13 +49,14 @@ use crate::{
     },
     egress_fixtures::{
         self as fixtures, GateResult, HNC_STEP_C_REASON, HOSTNAME_PROXY_REFUSAL, OUTCOME_D,
-        base_environment, monotonic_nanos, process_identity, signal_identity, wait_for_receipt,
+        base_environment, process_identity, signal_identity, wait_for_receipt,
     },
     egress_launch::{OwnedLaunch, list_catalog, socket_paths},
     egress_witness::{
         check_live_allowance, check_refusal_feed, prepare_live_allowance, receipt_lines,
         refusal_feed_query, snapshot_validation,
     },
+    socket_budget,
 };
 
 /// The release manifest the archive is checked against, committed with the
@@ -77,6 +78,8 @@ pub struct RunRequest {
     pub rebind: Option<String>,
     pub lan2: Option<String>,
     pub smoke: bool,
+    /// `--work`: the operator's own root, absent for a fresh short one.
+    pub work: Option<PathBuf>,
 }
 
 /// One case's verdict: the plan row, the attempts it produced and why it failed.
@@ -184,7 +187,10 @@ impl RunState {
 /// anything at all: a run that leaves a sandbox behind is not a pass.
 pub fn orchestrate(request: &RunRequest) -> Result<i32, String> {
     let lan = check_request(request)?;
-    let work = scratch_directory()?;
+    let work = match &request.work {
+        Some(work) => requested_work_root(work)?,
+        None => scratch_directory()?,
+    };
     println!(
         "{} evidence: {}",
         if request.smoke { "SMOKE" } else { "NATIVE" },
@@ -299,40 +305,126 @@ fn is_private(lan: &str) -> bool {
         || (octets[0] == 100 && (64..128).contains(&octets[1]))
 }
 
-/// A fresh work directory beside the guest's tmpfs, never *under* one: the
-/// project is mounted into the guest, and `/tmp`, `/run`, `/dev/shm` and
-/// `/var/run` are the guest's own scratch space.
-fn scratch_directory() -> Result<PathBuf, String> {
-    let parent = if cfg!(target_os = "macos") {
+/// The short parent a fresh work root is made in.
+///
+/// Darwin's `TMPDIR` is a `/var/folders/…` path long enough to leave no room for
+/// the control socket below it; `/tmp` and `/var/tmp` are not.
+fn work_root_parent() -> &'static Path {
+    Path::new(if cfg!(target_os = "macos") {
         "/tmp"
     } else {
         "/var/tmp"
-    };
+    })
+}
+
+/// A fresh work directory beside the guest's tmpfs, never *under* one: the
+/// project is mounted into the guest, and `/tmp`, `/run`, `/dev/shm` and
+/// `/var/run` are the guest's own scratch space.
+///
+/// The name is short and the path is **not** canonicalized, both on purpose. The
+/// runtime's control socket is
+/// `<work>/state/msb-home/run/sandboxes/<24 hex>/control.sock`, 67 bytes of
+/// suffix, and macOS stops `sun_path` at 103. Darwin's `/tmp` canonicalizes to
+/// `/private/tmp` (+8) and a nanosecond stamp costs 20, so the canonicalized
+/// `av302.<pid>.<nanos>` was 113 bytes: every launch was refused before the
+/// guest (#857). Uniqueness is the pid plus the create_dir loop, which is all a
+/// fresh root needs; a stamp only made the name longer.
+fn scratch_directory() -> Result<PathBuf, String> {
     let mut attempt = 0;
-    let work = loop {
-        let candidate = Path::new(parent).join(format!(
-            "av302.{}.{}.{attempt}",
-            std::process::id(),
-            monotonic_nanos()
-        ));
-        match fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
-                attempt += 1;
-            }
-            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+    loop {
+        let candidate = work_root_parent().join(format!("av302-{}-{attempt}", std::process::id()));
+        let freshness = fresh_work_root(&candidate)
+            .map_err(|error| format!("{}: {error}", candidate.display()))?;
+        match freshness {
+            Freshness::Created => return Ok(candidate),
+            Freshness::Taken(_) if attempt < 8 => attempt += 1,
+            Freshness::Taken(error) => return Err(format!("{}: {error}", candidate.display())),
         }
-    };
-    let work = work
+    }
+}
+
+/// `--work`: the operator's own root, created fresh.
+///
+/// An existing directory is refused rather than reused: the private catalog,
+/// the receipts and the summary under it are this run's evidence, and a second
+/// run appending to them would report a boot it never made. Every refusal names
+/// the flag and the path.
+fn requested_work_root(work: &Path) -> Result<PathBuf, String> {
+    let refusal = |reason: String| format!("--work {}: {reason}", work.display());
+    // A relative root is refused here rather than by the candidate: the run
+    // exports it as `AGENT_VM_STATE_DIR`, which the launcher refuses unless it is
+    // absolute, and that error names a variable the operator never set.
+    if !work.is_absolute() {
+        return Err(refusal("must be an absolute path".to_owned()));
+    }
+    match fresh_work_root(work).map_err(refusal)? {
+        Freshness::Created => Ok(work.to_path_buf()),
+        Freshness::Taken(_) => Err(refusal(
+            "already exists; a run writes its evidence into a fresh root".to_owned(),
+        )),
+    }
+}
+
+/// What making a fresh root found at the path.
+enum Freshness {
+    /// Nothing was there; the root is this run's.
+    Created,
+    /// The path is taken. The caller keeps the error because only it knows
+    /// whether that is the next attempt or the operator's typo.
+    Taken(std::io::Error),
+}
+
+/// Make a fresh work root: the one implementation both entry points use.
+///
+/// The budget is checked first because it needs no directory: a root the
+/// runtime's control socket cannot fit (#857) is refused with nothing created.
+/// The root is then created — that is what makes it fresh — and the guest-tmpfs
+/// rule checked on its canonical path. A root that rule refuses is removed
+/// again, and a removal that fails is reported rather than dropped: a directory
+/// left on the operator's filesystem is worth a sentence.
+///
+/// The error from making the directory is returned bare: each caller prefixes
+/// the path it knows, so a `--work` failure names the path once.
+fn fresh_work_root(work: &Path) -> Result<Freshness, String> {
+    socket_budget::state_dir_fits(&work.join("state"))?;
+    match fs::create_dir(work) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(Freshness::Taken(error));
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Err(error) = check_work_root_tmpfs(work) {
+        return Err(match fs::remove_dir(work) {
+            Ok(()) => error,
+            Err(removal) => format!(
+                "{error}; removing the directory also failed: {}: {removal}",
+                work.display()
+            ),
+        });
+    }
+    Ok(Freshness::Created)
+}
+
+/// The guest remaps a project under its own tmpfs to `/workspace`, which would
+/// move every mounted path the rows assert on. The runtime compares the
+/// canonical host path — that is why Darwin's `/tmp` is not a refusal — so this
+/// is the one rule that still needs it.
+fn check_work_root_tmpfs(work: &Path) -> Result<(), String> {
+    let canonical = work
         .canonicalize()
         .map_err(|error| format!("{}: {error}", work.display()))?;
     for forbidden in ["/tmp", "/run", "/dev/shm", "/var/run"] {
         let forbidden = Path::new(forbidden);
-        if work == forbidden || work.ancestors().any(|parent| parent == forbidden) {
-            return Err("canonical project would be under guest tmpfs".to_owned());
+        if canonical.ancestors().any(|parent| parent == forbidden) {
+            return Err(format!(
+                "work root is under the guest tmpfs {}: {}",
+                forbidden.display(),
+                work.display()
+            ));
         }
     }
-    Ok(work)
+    Ok(())
 }
 
 // --- The sweep ---------------------------------------------------------------
@@ -2052,6 +2144,7 @@ fn independent_project_config_path(home: &Path, project: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::egress_cases::{CASES, IMAGE, SUPERVISOR};
+    use crate::egress_fixtures::monotonic_nanos;
 
     fn scratch(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("harness-run-{label}-{}", monotonic_nanos()));
@@ -2517,6 +2610,7 @@ CASE LC1 END
             rebind: None,
             lan2: None,
             smoke: false,
+            work: None,
         };
         let pass = CaseResult {
             case: case("LC1", "ipv4"),
@@ -2556,5 +2650,134 @@ CASE LC1 END
         // The plan row's own image and supervisor are the ones this run used.
         assert_eq!(IMAGE, "av302:egress");
         let _ = fs::remove_dir_all(&work);
+    }
+
+    /// The boot blocker #857: the default root has to leave room for the
+    /// runtime's control socket, and it has to reach that length by staying
+    /// uncanonicalized, because Darwin's `/private/tmp` costs eight more bytes
+    /// than the `/tmp` it was made under. Both spellings are pinned: the
+    /// canonical one is the margin the guest-tmpfs exemption argues from.
+    #[test]
+    fn the_default_work_root_fits_the_control_socket_budget() {
+        let work = scratch_directory().expect("a work root");
+        let parent = work.parent().expect("a parent").to_owned();
+        let name = work
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        let fits = socket_budget::state_dir_fits(&work.join("state"));
+        let canonical = work.canonicalize().expect("a canonical root");
+        let canonical_fits = socket_budget::state_dir_fits(&canonical.join("state"));
+        let cleaned = fs::remove_dir_all(&work);
+        fits.expect("the control socket budget");
+        canonical_fits.expect("the control socket budget for the canonical spelling");
+        assert_eq!(
+            parent,
+            work_root_parent(),
+            "the root is used as passed, never canonicalized"
+        );
+        assert!(
+            name.starts_with(&format!("av302-{}-", std::process::id())),
+            "{name}"
+        );
+        cleaned.expect("the root is removed");
+    }
+
+    /// A second run in the same process (the attempt loop) and a root the
+    /// operator names both have to be fresh, because everything under the root
+    /// is that run's evidence.
+    #[test]
+    fn a_requested_work_root_is_created_and_an_existing_one_refused() {
+        let base = work_root_parent().join(format!("harness-work-{}", std::process::id()));
+        let requested = base.join("root");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("a parent");
+        assert_eq!(
+            requested_work_root(&requested).expect("a fresh root"),
+            requested
+        );
+        let error = requested_work_root(&requested).expect_err("the root is now taken");
+        assert!(error.starts_with("--work "), "{error}");
+        assert!(error.contains("already exists"), "{error}");
+        assert!(requested.is_dir(), "the refused root is left as it was");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A root too long for the control socket is refused by name before it is
+    /// created: finding out from a boot that cannot bind helps nobody.
+    #[test]
+    fn a_requested_work_root_over_the_socket_budget_is_refused_by_name() {
+        let work = work_root_parent().join("s".repeat(socket_budget::SUN_PATH_USABLE));
+        let error = requested_work_root(&work).expect_err("over the budget");
+        assert!(error.contains("control socket budget"), "{error}");
+        assert!(!work.exists(), "nothing is created for a refused root");
+    }
+
+    /// The guest remaps a project under its own tmpfs, so the one root shape the
+    /// rules exist to catch is still caught. Darwin's `/tmp` is exempt because
+    /// the runtime compares the canonical path, and `/private/tmp` is not `/tmp`.
+    ///
+    /// On Darwin no prefix can fire — `/dev/shm` and `/run` do not exist there —
+    /// so the Linux leg is what exercises the refusal. This leg pins the
+    /// canonical `/private/tmp` exemption instead, and would fail if the check
+    /// compared the path as given or dropped the canonicalization.
+    #[test]
+    fn a_root_canonicalizing_under_the_guest_tmpfs_is_refused() {
+        // `/tmp` on both platforms: on Darwin it canonicalizes to `/private/tmp`,
+        // which the guest keeps; on Linux it stays `/tmp`, which it does not.
+        let work = Path::new("/tmp").join(format!("av857-{}", std::process::id()));
+        fs::create_dir_all(&work).expect("a root");
+        let canonical = work.canonicalize().expect("a canonical root");
+        let verdict = check_work_root_tmpfs(&work);
+        let _ = fs::remove_dir_all(&work);
+        if canonical
+            .ancestors()
+            .any(|parent| parent == Path::new("/tmp"))
+        {
+            let error = verdict.expect_err("under the guest tmpfs");
+            assert!(error.contains("guest tmpfs"), "{error}");
+        } else {
+            verdict.expect("Darwin's /tmp is /private/tmp, which the guest keeps");
+        }
+    }
+
+    /// The candidate refuses a relative state dir one layer down, naming
+    /// `AGENT_VM_STATE_DIR` — a variable the operator never set. A relative
+    /// `--work` is the operator's typo, so it is refused by name here, before
+    /// anything exists.
+    ///
+    /// The root is relative to the crate directory because a relative path
+    /// cannot be temp-rooted: the point is that the refusal happens where the
+    /// path would resolve. A stale leftover from an earlier run would fail the
+    /// "starts from nothing" assertion.
+    #[test]
+    fn a_relative_requested_work_root_is_refused_and_creates_nothing() {
+        let relative = PathBuf::from(format!("harness-relative-{}", std::process::id()));
+        assert!(!relative.exists(), "the test starts from nothing");
+        let error = requested_work_root(&relative).expect_err("a relative root");
+        assert!(error.starts_with("--work "), "{error}");
+        assert!(error.contains("absolute"), "{error}");
+        assert!(!relative.exists(), "nothing is created for a refused root");
+    }
+
+    /// A root whose parent is missing cannot be created, and the refusal is the
+    /// create error under the flag's own prefix — the path appears once, as the
+    /// operator typed it.
+    #[test]
+    fn a_requested_work_root_without_its_parent_names_the_path_once() {
+        // Short enough for the socket budget, so the missing parent is what
+        // refuses the root.
+        let base = work_root_parent().join(format!("av{}-n1", std::process::id()));
+        let work = base.join("nope").join("deeper");
+        let _ = fs::remove_dir_all(&base);
+        let error = requested_work_root(&work).expect_err("the parent is missing");
+        let named = format!("--work {}: ", work.display());
+        assert!(error.starts_with(&named), "{error}");
+        assert!(
+            !error[named.len()..].contains(&*work.display().to_string()),
+            "{error}"
+        );
+        assert!(!base.exists(), "nothing is created for a refused root");
     }
 }

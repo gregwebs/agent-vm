@@ -633,6 +633,7 @@ supply authenticated, verified native v0.1.3 release assets:
 ./script/build/macos.sh --dev
 AGENT_VM_BIN="$PWD/target/macos-dev/bin/agent-vm" \
 AGENT_VM_E2E_RELEASE_ASSETS_DIR=/absolute/verified/assets-arm64 \
+AGENT_VM_EGRESS_LAN=<host RFC1918/CGN address> \
   bash script/test/egress-default-deny.sh --smoke
 # Repeat without --smoke for the full matrix.
 ```
@@ -670,9 +671,16 @@ inventory remains pending #340; see
 [endpoint evidence](docs/default-tool-network-requests.md).
 
 Cleanup is bounded and identity-checked; inspect reported survivors before
-removing only owned scratch. Smoke is not full evidence. This harness does not
-certify Linux: native Linux testing, runtime capability admission and combined
-platform evidence remain outstanding under [#302](https://github.com/gregwebs/agent-vm/issues/302).
+removing only owned scratch. The run prints its work root and retains it: a
+fresh `av302-<pid>-<attempt>` directly under `/tmp` on macOS, so the runtime's
+per-sandbox control socket stays inside `sun_path` (#857). `--work <path>` names
+the root instead: it must be absolute, must not already exist, and is refused
+before anything is created if it is too long for that socket. The run does not
+remove it. `--print-plan` differs: it defaults to `/var/tmp/av302.PLAN` and
+accepts an existing `--work`, because a plan writes nothing. Smoke is not full
+evidence. This harness does not certify Linux: native Linux testing, runtime
+capability admission and combined platform evidence remain outstanding under
+[#302](https://github.com/gregwebs/agent-vm/issues/302).
 
 #### Config-dir guard live check
 

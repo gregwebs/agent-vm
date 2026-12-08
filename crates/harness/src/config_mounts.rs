@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     egress_cases as cases, egress_fixtures as fixtures, egress_launch as launch, egress_run,
+    socket_budget,
 };
 
 /// The one launch option every row carries, so the whole suite proves
@@ -68,9 +69,6 @@ pub const GM_ROWS: [&str; 7] = [
     "GM-N4",
     "GM-N4-host",
 ];
-/// `sockaddr_un.sun_path` is a 104-byte buffer on macOS (103 usable) and 108 on
-/// Linux. The state-dir budget is checked before a launch, not after one fails.
-const SUN_PATH_USABLE: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 // --- The config documents ---------------------------------------------------
 
@@ -666,25 +664,6 @@ fn pi_fork_identity(work: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(identity)
 }
 
-/// The state-dir budget, checked before a launch rather than after one fails: the
-/// runtime derives `<state>/msb-home/run/sandboxes/<24 hex>/control.sock`, and
-/// `sockaddr_un.sun_path` is what it has to fit.
-fn state_dir_fits(state: &Path) -> Result<(), String> {
-    let socket = format!(
-        "{}/msb-home/run/sandboxes/{}/control.sock",
-        state.display(),
-        "0".repeat(24)
-    );
-    let length = socket.len();
-    if length > SUN_PATH_USABLE {
-        return Err(format!(
-            "state directory does not fit the control socket budget ({length} > {SUN_PATH_USABLE}): {}",
-            state.display()
-        ));
-    }
-    Ok(())
-}
-
 // --- The Git-metadata fixture (#535, ADR-0062) ------------------------------
 
 /// Run `git` for the GM fixture with an environment built from scratch.
@@ -1202,7 +1181,7 @@ impl Driver {
             fs::Permissions::from_mode(0o700),
         )
         .map_err(|error| format!("{}: {error}", self.home.display()))?;
-        state_dir_fits(&self.work.join("state"))
+        socket_budget::state_dir_fits(&self.work.join("state"))
     }
 
     /// One launch, its receipts and its log.

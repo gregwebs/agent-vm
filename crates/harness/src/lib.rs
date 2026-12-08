@@ -61,6 +61,8 @@ mod persisted_network_controls;
 mod pty;
 mod released_image_launch;
 mod scratch;
+// A state root's `sockaddr_un.sun_path` budget (#857).
+mod socket_budget;
 
 /// The `harness` commands. A port adds one variant, replacing a Python driver or
 /// a boot-free Python suite.

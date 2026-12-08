@@ -1318,6 +1318,29 @@ fn the_binary_refuses_a_run_without_a_candidate() {
     );
 }
 
+/// `--work` is not advice: a root the runtime's control socket cannot fit is
+/// refused by name, before the directory exists, rather than at the first boot
+/// (#857).
+#[test]
+fn the_binary_refuses_a_work_root_over_the_socket_budget() {
+    let work = format!("/tmp/{}", "s".repeat(120));
+    let refused = egress([
+        "run".to_owned(),
+        "--binary".to_owned(),
+        "/absolute/bundle/bin/agent-vm".to_owned(),
+        "--assets".to_owned(),
+        "/tmp/assets".to_owned(),
+        "--lan".to_owned(),
+        "192.168.1.2".to_owned(),
+        "--work".to_owned(),
+        work.clone(),
+    ]);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("control socket budget"), "{stderr}");
+    assert!(!std::path::Path::new(&work).exists(), "nothing is created");
+}
+
 /// The ingress driver: I1 waits for the guest's readiness line, I2 joins the
 /// published body against the case id.
 ///
