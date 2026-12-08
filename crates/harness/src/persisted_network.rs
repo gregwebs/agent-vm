@@ -46,6 +46,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     egress_cases as cases, egress_fixtures as fixtures, egress_launch as launch, egress_run,
+    socket_budget,
 };
 
 /// The port the guest probe dials on the host.
@@ -61,8 +62,6 @@ const ROOTS: [&str; 4] = ["home", "config", "state", "proj"];
 /// Bounded join and absence probe for the receipt server.
 const FIXTURE_TEARDOWN: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(5);
-/// `sockaddr_un.sun_path` is 104 bytes on macOS (103 usable) and 108 on Linux.
-const SUN_PATH_USABLE: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 #[derive(Debug, Args)]
 pub struct PersistedNetworkArgs {
@@ -240,27 +239,6 @@ fn digest(path: &Path) -> Result<String, String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
-}
-
-/// The `sockaddr_un` budget for a state dir, the check `pn_fresh_state` made.
-///
-/// A row whose state dir cannot produce the runtime's control socket would fail
-/// later with a truncated path, so it is refused here by name.
-pub fn state_dir_fits(state: &Path) -> Result<(), String> {
-    let hex = "0".repeat(24);
-    let socket = format!(
-        "{}/msb-home/run/sandboxes/{hex}/control.sock",
-        state.display()
-    );
-    // Bytes, not characters: a multibyte state path is measured in bytes.
-    let length = socket.len();
-    if length > SUN_PATH_USABLE {
-        return Err(format!(
-            "state directory does not fit the control socket budget ({length} > {SUN_PATH_USABLE}): {}",
-            state.display()
-        ));
-    }
-    Ok(())
 }
 
 fn snapshot_json(snapshot: &BTreeMap<String, (u32, u64, String)>) -> serde_json::Value {
@@ -600,7 +578,7 @@ impl Driver {
         fs::create_dir_all(&config).map_err(|error| format!("{}: {error}", config.display()))?;
         fs::set_permissions(&config, Permissions::from_mode(0o700))
             .map_err(|error| format!("{}: {error}", config.display()))?;
-        state_dir_fits(&work.join("state"))?;
+        socket_budget::state_dir_fits(&work.join("state"))?;
         let project = work.join("proj");
         for (source, name) in [
             (self.fixtures.join("egress-probe.sh"), "egress-probe.sh"),
@@ -910,14 +888,5 @@ mod tests {
         );
         assert!(require_shared_stderr_oracle(&work, "PN2", "x", None).is_ok());
         fs::remove_dir_all(&work).expect("scratch removed");
-    }
-
-    /// A state dir that would truncate the control socket is refused by name.
-    #[test]
-    fn an_over_long_state_dir_is_refused() {
-        let long = PathBuf::from(format!("/tmp/{}", "s".repeat(SUN_PATH_USABLE)));
-        let error = state_dir_fits(&long).expect_err("over the budget");
-        assert!(error.contains("control socket budget"), "{error}");
-        assert!(state_dir_fits(Path::new("/tmp/pn-state")).is_ok());
     }
 }
