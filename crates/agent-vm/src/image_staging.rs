@@ -258,7 +258,7 @@ struct Exclusions {
     #[cfg(target_os = "macos")]
     spellings: Vec<PathBuf>,
     #[cfg(target_os = "linux")]
-    positions: Vec<(u32, u32, PathBuf)>,
+    positions: linux_mounts::ExclusionPositions,
     #[cfg(target_os = "linux")]
     mounts: linux_mounts::MountTable,
 }
@@ -915,6 +915,14 @@ mod linux_mounts {
     use super::*;
     use std::os::fd::AsRawFd as _;
 
+    /// One filesystem position: `(device major, device minor,
+    /// filesystem-relative root)`. Two paths with the same position are the same
+    /// directory however they are spelled.
+    pub(super) type Position = (u32, u32, PathBuf);
+
+    /// The positions that staging must refuse to enter.
+    pub(super) type ExclusionPositions = Vec<Position>;
+
     /// One `/proc/self/mountinfo` line, reduced to what exclusion reads.
     #[derive(Clone)]
     struct MountEntry {
@@ -975,7 +983,7 @@ mod linux_mounts {
             &self,
             fd: &std::os::fd::OwnedFd,
             emitted: &Path,
-        ) -> Result<(u32, u32, PathBuf)> {
+        ) -> Result<Position> {
             let id = mount_id(fd)?;
             let entry = self.entries.iter().find(|entry| entry.id == id).ok_or_else(|| {
                 anyhow!(
@@ -1001,7 +1009,7 @@ mod linux_mounts {
     }
 
     /// The same position for a path that is not open (an excluded root).
-    pub(super) fn position_of_path(table: &MountTable, path: &Path) -> Result<(u32, u32, PathBuf)> {
+    pub(super) fn position_of_path(table: &MountTable, path: &Path) -> Result<Position> {
         let mut best: Option<&MountEntry> = None;
         for entry in &table.entries {
             if path.starts_with(&entry.mount_point)
@@ -1031,10 +1039,10 @@ mod linux_mounts {
         let text = std::fs::read_to_string(&path)
             .map_err(|error| anyhow!("reading {path} for the staging route's mount ({error})"))?;
         for line in text.lines() {
-            if let Some(value) = line.strip_prefix("mnt_id:") {
-                if let Ok(id) = value.trim().parse::<u64>() {
-                    return Ok(id);
-                }
+            if let Some(value) = line.strip_prefix("mnt_id:")
+                && let Ok(id) = value.trim().parse::<u64>()
+            {
+                return Ok(id);
             }
         }
         bail!(
@@ -1052,7 +1060,7 @@ mod linux_mounts {
     /// is spelled: a nested mount is inside the excluded subtree by definition.
     pub(super) fn exclusion_positions(
         roots: &[PathBuf],
-    ) -> Result<(MountTable, Vec<(u32, u32, PathBuf)>)> {
+    ) -> Result<(MountTable, ExclusionPositions)> {
         let table = MountTable::read()?;
         let positions = exclusion_positions_with(&table, roots)?;
         Ok((table, positions))
@@ -1063,10 +1071,10 @@ mod linux_mounts {
     pub(super) fn exclusion_positions_with(
         table: &MountTable,
         roots: &[PathBuf],
-    ) -> Result<Vec<(u32, u32, PathBuf)>> {
+    ) -> Result<ExclusionPositions> {
         let mut positions = Vec::new();
         for root in roots {
-            positions.push(position_of_path(&table, root)?);
+            positions.push(position_of_path(table, root)?);
             for entry in &table.entries {
                 if table.reachable_below(&entry.mount_point, root) {
                     positions.push((entry.dev.0, entry.dev.1, entry.root.clone()));
@@ -1078,10 +1086,7 @@ mod linux_mounts {
 
     /// The pure decision: a component at or under an excluded position on the
     /// same device.
-    pub(super) fn is_refused(
-        component: &(u32, u32, PathBuf),
-        exclusions: &[(u32, u32, PathBuf)],
-    ) -> bool {
+    pub(super) fn is_refused(component: &Position, exclusions: &[Position]) -> bool {
         let (major, minor, relative) = component;
         exclusions
             .iter()
@@ -1094,7 +1099,7 @@ mod linux_mounts {
     /// Refuse a component that lies at or under an excluded position.
     pub(super) fn refuse_position(
         table: &MountTable,
-        positions: &[(u32, u32, PathBuf)],
+        positions: &[Position],
         fd: &std::os::fd::OwnedFd,
         emitted: &Path,
     ) -> Result<()> {
