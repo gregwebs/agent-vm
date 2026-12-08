@@ -66,7 +66,9 @@ Please try out the project and give feedback or star it but don't rely on it for
   Apple Silicon Mac for the [supported source-build workflow](macos-build.md).
 - Linux: Node 18+ for the npm distribution. macOS: a signed source-built bundle, or a source-built single binary from `./script/build/macos.sh --single-binary`.
 - Installed launches need native VM support and network on first acquisition,
-  not Docker or image-source files. Docker is needed only for explicit image builds.
+  not Docker or image-source files. Docker is needed only for explicit image
+  builds, a typed `--dockerfile` launch build, or a project config
+  `dockerfile`.
 
 ## Quick start
 
@@ -119,7 +121,9 @@ Full flag, subcommand, networking, and troubleshooting reference:
 [Direct commands](USAGE.md#direct-commands), with the approved contract in
 [docs/specs/direct-command-launch.md](docs/specs/direct-command-launch.md).
 
-Build and select your own finished image (or pass `--dockerfile FILE` to build and boot directly); launches never run Docker implicitly:
+Build and select your own finished image (or pass `--dockerfile FILE` to build and
+boot directly); a launch runs Docker only for those two explicit forms or for a
+project `dockerfile` you approved (below), never to fetch a registry image:
 
 ```sh
 agent-vm image build --tag my-image:dev --builder native-oci .
@@ -127,8 +131,13 @@ agent-vm image build --tag my-image:dev --builder native-oci .
 agent-vm --image my-image:dev shell my-program
 ```
 
-See [Explicit builds and archive import](USAGE.md#explicit-builds-and-archive-import)
-for builder prerequisites and host-build trust.
+To build from the project instead of the command line, set the project config's
+`dockerfile`; its bytes are approved through the same review surfaces as a pinned
+source, and `setup` builds and verifies it. See
+[Explicit builds and archive import](docs/operations/boot-images.md#explicit-builds-and-archive-import)
+for builder prerequisites and host-build trust, and
+[The project config `dockerfile`](docs/operations/boot-images.md#the-project-config-dockerfile)
+for the pinned route and its accepted limits.
 
 ## Documentation
 

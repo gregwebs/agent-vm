@@ -4,6 +4,7 @@ mod access_cmd;
 mod access_prompt;
 mod allowances;
 mod boot_image;
+mod boot_plan;
 mod cli;
 mod clipboard;
 mod config;
@@ -59,6 +60,7 @@ mod image_miss;
 mod image_pin;
 mod image_publish;
 mod image_requests;
+mod image_staging;
 mod intercept_hook;
 mod launch_build;
 mod launch_notice;
@@ -142,14 +144,15 @@ fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{error:#}"))
         .and_then(config::ConfigPaths::discover);
     let config = match paths.as_ref() {
-        Ok(paths) => config::load(paths),
-        Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        Ok(paths) => config::load_for_dispatch(paths),
+        Err(error) => Err(config::LoadFailure::from(anyhow::anyhow!("{error:#}"))),
     };
     // The pin gate: between the load and the parse, because the *typed* refusal
     // it consumes is the load's, and because only a route the real preflight
     // accepts as a launch may be asked to review and approve one (D3/B3). A
     // non-launch route reaches no prompt, creates no lock and writes no pin
-    // state: the refusal is returned exactly as the load produced it.
+    // state: the refusal is returned exactly as the load produced it, keeping
+    // the `dockerfile` classification its own read produced (R20/R21).
     //
     // The route preflight is told what the pending approvals could still change
     // about the catalog: with no pending `allow = true` source, only verbs the
@@ -159,6 +162,18 @@ fn main() -> Result<()> {
     // Captured before `parse_from` consumes the report; recorded only for a
     // launch, and only once the parse has succeeded.
     let active = config.as_ref().ok().and_then(pins_cmd::ActiveUpdates::of);
+    // The load's `dockerfile` classification survives a failed load: `setup` and
+    // bare `image pull` must not fall back while the project declares one. It is
+    // `None` for a successful load (the report carries the declaration) and for
+    // a document that never parsed (whose existing recovery applies, A9).
+    let declared = config
+        .as_ref()
+        .err()
+        .and_then(|failure| failure.slot().copied());
+    let config = match config {
+        Ok(report) => Ok(report),
+        Err(failure) => Err(failure.into_error()),
+    };
     let dispatch = match cli::parse_from(argv, config) {
         Ok(dispatch) => dispatch,
         // Parse failures already know their status: clap's own formatter and
@@ -166,6 +181,50 @@ fn main() -> Result<()> {
         // failure (#398).
         Err(error) => return Err(report_dispatch_failure(error, false)),
     };
+
+    // ADR-0087 R13/R20: one preflight immediately after a successful parse —
+    // before herdr re-exec, active recording, credential capture, the MSB
+    // prologue, `ensure_db_not_ahead` or Tokio. A launch decides its selection,
+    // duplicates the held context, read-only admits the staging route and
+    // decides consent; `setup` decides its image and its Dockerfile pin the same
+    // way, without ever prompting. Every refusal therefore happens before any
+    // side effect, and always crosses the dispatch-status adapter.
+    let plan = match &dispatch {
+        Dispatch::Launch { images, args, .. } => {
+            let project = project
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            Some(
+                boot_plan::for_launch(args, images, project)
+                    .map_err(|error| report_dispatch_failure(error, dispatch.is_direct_launch()))?,
+            )
+        }
+        Dispatch::Builtin {
+            cmd: Cmd::Setup(args),
+            catalog,
+            images,
+            images_read,
+        } => {
+            let project = project
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            Some(
+                boot_plan::for_setup(
+                    args,
+                    catalog,
+                    images,
+                    *images_read,
+                    declared.as_ref(),
+                    project,
+                )
+                .map_err(|error| report_dispatch_failure(error, false))?,
+            )
+        }
+        Dispatch::Builtin { .. } => None,
+    };
+    let project_dockerfile_launch = plan
+        .as_ref()
+        .is_some_and(boot_plan::BootPlan::is_project_dockerfile);
 
     // herdr labels a pane from the *exec-time* environment of the process it
     // sees, and the agent runs behind this launcher. So the label is applied
@@ -180,11 +239,15 @@ fn main() -> Result<()> {
     // successful exec discards this pass's unrecorded activations with the rest
     // of it — the new image records its own from its own load. A failed exec
     // falls through to exactly the path below.
-    if let Some(hint) = reexec_hint(
-        selected_pane_hint(&dispatch),
-        std::env::var_os("HERDR_ENV").as_deref(),
-        std::env::var_os("HERDR_AGENT").as_deref(),
-    ) {
+    // A project Dockerfile launch skips herdr re-exec: its consent question and
+    // staging admission already happened, and re-exec would discard them (R13).
+    if !project_dockerfile_launch
+        && let Some(hint) = reexec_hint(
+            selected_pane_hint(&dispatch),
+            std::env::var_os("HERDR_ENV").as_deref(),
+            std::env::var_os("HERDR_AGENT").as_deref(),
+        )
+    {
         exec_with_pane_hint(
             hint,
             std::env::current_exe(),
@@ -205,7 +268,8 @@ fn main() -> Result<()> {
     {
         eprintln!("{}", pins_cmd::record_active_warning(&error, &active));
     }
-    run_dispatch(dispatch, project).map_err(|error| report_dispatch_failure(error, direct))
+    run_dispatch(dispatch, project, plan, declared)
+        .map_err(|error| report_dispatch_failure(error, direct))
 }
 
 /// The pane agent hint the selected dispatch would label the host's pane with.
@@ -408,7 +472,12 @@ fn failure_status(error: &anyhow::Error, direct: bool) -> FailureStatus {
 
 /// Everything after parsing, separated so `main` owns the exit-status policy for
 /// whatever this returns.
-fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Result<()> {
+fn run_dispatch(
+    dispatch: Dispatch,
+    project: Result<project::ProjectDir>,
+    plan: Option<boot_plan::BootPlan>,
+    declared: Option<config::DeclaredSlot>,
+) -> Result<()> {
     // `doctor` is a **diagnostic** and must not depend on a healthy runtime to
     // inspect state (issue #93): dispatching it here, before `point_at_msb` /
     // `ensure_msb_home`, keeps it independent of MSB_HOME setup and the
@@ -422,7 +491,7 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
         ..
     } = dispatch
     {
-        doctor::run(args, project)?;
+        doctor::run(args, project, declared)?;
         return Ok(());
     }
 
@@ -538,10 +607,11 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
     // directories absent and makes no registry request.
     if let Dispatch::Builtin {
         cmd: Cmd::Image(args),
+        catalog,
         ..
     } = &dispatch
     {
-        image_cmd::preflight(args, &project)?;
+        image_cmd::preflight(args, &project, declared, catalog)?;
     }
     // Capture while no child has inherited selected values and removal cannot
     // race a Tokio worker's environment read (#163).
@@ -575,6 +645,13 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
             ..
         }
     );
+    // `main` decided `setup`'s image before this point; its runtime state is
+    // materialized in the prologue below, exactly where by-name `ensure_msb_home`
+    // creates it. A project Dockerfile's admitted staging root is created through
+    // its own descriptors, and its plan holds no `LaunchActivation`, so setup
+    // records no active digest (R16/R19).
+    let mut plan = plan;
+    let mut setup_runtime = None;
     if needs_msb_setup {
         msb_install::point_at_msb()?;
         // Select a rerouted msb state location off `~/.microsandbox/` and into
@@ -584,9 +661,20 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
         // copy/sync into MSB_HOME is needed — only the writable state
         // (db, sandboxes, cache, tls/CA, logs) lives here.
         let msb_home = msb_install::configure_msb_home()?;
-        // Launch defers state creation until `run::launch` has rejected an
-        // invalid mount topology. Other commands do not have that boundary.
-        if !matches!(dispatch, Dispatch::Launch { .. }) {
+        if matches!(
+            dispatch,
+            Dispatch::Builtin {
+                cmd: Cmd::Setup(_),
+                ..
+            }
+        ) {
+            let setup_plan = plan.take().ok_or_else(|| {
+                anyhow::anyhow!("internal: a setup dispatch carries no boot plan")
+            })?;
+            setup_runtime = Some(setup_plan.prepare_runtime(&mut std::io::stderr())?);
+        } else if !matches!(dispatch, Dispatch::Launch { .. }) {
+            // A launch defers state creation until `run::launch` has rejected an
+            // invalid mount topology. Other commands do not have that boundary.
             msb_install::ensure_msb_home(&msb_home)?;
         }
     }
@@ -606,7 +694,7 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
         match dispatch {
             Dispatch::Launch {
                 target,
-                images,
+                images: _,
                 user_network,
                 user_mounts,
                 set_scopes,
@@ -615,10 +703,13 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
                 args,
             } => {
                 let project = project?;
+                let plan = plan.ok_or_else(|| {
+                    anyhow::anyhow!("internal: a launch dispatch carries no boot plan")
+                })?;
                 exit_with(
                     run::launch(
                         target,
-                        &images,
+                        plan,
                         user_network.as_deref(),
                         user_mounts.as_ref(),
                         &set_scopes,
@@ -634,11 +725,14 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
             Dispatch::Builtin {
                 cmd: Cmd::Setup(args),
                 catalog,
-                images,
+                images: _,
                 images_read,
             } => {
                 let project = project?;
-                setup::run(args, catalog, *images, images_read, &project).await
+                let plan = setup_runtime.ok_or_else(|| {
+                    anyhow::anyhow!("internal: a setup dispatch carries no runtime plan")
+                })?;
+                setup::run(args, catalog, images_read, plan, &project).await
             }
             // The image group: `pull` acquires natively and `set-default`
             // retains explicitly (both carry the original catalog/images, so
@@ -650,7 +744,7 @@ fn run_dispatch(dispatch: Dispatch, project: Result<project::ProjectDir>) -> Res
                 catalog,
                 images,
                 images_read: _,
-            } => exit_with(image_cmd::run(args, catalog, *images, project).await?),
+            } => exit_with(image_cmd::run(args, catalog, *images, declared, project).await?),
             Dispatch::Builtin {
                 cmd: Cmd::Clipboard(args),
                 ..
@@ -2697,7 +2791,7 @@ mod tests {
             .collect();
 
         // ---- pass one: the pending source, one approval, one exec decision.
-        let config = config::load(&paths);
+        let config = config::load_for_dispatch(&paths);
         let route = cli::preflight_unapproved_route(&argv, pins_cmd::verb_candidates(&config));
         assert_eq!(route, Some(cli::LaunchRoute::Verb));
         let mut terminal = PaneHintTerminal::answering(&[Answer::Approve]);

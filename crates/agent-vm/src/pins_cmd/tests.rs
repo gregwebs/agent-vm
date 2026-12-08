@@ -163,10 +163,15 @@ fn interact(
     route: Option<LaunchRoute>,
     terminal: Option<&mut FakeTerminal>,
     now_ms: i64,
-) -> (Result<ConfigReport>, String) {
+) -> (
+    std::result::Result<ConfigReport, crate::config::LoadFailure>,
+    String,
+) {
     let mut transcript = Vec::new();
     let result = gate_with(
-        Err(anyhow::Error::new(refusal)),
+        Err(crate::config::LoadFailure::from(anyhow::Error::new(
+            refusal,
+        ))),
         route,
         Some(&fixture.paths()),
         terminal.map(|terminal| terminal as &mut dyn ApprovalTerminal),
@@ -358,7 +363,7 @@ fn a_truncated_review_refuses_with_the_cap_named_and_asks_nothing() {
     let candidate = crate::config_pins::ContentHash::of(long.as_bytes());
     assert!(
         transcript.contains(&format!(
-            "for \"{}\"",
+            "for repo \"{}\"",
             crate::config_pins::diff::escape_review_line(source.to_str().unwrap().as_bytes())
         )),
         "the source key is named: {transcript}"
@@ -367,21 +372,20 @@ fn a_truncated_review_refuses_with_the_cap_named_and_asks_nothing() {
         transcript.contains(&format!("current {candidate}")),
         "the exact candidate digest is named: {transcript}"
     );
-    // The advice is the non-interactive workflow this release ships, bound to
-    // the digest the refusal printed, and it never offers the escaped path as a
-    // flag value.
+    // The advice sends the reviewer to the surface that prints the whole
+    // exact-set command. It cannot print one itself: an approval is the set of
+    // every declared pin, and a review that could not render one candidate has no
+    // inventory to spell the rest from.
     assert!(
-        transcript.contains("Review it with `agent-vm config diff`"),
-        "{transcript}"
+        transcript.contains("Review it another way, e.g. `agent-vm config diff repo`"),
+        "the advice names the typed alias: {transcript}"
     );
     assert!(
-        transcript.contains(&format!(
-            "`agent-vm config approve --expect SOURCE={candidate}`"
-        )),
-        "the advice names the alias placeholder and the exact digest: {transcript}"
+        !transcript.contains("config approve"),
+        "no partial exact-set command is offered: {transcript}"
     );
     assert!(
-        !transcript.contains("SOURCE=/")
+        !transcript.contains("expect /")
             && !transcript.contains("give it the source's actual path"),
         "the escaped display is not offered as a flag value: {transcript}"
     );
@@ -446,7 +450,9 @@ fn a_broken_configuration_is_never_reviewed() {
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
     let result = gate_with(
-        Err(anyhow::anyhow!("config: sentinel")),
+        Err(crate::config::LoadFailure::from(anyhow::anyhow!(
+            "config: sentinel",
+        ))),
         Some(LaunchRoute::Verb),
         Some(&fixture.paths()),
         Some(&mut terminal),
@@ -658,7 +664,9 @@ fn record_active_after_a_reset_writes_nothing() {
     // and then rewind, so the load reports an inactive approval.
     let store = fixture.pin_store();
     let (_, current) = store.read_state().unwrap();
-    let key = crate::config_pins::PinKey::for_source(&source).unwrap();
+    let key = crate::config_pins::PinRecordKey::source(
+        crate::config_pins::PinKey::for_source(&source).unwrap(),
+    );
     let first = current.key_state(&key).unwrap().active;
     let second = OTHER_SOURCE.as_bytes();
     let second_hash = crate::config_pins::ContentHash::of(second);
@@ -673,6 +681,7 @@ fn record_active_after_a_reset_writes_nothing() {
                     activate: true,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: vec![key.clone()],
             },
             2_000,
@@ -698,9 +707,9 @@ fn record_active_after_a_reset_writes_nothing() {
     record_active(Some(&fixture.paths()), &updates).expect("a reset is not an error");
     let (_, after) = store.read_state().unwrap();
     assert!(
-        after.sources().is_empty(),
+        after.records().is_empty(),
         "a reset key is never recreated: {:?}",
-        after.sources().keys().collect::<Vec<_>>()
+        after.records().keys().collect::<Vec<_>>()
     );
 }
 
@@ -806,7 +815,9 @@ fn a_held_lock_is_reported_as_a_failed_recording() {
     // `record_active`: the recording must refuse rather than wait forever, and
     // the launch must still be able to continue.
     let store = fixture.pin_store();
-    let key = crate::config_pins::PinKey::for_source(&source).unwrap();
+    let key = crate::config_pins::PinRecordKey::source(
+        crate::config_pins::PinKey::for_source(&source).unwrap(),
+    );
     let (_, current) = store.read_state().unwrap();
     let loaded = current.key_state(&key).unwrap().active;
     let other = OTHER_SOURCE.as_bytes();
@@ -821,6 +832,7 @@ fn a_held_lock_is_reported_as_a_failed_recording() {
                     activate: true,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: vec![key.clone()],
             },
             2_000,
@@ -848,7 +860,7 @@ fn a_held_lock_is_reported_as_a_failed_recording() {
     );
     assert!(
         warning.contains(&crate::config_pins::diff::escape_review_line(
-            key.as_str().as_bytes()
+            key.path().as_str().as_bytes()
         )),
         "the warning names what was not recorded: {warning}"
     );
@@ -875,7 +887,9 @@ fn a_commit_that_names_no_entry_is_still_printed() {
     let refusal = fixture.refusal();
     let committed = CommitOutcome {
         receipts: vec![Receipt {
-            key: crate::config_pins::PinKey::for_source(Path::new("/tmp/not-inspected")).unwrap(),
+            key: crate::config_pins::PinRecordKey::source(
+                crate::config_pins::PinKey::for_source(Path::new("/tmp/not-inspected")).unwrap(),
+            ),
             hash: crate::config_pins::ContentHash::of(b"x"),
             kind: ReceiptKind::Approved,
         }],
@@ -895,6 +909,111 @@ fn a_commit_that_names_no_entry_is_still_printed() {
     assert!(
         transcript.contains("==> warning: a warning"),
         "{transcript}"
+    );
+}
+
+// ---- U18: a receipt failure says truthfully what this invocation recorded ----
+
+/// A transcript sink that fails on its first byte, so the commit point is
+/// already past when the receipt cannot be printed.
+struct FailingSink;
+
+impl std::io::Write for FailingSink {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("no transcript today"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_receipt_failure_after_recording_says_the_approvals_were_recorded() {
+    let fixture = Fixture::new();
+    let source = fixture.write_repo("conf/agent-vm.toml", SOURCE);
+    fixture.write_project(&project_with_source(&source));
+    let refusal = fixture.refusal();
+    let pending = &refusal.pending()[0];
+    let reviewed = Reviewed {
+        approved: vec![(pending.key().clone(), pending.hash)],
+        witnesses: Vec::new(),
+    };
+    let error = match commit_reviewed_typed(
+        &fixture.pin_store(),
+        &refusal.batch(),
+        &reviewed,
+        &mut FailingSink,
+        1_000,
+    ) {
+        CommitDone::Recorded {
+            recorded,
+            receipt: Some(error),
+        } => {
+            assert_eq!(recorded, 1, "this invocation recorded the approval");
+            error
+        }
+        _ => panic!("a failed receipt is the Recorded-with-receipt outcome"),
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains(
+            "the pinned source approvals were recorded, but their receipts could not \
+                         be printed"
+        ),
+        "{message}"
+    );
+    assert!(message.contains("no transcript today"), "{message}");
+    // The approval itself is on disk: the message is not "nothing happened".
+    let report = config::load(&fixture.paths()).expect("the approved source loads");
+    assert!(report.sources().entries()[0].pin().is_some());
+}
+
+#[test]
+fn a_receipt_failure_after_a_peer_approved_claims_nothing() {
+    let fixture = Fixture::new();
+    let source = fixture.write_repo("conf/agent-vm.toml", SOURCE);
+    fixture.write_project(&project_with_source(&source));
+    let refusal = fixture.refusal();
+    let pending = &refusal.pending()[0];
+    // The peer's approval exists before this commit, so the store reports the
+    // batch's candidate as already approved: this invocation records nothing.
+    approve_body(&fixture, &source, SOURCE, true, 1);
+    let reviewed = Reviewed {
+        approved: vec![(pending.key().clone(), pending.hash)],
+        witnesses: Vec::new(),
+    };
+    let error = match commit_reviewed_typed(
+        &fixture.pin_store(),
+        &refusal.batch(),
+        &reviewed,
+        &mut FailingSink,
+        2_000,
+    ) {
+        CommitDone::Recorded {
+            recorded,
+            receipt: Some(error),
+        } => {
+            assert_eq!(recorded, 0, "a peer's approval is not this invocation's");
+            error
+        }
+        CommitDone::Failed(error) => panic!("the commit failed: {error:#}"),
+        CommitDone::Recorded {
+            recorded,
+            receipt: None,
+        } => {
+            panic!("a failing sink cannot print a receipt (recorded {recorded})")
+        }
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("another approval was recorded while this one was reviewed")
+            && message.contains("this invocation recorded nothing"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("approvals were recorded"),
+        "no sentence may claim this invocation recorded an approval: {message}"
     );
 }
 
@@ -935,6 +1054,7 @@ fn approve_body(fixture: &Fixture, path: &Path, body: &str, activate: bool, now_
             })
             .collect(),
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: refusal.all_declared_keys().iter().cloned().collect(),
     };
     assert_eq!(refusal.pending().len(), 1, "one source in this fixture");
@@ -947,7 +1067,9 @@ fn approve_body(fixture: &Fixture, path: &Path, body: &str, activate: bool, now_
 fn recorded_active(fixture: &Fixture, path: &Path) -> crate::config_pins::ContentHash {
     let store = fixture.pin_store();
     let (_, current) = store.read_state().unwrap();
-    let key = crate::config_pins::PinKey::for_source(path).unwrap();
+    let key = crate::config_pins::PinRecordKey::source(
+        crate::config_pins::PinKey::for_source(path).unwrap(),
+    );
     current.key_state(&key).unwrap().active
 }
 
@@ -978,7 +1100,9 @@ fn a_peer_update_before_the_locked_read_reviews_against_the_new_active_digest() 
     // A peer launch makes V2 active before the review takes its shared lock.
     {
         let store = fixture.pin_store();
-        let key = crate::config_pins::PinKey::for_source(&source).unwrap();
+        let key = crate::config_pins::PinRecordKey::source(
+            crate::config_pins::PinKey::for_source(&source).unwrap(),
+        );
         store
             .update(
                 &store.observe().unwrap(),
@@ -988,6 +1112,7 @@ fn a_peer_update_before_the_locked_read_reviews_against_the_new_active_digest() 
                         key.clone(),
                         crate::config_pins::ContentHash::of(V2.as_bytes()),
                     )],
+                    witness: Vec::new(),
                     retained_keys: vec![key],
                 },
                 3_000,
@@ -1103,7 +1228,10 @@ fn a_pending_inert_source_may_supply_a_bare_verb() {
     fixture.write_project(&project_with_source(&source));
     let refusal = fixture.refusal();
     assert!(
-        refusal.pending().iter().all(|source| !source.allow),
+        refusal.pending().iter().all(|source| matches!(
+            source.subject,
+            crate::config_pins::PinSubject::Source { allow: false, .. }
+        )),
         "the fixture's only pending source is allow = false"
     );
 
@@ -1201,7 +1329,10 @@ fn a_pending_allowed_source_that_supplies_the_verb_still_prompts() {
         toml_path(&source)
     ));
     let refusal = fixture.refusal();
-    assert!(refusal.pending().iter().all(|source| source.allow));
+    assert!(refusal.pending().iter().all(|source| matches!(
+        source.subject,
+        crate::config_pins::PinSubject::Source { allow: true, .. }
+    )));
 
     let argv = argv_of(&["agent-vm", "lint"]);
     let route = crate::cli::preflight_unapproved_route(&argv, refusal.verb_candidates());
@@ -1221,4 +1352,387 @@ fn a_pending_allowed_source_that_supplies_the_verb_still_prompts() {
             .any(|entry| entry.tool().name() == "lint"),
         "the approved verb is in the catalog that dispatches"
     );
+}
+
+// --- The project Dockerfile's launch gate (ADR-0087 Phase 4) ----------------
+
+/// One project body declaring a Dockerfile, and a real file for it.
+fn dockerfile_project(fixture: &Fixture) -> String {
+    fixture.write_repo("app/Dockerfile", "FROM scratch\n");
+    "dockerfile = \"app/Dockerfile\"\n".to_owned()
+}
+
+/// The `ProjectDockerfile` a load of this fixture selected.
+fn loaded_dockerfile(fixture: &Fixture) -> crate::config_pins::ProjectDockerfile {
+    let report = config::load(&fixture.paths()).expect("a declared Dockerfile loads");
+    report
+        .images()
+        .project_dockerfile()
+        .expect("the project declares a dockerfile")
+        .clone()
+}
+
+#[test]
+fn a_pending_dockerfile_without_a_terminal_is_refused_and_writes_nothing() {
+    let fixture = Fixture::new();
+    fixture.write_project(&dockerfile_project(&fixture));
+    let dockerfile = loaded_dockerfile(&fixture);
+    let before = fixture.store_entries();
+
+    let mut transcript = Vec::new();
+    let error = approve_dockerfile_with(&dockerfile, None, &mut transcript, 1).unwrap_err();
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("the project dockerfile") && shown.contains(":dockerfile"),
+        "the refusal names the subject and the alias: {shown}"
+    );
+    assert!(
+        !shown.contains("never approved (current") || shown.contains("not approved"),
+        "the refusal is the pending sentence: {shown}"
+    );
+    assert!(transcript.is_empty(), "no question was shown");
+    assert_eq!(
+        fixture.store_entries(),
+        before,
+        "no store file, lock or snapshot was created"
+    );
+    assert!(matches!(
+        dockerfile.pin_state().unwrap(),
+        crate::config_pins::PinState::Pending { .. }
+    ));
+}
+
+#[test]
+fn a_declined_dockerfile_review_records_nothing_and_says_so() {
+    let fixture = Fixture::new();
+    fixture.write_project(&dockerfile_project(&fixture));
+    let dockerfile = loaded_dockerfile(&fixture);
+    let mut terminal = FakeTerminal::answering(&[Answer::Decline]);
+    let mut transcript = Vec::new();
+    let error = approve_dockerfile_with(
+        &dockerfile,
+        Some(&mut terminal as &mut dyn ApprovalTerminal),
+        &mut transcript,
+        1,
+    )
+    .unwrap_err();
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("dockerfile") && shown.contains("not approved"),
+        "the decline names the Dockerfile: {shown}"
+    );
+    assert_eq!(terminal.reads(), 1);
+    assert!(matches!(
+        dockerfile.pin_state().unwrap(),
+        crate::config_pins::PinState::Pending { .. }
+    ));
+}
+
+#[test]
+fn an_approved_dockerfile_review_commits_activates_and_returns_the_approved_bytes() {
+    let fixture = Fixture::new();
+    fixture.write_project(&dockerfile_project(&fixture));
+    let dockerfile = loaded_dockerfile(&fixture);
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let mut transcript = Vec::new();
+    let approved = approve_dockerfile_with(
+        &dockerfile,
+        Some(&mut terminal as &mut dyn ApprovalTerminal),
+        &mut transcript,
+        1,
+    )
+    .expect("the review approved the Dockerfile");
+    assert_eq!(approved.approved().bytes(), b"FROM scratch\n");
+    assert_eq!(approved.approved().dockerfile(), &dockerfile);
+    assert!(
+        approved.approved().pin().active(),
+        "a fresh commit activates its candidate"
+    );
+    assert!(
+        approved.inactive_update().is_none(),
+        "a fresh consent commit yields no inactive update"
+    );
+    let shown = String::from_utf8(transcript).unwrap();
+    assert!(
+        shown.contains(":dockerfile"),
+        "the receipt names the typed alias: {shown}"
+    );
+    // The commit is visible to an independent lookup.
+    assert_eq!(
+        dockerfile.pin_state().unwrap(),
+        crate::config_pins::PinState::Approved {
+            hash: dockerfile.hash(),
+            active: true
+        }
+    );
+}
+
+#[test]
+fn a_second_identical_approval_needs_no_question() {
+    let fixture = Fixture::new();
+    fixture.write_project(&dockerfile_project(&fixture));
+    let dockerfile = loaded_dockerfile(&fixture);
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    approve_dockerfile_with(
+        &dockerfile,
+        Some(&mut terminal as &mut dyn ApprovalTerminal),
+        &mut Vec::new(),
+        1,
+    )
+    .unwrap();
+    // No terminal at all: an already-approved digest is returned with no I/O.
+    let approved = approve_dockerfile_with(&dockerfile, None, &mut Vec::new(), 2)
+        .expect("an approved digest needs no review");
+    assert!(approved.approved().pin().active());
+    assert_eq!(terminal.reads(), 1, "only the first approval asked");
+}
+
+/// A `Write` sink that performs one peer activation the moment the receipt is
+/// written.
+///
+/// That is exactly the S5 window: the commit transaction has returned (and
+/// released the store lock, which is why the peer can commit at all) and the
+/// post-commit reread has not started.
+struct PeerActivationOnReceipt<'a> {
+    store: &'a PinStore,
+    /// The other approved digest the peer makes active.
+    witness: (
+        crate::config_pins::PinRecordKey,
+        crate::config_pins::ContentHash,
+    ),
+    acted: bool,
+}
+
+impl std::io::Write for PeerActivationOnReceipt<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Only the receipt is written after the commit; the review transcript and
+        // the question come earlier, through this same sink.
+        let receipt = bytes
+            .windows(b"==> approved".len())
+            .any(|window| window == b"==> approved");
+        if receipt && !self.acted {
+            self.acted = true;
+            // A peer's activation-only commit, through the same store transaction
+            // a launch's recording uses: the digest is already approved, so this
+            // moves the baseline without recording a new approval.
+            let batch = CommitBatch {
+                approve: Vec::new(),
+                activate: vec![self.witness.clone()],
+                witness: Vec::new(),
+                retained_keys: [self.witness.0.clone()].into_iter().collect(),
+            };
+            self.store
+                .update(&self.store.observe().unwrap(), &batch, 1)
+                .expect("the peer's activation-only commit succeeds");
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// S5/M1: a peer that activates another approved digest between this launch's
+/// fresh consent commit and its reread must not make this launch activate its own
+/// digest a second time.
+///
+/// The reread still supplies the approved bytes — they are B, this invocation's
+/// own consent — but the activation decision comes from the commit, which already
+/// set B active. Deciding it from the reread alone (B is approved, and now not
+/// active because the peer moved the baseline to A) would record a second
+/// activation after materialization, over the peer's newer choice.
+#[test]
+fn a_peer_activation_between_the_commit_and_the_reread_is_not_undone_by_this_launch() {
+    let fixture = Fixture::new();
+    fixture.write_project(&dockerfile_project(&fixture));
+    let first = loaded_dockerfile(&fixture);
+    let first_hash = first.hash();
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    approve_dockerfile_with(
+        &first,
+        Some(&mut terminal as &mut dyn ApprovalTerminal),
+        &mut Vec::new(),
+        1,
+    )
+    .expect("the first approval commits");
+
+    // B: the reviewed revision. A (`first_hash`) stays approved but inactive.
+    fixture.write_repo("app/Dockerfile", "FROM busybox\n");
+    let second = loaded_dockerfile(&fixture);
+    let key = second.key().clone();
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let mut render = PeerActivationOnReceipt {
+        store: &fixture.pin_store(),
+        witness: (key.clone(), first_hash),
+        acted: false,
+    };
+    let consent = approve_dockerfile_with(
+        &second,
+        Some(&mut terminal as &mut dyn ApprovalTerminal),
+        &mut render,
+        2,
+    )
+    .expect("the second approval commits");
+    assert!(render.acted, "the peer committed between commit and reread");
+
+    // What the store says now: B approved, A active (the peer's choice).
+    assert_eq!(
+        second.pin_state().expect("the store reads"),
+        crate::config_pins::PinState::Approved {
+            hash: second.hash(),
+            active: false
+        },
+        "the peer's activation moved the baseline to A"
+    );
+    // The reread looks exactly like an already-inactive approval, which is what
+    // the old code turned into a second activation...
+    let reread = match second.check().expect("the reread reads the store") {
+        crate::config_pins::dockerfile::DockerfilePin::Approved(approved) => approved,
+        crate::config_pins::dockerfile::DockerfilePin::Pending(_) => {
+            panic!("the reread sees the approved digest")
+        }
+    };
+    assert!(
+        reread.inactive_update().is_some(),
+        "the defect this test is about: the reread alone asks for an activation"
+    );
+    // ...and this launch must not make it: its own commit already activated B.
+    assert!(
+        consent.inactive_update().is_none(),
+        "a fresh consent commit yields no inactive update, whatever a peer does next"
+    );
+    assert_eq!(consent.approved().bytes(), b"FROM busybox\n");
+    assert_eq!(
+        source_key_active(&fixture, &key),
+        first_hash.hex(),
+        "the store still names the peer's digest active, with no launch write"
+    );
+}
+
+/// The active digest the manifest records for one key, without going through the
+/// product's reader.
+fn source_key_active(fixture: &Fixture, key: &crate::config_pins::PinRecordKey) -> String {
+    let bytes = fs::read(fixture.store_dir().join("pins.json")).expect("the manifest exists");
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest JSON");
+    manifest["records"]
+        .as_array()
+        .expect("a records array")
+        .iter()
+        .find(|record| {
+            record["purpose"].as_str() == Some("dockerfile")
+                && record["path"].as_str() == Some(key.path().as_str())
+        })
+        .unwrap_or_else(|| panic!("a dockerfile record for {}", key.path().as_str()))["active"]
+        .as_str()
+        .expect("an active digest")
+        .to_owned()
+}
+
+/// M4/R13: every Dockerfile refusal that is not an approval prints the complete
+/// exact-set advice — `config diff :dockerfile` plus one `--expect` flag per
+/// declared pin — because a mixed project's approval names the source too.
+#[test]
+fn every_dockerfile_no_consent_outcome_prints_the_complete_exact_set_advice() {
+    let fixture = Fixture::new();
+    let source = fixture.write_repo("conf/repo.toml", SOURCE);
+    fixture.write_project(&format!(
+        "dockerfile = \"app/Dockerfile\"\n\n[[sources]]\nname = \"repo\"\npath = {}\ntrust = \
+         false\n",
+        toml_path(&source)
+    ));
+    fixture.write_repo("app/Dockerfile", "FROM scratch\n");
+    // The source is approved and active, so only the Dockerfile is pending: the
+    // exact set the approval needs still names both.
+    approve_body(&fixture, &source, SOURCE, true, 1);
+    let dockerfile = loaded_dockerfile(&fixture);
+    let inventory = dockerfile.declared();
+    assert_eq!(
+        inventory.expect_flags().matches("--expect").count(),
+        2,
+        "the loaded inventory is the whole declared set: {}",
+        inventory.expect_flags()
+    );
+
+    // Oversized: one line past the interactive cap, so nothing is rendered.
+    let oversized = "x".repeat(MAX_LINE_CHARS + 1);
+    fs::write(fixture.project.path().join("app/Dockerfile"), &oversized).unwrap();
+    let oversized_dockerfile = loaded_dockerfile(&fixture);
+
+    let cases: Vec<(
+        &str,
+        crate::config_pins::ProjectDockerfile,
+        Option<FakeTerminal>,
+    )> = vec![
+        (
+            "declined",
+            dockerfile.clone(),
+            Some(FakeTerminal::answering(&[Answer::Decline])),
+        ),
+        (
+            "end of input",
+            dockerfile.clone(),
+            Some(FakeTerminal::answering(&[Answer::NoAnswer])),
+        ),
+        (
+            "foreground lost",
+            dockerfile.clone(),
+            Some(FakeTerminal {
+                answers: VecDeque::new(),
+                reads: Rc::new(Cell::new(0)),
+                flushes: Rc::new(Cell::new(0)),
+                foreground: false,
+            }),
+        ),
+        (
+            "oversized",
+            oversized_dockerfile,
+            // The cap refuses before any question, so this terminal is never read.
+            Some(FakeTerminal::answering(&[])),
+        ),
+    ];
+    for (what, subject, terminal) in cases {
+        let mut transcript = Vec::new();
+        let mut owned = terminal;
+        let error = approve_dockerfile_with(
+            &subject,
+            owned
+                .as_mut()
+                .map(|terminal| terminal as &mut dyn ApprovalTerminal),
+            &mut transcript,
+            2,
+        )
+        .unwrap_err();
+        let shown = format!("{error:#}");
+        let flags = subject.declared().expect_flags();
+        assert!(
+            shown.contains("`agent-vm config diff :dockerfile`"),
+            "{what}: the advice names the Dockerfile review: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("`agent-vm config approve {flags}`")),
+            "{what}: the advice prints the complete exact set ({flags}): {shown}"
+        );
+        if what == "oversized" {
+            assert!(
+                shown.contains("too large to approve interactively"),
+                "{what}: the cap is the refusal: {shown}"
+            );
+            // The rendered refusal offers no executable command of its own; the
+            // complete set is appended once, from the loaded inventory.
+            let rendered = String::from_utf8_lossy(&transcript);
+            assert!(
+                !rendered.contains("config approve"),
+                "{what}: the rendered refusal offers no partial command: {rendered}"
+            );
+        }
+        assert!(
+            subject.pin_state().unwrap()
+                == crate::config_pins::PinState::Pending {
+                    hash: subject.hash(),
+                    reason: crate::config_pins::PendingReason::NeverApproved
+                },
+            "{what}: nothing was recorded"
+        );
+    }
 }

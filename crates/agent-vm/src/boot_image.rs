@@ -223,6 +223,12 @@ pub(crate) enum ImageSource {
     /// `image` in the project's host-managed config (ADR-0073):
     /// `$HOME/.config/agent-vm/projects/<project-id>/config.toml`.
     ProjectConfig(PathBuf),
+    /// `dockerfile` in the project's host-managed config (ADR-0087 D2): it
+    /// occupies the project `image` slot, so it is selected in that slot's place.
+    /// The reference is the launch build's internal tag (`built as …`), and
+    /// `file` is the declaring project config. Selecting it reads no pin: the
+    /// pin is checked by whoever acts on this selection (D7).
+    ProjectDockerfile { dockerfile: PathBuf, file: PathBuf },
     /// A non-default `allow = true` source's `image`, selected as the fallback
     /// because the project config named none (ADR-0076 R4.1). Explicitly
     /// configured, so it never writes a project default.
@@ -261,6 +267,12 @@ impl ImageSource {
             }
             ImageSource::ProjectConfig(file) => {
                 format!("project config {}", crate::one_line::path(file))
+            }
+            ImageSource::ProjectDockerfile { dockerfile, .. } => {
+                format!(
+                    "project config dockerfile {}",
+                    crate::one_line::path(dockerfile)
+                )
             }
             ImageSource::AllowedSource { alias, .. } => {
                 format!("source {alias} (allow = true)")
@@ -343,12 +355,36 @@ impl BootImage {
         }
     }
 
+    /// The project config's `dockerfile` selection (ADR-0087 D2). Like a typed
+    /// `--dockerfile`, the reference is the launch build's internal tag.
+    pub(crate) fn project_dockerfile(
+        reference: ImageRef,
+        dockerfile: PathBuf,
+        file: PathBuf,
+    ) -> Self {
+        Self {
+            reference,
+            source: ImageSource::ProjectDockerfile { dockerfile, file },
+            configuration: ConfigurationRead::Read,
+        }
+    }
+
     pub(crate) fn reference(&self) -> &ImageRef {
         &self.reference
     }
 
     pub(crate) fn source(&self) -> &ImageSource {
         &self.source
+    }
+
+    /// The project Dockerfile's path and declaring config, iff one was selected.
+    /// The one accessor that decides "does this selection need the Dockerfile
+    /// store?", so no caller compares enum variants by hand.
+    pub(crate) fn project_dockerfile_paths(&self) -> Option<(&Path, &Path)> {
+        match &self.source {
+            ImageSource::ProjectDockerfile { dockerfile, file } => Some((dockerfile, file)),
+            _ => None,
+        }
     }
 
     /// Whether the configured tiers could be read when this was selected.
@@ -386,7 +422,8 @@ impl BootImage {
             | ImageSource::ProjectConfig(_)
             | ImageSource::AllowedSource { .. }
             | ImageSource::SourcedConfig { .. }
-            | ImageSource::LaunchBuild(_) => DefaultSourceFacts {
+            | ImageSource::LaunchBuild(_)
+            | ImageSource::ProjectDockerfile { .. } => DefaultSourceFacts {
                 project: false,
                 retained: false,
                 initial: false,
@@ -408,7 +445,7 @@ impl BootImage {
     /// asks `agent-vm image show` is asking for the reference itself.
     pub(crate) fn label(&self) -> ImageLabel {
         match &self.source {
-            ImageSource::LaunchBuild(_) => ImageLabel {
+            ImageSource::LaunchBuild(_) | ImageSource::ProjectDockerfile { .. } => ImageLabel {
                 text: self.source.describe(),
                 origin: None,
                 redacted: false,
@@ -442,6 +479,11 @@ impl BootImage {
             ImageSource::LaunchBuild(typed) => format!(
                 "--dockerfile {} (built as {})",
                 typed.to_string_lossy(),
+                self.reference.as_str()
+            ),
+            ImageSource::ProjectDockerfile { dockerfile, .. } => format!(
+                "project config dockerfile {} (built as {})",
+                dockerfile.to_string_lossy(),
                 self.reference.as_str()
             ),
             _ => self.reference.as_str().to_string(),
@@ -793,6 +835,21 @@ fn select_with(
         return Ok(selected(requested.reference, requested.source.into()));
     }
     if let Some(configured) = tiers.images() {
+        // ADR-0087 D2: the project `dockerfile` occupies the project image slot.
+        // Selecting it reads no pin: whoever acts on this selection checks it
+        // (D7), so an overriding `--image`/env never opens the Dockerfile store.
+        if let Some(dockerfile) = configured.project_dockerfile() {
+            // R19: the same tag the approved recipe computes, from the path the
+            // load validated, so neither side re-resolves a mutable name.
+            let reference = crate::launch_build::project_result_reference(dockerfile.path())?;
+            return Ok(selected(
+                reference.image_ref().clone(),
+                ImageSource::ProjectDockerfile {
+                    dockerfile: dockerfile.path().to_path_buf(),
+                    file: dockerfile.config().to_path_buf(),
+                },
+            ));
+        }
         // ADR-0074: the project config authorizes; a `:trust` source's image is the
         // fallback when the project sets none. This reverses the pre-#734 order,
         // because an `ALIAS:image` selection has to resolve to the source's image.
@@ -897,7 +954,9 @@ pub(crate) fn inspect_selection(
     configured: &ConfiguredImages,
     project: &Result<ProjectDir>,
 ) -> Result<String> {
-    render_inspection(&ambient_selection(configured, project.as_ref())?)
+    let selected = ambient_selection(configured, project.as_ref())?;
+    let pin = tier_pin_observation(configured, &selected)?;
+    render_inspection(&selected, &pin)
 }
 
 /// The inspection report's fixed source label and the winning file, if any.
@@ -910,6 +969,13 @@ fn inspection_provenance(source: &ImageSource) -> Result<(String, Option<&Path>)
         ImageSource::Environment => Ok(("AGENT_VM_IMAGE_TAG".to_owned(), None)),
         ImageSource::UserConfig(file) => Ok(("user config".to_owned(), Some(file))),
         ImageSource::ProjectConfig(file) => Ok(("project config".to_owned(), Some(file))),
+        ImageSource::ProjectDockerfile { dockerfile, file } => Ok((
+            format!(
+                "project config dockerfile {}",
+                crate::one_line::path(dockerfile)
+            ),
+            Some(file),
+        )),
         // The reference is the source's; the authorization is the project
         // config's. Naming the alias keeps the two roles distinguishable, because
         // `File:` can only name one of them.
@@ -937,8 +1003,9 @@ fn inspection_provenance(source: &ImageSource) -> Result<(String, Option<&Path>)
 ///
 /// Buffered rather than printed line by line so a caller cannot emit a partial
 /// report: escaping is display-only, and the reference is used exactly as the
-/// selector produced it.
-fn render_inspection(selected: &BootImage) -> Result<String> {
+/// selector produced it. The `Pin:` row is the caller's [`TierPinObservation`],
+/// so this renderer performs no store I/O of its own (R22).
+fn render_inspection(selected: &BootImage, pin: &TierPinObservation) -> Result<String> {
     let (label, file) = inspection_provenance(selected.source())?;
     let mut report = format!(
         "Image: {}\nSource: {label}\n",
@@ -947,7 +1014,85 @@ fn render_inspection(selected: &BootImage) -> Result<String> {
     if let Some(file) = file {
         report.push_str(&format!("File: {}\n", crate::one_line::path(file)));
     }
+    // The pin row belongs to a project that declares a Dockerfile: the selection
+    // has its pin (`Selected`), or an override won and nothing was checked
+    // (`Overridden`). `NoUsableSelection` means nothing is declared, so there is
+    // no row to print (R22).
+    if !matches!(pin, TierPinObservation::NoUsableSelection) {
+        report.push_str(&pin.row());
+    }
     Ok(report)
+}
+
+/// How one command observed the selected project Dockerfile's pin (R22).
+///
+/// `Selected` is the only variant that reads the Dockerfile store; the other two
+/// are facts the caller already has, and render without any store I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TierPinObservation {
+    /// The project `dockerfile` is the selection: its pin, from the one read
+    /// that decided it.
+    Selected(crate::config_pins::PinState),
+    /// An override (`--image`/`AGENT_VM_IMAGE_TAG`) wins, so nothing is checked.
+    Overridden,
+    /// This command has no usable selection to check (`config show`).
+    NoUsableSelection,
+    /// The selected Dockerfile's pin store could not be read (`doctor` reports
+    /// the damage without turning its whole section into an error).
+    Unreadable,
+}
+
+impl TierPinObservation {
+    /// The pure `Pin:` row. `image show`, `doctor` and `config show` all render
+    /// this, so the three surfaces cannot drift.
+    pub(crate) fn row(&self) -> String {
+        use crate::config_pins::{PendingReason, PinState};
+        match self {
+            Self::Selected(PinState::Approved { hash, active: true }) => {
+                format!("Pin: approved {hash}\n")
+            }
+            Self::Selected(PinState::Approved {
+                hash,
+                active: false,
+            }) => format!("Pin: approved {hash} (not active)\n"),
+            Self::Selected(PinState::Pending {
+                hash,
+                reason: PendingReason::NeverApproved,
+            }) => format!("Pin: pending (never approved; current {hash})\n"),
+            Self::Selected(PinState::Pending {
+                hash,
+                reason: PendingReason::Changed { last_active },
+            }) => format!(
+                "Pin: pending (differs from every approved version; current {hash}; last \
+                 approved {last_active})\n"
+            ),
+            Self::Overridden => "Pin: not checked (overridden)\n".to_owned(),
+            Self::NoUsableSelection => "Pin: not checked\n".to_owned(),
+            Self::Unreadable => {
+                "Pin: unreadable (the Dockerfile pin store could not be read)\n".to_owned()
+            }
+        }
+    }
+}
+
+/// The observation for one real selection: the project Dockerfile's pin when
+/// that is what won, and nothing checked otherwise.
+///
+/// Called by `image show` and `doctor`; `config show` passes
+/// [`TierPinObservation::NoUsableSelection`] because it has no selection and must
+/// never manufacture one.
+pub(crate) fn tier_pin_observation(
+    configured: &ConfiguredImages,
+    selected: &BootImage,
+) -> Result<TierPinObservation> {
+    match configured.selected_dockerfile(selected)? {
+        Some(dockerfile) => Ok(TierPinObservation::Selected(dockerfile.pin_state()?)),
+        // A declaration this selection does not use is still a declaration: the
+        // pin was not checked because an override won, not because there is none
+        // (R22). Reading no store is what makes this variant free.
+        None if configured.project_dockerfile().is_some() => Ok(TierPinObservation::Overridden),
+        None => Ok(TierPinObservation::NoUsableSelection),
+    }
 }
 
 /// The host's retained default, offered to an established project by an
@@ -1437,7 +1582,7 @@ mod tests {
         );
         assert!(!boot.is_default());
         assert_eq!(
-            render_inspection(&boot).unwrap(),
+            render_inspection(&boot, &TierPinObservation::NoUsableSelection).unwrap(),
             "Image: localhost:1/repo:latest\nSource: project config (repo:image)\nFile: /w/app/.agent-vm/config.toml\n"
         );
         assert!(
@@ -1840,6 +1985,183 @@ mod tests {
         }
     }
 
+    // --- The project config's `dockerfile` selection (ADR-0087 Phase 3) -------
+
+    /// A `ProjectDockerfile` over a real file in a scratch checkout.
+    fn project_dockerfile(dir: &Path) -> crate::config_pins::ProjectDockerfile {
+        let context = dir.join("app");
+        std::fs::create_dir_all(&context).unwrap();
+        let path = context.join("Dockerfile");
+        std::fs::write(&path, b"FROM scratch\n").unwrap();
+        let facts = crate::host_paths::opened_dir_facts(
+            &std::fs::File::open(&context).unwrap().into(),
+            &"the context",
+        )
+        .unwrap();
+        crate::config_pins::ProjectDockerfile::new(
+            crate::config_pins::dockerfile::ProjectDockerfileParts {
+                config: dir.join("config.toml"),
+                store: crate::project_config::ProjectTierPaths::uncaptured(dir.join("config.toml")),
+                key: crate::config_pins::PinRecordKey::dockerfile(
+                    crate::config_pins::PinKey::normalized(&path)
+                        .expect("a fixture path is a pin key"),
+                ),
+                path,
+                scope: crate::config_sources::SourceScope::Checkout,
+                bytes: b"FROM scratch\n".to_vec(),
+                context: std::fs::File::open(&context).unwrap().into(),
+                context_identity: crate::host_paths::FileIdentity {
+                    dev: facts.dev,
+                    ino: facts.ino,
+                },
+                revision: crate::config_pins::ProjectRevision::of(
+                    crate::host_paths::FileIdentity { dev: 1, ino: 2 },
+                    b"[project]\n",
+                ),
+                declared: crate::config_pins::DeclaredPinInventory::default(),
+                retained_keys: Default::default(),
+            },
+        )
+    }
+
+    fn dockerfile_images(dir: &Path) -> ConfiguredImages {
+        let dockerfile = project_dockerfile(dir);
+        ConfiguredImages::for_test(ImageTierFixture {
+            user: None,
+            project: None,
+            project_dockerfile: Some(dockerfile),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn the_project_dockerfile_wins_the_project_slot_and_never_reads_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dockerfile_images(dir.path());
+        assert!(images.project().is_none());
+        assert!(images.project_is_set());
+        let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
+        let (dockerfile, file) = boot
+            .project_dockerfile_paths()
+            .expect("the dockerfile is the selection");
+        assert_eq!(dockerfile, dir.path().join("app/Dockerfile"));
+        assert_eq!(file, dir.path().join("config.toml"));
+        // D2/R10: never the default tier, never redacted, and its reference is
+        // the launch build's internal tag, not an OCI reference.
+        assert!(!boot.is_default());
+        assert!(!boot.label().is_redacted());
+        assert_eq!(
+            boot.source().describe(),
+            format!(
+                "project config dockerfile {}",
+                crate::one_line::path(dockerfile)
+            )
+        );
+        assert!(
+            boot.reference()
+                .as_str()
+                .starts_with("agent-vm.invalid/dockerfile/")
+        );
+        // M2: the selection's tag is the load-validated lexical path's digest, the
+        // same value `LaunchBuild::approved` derives, so no later resolution can
+        // make the two disagree.
+        assert_eq!(
+            boot.reference().as_str(),
+            crate::launch_build::project_result_reference(dockerfile)
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(
+            boot.contract_display(),
+            format!(
+                "project config dockerfile {} (built as {})",
+                dockerfile.display(),
+                boot.reference().as_str()
+            )
+        );
+
+        // An override wins the selection without opening anything for the
+        // Dockerfile, and a typed --dockerfile is a different source entirely.
+        let overridden = select(
+            Some(override_for(
+                "localhost:1/o:latest",
+                OverrideSource::Environment,
+            )),
+            ConfiguredTiers::Read(&images),
+            &project(),
+        )
+        .unwrap();
+        assert!(overridden.project_dockerfile_paths().is_none());
+    }
+
+    #[test]
+    fn selected_dockerfile_names_the_one_selection_and_refuses_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dockerfile_images(dir.path());
+        let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
+        let selected = images
+            .selected_dockerfile(&boot)
+            .unwrap()
+            .expect("the tiers carry the selected Dockerfile");
+        assert_eq!(selected.path(), dir.path().join("app/Dockerfile"));
+
+        // A selection that names no Dockerfile asks for none.
+        let image_boot = select(
+            Some(override_for(
+                "localhost:1/o:latest",
+                OverrideSource::Environment,
+            )),
+            ConfiguredTiers::Read(&images),
+            &project(),
+        )
+        .unwrap();
+        assert!(images.selected_dockerfile(&image_boot).unwrap().is_none());
+
+        // A selection naming a Dockerfile these tiers lack is an internal error.
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = dockerfile_images(other.path());
+        assert!(elsewhere.selected_dockerfile(&boot).is_err());
+    }
+
+    #[test]
+    fn the_pin_row_is_pure_for_every_observation() {
+        use crate::config_pins::{PendingReason, PinState};
+        let hash = crate::config_pins::ContentHash::of(b"FROM scratch\n");
+        assert_eq!(
+            TierPinObservation::Selected(PinState::Approved { hash, active: true }).row(),
+            format!("Pin: approved {hash}\n")
+        );
+        assert_eq!(
+            TierPinObservation::Selected(PinState::Approved {
+                hash,
+                active: false
+            })
+            .row(),
+            format!("Pin: approved {hash} (not active)\n")
+        );
+        assert!(
+            TierPinObservation::Selected(PinState::Pending {
+                hash,
+                reason: PendingReason::NeverApproved
+            })
+            .row()
+            .contains("Pin: pending")
+        );
+        assert_eq!(
+            TierPinObservation::Overridden.row(),
+            "Pin: not checked (overridden)\n"
+        );
+        assert_eq!(
+            TierPinObservation::NoUsableSelection.row(),
+            "Pin: not checked\n"
+        );
+        assert!(
+            TierPinObservation::Unreadable
+                .row()
+                .contains("Pin: unreadable")
+        );
+    }
+
     /// `image show` prints the declaring file on its own `File:` line, and that
     /// path is measured like the source's (issue #420).
     #[test]
@@ -1852,7 +2174,7 @@ mod tests {
         });
         let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
 
-        let report = render_inspection(&boot).unwrap();
+        let report = render_inspection(&boot, &TierPinObservation::NoUsableSelection).unwrap();
 
         assert!(
             report.contains(&format!("File: {}", file.display())),

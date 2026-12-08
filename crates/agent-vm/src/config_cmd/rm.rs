@@ -148,7 +148,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
 
     let Some(pins) = finished.into_inner() else {
         return Err(anyhow::anyhow!(
-            "config rm: the config was removed but the source pin store was not reset"
+            "config rm: the config was removed but the pinned-file store was not reset"
         ));
     };
     match pins {
@@ -166,7 +166,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             if had_manifest {
                 writeln!(
                     err,
-                    "config: reset the source pin approvals in {}",
+                    "config: reset the pinned-file approvals in {}",
                     crate::one_line::quoted_path(&dir)
                 )
                 .context("writing `config rm` output")?;
@@ -176,7 +176,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
                 // finished; otherwise the warning above is the whole account of
                 // what the marker says now.
                 let outcome = if finalized {
-                    "finished a source pin removal that an earlier `config rm` started and did not complete"
+                    "finished a pinned-file removal that an earlier `config rm` started and did not complete"
                 } else {
                     "adopted the source pin removal marker an earlier `config rm` left, but did not finalize it"
                 };

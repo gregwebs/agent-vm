@@ -17,7 +17,13 @@ use super::*;
 use crate::config_authority::AuthorityRefusal;
 use crate::config_pins::store::*;
 
-fn key(path: &str) -> PinKey {
+/// The record key a source path pins, for the store APIs that take one.
+fn key(path: &str) -> PinRecordKey {
+    PinRecordKey::source(pin_key(path))
+}
+
+/// The bare path key, for the tests that are about `PinKey` itself.
+fn pin_key(path: &str) -> PinKey {
     PinKey::for_source(Path::new(path)).unwrap()
 }
 
@@ -90,6 +96,7 @@ impl Fixture {
                 activate: true,
             }],
             activate: Vec::new(),
+            witness: Vec::new(),
             retained_keys: vec![key(path)],
         };
         self.store().update(observed, &batch, now_ms).unwrap()
@@ -241,6 +248,10 @@ fn one_source(path: &str, active: &str, approved: &str) -> String {
     format!(r#"{{"path":"{path}","active":"{active}","approved":[{approved}]}}"#)
 }
 
+fn hash_of(hex: &str) -> ContentHash {
+    ContentHash::parse_hex(hex).unwrap()
+}
+
 fn approval(digest: &str, approved_ms: i64, active_ms: i64) -> String {
     format!(r#"{{"sha256":"{digest}","approved_ms":{approved_ms},"active_ms":{active_ms}}}"#)
 }
@@ -255,13 +266,20 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
     let current = Current::decode(good.as_bytes()).unwrap();
     assert_eq!(current.generation().reset_epoch, 1);
     assert!(current.is_approved(&key("/w/a.toml"), &hash(b"foo\n")));
+    assert_eq!(
+        current.records().keys().next().unwrap().purpose(),
+        PinPurpose::Source,
+        "every v1 record is a source"
+    );
 
+    // Dispatch is on `v` alone: v3 is newer, v0 is older, and a v1 payload read
+    // as v2 is damage rather than a silent retry.
     assert_eq!(
         decode_error(
             &valid_manifest_json(ID, 1, &one_source("/w/a.toml", H1, &approval(H1, 1, 2)))
-                .replace("\"v\":1", "\"v\":2")
+                .replace("\"v\":1", "\"v\":3")
         ),
-        DecodeFailure::Newer { v: 2 }
+        DecodeFailure::Newer { v: 3 }
     );
     assert_eq!(
         decode_error(
@@ -269,6 +287,14 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
                 .replace("\"v\":1", "\"v\":0")
         ),
         DecodeFailure::OlderVersion(0)
+    );
+    assert_eq!(
+        decode_error(
+            &valid_manifest_json(ID, 1, &one_source("/w/a.toml", H1, &approval(H1, 1, 2)))
+                .replace("\"v\":1", "\"v\":2")
+        ),
+        DecodeFailure::Undecodable,
+        "a v1 payload is not a v2 store"
     );
     assert_eq!(
         decode_error(&valid_manifest_json("nothex", 1, "")),
@@ -305,7 +331,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
                 one_source("/w/a.toml", H2, &approval(H2, 1, 1))
             )
         )),
-        DecodeFailure::Invalid("a duplicate source path")
+        DecodeFailure::Invalid("a duplicate (purpose, path) record")
     );
     assert_eq!(
         decode_error(&valid_manifest_json(
@@ -313,7 +339,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
             1,
             &one_source("/w//a.toml", H1, &approval(H1, 1, 1))
         )),
-        DecodeFailure::Invalid("a source path is not normalized absolute UTF-8")
+        DecodeFailure::Invalid("a pinned path is not normalized absolute UTF-8")
     );
     // Duplicate hash, active not approved, empty approved, negative clocks.
     assert_eq!(
@@ -326,7 +352,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
                 &format!("{},{}", approval(H1, 1, 1), approval(H1, 2, 2))
             )
         )),
-        DecodeFailure::Invalid("a source repeats an approved digest")
+        DecodeFailure::Invalid("a pin repeats an approved digest")
     );
     assert_eq!(
         decode_error(&valid_manifest_json(
@@ -334,7 +360,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
             1,
             &one_source("/w/a.toml", H2, &approval(H1, 1, 1))
         )),
-        DecodeFailure::Invalid("a source's active hash is not one of its approved digests")
+        DecodeFailure::Invalid("a pin's active hash is not one of its approved digests")
     );
     assert_eq!(
         decode_error(&valid_manifest_json(
@@ -342,7 +368,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
             1,
             &one_source("/w/a.toml", H1, "")
         )),
-        DecodeFailure::Invalid("a source has no approved digests")
+        DecodeFailure::Invalid("a pin has no approved digests")
     );
     assert_eq!(
         decode_error(&valid_manifest_json(
@@ -362,7 +388,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
             1,
             &one_source("/w/a.toml", &format!("{:064x}", 0), &seventeen)
         )),
-        DecodeFailure::Invalid("a source has more than 16 approved digests")
+        DecodeFailure::Invalid("a pin has more than 16 approved digests")
     );
 
     // The store bound is its own number, distinct from the declaration bound.
@@ -375,7 +401,7 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
         .join(",");
     assert_eq!(
         decode_error(&valid_manifest_json(ID, 1, &sixty_five)),
-        DecodeFailure::Invalid("more than 64 pinned source keys")
+        DecodeFailure::Invalid("more than 64 pinned keys")
     );
     // Exactly 64 is accepted, so the refusal is the bound and not something else.
     let sixty_four = (0..64)
@@ -383,7 +409,202 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
         .collect::<Vec<_>>()
         .join(",");
     let current = Current::decode(valid_manifest_json(ID, 1, &sixty_four).as_bytes()).unwrap();
-    assert_eq!(current.sources().len(), 64);
+    assert_eq!(current.records().len(), 64);
+}
+
+// ---- U14: the one pinned-file alias grammar ----
+
+#[test]
+fn the_pin_alias_is_the_dockerfile_or_a_source_name() {
+    assert_eq!(
+        PinAlias::parse(PinAlias::DOCKERFILE),
+        Some(PinAlias::Dockerfile)
+    );
+    assert_eq!(PinAlias::Dockerfile.to_string(), ":dockerfile");
+    // A source may be named `dockerfile`; that is exactly what `:dockerfile`
+    // keeps apart, in parsing and in printing.
+    let named = PinAlias::parse("dockerfile").expect("a source name");
+    assert_eq!(named, PinAlias::Source(SourceAlias::for_test("dockerfile")));
+    assert_eq!(named.to_string(), "dockerfile");
+    assert_ne!(Some(&named), PinAlias::parse(PinAlias::DOCKERFILE).as_ref());
+    for refused in [
+        ":Dockerfile",
+        ":",
+        "::dockerfile",
+        ":repo",
+        "",
+        ":dockerfile ",
+    ] {
+        assert_eq!(PinAlias::parse(refused), None, "{refused:?}");
+    }
+    // The display value separates the same two spellings and carries the key
+    // for the store only.
+    let source = PinSubjectDisplay::new(
+        named.clone(),
+        PathBuf::from("/w/dockerfile"),
+        PinRecordKey::source(pin_key("/w/dockerfile")),
+    );
+    let dockerfile = PinSubjectDisplay::new(
+        PinAlias::Dockerfile,
+        PathBuf::from("/w/dockerfile"),
+        PinRecordKey::dockerfile(pin_key("/w/dockerfile")),
+    );
+    assert_eq!(source.alias().to_string(), "dockerfile");
+    assert_eq!(dockerfile.alias().to_string(), ":dockerfile");
+    assert_eq!(source.escaped_path(), "/w/dockerfile");
+    assert_ne!(source.key(), dockerfile.key());
+    // The label a refusal prints names the kind without the store's spelling.
+    assert_eq!(
+        PinSubject::Dockerfile.label(),
+        "project dockerfile :dockerfile"
+    );
+    assert_eq!(
+        PinSubject::source_for_test("repo", Declaration::Entry(0), true).label(),
+        "sources[0] repo"
+    );
+}
+
+// ---- U26: the v2 wire, purpose separation and the v1 migration ----
+
+fn valid_manifest_v2_json(id: &str, epoch: u64, records: &str) -> String {
+    format!(r#"{{"v":2,"store_id":"{id}","reset_epoch":{epoch},"records":[{records}]}}"#)
+}
+
+fn one_record(purpose: &str, path: &str, active: &str, approved: &str) -> String {
+    format!(
+        r#"{{"purpose":"{purpose}","path":"{path}","active":"{active}","approved":[{approved}]}}"#
+    )
+}
+
+#[test]
+fn a_v2_record_is_qualified_by_its_purpose() {
+    // The same lexical path pins two independent records: a source's approval
+    // is never the Dockerfile's, and vice versa.
+    let both = format!(
+        "{},{}",
+        one_record("source", "/w/Dockerfile", H1, &approval(H1, 1, 1)),
+        one_record("dockerfile", "/w/Dockerfile", H2, &approval(H2, 1, 1))
+    );
+    let current = Current::decode(valid_manifest_v2_json(ID, 1, &both).as_bytes()).unwrap();
+    let source = PinRecordKey::source(pin_key("/w/Dockerfile"));
+    let dockerfile = PinRecordKey::dockerfile(pin_key("/w/Dockerfile"));
+    assert!(current.is_approved(&source, &hash_of(H1)));
+    assert!(!current.is_approved(&source, &hash_of(H2)));
+    assert!(current.is_approved(&dockerfile, &hash_of(H2)));
+    assert!(!current.is_approved(&dockerfile, &hash_of(H1)));
+    assert_eq!(source.purpose(), PinPurpose::Source);
+    assert_eq!(dockerfile.purpose(), PinPurpose::Dockerfile);
+
+    // A v1 store decodes a literal `/:dockerfile/P` path as a source path and
+    // never authorizes a Dockerfile record of that path.
+    let legacy = valid_manifest_json(
+        ID,
+        1,
+        &one_source("/:dockerfile/P", H1, &approval(H1, 1, 1)),
+    );
+    let current = Current::decode(legacy.as_bytes()).unwrap();
+    assert!(current.is_approved(
+        &PinRecordKey::source(PinKey::for_source(Path::new("/:dockerfile/P")).unwrap()),
+        &hash_of(H1)
+    ));
+    assert!(!current.is_approved(
+        &PinRecordKey::dockerfile(PinKey::for_source(Path::new("/:dockerfile/P")).unwrap()),
+        &hash_of(H1)
+    ));
+}
+
+#[test]
+fn v2_rejects_an_unknown_or_missing_purpose_and_duplicate_pairs() {
+    let good = one_record("source", "/w/a.toml", H1, &approval(H1, 1, 1));
+    for broken in [
+        good.replace("\"source\"", "\"script\""),
+        good.replace("\"purpose\":\"source\",", ""),
+    ] {
+        assert_eq!(
+            decode_error(&valid_manifest_v2_json(ID, 1, &broken)),
+            DecodeFailure::Undecodable,
+            "{broken}"
+        );
+    }
+    let dockerfile = one_record("dockerfile", "/w/a.toml", H2, &approval(H2, 1, 1));
+    // Both purposes of one path are legal; the same pair twice is not.
+    assert!(
+        Current::decode(valid_manifest_v2_json(ID, 1, &format!("{good},{dockerfile}")).as_bytes())
+            .is_ok()
+    );
+    assert_eq!(
+        decode_error(&valid_manifest_v2_json(ID, 1, &format!("{good},{good}"))),
+        DecodeFailure::Invalid("a duplicate (purpose, path) record")
+    );
+    assert_eq!(
+        decode_error(&valid_manifest_v2_json(
+            ID,
+            1,
+            &one_record("dockerfile", "/w//a.toml", H1, &approval(H1, 1, 1))
+        )),
+        DecodeFailure::Invalid("a pinned path is not normalized absolute UTF-8")
+    );
+}
+
+#[test]
+fn the_encoder_writes_the_v2_wire_and_a_v1_store_migrates_on_first_commit() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    // A v1 store on disk, hand-written, as the last release left it: two
+    // approved digests with the older one active.
+    let two = format!("{},{}", approval(H1, 1, 1), approval(H2, 2, 2));
+    let legacy = valid_manifest_json(ID, 1, &one_source("/w/a.toml", H1, &two));
+    std::fs::write(f.pins_path(), &legacy).unwrap();
+    std::fs::set_permissions(f.pins_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let observed = f.store().observe().unwrap();
+    // A no-op update republishes nothing: `retained_keys` protects the record
+    // and no candidate changes it.
+    let retained = PinRecordKey::source(pin_key("/w/a.toml"));
+    f.store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: Vec::new(),
+                activate: Vec::new(),
+                witness: Vec::new(),
+                retained_keys: vec![retained.clone()],
+            },
+            2_000,
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.pins_path()).unwrap(),
+        legacy,
+        "a read or a no-op update never republishes a v1 store"
+    );
+    // A mutating transaction migrates: the very first activation-only write
+    // republishes every record as v2, preserving generation and clocks.
+    let observed = f.store().observe().unwrap();
+    f.store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: Vec::new(),
+                activate: vec![(retained, hash_of(H2))],
+                witness: Vec::new(),
+                retained_keys: Vec::new(),
+            },
+            3_000,
+        )
+        .unwrap();
+    let migrated = std::fs::read_to_string(f.pins_path()).unwrap();
+    assert!(migrated.starts_with(r#"{"v":2,"#), "{migrated}");
+    assert!(migrated.contains(r#""purpose":"source""#), "{migrated}");
+    let current = Current::decode(migrated.as_bytes()).unwrap();
+    let record = PinRecordKey::source(pin_key("/w/a.toml"));
+    assert_eq!(current.generation().reset_epoch, 1);
+    assert!(current.is_approved(&record, &hash_of(H1)), "approvals kept");
+    assert!(current.is_approved(&record, &hash_of(H2)));
+    assert_eq!(
+        current.key_state(&record).unwrap().active,
+        hash_of(H2),
+        "the activation the transaction made survived the migration"
+    );
 }
 
 // ---- V7: the pure state machine ----
@@ -412,6 +633,7 @@ fn the_pure_state_machine_approves_switches_and_never_resurrects() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![k.clone()],
     };
     let receipts = current.apply_batch(&batch, 10).unwrap();
@@ -463,9 +685,9 @@ fn eviction_chooses_the_least_recently_active_and_protects_the_batch() {
             store_id: StoreId::parse_hex(ID).unwrap(),
             reset_epoch: 1,
         },
-        sources: std::collections::BTreeMap::new(),
+        records: std::collections::BTreeMap::new(),
     };
-    current.sources.insert(key("/w/a.toml"), state.clone());
+    current.records.insert(key("/w/a.toml"), state.clone());
     let new_digest = ContentHash::of(&[99]);
     let batch = CommitBatch {
         approve: vec![ApprovalCandidate {
@@ -475,6 +697,7 @@ fn eviction_chooses_the_least_recently_active_and_protects_the_batch() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![key("/w/a.toml")],
     };
     current.apply_batch(&batch, 1000).unwrap();
@@ -499,7 +722,7 @@ fn a_full_store_evicts_only_a_non_retained_historical_key() {
     let mut current = Current::empty(generation);
     for index in 0..64_u64 {
         let digest = ContentHash::of(&index.to_le_bytes());
-        current.sources.insert(
+        current.records.insert(
             key(&format!("/w/{index}.toml")),
             KeyState {
                 active: digest,
@@ -512,7 +735,7 @@ fn a_full_store_evicts_only_a_non_retained_historical_key() {
         );
     }
     let new_key = key("/w/new.toml");
-    let retained: Vec<PinKey> = (1..64)
+    let retained: Vec<PinRecordKey> = (1..64)
         .map(|index| key(&format!("/w/{index}.toml")))
         .collect();
     let batch = CommitBatch {
@@ -523,10 +746,11 @@ fn a_full_store_evicts_only_a_non_retained_historical_key() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: retained.clone(),
     };
     current.apply_batch(&batch, 1000).unwrap();
-    assert_eq!(current.sources().len(), 64);
+    assert_eq!(current.records().len(), 64);
     assert!(current.key_state(&new_key).is_some());
     assert!(current.key_state(&key("/w/0.toml")).is_none());
     for retained_key in retained {
@@ -700,10 +924,12 @@ fn a_first_commit_writes_the_hand_written_manifest_snapshot_and_live_header() {
     let generation = outcome.generation;
     assert_eq!(generation.reset_epoch, 1);
 
+    // The canonical wire is v2 and every record names its purpose: this is the
+    // one shape a mutation writes, so a v1 store migrates on first write.
     let expected = format!(
         concat!(
-            r#"{{"v":1,"store_id":"{}","reset_epoch":1,"sources":["#,
-            r#"{{"path":"/w/a.toml","active":"{}","approved":["#,
+            r#"{{"v":2,"store_id":"{}","reset_epoch":1,"records":["#,
+            r#"{{"purpose":"source","path":"/w/a.toml","active":"{}","approved":["#,
             r#"{{"sha256":"{}","approved_ms":1000,"active_ms":1000}}"#,
             r#"]}}]}}"#
         ),
@@ -747,7 +973,7 @@ fn a_never_created_store_diffs_against_an_empty_baseline() {
             }],
         )
         .unwrap();
-    assert!(diff.current.sources().is_empty());
+    assert!(diff.current.records().is_empty());
     assert!(diff.snapshots.is_empty());
     assert!(diff.unavailable.is_empty());
 }
@@ -808,6 +1034,7 @@ fn a_crashed_post_rename_finalization_is_committed_with_a_warning() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![key],
     };
     let outcome = store.update(&observed, &batch, 1000).unwrap();
@@ -876,6 +1103,7 @@ fn a_post_rename_rotation_header_is_rolled_forward_by_the_next_writer() {
     let batch = CommitBatch {
         approve: Vec::new(),
         activate: vec![(key("/w/a.toml"), hash(b"foo\n"))],
+        witness: Vec::new(),
         retained_keys: vec![key("/w/a.toml")],
     };
     f.store().update(&observed, &batch, 2000).unwrap();
@@ -984,6 +1212,79 @@ fn reset_force_repairs_a_corrupt_header_and_bumps_past_u64_max() {
     let error = f.store().reset(ResetMode::Normal).unwrap_err();
     assert!(matches!(error, WriteError::EpochExhausted), "{error:?}");
     assert_eq!(std::fs::read(f.pins_path()).unwrap(), manifest);
+}
+
+// ---- R11/M6: the bounded read's schema boundary ----
+
+/// M6/R11: an oversized manifest is classified by the schema **the decoder**
+/// reads, not by the lock header's version.
+///
+/// A known-schema manifest that is merely too large is damage, which the removal
+/// (`config rm`) and `--force` repair can recover; only a version above this
+/// build's own is `Newer`, and that one is neither recovered nor modified. The old
+/// `v > 1` test made a v2 store report as newer, so a v2-capable binary could not
+/// remove it.
+#[test]
+fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
+    const OVERSIZED: usize = 1_048_576 + 1;
+    for version in [1_u32, 2, 3] {
+        let f = Fixture::new();
+        let dir = f.create_store_dir();
+        let generation = LiveGeneration {
+            store_id: StoreId::parse_hex(ID).unwrap(),
+            reset_epoch: 1,
+        };
+        f.write_lock_record(&LockHeader::Live(generation));
+        let mut text = format!("{{\"v\":{version},\"pad\":\"");
+        text.push_str(&"x".repeat(OVERSIZED - text.len() - 2));
+        text.push_str("\"}");
+        let bytes = text.into_bytes();
+        assert!(
+            bytes.len() > 1_048_576,
+            "the manifest is over the read bound"
+        );
+        std::fs::write(f.pins_path(), &bytes).unwrap();
+        std::fs::set_permissions(f.pins_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let problem = f.store().read_state().unwrap_err();
+        if version > 2 {
+            assert!(
+                matches!(problem, Problem::Newer { v } if v == version),
+                "an oversized v{version} manifest is {problem:?}"
+            );
+        } else {
+            assert!(
+                matches!(problem, Problem::Damaged(Damage::TooLarge)),
+                "an oversized v{version} manifest is {problem:?}, not newer"
+            );
+        }
+
+        // The forced path is what the removal and `--force` repair use: a
+        // known-schema oversized manifest is recoverable, a newer one is refused
+        // and left exactly as it was.
+        match version {
+            3 => {
+                let error = f.store().reset(ResetMode::Force).unwrap_err();
+                assert!(matches!(error, WriteError::Newer { v: 3 }), "{error:?}");
+                assert_eq!(
+                    std::fs::read(f.pins_path()).unwrap(),
+                    bytes,
+                    "a newer store is never modified"
+                );
+            }
+            _ => {
+                f.store()
+                    .reset(ResetMode::Force)
+                    .expect("a known-schema oversized manifest is recoverable");
+                assert_ne!(
+                    std::fs::read(f.pins_path()).unwrap(),
+                    bytes,
+                    "the recovery published a new manifest"
+                );
+            }
+        }
+        assert!(dir.exists());
+    }
 }
 
 // ---- #739 removal: a revocation barrier, not just an unlink ----
@@ -1381,6 +1682,7 @@ fn a_non_replaceable_snapshot_target_fails_before_the_manifest_rename() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![key("/w/a.toml")],
     };
     let observed = f.observe();
@@ -1415,6 +1717,7 @@ fn two_commits_against_one_store_serialize_on_the_lock() {
                     activate: true,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: vec![key],
             };
             barrier.wait();
@@ -1452,7 +1755,7 @@ fn two_commits_against_one_store_serialize_on_the_lock() {
             }],
         )
         .unwrap();
-    assert_eq!(diff.current.sources().len(), 1);
+    assert_eq!(diff.current.records().len(), 1);
     assert_eq!(
         diff.current
             .key_state(&key("/w/a.toml"))
@@ -1561,7 +1864,7 @@ fn encoding_enforces_the_key_and_approval_caps() {
     let mut current = Current::empty(generation);
     for index in 0..65_u64 {
         let digest = ContentHash::of(&index.to_le_bytes());
-        current.sources.insert(
+        current.records.insert(
             key(&format!("/w/{index}.toml")),
             KeyState {
                 active: digest,
@@ -1585,7 +1888,7 @@ fn encoding_enforces_the_key_and_approval_caps() {
 
 fn review(state: &DiffState, path: &str, candidate: &[u8]) -> String {
     let key = key(path);
-    let source = super::PendingSource::for_tests(key, candidate.to_vec());
+    let source = super::PendingSource::for_tests(key.path().clone(), candidate.to_vec());
     let pending = diff::PendingReview::of(&source, state);
     diff::render_review(std::slice::from_ref(&pending)).expect("the fixture is within every cap")
 }
@@ -1759,6 +2062,7 @@ fn a_replaced_lock_inode_is_not_the_observed_lock() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![key("/w/a.toml")],
     };
     let error = f.store().update(&observed, &batch, 2000).unwrap_err();
@@ -1789,6 +2093,7 @@ fn a_lock_replaced_while_committing_cannot_publish_a_second_manifest() {
             activate: true,
         }],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![reviewer_key.clone()],
     };
     let mut peer_published = false;
@@ -1813,6 +2118,7 @@ fn a_lock_replaced_while_committing_cannot_publish_a_second_manifest() {
                     activate: true,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: vec![peer],
             };
             f.store().update(&peer_observed, &peer_batch, 2500).unwrap();
@@ -1925,6 +2231,7 @@ fn a_failed_move_aside_recreation_leaves_a_readable_store() {
                 activate: true,
             }],
             activate: Vec::new(),
+            witness: Vec::new(),
             retained_keys: vec![key("/w/a.toml")],
         };
         let observed = f.observe();
@@ -1980,7 +2287,7 @@ fn a_failed_move_aside_recreation_leaves_a_readable_store() {
         )
         .unwrap();
     assert_eq!(state.generation, generation);
-    assert_eq!(state.current.sources().len(), 2);
+    assert_eq!(state.current.records().len(), 2);
     assert!(state.snapshots.contains_key(&hash(a)));
     assert!(state.snapshots.contains_key(&hash(b)));
 }
@@ -1999,9 +2306,10 @@ fn an_activation_that_assumes_an_unapproved_digest_is_stale() {
         reset_epoch: 1,
     };
     let mut current = Current::empty(generation);
-    let batch = |activate: Vec<(PinKey, ContentHash)>| CommitBatch {
+    let batch = |activate: Vec<(PinRecordKey, ContentHash)>| CommitBatch {
         approve: Vec::new(),
         activate,
+        witness: Vec::new(),
         retained_keys: Vec::new(),
     };
     let assumed = hash(b"foo\n");
@@ -2022,6 +2330,7 @@ fn an_activation_that_assumes_an_unapproved_digest_is_stale() {
                     activate: true,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: vec![key("/w/a.toml")],
             },
             1_000,
@@ -2052,6 +2361,7 @@ fn a_concurrently_evicted_assumed_approval_refuses_the_whole_batch() {
                 activate: index == 0,
             }],
             activate: Vec::new(),
+            witness: Vec::new(),
             retained_keys: vec![source_key.clone()],
         };
         f.store()
@@ -2081,6 +2391,7 @@ fn a_concurrently_evicted_assumed_approval_refuses_the_whole_batch() {
                 activate: false,
             }],
             activate: Vec::new(),
+            witness: Vec::new(),
             retained_keys: vec![source_key.clone()],
         };
         f.store().update(&observed, &batch, 2_000).unwrap();
@@ -2110,6 +2421,7 @@ fn a_concurrently_evicted_assumed_approval_refuses_the_whole_batch() {
             activate: true,
         }],
         activate: vec![(source_key.clone(), assumed)],
+        witness: Vec::new(),
         retained_keys: vec![source_key.clone(), second.clone()],
     };
     let error = f.store().update(&reviewed, &batch, 3_000).unwrap_err();
@@ -2243,10 +2555,9 @@ const SENTINEL: &str = "SENTINEL-736-PENDING-BYTES";
 fn sentinel_pending() -> PendingSource {
     let candidate = SENTINEL.as_bytes().to_vec();
     PendingSource {
-        alias: SourceAlias::for_test("repo"),
-        declared: Declaration::Entry(0),
+        subject: PinSubject::source_for_test("repo", Declaration::Entry(0), true),
         scope: SourceScope::External,
-        allow: true,
+        display_path: PathBuf::from("/w/sentinel.toml"),
         hash: ContentHash::of(&candidate),
         key: key("/w/sentinel.toml"),
         reason: PendingReason::NeverApproved,
@@ -2349,6 +2660,7 @@ fn no_debug_form_of_a_commit_batch_carries_approved_bytes() {
     let batch = CommitBatch {
         approve: vec![candidate],
         activate: Vec::new(),
+        witness: Vec::new(),
         retained_keys: vec![key("/w/sentinel.toml")],
     };
     let carrier = debug_forms(&batch);
@@ -2560,4 +2872,342 @@ fn a_store_with_no_lock_is_not_touched_by_a_leftover_sweep() {
     ));
     assert!(snapshot.exists(), "nothing was removed");
     assert!(!f.lock_path().exists(), "the sweep created a lock");
+}
+
+// --- The project Dockerfile's pin (ADR-0087 Phase 4, U15/U18/S4/S5 rows) -----
+
+use crate::config_pins::dockerfile::DockerfilePin;
+use crate::host_paths::FileIdentity;
+
+impl Fixture {
+    /// A `ProjectDockerfile` over this fixture's store, as one load reads it.
+    fn dockerfile(&self, name: &str, body: &[u8]) -> ProjectDockerfile {
+        let root = self.base_path().join("checkout");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(name);
+        std::fs::write(&path, body).unwrap();
+        self.dockerfile_at(&path, body)
+    }
+
+    fn dockerfile_at(&self, path: &Path, body: &[u8]) -> ProjectDockerfile {
+        let parent = path.parent().expect("a fixture Dockerfile has a parent");
+        let context = std::fs::File::open(parent).unwrap();
+        let facts = crate::host_paths::opened_dir_facts(&context.into(), &"the context").unwrap();
+        let key = PinRecordKey::dockerfile(PinKey::normalized(path).unwrap());
+        let tier = self.store().tier_for_tests();
+        ProjectDockerfile::new(crate::config_pins::dockerfile::ProjectDockerfileParts {
+            config: tier.config.clone(),
+            store: tier,
+            key: key.clone(),
+            path: path.to_path_buf(),
+            scope: crate::config_sources::SourceScope::Checkout,
+            bytes: body.to_vec(),
+            context: std::fs::File::open(parent).unwrap().into(),
+            context_identity: FileIdentity {
+                dev: facts.dev,
+                ino: facts.ino,
+            },
+            revision: ProjectRevision::of(
+                FileIdentity { dev: 1, ino: 2 },
+                b"[project]\nproject = \"p\"\n",
+            ),
+            declared: DeclaredPinInventory::new(vec![(
+                PinAlias::Dockerfile,
+                Some(ContentHash::of(body)),
+            )]),
+            retained_keys: [key].into_iter().collect(),
+        })
+    }
+
+    fn dockerfile_with_inventory(
+        &self,
+        path: &Path,
+        body: &[u8],
+        inventory: Vec<(PinAlias, Option<ContentHash>)>,
+        extra_keys: Vec<PinRecordKey>,
+    ) -> ProjectDockerfile {
+        let mut dockerfile = self.dockerfile_at(path, body);
+        let mut retained: std::collections::BTreeSet<PinRecordKey> =
+            extra_keys.into_iter().collect();
+        retained.insert(dockerfile.key().clone());
+        let parent = path.parent().unwrap();
+        let context = std::fs::File::open(parent).unwrap();
+        let facts = crate::host_paths::opened_dir_facts(&context.into(), &"the context").unwrap();
+        let tier = self.store().tier_for_tests();
+        dockerfile =
+            ProjectDockerfile::new(crate::config_pins::dockerfile::ProjectDockerfileParts {
+                config: tier.config.clone(),
+                store: tier,
+                key: PinRecordKey::dockerfile(PinKey::normalized(path).unwrap()),
+                path: path.to_path_buf(),
+                scope: crate::config_sources::SourceScope::Checkout,
+                bytes: body.to_vec(),
+                context: std::fs::File::open(parent).unwrap().into(),
+                context_identity: FileIdentity {
+                    dev: facts.dev,
+                    ino: facts.ino,
+                },
+                revision: ProjectRevision::of(FileIdentity { dev: 1, ino: 2 }, b"[project]\n"),
+                declared: DeclaredPinInventory::new(inventory),
+                retained_keys: retained,
+            });
+        dockerfile
+    }
+
+    fn approve_dockerfile(&self, dockerfile: &ProjectDockerfile, activate: bool, now_ms: i64) {
+        let observed = self.observe();
+        let batch = CommitBatch {
+            approve: vec![ApprovalCandidate {
+                key: dockerfile.key().clone(),
+                hash: dockerfile.hash(),
+                bytes: dockerfile.bytes().to_vec(),
+                activate,
+            }],
+            activate: Vec::new(),
+            witness: Vec::new(),
+            retained_keys: vec![dockerfile.key().clone()],
+        };
+        self.store().update(&observed, &batch, now_ms).unwrap();
+    }
+}
+
+#[test]
+fn a_dockerfile_lookup_decides_pending_then_approved_and_its_pin_state() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let dockerfile = fixture.dockerfile("Dockerfile", b"FROM scratch\n");
+
+    match dockerfile.check().unwrap() {
+        DockerfilePin::Pending(unapproved) => {
+            assert_eq!(unapproved.reason(), PendingReason::NeverApproved);
+            assert_eq!(unapproved.hash(), dockerfile.hash());
+            let text = unapproved.to_string();
+            assert!(
+                text.contains("the project dockerfile") && text.contains(":dockerfile"),
+                "the refusal names the subject: {text}"
+            );
+        }
+        DockerfilePin::Approved(_) => panic!("a never-approved digest cannot be approved"),
+    }
+    assert_eq!(
+        dockerfile.pin_state().unwrap(),
+        PinState::Pending {
+            hash: dockerfile.hash(),
+            reason: PendingReason::NeverApproved
+        }
+    );
+
+    fixture.approve_dockerfile(&dockerfile, true, 1);
+    let approved = match dockerfile.check().unwrap() {
+        DockerfilePin::Approved(approved) => approved,
+        DockerfilePin::Pending(_) => panic!("the approved digest must be approved"),
+    };
+    assert!(approved.pin().active());
+    assert_eq!(approved.pin().hash(), dockerfile.hash());
+    assert_eq!(approved.bytes(), b"FROM scratch\n");
+    assert!(
+        approved.inactive_update().is_none(),
+        "a fresh approval is active inside its own commit"
+    );
+    assert_eq!(
+        dockerfile.pin_state().unwrap(),
+        PinState::Approved {
+            hash: dockerfile.hash(),
+            active: true
+        }
+    );
+}
+
+#[test]
+fn an_approved_but_inactive_digest_yields_one_inactive_update_that_records() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let first = fixture.dockerfile("Dockerfile", b"FROM scratch\n");
+    fixture.approve_dockerfile(&first, true, 1);
+    let second = fixture.dockerfile_at(first.path(), b"FROM scratch\nRUN true\n");
+    fixture.approve_dockerfile(&second, false, 2);
+
+    // Reverting the file to the second approved version: no review, and the
+    // launch owes it one active recording.
+    let approved = match second.check().unwrap() {
+        DockerfilePin::Approved(approved) => approved,
+        DockerfilePin::Pending(_) => panic!("an approved digest needs no review"),
+    };
+    assert!(!approved.pin().active());
+    let update = approved
+        .inactive_update()
+        .expect("an approved-but-inactive digest has an update");
+    crate::pins_cmd::record_dockerfile_active_in(&update).unwrap();
+    assert_eq!(
+        second.pin_state().unwrap(),
+        PinState::Approved {
+            hash: second.hash(),
+            active: true
+        }
+    );
+}
+
+#[test]
+fn the_inactive_update_carries_its_approval_and_a_reset_makes_recording_a_no_op() {
+    // S5: the update is derived from the approving lookup's own observation, not
+    // from a reread. A store reset (or a replaced store) between the approval and
+    // the recording is the existing silent no-op: nothing is recorded into a
+    // store this launch never read.
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let first = fixture.dockerfile("Dockerfile", b"FROM scratch\n");
+    fixture.approve_dockerfile(&first, true, 1);
+    let second = fixture.dockerfile_at(first.path(), b"FROM scratch\nRUN true\n");
+    fixture.approve_dockerfile(&second, false, 2);
+    let approved = match second.check().unwrap() {
+        DockerfilePin::Approved(approved) => approved,
+        DockerfilePin::Pending(_) => panic!("both digests are approved"),
+    };
+    let update = approved.inactive_update().expect("inactive update");
+    assert_eq!(
+        approved.observed(),
+        fixture.observe(),
+        "the update comes from the read that approved the bytes"
+    );
+
+    // The store is reset between the approval and the recording.
+    fixture.store().reset(ResetMode::Normal).unwrap();
+    crate::pins_cmd::record_dockerfile_active_in(&update).unwrap();
+    assert_eq!(
+        second.pin_state().unwrap(),
+        PinState::Pending {
+            hash: second.hash(),
+            reason: PendingReason::NeverApproved
+        },
+        "the reset removed the approval; the recording was a no-op"
+    );
+    assert!(
+        approved.inactive_update().is_some(),
+        "the decision belongs to the approving read, not to a later reread"
+    );
+}
+
+/// M5: a peer records this review's candidate **before** the commit reaches the
+/// lock. For a Dockerfile the receipt is honest — someone did approve those bytes
+/// — but only a launch may move the active digest (R16), so the peer's activation
+/// survives. The sources control below keeps activation where it belongs.
+#[test]
+fn a_peer_won_dockerfile_approval_never_moves_the_active_digest() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let a = fixture.dockerfile("Dockerfile", b"FROM scratch\n");
+    // A peer approves A and a launch then moves the active digest forward to B.
+    fixture.approve_dockerfile(&a, true, 1);
+    let b = fixture.dockerfile_at(a.path(), b"FROM scratch\nRUN true\n");
+    fixture.approve_dockerfile(&b, true, 2);
+
+    // This invocation reviewed A while it was still pending, so its candidate
+    // activates; the commit is what discovers the peer got there first.
+    let observed = fixture.observe();
+    let batch = CommitBatch {
+        approve: vec![ApprovalCandidate {
+            key: a.key().clone(),
+            hash: a.hash(),
+            bytes: a.bytes().to_vec(),
+            activate: true,
+        }],
+        activate: Vec::new(),
+        witness: Vec::new(),
+        retained_keys: vec![a.key().clone()],
+    };
+    let outcome = fixture.store().update(&observed, &batch, 3).unwrap();
+    assert_eq!(outcome.receipts[0].kind, ReceiptKind::AlreadyApproved);
+    assert_eq!(
+        a.pin_state().unwrap(),
+        PinState::Approved {
+            hash: a.hash(),
+            active: false
+        },
+        "`config approve` cannot move a Dockerfile active digest"
+    );
+    assert_eq!(
+        b.pin_state().unwrap(),
+        PinState::Approved {
+            hash: b.hash(),
+            active: true
+        },
+        "the peer's activation stands"
+    );
+}
+
+/// The same interleaving for a source: activation is what a fresh approval
+/// records, so a peer-won source candidate still becomes active (M5's control).
+#[test]
+fn a_peer_won_source_approval_still_activates() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    fixture.commit("/w/a.toml", b"one\n", 1);
+    fixture.commit("/w/a.toml", b"two\n", 2);
+    let observed = fixture.observe();
+    let batch = CommitBatch {
+        approve: vec![ApprovalCandidate {
+            key: key("/w/a.toml"),
+            hash: hash(b"one\n"),
+            bytes: b"one\n".to_vec(),
+            activate: true,
+        }],
+        activate: Vec::new(),
+        witness: Vec::new(),
+        retained_keys: vec![key("/w/a.toml")],
+    };
+    let outcome = fixture.store().update(&observed, &batch, 3).unwrap();
+    assert_eq!(outcome.receipts[0].kind, ReceiptKind::AlreadyApproved);
+    let published = std::fs::read(fixture.pins_path()).unwrap();
+    let current = Current::decode(&published).unwrap();
+    assert_eq!(
+        current.key_state(&key("/w/a.toml")).unwrap().active,
+        hash(b"one\n"),
+        "the peer-won source approval activated its digest"
+    );
+}
+
+#[test]
+fn the_pending_dockerfile_refusal_prints_the_exact_expect_set() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let source_key = key("/w/other.toml");
+    let body = b"FROM scratch\n";
+    let path = fixture.base_path().join("checkout/Dockerfile");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    // S4: the inventory is the complete declared set, the Dockerfile last.
+    let dockerfile = fixture.dockerfile_with_inventory(
+        &path,
+        body,
+        vec![
+            (
+                PinAlias::Source(crate::config_sources::SourceAlias::for_test("repo")),
+                Some(hash(b"other")),
+            ),
+            (PinAlias::Dockerfile, Some(hash(body))),
+        ],
+        vec![source_key],
+    );
+    let text = match dockerfile.check().unwrap() {
+        DockerfilePin::Pending(unapproved) => unapproved.to_string(),
+        DockerfilePin::Approved(_) => panic!("nothing is approved"),
+    };
+    // One `sha256:` per digest: `ContentHash`'s `Display` already carries it, so
+    // the flag adds none of its own (M3).
+    assert!(
+        text.contains(&format!(
+            "--expect repo={} --expect :dockerfile={}",
+            hash(b"other"),
+            hash(body)
+        )),
+        "the exact --expect set, one flag per declared pin: {text}"
+    );
+    assert!(
+        !text.contains("sha256:sha256:"),
+        "no digest is printed with two prefixes: {text}"
+    );
+    assert!(
+        text.contains("review it with `agent-vm config diff :dockerfile`"),
+        "the review advice names the alias: {text}"
+    );
 }

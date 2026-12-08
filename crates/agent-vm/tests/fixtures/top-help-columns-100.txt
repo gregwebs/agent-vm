@@ -3,7 +3,8 @@ Sandboxed microVMs for AI coding agents.
 Usage: agent-vm [OPTIONS] <COMMAND>
 
 Commands:
-  setup      Acquire and verify the boot image (run once first)
+  setup      Acquire and verify the boot image (run once first); builds and verifies the project's
+             approved Dockerfile when its config declares one
   msb        Forward arguments to the bundled `msb` with agent-vm's MSB_HOME/MSB_PATH pinned (e.g.
              `agent-vm msb ls`, `agent-vm msb status`). Relies on `needs_msb_setup` staying true for
              this variant — see main()
@@ -268,8 +269,8 @@ Image:
           The build context is the Dockerfile's own directory; both are resolved from the current
           directory. Every such launch builds (Docker's build cache is the only reuse) and boots
           exactly what it built, without an image approval. Cannot be combined with --image;
-          AGENT_VM_IMAGE_TAG and config `image` are ignored for this launch. There is deliberately
-          no environment variable or config setting: only typing it builds. For build options or a
+          AGENT_VM_IMAGE_TAG and a project config `image` or `dockerfile` are ignored for this
+          launch. No environment variable or user config can request a build. For build options or a
           reusable name, use `agent-vm image build` and --image.
 
       --image <REF>

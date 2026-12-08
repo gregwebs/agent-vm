@@ -519,13 +519,23 @@ pub(crate) async fn prepare_selected(
     boot: &BootImage,
     project: &ProjectDir,
 ) -> Result<PreparedSelection> {
-    // A launch build has no approval to consume, and treating its internal tag as
-    // an OCI source here would first-pin it and turn on `IfMissing` + `.insecure()`
-    // for that name — the exposure `prepare_unpinned` exists to prevent.
-    // Structurally unreachable (`run::launch` branches on the same fact), so a
-    // mismatch is an internal error, not a user error.
-    if matches!(boot.source(), ImageSource::LaunchBuild(_)) {
-        bail!("internal error: a launch build is prepared by prepare_unpinned, never by pinning");
+    // A launch build — typed, or the project config's `dockerfile` — has no
+    // approval to consume, and treating its internal tag as an OCI source here
+    // would first-pin it and turn on `IfMissing` + `.insecure()` for that name:
+    // the exposure `prepare_unpinned` exists to prevent. For a launch this is
+    // unreachable (`run::launch` branches on the same fact), so it is an internal
+    // error there; `setup` and bare `image pull` reach it until they learn the
+    // project route (ADR-0087 R20/R21), and the sentence says which selection
+    // refused rather than claiming a bug without one.
+    match boot.source() {
+        ImageSource::LaunchBuild(_) => bail!(
+            "internal error: a launch build is prepared by prepare_unpinned, never by pinning"
+        ),
+        ImageSource::ProjectDockerfile { .. } => bail!(
+            "the project config names a dockerfile, which is built for a launch rather than \
+             acquired as an image; nothing was prepared"
+        ),
+        _ => {}
     }
     let label = boot.label();
     let target = match OciTarget::parse(boot.reference().as_str()) {
@@ -847,6 +857,11 @@ pub(crate) fn cached_request_labels(
 ) -> crate::image_requests::CachedLabels {
     use crate::image_acquire::CachedLabelsRead;
     use crate::image_requests::CachedLabels;
+    // A project Dockerfile builds on every launch, so nothing is cached under its
+    // internal tag and its requests are known only after the build (R22).
+    if boot.project_dockerfile_paths().is_some() {
+        return CachedLabels::LaunchBuild;
+    }
     let parse_reference = |text: &str| text.parse::<microsandbox_image::Reference>().ok();
     match OciTarget::parse(boot.reference().as_str()) {
         Ok(target) => {

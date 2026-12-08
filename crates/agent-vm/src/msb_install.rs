@@ -725,17 +725,21 @@ pub fn ensure_msb_home(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating MSB_HOME at {}", dir.display()))?;
 
-    // Opt-in only: redirect the OCI image cache at the shared
-    // `~/.microsandbox/cache` a separately-installed msb uses. Off by
-    // default; when unset/falsey we do NOT read or write config.json at all
-    // (today's behaviour). db/tls/secrets/sandboxes stay private under
-    // MSB_HOME. See doc comment above + docs/operations/troubleshooting.md's *Shared microsandbox
-    // image cache*.
+    configure_shared_cache(dir)
+}
+
+/// The opt-in shared-cache step of [`ensure_msb_home`], split out so the project
+/// Dockerfile's descriptor-built runtime state gets exactly the same behaviour.
+///
+/// Off by default: with the flag unset/falsey neither `config.json` nor the
+/// shared cache is read or written. With it set, the shared cache is created and
+/// `paths.cache` is merge-written into `MSB_HOME/config.json` (same refusals as
+/// today). `dir` must already exist.
+pub fn configure_shared_cache(dir: &Path) -> Result<()> {
     if crate::env_flag::enabled(SHARE_MSB_CACHE_ENV) {
         let cache_dir = resolve_shared_cache_dir()?;
         write_shared_cache_config(dir, &cache_dir)?;
     }
-
     Ok(())
 }
 

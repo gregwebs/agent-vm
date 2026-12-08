@@ -3,7 +3,8 @@ Sandboxed microVMs for AI coding agents.
 Usage: agent-vm [OPTIONS] <COMMAND>
 
 Commands:
-  setup      Acquire and verify the boot image (run once first)
+  setup      Acquire and verify the boot image (run once first); builds and verifies the project's
+             approved Dockerfile when its config declares one
   msb        Forward arguments to the bundled `msb` with agent-vm's MSB_HOME/MSB_PATH pinned (e.g.
              `agent-vm msb ls`, `agent-vm msb status`). Relies on `needs_msb_setup` staying true for
              this variant — see main()

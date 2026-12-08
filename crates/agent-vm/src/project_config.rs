@@ -552,6 +552,18 @@ impl CheckoutBoundary {
         }
     }
 
+    /// The boundary roots (the captured project root and every enclosing Git
+    /// worktree root). The Dockerfile staging admission compares each walked
+    /// component against them.
+    pub(crate) fn roots(&self) -> &[PathBuf] {
+        &self.boundary_roots
+    }
+
+    /// The boundary identities as `(dev, ino)` pairs.
+    pub(crate) fn identities(&self) -> Vec<(u64, u64)> {
+        self.boundary_ids.iter().copied().collect()
+    }
+
     /// True when the opened directory (identity) or its cursor path is inside the
     /// boundary. IDs are checked first because an opened component cannot lie
     /// about its own descriptor, while a spelling can.
@@ -1090,6 +1102,48 @@ pub(crate) struct UntrustedSourceRead {
     /// reopened.
     pub(crate) bytes: Vec<u8>,
     pub(crate) identity: crate::host_paths::FileIdentity,
+    /// The final component's parent, duplicated from the descriptor the walk
+    /// last proved: a held context for a project Dockerfile build (ADR-0087
+    /// R25). `None` unless the route asked for it.
+    pub(crate) parent: Option<std::os::fd::OwnedFd>,
+    /// The same parent's identity, held whatever the route asked for, so a
+    /// caller can describe (and compare) the directory the file was read in.
+    pub(crate) parent_identity: crate::host_paths::FileIdentity,
+}
+
+/// Whether the walk may follow the **final** component when it is a symlink.
+///
+/// A `[[sources]]` entry may: its approved bytes are the target's. A project
+/// Dockerfile may not (ADR-0087 D6): the approved *name* and the built file
+/// would part ways if the link were retargeted between approval and build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalSymlink {
+    Follow,
+    Refuse,
+}
+
+/// One untrusted route to walk: the path, how it was spelled, and the two
+/// policies the walk applies at its last step.
+///
+/// A named value rather than four positional arguments, because the two
+/// booleans and the enum cannot be told apart by a reader or a compiler.
+#[derive(Clone, Copy)]
+pub(crate) struct UntrustedRoute<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) spelled_relative: bool,
+    pub(crate) final_symlink: FinalSymlink,
+    pub(crate) retain_parent: bool,
+}
+
+impl<'a> From<&'a crate::config_sources::SourceEntry> for UntrustedRoute<'a> {
+    fn from(entry: &'a crate::config_sources::SourceEntry) -> Self {
+        Self {
+            path: entry.path(),
+            spelled_relative: entry.is_spelled_relative(),
+            final_symlink: FinalSymlink::Follow,
+            retain_parent: false,
+        }
+    }
 }
 
 /// Why an untrusted route did not produce bytes.
@@ -1111,6 +1165,8 @@ pub(crate) enum UntrustedReadError {
     CheckoutHardLinked(u64),
     TooLarge,
     NotRegular,
+    /// The final component is a symlink and the route refuses to follow one.
+    FinalSymlink,
     Io(anyhow::Error),
 }
 
@@ -1134,14 +1190,49 @@ fn untrusted_dir_facts(
 /// `boundary` is `None` only for routes with no captured root (test fixtures);
 /// production callers pass [`RouteAnchor::checkout_boundary`], whose root
 /// identity is the capture's.
-#[cfg_attr(not(test), allow(dead_code))] // Phase 4's untrusted route walker
 pub(crate) fn read_untrusted_source_route(
     entry: &crate::config_sources::SourceEntry,
     route: &RouteAnchor,
     boundary: Option<&CheckoutBoundary>,
     max_bytes: u64,
 ) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
-    read_untrusted_source_route_checkpointed(entry, route, boundary, max_bytes, |_| {})
+    read_untrusted_route(
+        UntrustedRoute::from(entry),
+        route,
+        boundary,
+        max_bytes,
+        |_| {},
+    )
+}
+
+/// Walk any untrusted pinned route from `/` by descriptor and read it once.
+///
+/// The one walk both a `[[sources]]` entry and the project's Dockerfile take, so
+/// the confinement (every directory opened `O_NOFOLLOW` from the one above it,
+/// the captured root re-verified, one hard link at most inside the checkout) is
+/// the same code for both and cannot drift.
+pub(crate) fn read_untrusted_route(
+    route: UntrustedRoute<'_>,
+    anchor: &RouteAnchor,
+    boundary: Option<&CheckoutBoundary>,
+    max_bytes: u64,
+    after_step: impl FnMut(&Path),
+) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
+    read_untrusted_source_route_inner(route, anchor, boundary, max_bytes, after_step, |_, _| {})
+}
+
+/// [`read_untrusted_route`] with the step seam, so a test can move an
+/// intermediate directory of a project Dockerfile's route and prove the final
+/// edge checkpoint refuses (M10).
+#[cfg(test)]
+pub(crate) fn read_untrusted_route_with_seam(
+    route: UntrustedRoute<'_>,
+    anchor: &RouteAnchor,
+    boundary: Option<&CheckoutBoundary>,
+    max_bytes: u64,
+    seam: impl FnMut(&Path, StepMoment),
+) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
+    read_untrusted_source_route_inner(route, anchor, boundary, max_bytes, |_| {}, seam)
 }
 
 /// Where inside one walk step a test seam may act. A production walk passes a
@@ -1171,7 +1262,14 @@ pub(crate) fn read_untrusted_source_route_checkpointed(
     max_bytes: u64,
     after_step: impl FnMut(&Path),
 ) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
-    read_untrusted_source_route_inner(entry, route, boundary, max_bytes, after_step, |_, _| {})
+    read_untrusted_source_route_inner(
+        UntrustedRoute::from(entry),
+        route,
+        boundary,
+        max_bytes,
+        after_step,
+        |_, _| {},
+    )
 }
 
 /// [`read_untrusted_source_route`] with a seam inside the step that opens a
@@ -1188,13 +1286,20 @@ pub(crate) fn read_untrusted_source_route_with_seam(
     max_bytes: u64,
     seam: impl FnMut(&Path, StepMoment),
 ) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
-    read_untrusted_source_route_inner(entry, route, boundary, max_bytes, |_| {}, seam)
+    read_untrusted_source_route_inner(
+        UntrustedRoute::from(entry),
+        route,
+        boundary,
+        max_bytes,
+        |_| {},
+        seam,
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Phase 4's untrusted route walker
 fn read_untrusted_source_route_inner(
-    entry: &crate::config_sources::SourceEntry,
-    route: &RouteAnchor,
+    route: UntrustedRoute<'_>,
+    anchor: &RouteAnchor,
     boundary: Option<&CheckoutBoundary>,
     max_bytes: u64,
     mut after_step: impl FnMut(&Path),
@@ -1202,13 +1307,13 @@ fn read_untrusted_source_route_inner(
 ) -> std::result::Result<UntrustedSourceRead, UntrustedReadError> {
     use rustix::fs::{Mode, OFlags};
 
-    let (root, root_id) = match route {
+    let (root, root_id) = match anchor {
         RouteAnchor::Captured { root, root_id, .. } => {
             (Some(root.as_path()), Some((root_id.dev, root_id.ino)))
         }
         RouteAnchor::Uncaptured => (None, None),
     };
-    if entry.is_spelled_relative() && root.is_none() {
+    if route.spelled_relative && root.is_none() {
         return Err(UntrustedReadError::Io(anyhow::anyhow!(
             "internal: a relative trust = false source without a captured project root"
         )));
@@ -1291,7 +1396,7 @@ fn read_untrusted_source_route_inner(
     let mut queue: std::collections::VecDeque<RouteStep> = std::collections::VecDeque::new();
     let mut hops = 0usize;
 
-    if entry.is_spelled_relative() {
+    if route.spelled_relative {
         let root = root.expect("a relative entry was checked to have a root");
         let root_id = root_id.expect("a relative entry was checked to have a root identity");
         for name in root.components().filter_map(|component| match component {
@@ -1333,14 +1438,14 @@ fn read_untrusted_source_route_inner(
             });
             after_step(&child_path);
         }
-        let suffix = entry.path().strip_prefix(root).map_err(|_| {
+        let suffix = route.path.strip_prefix(root).map_err(|_| {
             UntrustedReadError::Io(anyhow::anyhow!(
                 "internal: a relative source resolved outside its captured project root"
             ))
         })?;
         push_path_steps(&mut queue, suffix);
     } else {
-        push_path_steps(&mut queue, entry.path());
+        push_path_steps(&mut queue, route.path);
     }
 
     while let Some(step) = queue.pop_front() {
@@ -1455,6 +1560,32 @@ fn read_untrusted_source_route_inner(
                                         }
                                     }
                                 })?;
+                            let parent = if route.retain_parent {
+                                // M10/C17: a route that retains this directory as
+                                // the build's held context re-proves **every** edge
+                                // it traversed, from the parent descriptor that
+                                // opened each one. Each step's own check happens as
+                                // it opens, but an intermediate directory renamed
+                                // afterwards would leave this read — and the
+                                // retained context — inside a detached subtree that
+                                // no longer sits on the verified route.
+                                for pair in stack.windows(2) {
+                                    let (above, entry) = (&pair[0], &pair[1]);
+                                    let name = entry
+                                        .path
+                                        .file_name()
+                                        .ok_or(UntrustedReadError::RootReplaced)?;
+                                    require_step_identity(
+                                        stat_step_entry(&above.fd, name)?,
+                                        (entry.facts.dev, entry.facts.ino),
+                                    )?;
+                                }
+                                Some(cur.fd.try_clone().map_err(|error| {
+                                    UntrustedReadError::Io(anyhow::anyhow!(error))
+                                })?)
+                            } else {
+                                None
+                            };
                             return Ok(UntrustedSourceRead {
                                 scope: if entered_boundary {
                                     crate::config_sources::SourceScope::Checkout
@@ -1463,6 +1594,11 @@ fn read_untrusted_source_route_inner(
                                 },
                                 bytes,
                                 identity,
+                                parent,
+                                parent_identity: crate::host_paths::FileIdentity {
+                                    dev: cur.facts.dev,
+                                    ino: cur.facts.ino,
+                                },
                             });
                         }
                         Err(rustix::io::Errno::LOOP) => {
@@ -1472,6 +1608,12 @@ fn read_untrusted_source_route_inner(
                             // entry's.
                             if seen.kind != rustix::fs::FileType::Symlink {
                                 return Err(UntrustedReadError::RootReplaced);
+                            }
+                            // ADR-0087 D6: a Dockerfile is named by its own
+                            // path; a final link would let the approved name and
+                            // the built file part ways.
+                            if route.final_symlink == FinalSymlink::Refuse {
+                                return Err(UntrustedReadError::FinalSymlink);
                             }
                             hops += 1;
                             if hops > MAX_SYMLINK_HOPS {
@@ -2596,6 +2738,70 @@ mod tests {
             replacement,
             "the alias resolves to the replacement, so a spelling-free-read-free \
              walk would have read it"
+        );
+    }
+
+    /// M10/C17: a route that retains its parent — a project Dockerfile — re-proves
+    /// every edge it traversed at a final checkpoint, so an intermediate directory
+    /// moved *after* the walk opened it cannot leave the read (and the context the
+    /// build then holds) inside a detached subtree that no longer sits on the
+    /// verified route.
+    #[test]
+    fn a_dockerfile_route_moved_after_an_intermediate_open_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join("home")).unwrap();
+        let root = base.join("project");
+        owner_only_bytes(&root.join("conf/Dockerfile"), b"FROM scratch\n");
+        let route = captured_route(&base.join("home"), &root);
+        let boundary = boundary_of(&root);
+        // The control first: the same route, moved nowhere, reads and retains
+        // its parent — the checkpoint refuses only a displaced route.
+        let read = read_untrusted_route_with_seam(
+            UntrustedRoute {
+                path: &root.join("conf/Dockerfile"),
+                spelled_relative: false,
+                final_symlink: FinalSymlink::Refuse,
+                retain_parent: true,
+            },
+            &route,
+            Some(&boundary),
+            4096,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(read.bytes, b"FROM scratch\n");
+        assert!(read.parent.is_some(), "the context is retained");
+
+        let step = root.join("conf");
+        let detached = base.join("detached");
+        let mut moved = false;
+        let result = read_untrusted_route_with_seam(
+            UntrustedRoute {
+                path: &root.join("conf/Dockerfile"),
+                spelled_relative: false,
+                final_symlink: FinalSymlink::Refuse,
+                retain_parent: true,
+            },
+            &route,
+            Some(&boundary),
+            4096,
+            |path, moment| {
+                if moment == StepMoment::AfterOpen && path == step && !moved {
+                    moved = true;
+                    // The directory the walk is about to descend into leaves the
+                    // verified route; an empty stand-in takes its name.
+                    std::fs::rename(&step, &detached).unwrap();
+                    std::fs::create_dir(&step).unwrap();
+                    std::fs::set_permissions(&step, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+            },
+        );
+        assert!(moved, "the seam reached the intermediate directory");
+        assert!(
+            matches!(route_error(result), UntrustedReadError::RootReplaced),
+            "a detached intermediate edge is refused"
         );
     }
 

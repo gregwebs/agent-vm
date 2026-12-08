@@ -25,8 +25,7 @@ use vstd::prelude::*;
 use crate::config::SourceSelection;
 use crate::config_pins::prompt::{Reviewed, StdTerminal};
 use crate::config_pins::store::PinStore;
-use crate::config_pins::{ContentHash, InspectedStatus, PinInspection};
-use crate::config_sources::SourceAlias;
+use crate::config_pins::{ContentHash, InspectedStatus, PinAlias, PinInspection};
 
 use super::Expectation;
 
@@ -71,11 +70,14 @@ pub(crate) fn expectations_hold(rows: &[ExpectRow]) -> (ok: bool)
 
 /// One reason the expectation set does not describe the project.
 enum ExpectProblem {
-    /// A declared `trust = false` source was not named by `--expect`.
-    Missing(SourceAlias),
+    /// A declared pinned file was not named by `--expect`.
+    Missing(PinAlias),
+    /// The alias was named but its pin was never inspected — an unreadable or
+    /// absent store, never a digest mismatch.
+    Uninspected(PinAlias),
     /// The inspected digest is not the expected one.
     Mismatch {
-        alias: SourceAlias,
+        alias: PinAlias,
         expected: ContentHash,
         actual: ContentHash,
     },
@@ -86,8 +88,11 @@ pub(crate) fn run(
     expect: Vec<Expectation>,
 ) -> Result<i32> {
     let paths = super::paths(&project, "approve")?;
+    // A named alias is echoed by every diagnostic below, including the ones for a
+    // project with no config at all (L5).
+    let names = expected_names(&expect);
     let Some(tier) = paths.project.as_ref() else {
-        return no_project_config(&paths, !expect.is_empty());
+        return no_project_config(&paths, &names);
     };
     // A repeated alias is a usage error, rejected before any store work: two
     // digests for one source would make "the expected digest" ambiguous.
@@ -96,8 +101,8 @@ pub(crate) fn run(
         if !seen.insert(expectation.alias.clone()) {
             writeln!(
                 std::io::stderr(),
-                "config approve: the source {} is named more than once in --expect; name each source once",
-                expectation.alias.as_str()
+                "config approve: {} is named more than once in --expect; name each pinned file once",
+                expectation.alias
             )
             .context("writing `config approve` output")?;
             return Ok(TROUBLE);
@@ -105,11 +110,12 @@ pub(crate) fn run(
     }
     super::refuse_live_removal(tier, "approve")?;
 
-    let aliases: BTreeSet<SourceAlias> = expect.iter().map(|item| item.alias.clone()).collect();
-    let selection = if aliases.is_empty() {
-        SourceSelection::All
-    } else {
+    let aliases: BTreeSet<PinAlias> = expect.iter().map(|item| item.alias.clone()).collect();
+    let named = !aliases.is_empty();
+    let selection = if named {
         SourceSelection::Aliases(aliases)
+    } else {
+        SourceSelection::All
     };
     let inspection = crate::config::inspect_pinned_sources(&paths, &selection)?;
     let project_config = if inspection.project_config().as_os_str().is_empty() {
@@ -118,25 +124,11 @@ pub(crate) fn run(
         inspection.project_config()
     };
     if !project_config.exists() {
-        if expect.is_empty() {
-            writeln!(
-                std::io::stderr(),
-                "config: no project config for this project at {}; nothing to approve",
-                crate::one_line::quoted_path(project_config)
-            )
-            .context("writing `config approve` output")?;
-            return Ok(0);
-        }
-        writeln!(
-            std::io::stderr(),
-            "config: no project config for this project at {}; the sources named by --expect are not declared, so nothing was approved",
-            crate::one_line::quoted_path(project_config)
-        )
-        .context("writing `config approve` output")?;
-        return Ok(1);
+        return no_project_config_path(project_config, &names);
     }
+    let scope = super::ReviewScope::of(named, expect.len(), inspection.declared().len());
     if expect.is_empty() {
-        return interactive(tier, project_config, &inspection);
+        return interactive(tier, project_config, &inspection, scope);
     }
     expected(tier, project_config, &inspection, &expect)
 }
@@ -146,21 +138,32 @@ fn interactive(
     tier: &crate::project_config::ProjectTierPaths,
     project_config: &std::path::Path,
     inspection: &PinInspection,
+    scope: super::ReviewScope,
 ) -> Result<i32> {
     if inspection.pending().is_empty() {
         writeln!(
             std::io::stderr(),
-            "config: every trust = false source matches an approved version; nothing to approve"
+            "config: {} {} an approved version; nothing to approve",
+            scope.noun(),
+            scope.verb()
         )
         .context("writing `config approve` output")?;
+        if scope.skipped() {
+            writeln!(
+                std::io::stderr(),
+                "config: other pinned files were not inspected; run `agent-vm config diff` to \
+                 review every declared pin"
+            )
+            .context("writing `config approve` output")?;
+        }
         return Ok(0);
     }
     let Some(mut terminal) = StdTerminal::detect() else {
         writeln!(
             std::io::stderr(),
-            "config: {}: {} pinned source(s) need approval and there is no interactive terminal to \
+            "config: {}: {} pinned file(s) need approval and there is no interactive terminal to \
              review them on; nothing was approved. Run `agent-vm config diff`, then \
-             `agent-vm config approve --expect SOURCE=sha256:HEX` for each source.",
+             `agent-vm config approve --expect ALIAS=sha256:HEX` for each pinned file.",
             crate::one_line::quoted_path(project_config),
             inspection.pending().len(),
         )
@@ -176,7 +179,7 @@ fn interactive(
         &mut stderr,
         crate::pins_cmd::now_ms(),
     )?;
-    match crate::pins_cmd::refusal_for(project_config, &decided, inspection.pending().len()) {
+    match crate::pins_cmd::refusal_for(project_config, &decided, inspection.pending()) {
         None => Ok(0),
         Some(message) => {
             writeln!(stderr, "{message}").context("writing `config approve` output")?;
@@ -193,9 +196,9 @@ fn expected(
     inspection: &PinInspection,
     expect: &[Expectation],
 ) -> Result<i32> {
-    let expected: BTreeMap<&SourceAlias, &ContentHash> = expect
+    let expected: BTreeMap<PinAlias, &ContentHash> = expect
         .iter()
-        .map(|item| (&item.alias, &item.digest))
+        .map(|item| (item.alias.clone(), &item.digest))
         .collect();
     let mut rows = Vec::with_capacity(inspection.declared().len());
     let mut problems = Vec::new();
@@ -214,6 +217,10 @@ fn expected(
         };
         match (wanted, actual) {
             (None, _) => problems.push(ExpectProblem::Missing(alias.clone())),
+            // Named, but nothing was inspected for it: the expectation names a
+            // digest no read produced. Reported rather than silently failing the
+            // all-or-nothing kernel (L5).
+            (Some(_), None) => problems.push(ExpectProblem::Uninspected(alias.clone())),
             (Some(wanted), Some(actual)) if wanted != actual => {
                 problems.push(ExpectProblem::Mismatch {
                     alias: alias.clone(),
@@ -228,23 +235,8 @@ fn expected(
     if !expectations_hold(&rows) {
         let mut stderr = std::io::stderr();
         for problem in &problems {
-            let message = match problem {
-                ExpectProblem::Missing(alias) => format!(
-                    "config: {}: the trust = false source {} is not named by --expect; name every trust = false source; nothing was approved",
-                    crate::one_line::quoted_path(project_config),
-                    alias.as_str(),
-                ),
-                ExpectProblem::Mismatch {
-                    alias,
-                    expected,
-                    actual,
-                } => format!(
-                    "config: {}: source {} is {actual} on disk, not {expected}; run `agent-vm config diff` and approve the digest it shows; nothing was approved",
-                    crate::one_line::quoted_path(project_config),
-                    alias.as_str(),
-                ),
-            };
-            writeln!(stderr, "{message}").context("writing `config approve` output")?;
+            writeln!(stderr, "{}", expect_problem(problem, project_config))
+                .context("writing `config approve` output")?;
         }
         return Ok(1);
     }
@@ -277,33 +269,160 @@ fn expected(
     if reviewed.approved.is_empty() {
         writeln!(
             stderr,
-            "config: every trust = false source is already approved at the expected digest; nothing was approved"
+            "config: every pinned file is already approved at the expected digest; nothing was \
+             approved"
         )
         .context("writing `config approve` output")?;
     }
     Ok(0)
 }
 
-fn no_project_config(paths: &crate::config::ConfigPaths, expected: bool) -> Result<i32> {
+/// The sentence one disagreement with `--expect` prints. One function, so the
+/// kernel's four outcomes cannot print text nobody exercises: each names the
+/// alias that failed (L5).
+fn expect_problem(problem: &ExpectProblem, project_config: &std::path::Path) -> String {
+    match problem {
+        ExpectProblem::Missing(PinAlias::Dockerfile) => format!(
+            "config: {}: the project dockerfile (:dockerfile) is not named by --expect; name every \
+             pinned file, :dockerfile included; nothing was approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+        ExpectProblem::Missing(alias) => format!(
+            "config: {}: the trust = false source {alias} is not named by --expect; name every \
+             pinned file; nothing was approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+        ExpectProblem::Uninspected(PinAlias::Dockerfile) => format!(
+            "config: {}: the project dockerfile (:dockerfile) was named by --expect but its pin \
+             was not inspected; nothing was approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+        ExpectProblem::Uninspected(alias) => format!(
+            "config: {}: source {alias} was named by --expect but its pin was not inspected; \
+             nothing was approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+        ExpectProblem::Mismatch {
+            alias: PinAlias::Dockerfile,
+            expected,
+            actual,
+        } => format!(
+            "config: {}: the project dockerfile (:dockerfile) is {actual} on disk, not {expected}; \
+             run `agent-vm config diff :dockerfile` and approve the digest it shows; nothing was \
+             approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+        ExpectProblem::Mismatch {
+            alias,
+            expected,
+            actual,
+        } => format!(
+            "config: {}: source {alias} is {actual} on disk, not {expected}; run \
+             `agent-vm config diff` and approve the digest it shows; nothing was approved",
+            crate::one_line::quoted_path(project_config),
+        ),
+    }
+}
+
+/// The aliases an `--expect` set names, as one diagnostic reads them.
+fn expected_names(expect: &[Expectation]) -> String {
+    expect
+        .iter()
+        .map(|item| item.alias.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn no_project_config(paths: &crate::config::ConfigPaths, names: &str) -> Result<i32> {
     let project = paths
         .project
         .as_ref()
         .map(|tier| tier.config.as_path())
         .unwrap_or_else(|| std::path::Path::new(""));
-    if expected {
+    no_project_config_path(project, names)
+}
+
+/// No project config to read. A named pin is not a pinned file here — saying
+/// only "nothing was approved" hides which alias missed (L5) — and one that was
+/// not named gets the plain idle answer.
+fn no_project_config_path(project_config: &std::path::Path, names: &str) -> Result<i32> {
+    if names.is_empty() {
         writeln!(
             std::io::stderr(),
-            "config: no project config for this project at {}; nothing was approved",
-            crate::one_line::quoted_path(project)
+            "config: no project config for this project at {}; nothing to approve",
+            crate::one_line::quoted_path(project_config)
         )
         .context("writing `config approve` output")?;
-        return Ok(1);
+        return Ok(0);
     }
     writeln!(
         std::io::stderr(),
-        "config: no project config for this project at {}; nothing to approve",
-        crate::one_line::quoted_path(project)
+        "config: no project config for this project at {}; {names} is not a pinned file here, so \
+         nothing was approved",
+        crate::one_line::quoted_path(project_config)
     )
     .context("writing `config approve` output")?;
-    Ok(0)
+    Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alias(raw: &str) -> PinAlias {
+        PinAlias::parse(raw).expect("a fixture alias")
+    }
+
+    /// L5: every outcome the kernel can reach has a sentence, and each names the
+    /// alias that failed — `Uninspected` included, which no CLI fixture reaches
+    /// without an unreadable store.
+    #[test]
+    fn every_expect_disagreement_names_its_alias() {
+        let config = std::path::Path::new("/h/.config/agent-vm/projects/abc/config.toml");
+        for (problem, named, remainder) in [
+            (
+                ExpectProblem::Missing(PinAlias::Dockerfile),
+                "the project dockerfile (:dockerfile) is not named by --expect",
+                "name every pinned file",
+            ),
+            (
+                ExpectProblem::Missing(alias("repo")),
+                "the trust = false source repo is not named by --expect",
+                "name every pinned file",
+            ),
+            (
+                ExpectProblem::Uninspected(PinAlias::Dockerfile),
+                "the project dockerfile (:dockerfile) was named by --expect but its pin was not \
+                 inspected",
+                "nothing was approved",
+            ),
+            (
+                ExpectProblem::Uninspected(alias("repo")),
+                "source repo was named by --expect but its pin was not inspected",
+                "nothing was approved",
+            ),
+            (
+                ExpectProblem::Mismatch {
+                    alias: PinAlias::Dockerfile,
+                    expected: ContentHash::of(b"approved"),
+                    actual: ContentHash::of(b"on disk"),
+                },
+                "the project dockerfile (:dockerfile) is",
+                "run `agent-vm config diff :dockerfile`",
+            ),
+            (
+                ExpectProblem::Mismatch {
+                    alias: alias("repo"),
+                    expected: ContentHash::of(b"approved"),
+                    actual: ContentHash::of(b"on disk"),
+                },
+                "source repo is",
+                "run `agent-vm config diff`",
+            ),
+        ] {
+            let sentence = expect_problem(&problem, config);
+            assert!(sentence.contains(named), "{sentence}");
+            assert!(sentence.contains(remainder), "{sentence}");
+        }
+    }
 }

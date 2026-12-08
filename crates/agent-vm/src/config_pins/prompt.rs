@@ -36,7 +36,7 @@
 use std::io::{self, Read, Write};
 
 use super::PendingSource;
-use super::diff::{PendingReview, TooLarge, escape_review_line, render_review};
+use super::diff::{PendingReview, TooLarge, render_review};
 use super::store::DiffState;
 
 /// Longest answer line accepted, **including** its terminating LF, so a long
@@ -66,8 +66,8 @@ pub(crate) enum Answer {
 /// (#739 finding 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reviewed {
-    pub(crate) approved: Vec<(super::PinKey, super::ContentHash)>,
-    pub(crate) witnesses: Vec<(super::PinKey, super::ContentHash)>,
+    pub(crate) approved: Vec<(super::PinRecordKey, super::ContentHash)>,
+    pub(crate) witnesses: Vec<(super::PinRecordKey, super::ContentHash)>,
 }
 
 /// The outcome of one interactive review.
@@ -128,7 +128,7 @@ pub(crate) fn run(
     render.write_all(transcript.as_bytes())?;
     render.flush()?;
 
-    Ok(match ask(terminal, render, &question(reviews.len()))? {
+    Ok(match ask(terminal, render, &question(&reviews))? {
         Answer::Approve => Outcome::Approved(Reviewed {
             approved: reviews
                 .iter()
@@ -199,7 +199,7 @@ pub(crate) fn reviews<'a>(
     state: &'a DiffState,
 ) -> (
     Vec<PendingReview<'a>>,
-    Vec<(super::PinKey, super::ContentHash)>,
+    Vec<(super::PinRecordKey, super::ContentHash)>,
 ) {
     let mut shown = Vec::new();
     let mut witnesses = Vec::new();
@@ -219,28 +219,42 @@ pub(crate) fn reviews<'a>(
 
 /// The refusal an oversized review prints instead of itself.
 ///
-/// It names the source key and the exact candidate digest, so a reviewer knows
-/// which pending version could not be shown. The advice is the non-interactive
-/// workflow this release ships: review the file another way, then bind the
-/// approval to the digest `config diff` printed.
+/// It names the pinned file by its typed alias and its escaped path, plus the
+/// exact candidate digest, so a reviewer knows which pending version could not be
+/// shown. It deliberately prints **no** `config approve` command: an approval is
+/// the exact set of every declared pin, and a review that could not even render one
+/// candidate cannot spell that set. `config diff` prints the whole set from the
+/// inventory it inspected, and the refusal that follows this review appends it too.
 fn refusal(too_large: &TooLarge) -> String {
     format!(
         concat!(
-            "==> this review is too large to approve interactively: {} for \"{}\" (current {}), so no part of it was shown.\n",
-            "Nothing was approved. Review it with `agent-vm config diff` if it fits there, or\n",
-            "another way, then approve it with `agent-vm config approve --expect SOURCE={}`.\n"
+            "==> this review is too large to approve interactively: {} for {} \"{}\" (current {}), so no part of it was shown.\n",
+            "Nothing was approved. Review it another way, e.g. `agent-vm config diff {}`, which\n",
+            "names every declared pin's digest: an approval must name them all.\n"
         ),
         too_large.cap.clause(),
-        escape_review_line(too_large.key.as_str().as_bytes()),
+        too_large.subject.alias(),
+        too_large.subject.escaped_path(),
         too_large.candidate,
-        too_large.candidate
+        too_large.subject.alias()
     )
 }
 
-fn question(count: usize) -> String {
-    match count {
-        1 => "Approve 1 pinned source change for this project? [y/N] ".to_owned(),
-        count => format!("Approve {count} pinned source changes for this project? [y/N] "),
+/// The one question, worded by the kinds of pinned files the review shows.
+fn question(reviews: &[PendingReview<'_>]) -> String {
+    let count = reviews.len();
+    let dockerfiles = reviews
+        .iter()
+        .filter(|review| review.subject.is_dockerfile())
+        .count();
+    match (count, dockerfiles) {
+        (1, 1) => "Approve the project dockerfile change for this project? [y/N] ".to_owned(),
+        (1, _) => "Approve 1 pinned source change for this project? [y/N] ".to_owned(),
+        (count, 0) => format!("Approve {count} pinned source changes for this project? [y/N] "),
+        (count, _) => format!(
+            "Approve {count} pinned changes (sources and the project dockerfile) for this \
+             project? [y/N] "
+        ),
     }
 }
 

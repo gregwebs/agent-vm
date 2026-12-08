@@ -73,7 +73,7 @@ pub(crate) enum ImageCmd {
     Pins,
     #[command(
         about = "Pull this project's in-use OCI references without booting a VM",
-        long_about = "Re-resolve and approve the ambient boot operation and all recorded boot/output holders without asking. When adopting the host default, that operation acquires it instead of the old unheld project default; a held old default is pulled independently. Use --image REF to pull one in-use reference without changing selection or adopting a default. Keep successful approvals if another target fails; exit 1 if any target fails."
+        long_about = "Re-resolve and approve the ambient boot operation and all recorded boot/output holders without asking. When adopting the host default, that operation acquires it instead of the old unheld project default; a held old default is pulled independently. A project config `dockerfile` is a launch build, not a reference: a bare pull prints \"launch build: nothing to pull\" and pulls only the held references. Use --image REF to pull one in-use reference without changing selection or adopting a default. Keep successful approvals if another target fails; exit 1 if any target fails."
     )]
     Pull(crate::pull::Args),
     /// Acquire an OCI image and save it as this project's boot image.
@@ -100,11 +100,16 @@ pub(crate) enum ImageCmd {
 /// whose refusals must precede any state creation: `set-default` reads the
 /// project config it is about to edit and the approval store it must not cross
 /// before the MSB prologue redirects state or a registry is contacted.
-pub(crate) fn preflight(args: &Args, project: &Result<crate::project::ProjectDir>) -> Result<()> {
+pub(crate) fn preflight(
+    args: &Args,
+    project: &Result<crate::project::ProjectDir>,
+    declared: Option<crate::config::DeclaredSlot>,
+    catalog: &Catalog,
+) -> Result<()> {
     match &args.cmd {
         ImageCmd::Show | ImageCmd::Pins | ImageCmd::Build(_) => Ok(()),
         ImageCmd::SetDefault(args) => crate::boot_image::upgrade::preflight(args, project),
-        ImageCmd::Pull(args) => crate::pull::preflight(args),
+        ImageCmd::Pull(args) => crate::pull::preflight(args, declared, catalog),
         ImageCmd::Import(args) => crate::image_import::preflight(args),
     }
 }
@@ -158,6 +163,7 @@ pub(crate) async fn run(
     args: Args,
     catalog: Catalog,
     images: ConfiguredImages,
+    declared: Option<crate::config::DeclaredSlot>,
     project: Result<crate::project::ProjectDir>,
 ) -> Result<i32> {
     match args.cmd {
@@ -168,10 +174,11 @@ pub(crate) async fn run(
         // create the state this listing promises not to create.
         ImageCmd::Pins => bail!("image pins must be dispatched before runtime setup"),
         ImageCmd::Pull(args) => {
-            // Pull forwards the *original* carried configuration so its own
-            // broken-config rules apply: a known ambient selection or a proven
-            // in-use target can recover, a bare pull cannot (R8).
-            crate::pull::run(args, catalog, images, project).await
+            // Pull forwards the *original* carried configuration and its
+            // load classification so its own broken-config rules apply: a
+            // proven in-use target can recover, but a project that failed to
+            // load while declaring `dockerfile` cannot fall back (R21).
+            crate::pull::run(args, catalog, images, declared, project).await
         }
         ImageCmd::SetDefault(args) => {
             crate::boot_image::upgrade::run(args, project).await?;

@@ -289,6 +289,7 @@ fn an_oversized_review_never_asks_and_names_the_cap_and_the_advice() {
     let state = empty_state();
     let huge = vec![b'a'; crate::config_pins::diff::MAX_LINE_CHARS + 1];
     let pin_key = key();
+    let digest = crate::config_pins::ContentHash::of(&huge);
     let pending = [PendingSource::for_tests(pin_key, huge)];
     let mut terminal = Fake::answering(Answer::Approve);
     let mut sink = Vec::new();
@@ -297,7 +298,10 @@ fn an_oversized_review_never_asks_and_names_the_cap_and_the_advice() {
         panic!("an oversized review must not be answered: {outcome:?}");
     };
     assert_eq!(too_large.cap, crate::config_pins::diff::Cap::LineChars);
-    assert_eq!(too_large.key, key());
+    assert_eq!(
+        too_large.subject.key(),
+        &crate::config_pins::PinRecordKey::source(key())
+    );
 
     let refusal = String::from_utf8(sink).unwrap();
     assert!(
@@ -311,9 +315,24 @@ fn an_oversized_review_never_asks_and_names_the_cap_and_the_advice() {
         )),
         "the cap is named: {refusal}"
     );
+    // M4: no partial exact-set command. An approval names every declared pin, and
+    // this review could not render even the one it inspected, so the advice points
+    // at the surface that prints the whole set.
     assert!(
-        refusal.contains("`agent-vm config approve --expect SOURCE=sha256:"),
-        "the shipped non-interactive form and the exact digest are named: {refusal}"
+        refusal.contains("Review it another way, e.g. `agent-vm config diff repo`"),
+        "the typed alias and the recovery surface are named: {refusal}"
+    );
+    assert!(
+        !refusal.contains("config approve"),
+        "no partial exact-set command is offered: {refusal}"
+    );
+    assert!(
+        refusal.contains(&format!("current {digest}")),
+        "the exact candidate digest is still named: {refusal}"
+    );
+    assert!(
+        refusal.contains("\"/w/app/conf/agent-vm.toml\""),
+        "the escaped lexical path is named: {refusal}"
     );
     assert!(!refusal.contains("[y/N]"), "{refusal}");
     assert!(terminal.calls.is_empty(), "the terminal is not touched");
@@ -418,6 +437,52 @@ fn the_question_counts_the_sources_it_asks_about() {
     assert!(
         transcript.ends_with("Approve 2 pinned source changes for this project? [y/N] "),
         "{transcript}"
+    );
+}
+
+/// U17: the one question is worded by the kinds of pinned files the review
+/// actually holds, so a Dockerfile approval never reads as a source approval.
+#[test]
+fn the_question_names_the_kinds_under_review() {
+    let state = empty_state();
+    let dockerfile = |candidate: &[u8]| {
+        let mut source = PendingSource::for_tests(key(), candidate.to_vec());
+        source.subject = crate::config_pins::PinSubject::Dockerfile;
+        source.key = crate::config_pins::PinRecordKey::dockerfile(key());
+        source
+    };
+    let ask_about = |pending: &[PendingSource]| {
+        let mut terminal = Fake::answering(Answer::Decline);
+        let mut sink = Vec::new();
+        run(pending, &state, &mut terminal, &mut sink).unwrap();
+        String::from_utf8(sink).unwrap()
+    };
+
+    let only_dockerfile = ask_about(&[dockerfile(b"FROM scratch\n")]);
+    assert!(
+        only_dockerfile.ends_with("Approve the project dockerfile change for this project? [y/N] "),
+        "{only_dockerfile}"
+    );
+
+    let mixed = ask_about(&[
+        PendingSource::for_tests(key(), b"a = 1\n".to_vec()),
+        dockerfile(b"FROM scratch\n"),
+    ]);
+    assert!(
+        mixed.ends_with(
+            "Approve 2 pinned changes (sources and the project dockerfile) for this project? \
+             [y/N] "
+        ),
+        "{mixed}"
+    );
+    // The review before the question names both subjects literally.
+    assert!(
+        mixed.contains("==> source /w/app/conf/agent-vm.toml:"),
+        "{mixed}"
+    );
+    assert!(
+        mixed.contains("==> dockerfile /w/app/conf/agent-vm.toml:"),
+        "{mixed}"
     );
 }
 

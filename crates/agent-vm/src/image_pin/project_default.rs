@@ -207,6 +207,7 @@ pub(crate) fn establishment(boot: &BootImage) -> Result<DefaultAction> {
         ImageSource::InitialRecommendation => HostRetention::InitializeIfAbsent,
         ImageSource::ProjectDefault(_)
         | ImageSource::LaunchBuild(_)
+        | ImageSource::ProjectDockerfile { .. }
         | ImageSource::CommandLine
         | ImageSource::Environment
         | ImageSource::UserConfig(_)

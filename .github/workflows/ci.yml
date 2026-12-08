@@ -170,6 +170,57 @@ jobs:
         if: matrix.shard == 0
         run: bash script/test/non-utf8-home-rows.sh
 
+  # S1 evidence (ADR-0087, spec R25): the real Docker CLI and buildx build the
+  # *held* context directory, separately for the probe and the export, including
+  # after the lexical route is renamed between the child's `fchdir` and its exec.
+  # The test is `#[ignore]`d because it needs Docker, so the sharded `test` leg
+  # never pays for it; a failing run here fails the required aggregate.
+  #
+  # Linux half only: the macOS half runs on a macOS host with its own real client
+  # (Docker Desktop is not required) and is recorded in the PR.
+  s1-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (2026-08-05)
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-all-crates: "true"
+          cache-workspace-crates: "true"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcap-ng-dev libdbus-1-dev
+
+      # The client and daemon this evidence speaks to, recorded as information:
+      # which Docker runs is the host's setup, not something agent-vm checks.
+      - name: Record Docker provenance
+        run: |
+          docker version
+          docker buildx version
+          docker context show
+
+      - name: S1 held-context evidence (probe and export, displaced)
+        env:
+          S1_EVIDENCE: ${{ runner.temp }}/s1-evidence.log
+        run: |
+          cargo test -p agent-vm --locked --bin agent-vm s1_held_context \
+            -- --ignored --nocapture --test-threads=1
+          cat "$S1_EVIDENCE"
+
   # Everything that needs only a debug build of the workspace, plus the one
   # place a real release binary is linked.
   lint:
@@ -247,8 +298,15 @@ jobs:
       # cold (a release type-check of the dependency tree, a couple of minutes)
       # whenever a PR was the first run for a new Cargo.lock. It is type-check
       # work off the critical path, not a build.
-      - name: Check release tests
-        run: cargo check --release -p agent-vm --tests
+      #
+      # Both release configurations, because they are different compilations:
+      # `--tests` has `cfg(test)` and no `debug_assertions`, the binary has
+      # neither. A `#[cfg(debug_assertions)]` module compiled into an
+      # unconditional caller broke the binary alone (#846).
+      - name: Check release profile
+        run: |
+          cargo check --release -p agent-vm
+          cargo check --release -p agent-vm --tests
 
   # The macOS build script's own logic: the toolchain-version parsing, the floor
   # guard and the rustup invocation shape. `build-workflow.sh` exercises
@@ -345,7 +403,7 @@ jobs:
   # skipped, and a skipped required check never turns red).
   build-and-test:
     if: always()
-    needs: [contracts, test, lint, build-script, macos]
+    needs: [contracts, test, lint, build-script, macos, s1-docker]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

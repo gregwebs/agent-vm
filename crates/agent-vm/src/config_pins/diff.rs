@@ -59,8 +59,8 @@ use std::time::Duration;
 use similar::{Algorithm, ChangeTag, DiffOp, TextDiff};
 
 use super::store::DiffState;
-use super::{ContentHash, PendingSource, PinKey, Unavailable};
-use crate::config_sources::{Declaration, SourceAlias, SourceScope};
+use super::{ContentHash, PendingSource, PinRecordKey, PinSubject, PinSubjectDisplay, Unavailable};
+use crate::config_sources::SourceScope;
 
 /// Context lines on each side of a change, so an edit is read in its place.
 pub(crate) const CONTEXT_LINES: usize = 3;
@@ -110,11 +110,12 @@ pub(crate) enum Baseline<'a> {
 /// value — without reopening a path and without trusting the pre-lock
 /// inspection for anything the store decides.
 pub(crate) struct PendingReview<'a> {
-    pub(crate) key: &'a PinKey,
-    pub(crate) alias: &'a SourceAlias,
-    pub(crate) declared: Declaration,
+    pub(crate) key: &'a PinRecordKey,
+    /// The lexical path this read opened: the transcript's path column, escaped
+    /// here and never derived from the store key.
+    pub(crate) display_path: &'a std::path::Path,
+    pub(crate) subject: &'a PinSubject,
     pub(crate) scope: SourceScope,
-    pub(crate) allow: bool,
     pub(crate) candidate: &'a [u8],
     pub(crate) candidate_hash: ContentHash,
     pub(crate) baseline: Baseline<'a>,
@@ -149,19 +150,28 @@ impl<'a> PendingReview<'a> {
         };
         Self {
             key: &source.key,
-            alias: &source.alias,
-            declared: source.declared,
+            display_path: &source.display_path,
+            subject: &source.subject,
             scope: source.scope,
-            allow: source.allow,
             candidate: &source.candidate,
             candidate_hash,
             baseline,
         }
     }
 
-    /// The one line that says which source this is: declaration and alias, the
-    /// route scope the read earned, and the `allow` value that decides what an
-    /// approval adopts.
+    /// The same read as the display value every diagnostic about a pending
+    /// pinned file is built from.
+    pub(crate) fn subject_display(&self) -> PinSubjectDisplay {
+        PinSubjectDisplay::new(
+            self.subject.alias(),
+            self.display_path.to_path_buf(),
+            self.key.clone(),
+        )
+    }
+
+    /// The one line that says which pinned file this is: declaration and alias,
+    /// the route scope the read earned, and the `allow` value that decides what
+    /// an approval adopts.
     ///
     /// Every value is validated (an alias is `[a-z][a-z0-9_-]{0,31}`, a
     /// declaration is `sources[<n>]` or one fixed phrase, the scope is one of
@@ -172,21 +182,41 @@ impl<'a> PendingReview<'a> {
             SourceScope::Checkout => "checkout",
             SourceScope::External => "external",
         };
-        format!(
-            "==> declared: {} {}, scope {scope}, allow = {}\n",
-            self.declared, self.alias, self.allow
-        )
+        match self.subject {
+            PinSubject::Source {
+                declared,
+                alias,
+                allow,
+            } => format!("==> declared: {declared} {alias}, scope {scope}, allow = {allow}\n"),
+            // ADR-0087: one fixed phrase, because no `[[sources]]` entry can
+            // produce this subject and the alias says which slot it fills.
+            PinSubject::Dockerfile => format!(
+                "==> declared: project config dockerfile {}, scope {scope}\n",
+                super::PinAlias::DOCKERFILE
+            ),
+        }
     }
 
     /// The capability warning an `allow = true` approval needs: `allow` is what
     /// makes the source's top-level declarations authority for this launch, so
     /// the question must say that approving them adopts them.
-    fn allow_warning(&self) -> Option<String> {
-        self.allow.then(|| {
-            "==> allow = true: approving also adopts this source's top-level `image`, `mounts` \
-             and `network`; its [[tools]] declarations become launch verbs either way\n"
-                .to_owned()
-        })
+    fn capability_warning(&self) -> Option<String> {
+        match self.subject {
+            PinSubject::Source { allow: true, .. } => Some(
+                "==> allow = true: approving also adopts this source's top-level `image`, `mounts` \
+                 and `network`; its [[tools]] declarations become launch verbs either way\n"
+                    .to_owned(),
+            ),
+            PinSubject::Source { allow: false, .. } => None,
+            // ADR-0087 D4: the moment of consent is where the gap is stated:
+            // the approval covers the Dockerfile's bytes, not what they build.
+            PinSubject::Dockerfile => Some(
+                "==> approving lets every launch in this project build and boot this Dockerfile; \
+                 its build context, .dockerignore and FROM images are not covered by this \
+                 approval\n"
+                    .to_owned(),
+            ),
+        }
     }
 }
 
@@ -226,8 +256,10 @@ impl Cap {
 /// A review that must not be shown in part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TooLarge {
-    /// The source whose rendering crossed the cap; the first one to do so.
-    pub(crate) key: PinKey,
+    /// The pinned file whose rendering crossed the cap; the first one to do so,
+    /// with its typed alias and escaped path so the refusal cannot name the
+    /// wrong slot.
+    pub(crate) subject: PinSubjectDisplay,
     /// The exact candidate whose review crossed it, so the refusal names the
     /// version it could not show.
     pub(crate) candidate: ContentHash,
@@ -281,17 +313,21 @@ fn render_source(
 ) -> Result<(), TooLarge> {
     // The path is escaped here, once: a key may contain a backslash or any
     // non-ASCII scalar, and a header must not be forgeable from one either.
-    let path = escape_review_line(review.key.as_str().as_bytes());
-    let banner = format!("==> source {path}: {}\n", review.baseline.banner());
+    let path = escape_review_line(review.display_path.as_os_str().as_encoded_bytes());
+    let kind = match review.subject {
+        PinSubject::Source { .. } => "source",
+        PinSubject::Dockerfile => "dockerfile",
+    };
+    let banner = format!("==> {kind} {path}: {}\n", review.baseline.banner());
     let declared = review.declared_line();
-    let allow_warning = review.allow_warning();
+    let capability_warning = review.capability_warning();
     let old_header = format!("--- {path}\t({})\n", review.baseline.old_label());
     let new_header = format!(
         "+++ {path}\t(current sha256:{})\n",
         review.candidate_hash.hex()
     );
     let mut head = vec![&banner, &declared];
-    head.extend(allow_warning.as_ref());
+    head.extend(capability_warning.as_ref());
     head.extend([&old_header, &new_header]);
     for text in head {
         budget.bytes += text.len();
@@ -358,7 +394,7 @@ fn render_source(
 
 fn too_large(review: &PendingReview<'_>, cap: Cap) -> TooLarge {
     TooLarge {
-        key: review.key.clone(),
+        subject: review.subject_display(),
         candidate: review.candidate_hash,
         cap,
     }

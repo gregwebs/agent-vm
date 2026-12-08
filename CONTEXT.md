@@ -623,7 +623,13 @@ The host-managed `$HOME/.config/agent-vm/projects/<project-id>/` directory holdi
 
 ## Source pin store
 
-The part of the **project config store** that records content approvals: `pins.json`, its snapshots, and the permanent `pins.lock` the **source pin lock** names. It is not the image pin store, and it never holds an OCI digest.
+The part of the **project config store** that records content approvals — of `trust = false` **config sources** and of the **Dockerfile pin** — in `pins.json`, its snapshots, and the permanent `pins.lock` the **source pin lock** names. It is not the image pin store, and it never holds an OCI digest.
+
+## Dockerfile pin
+
+The content approval of the Dockerfile a project config's `dockerfile` key names: the SHA-256 of that file's exact bytes, recorded in the **source pin store** and reviewed and approved exactly as a `trust = false` **config source** is, under the alias `:dockerfile`. It covers the Dockerfile's bytes only — not its build context, `.dockerignore` or `FROM` images — and the launch build consumes those approved bytes, never a later read of the path.
+_Not the same as_ an **image pin**: the build result is never pinned.
+_Avoid_: "image approval" for this (that is an OCI digest).
 
 ## Source pin lock
 
@@ -766,8 +772,9 @@ stamp. _Avoid_: image API, image-API version.
 The one image a session boots, chosen independently of the launched tool:
 either a **launch build** (`--dockerfile`) or, when the launch does not type it,
 `--image` (command line) > `AGENT_VM_IMAGE_TAG` (an empty value is unset) >
-project config `image` (its own reference, or `NAME:image` selecting a
-[config source](#config-source)'s image) > the first `allow = true` source in
+project config `dockerfile` (a **launch build**) or `image` (its own reference,
+or `NAME:image` selecting a [config source](#config-source)'s image) — never
+both > the first `allow = true` source in
 `[[sources]]` order that declares an `image` (the implicit `home` source by
 default) > the **default boot image**. The catalog is never an input, so changing a runtime
 tool declaration cannot change the image. A config-file `image` must be an OCI
@@ -780,20 +787,26 @@ builds an image; nothing else a launch reads can. See
 [ADR-0035](docs/adr/0035-consume-user-owned-boot-images.md). Winning is not
 authorization: every OCI source is recorded as an **image pin**, and a launch
 consumes the approved child digest. Precedence only chooses which pin's source
-is looked up. Local paths and launch builds remain unpinned. Selection is
+is looked up. Local paths and a typed launch build remain unpinned; the project
+config's `dockerfile` is the launch build that is pinned (see **Dockerfile
+pin**). Selection is
 recomputed per invocation; recorded use in the **active image set** is not
 another selection tier or an edit of the **default boot image**.
 
 ## Launch build
 
 A Docker build the **launcher** runs because the user typed `--dockerfile FILE`
-on the command line, never because of an environment variable, a config file or
-the **catalog**. Its context is the Dockerfile's own directory. Every such launch
-builds, and Docker's own build cache decides what is rebuilt. Each distinct
+on the command line, or because the project config's `dockerfile` key names a
+file whose **Dockerfile pin** is approved — never because of an environment
+variable, the user config, a config source or the **catalog**. For the typed
+flag, its context is the Dockerfile's typed parent directory; for the pinned
+route it is the directory descriptor the load retained when it admitted that
+lexical parent, duplicated for the child and never re-walked by pathname. Every
+such launch builds, and Docker's own build cache decides what is rebuilt. Each distinct
 result is published into the **image cache** under an internal name derived from
 the Dockerfile's path, and that launch boots exactly the content it just built.
-Typing the flag is the consent, so a launch build writes no **image pin** and
-needs no **image approval**. A build failure is the launcher's own failure,
+Typing the flag, or approving the Dockerfile pin, is the consent, so a launch
+build writes no **image pin** and needs no **image approval**. A build failure is the launcher's own failure,
 never a guest status. For a named, reusable image, use `agent-vm image build`
 and `--image`.
 

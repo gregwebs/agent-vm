@@ -6,11 +6,12 @@ an absent project config is created. The config is then read back with the exact
 holds and its catalog built, and a pinned source that still needs approval is reviewed on a
 foreground terminal — a declined, unanswerable or overlarge one is reported, not recorded.
 
-Exit status: 0 when the config this run published, or found already correct, loads with nothing left
-to approve; 1 for every other outcome (the editor failed, a save was refused or the store no longer
-held the base, the config does not load, an approval was declined or could not be recorded, or its
-receipt could not be printed); 2 for a usage error. Every failure after the editor starts keeps the
-edited copy and prints its directory.
+Exit status: 0 when the config this run published, or found already correct, loads with no pending
+*source* left to approve (the project `dockerfile` is never reviewed here; `config diff :dockerfile`
+reviews that pin); 1 for every other outcome (the editor failed, a save was refused or the store no
+longer held the base, the config does not load, an approval was declined or could not be recorded,
+or its receipt could not be printed); 2 for a usage error. Every failure after the editor starts
+keeps the edited copy and prints its directory.
 
 Usage: agent-vm config edit
 

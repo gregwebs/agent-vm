@@ -117,13 +117,8 @@ impl Harness {
 }
 
 /// The manifest's recorded active digest for the fixture's one source.
-fn recorded_active(store: &Path) -> String {
-    let bytes = source_pins::manifest_bytes(store).expect("the store has a manifest");
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest JSON");
-    manifest["sources"][0]["active"]
-        .as_str()
-        .expect("an active digest")
-        .to_owned()
+fn recorded_active(store: &Path, source: &Path) -> String {
+    source_pins::active_digest(store, source)
 }
 
 /// Spawn the binary under a fresh pty, wait for the review question, and return
@@ -280,7 +275,7 @@ fn approving_a_changed_source_reviews_against_the_recorded_baseline() {
         "the reviewed bytes' snapshot joined the two older ones"
     );
     assert_eq!(
-        recorded_active(&store),
+        recorded_active(&store, &h.source()),
         v3_hash,
         "the reviewed branch is now the baseline"
     );
@@ -359,7 +354,7 @@ fn declining_a_review_leaves_the_manifest_and_snapshots_untouched() {
         );
     }
     assert_eq!(
-        recorded_active(&store),
+        recorded_active(&store, &h.source()),
         source_pins::sha256_hex(v1.as_bytes())
     );
 }
@@ -409,7 +404,7 @@ fn a_source_that_changes_after_the_question_refuses_without_asking_again() {
     );
     let store = h.store_dir();
     assert_eq!(
-        recorded_active(&store),
+        recorded_active(&store, &h.source()),
         v1_hash,
         "the bytes that were reviewed are what was approved"
     );
@@ -495,8 +490,8 @@ fn a_truncated_first_approval_never_asks_and_writes_nothing() {
         "the cap is named: {printed}"
     );
     assert!(
-        printed.contains(&format!("for \"{}\"", source.display())),
-        "the exact key is named: {printed}"
+        printed.contains(&format!("for repo \"{}\"", source.display())),
+        "the typed alias and the exact path are named: {printed}"
     );
     assert!(
         printed.contains("agent-vm config diff"),

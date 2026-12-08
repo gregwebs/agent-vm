@@ -13,6 +13,11 @@ Amended by [ADR-0078](0078-project-config-writer.md): `image set-default` writes
 only the project config's root `image`; it does not take `pins.lock`, review,
 reset, write or record source pins. A valid config with an unapproved source can
 therefore receive that narrow edit and still fail to load under this ADR.
+Amended in **0.8.22** by [ADR-0087](0087-project-config-dockerfile-pin.md):
+`pins.json` is schema v2; source and Dockerfile records carry an explicit
+`purpose` plus a normalized `path`, so `:dockerfile` consent is distinct. Older
+binaries reject v2 as newer/undecodable and fail closed; its route refuses a
+final symlink.
 
 ## Context
 

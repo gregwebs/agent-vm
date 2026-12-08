@@ -841,6 +841,46 @@ fn read_bounded_regular_file_noting_symlink_checkpointed(
 }
 
 /// euid is the identity the kernel checked when it opened the file.
+/// The identity a path currently names, following nothing: the caller decides
+/// whether a symlink is acceptable. Read-only.
+pub(crate) fn identity_of_path(path: &Path) -> Result<FileIdentity> {
+    let metadata = fs::metadata(path)?;
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(FileIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// The identity of an already-open file handle.
+pub(crate) fn identity_of_file(file: &fs::File) -> Result<FileIdentity> {
+    let metadata = file.metadata()?;
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(FileIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// `fstat` facts of any already-open descriptor, without the regular-file
+/// precondition: the staging consumers classify type, owner and size themselves.
+pub(crate) fn fd_facts(fd: &OwnedFd, display: &impl std::fmt::Display) -> Result<HostFileFacts> {
+    let stat = rfs::fstat(fd)
+        .map_err(|error| anyhow!(error))
+        .with_context(|| format!("stating {display}"))?;
+    Ok(HostFileFacts {
+        uid: stat.st_uid,
+        mode: stat.st_mode,
+        size: stat.st_size.max(0) as u64,
+        #[allow(clippy::useless_conversion)]
+        nlink: u64::from(stat.st_nlink),
+        #[allow(clippy::cast_sign_loss)]
+        dev: stat.st_dev as u64,
+        #[allow(clippy::cast_sign_loss)]
+        ino: stat.st_ino as u64,
+    })
+}
+
 pub(crate) fn current_euid() -> u32 {
     // SAFETY: geteuid is an argument-free libc call with no preconditions.
     unsafe { libc::geteuid() }

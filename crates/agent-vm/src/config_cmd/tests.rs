@@ -13,7 +13,7 @@ use super::approve::{ExpectRow, expectations_hold};
 use crate::config::ConfigPaths;
 use crate::config_pins::prompt::{Answer, Outcome};
 use crate::config_pins::store::{ApprovalCandidate, CommitBatch, PinStore};
-use crate::config_pins::{ContentHash, PinKey};
+use crate::config_pins::{ContentHash, PinKey, PinRecordKey};
 
 /// The kernel's contract against an oracle table, the way
 /// `declarations_equivalent_matches_the_oracle_table` pins its adapter.
@@ -125,10 +125,10 @@ fn project_with_two_sources(a: &Path, b: &Path) -> String {
 
 fn approve_candidate(
     store: &PinStore,
-    key: &PinKey,
+    key: &PinRecordKey,
     bytes: &[u8],
     activate: bool,
-    retained: &[PinKey],
+    retained: &[PinRecordKey],
 ) {
     let observed = store.observe().unwrap();
     store
@@ -142,6 +142,7 @@ fn approve_candidate(
                     activate,
                 }],
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: retained.to_vec(),
             },
             1_000,
@@ -168,8 +169,8 @@ fn the_commit_records_only_the_reviewed_set() {
     )
     .unwrap();
     assert_eq!(inspection.pending().len(), 2, "both sources start pending");
-    let a_key = PinKey::for_source(&a_path).unwrap();
-    let b_key = PinKey::for_source(&b_path).unwrap();
+    let a_key = PinRecordKey::source(PinKey::for_source(&a_path).unwrap());
+    let b_key = PinRecordKey::source(PinKey::for_source(&b_path).unwrap());
     let store = fixture.store();
     // The peer answers `b` between the inspection and the locked read.
     approve_candidate(
@@ -251,8 +252,8 @@ fn a_filtered_candidate_evicted_before_the_commit_refuses_and_writes_nothing() {
         &crate::config::SourceSelection::All,
     )
     .unwrap();
-    let a_key = PinKey::for_source(&a_path).unwrap();
-    let b_key = PinKey::for_source(&b_path).unwrap();
+    let a_key = PinRecordKey::source(PinKey::for_source(&a_path).unwrap());
+    let b_key = PinRecordKey::source(PinKey::for_source(&b_path).unwrap());
     let store = fixture.store();
     let retained = [a_key.clone(), b_key.clone()];
     approve_candidate(&store, &b_key, b"# b\n", true, &retained);
@@ -311,6 +312,7 @@ fn a_filtered_candidate_evicted_before_the_commit_refuses_and_writes_nothing() {
             &CommitBatch {
                 approve: batch,
                 activate: Vec::new(),
+                witness: Vec::new(),
                 retained_keys: retained.to_vec(),
             },
             2_000,

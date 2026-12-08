@@ -624,18 +624,31 @@ fn approve_then_reload(
             return Ok(Step::Done(1));
         }
         crate::pins_cmd::ReviewedOutcome::TooLarge(too_large) => {
+            // M4: `config approve --expect` needs the complete set for this
+            // project, so a one-flag command would refuse exactly the batch this
+            // run just read. The sources this run inspected are the complete set
+            // it can honestly spell; the Dockerfile is named separately because
+            // an edit run does not read it.
+            let flags = unapproved
+                .entries()
+                .iter()
+                .map(|entry| format!("--expect {}={}", entry.subject.alias(), entry.hash))
+                .collect::<Vec<_>>()
+                .join(" ");
             say(
                 err,
                 format_args!(
-                    "config: {} {}; the review of {} is too large to approve interactively ({}), \
-                     so no source was approved in this run — the same review cannot be rendered on \
-                     any terminal, but the bytes this run read can be approved without rendering \
-                     them: `agent-vm config approve --expect <source name>={}`",
+                    "config: {} {}; the review of {} ({}) is too large to approve interactively ({}), \
+                     so no pinned file was approved in this run — the same review cannot be \
+                     rendered on any terminal, but the bytes this run read can be approved without \
+                     rendering them: `agent-vm config approve {flags}` is the complete set for this \
+                     project's pinned sources; a project that also declares a `dockerfile` adds \
+                     `--expect :dockerfile=sha256:HEX` to it",
                     wrote.clause(),
                     crate::one_line::quoted_path(config_path),
-                    crate::one_line::quoted_path(too_large.key.as_path()),
+                    too_large.subject.quoted_path(),
+                    too_large.subject.alias(),
                     too_large.cap.clause(),
-                    too_large.candidate,
                 ),
             )?;
             return Ok(Step::Done(1));

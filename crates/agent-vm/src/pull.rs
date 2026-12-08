@@ -40,7 +40,7 @@ use anyhow::{Result, anyhow};
 use clap::Args as ClapArgs;
 
 use crate::boot_image::{self, ConfiguredTiers, EnvOverride};
-use crate::config::{Catalog, ConfiguredImages};
+use crate::config::{Catalog, ConfiguredImages, DeclaredSlot};
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::image_pin::{
     self, AmbientRefresh, ApprovalDelta, ProjectDefaultChange, RefreshRequest, RefreshSuccess,
@@ -94,7 +94,7 @@ pub struct Args {
         long = "image",
         value_name = "REF",
         help_heading = "Image",
-        long_help = "Pull one OCI reference currently in use by this project on the host platform, without changing boot selection or adopting a default.\n\nWithout --image, pull the ambient boot operation and all recorded boot/output holders. When adopting the host default, that operation supersedes the old unheld project default; a held old default is pulled independently. AGENT_VM_IMAGE_TAG selects the ambient boot reference; it does not restrict the pull to one target. An empty value counts as unset. A reference outside this set is refused; use setup --image REF --no-verify to acquire a new boot reference. See USAGE.md \u{2192} \"Pulling in-use images\"."
+        long_help = "Pull one OCI reference currently in use by this project on the host platform, without changing boot selection or adopting a default.\n\nWithout --image, pull the ambient boot operation and all recorded boot/output holders. When adopting the host default, that operation supersedes the old unheld project default; a held old default is pulled independently. A project config `dockerfile` is a launch build rather than a reference, so a bare pull prints \"launch build: nothing to pull\" and pulls only the held references; with --image it is no ambient reference at all. AGENT_VM_IMAGE_TAG selects the ambient boot reference; it does not restrict the pull to one target. An empty value counts as unset. A reference outside this set is refused; use setup --image REF --no-verify to acquire a new boot reference. See USAGE.md \u{2192} \"Pulling in-use images\"."
     )]
     image: Option<String>,
 
@@ -143,15 +143,30 @@ impl Args {
     }
 }
 
+/// The one line a bare pull prints for a project whose next launch builds its
+/// config's Dockerfile (ADR-0087 R21): there is no reference to re-resolve, and
+/// no default is selected, established or adopted on its behalf.
+pub(crate) const LAUNCH_BUILD_NOTHING_TO_PULL: &str = "launch build: nothing to pull";
+
 pub async fn run(
     args: Args,
     catalog: Catalog,
     images: ConfiguredImages,
+    declared: Option<DeclaredSlot>,
     project: Result<ProjectDir>,
 ) -> Result<i32> {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    run_with(args, catalog, images, project, &mut stdout, &mut stderr).await
+    run_with(
+        args,
+        catalog,
+        images,
+        declared,
+        project,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
 }
 
 /// [`run`] with the report sinks supplied, so the exact rows, the once-only
@@ -160,6 +175,7 @@ async fn run_with(
     args: Args,
     catalog: Catalog,
     images: ConfiguredImages,
+    declared: Option<DeclaredSlot>,
     project: Result<ProjectDir>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -175,12 +191,23 @@ async fn run_with(
     let ambient = ambient_selection(
         &filter,
         ambient_override,
-        &catalog,
-        &images,
+        AmbientConfig {
+            catalog: &catalog,
+            images: &images,
+            declared: declared.as_ref(),
+        },
         &project,
         &snapshot,
         stdout,
     )?;
+    let mut report = Report::default();
+    let mut sinks = Sinks { stdout, stderr };
+    if let (None, AmbientRefresh::LaunchBuild(label)) = (&filter, &ambient) {
+        report.write(
+            &mut sinks,
+            &format!("==> pull: {}: {LAUNCH_BUILD_NOTHING_TO_PULL}", label.text()),
+        );
+    }
     let offer = match (&filter, &ambient) {
         (None, AmbientRefresh::Selected(boot)) => boot_image::adoption_offer(boot)?,
         _ => None,
@@ -200,8 +227,6 @@ async fn run_with(
     crate::msb_preflight::ensure_db_not_ahead().await?;
     let targets = plan.into_targets();
     let total = targets.len();
-    let mut report = Report::default();
-    let mut sinks = Sinks { stdout, stderr };
     let mut failures = 0usize;
     for (index, target) in targets.into_iter().enumerate() {
         // Only the report metadata is cloned out of the target; the worker then
@@ -226,6 +251,16 @@ async fn run_with(
     Ok(i32::from(failures > 0))
 }
 
+/// The configuration facts one pull's ambient decision reads. Grouped because the
+/// catalog, its image tiers and the load's classification must describe one
+/// load: a classification paired with another load's catalog would refuse the
+/// wrong failure.
+struct AmbientConfig<'a> {
+    catalog: &'a Catalog,
+    images: &'a ConfiguredImages,
+    declared: Option<&'a DeclaredSlot>,
+}
+
 /// Decide the ambient operation, warning once when a broken configuration is
 /// recovered from a proven in-use reference.
 ///
@@ -236,12 +271,16 @@ async fn run_with(
 fn ambient_selection(
     filter: &Option<OciTarget>,
     ambient_override: Option<boot_image::ImageOverride>,
-    catalog: &Catalog,
-    images: &ConfiguredImages,
+    config: AmbientConfig<'_>,
     project: &ProjectDir,
     snapshot: &image_pin::RefreshScopeSnapshot,
     stdout: &mut impl Write,
 ) -> Result<AmbientRefresh> {
+    let AmbientConfig {
+        catalog,
+        images,
+        declared,
+    } = config;
     if let Some(target) = filter
         && snapshot.has_held_target(target)
     {
@@ -251,6 +290,18 @@ fn ambient_selection(
             let _ = writeln!(stdout, "{BROKEN_CONFIG_WARNING}");
         }
         return Ok(AmbientRefresh::NotNeeded);
+    }
+    // ADR-0087 R21: a project that failed to load while its own verified
+    // document declared `dockerfile` refuses instead of falling back — a bare
+    // pull, an env override and an explicit (not independently held) `--image`
+    // alike. Nothing was selected, adopted or acquired.
+    if declared.is_some_and(DeclaredSlot::declares_dockerfile) {
+        let Catalog::Broken(error) = catalog else {
+            return Err(anyhow!(
+                "internal: a classified load failure without its broken catalog"
+            ));
+        };
+        return Err(anyhow!("{error:#}"));
     }
     let tiers = match catalog {
         Catalog::Ready(_) => ConfiguredTiers::Read(images),
@@ -271,6 +322,12 @@ fn ambient_selection(
         Catalog::Broken(_) => return Err(anyhow!(BROKEN_CONFIG_REASON)),
     };
     Ok(match boot_image::select(ambient_override, tiers, project) {
+        // ADR-0087 R21: the project's launch build is an operation, not a
+        // reference. It supplies no target and no default, and bare pull says
+        // so instead of resolving `agent-vm.invalid` as a registry.
+        Ok(boot) if boot.project_dockerfile_paths().is_some() => {
+            AmbientRefresh::LaunchBuild(boot.label())
+        }
         Ok(boot) => AmbientRefresh::Selected(boot),
         Err(error) => AmbientRefresh::Unavailable(error),
     })
@@ -374,7 +431,28 @@ impl Report {
 /// path. Every configured/default reference already satisfies the OCI policy;
 /// only the two explicit inputs can be a local path or malformed, and neither
 /// masks the other.
-pub(crate) fn preflight(args: &Args) -> Result<()> {
+///
+/// The argv checks, plus R21's classified-bare-pull refusal (M8). A project
+/// whose verified document declared `dockerfile` has no ambient selection to
+/// recover, so a bare pull refuses here — before the MSB prologue, the embedded
+/// runtime, credential capture or any authority read, so an unrelated runtime
+/// failure cannot mask the carried refusal. A *filtered* pull keeps its later
+/// path: it consults independently held targets first, and only that membership
+/// can preserve its recovery. A catalog-only failure keeps its existing
+/// recovery (R21), so it is not refused here.
+pub(crate) fn preflight(
+    args: &Args,
+    declared: Option<DeclaredSlot>,
+    catalog: &Catalog,
+) -> Result<()> {
+    if args.filter()?.is_none() && declared.is_some_and(|declared| declared.declares_dockerfile()) {
+        let Catalog::Broken(error) = catalog else {
+            return Err(anyhow!(
+                "internal: a classified load failure without its broken catalog"
+            ));
+        };
+        return Err(anyhow!("{error:#}"));
+    }
     args.filter()?;
     if let Some(ambient) = args.ambient_override()? {
         OciTarget::parse(ambient.reference().as_str()).map_err(target_error)?;
@@ -820,12 +898,79 @@ mod tests {
         Args::for_test(value, ambient)
     }
 
+    /// A catalog whose load succeeded but whose tool catalog could not be built:
+    /// the argv checks read nothing but the argv and the carried classification.
+    fn unclassified() -> Catalog {
+        Catalog::Broken(anyhow!("unused in an unclassified pull"))
+    }
+
+    /// M8/R21: a classified bare pull refuses in the argv preflight, before the
+    /// MSB prologue and every authority read; a *filtered* pull does not, because
+    /// only independently held membership can preserve its recovery, and a
+    /// catalog-only failure keeps its existing recovery.
+    #[test]
+    fn a_classified_bare_pull_is_refused_before_the_prologue() {
+        let declared = DeclaredSlot::Dockerfile {
+            revision: crate::config_pins::ProjectRevision::of(
+                crate::host_paths::FileIdentity { dev: 1, ino: 2 },
+                b"the classified bytes",
+            ),
+        };
+        let catalog = Catalog::Broken(anyhow!("the load's own sentence"));
+
+        let bare = preflight(
+            &args_with(None, EnvOverride::Unset),
+            Some(declared),
+            &catalog,
+        )
+        .unwrap_err();
+        assert_eq!(bare.to_string(), "the load's own sentence");
+        let overridden = preflight(
+            &args_with(
+                None,
+                EnvOverride::Present(
+                    boot_image::env_override(Some("localhost:1/x:tag"))
+                        .unwrap()
+                        .expect("a present override"),
+                ),
+            ),
+            Some(declared),
+            &catalog,
+        )
+        .unwrap_err();
+        assert_eq!(overridden.to_string(), "the load's own sentence");
+
+        // A filtered pull keeps the planner's own path and its held-target
+        // exemption, so the argv preflight accepts it.
+        preflight(
+            &args_with(Some("localhost:1/x:tag"), EnvOverride::Unset),
+            Some(declared),
+            &catalog,
+        )
+        .unwrap();
+
+        // A catalog-only failure is not a classified Dockerfile failure.
+        preflight(&args_with(None, EnvOverride::Unset), None, &catalog).unwrap();
+    }
+
     #[test]
     fn preflight_refuses_local_targets_and_accepts_oci_references() {
-        assert!(preflight(&args_with(None, EnvOverride::Unset)).is_ok());
-        assert!(preflight(&args_with(Some("alpine:latest"), EnvOverride::Unset)).is_ok());
+        assert!(preflight(&args_with(None, EnvOverride::Unset), None, &unclassified()).is_ok());
+        assert!(
+            preflight(
+                &args_with(Some("alpine:latest"), EnvOverride::Unset),
+                None,
+                &unclassified()
+            )
+            .is_ok()
+        );
         for local in ["/abs/rootfs", "./rootfs", "..", "/tmp/img.disk"] {
-            let error = preflight(&args_with(Some(local), EnvOverride::Unset)).unwrap_err();
+            let error = preflight(
+                &args_with(Some(local), EnvOverride::Unset),
+                None,
+                &unclassified(),
+            )
+            .unwrap_err();
             assert_eq!(error.to_string(), TARGET_REASON);
             assert!(error.to_string().contains("agent-vm --image PATH <tool>"));
             assert!(!error.to_string().contains(local));
@@ -833,7 +978,12 @@ mod tests {
         // A malformed reference is not a local launch target and must get the
         // reference-shape refusal instead of local-launch advice.
         for malformed in ["Foo/Bar:tag", "repo:bad tag", "repo@sha256:short"] {
-            let error = preflight(&args_with(Some(malformed), EnvOverride::Unset)).unwrap_err();
+            let error = preflight(
+                &args_with(Some(malformed), EnvOverride::Unset),
+                None,
+                &unclassified(),
+            )
+            .unwrap_err();
             assert_eq!(error.to_string(), INVALID_REFERENCE_REASON);
             assert!(!error.to_string().contains("agent-vm --image PATH <tool>"));
             assert!(!error.to_string().contains(malformed));
@@ -842,7 +992,12 @@ mod tests {
 
     #[test]
     fn preflight_refuses_a_typed_empty_target() {
-        let error = preflight(&args_with(Some(""), EnvOverride::Unset)).unwrap_err();
+        let error = preflight(
+            &args_with(Some(""), EnvOverride::Unset),
+            None,
+            &unclassified(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("must not be empty"), "{error}");
     }
 

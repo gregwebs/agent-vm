@@ -86,7 +86,8 @@ works while the configuration is broken or has unapproved source pins.
 - `agent-vm config diff [SOURCE]...` prints the escaped review of every
   `trust = false` source whose current bytes match no approved digest, exactly
   the transcript the interactive prompt shows. `SOURCE` is a `[[sources]]`
-  `name`; with none, every pinned source is reviewed. It is read-only: it never
+  `name`, or `:dockerfile` for the project config's Dockerfile; with none, every
+  pinned file is reviewed. It is read-only: it never
   creates a store or a lock and never approves. The transcript goes to stdout
   and a final stderr line names the changed aliases. Exit status is `diff(1)`'s:
   **0** when every pinned source matches an approved digest (nothing is printed),
@@ -97,8 +98,9 @@ works while the configuration is broken or has unapproved source pins.
   non-interactive form. An already-approved source needs no answer.
 - `agent-vm config approve --expect SOURCE=sha256:HEX ...` is the
   non-interactive form: the flag value is the consent, bound to the digest
-  `config diff` printed on its `+++` line. It approves only when **every**
-  declared `trust = false` source is named exactly once and every inspected
+  `config diff` printed on its `+++` line. `SOURCE` may be `:dockerfile`, and
+  when the project declares one it must be named exactly once. It approves only
+  when **every** declared pinned file is named exactly once and every inspected
   digest equals the expected one; a missing, repeated or mismatched source
   refuses the whole batch and writes nothing. A source named twice, or a
   `trust = true` or undeclared name, is a usage error or a refusal before any
@@ -107,7 +109,7 @@ works while the configuration is broken or has unapproved source pins.
   checks, saves and reviews it (see
   [Editing the project config](#editing-the-project-config-agent-vm-config-edit)).
 - `agent-vm config rm` removes this project's `config.toml` and revokes its
-  source pins: `pins.json` is unlinked and the stored `pin-*.toml` snapshots are
+  pins — source and Dockerfile approvals alike: `pins.json` is unlinked and the stored `pin-*.toml` snapshots are
   *attempted* in one bounded pass (below). The
   project store directory, `config.lock`, `pins.lock`, and `github-repos.lock` stay — they are
   permanent coordination inodes — and image approvals, `allowances.json`, and
