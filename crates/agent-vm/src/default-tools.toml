@@ -205,8 +205,11 @@ persist = []
 
 # `agy` (Google's Antigravity CLI, #474) is named-only: `agent-vm tools print
 # agy` prints it and the no-argument starter does not. Every declared tool is a
-# `setup` verification target, and the recommended v0.1.3 standard image
-# predates the binary, so a starter declaring it would fail `agent-vm setup`.
+# `setup` verification target, and the published v0.1.3 standard image carries no
+# `agy` — its tool labels stop at claude, codex, copilot, dsh, opencode and pi —
+# so a starter declaring it would fail `agent-vm setup`. A locally rebuilt
+# `agent-vm-standard:local` does carry 1.5.25, which is what the live rows used;
+# the published artifact is what `setup` targets.
 #
 # Its `args` is claude's flag for claude's reason (header): the microVM is the
 # boundary, so agy's tool-permission prompts add no protection.

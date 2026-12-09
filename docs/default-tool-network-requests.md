@@ -354,6 +354,12 @@ while the binary `sha256` above belongs to the pinned artifact only. Re-read the
 **label** of whatever the tag resolves to when re-checking a declaration; the ID
 records which artifact produced this row.
 
+The **published** v0.1.3 arm64 artifact — the one `release.json` pins and `setup`
+targets — is a different build and carries no `agy` at all: its config blob
+(`sha256:579f00d1…`) labels claude, codex, copilot, dsh, opencode and pi, and has
+no `org.agent-vm.version.agy`. That is why the template is named-only rather than
+a starter block (see the `agy` comment in `default-tools.toml`).
+
 `agent-vm-images` main pins 1.4.11; that version was **not** inspected, so no
 row here describes it. Three sources, deliberately kept apart:
 
