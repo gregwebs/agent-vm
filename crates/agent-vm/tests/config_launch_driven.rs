@@ -9229,10 +9229,13 @@ fn the_agy_template_launches_with_its_argv_and_requests() {
     let pi_stderr = stderr_of(&pi);
     assert!(pi_stderr.contains(CONFIG_MARKER), "{pi_stderr}");
     let pi_config = normalized_config(&control, &pi);
+    // The names are secret env vars: assert on the property, never print the list.
+    let pi_registered = registered_secret_env_vars(&pi_config);
     assert!(
-        registered_secret_env_vars(&pi_config).contains(&"MSB_AGENT_VM_ANTIGRAVITY_UNUSED"),
-        "the control must register the Antigravity proxy secret: {:?}",
-        registered_secret_env_vars(&pi_config)
+        pi_registered
+            .iter()
+            .any(|name| name == &"MSB_AGENT_VM_ANTIGRAVITY_UNUSED"),
+        "the control must register the Antigravity proxy secret"
     );
     let pi_state = state_dir(&pi_stderr);
     let pi_secrets = PathBuf::from(format!("{}.secrets", pi_state.display()));
@@ -9295,8 +9298,7 @@ fn the_agy_template_launches_with_its_argv_and_requests() {
     assert!(
         registered_secret_env_vars(&config).is_empty(),
         "agy declares no credential, so nothing is registered — although the host \
-         login is there and the `pi` control captured it: {:?}",
-        registered_secret_env_vars(&config)
+         login is there and the `pi` control captured it"
     );
 
     // Each state-dir absence below is asserted with `symlink_metadata`'s
