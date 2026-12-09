@@ -19,6 +19,7 @@ Run inside a per-project [microsandbox](https://docs.microsandbox.dev/) (libkrun
   Supports standard API key usage and Claude/Codex Oauth with refresh.
 - **Built-in support for common AI harnesses**
   Claude Code / Codex / OpenCode / Copilot / Pi / DeepSeek Harness (`dsh`)
+  / Antigravity CLI (`agy`)
   Run with `--yolo`, `--dangerously-skip-permissions`, etc- agent-vm instead provides the security.
 - **Per-launch GitHub repo allow-list.** Auto-detected from
   `git remote -v`; extend with `--repo OWNER/NAME`. `gh pr create`,

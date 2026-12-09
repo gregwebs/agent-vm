@@ -296,7 +296,7 @@ fn append_printed(harness: &Harness, names: &[String], config: &Path) {
 }
 
 #[test]
-fn prints_every_builtin_tool() {
+fn prints_every_starter_tool() {
     let harness = Harness::new();
     let out = harness.run(&["tools", "print"]);
     assert_success(&out);
@@ -306,6 +306,10 @@ fn prints_every_builtin_tool() {
         [
             "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell"
         ]
+    );
+    assert!(
+        !document.contains("name = \"agy\""),
+        "agy is named-only: {document}"
     );
 
     // The header names this exact build, the same string `--version` reports, so a
@@ -441,6 +445,7 @@ fn an_unconfigured_template_verb_is_refused_without_launching() {
         ("pi", "pi claude codex"),
         ("claude", "claude"),
         ("dsh", "dsh"),
+        ("agy", "agy"),
     ] {
         let out = harness.run(&[verb]);
         assert_eq!(out.status.code(), Some(2), "{verb}: {}", stderr_of(&out));
@@ -470,7 +475,70 @@ fn an_unconfigured_template_verb_is_refused_without_launching() {
             )),
             "{verb}: {stderr}"
         );
+        // **R5**: only the named-only template adds the line that says the new-file
+        // command above does not declare it.
+        assert_eq!(
+            stderr.contains("`agy` is not in the no-argument starter"),
+            verb == "agy",
+            "{verb}: {stderr}"
+        );
     }
+}
+
+/// **R3, R6.** The named-only template is a real append: appended to the starter's
+/// own output it is a launch verb, and `doctor` describes it with the four hosts
+/// and its pane hint.
+#[test]
+fn the_named_only_template_appends_to_the_starter_and_launches() {
+    let harness = Harness::new();
+    let starter = harness.run(&["tools", "print"]);
+    assert_success(&starter);
+    let appended = harness.run(&["tools", "print", "agy"]);
+    assert_success(&appended);
+    write(
+        &harness.user_config(),
+        &format!("{}{}", stdout_of(&starter), stdout_of(&appended)),
+    );
+
+    let help = harness.run(&["-h"]);
+    assert_success(&help);
+    assert_eq!(
+        catalog_verbs(&stdout_of(&help)),
+        [
+            "dsh",
+            "pi",
+            "codex",
+            "opencode",
+            "claude",
+            "copilot",
+            "home:shell",
+            "agy",
+            "shell"
+        ]
+    );
+
+    let doctor = harness.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(0), "{}", stderr_of(&doctor));
+    let stdout = stdout_of(&doctor);
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter(|line| {
+            line.contains(
+                "agy -> \"agy\"; args=1; credentials=none; provisions=none; persist=0; \
+                 source=",
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "one agy row:\n{stdout}");
+    assert!(
+        rows[0].ends_with(
+            "; herdr_agent=agy; network_requests=cloudcode-pa.googleapis.com,\
+             daily-cloudcode-pa.googleapis.com,oauth2.googleapis.com,\
+             www.googleapis.com"
+        ),
+        "{}",
+        rows[0]
+    );
 }
 
 /// Help, version and invalid argv are never launches and never approval
@@ -563,7 +631,7 @@ fn the_documented_edit_keeps_a_config_that_already_says_tools_empty() {
         [
             "dsh", "pi", "codex", "opencode", "claude", "copilot", "shell"
         ],
-        "the edit must declare every built-in tool: {edited}"
+        "the edit must declare every starter tool: {edited}"
     );
 }
 
@@ -769,7 +837,7 @@ fn the_sub_help_states_the_default_the_order_and_the_target_file() {
         .collect::<Vec<_>>()
         .join(" ");
     for expected in [
-        "With no NAME, prints every built-in tool and a `default_tools` header",
+        "With no NAME, prints the starter — every built-in tool but `agy`, which prints only when named — and a `default_tools` header",
         "Named tools print in the order given",
         "adopting this starter opts a direct command in too",
         "edit the one the file already has rather than writing a second",
@@ -797,7 +865,7 @@ fn an_unknown_or_repeated_name_fails_with_empty_stdout() {
         "{text}"
     );
     assert!(
-        text.contains("dsh, pi, codex, opencode, claude, copilot, shell"),
+        text.contains("dsh, pi, codex, opencode, claude, copilot, agy, shell"),
         "{text}"
     );
 

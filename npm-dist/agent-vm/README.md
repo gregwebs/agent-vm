@@ -1,7 +1,7 @@
 # @wirenboard/agent-vm
 
 Sandboxed VMs for AI coding agents — Claude Code, Codex CLI, OpenCode,
-Copilot, Pi, DeepSeek Harness — running inside per-project libkrun microVMs built on
+Copilot, Pi, DeepSeek Harness, Antigravity CLI (`agy`) — running inside per-project libkrun microVMs built on
 [microsandbox](https://github.com/wirenboard/microsandbox).
 
 This package is a thin launcher; the actual native binaries
@@ -36,6 +36,11 @@ starter, and `>` is the new-file form. On a machine that already has
 `~/.config/agent-vm/config.toml`, append only the names it lacks with `>>`
 instead — see
 [Generating your tool config](https://github.com/gregwebs/agent-vm/blob/main/USAGE.md#generating-your-tool-config).
+
+The starter leaves out `agy`, which prints only by name; add it (on an image
+that ships it) with
+`agent-vm tools print agy >> ~/.config/agent-vm/config.toml` before
+`agent-vm setup`.
 
 The compiled immutable standard-image recommendation is retained after successful
 first acquisition; launcher upgrades preserve existing selections. Default launches

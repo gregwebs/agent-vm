@@ -3595,6 +3595,7 @@ mod tests {
             ("opencode", "opencode"),
             ("claude", "claude"),
             ("copilot", "copilot"),
+            ("agy", "agy"),
         ] {
             let argv = ["agent-vm", verb];
             assert_starter_refusal(&refused_by_us(&argv, &catalog), verb, append);
@@ -4058,7 +4059,7 @@ mod tests {
             let tokens: Vec<&str> = haystack
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .collect();
-            ["dsh", "pi", "claude", "codex", "opencode", "copilot"]
+            ["dsh", "pi", "claude", "codex", "opencode", "copilot", "agy"]
                 .into_iter()
                 .find(|tool| tokens.contains(tool))
         }

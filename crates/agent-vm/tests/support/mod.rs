@@ -254,6 +254,34 @@ pub fn write_starter_user_config(bin: &Path, home: &Path) {
     std::fs::write(&path, &out.stdout).expect("write the starter user config");
 }
 
+/// #474: append `tools print`'s named blocks to `home`'s user config, the way the
+/// refusal's `>>` command does. Named-only templates reach a launch only through
+/// this form: the starter leaves them out. Call it after
+/// [`write_starter_user_config`].
+pub fn append_printed_tools(bin: &Path, home: &Path, names: &[&str]) {
+    let mut cmd = Command::new(bin);
+    cmd.args(["tools", "print"]).args(names).env("HOME", home);
+    let out = run_with_timeout(cmd, Duration::from_secs(20));
+    assert!(
+        out.status.success(),
+        "`agent-vm tools print {names:?}` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = home.join(".config/agent-vm/config.toml");
+    // The starter must already be there: an append-only `>>` is what this
+    // helper models, and a call site that forgot
+    // [`write_starter_user_config`] would otherwise assert against a config that
+    // declares only the appended names.
+    let mut existing = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "read the starter user config at {} (write it first): {error}",
+            path.display()
+        )
+    });
+    existing.extend_from_slice(&out.stdout);
+    std::fs::write(&path, existing).expect("append the printed blocks");
+}
+
 #[cfg(test)]
 mod tests {
     use super::assert_off_tmpfs;

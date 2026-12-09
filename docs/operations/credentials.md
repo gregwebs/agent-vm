@@ -71,7 +71,7 @@ repository-scoped authorization design; use an allow-listed REST route where
 available. Copilot has no in-session refresh path: relaunch to recapture an
 expired Copilot token.
 
-## Credential-free agents (`pi`, `dsh`)
+## Credential-free agents (`pi`, `dsh`, `agy`)
 
 `pi` and `dsh` declare no `credentials` on purpose: both are multi-provider
 agents that enroll or configure providers **inside** the guest, so neither
@@ -94,6 +94,26 @@ guest instead, and it persists per project:
   `DEEPSEEK_API_KEY` for the default DeepSeek provider). Community plugins are
   not baked into the image; add one in the guest with
   `dsh plugin --profile web add <package>` (pnpm is installed).
+
+`agy` (Google's Antigravity CLI) also declares no `credentials`:
+
+- Its state is under `~/.gemini`, which persists per project through the guest
+  `$HOME` bind in the default non-root mode. Under `--root` it signs in again on
+  each launch.
+- Sign-in prints a URL in the guest; open it in the **host** browser, sign in,
+  and paste the code into the guest terminal.
+- `GEMINI_API_KEY` with `"modelProvider": "gemini"`, or ADC through
+  `GOOGLE_APPLICATION_CREDENTIALS`/`AGY_ADC_AUTH`, are guest-side configuration.
+  Neither mode was verified in this release. The evidence document lists the
+  hosts each would likely need (`generativelanguage.googleapis.com` for the key
+  mode; `iamcredentials.googleapis.com` and `sts.googleapis.com` for ADC) as
+  unverified candidates **outside** the four declared names, so under the
+  default-deny policy they may be refused until you authorize that egress
+  yourself.
+- Host-side injection is #852.
+
+With no keyring in the guest, agy's sign-in falls back to a file under
+`~/.gemini`.
 
 "Declares no `credentials`" is not the whole story for `pi`, though: it also
 declares `tools = ["claude", "codex"]`, so a `pi` launch **provisions** the

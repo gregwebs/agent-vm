@@ -1,4 +1,4 @@
-# The seven tools agent-vm ships a definition for: **print templates**, plus the
+# The eight tools agent-vm ships a definition for: **print templates**, plus the
 # one `shell` block the runtime still reads (see src/config.rs, #750).
 #
 # `agent-vm tools print` prints these definitions (without these comments) as
@@ -10,6 +10,10 @@
 # print-only agent template cannot break a launch, `--help` or `doctor`. There is
 # no second definition of `shell`.
 #
+# One template, `agy`, is named-only: the no-argument print leaves it out of both
+# the blocks and the `default_tools` list (builtin_print::NAMED_ONLY), so it
+# prints only as `tools print agy`.
+#
 # Order matters only for presentation: the declaration order below is the order
 # `agent-vm tools print` emits the blocks (and the order the startup header's
 # `default_tools` list names them). The image is selected independently of the
@@ -19,7 +23,7 @@
 # `args` holds the flags prepended before the user's own args (`run::inner_argv`
 # drops any the user already passed). The microVM is the security boundary, so
 # the in-VM agent's "are you sure?" prompts add no protection and break
-# agent-mode flows — that is why claude gets `--dangerously-skip-permissions`
+# agent-mode flows — that is why claude and agy get `--dangerously-skip-permissions`
 # and copilot `--allow-all-tools`.
 #
 # `codex` and `opencode` carry NO default argv on purpose. Their non-interactive
@@ -197,6 +201,47 @@ herdr_agent = "copilot"
 command = "copilot"
 args = ["--allow-all-tools"]
 credentials = ["copilot"]
+persist = []
+
+# `agy` (Google's Antigravity CLI, #474) is named-only: `agent-vm tools print
+# agy` prints it and the no-argument starter does not. Every declared tool is a
+# `setup` verification target, and the recommended v0.1.3 standard image
+# predates the binary, so a starter declaring it would fail `agent-vm setup`.
+#
+# Its `args` is claude's flag for claude's reason (header): the microVM is the
+# boundary, so agy's tool-permission prompts add no protection.
+#
+# It declares no `persist`, although everything it keeps — settings, cache,
+# conversations, its MCP/skills config and its file-fallback sign-in token —
+# lives under `~/.gemini`. In the default non-root mode the guest HOME is the
+# per-project `<state>/home` bind, so that tree already persists per project. In
+# `--root` mode `/root` is rebaked each boot, so agy signs in again on every
+# launch there. Declaring `persist = [".gemini"]` would fix that only by way of a
+# directory-valued persist target, which needs a host-side `mkdir -p` first
+# (USAGE.md, `persist`): a known launcher gap, tracked separately.
+# ANTIGRAVITY_APP_DATA_DIR is deliberately unset.
+#
+# Like `dsh`, agy declares no `credentials`: sign-in (or a guest-side API key or
+# ADC) happens inside the guest, so it can never fail a launch for a missing host
+# login. It must not name `antigravity`, the provider `pi` declares: that is
+# Pi's host-login injection, with its own placeholders and refresh intercept.
+# Host-side injection for agy is #852.
+#
+# Requests are the image's own declaration for agy (its
+# `org.agent-vm.network-requests.agent.agy` label) — the two `cloudcode-pa`
+# hosts, `oauth2.googleapis.com` and `www.googleapis.com` (the userinfo service
+# its sign-in scopes name). Sign-in opens `accounts.google.com` and the
+# `antigravity.google` callback in the *host* browser, so the guest never dials
+# them. Evidence: docs/default-tool-network-requests.md (I).
+#
+# `herdr_agent` is herdr's canonical label for Antigravity (`agy`; herdr also
+# accepts `antigravity` and `antigravity-cli`).
+[[tools]]
+name = "agy"
+herdr_agent = "agy"
+network_requests = ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com"]
+command = "agy"
+args = ["--dangerously-skip-permissions"]
 persist = []
 
 # `shell` is bash, not an agent, and declares no `credentials`.

@@ -33,6 +33,11 @@ report renderer and `RequestTier::BuiltIn` became unreachable, and
 the code and its ADR rows in 0.8.20. Keeping that removal out of this change
 kept this change's diff and mutation ledger honest.
 
+Amended in **0.8.22** by [#474](https://github.com/gregwebs/agent-vm/issues/474):
+a template may be *named-only* (`agy`). The no-argument starter leaves it out, so
+§3's new-file command alone does not declare it; its refusal adds one line
+telling the reader to append it by name (`builtin_print::NAMED_ONLY`).
+
 ## Context
 
 ADR-0015 made the launch verbs a runtime fact read from config, but it kept the

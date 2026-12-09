@@ -5368,6 +5368,16 @@ fn default_tools() -> Result<Vec<Tool>> {
     tools_from_builtin_text(DEFAULT_TOOLS_TOML)
 }
 
+/// The templates the no-argument print declares: every shipped one but
+/// [`builtin_print::NAMED_ONLY`]. The oracle for a pasted starter.
+#[cfg(test)]
+fn starter_templates() -> Result<Vec<Tool>> {
+    Ok(default_tools()?
+        .into_iter()
+        .filter(|tool| !builtin_print::NAMED_ONLY.contains(&tool.name()))
+        .collect())
+}
+
 fn tools_from_builtin_text(text: &str) -> Result<Vec<Tool>> {
     let raw = builtin_raw_config(text)?;
     validate_tools(
@@ -10333,8 +10343,12 @@ mod tests {
             .expect("the documented catalog loads");
         // Every non-mount semantic field equals the shipped definition.
         let documented: Vec<&Tool> = report.resolved().launch_tools().collect();
-        let shipped = default_tools().unwrap();
-        assert_eq!(documented.len(), shipped.len(), "seven tools, in order");
+        let shipped = starter_templates().unwrap();
+        assert_eq!(
+            documented.len(),
+            shipped.len(),
+            "the starter's seven tools, in order"
+        );
         for (documented, shipped) in documented.iter().zip(shipped.iter()) {
             assert_eq!(documented.name(), shipped.name());
             assert_eq!(documented.command, shipped.command, "{}", shipped.name());
@@ -11187,6 +11201,8 @@ args = 7
         }
         let claude = tools.iter().find(|tool| tool.name() == "claude").unwrap();
         assert_eq!(claude.argv, ["--dangerously-skip-permissions"]);
+        let agy = tools.iter().find(|tool| tool.name() == "agy").unwrap();
+        assert_eq!(agy.argv, ["--dangerously-skip-permissions"]);
     }
 
     #[test]
@@ -11237,7 +11253,7 @@ args = 7
     #[test]
     fn shipped_default_network_requests_match_documented_baselines() {
         // Independent transcription of the reviewed endpoint evidence, not proxy hosts.
-        let expected: [(&str, &[&str]); 7] = [
+        let expected: [(&str, &[&str]); 8] = [
             ("dsh", &[]),
             (
                 "pi",
@@ -11272,10 +11288,19 @@ args = 7
             ),
             // Copilot is a pending inventory (#340), not an offline tool.
             ("copilot", &[]),
+            (
+                "agy",
+                &[
+                    "cloudcode-pa.googleapis.com",
+                    "daily-cloudcode-pa.googleapis.com",
+                    "oauth2.googleapis.com",
+                    "www.googleapis.com",
+                ],
+            ),
             ("shell", &[]),
         ];
         let tools = default_tools().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         for (tool, (name, names)) in tools.iter().zip(expected) {
             assert_eq!(tool.name(), name);
             assert_eq!(tool.origin(), &ToolOrigin::BuiltIn);
@@ -11315,7 +11340,7 @@ args = 7
             bool,
         );
         let tools = default_tools().unwrap();
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
             ("dsh", "dsh", &["web"], &[], false),
             ("pi", "pi", &[], &[Antigravity], false),
             ("codex", "codex", &[], &[OpenAi], false),
@@ -11338,6 +11363,15 @@ args = 7
                 "copilot",
                 &["--allow-all-tools"],
                 &[Copilot],
+                false,
+            ),
+            // agy (#474) postdates the `bb299d1` legacy table; it is credential-free
+            // like dsh and carries claude's flag for the same reason.
+            (
+                "agy",
+                "agy",
+                &["--dangerously-skip-permissions"],
+                &[],
                 false,
             ),
             ("shell", "bash", &["-O", "histappend"], &[], true),
@@ -11363,7 +11397,7 @@ args = 7
         }
     }
 
-    /// **T1.** The provisioning set of each shipped template, transcribed from
+    /// **T1.** The provisioning set of each starter template, transcribed from
     /// ADR-0017's per-verb table. The acceptance criterion written as an
     /// assertion; fails on *any* closure or grant bug. `credentials` is the
     /// *requirement* set and is asserted separately, so an implementation that
@@ -12879,7 +12913,7 @@ args = 7
     /// **V5.** The shipped catalog declares `CODEX_HOME` on exactly `codex`;
     /// `pi` inherits it through its `tools` closure and `shell` gets it from the
     /// `default_tools` grant that names `codex`, while neither declares a second
-    /// copy. `opencode`, `claude` and `copilot` declare no env.
+    /// copy. `opencode`, `claude`, `copilot` and `agy` declare no env.
     /// This is the single assertion a future edit to `default-tools.toml` must
     /// consciously update (D2, F1).
     #[test]
@@ -12897,7 +12931,7 @@ args = 7
                     "{}",
                     tool.name()
                 ),
-                "pi" | "opencode" | "claude" | "copilot" | "dsh" | "shell" => {
+                "pi" | "opencode" | "claude" | "copilot" | "agy" | "dsh" | "shell" => {
                     assert!(pairs.is_empty(), "{} must declare no env", tool.name())
                 }
                 other => panic!("unexpected default tool {other}"),
@@ -13834,7 +13868,7 @@ args = 7
         );
     }
 
-    /// **V3.** `provisioned()` is unchanged for every shipped template by the
+    /// **V3.** `provisioned()` is unchanged for every starter template by the
     /// `launch_closure` refactor. Two deliberate exceptions are both on `pi`:
     /// `tools = ["claude"]` (the image-owned pi-claude-bridge extension needs
     /// Claude Code's own credential) and `tools = ["codex"]` (the image-owned
@@ -19599,7 +19633,7 @@ args = 7
 
         // 2. A shipped name the file does not declare is not a verb: no rank
         //    restores the shipped agent behind a declaration's back.
-        for name in ["dsh", "codex", "opencode", "claude", "copilot"] {
+        for name in ["dsh", "codex", "opencode", "claude", "copilot", "agy"] {
             assert!(
                 catalog
                     .as_slice()

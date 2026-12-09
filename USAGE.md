@@ -621,7 +621,7 @@ links are described in
 
 ### Generating your tool config
 
-`agent-vm tools print` writes this release's shipped definitions to stdout as
+`agent-vm tools print` writes this release's starter definitions to stdout as
 user-config TOML; `agent-vm tools print NAME...` writes only those blocks, in
 the order given. The output comes from the binary, never a config file, so it
 works with a broken or absent config and always matches the installed release.
@@ -631,6 +631,10 @@ mkdir -p ~/.config/agent-vm
 agent-vm tools print > ~/.config/agent-vm/config.toml   # new file
 agent-vm tools print pi >> ~/.config/agent-vm/config.toml  # add blocks
 ```
+
+`agy` is printed only by name:
+`agent-vm tools print agy >> ~/.config/agent-vm/config.toml` (it needs an image
+that ships it, e.g. `agent-vm-standard:local`).
 
 Appending carries `[[tools]]` blocks only; a `default_tools` line belongs above
 every header, so edit it yourself. The complete mount-aware starter is in
@@ -985,12 +989,13 @@ transitively, and — for the bare `shell` route — the effective `default_tool
 closure. `agent-vm codex` never captures your Anthropic token. A direct command
 provisions nothing (except the authored `default_tools` grant).
 
-### Credential-free agents (`pi`, `dsh`)
+### Credential-free agents (`pi`, `dsh`, `agy`)
 
 `pi` and `dsh` declare no `credentials` on purpose: both are multi-provider
 agents that enroll or configure providers inside the guest, so neither inherits
 a provider's pre-boot bail. Sign in (or paste an API key) in the guest; it
-persists per project.
+persists per project. `agy` declares no `credentials`; sign in inside the guest
+(see [credentials](docs/operations/credentials.md)).
 
 ### Storing your own secret values
 
@@ -1173,7 +1178,8 @@ grant on a launch of that tool, folded through the same `tools` closure;
 launch and `doctor` print them. Nothing compiled in grants egress on its own.
 Copilot is deliberately incomplete pending
 [#340](https://github.com/gregwebs/agent-vm/issues/340); `dsh` and `shell`
-declare no provider destination.
+declare no provider destination. `agy` declares the hosts of its own in-guest
+sign-in and backend (four names); the launcher provisions no credential for it.
 
 Details and the notice examples:
 [Egress](docs/operations/egress.md#tool-network-requests).

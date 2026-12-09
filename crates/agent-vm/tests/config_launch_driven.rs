@@ -9019,7 +9019,7 @@ fn native_row_oracles_are_rendered_diagnostics() {
 }
 
 // Hand-transcribed evidence oracle; never derived from the embedded catalog.
-const SHIPPED_REQUESTS: [(&str, &[&str]); 7] = [
+const STARTER_REQUESTS: [(&str, &[&str]); 7] = [
     ("dsh", &[]),
     (
         "pi",
@@ -9089,7 +9089,7 @@ fn expected_hostname_rules(names: &[&str]) -> serde_json::Value {
     )
 }
 
-/// The shell fallback's granted set under the starter: every template's folded
+/// The shell fallback's granted set under the starter: every starter template's folded
 /// destinations plus `opencode`'s `models.opencode.ai`, hand-transcribed.
 const SHELL_FALLBACK_REQUESTS: [&str; 12] = [
     "api.anthropic.com",
@@ -9113,7 +9113,7 @@ const SHELL_FALLBACK_REQUESTS: [&str; 12] = [
 #[test]
 fn starter_tool_network_requests_are_granted() {
     let h = Harness::starter();
-    for (tool, names) in SHIPPED_REQUESTS {
+    for (tool, names) in STARTER_REQUESTS {
         let out = h.launch_default(tool);
         let text = stderr_of(&out);
         assert!(text.contains(CONFIG_MARKER), "{tool}: {text}");
@@ -9177,6 +9177,7 @@ fn no_config_launches_grant_no_destination() {
         "opencode",
         "claude",
         "copilot",
+        "agy",
         "home:shell",
     ] {
         let out = h.launch_default(tool);
@@ -9187,6 +9188,163 @@ fn no_config_launches_grant_no_destination() {
             stderr_of(&out)
         );
     }
+}
+
+/// **R7.** A named-only template that a user appended is a complete launch: agy's
+/// argv, exactly its four hosts and nothing else, no provider-owned facet (no
+/// registered secret, no host token file, no `auth.json`, no `.gemini` link), and
+/// the guest HOME still bound to the project's state dir.
+///
+/// The absence assertions would be vacuous on a host with no Google login, so
+/// this test seeds one (`~/.pi/agent/auth.json`, the file Antigravity capture
+/// reads) **for itself only**: the shared `Harness::warm()` seeding carries none,
+/// so no other test's absence witness moves.
+///
+/// The positive control runs **first**, on its own harness with the identical
+/// seeded login: a `pi` launch captures it. It gets a second harness because a
+/// `pi` launch in the agy harness would itself write the very files agy must not
+/// write — capture is launch-wide, so the absences need a state dir no launch
+/// has touched.
+#[test]
+fn the_agy_template_launches_with_its_argv_and_requests() {
+    const AGY_REQUESTS: [&str; 4] = [
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+    ];
+    // An unexpired synthetic Google login. The raw access token is a canary: it
+    // must reach the host-only secret dir on a capture and never the guest.
+    const HOST_ACCESS: &str = "host-antigravity-access-agy-control";
+    const HOST_AUTH: &str = r#"{"antigravity":{"type":"oauth","access":"host-antigravity-access-agy-control","refresh":"fake-refresh","expires":4102444800000,"projectId":"fake-project"}}"#;
+
+    // The control: the seed really is capturable, so the absences below mean
+    // something. `pi` *selects* the `antigravity` provider — it does not require
+    // it, so a missing login would not block Pi; the synthetic one makes the
+    // capture below observable.
+    let control = Harness::warm();
+    support::write_starter_user_config(&agent_vm_bin(), &control.home_root);
+    write(&control.home_root.join(".pi/agent/auth.json"), HOST_AUTH);
+    let pi = control.launch_default("pi");
+    let pi_stderr = stderr_of(&pi);
+    assert!(pi_stderr.contains(CONFIG_MARKER), "{pi_stderr}");
+    let pi_config = normalized_config(&control, &pi);
+    assert!(
+        registered_secret_env_vars(&pi_config).contains(&"MSB_AGENT_VM_ANTIGRAVITY_UNUSED"),
+        "the control must register the Antigravity proxy secret: {:?}",
+        registered_secret_env_vars(&pi_config)
+    );
+    let pi_state = state_dir(&pi_stderr);
+    let pi_secrets = PathBuf::from(format!("{}.secrets", pi_state.display()));
+    let token = std::fs::read(pi_secrets.join("antigravity")).unwrap_or_else(|error| {
+        panic!(
+            "the control writes the host-only token file {}: {error}",
+            pi_secrets.join("antigravity").display()
+        )
+    });
+    assert_eq!(
+        String::from_utf8_lossy(&token),
+        HOST_ACCESS,
+        "the real token reaches the host-only secret dir"
+    );
+    let pi_guest_auth = pi_state.join("pi/agent/auth.json");
+    let guest_auth = std::fs::read(&pi_guest_auth).unwrap_or_else(|error| {
+        panic!(
+            "the control writes the guest placeholder {}: {error}",
+            pi_guest_auth.display()
+        )
+    });
+    let guest_auth: serde_json::Value =
+        serde_json::from_slice(&guest_auth).expect("the guest auth document is JSON");
+    let guest_access = guest_auth["antigravity"]["access"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("the guest auth document carries an antigravity row: {guest_auth}")
+        });
+    assert_ne!(
+        guest_access, HOST_ACCESS,
+        "the guest never receives the host's access token"
+    );
+    assert!(
+        guest_access.starts_with("msb-antigravity-placeholder"),
+        "the guest row is the launcher's placeholder: {guest_auth}"
+    );
+
+    // The launch under test, on a harness whose HOME holds the same login bytes
+    // and whose state dir no launch has written yet.
+    let h = Harness::warm();
+    support::write_starter_user_config(&agent_vm_bin(), &h.home_root);
+    support::append_printed_tools(&agent_vm_bin(), &h.home_root, &["agy"]);
+    write(&h.home_root.join(".pi/agent/auth.json"), HOST_AUTH);
+
+    let out = h.launch_default("agy");
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
+    assert_eq!(
+        debug_guest_command(&stderr),
+        "agy --dangerously-skip-permissions"
+    );
+
+    let config = normalized_config(&h, &out);
+    assert_eq!(
+        config["network"]["policy"]["rules"],
+        expected_hostname_rules(&AGY_REQUESTS),
+        "agy's grant is exactly its four declared hosts"
+    );
+    assert_eq!(config["network"]["policy"]["default_egress"], "deny");
+    assert!(
+        registered_secret_env_vars(&config).is_empty(),
+        "agy declares no credential, so nothing is registered — although the host \
+         login is there and the `pi` control captured it: {:?}",
+        registered_secret_env_vars(&config)
+    );
+
+    // Each state-dir absence below is asserted with `symlink_metadata`'s
+    // `ErrorKind`, so a read error cannot pass as absence. `snapshot`'s symlink
+    // walk is not used for these: it suppresses directory and iterator errors, so
+    // a failed enumeration would look like a missing link.
+    let state = state_dir(&stderr);
+    let secrets = PathBuf::from(format!("{}.secrets", state.display()));
+    for name in ["anthropic", "openai", "copilot", "antigravity"] {
+        let path = secrets.join(name);
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "no host token file for {name}: {}",
+            path.display()
+        );
+    }
+    let pi_auth = state.join("pi/agent/auth.json");
+    assert_eq!(
+        std::fs::symlink_metadata(&pi_auth)
+            .map_err(|error| error.kind())
+            .err(),
+        Some(std::io::ErrorKind::NotFound),
+        "no Pi auth.json: {}",
+        pi_auth.display()
+    );
+    // agy declares no persist, so nothing links `~/.gemini` into the state dir.
+    // Checked directly rather than through `snapshot`'s link walk, which cannot
+    // tell a failed enumeration from a missing link.
+    let gemini = state.join("home/.gemini");
+    assert_eq!(
+        std::fs::symlink_metadata(&gemini)
+            .map_err(|error| error.kind())
+            .err(),
+        Some(std::io::ErrorKind::NotFound),
+        "no ~/.gemini link in the guest home: {}",
+        gemini.display()
+    );
+    assert!(
+        cli_binds(&config).contains(&("$STATE_DIR/home".to_owned(), "$HOME".to_owned(), false)),
+        "the guest HOME is still the project's state-dir bind: {:?}",
+        cli_binds(&config)
+    );
+    // The control above captured the same login in *its* state dir; this launch
+    // captured nothing, so the four absences are agy's behaviour and not an
+    // artefact of a host with no Google login.
 }
 
 /// A starter launch grants hostnames, so a host proxy it cannot honour refuses

@@ -9,8 +9,9 @@ agent it detects in each pane. It sees this launcher, not the guest agent behind
 it, so a shipped tool declares a **pane agent hint** (`herdr_agent`) and
 `agent-vm` labels itself with it: when `HERDR_ENV=1` and `HERDR_AGENT` is
 absent, a launch of an eligible tool replaces itself with the same PID plus
-`HERDR_AGENT=<hint>`. The five shipped agents are labelled automatically — `pi`,
-`claude`, `codex`, `opencode`, `copilot` — while `dsh` and `shell` declare none.
+`HERDR_AGENT=<hint>`. The six shipped agent templates are labelled automatically
+— `pi`, `claude`, `codex`, `opencode`, `copilot`, `agy` — while `dsh` and `shell`
+declare none.
 A replacement catalog labels only what it declares.
 
 - **Opt out** with `HERDR_AGENT= agent-vm pi` (an empty value counts as present,

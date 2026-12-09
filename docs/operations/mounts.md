@@ -564,7 +564,7 @@ explicit --mount
 
 ### Complete copyable catalog
 
-The block below is a **complete starter** catalog: it keeps every shipped tool,
+The block below is a **complete starter** catalog: it keeps every starter tool,
 command, argv, credential, environment, persistence, pane hint and shell
 setting, and adds one `[mount_sets]` entry plus the per-tool selections. Create
 the referenced
@@ -575,7 +575,7 @@ guest: selecting `agent` is neither credential shielding nor credential
 provisioning, and Pi's own `agent/auth.json` and `agent/models.json` are always
 omitted from a `~/.pi:fork`.
 
-To start from exactly your installed release's definitions instead, run
+To start from exactly your installed release's starter definitions instead, run
 `agent-vm tools print` and add the `mounts` lines and `[mount_sets]` table to
 the printed blocks.
 
@@ -656,6 +656,9 @@ interactive_shell = true
 # tools omitted deliberately: `default_tools` above grants the agents' mounts.
 ```
 <!-- /tool-mount-catalog -->
+
+`agy` is not in the starter; to give it the agent set, append
+`agent-vm tools print agy` and add `mounts = ["set:agent"]` to that block.
 
 Copyable launches against that file:
 

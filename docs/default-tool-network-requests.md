@@ -4,11 +4,11 @@ Reviewed 2026-10-12 for [#328](https://github.com/gregwebs/agent-vm/issues/328);
 source key F and the second Pi row added for
 [#360](https://github.com/gregwebs/agent-vm/issues/360); source key G and Pi's
 `pi.dev` catalog row added for
-[#498](https://github.com/gregwebs/agent-vm/issues/498).
+[#498](https://github.com/gregwebs/agent-vm/issues/498); source key I and the
+`agy` rows added for [#474](https://github.com/gregwebs/agent-vm/issues/474).
 The executable source is [default-tools.toml](../crates/agent-vm/src/default-tools.toml).
-This completes five provider rows (the four from #328 plus Pi's
-`agent-vm-codex` extension), **not all shipped tools**: Copilot's inventory is
-deferred to [#340](https://github.com/gregwebs/agent-vm/issues/340).
+These rows are not all shipped tools: Copilot's inventory is deferred to
+[#340](https://github.com/gregwebs/agent-vm/issues/340).
 
 ## Contract and scope
 
@@ -35,10 +35,14 @@ config declaration ──► exact hostname allowances (authority)
 
 The baseline includes provider inference, post-login account validation/refresh,
 the shipped Claude relay and provider-catalog refresh. Claude/Pi here use a
-launcher-provisioned API key or already-acquired first-party OAuth credential.
-Interactive guest enrollment/login, remote sessions and artifact live subscriptions
-are outside this baseline. The list is not a set of startup prerequisites or a
-claim that each session contacts every name.
+launcher-provisioned API key or already-acquired first-party OAuth credential;
+`agy` uses only its own in-guest Google sign-in, and the launcher provisions
+nothing for it (#852). Interactive guest enrollment/login, remote sessions and
+artifact live subscriptions are outside this baseline. For `agy` the baseline is
+its signed-in state: its in-guest sign-in exchanges the pasted code at
+`oauth2.googleapis.com`, a name the baseline already declares for refresh, but
+sign-in itself stays outside what this baseline claims. The list is not a set of
+startup prerequisites or a claim that each session contacts every name.
 
 Excluded: host-browser sign-in, installers/updaters, arbitrary WebFetch/Git/MCP
 servers, optional plugins/telemetry and user-configured providers/proxies.
@@ -65,6 +69,14 @@ daily-cloudcode-pa.googleapis.com     daily-cloudcode-pa.sandbox.googleapis.com
 
 `home:shell` does not inherit them: the grant belongs to the bare shell route.
 `dsh` and `copilot` declare no requests, so they add nothing to the union.
+`agy` is not in the starter — it prints only by name — so **agy's own grant**
+exists only where a file declares `agy`. Three of its four names
+(`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`,
+`oauth2.googleapis.com`) are already in that twelve through `pi`'s declaration,
+so the starter grants those three to a bare `shell` (a policy fact, not a
+connectivity claim); only `www.googleapis.com` is absent from the starter.
+Omitting the declaration takes none of the three away from the bare shell: it
+only leaves `agy` unlaunchable.
 
 ## Reports a launch no longer prints
 
@@ -105,6 +117,9 @@ implementations or maintained primary documentation below.
 | Pi 0.87.1 + `agent-vm-codex` (PR A contract; pending) | `auth.openai.com` | Placeholder OAuth refresh on a 401, answered host-side by `_intercept_hook`; already-provisioned baseline. Declared by `codex`, folded into `pi` the same way | F |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com` | Antigravity inference and quota; the default endpoint plus its two fallbacks, carrying the provisioned placeholder bearer | H |
 | Pi 1.4.0 + `pi-antigravity` 0.11.0 (image-owned, ADR-0016 there) | `oauth2.googleapis.com` | Google token refresh when the provisioned credential's `expires` is within five minutes; answered host-side by `_intercept_hook` with placeholders after rotating the host login | H |
+| Antigravity CLI (`agy`) 1.5.25 (`agent-vm-standard:local`) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com` | Declared by the image label; the agent backend (role inferred from embedded literals, not traced) | I |
+| Antigravity CLI (`agy`) 1.5.25 (`agent-vm-standard:local`) | `oauth2.googleapis.com` | Declared by the image label; Google token endpoint (`/token` literal) for code exchange and refresh (not traced) | I |
+| Antigravity CLI (`agy`) 1.5.25 (`agent-vm-standard:local`) | `www.googleapis.com` | Declared by the image label; userinfo service named by the sign-in scopes and an embedded `/oauth2/v2/userinfo` literal (not traced) | I |
 | Copilot 1.0.90 | omitted | **Incomplete evidence**, not absence of provider traffic; #340 | C |
 | dsh | omitted | Dormant multi-provider adapter, no configured/required provider, no universal inference name; browser UI ingress is not egress | Embedded catalog |
 | shell | omitted | General command shell, no universal provider destination. A bare shell still grants the requests of whatever `default_tools` names, because that grant folds their closures | Embedded catalog |
@@ -317,6 +332,141 @@ credential-free — it authorizes no provider API, and the `openai`/`anthropic`
 baselines are unaffected. `PI_OFFLINE` is Pi's own switch to suppress these
 requests and agent-vm does not set it, so `/model` reports the truth instead of
 staying silent.
+
+### I — Antigravity CLI (`agy`)
+
+Inspected `agent-vm-standard:local`, pinned by image ID so no pull can move it:
+
+```text
+image          sha256:6d950407d8b628a8ca3b41d037eba6d1f69f26c2395e428c05c689c87642e282
+arch           linux/arm64
+agy version    1.5.25   (label org.agent-vm.version.agy)
+sha256         /usr/local/bin/agy =
+               95fb63ae0c7768dac430a24f165c40da48f72055c46bf6a9fc63c4de1768e200
+label          org.agent-vm.network-requests.agent.agy =
+               cloudcode-pa.googleapis.com,daily-cloudcode-pa.googleapis.com,oauth2.googleapis.com,www.googleapis.com
+```
+
+That ID no longer resolves: the local tag was rebuilt on 2026-12-08 (ID
+`sha256:04c65932…`) after this inspection, with the same `agy` 1.5.25 and the
+same label value, so the version and the four names below were confirmed twice
+while the binary `sha256` above belongs to the pinned artifact only. Re-read the
+**label** of whatever the tag resolves to when re-checking a declaration; the ID
+records which artifact produced this row.
+
+`agent-vm-images` main pins 1.4.11; that version was **not** inspected, so no
+row here describes it. Three sources, deliberately kept apart:
+
+- **The label** is the image owner's declared four-name inventory for `agy`. It
+  is the basis for declaring the four names; this audit does not re-derive it.
+- **The literals** below show that the URL strings exist in the 1.5.25 binary.
+  They do not show which code path or transport uses them, or when.
+- **The sign-in URL** is what `agy` *prints* for the operator to open in the host
+  browser (`accounts.google.com/o/oauth2/auth…`, with
+  `redirect_uri=https://antigravity.google/oauth-callback` and the userinfo,
+  cloud-platform, cclog, experimentsandconfigs and aicode scopes). It is an
+  observed output, not a guest request.
+
+Ran with no prompt (`--entrypoint sh`, `--network none`, `--pull never`):
+
+```bash
+docker run --pull never --rm --network none --entrypoint sh "$IMG" -c \
+  'sha256sum /usr/local/bin/agy; agy --version'
+docker run --pull never --rm --network none --entrypoint sh "$IMG" -c \
+  'grep -a -o -E "https://[a-z0-9.-]*(cloudcode-pa|oauth2|accounts\.google|antigravity\.google|www\.googleapis|generativelanguage|iamcredentials|sts\.googleapis|play\.googleapis|www\.gstatic)\.[a-z.]*[a-zA-Z0-9/._:-]{0,40}" /usr/local/bin/agy | sort | uniq -c'
+```
+
+```text
+      1 https://accounts.google.com/AccountChooser
+      1 https://accounts.google.com/o/oauth2/authhttps://oauth2.googleapis.
+      2 https://accounts.google.com/o/oauth2/v2/auth
+      3 https://antigravity.google.com
+      1 https://antigravity.google.comSearchCode
+      1 https://autopush-cloudcode-pa.sandbox.googleapis.comclearcut_proxy:
+      1 https://cloudcode-pa.googleapis.comGEMINI_ENTERPRISE_LICENSE_NOT_VALIDfaile
+      1 https://daily-cloudcode-pa.googleapis.comMaximum
+      1 https://generativelanguage.googleapis.com/
+      1 https://generativelanguage.googleapis.comcould
+      1 https://iamcredentials..
+      1 https://iamcredentials.googleapis.com/v1/
+      1 https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/
+      1 https://iamcredentials.googleapis.com/v1/projects/
+      1 https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/
+      1 https://oauth2.googleapis.com/token
+      1 https://oauth2.googleapis.com/tokenoauth2/google:
+      1 https://oauth2.mtls.googleapis.com/tokeninvalid
+      1 https://play.googleapis.com/logcreating
+      1 https://preprod-daily-cloudcode-pa.sandbox.googleapis.comconverting
+      1 https://sts.googleapis.com/v1/oauthtokencredentials
+      1 https://www.googleapis.com/auth/aicodeMaking
+      1 https://www.googleapis.com/auth/cclogcreating
+      1 https://www.googleapis.com/auth/cloud-platformhttps://www.googleap
+      1 https://www.googleapis.com/auth/drive.appdatahttps://www.googleapi
+      1 https://www.googleapis.com/auth/drive.apps.readonlyhttps://www.goo
+      1 https://www.googleapis.com/auth/drive.fileend
+      1 https://www.googleapis.com/auth/drive.metadata.readonlygoogle
+      1 https://www.googleapis.com/auth/drive.metadatahttps://www.googleap
+      1 https://www.googleapis.com/auth/drive.photos.readonlygithubdriver:
+      1 https://www.googleapis.com/auth/drivecall
+      1 https://www.googleapis.com/auth/experimentsandconfigsfailed
+      1 https://www.googleapis.com/auth/flexible-apiFailed
+      1 https://www.googleapis.com/auth/userinfo.profilefailed
+      1 https://www.googleapis.com/drive/v3/GitHub
+      1 https://www.googleapis.com/oauth2/v2/userinfoerror
+      1 https://www.googleapis.com/oauth2/v3/tokeninfoFailed
+      1 https://www.gstatic.com/antigravity/plugins-partners/marketplac
+      1 https://www.gstatic.com/antigravity/plugins/marketplace.json
+      2 https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js
+```
+
+(`uniq -c` counts, verbatim. Adjacent string-table entries often run together,
+which is why some lines carry a suffix.)
+
+**Excluded: `accounts.google.com` and `antigravity.google`.** Sign-in prints a
+URL; the operator opens it in the *host* browser. The printed URL's
+`redirect_uri` names `antigravity.google`. The `.com`-suffixed line in the dump
+above is not string-table noise: the inspected binary carries complete
+`https://antigravity.google.com` URLs in its help text (at byte offsets
+130708729, 130882564 and 131295370). They are still not evidence of a second
+callback host, and not evidence that the guest dials them. Nor does the observed
+browser flow prove that the guest never dials `accounts.google.com`: the
+exclusion rests on the operator's host-browser step, not on an absence of guest
+requests.
+
+**Observed at startup (L4: `agy -p hi` with no cached auth).** The guest printed
+`Authentication required. Please visit the URL to log in:` with that
+`accounts.google.com/o/oauth2/auth…` URL — `redirect_uri`
+`https://antigravity.google/oauth-callback`, scopes `cloud-platform`,
+`userinfo.email`, `userinfo.profile`, `cclog`, `experimentsandconfigs`, `aicode`
+and `openid` — then `Waiting for authentication (timeout 60s)...`, then
+`authentication timed out.` This is a startup observation, not a transport
+trace.
+
+**Refusal logged, role unverified: `play.googleapis.com`.** The same L4 launch
+logged a refusal for `play.googleapis.com`. The notice is shown once per session
+and renders a refused DNS name and a refused host alike, so the receipt does
+**not** establish a request count; the name's role and transport are unverified
+too — its `/log` literal is a clue, not a role determination. It stays
+undeclared: the declaration is the image label's four, and widening it is the
+operator's call, not this audit's.
+
+**Not declared, unverified candidates** — literal presence only, with no claim
+about when (or whether) they are dialed:
+
+- `generativelanguage.googleapis.com` — presumably the `GEMINI_API_KEY` mode.
+- `iamcredentials.googleapis.com` and `sts.googleapis.com` — presumably ADC.
+- `www.gstatic.com` — plugin-marketplace assets.
+- Updater traffic: the image disables the auto-updater
+  (`AGY_CLI_DISABLE_AUTO_UPDATE=1`), and the root-only self-update observed in
+the image repository is recorded there, not here.
+
+`www.googleapis.com` is a shared Google API host, so its grant is per host and
+also reaches other APIs served there — the Drive literals above are the obvious
+example. The declaration is the four names, not a path allowlist.
+
+**Interactive sign-in (L5) is `BLOCKED:`** — it needs the operator at the
+keyboard in the host browser. The plan records it and no token-fallback file
+name is claimed; see the credentials page.
 
 ## Maintenance and acceptance
 
