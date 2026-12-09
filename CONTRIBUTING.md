@@ -656,17 +656,21 @@ commands, candidate/runtime identity and release-asset hashes alongside them.
 Smoke includes the three default rows: NR1 (no config, so `pi` exits 2 with the
 commands that declare it), NR2 (the candidate's own `tools print` written to a
 private `$HOME`, so `pi --version` launches) and NR3 (no config: the default
-shell marker under default deny), alongside LC1/HC1/I1 positive controls and
-D1/L1 denials. Since 0.8.8 no launch prints a tool network-request report, and
-0.8.20 deleted its renderer (ADR-0039, #783), so the three rows assert the
+shell marker under default deny), plus P0 (the fixture guest and its preflight),
+the LC1/HC1/I1 positive controls, the D1/L1 denials and both RF1 variants
+(`ipv4`, `kill9`). Since 0.8.8 no launch prints a tool network-request report,
+and 0.8.20 deleted its renderer (ADR-0039, #783), so the default rows assert the
 refusal, the declaration and continued execution. NR rows record native
 diagnostics, not packet enforcement or provider-login success. Retain raw NR
 logs/version labels and complete cleanup receipts. The #328 report evidence
 (unmet/all-covered compiled-in Pi requests) is
 [historical](docs/default-tool-network-requests.md#historical-328-evidence):
-a post-0.8.8 candidate cannot reproduce it, and it is not a live row. For #328,
-missing native prerequisites are V7 **NOT RUN**, which blocks merge/release
-acceptance until exact-candidate external evidence is supplied. Copilot
+a post-0.8.8 candidate cannot reproduce it, and it is not a live row. V7 NOT RUN
+describes that historical acceptance record rather than a second live gate: a
+current candidate follows the
+[acceptance rule](docs/default-tool-network-requests.md#maintenance-and-acceptance),
+and native evidence supplied by another operator must meet the same
+candidate, runtime, asset and receipt requirements. Copilot
 inventory remains pending #340; see
 [endpoint evidence](docs/default-tool-network-requests.md).
 
@@ -681,6 +685,14 @@ accepts an existing `--work`, because a plan writes nothing. Smoke is not full
 evidence. This harness does not certify Linux: native Linux testing, runtime
 capability admission and combined platform evidence remain outstanding under
 [#302](https://github.com/gregwebs/agent-vm/issues/302).
+
+The [native egress acceptance rule](docs/default-tool-network-requests.md#maintenance-and-acceptance)
+gives the classification, the rows each class owes, and what waives one; this
+procedure only says how to produce that evidence. Leave `AGENT_VM_EGRESS_CASES`
+unset for full smoke, and narrow a declaration-only run with
+`AGENT_VM_EGRESS_CASES=NR1,NR2,NR3,P0`. The filter selects rows and waives nothing:
+host, runtime, verified-asset, LAN and shared-fixture prerequisites still apply,
+and each owed row keeps its own receipt.
 
 #### Config-dir guard live check
 
@@ -1375,7 +1387,11 @@ Provider/integration or image-source upgrade checklist:
   Update declarations and independent expectation tests with the evidence.
   The release PR reviewer signs off before release approval. Recheck endpoint
   bug reports too; Copilot remains an explicit #340 gap, not a certified row.
-  Launcher metadata does not automatically follow image-source bumps.
+  Launcher metadata does not automatically follow image-source bumps. Before
+  approval, verify the exact release candidate's native matrix and any release
+  waiver under [the acceptance
+  rule](docs/default-tool-network-requests.md#maintenance-and-acceptance): merged
+  evidence alone is insufficient.
 
 Bump `workspace.package.version` in the root `Cargo.toml` **in the
 feature branch itself**, so the PR that lands the change also lands its

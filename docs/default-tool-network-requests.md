@@ -337,16 +337,63 @@ requests from credentials at all.
 
 Since 0.8.8 the native rows assert the post-#750 contract, because no launch can
 print the report they used to compare: a declaration is authority (ADR-0079) and
-nothing shipped is declared. NR1 runs `pi` with no config and requires exit 2
-plus both printed commands; NR2 writes the candidate's own `tools print` to a
-private `$HOME` and requires a `pi --version` launch; NR3 keeps the no-config
-shell marker under default deny. They prove the refusal, the declaration and
-continued execution — not inference, login or packet enforcement. They must pass
-with paired LC1/HC1/I1 positives and D1/L1 denials, cleanup receipts and no
-default image adoption against the exact candidate/native assets. Missing
-prerequisites
-are **NOT RUN and block merge/release acceptance**, not host-only substitute
-passes. See [the native harness procedure](../CONTRIBUTING.md#default-deny-egress-harness).
+nothing shipped is declared. NR1 requires exit 2 plus both printed commands; NR2
+writes the candidate's own `tools print` to a private `$HOME` and requires a
+`pi --version` launch; NR3 keeps the no-config shell marker under default deny;
+P0 boots the fixture guest and requires its preflight. None of them is endpoint,
+inference, sign-in or packet-enforcement evidence. `--smoke` runs those four with
+the LC1/HC1/I1 positives, the D1/L1 denials and both RF1 variants, and a denial
+counts only against its passing paired control.
+
+### Which rows a change owes
+
+Classify the whole diff by what it can move, not by where the code lives:
+
+- **Enforcement-touching** — the diff can change which guest traffic is
+  authorized, refused, resolved, intercepted or proxied, at launch or during a
+  session, or can change what the rows above certify. Grant resolution, policy
+  assembly and delivery, DNS, the refusal feed, runtime selection and its assets,
+  and the oracles and fixtures that decide a row are all inside it;
+  `crates/agent-vm/src/egress*` and `crates/harness` are examples of where that
+  code lives, not the boundary. Owes the unfiltered `--smoke`.
+- **Declaration-only** — print-only template data and its presentation: a
+  `[[tools]]` block or the printing rules, with the no-config fallback, the
+  starter's effective `default_tools` and the grants it inherits, other tools'
+  resolved grants, and every authorization rule unchanged. Documentation and
+  independent expectations may accompany it only while they preserve the checks
+  that tell a correct grant or denial from a regression; changing row selection,
+  fixtures, expected policy, verdicts, or what CI executes is enforcement-touching
+  wherever it lives. Owes NR1/NR2/NR3/P0 against the same candidate and assets.
+
+A diff that is both is enforcement-touching. The author proposes the
+classification in the PR and the reviewer confirms it, and a doubt is a yes.
+Unrelated changes and version bookkeeping do not raise this gate on their own. A
+change to this rule needs independent review, and cannot retroactively downgrade
+evidence that a rule in force at the time required.
+
+### Recording the rows
+
+`PASS` on every owed row is acceptance. A row the classification does not owe is
+**NOT REQUIRED**. A row that was attempted but could not be reached is **NOT RUN**,
+with `BLOCKED: <exact command> -> <exact error>` and the affected row ids; a row
+that ran and failed stays **FAIL**. A `BLOCKED:` receipt is not a status, a pass,
+or a waiver.
+
+Only explicit written approval from an operator who is not the PR author waives
+an owed row. It names the candidate, runtime and assets, the rows and variants,
+the merge or release scope, the receipts, and what did pass. A merge waiver does
+not carry to release, and nothing carries across a candidate or asset change.
+
+Both classes pass ordinary CI: the boot-free shell contract, `cargo test -p
+agent-vm-harness`, and the CI `egress-mutations` anchor and sample compile checks.
+The guest sweep is always a manual native macOS procedure; it is not a CI run, and
+it does not certify Linux (see #302).
+
+A launcher release runs the unfiltered matrix on the exact release candidate and
+assets regardless of merge classification, records every row's disposition, and
+treats a conditional prerequisite that keeps a row from running as NOT RUN rather
+than as a pass. See [the native harness
+procedure](../CONTRIBUTING.md#default-deny-egress-harness).
 
 ### Historical #328 evidence
 
