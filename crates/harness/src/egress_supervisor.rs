@@ -450,10 +450,8 @@ fn fake_launch(
             [i64::from(detached.id())],
         )
         .map_err(|error| error.to_string())?;
-    // The whole socket layout `egress_launch::socket_paths` names: the cleanup
-    // removes a leftover socket only after checking it *is* one, so a launcher
-    // that bound fewer would leave the paths it never created to be read as a
-    // redirected path.
+    // The whole socket layout `egress_launch::socket_paths` names, so the cleanup
+    // has four stale sockets to check and remove rather than absent paths to skip.
     let mut sockets = Vec::new();
     for path in egress_launch::socket_paths(root, &name) {
         fs::create_dir_all(path.parent().expect("a parent")).map_err(|error| error.to_string())?;
@@ -1860,6 +1858,106 @@ fn a_wedged_admin_call_cannot_outlive_the_cleanup_deadline() -> Result<(), Strin
     Ok(())
 }
 
+// --- 14b. A runtime that removed its own run directory ----------------------
+
+fn a_cleanup_after_the_runtime_removed_its_run_directory_succeeds() -> Result<(), String> {
+    control("removed-run", |work| {
+        let fake = fake_candidate(work)?;
+        let root = work.join("state/msb-home");
+        let owned = egress_launch::OwnedLaunch::new(
+            work,
+            &launch_command(work, &fake),
+            "removed-run".to_owned(),
+        )?;
+        let outcome = (|| -> Result<(), String> {
+            run_until_timeout(work, &owned, &root)?;
+            let name = owned
+                .names()
+                .into_iter()
+                .next()
+                .ok_or("the fake launcher named no sandbox")?;
+            // #876: the launcher's clean end state removes `run/sandboxes/<id>/`
+            // with the sandbox, so nothing the cleanup recorded is still there.
+            // Absence is "already gone", not a hijacked path.
+            fs::remove_dir_all(root.join("run")).map_err(|error| error.to_string())?;
+            for path in egress_launch::socket_paths(owned.root(), &name) {
+                assert!(!path.exists(), "the runtime removed {}", path.display());
+            }
+            let errors = owned.cleanup(None);
+            // Two failures are the fake's own and not the cleanup's verdict: its
+            // primary `stop` fails on purpose in every control, and it leaves a
+            // `Running` row behind a pid it killed, which the observer reads as an
+            // identity change. Anything else is this control's to judge.
+            let unexpected: Vec<&String> = errors
+                .iter()
+                .filter(|error| {
+                    !(error.contains("status 9") || error.contains("runtime identity changed"))
+                })
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "the runtime's own clean end state read as a failure: {unexpected:?} (all: {errors:?})"
+            );
+            assert!(owned.alive()?.is_empty(), "the runtime is reaped");
+            assert!(
+                msb_catalog::catalog_rows(&root)?.is_empty(),
+                "the catalog is empty of the owned names"
+            );
+            Ok(())
+        })();
+        let _ = owned.cleanup(None);
+        outcome
+    })
+}
+
+// --- 14c. A leftover that is not a socket -----------------------------------
+
+fn a_leftover_that_is_not_a_socket_is_refused_and_kept() -> Result<(), String> {
+    control("not-socket", |work| {
+        let fake = fake_candidate(work)?;
+        let root = work.join("state/msb-home");
+        let owned = egress_launch::OwnedLaunch::new(
+            work,
+            &launch_command(work, &fake),
+            "not-socket".to_owned(),
+        )?;
+        let outcome = (|| -> Result<(), String> {
+            run_until_timeout(work, &owned, &root)?;
+            let name = owned
+                .names()
+                .into_iter()
+                .next()
+                .ok_or("the fake launcher named no sandbox")?;
+            // The runtime removed the layout with the sandbox; what stands at the
+            // recorded path afterwards is not the launch's, so the cleanup must
+            // report it and leave it alone rather than unlink an arbitrary file.
+            let path = egress_launch::socket_paths(owned.root(), &name)
+                .into_iter()
+                .next()
+                .ok_or("the runtime's socket layout names no path")?;
+            fs::remove_dir_all(root.join("run")).map_err(|error| error.to_string())?;
+            fs::create_dir_all(path.parent().expect("a parent"))
+                .map_err(|error| error.to_string())?;
+            fs::write(&path, "planted").map_err(|error| error.to_string())?;
+            let errors = owned.cleanup(None);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("owned socket is not a socket")),
+                "the file at the recorded path is reported: {errors:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap_or_default(),
+                "planted",
+                "a file that is not a socket is not the cleanup's to remove"
+            );
+            Ok(())
+        })();
+        let _ = owned.cleanup(None);
+        outcome
+    })
+}
+
 // --- 15. Two launch cleanups and the run inventory -------------------------
 
 fn a_fixture_survives_two_launch_cleanups_and_the_inventory_is_run_wide() -> Result<(), String> {
@@ -2391,7 +2489,7 @@ fn an_interrupted_launch_cleans_up_from_an_unrelated_cwd() -> Result<(), String>
 /// a process of its own.
 pub fn self_test(only: &[String]) -> Result<(), String> {
     type Control = (&'static str, fn() -> Result<(), String>);
-    let controls: [Control; 20] = [
+    let controls: [Control; 22] = [
         (
             "the plan and the recorder agree",
             the_plan_and_the_recorder_agree,
@@ -2447,6 +2545,14 @@ pub fn self_test(only: &[String]) -> Result<(), String> {
         (
             "a wedged admin call cannot outlive the cleanup deadline",
             a_wedged_admin_call_cannot_outlive_the_cleanup_deadline,
+        ),
+        (
+            "a cleanup after the runtime removed its run directory succeeds",
+            a_cleanup_after_the_runtime_removed_its_run_directory_succeeds,
+        ),
+        (
+            "a leftover that is not a socket is refused and kept",
+            a_leftover_that_is_not_a_socket_is_refused_and_kept,
         ),
         (
             "a fixture survives two launch cleanups and the inventory is run-wide",
@@ -2614,6 +2720,14 @@ mod tests {
     #[test]
     fn a_wedged_cleanup_stays_inside_its_deadline() {
         run(&["a wedged admin call cannot outlive the cleanup deadline"]);
+    }
+
+    #[test]
+    fn a_runtime_that_removed_its_run_directory_is_still_cleaned_up() {
+        run(&[
+            "a cleanup after the runtime removed its run directory succeeds",
+            "a leftover that is not a socket is refused and kept",
+        ]);
     }
 
     #[test]

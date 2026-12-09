@@ -55,6 +55,71 @@ pub fn within(path: &Path, root: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// `within` for a path that need not exist: an absent file resolves through its
+/// parent, so "nothing is there" is not reported as "outside the work
+/// directory". A live link resolves with the rest of the path; a *dangling* one
+/// is appended unresolved, so each caller asks about links separately — a
+/// dangling one must read as a link, not as absence.
+pub fn inside(path: &Path, work: &Path) -> Result<PathBuf, String> {
+    if let Ok(resolved) = within(path, work) {
+        return Ok(resolved);
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    while !current.exists() {
+        let name = current
+            .file_name()
+            .ok_or_else(|| format!("{}: no existing ancestor", path.display()))?;
+        missing.push(name.to_owned());
+        let parent = current
+            .parent()
+            .ok_or_else(|| format!("{}: no existing ancestor", path.display()))?;
+        current = parent.to_path_buf();
+    }
+    let mut resolved = within(&current, work)?;
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+/// Whether a recorded socket path is still the launch's own, so the cleanup may
+/// remove it.
+///
+/// Absence is not a redirect (#876): the launcher's `stop` takes
+/// `run/sandboxes/<id>/` with the sandbox, so a healthy launch ends with every
+/// socket path gone, and a strict resolve would report each one as a hijack.
+/// The *place* an absent path would occupy is still asked about (`inside`), so a
+/// redirected `run/` is not read as "gone"; an absent path under a parent link
+/// whose target does not exist reads as gone, because there is nowhere for it to
+/// be and nothing to remove there.
+fn owned_socket(path: &Path, work: &Path) -> Result<(), String> {
+    let redirected = || format!("owned socket path redirected: {}", path.display());
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match inside(path, work) {
+                Ok(resolved) if resolved == path => Ok(()),
+                _ => Err(redirected()),
+            };
+        }
+        Err(error) => {
+            return Err(format!(
+                "owned socket path unreadable: {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    // Asked before the resolve, so a dangling link reads as a link.
+    if metadata.file_type().is_symlink() {
+        return Err(redirected());
+    }
+    match within(path, work) {
+        Ok(resolved) if resolved == path => Ok(()),
+        _ => Err(redirected()),
+    }
+}
+
 /// The sockets a sandbox with this name would create, in the layout the runtime
 /// uses. Cleanup removes a leftover socket only after checking it *is* one.
 pub fn socket_paths(root: &Path, name: &str) -> Vec<PathBuf> {
@@ -791,13 +856,8 @@ impl OwnedLaunch {
             }
             let mut redirected = false;
             for path in &paths {
-                let Ok(resolved) = within(path, &self.work) else {
-                    failures.push(format!("owned socket path redirected: {}", path.display()));
-                    redirected = true;
-                    break;
-                };
-                if resolved != *path {
-                    failures.push(format!("owned socket path redirected: {}", path.display()));
+                if let Err(error) = owned_socket(path, &self.work) {
+                    failures.push(error);
                     redirected = true;
                     break;
                 }
@@ -819,6 +879,16 @@ impl OwnedLaunch {
                         if !is_socket {
                             failures
                                 .push(format!("owned socket is not a socket: {}", path.display()));
+                            continue;
+                        }
+                        // The check above is an iteration old: the unlink is
+                        // decided by one in this step, so a path that appeared —
+                        // or whose parent was repointed — in between is not
+                        // removed on the strength of the earlier answer. Only the
+                        // resolve-to-unlink gap itself is left, and nothing short
+                        // of an `unlinkat` on a held directory fd closes it.
+                        if let Err(error) = owned_socket(path, &self.work) {
+                            failures.push(error);
                             continue;
                         }
                         if let Err(error) = fs::remove_file(path) {
@@ -1113,6 +1183,70 @@ mod tests {
         assert!(paths[1].ends_with(format!("run/sandboxes/{}/control.sock", &digest[..24])));
         assert!(paths[2].ends_with(format!("run/agent/{}.sock", &digest[..32])));
         assert!(paths[3].ends_with(format!("run/agent/{}.control.sock", &digest[..32])));
+    }
+
+    #[test]
+    fn the_cleanup_takes_an_absent_socket_path_and_refuses_a_link() {
+        let work = scratch("owned-socket")
+            .canonicalize()
+            .expect("a canonical scratch");
+        let root = work.join("state/msb-home");
+        let paths = socket_paths(&root, "agent-vm-abc-4242");
+        // The clean end state #876 broke on: the runtime removed its own run
+        // directory with the sandbox, so every recorded path is absent.
+        assert!(!root.join("run").exists());
+        for path in &paths {
+            assert_eq!(owned_socket(path, &work), Ok(()), "{}", path.display());
+        }
+        fs::create_dir_all(paths[0].parent().expect("a parent"))
+            .expect("the runtime's socket layout");
+        // Absence is not licence to ignore a link: a dangling one is a link.
+        std::os::unix::fs::symlink(work.join("gone"), &paths[0]).expect("a dangling link");
+        let error = owned_socket(&paths[0], &work).expect_err("a dangling link is a redirect");
+        assert!(error.contains("redirected"), "{error}");
+        fs::remove_file(&paths[0]).expect("the planted link");
+        // A path that is there and resolves to itself is the launch's to check;
+        // whether it *is* a socket is the removal's question, not this one's.
+        fs::write(&paths[0], "").expect("a file at the recorded path");
+        assert_eq!(owned_socket(&paths[0], &work), Ok(()));
+        // A link standing in for it is not, even when its target is inside the
+        // work root: the recorded path is not the path that is there.
+        fs::write(work.join("elsewhere"), "").expect("a target inside the work root");
+        fs::remove_file(&paths[0]).expect("the file");
+        std::os::unix::fs::symlink(work.join("elsewhere"), &paths[0]).expect("a link inside work");
+        let error = owned_socket(&paths[0], &work).expect_err("a link is a redirect");
+        assert!(error.contains("redirected"), "{error}");
+        fs::remove_file(&paths[0]).expect("the planted link");
+        // A target outside the work root is a redirect whichever way it is
+        // reached.
+        std::os::unix::fs::symlink("/etc/hosts", &paths[1]).expect("a link outside work");
+        let error = owned_socket(&paths[1], &work).expect_err("outside the work root");
+        assert!(error.contains("redirected"), "{error}");
+        // A parent that moved the socket layout outside the work root is a
+        // redirect even where the socket itself is absent: the place the
+        // recorded path would occupy is not the launch's.
+        let outside = work.with_file_name(format!(
+            "{}-outside",
+            work.file_name().expect("a scratch name").to_string_lossy()
+        ));
+        fs::create_dir_all(&outside).expect("a directory outside the work root");
+        std::os::unix::fs::symlink(&outside, root.join("run/agent"))
+            .expect("a redirected run/agent");
+        let error =
+            owned_socket(&paths[2], &work).expect_err("an absent path under a redirected parent");
+        assert!(error.contains("redirected"), "{error}");
+        // The same refusal once something stands at the recorded name there: it is
+        // the resolve, not the absence, that says so.
+        fs::write(
+            outside.join(paths[2].file_name().expect("a socket name")),
+            "",
+        )
+        .expect("a file outside the work root");
+        let error =
+            owned_socket(&paths[2], &work).expect_err("a path resolving outside the work root");
+        assert!(error.contains("redirected"), "{error}");
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]

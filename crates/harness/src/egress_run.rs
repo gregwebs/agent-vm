@@ -1763,7 +1763,7 @@ pub fn remove_credentials(work: &Path) -> Vec<String> {
         let removed = (|| -> Result<(), String> {
             // The captured material may never have existed: absence is the
             // expected state, so the containment check resolves the parent.
-            crate::egress_witness::inside(&path, work)?;
+            crate::egress_launch::inside(&path, work)?;
             if path
                 .symlink_metadata()
                 .is_ok_and(|metadata| metadata.file_type().is_symlink())

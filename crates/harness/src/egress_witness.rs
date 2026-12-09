@@ -39,7 +39,7 @@ use crate::{
     },
     egress_cases::Command,
     egress_fixtures::{monotonic_nanos, signal_identity},
-    egress_launch::{Observed, within},
+    egress_launch::{Observed, inside},
     released_image_launch::exit_code,
 };
 
@@ -878,33 +878,6 @@ pub fn prepare_live_allowance(work: &Path, case: &str) -> Vec<String> {
         }
     }
     failures
-}
-
-/// `within` for a path that need not exist: an absent file resolves through its
-/// parent, so "nothing is there" is not reported as "outside the work
-/// directory". A symlink is *not* resolved here; each caller asks about links
-/// separately, because a dangling one must read as a link, not as absence.
-pub(crate) fn inside(path: &Path, work: &Path) -> Result<PathBuf, String> {
-    if let Ok(resolved) = within(path, work) {
-        return Ok(resolved);
-    }
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path.to_path_buf();
-    while !current.exists() {
-        let name = current
-            .file_name()
-            .ok_or_else(|| format!("{}: no existing ancestor", path.display()))?;
-        missing.push(name.to_owned());
-        let parent = current
-            .parent()
-            .ok_or_else(|| format!("{}: no existing ancestor", path.display()))?;
-        current = parent.to_path_buf();
-    }
-    let mut resolved = within(&current, work)?;
-    for name in missing.iter().rev() {
-        resolved.push(name);
-    }
-    Ok(resolved)
 }
 
 /// A record of every file under the private roots, so a validation-only

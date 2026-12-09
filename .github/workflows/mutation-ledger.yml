@@ -13,7 +13,7 @@ name: Mutation ledger
 # filter still matches or that its mutant still fails the assertion it names; the
 # matrix (`--evidence DIR`) answers that and stays a manual native run.
 #
-# A full pass is 430 rows of `cargo clean -p` plus a rebuild each, so it is fanned
+# A full pass is 433 rows of `cargo clean -p` plus a rebuild each, so it is fanned
 # over `--shard` jobs. `workflow_dispatch` runs it on demand, which is how an API
 # refactor is checked without waiting for the schedule; the per-commit sample in
 # `script/test/ci-contracts.sh` is the fast signal.

@@ -89,12 +89,13 @@
 //! Cost is the matrix's build without the run: warm-ups for the selected rows'
 //! crates compile once per run, then one `cargo clean -p` plus the crate rebuild
 //! per row. Six rows measured 275 s warm and 825 s with an empty mutation target
-//! directory on a loaded 8-core host. 430 rows is not a per-contracts-run price, so the mode is selectable
-//! three ways: `--only NAME`, `--sample N --sample-seed SEED` (a seeded ranking,
-//! not a bounded rotation: a row is likely to come up within `rows/N` changed
-//! seeds, and nothing guarantees it), and `--shard I/N` to fan the ledger over
-//! jobs. CI runs a sample in the contracts gate and the whole ledger on a
-//! schedule (`.github/workflows/mutation-ledger.yml`).
+//! directory on a loaded 8-core host. 433 rows is not a per-contracts-run price,
+//! so the mode is selectable three ways: `--only NAME`, `--sample N
+//! --sample-seed SEED` (a seeded ranking, not a bounded rotation: a row is likely
+//! to come up within `rows/N` changed seeds, and nothing guarantees it), and
+//! `--shard I/N` to fan the ledger over jobs. CI runs a sample in the contracts
+//! gate and the whole ledger on a schedule
+//! (`.github/workflows/mutation-ledger.yml`).
 
 use std::{
     collections::BTreeMap,
@@ -1566,14 +1567,15 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
             anchors: 1,
         },
-        // The seven cleanup/catalog rows. `a timeout separates the launch from its
+        // The nine cleanup/catalog rows. `a timeout separates the launch from its
         // cleanup` is the control that owns most of the teardown contract -- the verb
         // sequence, the stale socket, and a cleanup that reports what went wrong -- so
         // one line of `egress_launch::cleanup` per row is what it must notice. The
         // identity signals are graded by `a failed force stop falls back to
         // identities` instead: in the timeout control the fake's runtime is reaped
         // before the identity loop can matter, so that control cannot tell whether
-        // the loop ran.
+        // the loop ran. A socket path that is gone (#876) and one that is something
+        // else are graded by the two controls named for those states.
         Row {
             name: "cleanup-no-kill",
             path: "crates/harness/src/egress_launch.rs",
@@ -1612,6 +1614,66 @@ fn ledger() -> Vec<Row> {
                 "--self-test",
                 "--only",
                 "a timeout separates the launch from its cleanup",
+            ]),
+            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            anchors: 1,
+        },
+        // #876: a socket path the runtime already removed is *gone*, not a
+        // hijack. The absent-path arm is the whole of that reading, so mutating it
+        // back to the strict resolve must kill the control for a removed run
+        // directory.
+        Row {
+            name: "cleanup-absent-is-redirect",
+            path: "crates/harness/src/egress_launch.rs",
+            old: r#"            return match inside(path, work) {
+                Ok(resolved) if resolved == path => Ok(()),
+                _ => Err(redirected()),
+            };"#,
+            new: r#"            return Err(redirected());"#,
+            run: Run::Crate(&[
+                "egress-supervisor",
+                "--self-test",
+                "--only",
+                "a cleanup after the runtime removed its run directory succeeds",
+            ]),
+            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            anchors: 1,
+        },
+        // The third fail-closed rule, and the one with no control before it: a file
+        // that is not a socket is reported. The oracle here is that message, since
+        // the fault it names is "no report"; the row below it grades the other half,
+        // that the file the report is about is still there afterwards.
+        Row {
+            name: "cleanup-file-not-socket-kept",
+            path: "crates/harness/src/egress_launch.rs",
+            old: r#"                        if !is_socket {"#,
+            new: r#"                        if false && !is_socket {"#,
+            run: Run::Crate(&[
+                "egress-supervisor",
+                "--self-test",
+                "--only",
+                "a leftover that is not a socket is refused and kept",
+            ]),
+            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            anchors: 1,
+        },
+        Row {
+            name: "cleanup-not-socket-deleted",
+            path: "crates/harness/src/egress_launch.rs",
+            old: r#"                        if !is_socket {
+                            failures
+                                .push(format!("owned socket is not a socket: {}", path.display()));
+                            continue;
+                        }"#,
+            new: r#"                        if !is_socket {
+                            failures
+                                .push(format!("owned socket is not a socket: {}", path.display()));
+                        }"#,
+            run: Run::Crate(&[
+                "egress-supervisor",
+                "--self-test",
+                "--only",
+                "a leftover that is not a socket is refused and kept",
             ]),
             markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
             anchors: 1,
