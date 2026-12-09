@@ -64,6 +64,7 @@ mod image_staging;
 mod intercept_hook;
 mod launch_build;
 mod launch_notice;
+mod launch_plan;
 mod launch_target;
 mod mount;
 mod mount_section;

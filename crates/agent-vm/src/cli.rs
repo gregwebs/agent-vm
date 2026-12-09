@@ -3151,7 +3151,7 @@ mod tests {
             );
             // Launcher-side only: the guest program and its argv are untouched.
             if target.is_direct() {
-                let (_, invocation) = target.into_parts();
+                let (_, invocation) = target.into_parts(false);
                 assert_eq!(invocation.program(), "probe", "{tokens:?}");
                 assert!(invocation.argv().is_empty(), "{tokens:?}");
             }
@@ -3209,7 +3209,7 @@ mod tests {
             // Launcher-side only: a direct command's program and argv are
             // untouched by the mode.
             if target.is_direct() {
-                let (_, invocation) = target.into_parts();
+                let (_, invocation) = target.into_parts(false);
                 assert_eq!(invocation.program(), "probe", "{tokens:?}");
                 assert!(invocation.argv().is_empty(), "{tokens:?}");
             }
@@ -3474,16 +3474,16 @@ mod tests {
         let (invocation, argv) =
             direct_of(parse_from(["agent-vm", "run", "p", "x"], Ok(report_from(MYTOOL))).unwrap());
         assert_eq!(
-            invocation.direct_io(),
-            Some(crate::direct_terminal::DirectIo::Stream)
+            invocation.mode(),
+            crate::launch_plan::ExecutionMode::DirectStream
         );
         assert_eq!(argv, ["x"]);
         // And the explicit stream override agrees with it.
         let (invocation, _) =
             direct_of(parse_from(["agent-vm", "-T", "run", "p"], Ok(report_from(MYTOOL))).unwrap());
         assert_eq!(
-            invocation.direct_io(),
-            Some(crate::direct_terminal::DirectIo::Stream)
+            invocation.mode(),
+            crate::launch_plan::ExecutionMode::DirectStream
         );
     }
 
@@ -4928,7 +4928,7 @@ mod tests {
             panic!("expected a launch");
         };
         assert!(target.is_direct(), "expected a direct launch");
-        let (_, invocation) = target.into_parts();
+        let (_, invocation) = target.into_parts(false);
         let argv = invocation.argv().to_vec();
         (invocation, argv)
     }
@@ -5018,7 +5018,7 @@ mod tests {
             match parse_from(argv, Ok(report_from(MYTOOL))).unwrap() {
                 Dispatch::Launch { target, args, .. } => {
                     assert!(target.is_direct());
-                    let (_, invocation) = target.into_parts();
+                    let (_, invocation) = target.into_parts(false);
                     // Only the launch side sees the option; the guest argv keeps
                     // its own identically named token.
                     assert_eq!(args.mount, ["/x"]);

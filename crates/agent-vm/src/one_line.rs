@@ -766,11 +766,20 @@ mod tests {
         ),
         ("image_publish.rs", 2, "#419 recorded; conversion unowned"),
         ("intercept_hook.rs", 1, "#419 recorded; conversion unowned"),
+        (
+            "launch_plan.rs",
+            3,
+            "#859 moved from run.rs (guest home_links paths + GuestInvocation::display)",
+        ),
         ("mount.rs", 8, "#419 recorded; conversion unowned"),
         ("msb_cmd.rs", 1, "#419 recorded; conversion unowned"),
         ("msb_install.rs", 17, "#419 recorded; conversion unowned"),
         ("msb_preflight.rs", 2, "#419 recorded; conversion unowned"),
-        ("run.rs", 7, "#419 recorded; conversion unowned"),
+        (
+            "run.rs",
+            4,
+            "#419 recorded; 3 moved to launch_plan.rs in #859",
+        ),
         ("secret_store.rs", 5, "#419 recorded; conversion unowned"),
         ("secrets.rs", 14, "#419 recorded; conversion unowned"),
         (

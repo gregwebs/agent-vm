@@ -21,6 +21,15 @@ _Avoid_: using it for the image builder alone (the launcher consumes finished im
 verbs (`doctor`, `setup`, `image`), even though setup can boot a verification
 guest; or for microsandbox.
 
+## Launch plan
+
+The assembled, pre-boot specification for a single launch: the sandbox
+configuration, the resolved [direct terminal policy](#direct-terminal-policy) or
+tool I/O mode, the rendered guest bootstrap, ordered launch notices, and the
+pre-boot host resources (control socket, credential sessions, and image cache
+barrier) ready to hand to microsandbox or release cleanly if the launch aborts
+before boot.
+
 ## Launch option
 
 An `agent-vm` flag that configures a launch (`--mount`, `--image`, `-p`,
