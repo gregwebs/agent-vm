@@ -2,7 +2,6 @@
 //! the chosen agent (or a shell).
 //!
 use std::{
-    collections::BTreeSet,
     env,
     io::IsTerminal as _,
     path::{Path, PathBuf},
@@ -15,8 +14,7 @@ use microsandbox::Sandbox;
 
 use crate::boot_image::ImageArgs;
 use crate::config::{self, Tool};
-use crate::credential_provider;
-use crate::credential_resolver::{CredentialPreflight, MissingCredentialPolicy};
+use crate::credential_resolver::CredentialPreflight;
 use crate::direct_input::{GuestInputStatus, InputFailure, InputPump, InputSource};
 use crate::host_signals::{
     ForcedShutdown, GuestSignal, PendingSend, SessionEnd, Supervision, SupervisionStep,
@@ -24,8 +22,9 @@ use crate::host_signals::{
 };
 use crate::image_contract;
 use crate::launch_notice::{LaunchNotices, NoticeSink};
-use crate::launch_target::{LaunchTarget, ProgramGuard};
-use crate::mount::{self, MountRequests};
+use crate::launch_plan::PreparedExecution;
+use crate::launch_target::LaunchTarget;
+use crate::mount;
 use crate::one_line;
 use crate::project::ProjectDir;
 use crate::protected_host_files::CoreHostSource;
@@ -54,7 +53,7 @@ use crate::user;
 ///   default. We don't propagate the host's `$LANG` (that locale may not
 ///   exist in the guest image and would silently fall back to C). Also
 ///   pinned in the independent image repo's `images/Dockerfile` for non-agent-vm uses of the image.
-const GUEST_ALWAYS_ENV: &[(&str, &str)] = &[("IS_SANDBOX", "1"), ("LANG", "C.UTF-8")];
+pub(crate) const GUEST_ALWAYS_ENV: &[(&str, &str)] = &[("IS_SANDBOX", "1"), ("LANG", "C.UTF-8")];
 
 /// The launcher's baked fallback guest `PATH`. It is an **exec-only**
 /// fallback for when the acquired image's own OCI config declares no `PATH`
@@ -87,7 +86,7 @@ fn resolved_exec_path(config: &microsandbox::sandbox::SandboxConfig) -> String {
 /// The booted image's own OCI config `env` entries, or `None` when the
 /// metadata could not be read (best-effort, exactly like the PATH read above).
 /// The `env` vector is the "image-owned ENV" contract this check pins.
-async fn image_config_env(image: &str) -> Option<Vec<String>> {
+pub(crate) async fn image_config_env(image: &str) -> Option<Vec<String>> {
     let cache_dir = crate::msb_install::effective_cache_dir().ok()?;
     let cache = microsandbox_image::GlobalCache::new_async(&cache_dir)
         .await
@@ -156,7 +155,7 @@ fn translate_create_error(error: anyhow::Error) -> anyhow::Error {
 /// path), not declared text, so they are the one thing this line prints that a
 /// host file name can influence: a directory whose name holds a newline would
 /// otherwise end the banner and start a forged `==>` line at column 0.
-fn launch_banner(session: &ProjectSession) -> String {
+pub(crate) fn launch_banner(session: &ProjectSession) -> String {
     format!(
         "==> {} in {} (state: {})",
         session.sandbox_name,
@@ -172,7 +171,7 @@ fn launch_banner(session: &ProjectSession) -> String {
 /// resource ceiling, in a single parenthetical group. Any layer download
 /// announces itself in the pull progress display below, so this line no longer
 /// guesses at one.
-fn boot_notice(
+pub(crate) fn boot_notice(
     label: &crate::boot_image::ImageLabel,
     resources: &crate::resources::ResourceCeiling,
 ) -> String {
@@ -184,7 +183,7 @@ fn boot_notice(
 
 /// `==> GitHub repo scope (2): a/b, c/d` or
 /// `==> GitHub repo scope: <none> (no api.github.com access)`
-fn repo_scope_notice(allowed: &[String]) -> String {
+pub(crate) fn repo_scope_notice(allowed: &[String]) -> String {
     if allowed.is_empty() {
         "==> GitHub repo scope: <none> (no api.github.com access)".to_string()
     } else {
@@ -207,7 +206,7 @@ fn repo_scope_notice(allowed: &[String]) -> String {
 /// Order is fixed (not `CredsState` field order) so the line is stable
 /// across launches. OpenCode's static provider keys are summarised as a
 /// count because there are seven of them.
-fn creds_notice(creds: &crate::secrets::CredsState) -> String {
+pub(crate) fn creds_notice(creds: &crate::secrets::CredsState) -> String {
     let mut found: Vec<String> = Vec::new();
     for (present, label) in [
         (creds.anthropic_token_file.is_some(), "claude"),
@@ -240,7 +239,7 @@ fn creds_notice(creds: &crate::secrets::CredsState) -> String {
 /// `==> Git author identity: Ada <ada@x> (gh:ada)` /
 /// `==> Git author identity: Ada <ada@x>` /
 /// `==> Git author identity: <none> (gh not logged in and …)`
-fn git_identity_notice(identity: Option<&crate::secrets::HostGitIdentity>) -> String {
+pub(crate) fn git_identity_notice(identity: Option<&crate::secrets::HostGitIdentity>) -> String {
     match identity {
         Some(id) => format!(
             "==> Git author identity: {} <{}>{}",
@@ -288,7 +287,7 @@ pub(crate) fn guest_path_is_safe(project: &Path) -> bool {
 /// predicate only governs the `KRUN_WORKDIR` placeholder: when it fails we
 /// hand libkrun `/` and pin the agent's real cwd via the exec request
 /// instead (see [`launch`]).
-fn guest_path_is_cmdline_safe(s: &str) -> bool {
+pub(crate) fn guest_path_is_cmdline_safe(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_graphic())
 }
 
@@ -316,7 +315,7 @@ pub(crate) fn guest_path_is_mountable(s: &str) -> bool {
 /// [`guest_path_is_safe`]) would be wiped at boot, and a path with control
 /// characters (see [`guest_path_is_mountable`]) can't be framed for the
 /// side channel.
-fn resolve_project_guest_path(
+pub(crate) fn resolve_project_guest_path(
     project_dir: &Path,
     host_path: &str,
 ) -> (String, Option<&'static str>) {
@@ -348,7 +347,7 @@ fn resolve_project_guest_path(
 /// the caller writes the credential placeholder there; `protected_host_files`
 /// has already refused any live bind that would expose the host's real
 /// credential files.
-fn pi_home_host_root<'a>(
+pub(crate) fn pi_home_host_root<'a>(
     plan: &'a mount::PreparedMountPlan,
     pi_home_guest: &Path,
 ) -> Option<&'a Path> {
@@ -366,7 +365,7 @@ fn pi_home_host_root<'a>(
 
 /// guest". The bind mount then overlays this empty dir with the host's
 /// project contents at boot.
-fn mkdir_chain(project: &Path) -> Vec<String> {
+pub(crate) fn mkdir_chain(project: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut acc = PathBuf::new();
     for c in project.components() {
@@ -591,7 +590,7 @@ pub struct Args {
         default_value_t = false,
         help_heading = "GitHub access"
     )]
-    no_git: bool,
+    pub(crate) no_git: bool,
 
     /// Add a repo to the GitHub allow-list for this launch (repeatable).
     ///
@@ -604,7 +603,7 @@ pub struct Args {
         value_parser = crate::github_repos::parse_cli_repo,
         help_heading = "GitHub access"
     )]
-    repo: Vec<crate::github_repos::RepoSlug>,
+    pub(crate) repo: Vec<crate::github_repos::RepoSlug>,
 
     /// Launch even when a requested YAML credential is missing or unreadable.
     ///
@@ -626,7 +625,7 @@ pub struct Args {
         default_value_t = false,
         help_heading = "Credentials"
     )]
-    allow_missing_credentials: bool,
+    pub(crate) allow_missing_credentials: bool,
 
     /// Bind an extra host path into the guest, or select a named mount set (repeatable).
     ///
@@ -772,7 +771,7 @@ pub struct Args {
     no_tty: bool,
 
     #[command(flatten)]
-    network: crate::network::Args,
+    pub(crate) network: crate::network::Args,
 
     /// Build this Dockerfile with Docker and boot the result.
     ///
@@ -884,877 +883,64 @@ pub(crate) async fn launch(
     args: Args,
     project: &ProjectDir,
 ) -> Result<i32> {
-    let (grant, invocation) = target.into_parts();
-    // The output policy belongs to the target, not to the sink: a direct launch
-    // answers a broken stdout/stderr pipe as its own failure (#398), while a
-    // tool/shell launch keeps the legacy best-effort sink so its status cannot
-    // change (see `forward_pending`).
-    let output_policy = match invocation.guard() {
-        ProgramGuard::Direct => OutputErrorPolicy::DirectChecked,
-        ProgramGuard::ImageContract => OutputErrorPolicy::LegacyBestEffort,
-    };
-    // A direct launch owns its exit status, its terminal and its teardown
-    // contract (issues #398-#400). A tool/shell launch keeps its own
-    // conventions byte for byte, which is why every use site below branches
-    // instead of sharing a stricter rule.
-    let direct_launch = invocation.guard() == ProgramGuard::Direct;
-    let provisioned = grant.provisioned();
-    // ADR-0087: the selection, its pin decision and (for a launch build) its
-    // recipe were decided in `main` before any side effect. This function never
-    // selects, checks, prompts or reopens the Dockerfile.
-    let boot = plan.boot().clone();
-    // `--no-config-mounts` is read once, here, because the network plan below
-    // moves one of `args`' fields out: the policy is a plain `Copy` decision
-    // with no bearing on the plan's order, and the selection it feeds cannot
-    // re-read the flag after the move.
-    let config_mount_policy = args.config_mount_policy();
-    // Same reason, one flag earlier in the list: read once, before `args.network`
-    // moves, so discovery never re-reads it.
-    let git_mount_mode = args.git_mount_mode();
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;
-    let label = boot.label();
-    // `--allow-missing-credentials` moves the *availability* of a YAML
-    // credential and nothing else; see `MissingCredentialPolicy`. Derived once
-    // here so the flag is read in exactly one place.
-    let missing_credential_policy = if args.allow_missing_credentials {
-        MissingCredentialPolicy::Warn
-    } else {
-        MissingCredentialPolicy::Fail
-    };
-    // The launch's guest-HOME link list: the compiled-in providers plus one
-    // link per `persist` path in this launch's provisioning closure. Computed
-    // once and threaded to both provisioning sites and the root-mode rootfs
-    // patch, so they cannot drift (CONTEXT.md → *Guest HOME*).
-    let home_links = crate::guest_home::links(grant.persist());
-
-    // Resolve root vs. non-root guest mode up front — it gates dir
-    // provisioning, the rootfs patch block, and the guest env/exec wiring
-    // further down, so it has to be known before any of that runs.
-    let root_mode = user::should_run_root(args.root, env::var("AGENT_VM_ROOT").ok().as_deref());
-    let guest_identity = user::resolve_guest_identity(root_mode)?;
-    // The guest HOME those links live under: `/root` in root mode (whose rootfs
-    // bakes them in, so nothing real is ever at a link path) and the mirrored
-    // host HOME otherwise. Needed *before* mount preparation: it is what turns "a
-    // mount at this guest path" into "a mount that shadows a `persist` link",
-    // and that collision has to be refused before any fork is published
-    // (ADR-0046 Decision 6).
-    let guest_home_path = guest_identity
-        .as_ref()
-        .map(|identity| PathBuf::from(identity.host_home()))
-        .unwrap_or_else(|| PathBuf::from("/root"));
-    // The guest path a `:fork` of the host's `~/.pi` is mounted at, when one is.
-    let pi_home_guest = guest_home_path.join(".pi");
-    // Independent of `guest_identity` (which is `None` under `--root`) so
-    // the `--mount …:follow-links` $HOME guardrail is still enforced in
-    // root mode instead of silently no-op'ing. See `mount::expand_follow_links`.
-    //
-    // `$HOME` unset does **not** mean the home is unknown: `host_home_dir`
-    // falls back to the account record, so a daemon/`env -i`/CI launch still
-    // locates the Pi home instead of failing open on the core project bind
-    // (ADR-0020). `None` here means neither source named a home, which
-    // `ProtectedHostFiles::require_home` refuses on.
-    let mount_home = user::host_home_dir();
-
-    let session = ProjectSession::for_project(project)?;
-    // AC#6 (agent-vm issue #40): fail closed, before touching the
-    // filesystem or booting anything, if this sandbox's real agent/control
-    // socket paths would overflow the platform's Unix-domain-socket path
-    // limit. See `msb_install::ensure_socket_paths_fit`'s doc comment.
-    // Mount preparation is deliberately before every launch-side effect.
-    // A rejected topology must not provision session state, reap a sandbox,
-    // emit a banner, build tooling, refresh credentials, or configure msb.
-    let host_path = session
-        .project_dir
-        .to_str()
-        .context("project path contains non-UTF-8 bytes; not supported")?;
-    let (project_guest_path, remap_reason) =
-        resolve_project_guest_path(&session.project_dir, host_path);
-    let mut core_volumes = user::core_dir_volumes(
-        guest_identity
-            .as_ref()
-            .map(|gi| (gi.host_home(), session.guest_home_dir())),
-        &project_guest_path,
-        &session.project_dir,
-        &session.state_dir,
-    );
-    // Built once and cloned into the context, which owns its copy: discovery
-    // borrows the original to decide whether a metadata directory would contain
-    // one of agent-vm's own mounts. Both spellings, because a guest path is a
-    // lexical string: the host source is what the bind really exposes.
-    let core_guest_mounts: Vec<PathBuf> = core_volumes
-        .iter()
-        .map(|volume| PathBuf::from(&volume.guest_path))
-        .collect();
-    // The project bind is deliberately absent: `git_metadata`'s `contains_checkout`
-    // measures the canonical project directory already, and it has the refusal that
-    // names a *checkout*. Listing it here too would only steal that reason, because
-    // `covers_core` is decided first.
-    let core_host_sources: Vec<PathBuf> = core_volumes
-        .iter()
-        .filter(|volume| volume.bind != crate::protected_host_files::CoreBind::ProjectDir)
-        .map(|volume| crate::git_metadata::canonical_host_source(&volume.host_path))
-        .collect();
-    let mount_context = launch_mount_context(
-        session.mount_store_dir(),
-        mount_home.clone(),
-        core_guest_mounts.clone(),
-        // Core binds are writable too; the role names the remedy on refusal.
-        core_volumes
-            .iter()
-            .map(|volume| CoreHostSource::new(volume.bind, volume.host_path.clone()))
-            .collect(),
-        // The same link list both provisioning sites consume, so the pre-fork
-        // collision check cannot drift from the links that are actually created.
-        crate::guest_home::PersistedHome::new(guest_home_path, &home_links),
-        launch_stores(&session)?,
-        trusted_sources,
-        project,
-    )?;
-    // Selection is pure: it decides which declaration sources this launch asks
-    // for (verified user `mounts` unless `--no-config-mounts`, then argv) and
-    // touches nothing. `prepare` below is still the only boundary that inspects
-    // a source or publishes a fork.
-    let mut selection = crate::mount_selection::select(
-        crate::mount_selection::AutomaticMounts {
-            user: user_mounts,
-            tool: grant.mounts(),
-            sets: Some(&set_scopes.mounts),
-        },
-        config_mount_policy,
-        &args.mount,
-    )?;
-    // Reads host Git metadata and writes nothing, so it stays on the near side of
-    // `prepare`, whose fork publication is the first possible host mutation.
-    // After `select` so a malformed `--mount` keeps reporting first — and so the
-    // declarations it selected are visible, because an automatic bind below one
-    // of them would silently outrank the access the user asked for.
-    let git_metadata = crate::git_metadata::discover(
-        git_mount_mode,
-        crate::git_metadata::LaunchTopology {
-            project_dir: &session.project_dir,
-            project_guest: Path::new(&project_guest_path),
-            core_guest_mounts: &core_guest_mounts,
-            core_host_sources: &core_host_sources,
-            selected: selection.requests(),
-        },
-    )?;
-    // Captured before `prepare` so the error context and the emitted plan share
-    // one fact; named for the method, not for `mount_context` above, which is the
-    // context *value* `prepare` measures against.
-    let preparation_context = selection.preparation_context();
-    // Appended after argv: an equivalent explicit or config declaration keeps its
-    // own origin (`claim` keeps the first seen), so this feature cannot change how
-    // an existing declaration is reported or scanned.
-    let (git_requests, git_report) = git_metadata.into_parts();
-    let mut mount_requests = selection.take_requests().into_inner();
-    mount_requests.extend(git_requests);
-    let mount_plan =
-        mount::prepare(MountRequests::new(mount_requests), &mount_context).map_err(|error| {
-            // A persisted-HOME collision is not a `--mount` failure — the core
-            // project bind alone can cause it — and its own sentence already names
-            // the remedy, so `prepare`'s own `preparation_context` frame is not
-            // added. `GitMetadataReport::annotate` still wraps it when this launch
-            // has automatic requests, which T15(d) relies on: the reader has to
-            // know that `--git-mount=off` removes the only new input to the plan.
-            let error = if error.is::<crate::guest_home::PersistCollision>() {
-                error
-            } else {
-                error.context(preparation_context)
-            };
-            git_report.annotate(error)
-        })?;
-    // Race-only check: a deterministic rejection never reaches here (ADR-0062 D2b).
-    git_report.verify_prepared(&mount_plan)?;
-    // #801: host-managed GitHub repository gate runs before any MSB/session/
-    // credential/banner side effects so an unapproved repository refuses
-    // cleanly without creating state.
-    let authority_home = crate::config::host_home_dir()?;
-    let resolved_repos =
-        crate::github_repos::resolve_for_launch(crate::github_repos::LaunchRepoInputs {
-            no_git: args.no_git,
-            cli_repos: &args.repo,
-            project,
-            home: authority_home.as_deref(),
-            repo_scan_roots: &mount_plan.repo_scan_roots,
-        })?;
-
-    // R13's one runtime-state boundary: materialize the admitted state (and, for
-    // a launch only, record an already-inactive Dockerfile digest) where by-name
-    // `ensure_msb_home` used to run — after the mount and repository refusals.
-    let plan = plan.prepare_runtime(&mut std::io::stderr())?;
-    crate::msb_preflight::ensure_db_not_ahead().await?;
-    crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
     let mut notices = LaunchNotices::to_stderr();
-    let built = match plan.build() {
-        Some(build) => {
-            notices.emit(build.notice())?;
-            Some(build.build(plan.runtime(), &label).await?)
-        }
-        None => None,
-    };
-    // ADR-0064: the session's control socket and refusal log exist before the
-    // sandbox does, so a session that is still starting cannot miss a change
-    // aimed at it (AC9), and every side-effect-free rejection above has already
-    // returned. It never fails the launch: a state root that cannot be adopted
-    // costs the feed, with one notice, and the VM still boots.
-    let live = crate::session_control::LiveSession::start(
-        &session,
-        crate::session_control::LiveSetup {
+    let plan = crate::launch_plan::LaunchPlan::prepare(
+        crate::launch_plan::LaunchInputs {
+            target,
+            image: crate::launch_plan::ImageAcquisition::Production(Box::new(plan)),
+            user_network,
+            user_mounts,
+            set_scopes,
+            credential_preflight,
+            resources,
+            trusted_sources,
+            args,
             project,
-            store: crate::allowances::host_store_handle(),
-            plan: network_plan.live_policy_plan(None),
+            stdin_is_terminal: std::io::stdin().is_terminal(),
         },
+        &mut notices,
     )
-    .await;
-    // Pre-#96 projects hold a real `<state>/home/.pi` directory that the new
-    // compiled link would refuse to replace. Runs before ensure_dirs so the
-    // rename lands on a free name, and in BOTH guest modes. It is
-    // descriptor-anchored (every ancestor opened no-follow) and fails closed on
-    // a redirected ancestor, so a guest-planted `<state>/home` symlink cannot
-    // make it move the host's real `~/.pi`. See #96 and ADR-0021.
-    session.migrate_legacy_pi_home()?;
-    // Report existing guest-managed Pi state *before* provisioning, and before
-    // any later operation that could fail: the migration above has just put
-    // real state at its canonical location, and a caller must see unsafe state
-    // even when provisioning or image setup later bails. One unconditional
-    // scan covers every resolved tool (including custom tools), because the
-    // compiled Pi home is unconditional. The banner supplies project/state
-    // context; the findings themselves stay field-only. Advisory: this never
-    // denies the launch.
-    notices.emit(launch_banner(&session))?;
-    // The selected boot image and its boot commitment within the resource
-    // ceiling, once, before the session provisions any state (D10). One line,
-    // not one per fact: the image name, its origin and the sandbox sizing
-    // describe one boot (#551), and a second line for the sizing only was
-    // noise. `boot` was resolved before the first side effect above; `label`
-    // redacts a default-tier reference.
-    notices.emit(boot_notice(&label, &resources))?;
-    let pi_report = crate::pi_credential_inspection::inspect_project(&session.state_dir);
-    if let Some(warning) = pi_report.launch_warning() {
-        // A block, not a line: the findings are meant as an indented list.
-        notices.emit_block(warning)?;
-    }
-    session.ensure_dirs(&home_links)?;
-    if !root_mode {
-        session
-            .provision_guest_home(&home_links)
-            .context("provisioning non-root guest HOME")?;
-    }
-    // Core binds carry no follow opt-in, so a symlink in a configured state
-    // root (or guest HOME) must not reach the runtime unresolved. Now that
-    // provisioning has created the state root and `home`, resolve each core
-    // source once. The state root is absolute but may traverse a symlinked
-    // ancestor, and guest HOME's source is `<state_dir>/home`, so both are
-    // resolved here rather than assumed literal.
-    for volume in &mut core_volumes {
-        volume.host_path = volume.host_path.canonicalize().with_context(|| {
-            format!(
-                "canonicalizing core bind source {} for {}",
-                one_line::path(&volume.host_path),
-                one_line::path(Path::new(&volume.guest_path))
-            )
-        })?;
-    }
-    // Reap any orphan sandbox dirs left by earlier crashed launchers in
-    // this same project before we boot. See
-    // `reap_stale_project_sandboxes` for the full rationale.
-    reap_stale_project_sandboxes(&session.project_hash).await;
+    .await?;
+    boot(plan, &mut notices).await
+}
 
-    // The selected boot image's own text, kept as this session's source
-    // identity for notices and the guest command line. What the SDK is given is
-    // decided by the preparation below. No launch invokes Docker or builds an
-    // image, except for an explicit `--dockerfile` launch build (ADR-0061); an
-    // ordinary custom image is selected with `--image`/`AGENT_VM_IMAGE_TAG`/config
-    // and booted verbatim (`boot_image::select` above is the sole selection owner).
-    let image = boot.contract_display();
-
-    // Mount the host project at the *same* absolute path inside the guest so
-    // that anything the agent emits (compiler errors, stack traces, git
-    // output, file:line references) names a path that's interpretable on the
-    // host. The agent-vm-state mount is internal and stays at a fixed path.
-    //
-    // Exception: paths under tmpfs mount points (typically /tmp, /run,
-    // /dev/shm) can't be mirrored, because the guest tmpfs-mounts those at
-    // boot — that wipes any mount point our `patch` builder baked into the
-    // rootfs. Fall back to /workspace and tell the user once.
-    //
-    // Per-agent state lives behind a *single* bind mount, with the
-    // agent's expected home wired up via symlink (claude, opencode) or
-    // an env var (codex). The single-bind layout predates the
-    // split-irqchip switch in the runtime — it kept IRQ pressure down
-    // back when libkrun only handed out 11 virtio IRQs total. Today
-    // it's still the better shape: one virtio-fs server, one rootfs
-    // patch entry per agent, and a stable on-host layout. Codex needs
-    // the env-var path because its CLI binary lives under its install
-    // prefix's .codex/packages (/opt/agent/.codex/packages in the
-    // image; /root/.codex/packages under --root), which a symlink
-    // would shadow.
-    if let Some(reason) = remap_reason {
-        notices.emit(format!(
-            "==> Project path {} {reason}; mounting at /workspace instead",
-            one_line::text(host_path)
-        ))?;
-    }
-    let mut patch_builder_steps = mkdir_chain(Path::new(&project_guest_path));
-    // PullPolicy::IfMissing keeps the slow part (pull + materialize) off every
-    // launch (with PullPolicy::Never for launch builds, which never contact a
-    // registry). There is no launch-time registry probe of any kind: a warm launch
-    // must not query a mutable tag, and checking for movement is the explicit
-    // `agent-vm image pull` operation's job.
-
-    // Snapshot host credentials into per-project token files and place
-    // placeholder credentials.json files where the in-VM agents will
-    // find them. The token files are passed to microsandbox below as
-    // SecretSource::File entries; the proxy re-reads them on every
-    // connection setup, so a host-side rotation propagates without
-    // restarting the sandbox.
-    //
-    // Passing the in-guest project path lets us pre-approve it in
-    // Claude's per-folder trust list (~/.claude.json `projects.<path>.
-    // hasTrustDialogAccepted = true`), suppressing the "do you trust
-    // this folder?" wizard on first launch in each project.
-    // Phase 7 (moved up): parse `--mount HOST[:GUEST]` so the
-    // GitHub repo scan below can also walk each mount's remote +
-    // submodules — matches main-branch claude-vm.sh behavior.
-    //
-    // Deliberately scanned here on the *parsed*, pre-expansion list: the
-    // GitHub repo scan below (and the volume-building loop further down,
-    // via `expand_follow_links`) both need this list, but expansion walks
-    // the host filesystem to auto-discover `follow-links` symlink targets
-    // (issue #11), and those discovered directories should NOT feed the
-    // GitHub allow-list — a `follow-links` mount whose resolved skill dirs
-    // happen to contain git checkouts must not silently widen
-    // api.github.com access to remotes the user never asked for. Only the
-    // explicit `--mount` entries are scanned for repos.
-    // Parse and prepare once.  In particular, preparation validates the
-    // complete mount plan before it creates fork state, scans repositories,
-    // snapshots credentials, or hands anything to the sandbox builder.
-    //
-    // The worktree note introduces the two binds it added, so it precedes the
-    // mount section that lists them.
-    if let Some(notice) = git_report.notice() {
-        notices.emit(notice)?;
-    }
-    // One section, in one place: the header names what this launch exposes beyond
-    // the binds every launch has and where it came from, then either the binds or
-    // the pointer that reads the complete plan back, then preparation's own
-    // notices. Printed after the banner, so a rejected topology still emits
-    // nothing.
-    for line in crate::mount_section::lines(selection.sources(), &mount_plan, &session.sandbox_name)
-    {
-        notices.emit(line)?;
-    }
-
-    // Phase 6: emit any pure-Rust git metadata scan warnings and `--no-git`
-    // override notice, then hand the resolved allow-list to credential injection.
-    for warning in resolved_repos.warnings {
-        notices.emit(warning)?;
-    }
-    if let Some(notice) = resolved_repos.no_git_override_notice {
-        notices.emit(notice)?;
-    }
-    let allowed_repos = resolved_repos.allowed_repos;
-    let use_github = !allowed_repos.is_empty();
-    notices.emit(repo_scope_notice(&allowed_repos))?;
-
-    // #161/#162: resolve this launch's `credentials = [...]` requests against
-    // the user's authorization file, before any guest env is published and long
-    // before a sandbox record is written.
-    //
-    // Loading is deferred until a launch actually requests a credential: a
-    // launch that requests none behaves exactly as before and does not depend
-    // on the file. A launch that *does* request one fails closed if the file
-    // cannot be read, rather than quietly booting without the credential it
-    // asked for.
-    //
-    // #162 moved this call *before* `secrets::refresh` because a same-named
-    // authorization suppresses that provider's capture; the resolved
-    // `replaced` set has to exist before anything is captured. The *notice*
-    // emission stays at its historical position below, so the launch's warning
-    // order is unchanged. This puts a malformed/unsatisfiable
-    // `credentials.yaml` ahead of host credential capture and the
-    // `==> host credentials` notice, and nothing else - the tooling-layer build
-    // and the session/guest-home provisioning already ran earlier.
-    // The file was loaded and env values captured in main before children (#163).
-    let (launch_credentials, credential_source, credential_sessions) =
-        credential_preflight.resolve(missing_credential_policy)?;
-
-    // `provisioned` is the launch catalog's resolved closure (parameter).
-    // The requirement set is the tool's own `credentials`, read by the bail
-    // loop below; `github_egress` (`use_github`, driven by `--no-git` /
-    // detected repos) stays orthogonal to the tool.
-    let creds = crate::secrets::refresh(
-        &session.state_dir,
-        &project_guest_path,
-        &crate::secrets::CredentialProvisioning {
-            provisioned,
-            replaced: launch_credentials.replaced(),
-            github_egress: use_github,
-        },
-        // A `:fork` of the host's `~/.pi` moves the guest's Pi home out of
-        // `<state>/pi`, so a placeholder written there would be shadowed. The
-        // fork's data directory is the root the guest actually reads.
-        pi_home_host_root(&mount_plan, &pi_home_guest),
-    )
-    .context("snapshotting host credentials")?;
-
-    // Providers the proxy actually holds a substitution entry for. Derive it
-    // once from `CredsState::wired()` so the guest-env gate and the placeholder
-    // clearer cannot desynchronise from `token_file`.
-    let launch_providers = credential_provider::LaunchProviders {
-        provisioned,
-        wired: creds.wired(),
-    };
-
-    // The built-ins a same-named authorization replaced. Read once here and
-    // reused by the requirement bail below and CredentialProvisioning
-    // above, so `replaced()` has exactly two readers in this file (this
-    // binding and the `CredentialProvisioning` above).
-    let replaced = launch_credentials.replaced();
-
-    // When a *required* provider produced no usable credential, fail loudly
-    // here rather than letting the guest send an unsubstituted placeholder
-    // bearer (the proxy drops it as a violation, or the vendor returns a
-    // confusing 401). Only Anthropic and Copilot carry a message; no default
-    // tool requires both, so at most one fires. Iteration is in
-    // `CredentialProvider::ALL` order, so the error stays deterministic.
-    //
-    // The requirement set stays the launched tool's own `credentials`: a tool
-    // that reaches another through `tools` gets that tool's credential
-    // *provisioned* without inheriting its hard bail.
-    //
-    // Anthropic: a failed capture used to be only a `tracing::warn!` and the
-    // launch continued, so the in-VM Claude Code came up signed out. The
-    // natural next move — `/login` inside the guest — cannot work either: the
-    // guest only ever holds placeholders, and `intercept_hook::oauth_refresh`
-    // accepts `grant_type=refresh_token` with the placeholder refresh token
-    // *only*, so an authorization-code exchange is rejected and Claude Code
-    // surfaces a bare "OAuth error ... status code 400".
-    for provider in grant.required().iter() {
-        // A replaced provider's requirement is the authorization's `required`,
-        // already enforced in phase 1 (spec lines 207-208: "YAML entries use
-        // the YAML `required` semantics, rather than inheriting the old
-        // built-in requirement solely because their names appear in
-        // `credentials`").
-        if replaced.contains(provider) {
-            continue;
-        }
-        if creds.token_file(provider).is_none()
-            && let Some(message) = credential_provider::missing_credential_error(provider)
-        {
-            anyhow::bail!("{message}");
-        }
-    }
-
-    notices.emit(creds_notice(&creds))?;
-
-    // RAII guard so the Phase-5 host-cred mutation check runs on
-    // *every* exit path from launch() — including `?` propagation
-    // from attach/exec_stream errors (review finding #10). Without
-    // this the safety net only fires on the happy path.
-    struct SnapshotGuard(Option<crate::secrets::HostCredsSnapshot>);
-    impl Drop for SnapshotGuard {
-        fn drop(&mut self) {
-            if let Some(snap) = self.0.take() {
-                crate::secrets::verify_snapshot(&snap);
-            }
-        }
-    }
-    let _snap_guard = SnapshotGuard(creds.snapshot.clone());
-
-    // Phase 6/9: always write the guest gitconfig (carries the
-    // unconditional `safe.directory = *` so git inside the guest
-    // accepts the host-bind-mounted project despite the UID
-    // mismatch). The credential-helper / gh hosts.yml stanzas are
-    // gated on having actually captured a host gh token.
-    //
-    // Resolve the host's git author identity (gh api user, then host
-    // gitconfig) so in-VM commits land with the user's real
-    // name/email rather than the legacy `agent-vm`/`agent-vm@msb.local`
-    // placeholder. If neither source yields anything usable, the
-    // `[user]` section is omitted and git will refuse to commit
-    // until the user sets one — preferable to mis-attribution.
-    let host_identity = crate::secrets::discover_host_git_identity();
-    notices.emit(git_identity_notice(host_identity.as_ref()))?;
-    crate::secrets::write_guest_gh_config(
-        &session.state_dir,
-        creds.gh_token_file.is_some(),
-        host_identity.as_ref(),
-    )
-    .context("writing guest gh/git config")?;
-
-    // `mount_plan` is closed: launch translates its typed instructions but
-    // never reclassifies a source or makes another mount-policy decision.
-
-    // The one image preparation, before the builder and before create. A local
-    // rootfs/disk selection passes through with its original text and touches
-    // no approval record; an OCI selection is acquired, validated and (on a
-    // first pin) committed to this host's approval authority *before* anything
-    // is handed to the SDK, so a later create failure cannot leave a launch on
-    // unapproved bytes. The returned value holds the shared publication barrier
-    // across both create variants.
-    let prepared = match &built {
-        Some(built) => crate::image_pin::prepare_unpinned(built, &label).await,
-        None => crate::image_pin::prepare_selected(&boot, project).await,
-    }
-    .context("preparing the boot image")?;
-    let sdk_image = prepared.sdk_reference().to_owned();
-    let acquisition_reference = sdk_image.clone();
-    let is_local_registry = prepared.registry_is_insecure(&sdk_image);
-    // `.workdir()` becomes libkrun's `KRUN_WORKDIR`, which rides the
-    // printable-ASCII-only kernel command line. When the real project path
-    // isn't cmdline-safe (non-ASCII / whitespace) we hand libkrun `/` and
-    // pin the agent's real cwd via the exec request below instead — the
-    // exec cwd travels over the byte-safe vsock channel, and the project is
-    // still bind-mounted (and the agent still runs) at its true path. The
-    // mount spec itself reaches the guest via the boot-params side channel,
-    // not the cmdline. (`KRUN_WORKDIR` only sets PID-1's initial chdir,
-    // which agentd overrides per-exec, so the placeholder is invisible.)
-    let krun_workdir = if guest_path_is_cmdline_safe(&project_guest_path) {
-        project_guest_path.clone()
-    } else {
-        "/".to_string()
-    };
-    let mut builder = Sandbox::builder(&session.sandbox_name)
-        .image(sdk_image.as_str())
-        // AC#3 (agent-vm issue #40): explicitly size the writable OCI
-        // upper instead of relying on the SDK default. `root_disk()`
-        // requires an OCI image to already be set, hence chained right
-        // after `.image(...)`; NOT the deprecated `oci_upper_size()`
-        // alias, which just forwards to this same call.
-        .root_disk(crate::defaults::root_disk_mib(args.root_disk))
-        .registry(|r| if is_local_registry { r.insecure() } else { r })
-        .pull_policy(prepared.pull_policy())
-        .workdir(krun_workdir);
-    builder = resources.apply_to(builder);
-    for volume in core_volumes {
-        builder = builder.volume(volume.guest_path, |m| m.bind(volume.host_path));
-    }
-    // MSB_USER on the *sandbox* builder (independent of the per-exec
-    // .user() calls at the attach/exec builders below) drives agentd's
-    // InitResolved.default_user, which the host installs as
-    // passthroughfs's BindIdentityMap { guest_uid, guest_gid, .. } — this
-    // is what makes every bind-mounted file (HOME/project/state) stat
-    // with owner bits matching the guest's real uid via passthroughfs's
-    // do_access, instead of uid 0. Without it, bind-mounted files would
-    // stat as uid 0 to the guest while the exec'd process runs as the
-    // real host uid, breaking write access. Neither this nor the
-    // per-exec .user() below is a substitute for the other — both are
-    // load-bearing (see ADR-0001's Decision section).
-    //
-    // The identity is derived once and reused verbatim for the sandbox builder
-    // and both per-exec `.user()`s, so the bind identity map and the exec'd
-    // process always agree. Root mode is explicitly `0:0` even when the image
-    // `USER` names an app account (#258).
-    let exec_user = guest_identity
-        .as_ref()
-        .map_or(user::ROOT_USER_SPEC, |gi| gi.user_spec.as_str())
-        .to_owned();
-    builder = builder.user(exec_user.clone());
-    // Prepared mount instructions carry the already-classified node kind;
-    // file leaves get only their parents patched so agentd can safely create
-    // the target without writing through a readonly parent.
-    //
-    // Both halves go through the one-line policy. The host is a measured
-    // canonical path, so a directory name can carry any byte including a
-    // newline. A *declared* guest is already free of control characters
-    // (`guest_path_is_mountable` refuses the boot-params framing characters), and
-    // a guest discovered by `:follow-links` is a measured canonical target, which
-    // was the one case this invariant did not cover. Rendering it through the
-    // same one-line policy costs nothing for the declared case — an ordinary
-    // path is byte-identical — and cannot forge a line in either.
-    let mut extra_mount_mkdirs: Vec<String> = Vec::new();
-    for volume in &mount_plan.volumes {
-        let guest = volume.guest.clone();
-        let guest_str = guest
-            .to_str()
-            .context("--mount guest path must be UTF-8")?
-            .to_owned();
-        match &volume.source {
-            mount::PreparedVolumeSource::WritableBind(host)
-            | mount::PreparedVolumeSource::Fork(host) => {
-                let host = host.clone();
-                builder =
-                    builder.volume(guest_str, move |m| m.bind(host).follow_root_symlinks(true));
-            }
-            mount::PreparedVolumeSource::ReadOnlyBind(host) => {
-                let host = host.clone();
-                builder = builder.volume(guest_str, move |m| {
-                    m.bind(host).follow_root_symlinks(true).readonly()
-                });
-            }
-        }
-        match volume.node_kind {
-            mount::PreparedNodeKind::Directory => extra_mount_mkdirs.extend(mkdir_chain(&guest)),
-            mount::PreparedNodeKind::File => {
-                if let Some(parent) = guest.parent() {
-                    extra_mount_mkdirs.extend(mkdir_chain(parent));
-                }
-            }
-        }
-    }
-    builder = builder.patch(|mut patch| {
-        for parent in extra_mount_mkdirs.drain(..) {
-            patch = patch.mkdir(parent, None);
-        }
-        patch
-    });
-    let mut builder = builder.patch(|mut p| {
-        for parent in patch_builder_steps.drain(..) {
-            p = p.mkdir(parent, None);
-        }
-        if root_mode {
-            // Root mode: the dotfile symlinks live at un-shadowed
-            // rootfs paths (/root/...), so baking them via `.patch()`
-            // is correct — nothing mounts over /root at runtime. The
-            // ancestor chain (`.local`, `.local/share`, `.config`, plus a
-            // declared path's own ancestors) is parents-first by construction,
-            // which is what the builder's sequential mkdir needs.
-            for dir in crate::guest_home::link_parent_dirs(&home_links) {
-                p = p.mkdir(format!("/root/{}", dir.display()), None);
-            }
-            for link in &home_links {
-                p = p.symlink(
-                    link.guest_target(),
-                    format!("/root/{}", link.home_relative.display()),
-                    true,
-                );
-            }
-            p
-        } else {
-            // Non-root mode: the HOME dir + its dotfile symlinks are
-            // instead provisioned host-side (ProjectSession::
-            // provision_guest_home, called above) because
-            // /agent-vm-state is a *runtime* bind mount that shadows
-            // whatever a `.patch()` bakes at that path. /etc/passwd and
-            // /etc/group are real rootfs, unaffected by that bind, so
-            // appending the guest's identity here is correct.
-            let gi = guest_identity
-                .as_ref()
-                .expect("non-root mode always resolves a guest identity");
-            p = p.append("/etc/passwd", user::passwd_append_line(gi));
-            // See `group_append_line`'s doc comment (user.rs) for why
-            // gids in the system-reserved range are skipped.
-            if let Some(line) = user::group_append_line(gi.gid) {
-                p = p.append("/etc/group", line);
-            }
-            p
-        }
-    });
-
-    // #161/#162: emit the resolution's notes and withheld-credential warnings
-    // here, at their historical position, so the notice order stays
-    // byte-identical (`repo_scope_notice` → `creds_notice` → these). The
-    // *resolution* itself now runs before `secrets::refresh` above.
-    for note in launch_credentials.notes() {
-        notices.emit(format!("warning: {note}"))?;
-    }
-    for withheld in launch_credentials.withheld() {
-        notices.emit(format!("warning: {}", withheld.notice()))?;
-    }
-    // AC2: an authorized credential owns its guest variable, so a tool-declared
-    // `env` key for that name is refused and every other writer of the name is
-    // suppressed. That decision is made once, in `assemble_guest_env` below,
-    // rather than at each emission site; see `credential_resolver`.
-
-    // ADR-0065: the project's recorded allowances join this launch's egress
-    // authority here — after the control socket exists (ADR-0064 AC9), before
-    // the notices that describe and the policy that enforces the result. Never
-    // fails the launch: a store problem is one warning and the configured
-    // authority stays exactly as it was.
-    let recorded = crate::allowances::for_launch(project);
-    if let Some(notice) = recorded.notice() {
-        notices.emit(format!("warning: {notice}"))?;
-    }
-    let adopted = match recorded.file() {
-        Some(file) => {
-            let (adopted, notice) = network_plan.adopt_recorded(file, recorded.allowances());
-            if let Some(notice) = notice {
-                notices.emit(format!("warning: {notice}"))?;
-            }
-            adopted
-        }
-        None => Vec::new(),
-    };
-    // ADR-0064 AC9: the live controller adopts only what the launch applied, and
-    // it adopts it here — after the store read, before the notices and the policy.
-    for warning in live.adopt_boot_allowances(
-        &recorded,
-        &adopted,
-        network_plan.live_policy_plan(recorded.file()),
-    ) {
-        notices.emit(format!("warning: {warning}"))?;
-    }
-    network_plan
-        .emit_launch_notices()
-        .context("writing launch networking notices")?;
-    // The image's own declarations (ADR-0060), compared to the authority just
-    // printed and before it is applied. Non-authoritative: the only consumer of
-    // a parsed request is rendering, and the display store it reads and writes
-    // is never an input to policy.
-    if let Some(source) = prepared.request_labels() {
-        crate::image_requests::report_before_boot(
-            source,
-            &label,
-            |request| network_plan.covers(request),
-            |line| notices.emit(line),
-        )?;
-    }
-
-    let executable =
-        std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
-    let credential_plan = crate::credential_injection::Plan::new(
-        executable,
-        crate::credential_injection::Inputs {
-            creds: &creds,
-            state_dir: &session.state_dir,
-            allowed_repos: &allowed_repos,
-            provisioned,
-            launch: &launch_credentials,
-        },
-    )?;
-
-    // Before `apply_to` consumes it: what the credential overlay narrows, for
-    // `access egress` (#631).
-    live.record_narrowing(credential_plan.narrowing());
-
-    builder = network_plan.apply_to(builder);
-    builder = credential_plan.apply_to(builder)?;
-
-    // The guest `PATH` is owned by the booted image, and it is deliberately not
-    // resolved here (#258). Any pre-create cache read would miss the OCI config
-    // on a cold first acquisition and pin the launcher's fallback literal,
-    // silently overriding a nonstandard image prefix. `path: None` below leaves
-    // the sandbox env's OCI default in place; after create the effective value
-    // is read back from the created sandbox (`resolved_exec_path`) and applied
-    // as the per-exec override on both exec paths.
-
-    // #161: a `sentinelEnv: false` variable must end up *unset*, but the SDK
-    // builder cannot remove an `ENV` the image itself ships - guest env is
-    // last-wins, so agent-vm publishing nothing leaves the image's value in
-    // place. Such a collision is therefore refused rather than silently
-    // ignored. The metadata read must fail **closed**: logging is not handling
-    // an error (CODING_STANDARDS), and a cold cache is exactly when an
-    // image-defined value for an owned name would otherwise survive.
-    // The shared publication barrier covers every image-cache read this launch
-    // makes through both SDK create variants. Shared, so unrelated warm
-    // launches proceed concurrently; exclusive archive publication cannot move
-    // an alias under the cache consumption below.
-    //
-    // The image preparation above already validated the content this create
-    // consumes, under that barrier: a present entry is complete,
-    // identity-consistent and host-platform, and an approved selection is
-    // reacquired by its approved digest rather than re-resolved from a tag. A
-    // local rootfs/disk launch has no OCI cache participation at all and takes
-    // no barrier.
-    if launch_credentials.needs_image_env_check() {
-        // The preparation validated exactly the content this create consumes, so
-        // its environment is the answer — including on a cold first acquisition,
-        // which is what makes the check real rather than a best-effort cache
-        // read. Only a local path (no OCI config at all) keeps the historical
-        // metadata read, which still fails closed.
-        let image_env = match prepared.image_env() {
-            Some(image_env) => Some(image_env.to_vec()),
-            None => image_config_env(&sdk_image).await,
-        };
-        match image_env {
-            Some(image_env) => {
-                let image_env: BTreeSet<String> = image_env.into_iter().collect();
-                if let Some(name) = launch_credentials
-                    .unset_names_in_image_env(&image_env)
-                    .into_iter()
-                    .next()
-                {
-                    anyhow::bail!(
-                        "the boot image defines the environment variable `{name}`, which an \
-                         authorized credential declares `sentinelEnv: false` (it must be unset in \
-                         the guest). An image `ENV` cannot be removed through the sandbox builder; \
-                         rename the variable in credentials.yaml"
-                    );
-                }
-            }
-            None => {
-                // Only a local rootfs/disk selection reaches this: an OCI
-                // selection's environment always comes from the preparation, so
-                // there is nothing to cache and no `image pull` to suggest —
-                // that command acquires OCI references and always refuses the
-                // user's own image.
-                anyhow::bail!(
-                    "the boot image's environment could not be read, so agent-vm cannot verify that a \
-                     `sentinelEnv: false` variable is unset in the guest for `{image}`. Use an OCI \
-                     image so agent-vm can read its environment. Alternatively declare \
-                     `sentinelEnv: true` in credentials.yaml"
-                )
-            }
-        }
-    }
-
-    // Non-root mode mirrors the host's own $HOME and username into the guest
-    // (ADR-0002); root mode pins the literal root identity (HOME=/root,
-    // USER/LOGNAME=root) so an image's `ENV HOME`/`USER` cannot leak in (#258).
-    // Built here as data so the single ownership-aware assembly below is what
-    // actually publishes it.
-    let identity: Vec<(&'static str, String)> = match &guest_identity {
-        Some(gi) => user::guest_identity_env(gi).into_iter().collect(),
-        None => user::root_identity_env().into_iter().collect(),
-    };
-    let provider_env = credential_provider::provider_guest_env(launch_providers);
-
-    // Guest env, the one emission point (#161, AC2). Every writer's
-    // contribution — the tool's own `env`, PATH, the guest
-    // identity, the launcher constants and provider variables — is filtered or
-    // rejected in `assemble_guest_env`, so no writer can bypass ownership by
-    // not consulting it, and an owned name's sentinel is published last of all.
-    //
-    // The tool's own `env` is published *first* (inside the assembly) for the
-    // same reason as before: a project config cannot accidentally redirect
-    // PATH, IS_SANDBOX, LANG or a provider's variable, because the launcher's
-    // own later emission wins. This is defence in depth, not a trust boundary
-    // (a config that can declare `env` can already declare `command`; ADR-0015).
-    // HOME/USER/LOGNAME are published by the launcher in both modes (the
-    // non-root account triple, or the root triple), so `config::check_env_key`
-    // rejects those three keys outright at config time (ADR-0016).
-    let assembled = launch_credentials
-        .assemble_guest_env(crate::credential_resolver::GuestEnvSources {
-            tool_env: grant.guest_env(),
-            path: None,
-            identity: &identity,
-            always: GUEST_ALWAYS_ENV,
-            provider: &provider_env,
-        })
-        .context("assembling the credential-owned guest environment")?;
-    for (key, value) in &assembled {
-        builder = builder.env(key, value);
-    }
-
+async fn boot(
+    plan: crate::launch_plan::LaunchPlan,
+    notices: &mut LaunchNotices<std::io::Stderr>,
+) -> Result<i32> {
+    let crate::launch_plan::BootParts {
+        config,
+        execution,
+        resources: boot_resources,
+        session,
+        network_plan,
+        label,
+        image_display: image,
+        acquisition_reference,
+        project_guest_path,
+        exec_user,
+        inner_cmd,
+        command_display,
+        access_prompt_setting,
+        access_prompt_warning,
+        notify_settings,
+        resources_ceiling: resources,
+        project_path,
+    } = plan.into_boot_parts();
+    // Explicit local binding order preserves reverse-stack drop order on any
+    // early `?` below (`image_barrier` first, then `_snap_guard`, then
+    // credential handles, and `live` last), matching `PreparedResources`.
+    let live = boot_resources.live;
+    let credential_sessions = boot_resources.credential_sessions;
+    let credential_source = boot_resources.credential_source;
+    let launch_credentials = boot_resources.launch_credentials;
+    let _snap_guard = boot_resources._snap_guard;
+    let image_barrier = boot_resources.image_barrier;
+    let mode = execution.mode();
+    let direct_launch = mode.is_direct();
+    let output_policy = mode.output_error_policy();
     let profile = env::var("AGENT_VM_PROFILE").is_ok();
     let t_create = Instant::now();
-    // Keep command debug output adjacent to the config dump. The invocation
-    // travels over exec only after boot, so SandboxConfig does not contain it.
-    // Arguments have the dump's exposure class behind the same opt-in flag.
-    let inner_cmd = invocation.program();
-    let command_display = invocation.display();
-    let inner_argv = invocation.argv();
-    let config = builder.build().await.context("preparing sandbox config")?;
-    if let Some(dump) = crate::debug_config::sandbox_config(&config, label.is_redacted())? {
-        // Pretty JSON: a block by intent. What is measured inside it — the project
-        // and bind paths — is escaped into JSON `\uXXXX` by the record's own
-        // renderer, so this block's lines are still the launcher's.
-        notices.emit_block(dump)?;
-        // No trailing space when the argv is empty (codex/opencode), so the
-        // line is exactly the guest command line an integration test asserts.
-        let guest_command = if inner_argv.is_empty() {
-            inner_cmd.to_string()
-        } else {
-            format!("{inner_cmd} {}", inner_argv.join(" "))
-        };
-        notices.emit(format!("[debug] guest command: {guest_command}"))?;
-    }
     // The resolver variant is used exactly when this launch has a ready,
     // authorized credential. The `render`/`await_render` dance below is
     // unchanged: the two create entry points share the same
@@ -1799,7 +985,7 @@ pub(crate) async fn launch(
     // before guest hooks, commands and the session: a long-running guest must
     // never hold image publication.
     crate::image_acquire::gate_create_returned().context("creating sandbox")?;
-    drop(prepared);
+    drop(image_barrier);
     let sandbox = match result {
         Ok(sandbox) => sandbox,
         // A redacted (default-tier) failure must not chain the registry URL
@@ -1910,93 +1096,21 @@ pub(crate) async fn launch(
     )
     .await?;
 
-    // Wrap the agent invocation in a tiny bash prelude that:
-    //
-    // 1. Strips IPv6 nameservers from /etc/resolv.conf before exec'ing
-    //    the agent. microsandbox's agentd writes both v4 and v6 gateway
-    //    DNS into the guest's /etc/resolv.conf at boot. The v6 entry was
-    //    observed unresponsive in at least one nested-libkrun setup
-    //    (gateway times out on v6 DNS queries), and codex's Rust async
-    //    resolver returns EAI_AGAIN ("Try again") in that case instead
-    //    of falling through to the working v4 resolver the way glibc's
-    //    getaddrinfo does. Result: codex hangs at startup with "failed
-    //    to lookup address information" for chatgpt.com, even though
-    //    `getent hosts chatgpt.com` returns immediately. Stripping the
-    //    v6 nameserver line makes the resolver single-stack, which is
-    //    fine for outbound traffic to public APIs. The regex matches
-    //    lines whose nameserver value contains a colon — IPv4 addresses
-    //    never do, IPv6 addresses always do.
-    //
-    // 2. Gives the guest a /dev/null stdin when it is not a terminal. The
-    //    exec request's default `StdinMode::Null` does **not** do that by
-    //    itself: agentd always hands a non-PTY child a pipe, and without a
-    //    writer it blocks a reader instead of ending it (evidence: codex
-    //    0.133's `exec` subcommand blocked indefinitely; backgrounding codex
-    //    (`&`) fixed it because bash then substitutes /dev/null). So the
-    //    bootstrap supplies the fd. A legacy tool/shell launch does it with
-    //    `[ -t 0 ] || exec < /dev/null` after the seed hooks; a direct
-    //    streaming launch instead requests `stdin_pipe()` and runs setup in a
-    //    `{ … } </dev/null` group, because the *program* owns that input
-    //    (#399, `GuestInput`).
-    // Phase 9 adds a project-runtime hook (`.agent-vm.runtime.sh`):
-    // if the file exists at the project root inside the guest, source
-    // it before exec'ing the agent. Project owners use this for
-    // setup that has to happen *inside* the sandbox (npm install,
-    // docker compose up, env-var exports). Runs once per launch with
-    // PWD set to the project dir; non-zero exit aborts the launch
-    // with the same exit code.
-    // Importing the microsandbox MITM CA into the `chrome` user's NSS
-    // DB (chromium on Linux ignores the system CA bundle and honours only
-    // its per-user NSS DB, so the chrome-devtools MCP would otherwise fail
-    // every HTTPS page with ERR_CERT_AUTHORITY_INVALID) lives in the in-image
-    // `agent-vm-chrome-mcp` wrapper: it runs once when the chrome MCP starts,
-    // off the launch path, and is skipped when chrome is unused. The CA is
-    // per-install (not bakeable into the shared image); see the opt-in Chrome
-    // DevTools layer wrapper. The wrapper owns that work off the launch path.
-    //
-    // Assemble the in-guest `bash -c` line via [`AgentShellLine`], which is
-    // unit-tested directly. The IPv6-nameserver strip is the
-    // `STRIP_IPV6_NAMESERVERS` const (see its doc comment / PLAN.md B3).
-    // One input/output decision for the whole launch, taken before rendering so
-    // the bootstrap and the exec request cannot disagree about who owns stdin.
-    // A direct launch uses the mode dispatch resolved from its launch options and
-    // the host's *stdin and stdout* (issue #400); a legacy launch keeps the
-    // pre-existing stdin-only predicate exactly, including not measuring stdout.
-    // #501 slice 3 R3: the prompt-off setting is read **once**, at the launch
-    // boundary, and its typo warning is printed whatever the launch's I/O mode is —
-    // a catalog tool or `-T` launch must not hide the typo.
-    let (access_prompt_setting, access_prompt_warning) = crate::access_prompt::read_setting();
+    // ADR-0069: access_prompt and notify settings were read once during
+    // `LaunchPlan::prepare` for all 4 modes; emit any typo warnings best-effort
+    // here (preserving post-create and `AGENT_VM_DEBUG_CONFIG=1` stderr order)
+    // and derive `PromptMode` for the notifier.
     if let Some(warning) = access_prompt_warning {
         let _ = notices.emit(warning);
     }
-    // #501 slice 4 (§4.4): both notification settings are read at the same boundary
-    // as the prompt's, and their typo warnings go out the same way — before the I/O
-    // decision and before the session starts, so nothing writes inline later (S7).
-    let notify_settings = crate::notify::read_settings();
-    for warning in notify_settings.warnings.clone() {
+    for warning in &notify_settings.warnings {
         let _ = notices.emit(warning);
     }
-    let direct_terminal = invocation.direct_io();
-    // B8: the prompt trigger is chosen where the launch's I/O mode is known, and
-    // nowhere else. Only a PTY launch whose prompt is eligible (R2) may show a
-    // question, so only that launch lets an attempt wait for the prompt's own
-    // signal; everything else posts on first sight rather than waiting 5 s for a
-    // question that cannot come.
-    let prompt_mode = match direct_terminal {
-        Some(crate::direct_terminal::DirectIo::Pty)
-            if crate::access_prompt::can_prompt(&access_prompt_setting) =>
-        {
-            crate::notify::PromptMode::AfterPromptGrace
-        }
-        _ => crate::notify::PromptMode::Immediate,
-    };
-    // B8: a click hours later must open *this* session's report, so the banner
-    // carries the effective values this launch resolved — the canonical project and
-    // the state root it actually used — rather than re-deriving them then.
+    let prompt_mode = mode.prompt_mode(&access_prompt_setting);
     live.start_notifier(
         crate::notify::Launch {
             session: live.session_id().clone(),
-            project: project.path().to_owned(),
+            project: project_path.clone(),
             // `ProjectSession::for_project` resolved this session's directory as
             // `<state_root>/<project_hash>`, so its parent is the root this launch
             // actually used: re-reading the environment here could name another one.
@@ -2006,34 +1120,16 @@ pub(crate) async fn launch(
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| session.state_dir.clone()),
             project_hash: session.project_hash.clone(),
-            project_name: project
-                .path()
+            project_name: project_path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| project.path().to_string_lossy().into_owned()),
+                .unwrap_or_else(|| project_path.to_string_lossy().into_owned()),
             terminal: notify_settings.terminal,
         },
         prompt_mode,
         &notify_settings,
     );
-    let exec_io = match direct_terminal {
-        Some(crate::direct_terminal::DirectIo::Pty) => ExecIo::Attach,
-        Some(crate::direct_terminal::DirectIo::Stream) => ExecIo::Stream,
-        None if std::io::stdin().is_terminal() => ExecIo::Attach,
-        None => ExecIo::Stream,
-    };
-    let guest_input = guest_input_for(invocation.guard(), exec_io);
-    let shell_line = AgentShellLine {
-        guard: invocation.guard(),
-        project_guest_path: &project_guest_path,
-        image: &image,
-        command: inner_cmd,
-        args: inner_argv,
-        input: guest_input,
-    }
-    .render();
     let cmd = image_contract::LAUNCH_SHELL;
-    let shell_argv: Vec<String> = vec!["-c".into(), shell_line];
 
     // #401: host-signal supervision belongs to the whole direct launch, not to
     // the session, because the guard must outlive the **teardown**: a disposition
@@ -2054,184 +1150,157 @@ pub(crate) async fn launch(
     };
 
     let t_run = Instant::now();
-    let ended: SessionEnd = if direct_terminal == Some(crate::direct_terminal::DirectIo::Pty) {
-        live_launch_result(
-            notices.emit(format!("==> Attaching to {command_display}")),
-            direct_launch,
-            &teardown,
-            &log_dir,
-        )
-        .await?;
-        // A direct PTY launch drives its own session (`direct_pty`) over the
-        // stock SDK's public `exec_stream_with(... tty(true).stdin_pipe())`,
-        // because that session owns the exit status: `attach()` intercepts
-        // `Ctrl-]` inside its own input loop, ignores output and resize
-        // failures, and returns `Ok(-1)` when the stream ends without a guest
-        // exit. Legacy `shell` and catalog launches keep `attach()` with no
-        // options below, so their detach semantics, best-effort output and
-        // `Ok(-1)` convention are untouched — byte for byte.
-        //
-        // Pin the agent's cwd to the real project path via the exec request
-        // (vsock, byte-safe), NOT libkrun's `KRUN_WORKDIR` — which may be the
-        // ASCII `/` placeholder for a non-ASCII project. `attach()` alone
-        // leaves cwd unset, falling back to that placeholder; `attach_with`
-        // lets us set it, matching the streaming path below.
-        //
-        // PID 1 (agentd) must stay root to `setuid` per exec, so this per-exec
-        // `.user(...)` governs the exec'd process's actual uid. It's independent
-        // of the sandbox-builder `.user()` set above (MSB_USER →
-        // InitResolved.default_user → passthroughfs's BindIdentityMap, for
-        // bind-mounted file owner bits) — both calls are load-bearing, for
-        // different reasons; neither is a substitute for the other. The PATH
-        // override is the acquired image's resolved config value (#258).
-        let handle = match sandbox
-            .exec_stream_with(cmd, |e| {
-                e.args(shell_argv)
+    let ended: SessionEnd = match execution {
+        PreparedExecution::DirectPty(argv) => {
+            let shell_argv = argv.into_bash_argv();
+            live_launch_result(
+                notices.emit(format!("==> Attaching to {command_display}")),
+                direct_launch,
+                &teardown,
+                &log_dir,
+            )
+            .await?;
+            // A direct PTY launch drives its own session (`direct_pty`) over the
+            // stock SDK's public `exec_stream_with(... tty(true).stdin_pipe())`,
+            // because that session owns the exit status: `attach()` intercepts
+            // `Ctrl-]` inside its own input loop, ignores output and resize
+            // failures, and returns `Ok(-1)` when the stream ends without a guest
+            // exit. Legacy `shell` and catalog launches keep `attach()` with no
+            // options below, so their detach semantics, best-effort output and
+            // `Ok(-1)` convention are untouched — byte for byte.
+            //
+            // Pin the agent's cwd to the real project path via the exec request
+            // (vsock, byte-safe), NOT libkrun's `KRUN_WORKDIR` — which may be the
+            // ASCII `/` placeholder for a non-ASCII project. `attach()` alone
+            // leaves cwd unset, falling back to that placeholder; `attach_with`
+            // lets us set it, matching the streaming path below.
+            //
+            // PID 1 (agentd) must stay root to `setuid` per exec, so this per-exec
+            // `.user(...)` governs the exec'd process's actual uid. It's independent
+            // of the sandbox-builder `.user()` set above (MSB_USER →
+            // InitResolved.default_user → passthroughfs's BindIdentityMap, for
+            // bind-mounted file owner bits) — both calls are load-bearing, for
+            // different reasons; neither is a substitute for the other. The PATH
+            // override is the acquired image's resolved config value (#258).
+            let handle = match sandbox
+                .exec_stream_with(cmd, |e| {
+                    e.args(shell_argv)
+                        .cwd(project_guest_path.clone())
+                        .user(exec_user.clone())
+                        .env("PATH", exec_path.clone())
+                        .stdin_pipe()
+                        .tty(true)
+                })
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let error = anyhow::Error::new(error);
+                    let primary = exec_failure_primary(
+                        contract_spawn_diagnostic(&image, &error),
+                        error.context(format!("attaching to {command_display}")),
+                    );
+                    return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
+                }
+            };
+            // The session is raced against the sandbox's own lifetime: a runtime
+            // that disappears restores the terminal and fails, never fabricating a
+            // guest status (#400).
+            let prompt = crate::access_prompt::Source::for_pty_launch(
+                live.prompt_feed(),
+                access_prompt_setting,
+            );
+            match crate::direct_pty::run(handle, sandbox.wait(), &mut supervision, prompt).await {
+                Ok(end) => end,
+                Err(error) => {
+                    let primary = exec_failure_primary(
+                        contract_spawn_diagnostic(&image, &error),
+                        error.context(format!("attaching to {command_display}")),
+                    );
+                    return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
+                }
+            }
+        }
+        PreparedExecution::ToolAttach(argv) => {
+            let shell_argv = argv.into_bash_argv();
+            // Legacy: a `shell` or catalog launch with terminal stdin. This is the
+            // one remaining caller of `attach()`, and it passes no options at all.
+            live_launch_result(
+                notices.emit(format!("==> Attaching to {command_display}")),
+                direct_launch,
+                &teardown,
+                &log_dir,
+            )
+            .await?;
+            let attach = sandbox.attach_with(cmd, |a| {
+                a.args(shell_argv)
                     .cwd(project_guest_path.clone())
                     .user(exec_user.clone())
                     .env("PATH", exec_path.clone())
-                    .stdin_pipe()
-                    .tty(true)
-            })
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let error = anyhow::Error::new(error);
-                let primary = exec_failure_primary(
-                    contract_spawn_diagnostic(&image, &error),
-                    error.context(format!("attaching to {command_display}")),
-                );
-                return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
-            }
-        };
-        // The session is raced against the sandbox's own lifetime: a runtime
-        // that disappears restores the terminal and fails, never fabricating a
-        // guest status (#400).
-        let prompt =
-            crate::access_prompt::Source::for_pty_launch(live.prompt_feed(), access_prompt_setting);
-        match crate::direct_pty::run(handle, sandbox.wait(), &mut supervision, prompt).await {
-            Ok(end) => end,
-            Err(error) => {
-                let primary = exec_failure_primary(
-                    contract_spawn_diagnostic(&image, &error),
-                    error.context(format!("attaching to {command_display}")),
-                );
-                return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
+            });
+            match attach.await.map_err(anyhow::Error::new) {
+                // `attach()` reports a bare code and carries no guest identity, so a
+                // legacy shell/catalog launch keeps its code-only status.
+                Ok(code) => SessionEnd::Guest { code, signal: None },
+                Err(error) => {
+                    let primary = exec_failure_primary(
+                        contract_spawn_diagnostic(&image, &error),
+                        error.context(format!("attaching to {command_display}")),
+                    );
+                    return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
+                }
             }
         }
-    } else if exec_io == ExecIo::Attach {
-        // Legacy: a `shell` or catalog launch with terminal stdin. This is the
-        // one remaining caller of `attach()`, and it passes no options at all.
-        live_launch_result(
-            notices.emit(format!("==> Attaching to {command_display}")),
-            direct_launch,
-            &teardown,
-            &log_dir,
-        )
-        .await?;
-        let attach = sandbox.attach_with(cmd, |a| {
-            a.args(shell_argv)
-                .cwd(project_guest_path.clone())
-                .user(exec_user.clone())
-                .env("PATH", exec_path.clone())
-        });
-        match attach.await.map_err(anyhow::Error::new) {
-            // `attach()` reports a bare code and carries no guest identity, so a
-            // legacy shell/catalog launch keeps its code-only status.
-            Ok(code) => SessionEnd::Guest { code, signal: None },
-            Err(error) => {
-                let primary = exec_failure_primary(
-                    contract_spawn_diagnostic(&image, &error),
-                    error.context(format!("attaching to {command_display}")),
-                );
-                return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
-            }
+        PreparedExecution::ToolStream(argv) => {
+            exec_stream_session(
+                &sandbox,
+                notices,
+                &teardown,
+                &mut supervision,
+                StreamSession {
+                    cmd,
+                    shell_argv: argv.into_bash_argv(),
+                    project_guest_path: &project_guest_path,
+                    exec_user: &exec_user,
+                    exec_path: &exec_path,
+                    command_display: &command_display,
+                    running_notice: format!(
+                        "==> Running {command_display} in sandbox (no TTY; streaming output)"
+                    ),
+                    image: &image,
+                    log_dir: &log_dir,
+                    direct_launch: false,
+                    forward_input: false,
+                    output_policy,
+                },
+            )
+            .await?
         }
-    } else {
-        // No host TTY (piped, redirected, smoke-tested under `sg`/`sudo` etc.).
-        // attach() needs a real /dev/tty for raw-mode stdin, so use the
-        // streaming exec API instead: write stdout/stderr to ours as they
-        // arrive. That keeps progress visible on long-running agent
-        // commands (codex exec can take >30s for a single response) and
-        // lets us inspect partial output when the user Ctrl-Cs or the
-        // shell times out.
-        //
-        // A direct command also gets this process's stdin forwarded
-        // byte-for-byte (#399): it requests `stdin_pipe()` and the lifecycle
-        // pumps host stdin to the guest until EOF. Tool and shell launches do
-        // not request a pipe and keep relying on the bootstrap's own
-        // `/dev/null` redirect — their contract is unchanged.
-        // `-T` can stream from a terminal, so the direct wording names the I/O
-        // mode rather than claiming there is no TTY. Legacy text is unchanged.
-        let running_notice = if direct_launch {
-            format!("==> Running {command_display} in sandbox (streaming I/O)")
-        } else {
-            format!("==> Running {command_display} in sandbox (no TTY; streaming output)")
-        };
-        live_launch_result(
-            notices.emit(running_notice),
-            direct_launch,
-            &teardown,
-            &log_dir,
-        )
-        .await?;
-        let forward_input = guest_input == GuestInput::ReservedForProgram;
-        let handle = match sandbox
-            .exec_stream_with(cmd, |e| {
-                let e = e
-                    .args(shell_argv)
-                    .cwd(project_guest_path.clone())
-                    .user(exec_user.clone())
-                    .env("PATH", exec_path.clone());
-                if forward_input { e.stdin_pipe() } else { e }
-            })
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let error = anyhow::Error::new(error);
-                let primary = exec_failure_primary(
-                    contract_spawn_diagnostic(&image, &error),
-                    error.context(format!("running {command_display} in sandbox")),
-                );
-                return Err(finish_failed_exec(&teardown, primary, &log_dir).await);
-            }
-        };
-        let mut stdout = tokio::io::stdout();
-        let mut stderr = tokio::io::stderr();
-        // Race the exec event stream against the sandbox's own runtime exit
-        // (issue #41): if the msb VMM child dies mid-session, the relay socket
-        // closing should already end the event stream (`recv()` -> `None`), but
-        // that relies on the SDK's reader loop observing the socket EOF promptly.
-        // `sandbox.wait()` resolving first means the exec await can never hang on
-        // a VMM that's already gone, no matter how the event stream behaves.
-        let runtime_exit: RuntimeExit = Box::pin(sandbox.wait());
-        // Nothing is read or spawned here: `InputSource` only holds the reader
-        // until the lifecycle owns a handle to pump into (F12).
-        let input = if forward_input {
-            StreamInput::Forward(InputSource::new(std::io::stdin()))
-        } else {
-            StreamInput::NotForwarded
-        };
-        stream_exec_with_cleanup(
-            &teardown,
-            handle,
-            runtime_exit,
-            input,
-            ExecOutput {
-                stdout: &mut stdout,
-                stderr: &mut stderr,
-                policy: output_policy,
-            },
-            ExecContext {
-                image: &image,
-                log_dir: &log_dir,
-                direct: direct_launch,
-            },
-            &mut supervision,
-        )
-        .await?
+        PreparedExecution::DirectStream(argv) => {
+            exec_stream_session(
+                &sandbox,
+                notices,
+                &teardown,
+                &mut supervision,
+                StreamSession {
+                    cmd,
+                    shell_argv: argv.into_bash_argv(),
+                    project_guest_path: &project_guest_path,
+                    exec_user: &exec_user,
+                    exec_path: &exec_path,
+                    command_display: &command_display,
+                    running_notice: format!(
+                        "==> Running {command_display} in sandbox (streaming I/O)"
+                    ),
+                    image: &image,
+                    log_dir: &log_dir,
+                    direct_launch: true,
+                    forward_input: true,
+                    output_policy,
+                },
+            )
+            .await?
+        }
     };
 
     if profile {
@@ -2245,11 +1314,11 @@ pub(crate) async fn launch(
     }
 
     let exit = finish_launch(
-        &mut notices,
+        notices,
         &teardown,
         ended,
         direct_launch,
-        inner_cmd,
+        &inner_cmd,
         &log_dir,
         profile,
     )
@@ -2260,6 +1329,100 @@ pub(crate) async fn launch(
     // any `?`-propagated error path.
 
     Ok(exit)
+}
+
+struct StreamSession<'a> {
+    cmd: &'a str,
+    shell_argv: Vec<String>,
+    project_guest_path: &'a str,
+    exec_user: &'a str,
+    exec_path: &'a str,
+    command_display: &'a str,
+    running_notice: String,
+    image: &'a str,
+    log_dir: &'a str,
+    direct_launch: bool,
+    forward_input: bool,
+    output_policy: OutputErrorPolicy,
+}
+
+async fn exec_stream_session(
+    sandbox: &Sandbox,
+    notices: &mut LaunchNotices<std::io::Stderr>,
+    teardown: &crate::session_control::LaunchTeardown<'_>,
+    supervision: &mut Supervision,
+    session: StreamSession<'_>,
+) -> Result<SessionEnd> {
+    // No host TTY (piped, redirected, smoke-tested under `sg`/`sudo` etc.).
+    // attach() needs a real /dev/tty for raw-mode stdin, so use the
+    // streaming exec API instead: write stdout/stderr to ours as they
+    // arrive. A direct command (`DirectStream`) also gets this process's
+    // stdin forwarded byte-for-byte (#399); tool and shell launches
+    // (`ToolStream`) do not request a pipe and rely on the bootstrap's
+    // `/dev/null` redirect.
+    live_launch_result(
+        notices.emit(session.running_notice),
+        session.direct_launch,
+        teardown,
+        session.log_dir,
+    )
+    .await?;
+    let handle = match sandbox
+        .exec_stream_with(session.cmd, |e| {
+            let e = e
+                .args(session.shell_argv)
+                .cwd(session.project_guest_path.to_owned())
+                .user(session.exec_user.to_owned())
+                .env("PATH", session.exec_path.to_owned());
+            if session.forward_input {
+                e.stdin_pipe()
+            } else {
+                e
+            }
+        })
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            let primary = exec_failure_primary(
+                contract_spawn_diagnostic(session.image, &error),
+                error.context(format!("running {} in sandbox", session.command_display)),
+            );
+            return Err(finish_failed_exec(teardown, primary, session.log_dir).await);
+        }
+    };
+    let mut stdout = tokio::io::stdout();
+    let mut stderr = tokio::io::stderr();
+    // Race the exec event stream against the sandbox's own runtime exit
+    // (issue #41): `sandbox.wait()` resolving first means the exec await
+    // can never hang on a VMM that's already gone.
+    let runtime_exit: RuntimeExit = Box::pin(sandbox.wait());
+    // Nothing is read or spawned here: `InputSource` only holds the reader
+    // until the lifecycle owns a handle to pump into (F12).
+    let input = if session.forward_input {
+        StreamInput::Forward(InputSource::new(std::io::stdin()))
+    } else {
+        StreamInput::NotForwarded
+    };
+    stream_exec_with_cleanup(
+        teardown,
+        handle,
+        runtime_exit,
+        input,
+        ExecOutput {
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            policy: session.output_policy,
+        },
+        ExecContext {
+            image: session.image,
+            log_dir: session.log_dir,
+            direct: session.direct_launch,
+        },
+        supervision,
+    )
+    .await
 }
 
 /// How a launch ends: the notice that names the end, the teardown, and the status.
@@ -2339,7 +1502,7 @@ where
 /// lost stdout is a launcher failure (125) there — the one deliberate,
 /// local, regression-tested exception (#398).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputErrorPolicy {
+pub(crate) enum OutputErrorPolicy {
     LegacyBestEffort,
     DirectChecked,
 }
@@ -3277,7 +2440,7 @@ fn microsandbox_sandboxes_root() -> PathBuf {
 /// exists" because we dropped `.replace()`. PID reuse for our own
 /// `process::id()` is rare but not impossible after enough crashed
 /// launches accumulate.
-async fn reap_stale_project_sandboxes(project_hash: &str) {
+pub(crate) async fn reap_stale_project_sandboxes(project_hash: &str) {
     let root = microsandbox_sandboxes_root();
     let entries = match std::fs::read_dir(&root) {
         Ok(e) => e,
@@ -3323,61 +2486,16 @@ fn pid_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Bash snippet (one logical line) that removes **only** IPv6 `nameserver`
-/// entries from the guest's `/etc/resolv.conf`.
-///
-/// microsandbox's agentd writes both an IPv4 and an IPv6 gateway-DNS
-/// `nameserver` line at boot. The IPv6 entry is unresponsive in at least
-/// one nested-libkrun config (the gateway times out on v6 DNS queries —
-/// PLAN.md item B3 / upstream microsandbox issue #5). glibc's
-/// `getaddrinfo` quietly falls through to the working v4 server, but a
-/// strict async resolver (codex's hickory) returns `EAI_AGAIN`
-/// ("Try again") and hangs at startup with "failed to lookup address
-/// information", even though `getent hosts <host>` resolves instantly.
-///
-/// The sed address `/^nameserver .*:/` deletes a line iff it starts with
-/// `nameserver ` *and* its value contains a colon. Every IPv6 literal
-/// contains a colon; no IPv4 dotted-quad does — so v4 `nameserver` lines,
-/// `# comments` (the `^nameserver` anchor won't match a leading `#`),
-/// `search` and `options` lines are all left intact. `2>/dev/null
-/// || true` keeps a read-only or absent resolv.conf from aborting the
-/// prelude.
-///
-/// This is the cheaper of the two B3 options: a microsandbox-side
-/// `network.dns(disable_ipv6)` knob would mean a submodule change to
-/// agentd's resolv.conf writer; stripping one line in the launcher
-/// prelude is self-contained and has no upstream-merge dependency.
-const STRIP_IPV6_NAMESERVERS: &str =
-    "sed -i '/^nameserver .*:/d' /etc/resolv.conf 2>/dev/null || true";
-
-/// Run the image's seed entry points. A tool layer that bakes state which the
-/// guest's runtime persistence symlinks would shadow (the claude LSP plugin tree
-/// under `~/.claude`, whose symlink into the state dir hides it) drops an
-/// executable under `/opt/agent-vm/seed.d/`; the claude tool layer installs
-/// `10-claude-plugins` there. Tool-agnostic by design: the launcher names no
-/// tool (epic #78), and an image that supplies neither entry point runs nothing.
-///
-/// Both clauses are optional image content, not lineage or migration promises:
-/// the `seed.d/*` loop and the named `/opt/agent-vm/seed-claude-plugins.sh`
-/// script run on **every** launch (the latter executes after the loop, so an
-/// image may supply either or both). Each hook must therefore be idempotent —
-/// it is re-run on every boot — and both are inert when absent.
-const RUN_IMAGE_SEED_HOOKS: &str = concat!(
-    "for _h in /opt/agent-vm/seed.d/*; do [ -x \"$_h\" ] && \"$_h\"; done\n",
-    "[ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh",
-    "; true",
-);
-
 /// The guest command line: the tool's default argv (minus any flag the user
 /// already passed), then the tool arguments — or, for an interactive shell, a
 /// single `-c` with those args joined and escaped.
 ///
 /// Pure and string-only so the seven default tools' guest command lines are
-/// unit-tested without booting, mirroring [`AgentShellLine`] below.
+/// unit-tested without booting, mirroring [`crate::launch_plan::AgentShellLine`].
 /// This is the *only* oracle for "identical to `main`": the guest command
 /// line travels over the exec request after boot and never appears in the
 /// `SandboxConfig` an integration test can observe (see the
-/// `[debug] guest command:` line in `launch`).
+/// `[debug] guest command:` line in `launch_plan`).
 ///
 /// The `argv` values' "why" lives beside them in `default-tools.toml`; the
 /// filter here is the one rule that belongs to the launch path rather than the
@@ -3410,241 +2528,10 @@ pub(crate) fn inner_argv(tool: &Tool, tool_args: Vec<String>) -> Vec<String> {
     inner_args
 }
 
-/// How the guest command is connected to this process (#399's input half;
-/// #400 owns the policy that selects it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExecIo {
-    /// A PTY: terminal input stays terminal input.
-    Attach,
-    /// stdout/stderr streamed, guest stdin fed from this process.
-    Stream,
-}
-
-/// Who owns non-terminal guest stdin during the bootstrap (ADR-0052).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GuestInput {
-    /// Legacy and attach: setup runs first, then `[ -t 0 ] || exec < /dev/null`.
-    /// Byte-identical to every pre-#399 launch.
-    DiscardWhenNotTerminal,
-    /// Direct streaming (#399): all setup, the hook and the guard run in one
-    /// `{ }` group whose stdin is `/dev/null`; bash restores the real stdin for
-    /// the program's `exec` only.
-    ReservedForProgram,
-}
-
-/// The one route table from launch shape to input ownership.
-///
-/// #400 replaces the `ExecIo` selection; this mapping is the part #399 pins,
-/// because it is what makes "a direct streamed command owns its input" true
-/// while shell, tool and direct **attach** launches keep the legacy line.
-fn guest_input_for(guard: ProgramGuard, io: ExecIo) -> GuestInput {
-    match (guard, io) {
-        (ProgramGuard::Direct, ExecIo::Stream) => GuestInput::ReservedForProgram,
-        _ => GuestInput::DiscardWhenNotTerminal,
-    }
-}
-
-/// The in-guest `bash -c` line: the prelude (IPv6-nameserver strip, seed
-/// entry points, stdin redirect, project runtime hook), then the selected
-/// program's presence guard, then `exec` of that program with its args. Pure
-/// and string-only so it can be unit-tested without booting a sandbox — the
-/// launch path renders exactly this, so the tested behavior and the live
-/// behavior cannot drift.
-///
-/// Fields are named because all four are strings: a positional call would be
-/// easy to transpose invisibly (#258).
-struct AgentShellLine<'a> {
-    project_guest_path: &'a str,
-    image: &'a str,
-    command: &'a str,
-    args: &'a [String],
-    guard: ProgramGuard,
-    input: GuestInput,
-}
-
-impl AgentShellLine<'_> {
-    /// Setup, the hook, the guard, then `exec` with the configured argv.
-    fn render(&self) -> String {
-        self.render_with_setup(&format!("{STRIP_IPV6_NAMESERVERS}\n{RUN_IMAGE_SEED_HOOKS}"))
-    }
-
-    /// [`Self::render`] with the setup text substituted. The production setup
-    /// edits `/etc/resolv.conf`, so a host test (and [`direct_tail`]-style
-    /// helpers) pass host-safe text instead (#258).
-    fn render_with_setup(&self, setup: &str) -> String {
-        let hook = self.project_hook();
-        let guard = self.program_guard();
-        let exec = self.exec_line();
-        match self.input {
-            // Byte-identical to every pre-#399 launch: setup, then the
-            // redirect that supplies /dev/null, then the hook, the guard and
-            // the program's own `exec`.
-            GuestInput::DiscardWhenNotTerminal => {
-                format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{hook}\n{guard}{exec}")
-            }
-            // A **group, not a subshell**: a hook's exports, `cd` and `exit`
-            // keep their meaning. Bash saves fd 0 for the group, restores it
-            // before `exec`, and closes its saved copy first — on bash 3.2
-            // too, unlike a reserved descriptor (ADR-0052). So no setup child
-            // inherits a copy of the command's input, and the program's `exec`
-            // is the only command that runs with it on fd 0.
-            GuestInput::ReservedForProgram => {
-                format!("{{\n{setup}\n{hook}\n{guard}\n}} </dev/null{exec}")
-            }
-        }
-    }
-
-    /// The project-runtime hook, unchanged from #258/#398: sourced after the
-    /// image seed hooks so its `PATH` export counts for the guard, and a
-    /// non-zero status aborts the launch with that status.
-    fn project_hook(&self) -> String {
-        let path = guest_script_word(self.project_guest_path);
-        format!(
-            "_hook={path}/.agent-vm.runtime.sh\n\
-             if [ -f \"$_hook\" ]; then\n\
-             \techo \"==> sourcing $_hook\" >&2\n\
-             \tcd {path} && . \"$_hook\" || {{ rc=$?; echo \"==> .agent-vm.runtime.sh failed (exit $rc)\" >&2; exit $rc; }}\n\
-             fi",
-        )
-    }
-
-    /// The final `exec` of the configured command and argv. Split from
-    /// [`Self::render`] so tests can run the guard and this `exec` against a
-    /// real `/bin/bash` without the prelude editing the host's
-    /// `/etc/resolv.conf` (#258).
-    fn exec_line(&self) -> String {
-        let mut out = String::from("; exec -- ");
-        out.push_str(&guest_script_word(self.command));
-        for a in self.args {
-            out.push(' ');
-            out.push_str(&guest_script_word(a));
-        }
-        out
-    }
-
-    /// The external-program presence guard, placed **after** the project
-    /// runtime hook so a hook's `PATH` export counts, and immediately before
-    /// `exec`. `builtin type -P` searches the external `PATH` only — never a
-    /// function, alias or builtin — and the slash branch covers an
-    /// absolute/relative configured pathname (including spaces). A program that
-    /// is missing, not a regular file, or not executable by this guest user
-    /// exits through the normal teardown with the contract message and
-    /// [`image_contract::MISSING_PROGRAM_EXIT`] (#258).
-    ///
-    /// Only the launched tool's own program is guarded. For `agent-vm shell -- <cmd>`
-    /// that program is the interactive shell itself; the user's words are that
-    /// shell's `-c` payload and are deliberately **not** looked up here (#140). A
-    /// payload is an arbitrary shell program — a pipeline, a builtin, a relative
-    /// path, another `bash -c` — so a presence check could only refuse legitimate
-    /// commands; a payload command that is missing answers with bash's own 127.
-    fn program_guard(&self) -> String {
-        match self.guard {
-            ProgramGuard::ImageContract => self.image_contract_guard(),
-            ProgramGuard::Direct => self.direct_guard(),
-        }
-    }
-
-    /// Direct-launch guard: a real `PATH` search after the hook, keeping the
-    /// looked-up pathname bytes intact, then 127 (not found) versus 126 (found
-    /// but not executable).
-    ///
-    /// Clearing the hash is the first line deliberately. `type -P` answers from
-    /// the hash table without consulting `PATH`, and the seed/project hooks run
-    /// before this guard, so a hook that hashed a pathname and then moved,
-    /// removed or `hash -p`-overrode it would otherwise look missing (127) or
-    /// directory-replaced (126) although the effective `PATH` has the program.
-    /// No second clear is needed: `type -P` does not populate the table and only
-    /// builtins run before `exec`, which repeats the same search. `|| builtin :`
-    /// discards `hash -r`'s one failure mode — a hook's `set +h`, where the table
-    /// is ignored anyway — because a hook's `set -e` would otherwise abort with a
-    /// bare status 1 and no direct diagnostic.
-    fn direct_guard(&self) -> String {
-        let command = guest_script_word(self.command);
-        let not_found = guest_script_word(&format!(
-            "agent-vm: executable not found: {}",
-            config::escape_str(self.command)
-        ));
-        let not_executable = guest_script_word(&format!(
-            "agent-vm: not executable: {}",
-            config::escape_str(self.command)
-        ));
-        format!(
-            "builtin hash -r 2>/dev/null || builtin :\n\
-             _avm_command={command}\n\
-             _avm_external=\n\
-             _avm_lookup_status=0\n\
-             case \"$_avm_command\" in\n\
-             \t*/*) _avm_external=$_avm_command ;;\n\
-             \t*)\n\
-             \t\tif _avm_external=$(\n\
-             \t\t\tbuiltin type -P -- \"$_avm_command\"\n\
-             \t\t\t_avm_status=$?\n\
-             \t\t\tbuiltin printf '.'\n\
-             \t\t\texit \"$_avm_status\"\n\
-             \t\t); then _avm_lookup_status=0; else _avm_lookup_status=$?; fi\n\
-             \t\t_avm_external=${{_avm_external%.}}\n\
-             \t\t_avm_external=${{_avm_external%$'\\n'}}\n\
-             \t\t;;\n\
-             esac\n\
-             if [ \"$_avm_lookup_status\" -ne 0 ] || [ -z \"$_avm_external\" ] || [ ! -e \"$_avm_external\" ]; then\n\
-             \tbuiltin printf '%s\\n' {not_found} >&2\n\
-             \texit {missing}\n\
-             fi\n\
-             if [ -d \"$_avm_external\" ] || [ ! -x \"$_avm_external\" ]; then\n\
-             \tbuiltin printf '%s\\n' {not_executable} >&2\n\
-             \texit {unrunnable}\n\
-             fi\n\
-             unset _avm_command _avm_external _avm_lookup_status",
-            missing = crate::launch_target::DIRECT_NOT_FOUND_EXIT,
-            unrunnable = crate::launch_target::DIRECT_NOT_EXECUTABLE_EXIT,
-        )
-    }
-
-    /// The catalog-tool guard; [`Self::program_guard`] documents its placement,
-    /// lookup and diagnostic. Clearing the hash is the first line deliberately,
-    /// as in [`Self::direct_guard`]: `type -P` answers from the hash table
-    /// without consulting `PATH`, and the seed/project hooks run before this
-    /// guard, so a hook that hashed a pathname and then moved, removed or
-    /// `hash -p`-overrode it would otherwise look missing although the effective
-    /// `PATH` has the program (#405). Nothing the guard runs itself repopulates
-    /// the table — the lookup is a command substitution and only builtins follow
-    /// — but a hook's `DEBUG` trap runs between the guard's own commands: one
-    /// that fires after the lookup can `hash -p` the looked-up name and make
-    /// `exec` run a pathname the checks never saw, so the clear is repeated after
-    /// the checks. A trap can fire between that last clear and `exec` too, where
-    /// code the hook can run substitutes a program regardless. `|| builtin :`
-    /// discards `hash -r`'s one failure mode — a hook's `set +h`, where the table
-    /// is ignored anyway — because a hook's `set -e` would otherwise abort with a
-    /// bare status 1 and no catalog diagnostic.
-    fn image_contract_guard(&self) -> String {
-        let command = guest_script_word(self.command);
-        let message = guest_script_word(&image_contract::missing_program_message(
-            self.image,
-            self.command,
-        ));
-        format!(
-            "builtin hash -r 2>/dev/null || builtin :\n\
-             _avm_command={command}\n\
-             _avm_external=\n\
-             case \"$_avm_command\" in\n\
-             \t*/*) _avm_external=$_avm_command ;;\n\
-             \t*) _avm_external=$(builtin type -P -- \"$_avm_command\") || _avm_external= ;;\n\
-             esac\n\
-             if [ -z \"$_avm_external\" ] || [ ! -f \"$_avm_external\" ] || [ ! -x \"$_avm_external\" ]; then\n\
-             \tprintf '%s\\n' {message} >&2\n\
-             \texit {exit}\n\
-             fi\n\
-             builtin hash -r 2>/dev/null || builtin :\n\
-             unset _avm_command _avm_external",
-            exit = image_contract::MISSING_PROGRAM_EXIT,
-        )
-    }
-}
-
 // Keep home selection in the same constructor exercised by the subprocess test:
 // root mode must not discard raw HOME merely because Pi requires UTF-8.
 #[allow(clippy::too_many_arguments)] // the launch's own inputs, each a distinct context field
-fn launch_mount_context(
+pub(crate) fn launch_mount_context(
     mount_store: PathBuf,
     host_home: Option<PathBuf>,
     core_guest_mounts: Vec<PathBuf>,
@@ -3680,7 +2567,9 @@ fn launch_mount_context(
 /// this project's `.sessions` directory and the runtime's own `MSB_HOME`
 /// (ADR-0064). Both are measured *before* they exist, so a state root inside
 /// the project or under a writable `--mount` is refused rather than adopted.
-fn launch_stores(session: &ProjectSession) -> Result<Vec<crate::protected_config_dir::Store>> {
+pub(crate) fn launch_stores(
+    session: &ProjectSession,
+) -> Result<Vec<crate::protected_config_dir::Store>> {
     use crate::protected_config_dir::{Store, StorePurpose};
     Ok(vec![
         Store::new(StorePurpose::ProjectSessions, session.sessions_dir()),
@@ -3762,6 +2651,9 @@ mod tests {
     use super::*;
     use crate::direct_input::test_support::{
         GatedGuestStdin, GatedReader, ReaderStep, Receipt, Receipts, SinkStep,
+    };
+    use crate::launch_plan::{
+        AgentShellLine, ExecutionMode, RUN_IMAGE_SEED_HOOKS, STRIP_IPV6_NAMESERVERS,
     };
     use crate::teardown::EXEC_STOP_TIMEOUT;
     use crate::test_fixtures::write_executable;
@@ -4301,38 +3193,58 @@ mod tests {
     /// (#401).
     #[test]
     fn notice_production_launch_path_uses_no_panicking_print_macros() {
-        // The notice machinery lives in `launch_notice.rs`, so scanning only
-        // `run.rs` would keep checking the callers and silently stop covering
-        // the `emit` implementation itself (#401).
+        // The notice machinery lives in `launch_notice.rs` and pre-boot launch
+        // preparation lives in `launch_plan.rs`, so scanning only `run.rs`
+        // would silently stop covering the `emit` implementation and the entire
+        // pre-boot launch path (#401, #859).
         scan_production_source_for_print_macros("run.rs", include_str!("run.rs"), true);
+        scan_production_source_for_print_macros(
+            "launch_plan.rs",
+            include_str!("launch_plan.rs"),
+            true,
+        );
         scan_production_source_for_print_macros(
             "launch_notice.rs",
             include_str!("launch_notice.rs"),
-            false,
+            true,
         );
     }
 
     /// Scan one production source for panicking print macros, skipping its
-    /// `#[cfg(test)]` blocks. `has_test_blocks` records whether the file is
-    /// expected to carry any, so a file that loses them cannot pass unnoticed.
+    /// column-0 `#[cfg(test)]` blocks. `has_test_blocks` records whether the
+    /// file is expected to carry any, so a file that loses them cannot pass
+    /// unnoticed.
     fn scan_production_source_for_print_macros(file: &str, src: &str, has_test_blocks: bool) {
         fn line_number_at(src: &str, byte_offset: usize) -> usize {
             src[..byte_offset].matches('\n').count() + 1
         }
-        // Each test block's span, in real 1-based line numbers: from its
-        // `#[cfg(test)]` through the column-0 `}` that closes it, inclusive.
+        // Each top-level (column-0) test block's span, in real 1-based line
+        // numbers: from its column-0 `#[cfg(test)]` through the column-0 `}`
+        // that closes it, inclusive. Indented `#[cfg(test)]` items inside
+        // production types/functions are intentionally NOT skipped to `\n}\n`,
+        // so an indented test-only arm cannot blind the scan for the rest of
+        // the enclosing production item.
         let mut skipped: Vec<(usize, usize)> = Vec::new();
         let mut search = 0usize;
         while let Some(offset) = src[search..].find("#[cfg(test)]") {
             let start = search + offset;
+            if start > 0 && src.as_bytes()[start - 1] != b'\n' {
+                search = start + "#[cfg(test)]".len();
+                continue;
+            }
             let close = src[start..]
                 .find("\n}\n")
-                .expect("every test block is closed by a column-0 brace");
+                .or_else(|| {
+                    src[start..]
+                        .ends_with("\n}")
+                        .then(|| src[start..].len() - 2)
+                })
+                .expect("every column-0 test block is closed by a column-0 brace");
             skipped.push((
                 line_number_at(src, start),
                 line_number_at(src, start + close + 1),
             ));
-            search = start + close + "\n}\n".len();
+            search = (start + close + "\n}\n".len()).min(src.len());
         }
         if has_test_blocks {
             assert!(!skipped.is_empty(), "{file} has test blocks");
@@ -4707,34 +3619,6 @@ mod tests {
     /// future change to one and not the other would silently document a
     /// truthy set the binary doesn't implement (or vice versa).
     #[test]
-    fn the_prompt_setting_is_read_and_warned_about_for_every_launch() {
-        // Finding 12: the R3 warning must not be reachable only through the PTY
-        // branch. Source-level, like the launch-order characterizations above: the
-        // read and the notice come before the I/O decision, so `-T`, a catalog tool
-        // and `shell` all warn about a typo.
-        let production = include_str!("run.rs")
-            .split_once("#[cfg(test)]")
-            .expect("run.rs has a test module")
-            .0;
-        let read = production
-            .find("access_prompt::read_setting()")
-            .expect("the setting is read at the launch boundary");
-        let notice = production
-            .find("notices.emit(warning)")
-            .expect("its warning is printed");
-        let mode = production
-            .find("let direct_terminal = invocation.direct_io();")
-            .expect("the I/O decision");
-        let pty = production.find("DirectIo::Pty) {").expect("the PTY branch");
-        assert!(read < mode, "the setting is read before the I/O decision");
-        assert!(
-            notice < mode,
-            "the warning is printed before the I/O decision"
-        );
-        assert!(read < pty && notice < pty, "and before the PTY branch");
-    }
-
-    #[test]
     fn environment_help_block_lists_the_shared_truthy_set() {
         let rendered = format!("({})", crate::env_flag::TRUTHY.join("|"));
         let long_help = LAUNCH_OPTIONS_LONG_HELP;
@@ -4760,81 +3644,17 @@ mod tests {
     }
 
     #[test]
-    fn launch_applies_base_network_then_credential_network_before_boot() {
-        // `launch` has boot-heavy dependencies, so keep this caller-level
-        // characterization at the orchestration boundary. The Plan tests own
-        // behavior; this prevents a future reorder from dropping the
-        // credential overlay or applying it before the base network plan.
-        // Limit the source characterization to production code. Searching the
-        // complete `include_str!` would let these test literals satisfy their
-        // own assertions if a lifecycle call were removed from `launch`.
+    fn boot_follows_live_session_and_tears_down_through_teardown_value() {
+        // Post-boot orchestration invariant (pre-boot ordering is verified
+        // behaviorally at `LaunchPlan::prepare` in `launch_plan.rs`).
         let production = include_str!("run.rs")
             .split_once("#[cfg(test)]")
             .expect("run.rs has a test module")
             .0;
-        let position = |needle| production.find(needle).expect("launch step is present");
-        let plan = position("let mut network_plan = crate::network::Plan::from_args(");
-        let plan_grant = position("grant.authorized_tool_egress(),\n    )?;");
-        let notices = position(".emit_launch_notices()");
-        let base_network = position("builder = network_plan.apply_to(builder);");
-        let credential_network = position("builder = credential_plan.apply_to(builder)?;");
-        let build = position("let config = builder.build().await");
+        let position = |needle| production.find(needle).expect("boot step is present");
         let create = position("Sandbox::create_with_pull_progress(config)");
-        assert!(plan < position("mount::prepare("));
-        assert!(plan < position("plan.prepare_runtime("));
-        assert!(plan < notices);
-        // #735: the launched tool's authorized egress is part of that same call,
-        // so the plan cannot be built before the grant is read.
-        assert!(plan < plan_grant);
-        // Selecting the declaration sources is pure and must stay ahead of the
-        // boundary that inspects sources and publishes forks.
-        let select = position("mount_selection::select(");
-        assert!(select < position("mount::prepare("));
-        assert!(select < position("plan.prepare_runtime("));
-        // ADR-0062: discovery reads host Git metadata and writes nothing, so it
-        // belongs after the pure selection and on the near side of the boundary
-        // whose fork publication is the first possible host mutation.
-        let discover = position("git_metadata::discover(");
-        assert!(select < discover);
-        assert!(discover < position("mount::prepare("));
-        assert!(discover < position("plan.prepare_runtime("));
-        // ADR-0060: the image report follows the egress notices, before the
-        // policy is applied to the builder.
-        let image = position("crate::image_requests::report_before_boot(");
-        assert!(notices < image && image < base_network);
-        assert!(base_network < credential_network);
-        assert!(credential_network < build);
-        assert!(build < create);
-
-        // ADR-0064: the session's socket and log exist before the store read and
-        // before create (AC9), the feed starts the moment the sandbox does, and
-        // nothing between the two removes this session's sandbox without the
-        // teardown hook that finishes the feed.
-        let live_start = position("LiveSession::start(");
-        // ADR-0065: the recorded set is read after the socket exists (so the
-        // session cannot miss a change aimed at it) and before the notices and
-        // the policy, so one computation produces every derived view.
-        let recorded = position("crate::allowances::for_launch(project)");
-        let adopt = position(".adopt_recorded(");
-        let adopt_boot = position("live.adopt_boot_allowances(");
-        assert!(
-            live_start < recorded,
-            "the store is read after the control socket exists (ADR-0064 AC9)"
-        );
-        assert!(
-            recorded < adopt && adopt < notices,
-            "the recorded set joins the authority before the notices describe it"
-        );
-        assert!(
-            adopt < adopt_boot && adopt_boot < notices,
-            "the live controller adopts after the store read and before the notices"
-        );
         let follow = position("live.follow(&sandbox);");
         let log_dir = position("let log_dir = sandbox_log_dir(");
-        assert!(
-            live_start < create,
-            "the socket is bound before create (AC9)"
-        );
         assert!(
             create < follow,
             "following starts with the sandbox, not before"
@@ -5129,7 +3949,7 @@ mod tests {
         args: &'a [String],
         before: &'a str,
         path: &'a str,
-        input: GuestInput,
+        mode: ExecutionMode,
     }
 
     /// Execute precisely the composed production line, never the host-mutating
@@ -5148,29 +3968,29 @@ mod tests {
             args,
             before,
             path,
-            input,
+            mode,
         } = tail;
-        let run = |input| {
+        let run = |mode: ExecutionMode| {
             let line = AgentShellLine {
-                guard: ProgramGuard::Direct,
+                mode,
                 // A path the host cannot have: the hook is never sourced here,
                 // and the caller's `before` stands in for it.
                 project_guest_path: "/nonexistent-agent-vm-test-project",
                 image: "unused",
                 command: program,
                 args,
-                input,
             };
             let script = line.render_with_setup(&format!("true\n{before}"));
             // The shape is the rendered one, never a hand-assembled tail: a
-            // helper that ignored `input` would make these tests advertise
+            // helper that ignored `mode` would make these tests advertise
             // coverage they do not have (#399 review non-blocking 1).
             assert!(
-                script.contains(match input {
-                    GuestInput::ReservedForProgram => "} </dev/null; exec -- ",
-                    GuestInput::DiscardWhenNotTerminal => "[ -t 0 ] || exec < /dev/null",
+                script.contains(if mode.reserves_stdin() {
+                    "} </dev/null; exec -- "
+                } else {
+                    "[ -t 0 ] || exec < /dev/null"
                 }),
-                "{input:?} shape not rendered: {script}"
+                "{mode:?} shape not rendered: {script}"
             );
             std::process::Command::new(bash)
                 .clean_descriptors()
@@ -5179,10 +3999,11 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let primary = run(input);
-        let crossed = run(match input {
-            GuestInput::ReservedForProgram => GuestInput::DiscardWhenNotTerminal,
-            GuestInput::DiscardWhenNotTerminal => GuestInput::ReservedForProgram,
+        let primary = run(mode);
+        let crossed = run(match mode {
+            ExecutionMode::DirectStream => ExecutionMode::DirectPty,
+            ExecutionMode::DirectPty => ExecutionMode::DirectStream,
+            ExecutionMode::ToolAttach | ExecutionMode::ToolStream => mode,
         });
         assert_eq!(
             crossed.status.code(),
@@ -5291,7 +4112,7 @@ mod tests {
                 args: &vector,
                 before: "",
                 path: "/usr/bin:/bin",
-                input: GuestInput::ReservedForProgram,
+                mode: ExecutionMode::DirectStream,
             });
             assert_eq!(output.status.code(), Some(23), "{bash}: {output:?}");
             assert_eq!(output.stdout, expected);
@@ -5302,7 +4123,7 @@ mod tests {
                 args: &direct_args(&["%s\\n", "$HOME"]),
                 before: "",
                 path: "/usr/bin:/bin",
-                input: GuestInput::ReservedForProgram,
+                mode: ExecutionMode::DirectStream,
             });
             assert!(output.status.success());
             assert_eq!(output.stdout, b"$HOME\n");
@@ -5327,7 +4148,7 @@ mod tests {
                             args: &[],
                             before: "set -e",
                             path: bin.to_str().unwrap(),
-                            input: GuestInput::ReservedForProgram,
+                            mode: ExecutionMode::DirectStream,
                         });
                         assert_eq!(
                             output.status.code(),
@@ -5361,7 +4182,7 @@ mod tests {
                         args: &[],
                         before: "set -e",
                         path: bin.to_str().unwrap(),
-                        input: GuestInput::ReservedForProgram,
+                        mode: ExecutionMode::DirectStream,
                     });
                     assert_eq!(
                         output.status.code(),
@@ -5405,7 +4226,7 @@ mod tests {
                 args: &[],
                 before: &before,
                 path: "/usr/bin:/bin",
-                input: GuestInput::ReservedForProgram,
+                mode: ExecutionMode::DirectStream,
             });
             assert!(output.status.success(), "{bash}: {output:?}");
             assert_eq!(output.stdout, b"external");
@@ -5422,7 +4243,7 @@ mod tests {
                 args: &[],
                 before: "absent() { exit 99; }; alias absent='exit 98'",
                 path: bin,
-                input: GuestInput::ReservedForProgram,
+                mode: ExecutionMode::DirectStream,
             });
             assert_eq!(output.status.code(), Some(127), "{bash}: {output:?}");
             assert!(output.stdout.is_empty());
@@ -5472,7 +4293,7 @@ mod tests {
                         args: &[],
                         before: &before,
                         path: "/usr/bin:/bin",
-                        input: GuestInput::ReservedForProgram,
+                        mode: ExecutionMode::DirectStream,
                     });
                     match later {
                         Some(body) => {
@@ -5506,7 +4327,7 @@ mod tests {
                 args: &[],
                 before: "set -e\nset +h",
                 path: bin,
-                input: GuestInput::ReservedForProgram,
+                mode: ExecutionMode::DirectStream,
             });
             assert!(output.status.success(), "{bash}: {output:?}");
             assert_eq!(output.stdout, b"external");
@@ -5518,7 +4339,7 @@ mod tests {
                     args: &[],
                     before: "set -e\nset +h",
                     path: bin,
-                    input: GuestInput::ReservedForProgram,
+                    mode: ExecutionMode::DirectStream,
                 });
                 assert_eq!(
                     output.status.code(),
@@ -5536,12 +4357,11 @@ mod tests {
     #[test]
     fn direct_guard_clears_the_hash_once_before_the_lookup() {
         let guard = AgentShellLine {
-            guard: ProgramGuard::Direct,
+            mode: ExecutionMode::DirectPty,
             project_guest_path: "/work",
             image: "unused",
             command: "probe --help",
             args: &[],
-            input: GuestInput::DiscardWhenNotTerminal,
         }
         .program_guard();
         assert_eq!(guard.matches("hash -r").count(), 1, "{guard}");
@@ -5571,15 +4391,15 @@ mod tests {
     /// syntax error as an expected failure.
     #[test]
     fn direct_guard_follows_hook_and_hook_failure_prevents_exec() {
-        let line = AgentShellLine {
-            guard: ProgramGuard::Direct,
+        let rendered = AgentShellLine {
+            mode: ExecutionMode::DirectPty,
             project_guest_path: "/work",
             image: "unused",
             command: "printf",
             args: &[],
-            input: GuestInput::DiscardWhenNotTerminal,
         }
         .render();
+        let line = rendered.as_str();
         assert!(
             line.find(STRIP_IPV6_NAMESERVERS).unwrap() < line.find(RUN_IMAGE_SEED_HOOKS).unwrap()
         );
@@ -5598,19 +4418,16 @@ mod tests {
         );
         let program = program.to_str().unwrap();
         for bash in host_bashes() {
-            for input in [
-                GuestInput::ReservedForProgram,
-                GuestInput::DiscardWhenNotTerminal,
-            ] {
-                let whole = bootstrap_line(&bootstrap, ProgramGuard::Direct, input, program, &[]);
+            for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
+                let whole = bootstrap_line(&bootstrap, mode, program, &[]);
                 let sliced = &whole[whole.find("_hook=").expect("the hook in the line")..];
                 // Only the reserved shape has a group to lose; the legacy tail
                 // is a plain sequence. This is the exact slice the pre-G3 test
                 // ran, and its stray `}` never executed.
-                if input == GuestInput::ReservedForProgram {
+                if mode.reserves_stdin() {
                     assert!(
                         bash_syntax_error(bash, sliced).is_some(),
-                        "{bash} {input:?}: the brace-less slice from the pre-G3 test parses, \
+                        "{bash} {mode:?}: the brace-less slice from the pre-G3 test parses, \
                          so the syntax check below proves nothing"
                     );
                 } else {
@@ -5619,47 +4436,42 @@ mod tests {
 
                 for body in ["return 9", "exit 9"] {
                     bootstrap.project_hook(body);
-                    let script =
-                        bootstrap_line(&bootstrap, ProgramGuard::Direct, input, program, &[]);
+                    let script = bootstrap_line(&bootstrap, mode, program, &[]);
                     assert_bash_syntax(bash, &script);
                     let output = run_bootstrap_line(bash, &script, b"", &bootstrap.search_path());
                     assert_eq!(
                         output.status.code(),
                         Some(9),
-                        "{bash} {input:?} {body}: {output:?}"
+                        "{bash} {mode:?} {body}: {output:?}"
                     );
                     assert!(
                         !sentinel.exists(),
-                        "{bash} {input:?} {body}: the program ran despite the hook failure"
+                        "{bash} {mode:?} {body}: the program ran despite the hook failure"
                     );
                     assert!(
                         output.stdout.is_empty(),
-                        "{bash} {input:?} {body}: {output:?}"
+                        "{bash} {mode:?} {body}: {output:?}"
                     );
                     if body == "return 9" {
                         assert!(
                             String::from_utf8_lossy(&output.stderr).contains("failed (exit 9)"),
-                            "{bash} {input:?} {body}: {output:?}"
+                            "{bash} {mode:?} {body}: {output:?}"
                         );
                     }
                 }
 
                 bootstrap.project_hook("export HOOK_V=hook-value");
-                let script = bootstrap_line(&bootstrap, ProgramGuard::Direct, input, program, &[]);
+                let script = bootstrap_line(&bootstrap, mode, program, &[]);
                 assert_bash_syntax(bash, &script);
                 let output = run_bootstrap_line(bash, &script, b"", &bootstrap.search_path());
-                assert_eq!(
-                    output.status.code(),
-                    Some(0),
-                    "{bash} {input:?}: {output:?}"
-                );
+                assert_eq!(output.status.code(), Some(0), "{bash} {mode:?}: {output:?}");
                 assert_eq!(
                     output.stdout, b"hook-v=hook-value\n",
-                    "{bash} {input:?}: the program did not run with the hook's export: {output:?}"
+                    "{bash} {mode:?}: the program did not run with the hook's export: {output:?}"
                 );
                 assert!(
                     sentinel.exists(),
-                    "{bash} {input:?}: the program never ran under a successful hook"
+                    "{bash} {mode:?}: the program never ran under a successful hook"
                 );
                 std::fs::remove_file(&sentinel).unwrap();
             }
@@ -5667,14 +4479,15 @@ mod tests {
     }
     fn shell_line(project: &str, image: &str, command: &str, args: &[String]) -> String {
         AgentShellLine {
-            guard: ProgramGuard::ImageContract,
+            mode: ExecutionMode::ToolStream,
             project_guest_path: project,
             image,
             command,
             args,
-            input: GuestInput::DiscardWhenNotTerminal,
         }
         .render()
+        .as_str()
+        .to_owned()
     }
 
     #[test]
@@ -5783,12 +4596,11 @@ mod tests {
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
         let line = AgentShellLine {
-            guard: ProgramGuard::ImageContract,
+            mode: ExecutionMode::ToolStream,
             project_guest_path: "/work/proj",
             image: "e2e-258/img with spaces",
             command,
             args,
-            input: GuestInput::DiscardWhenNotTerminal,
         };
         // Mirror `render` exactly: the guard and the `exec` line are concatenated
         // with no separator (`exec_line` opens with `; `), so a newline here would
@@ -9137,23 +7949,53 @@ options ndots:2 timeout:1";
     }
 
     /// The route table, pinned: only a direct **streamed** launch reserves the
-    /// command's input (#400 will replace the `ExecIo` selection).
+    /// command's input (`ExecutionMode::DirectStream`).
     #[test]
     fn r1_exec_route_selection_table() {
+        use crate::direct_terminal::DirectIo;
+        use crate::launch_target::{CatalogGrant, DirectCommand};
+        let direct = |terminal| LaunchTarget::Direct {
+            command: DirectCommand::from_os_args(vec!["cat".into()]).unwrap(),
+            terminal,
+            grant: CatalogGrant::none_for_tests(),
+        };
+        let mut catalog = crate::config::starter_launch_catalog().unwrap();
+        let tool = LaunchTarget::Tool {
+            entry: Box::new(catalog.take_entry("shell").unwrap()),
+            tool_args: Vec::new(),
+        };
+
         assert_eq!(
-            guest_input_for(ProgramGuard::Direct, ExecIo::Stream),
-            GuestInput::ReservedForProgram
+            ExecutionMode::for_target(&direct(DirectIo::Stream), true),
+            ExecutionMode::DirectStream
         );
-        for (guard, io) in [
-            (ProgramGuard::ImageContract, ExecIo::Stream),
-            (ProgramGuard::ImageContract, ExecIo::Attach),
-            (ProgramGuard::Direct, ExecIo::Attach),
+        assert_eq!(
+            ExecutionMode::for_target(&direct(DirectIo::Stream), false),
+            ExecutionMode::DirectStream
+        );
+        assert!(ExecutionMode::DirectStream.reserves_stdin());
+        assert_eq!(
+            ExecutionMode::for_target(&direct(DirectIo::Pty), true),
+            ExecutionMode::DirectPty
+        );
+        assert_eq!(
+            ExecutionMode::for_target(&direct(DirectIo::Pty), false),
+            ExecutionMode::DirectPty
+        );
+        assert_eq!(
+            ExecutionMode::for_target(&tool, true),
+            ExecutionMode::ToolAttach
+        );
+        assert_eq!(
+            ExecutionMode::for_target(&tool, false),
+            ExecutionMode::ToolStream
+        );
+        for mode in [
+            ExecutionMode::DirectPty,
+            ExecutionMode::ToolAttach,
+            ExecutionMode::ToolStream,
         ] {
-            assert_eq!(
-                guest_input_for(guard, io),
-                GuestInput::DiscardWhenNotTerminal,
-                "{guard:?}/{io:?}"
-            );
+            assert!(!mode.reserves_stdin(), "{mode:?}");
         }
     }
     // ── The bootstrap's input ownership, against real bash (#399 §6.3) ─────
@@ -9648,18 +8490,16 @@ options ndots:2 timeout:1";
 
     fn bootstrap_line(
         bootstrap: &Bootstrap,
-        guard: ProgramGuard,
-        input: GuestInput,
+        mode: ExecutionMode,
         command: &str,
         args: &[String],
     ) -> String {
         AgentShellLine {
-            guard,
+            mode,
             project_guest_path: bootstrap.text(),
             image: "stub-image",
             command,
             args,
-            input,
         }
         .render_with_setup(&bootstrap.setup())
     }
@@ -9856,39 +8696,31 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
 
     #[test]
     fn b1_legacy_and_direct_attach_bootstrap_is_byte_identical() {
-        for (guard, input, expected) in [
-            (
-                ProgramGuard::ImageContract,
-                GuestInput::DiscardWhenNotTerminal,
-                LEGACY_IMAGE_CONTRACT,
-            ),
-            (
-                ProgramGuard::Direct,
-                GuestInput::DiscardWhenNotTerminal,
-                LEGACY_DIRECT_ATTACH,
-            ),
+        for (mode, expected) in [
+            (ExecutionMode::ToolStream, LEGACY_IMAGE_CONTRACT),
+            (ExecutionMode::DirectPty, LEGACY_DIRECT_ATTACH),
         ] {
-            let line = AgentShellLine {
-                guard,
+            let rendered = AgentShellLine {
+                mode,
                 project_guest_path: "/work/proj",
                 image: "stub-image",
                 command: "cat",
                 args: &[],
-                input,
             }
             .render();
+            let line = rendered.as_str();
             if let Some(at) = line
                 .bytes()
                 .zip(expected.bytes())
                 .position(|(actual, frozen)| actual != frozen)
             {
                 panic!(
-                    "{guard:?}: the legacy line changed at byte {at}:\n  now: {:?}\n  base: {:?}",
+                    "{mode:?}: the legacy line changed at byte {at}:\n  now: {:?}\n  base: {:?}",
                     &line[at.saturating_sub(40)..(at + 40).min(line.len())],
                     &expected[at.saturating_sub(40)..(at + 40).min(expected.len())],
                 );
             }
-            assert_eq!(line.len(), expected.len(), "{guard:?}: {line}");
+            assert_eq!(line.len(), expected.len(), "{mode:?}: {line}");
             assert_eq!(line.matches("[ -t 0 ] || exec < /dev/null").count(), 1);
         }
     }
@@ -9898,15 +8730,15 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
     #[test]
     fn b2_reserved_input_bootstrap_groups_all_setup_before_the_exec() {
         let bootstrap = Bootstrap::new();
-        let line = AgentShellLine {
-            guard: ProgramGuard::Direct,
+        let rendered = AgentShellLine {
+            mode: ExecutionMode::DirectStream,
             project_guest_path: bootstrap.text(),
             image: "stub-image",
             command: "cat",
             args: &[],
-            input: GuestInput::ReservedForProgram,
         }
         .render();
+        let line = rendered.as_str();
         let lines: Vec<&str> = line.lines().collect();
         assert_eq!(lines.first(), Some(&"{"), "{line}");
         assert_eq!(lines.last(), Some(&"} </dev/null; exec -- 'cat'"), "{line}");
@@ -9957,8 +8789,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 program.to_str().unwrap(),
                 &[],
             );
@@ -10010,8 +8841,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             for bash in host_bashes() {
                 let line = bootstrap_line(
                     &bootstrap,
-                    ProgramGuard::Direct,
-                    GuestInput::ReservedForProgram,
+                    ExecutionMode::DirectStream,
                     program.to_str().unwrap(),
                     &[],
                 );
@@ -10028,8 +8858,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 program.to_str().unwrap(),
                 &[],
             );
@@ -10117,8 +8946,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 program.to_str().unwrap(),
                 &[],
             );
@@ -10179,8 +9007,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             for bash in host_bashes() {
                 let line = bootstrap_line(
                     &bootstrap,
-                    ProgramGuard::Direct,
-                    GuestInput::ReservedForProgram,
+                    ExecutionMode::DirectStream,
                     program.to_str().unwrap(),
                     &[],
                 );
@@ -10220,24 +9047,15 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         let bootstrap = Bootstrap::new();
         let final_probe = bootstrap.probe("final", false, 0);
         for bash in host_bashes() {
-            for input in [
-                GuestInput::ReservedForProgram,
-                GuestInput::DiscardWhenNotTerminal,
-            ] {
-                let line = bootstrap_line(
-                    &bootstrap,
-                    ProgramGuard::Direct,
-                    input,
-                    final_probe.to_str().unwrap(),
-                    &[],
-                );
+            for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
+                let line = bootstrap_line(&bootstrap, mode, final_probe.to_str().unwrap(), &[]);
                 let output = run_bootstrap_line(bash, &line, b"", &bootstrap.search_path());
-                assert!(output.status.success(), "{bash} {input:?}: {output:?}");
+                assert!(output.status.success(), "{bash} {mode:?}: {output:?}");
                 let report = bootstrap.probe_report("final");
                 let open = bootstrap.probe_open("final");
                 assert!(
                     open.is_empty() && bootstrap.probe_consumed("final").is_empty(),
-                    "{bash} {input:?}: the program inherited exactly no descriptor, \
+                    "{bash} {mode:?}: the program inherited exactly no descriptor, \
                      got {open:?} from {report}"
                 );
                 std::fs::remove_file(bootstrap.report()).unwrap();
@@ -10250,8 +9068,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             ));
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 final_probe.to_str().unwrap(),
                 &[],
             );
@@ -10287,8 +9104,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 program.to_str().unwrap(),
                 &[],
             );
@@ -10395,8 +9211,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 program.to_str().unwrap(),
                 &[],
             );
@@ -10425,8 +9240,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         for bash in host_bashes() {
             let line = bootstrap_line(
                 &bootstrap,
-                ProgramGuard::Direct,
-                GuestInput::ReservedForProgram,
+                ExecutionMode::DirectStream,
                 "wc",
                 &direct_args(&["-c"]),
             );
@@ -10448,24 +9262,14 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         let bootstrap = Bootstrap::new();
         let program = bootstrap.write_executable("legacy-probe", "#!/bin/sh\ncat\nprintf end\n");
         for bash in host_bashes() {
-            for guard in [ProgramGuard::ImageContract, ProgramGuard::Direct] {
-                let line = bootstrap_line(
-                    &bootstrap,
-                    guard,
-                    GuestInput::DiscardWhenNotTerminal,
-                    program.to_str().unwrap(),
-                    &[],
-                );
+            for mode in [ExecutionMode::ToolStream, ExecutionMode::DirectPty] {
+                let line = bootstrap_line(&bootstrap, mode, program.to_str().unwrap(), &[]);
                 let output = run_bootstrap_line(bash, &line, b"hello", &bootstrap.search_path());
-                assert_eq!(
-                    output.status.code(),
-                    Some(0),
-                    "{bash} {guard:?}: {output:?}"
-                );
+                assert_eq!(output.status.code(), Some(0), "{bash} {mode:?}: {output:?}");
                 assert_eq!(
                     String::from_utf8_lossy(&output.stdout),
                     "end",
-                    "{bash} {guard:?}: the legacy launch must not forward stdin"
+                    "{bash} {mode:?}: the legacy launch must not forward stdin"
                 );
             }
         }
@@ -10506,120 +9310,6 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             args.image = ImageArgs::for_test(Some("img:1".into()), origin);
             assert_eq!(args.launch_build(), expected);
         }
-    }
-
-    #[test]
-    fn launch_applies_launch_build_pipeline_order_before_boot() {
-        // Only the **body of `launch`**, with whole-line comments removed. Searching
-        // the whole file would let a comment (or a same-named helper elsewhere)
-        // satisfy a needle at the wrong place: move a step and leave its name in a
-        // note at the old site, and a file-wide search stays green. Whole-line
-        // stripping is enough — no search needle lives in a trailing comment — and
-        // it cannot corrupt a string literal the way stripping `//` mid-line would.
-        let source = include_str!("run.rs")
-            .split_once("#[cfg(test)]")
-            .expect("run.rs has a test module")
-            .0;
-        let from_launch = source
-            .split_once("pub(crate) async fn launch(")
-            .expect("run.rs defines launch")
-            .1;
-        let body_end = from_launch
-            .find("\n}\n")
-            .expect("launch's body is closed at column 0");
-        let production: String = from_launch[..body_end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let position = |needle| {
-            production
-                .find(needle)
-                .unwrap_or_else(|| panic!("launch step {needle} is present"))
-        };
-        // ADR-0087: selection, the pin decision and (for a launch build) its
-        // recipe are decided in `main` by `boot_plan::for_launch`, so `launch`
-        // starts from the carried plan and never selects again.
-        assert!(
-            !production.contains("args.image.requested()?")
-                && !production.contains("LaunchBuild::resolve"),
-            "launch must not select or resolve a launch build"
-        );
-        let carried = position("let boot = plan.boot()");
-        let mount_prep = position("mount::prepare(");
-        let msb_home = position("plan.prepare_runtime(");
-        let db_ahead = position("ensure_db_not_ahead(");
-        let socket_fit = position("ensure_socket_paths_fit(");
-        let build = position("Some(build.build(plan.runtime(), &label).await?)");
-        let migrate = position("migrate_legacy_pi_home()");
-        let banner = position("notices.emit(launch_banner(");
-        let dirs = position("session.ensure_dirs(");
-        let cred_resolve = position("credential_preflight.resolve(");
-        let cred_refresh = position("crate::secrets::refresh(");
-        let prepare_unpinned = position("prepare_unpinned(");
-        let pull_policy = position(".pull_policy(prepared.pull_policy())");
-
-        assert!(
-            carried < mount_prep,
-            "the carried plan is used before mount preparation"
-        );
-        assert!(
-            position("git_metadata::discover(") < mount_prep,
-            "Git metadata discovery must precede mount::prepare"
-        );
-        assert!(
-            mount_prep < socket_fit,
-            "mount prep must precede socket fit"
-        );
-        assert!(
-            msb_home < build && db_ahead < build,
-            "msb preflight precedes build"
-        );
-        assert!(socket_fit < build, "socket fit must precede build");
-        assert!(build < migrate, "build must precede migrate_legacy_pi_home");
-        assert!(migrate < banner, "migrate must precede banner");
-        assert!(banner < dirs, "banner must precede ensure_dirs");
-        assert!(dirs < cred_resolve, "dirs must precede cred resolve");
-        assert!(
-            cred_resolve < cred_refresh,
-            "cred resolve must precede refresh"
-        );
-        assert!(
-            cred_refresh < prepare_unpinned,
-            "refresh must precede prepare_unpinned"
-        );
-        assert!(
-            prepare_unpinned < pull_policy,
-            "prepare_unpinned must precede pull_policy"
-        );
-
-        // Verify PullPolicy::IfMissing no longer appears in the create chain
-        let create_chain = &production[pull_policy - 200..pull_policy + 100];
-        assert!(
-            !create_chain.contains("PullPolicy::IfMissing"),
-            "PullPolicy::IfMissing must not be hardcoded in builder"
-        );
-
-        // R16's other half: the `.insecure()` decision comes from the selection,
-        // and the builder consumes it — never an unconditional `r.insecure()`
-        // and never a bare plain-HTTP reading inside `launch`.
-        assert!(
-            production
-                .contains("let is_local_registry = prepared.registry_is_insecure(&sdk_image);"),
-            "the create must take its insecure decision from PreparedSelection"
-        );
-        assert!(
-            production.contains(".registry(|r| if is_local_registry { r.insecure() } else { r })"),
-            "the insecure decision must be consumed by the registry hook"
-        );
-        assert!(
-            !production.contains(".registry(|r| r.insecure())"),
-            "insecure registry access must never be unconditional"
-        );
-        assert!(
-            !production.contains("crate::pull::is_plain_http_registry("),
-            "launch must not read the plain-HTTP predicate directly"
-        );
     }
 
     #[test]

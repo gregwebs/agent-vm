@@ -6,7 +6,7 @@
 //! input is therefore not necessarily non-terminal, though it is always
 //! line-disciplined input the launcher has not put into raw mode. The command has
 //! exclusive ownership of it: the guest bootstrap puts all setup behind
-//! `/dev/null` so the program is the only reader (see `run::GuestInput`). This
+//! `/dev/null` so the program is the only reader (see `launch_plan::ExecutionMode::DirectStream`). This
 //! module is the host half of that promise, and it is not used for a PTY, where
 //! the SDK's terminal bridge owns input.
 //!

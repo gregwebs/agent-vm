@@ -412,11 +412,10 @@ impl Plan {
         (adopted, notice)
     }
 
-    pub(crate) fn emit_launch_notices(&self) -> std::io::Result<()> {
-        self.emit_launch_notices_to(&mut std::io::stderr().lock())
-    }
-
-    fn emit_launch_notices_to(&self, output: &mut impl std::io::Write) -> std::io::Result<()> {
+    pub(crate) fn emit_launch_notices_to(
+        &self,
+        output: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
         for port in &self.publish_ports {
             writeln!(
                 output,

@@ -1149,23 +1149,23 @@ fn ledger() -> Vec<Row> {
         // text only and never compiles a replacement.
         Row {
             name: r#"preparse-project"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             new: r#"
-    let early = ProjectSession::for_project(&project)?;
-    std::fs::create_dir_all(&early.state_dir)?;
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let early = ProjectSession::for_project(inputs.project)?;
+        std::fs::create_dir_all(&early.state_dir)?;
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
@@ -1175,23 +1175,23 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"preparse-mounts"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             new: r#"
-    let early = ProjectSession::for_project(&project)?;
-    std::fs::create_dir_all(early.state_dir.with_extension("mounts"))?;
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let early = ProjectSession::for_project(inputs.project)?;
+        std::fs::create_dir_all(early.state_dir.with_extension("mounts"))?;
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
@@ -1201,23 +1201,23 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"preparse-secrets"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             new: r#"
-    let early = ProjectSession::for_project(&project)?;
-    std::fs::create_dir_all(early.state_dir.with_extension("secrets"))?;
-    let mut network_plan = crate::network::Plan::from_args(
-        args.network,
-        user_network,
-        Some(set_scopes),
-        grant.authorized_tool_egress(),
-    )?;"#,
+        let early = ProjectSession::for_project(inputs.project)?;
+        std::fs::create_dir_all(early.state_dir.with_extension("secrets"))?;
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
@@ -1239,10 +1239,10 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"valid-no-credential"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#".context("snapshotting host credentials")?;"#,
             new: r#".context("snapshotting host credentials")?;
-    if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,
+        if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,
             run: Run::AgentTest(
                 r#"config_launch_driven"#,
                 r#"rejected_allowance_is_refused_before_launch_state_is_created"#,

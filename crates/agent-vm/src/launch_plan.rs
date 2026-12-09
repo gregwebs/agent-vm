@@ -1,0 +1,2175 @@
+//! Pre-boot launch planning, I/O execution mode, and RAII resource ownership.
+//!
+//! [`LaunchPlan::prepare`] assembles the complete pre-boot specification
+//! (`SandboxConfig`, [`PreparedExecution`], and [`PreparedResources`]) before
+//! `Sandbox::create_*` is called. [`ExecutionMode`] unifies the launch's
+//! program guard, direct-terminal policy, and guest stdin ownership into four
+//! closed variants, and [`PreparedExecution`] couples each mode to the exact
+//! bootstrap rendered for it by [`AgentShellLine::render`] so a bootstrap
+//! rendered for one mode cannot be executed under another.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use microsandbox::sandbox::Sandbox;
+
+use crate::boot_image::{BootImage, ImageLabel};
+use crate::config;
+use crate::credential_provider;
+use crate::credential_resolver::{
+    CredentialPreflight, CredentialSessions, LaunchCredentials, MissingCredentialPolicy,
+};
+use crate::direct_terminal::DirectIo;
+use crate::image_contract;
+use crate::launch_notice::LaunchNotices;
+use crate::launch_target::{LaunchTarget, ProgramGuard};
+use crate::mount::{self, MountRequests};
+use crate::one_line;
+use crate::project::ProjectDir;
+use crate::protected_host_files::CoreHostSource;
+use crate::run::{
+    Args, GUEST_ALWAYS_ENV, OutputErrorPolicy, boot_notice, creds_notice, git_identity_notice,
+    guest_path_is_cmdline_safe, image_config_env, launch_banner, launch_mount_context,
+    launch_stores, mkdir_chain, pi_home_host_root, reap_stale_project_sandboxes, repo_scope_notice,
+    resolve_project_guest_path,
+};
+use crate::session::ProjectSession;
+use crate::session_control::LiveSession;
+use crate::shell::guest_script_word;
+use crate::user;
+
+/// Bash snippet (one logical line) that removes **only** IPv6 `nameserver`
+/// entries from the guest's `/etc/resolv.conf`.
+///
+/// microsandbox's agentd writes both an IPv4 and an IPv6 gateway-DNS
+/// `nameserver` line at boot. The IPv6 entry is unresponsive in at least
+/// one nested-libkrun config (the gateway times out on v6 DNS queries —
+/// PLAN.md item B3 / upstream microsandbox issue #5). glibc's
+/// `getaddrinfo` quietly falls through to the working v4 server, but a
+/// strict async resolver (codex's hickory) returns `EAI_AGAIN`
+/// ("Try again") and hangs at startup with "failed to lookup address
+/// information", even though `getent hosts <host>` resolves instantly.
+///
+/// The sed address `/^nameserver .*:/` deletes a line iff it starts with
+/// `nameserver ` *and* its value contains a colon. Every IPv6 literal
+/// contains a colon; no IPv4 dotted-quad does — so v4 `nameserver` lines,
+/// `# comments` (the `^nameserver` anchor won't match a leading `#`),
+/// `search` and `options` lines are all left intact. `2>/dev/null
+/// || true` keeps a read-only or absent resolv.conf from aborting the
+/// prelude.
+///
+/// This is the cheaper of the two B3 options: a microsandbox-side
+/// `network.dns(disable_ipv6)` knob would mean a submodule change to
+/// agentd's resolv.conf writer; stripping one line in the launcher
+/// prelude is self-contained and has no upstream-merge dependency.
+pub(crate) const STRIP_IPV6_NAMESERVERS: &str =
+    "sed -i '/^nameserver .*:/d' /etc/resolv.conf 2>/dev/null || true";
+
+/// Run the image's seed entry points. A tool layer that bakes state which the
+/// guest's runtime persistence symlinks would shadow (the claude LSP plugin tree
+/// under `~/.claude`, whose symlink into the state dir hides it) drops an
+/// executable under `/opt/agent-vm/seed.d/`; the claude tool layer installs
+/// `10-claude-plugins` there. Tool-agnostic by design: the launcher names no
+/// tool (epic #78), and an image that supplies neither entry point runs nothing.
+///
+/// Both clauses are optional image content, not lineage or migration promises:
+/// the `seed.d/*` loop and the named `/opt/agent-vm/seed-claude-plugins.sh`
+/// script run on **every** launch (the latter executes after the loop, so an
+/// image may supply either or both). Each hook must therefore be idempotent —
+/// it is re-run on every boot — and both are inert when absent.
+pub(crate) const RUN_IMAGE_SEED_HOOKS: &str = concat!(
+    "for _h in /opt/agent-vm/seed.d/*; do [ -x \"$_h\" ] && \"$_h\"; done\n",
+    "[ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh",
+    "; true",
+);
+
+/// Closed 4-variant launch I/O and bootstrap policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionMode {
+    /// Catalog tool or interactive shell attached to a host terminal.
+    ToolAttach,
+    /// Catalog tool or interactive shell with streamed output (no PTY).
+    ToolStream,
+    /// Direct command attached to a host PTY.
+    DirectPty,
+    /// Direct command with streamed I/O and host stdin reserved for the program.
+    DirectStream,
+}
+
+impl ExecutionMode {
+    /// Resolve the execution mode for a direct command from its resolved
+    /// direct-terminal policy.
+    pub(crate) fn for_direct(terminal: DirectIo) -> Self {
+        match terminal {
+            DirectIo::Pty => Self::DirectPty,
+            DirectIo::Stream => Self::DirectStream,
+        }
+    }
+
+    /// Resolve the execution mode for a catalog tool or interactive shell from
+    /// whether host stdin is a terminal.
+    pub(crate) fn for_tool(stdin_is_terminal: bool) -> Self {
+        if stdin_is_terminal {
+            Self::ToolAttach
+        } else {
+            Self::ToolStream
+        }
+    }
+
+    /// Resolve the execution mode directly from a [`LaunchTarget`] and whether
+    /// host stdin is a terminal.
+    #[cfg(test)]
+    pub(crate) fn for_target(target: &LaunchTarget, stdin_is_terminal: bool) -> Self {
+        match target {
+            LaunchTarget::Direct { terminal, .. } => Self::for_direct(*terminal),
+            LaunchTarget::Tool { .. } => Self::for_tool(stdin_is_terminal),
+        }
+    }
+
+    pub(crate) fn is_direct(self) -> bool {
+        matches!(self, Self::DirectPty | Self::DirectStream)
+    }
+
+    pub(crate) fn program_guard(self) -> ProgramGuard {
+        if self.is_direct() {
+            ProgramGuard::Direct
+        } else {
+            ProgramGuard::ImageContract
+        }
+    }
+
+    pub(crate) fn reserves_stdin(self) -> bool {
+        matches!(self, Self::DirectStream)
+    }
+
+    pub(crate) fn output_error_policy(self) -> OutputErrorPolicy {
+        if self.is_direct() {
+            OutputErrorPolicy::DirectChecked
+        } else {
+            OutputErrorPolicy::LegacyBestEffort
+        }
+    }
+
+    pub(crate) fn prompt_mode(
+        self,
+        setting: &crate::env_flag::FlagValue,
+    ) -> crate::notify::PromptMode {
+        match self {
+            Self::DirectPty if crate::access_prompt::can_prompt(setting) => {
+                crate::notify::PromptMode::AfterPromptGrace
+            }
+            _ => crate::notify::PromptMode::Immediate,
+        }
+    }
+}
+
+/// Type-level mode tags for [`ShellArgv`] so a payload rendered for one
+/// [`ExecutionMode`] cannot be wrapped in another [`PreparedExecution`] variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolAttachMode;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolStreamMode;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectPtyMode;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectStreamMode;
+
+/// Guest `bash -c` bootstrap payload tagged at compile time with the execution
+/// mode `M` it was rendered for. Constructible only by [`AgentShellLine::render`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShellArgv<M> {
+    line: String,
+    _mode: PhantomData<M>,
+}
+
+impl<M> ShellArgv<M> {
+    fn new(line: String) -> Self {
+        Self {
+            line,
+            _mode: PhantomData,
+        }
+    }
+
+    pub(crate) fn into_bash_argv(self) -> Vec<String> {
+        vec!["-c".into(), self.line]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.line
+    }
+}
+
+/// Closed 4-variant dispatch pairing an [`ExecutionMode`] with the exact
+/// [`ShellArgv`] rendered for it by [`AgentShellLine::render`].
+///
+/// `run::boot` matches directly on this enum, so a bootstrap rendered for one
+/// direct terminal policy cannot be executed under another and no runtime check
+/// or bare `?` is needed after `LaunchTeardown::new`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedExecution {
+    ToolAttach(ShellArgv<ToolAttachMode>),
+    ToolStream(ShellArgv<ToolStreamMode>),
+    DirectPty(ShellArgv<DirectPtyMode>),
+    DirectStream(ShellArgv<DirectStreamMode>),
+}
+
+impl PreparedExecution {
+    pub(crate) fn mode(&self) -> ExecutionMode {
+        match self {
+            Self::ToolAttach(_) => ExecutionMode::ToolAttach,
+            Self::ToolStream(_) => ExecutionMode::ToolStream,
+            Self::DirectPty(_) => ExecutionMode::DirectPty,
+            Self::DirectStream(_) => ExecutionMode::DirectStream,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::ToolAttach(argv) => argv.as_str(),
+            Self::ToolStream(argv) => argv.as_str(),
+            Self::DirectPty(argv) => argv.as_str(),
+            Self::DirectStream(argv) => argv.as_str(),
+        }
+    }
+}
+
+/// In-guest `bash -c` bootstrap renderer.
+///
+/// Wraps the guest invocation in a small bash prelude that:
+/// 1. Strips IPv6 nameservers from `/etc/resolv.conf` ([`STRIP_IPV6_NAMESERVERS`])
+///    and runs optional image seed hooks ([`RUN_IMAGE_SEED_HOOKS`]).
+/// 2. Supplies `/dev/null` stdin when the guest does not own host stdin
+///    (`[ -t 0 ] || exec < /dev/null`), or isolates setup in `{ ... } </dev/null`
+///    for [`ExecutionMode::DirectStream`] so host stdin belongs exclusively to the
+///    program (ADR-0052).
+/// 3. Sources `.agent-vm.runtime.sh` from the project root if present.
+/// 4. Runs the program-presence guard ([`ProgramGuard::Direct`] or
+///    [`ProgramGuard::ImageContract`]) and `exec`s the command.
+pub(crate) struct AgentShellLine<'a> {
+    pub(crate) mode: ExecutionMode,
+    pub(crate) project_guest_path: &'a str,
+    pub(crate) image: &'a str,
+    pub(crate) command: &'a str,
+    pub(crate) args: &'a [String],
+}
+
+impl AgentShellLine<'_> {
+    /// Setup, the hook, the guard, then `exec` with the configured argv, bound
+    /// structurally to `self.mode` as a [`PreparedExecution`].
+    pub(crate) fn render(&self) -> PreparedExecution {
+        let line =
+            self.render_with_setup(&format!("{STRIP_IPV6_NAMESERVERS}\n{RUN_IMAGE_SEED_HOOKS}"));
+        match self.mode {
+            ExecutionMode::ToolAttach => PreparedExecution::ToolAttach(ShellArgv::new(line)),
+            ExecutionMode::ToolStream => PreparedExecution::ToolStream(ShellArgv::new(line)),
+            ExecutionMode::DirectPty => PreparedExecution::DirectPty(ShellArgv::new(line)),
+            ExecutionMode::DirectStream => PreparedExecution::DirectStream(ShellArgv::new(line)),
+        }
+    }
+
+    /// [`Self::render`] with the setup text substituted. The production setup
+    /// edits `/etc/resolv.conf`, so host tests pass host-safe text instead (#258).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn render_with_setup(&self, setup: &str) -> String {
+        let hook = self.project_hook();
+        let guard = self.program_guard();
+        let exec = self.exec_line();
+        if self.mode.reserves_stdin() {
+            // A **group, not a subshell**: a hook's exports, `cd` and `exit`
+            // keep their meaning. Bash saves fd 0 for the group, restores it
+            // before `exec`, and closes its saved copy first — on bash 3.2
+            // too, unlike a reserved descriptor (ADR-0052). So no setup child
+            // inherits a copy of the command's input, and the program's `exec`
+            // is the only command that runs with it on fd 0.
+            format!("{{\n{setup}\n{hook}\n{guard}\n}} </dev/null{exec}")
+        } else {
+            // Byte-identical to every pre-#399 launch: setup, then the
+            // redirect that supplies /dev/null, then the hook, the guard and
+            // the program's own `exec`.
+            format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{hook}\n{guard}{exec}")
+        }
+    }
+
+    /// The project-runtime hook, unchanged from #258/#398: sourced after the
+    /// image seed hooks so its `PATH` export counts for the guard, and a
+    /// non-zero status aborts the launch with that status.
+    fn project_hook(&self) -> String {
+        let path = guest_script_word(self.project_guest_path);
+        format!(
+            "_hook={path}/.agent-vm.runtime.sh\n\
+             if [ -f \"$_hook\" ]; then\n\
+             \techo \"==> sourcing $_hook\" >&2\n\
+             \tcd {path} && . \"$_hook\" || {{ rc=$?; echo \"==> .agent-vm.runtime.sh failed (exit $rc)\" >&2; exit $rc; }}\n\
+             fi",
+        )
+    }
+
+    /// The final `exec` of the configured command and argv.
+    pub(crate) fn exec_line(&self) -> String {
+        let mut out = String::from("; exec -- ");
+        out.push_str(&guest_script_word(self.command));
+        for a in self.args {
+            out.push(' ');
+            out.push_str(&guest_script_word(a));
+        }
+        out
+    }
+
+    /// The external-program presence guard, placed **after** the project
+    /// runtime hook so a hook's `PATH` export counts, and immediately before
+    /// `exec`.
+    pub(crate) fn program_guard(&self) -> String {
+        match self.mode.program_guard() {
+            ProgramGuard::ImageContract => self.image_contract_guard(),
+            ProgramGuard::Direct => self.direct_guard(),
+        }
+    }
+
+    /// Direct-launch guard: a real `PATH` search after the hook, keeping the
+    /// looked-up pathname bytes intact, then 127 (not found) versus 126 (found
+    /// but not executable).
+    fn direct_guard(&self) -> String {
+        let command = guest_script_word(self.command);
+        let not_found = guest_script_word(&format!(
+            "agent-vm: executable not found: {}",
+            config::escape_str(self.command)
+        ));
+        let not_executable = guest_script_word(&format!(
+            "agent-vm: not executable: {}",
+            config::escape_str(self.command)
+        ));
+        format!(
+            "builtin hash -r 2>/dev/null || builtin :\n\
+             _avm_command={command}\n\
+             _avm_external=\n\
+             _avm_lookup_status=0\n\
+             case \"$_avm_command\" in\n\
+             \t*/*) _avm_external=$_avm_command ;;\n\
+             \t*)\n\
+             \t\tif _avm_external=$(\n\
+             \t\t\tbuiltin type -P -- \"$_avm_command\"\n\
+             \t\t\t_avm_status=$?\n\
+             \t\t\tbuiltin printf '.'\n\
+             \t\t\texit \"$_avm_status\"\n\
+             \t\t); then _avm_lookup_status=0; else _avm_lookup_status=$?; fi\n\
+             \t\t_avm_external=${{_avm_external%.}}\n\
+             \t\t_avm_external=${{_avm_external%$'\\n'}}\n\
+             \t\t;;\n\
+             esac\n\
+             if [ \"$_avm_lookup_status\" -ne 0 ] || [ -z \"$_avm_external\" ] || [ ! -e \"$_avm_external\" ]; then\n\
+             \tbuiltin printf '%s\\n' {not_found} >&2\n\
+             \texit {missing}\n\
+             fi\n\
+             if [ -d \"$_avm_external\" ] || [ ! -x \"$_avm_external\" ]; then\n\
+             \tbuiltin printf '%s\\n' {not_executable} >&2\n\
+             \texit {unrunnable}\n\
+             fi\n\
+             unset _avm_command _avm_external _avm_lookup_status",
+            missing = crate::launch_target::DIRECT_NOT_FOUND_EXIT,
+            unrunnable = crate::launch_target::DIRECT_NOT_EXECUTABLE_EXIT,
+        )
+    }
+
+    /// The catalog-tool guard; [`Self::program_guard`] documents its placement,
+    /// lookup and diagnostic.
+    fn image_contract_guard(&self) -> String {
+        let command = guest_script_word(self.command);
+        let message = guest_script_word(&image_contract::missing_program_message(
+            self.image,
+            self.command,
+        ));
+        format!(
+            "builtin hash -r 2>/dev/null || builtin :\n\
+             _avm_command={command}\n\
+             _avm_external=\n\
+             case \"$_avm_command\" in\n\
+             \t*/*) _avm_external=$_avm_command ;;\n\
+             \t*) _avm_external=$(builtin type -P -- \"$_avm_command\") || _avm_external= ;;\n\
+             esac\n\
+             if [ -z \"$_avm_external\" ] || [ ! -f \"$_avm_external\" ] || [ ! -x \"$_avm_external\" ]; then\n\
+             \tprintf '%s\\n' {message} >&2\n\
+             \texit {exit}\n\
+             fi\n\
+             builtin hash -r 2>/dev/null || builtin :\n\
+             unset _avm_command _avm_external",
+            exit = image_contract::MISSING_PROGRAM_EXIT,
+        )
+    }
+}
+
+/// Narrow 2-adapter image-acquisition seam for [`LaunchPlan::prepare`].
+pub(crate) enum ImageAcquisition {
+    Production(Box<crate::boot_plan::BootPlan>),
+    #[cfg(test)]
+    TestStub(Box<TestImageStub>),
+}
+
+impl ImageAcquisition {
+    fn boot(&self) -> &BootImage {
+        match self {
+            Self::Production(plan) => plan.boot(),
+            #[cfg(test)]
+            Self::TestStub(stub) => &stub.boot,
+        }
+    }
+}
+
+/// In-memory image stub for exercising [`LaunchPlan::prepare`] without
+/// touching `msb.db` or an OCI registry.
+#[cfg(test)]
+pub(crate) struct TestImageStub {
+    pub(crate) boot: BootImage,
+    pub(crate) sdk_reference: String,
+    pub(crate) pull_policy: microsandbox::sandbox::PullPolicy,
+    pub(crate) is_local_registry: bool,
+    pub(crate) image_env: Option<Vec<String>>,
+    pub(crate) request_labels: Option<(String, std::collections::HashMap<String, String>)>,
+    pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(test)]
+impl Drop for TestImageStub {
+    fn drop(&mut self) {
+        if let Some(hook) = self.on_drop.take() {
+            hook();
+        }
+    }
+}
+
+enum ImageSource {
+    Production {
+        built: Option<crate::image_pin::BuiltImage>,
+        boot: BootImage,
+    },
+    #[cfg(test)]
+    TestStub(Box<TestImageStub>),
+}
+
+impl ImageSource {
+    fn should_reap_stale_sandboxes(&self) -> bool {
+        match self {
+            Self::Production { .. } => true,
+            #[cfg(test)]
+            Self::TestStub(_) => false,
+        }
+    }
+}
+
+enum PreparedImage {
+    Production(Box<crate::image_pin::PreparedSelection>),
+    #[cfg(test)]
+    Stub(Box<TestImageStub>),
+}
+
+impl PreparedImage {
+    fn sdk_reference(&self) -> &str {
+        match self {
+            Self::Production(selected) => selected.sdk_reference(),
+            #[cfg(test)]
+            Self::Stub(stub) => &stub.sdk_reference,
+        }
+    }
+
+    fn pull_policy(&self) -> microsandbox::sandbox::PullPolicy {
+        match self {
+            Self::Production(selected) => selected.pull_policy(),
+            #[cfg(test)]
+            Self::Stub(stub) => stub.pull_policy,
+        }
+    }
+
+    fn registry_is_insecure(&self, sdk_image: &str) -> bool {
+        match self {
+            Self::Production(selected) => selected.registry_is_insecure(sdk_image),
+            #[cfg(test)]
+            Self::Stub(stub) => stub.is_local_registry,
+        }
+    }
+
+    /// Resolve the image's OCI `ENV` entries for `sentinelEnv: false` checks.
+    ///
+    /// `Stub` returns its configured `Option` directly and never falls back to
+    /// the host OCI `GlobalCache`, so tests verifying fail-closed `None`
+    /// behavior remain isolated from whatever images exist on the host.
+    async fn resolve_image_env(&self, sdk_image: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Production(selected) => match selected.image_env() {
+                Some(image_env) => Some(image_env.to_vec()),
+                None => image_config_env(sdk_image).await,
+            },
+            #[cfg(test)]
+            Self::Stub(stub) => stub.image_env.clone(),
+        }
+    }
+
+    fn request_labels(&self) -> Option<crate::image_requests::LabelSource<'_>> {
+        match self {
+            Self::Production(selected) => selected.request_labels(),
+            #[cfg(test)]
+            Self::Stub(stub) => stub.request_labels.as_ref().map(|(selection, labels)| {
+                crate::image_requests::LabelSource {
+                    selection: selection.clone(),
+                    labels,
+                }
+            }),
+        }
+    }
+}
+
+/// RAII guard so the Phase-5 host-cred mutation check runs on every exit path,
+/// including an unbooted [`LaunchPlan`] drop.
+pub(crate) struct SnapshotGuard(Option<crate::secrets::HostCredsSnapshot>);
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        if let Some(snap) = self.0.take() {
+            crate::secrets::verify_snapshot(&snap);
+        }
+    }
+}
+
+/// Opaque handle holding the image publication barrier until `Sandbox::create_*`
+/// finishes consuming the cache.
+///
+/// The inner [`PreparedImage`] is retained solely for its `Drop` release of the
+/// shared image cache publication barrier once `Sandbox::create_*` returns.
+pub(crate) struct ImageBarrier(#[allow(dead_code)] PreparedImage);
+
+/// Pre-boot host resources owned by [`LaunchPlan`] until `boot(plan)` consumes
+/// them or `Drop` releases them cleanly on abort.
+///
+/// Field declaration order IS the Rust drop order (top-to-bottom), matching
+/// reverse creation order on abort:
+/// 1. `prepared_image` releases the image cache publication barrier first so
+///    other launches are never blocked across credential teardown.
+/// 2. `_snap_guard` runs the Phase-5 host-credential mutation check next.
+/// 3. `launch_credentials`, `credential_source`, and `credential_sessions`
+///    close SecretSpec sessions (which may block per ADR-0055) after the image
+///    barrier is free.
+/// 4. `live` unlinks the session socket last (ADR-0064).
+pub(crate) struct PreparedResources {
+    prepared_image: PreparedImage,
+    _snap_guard: SnapshotGuard,
+    launch_credentials: LaunchCredentials,
+    credential_source: Option<Arc<dyn crate::credential_resolver::CredentialSource>>,
+    credential_sessions: CredentialSessions,
+    live: LiveSession,
+}
+
+/// Unpacked [`PreparedResources`] handed to `boot(plan)`.
+pub(crate) struct BootResources {
+    pub(crate) live: LiveSession,
+    pub(crate) credential_sessions: CredentialSessions,
+    pub(crate) credential_source: Option<Arc<dyn crate::credential_resolver::CredentialSource>>,
+    pub(crate) launch_credentials: LaunchCredentials,
+    pub(crate) _snap_guard: SnapshotGuard,
+    pub(crate) image_barrier: ImageBarrier,
+}
+
+impl PreparedResources {
+    fn into_boot_resources(self) -> BootResources {
+        BootResources {
+            live: self.live,
+            credential_sessions: self.credential_sessions,
+            credential_source: self.credential_source,
+            launch_credentials: self.launch_credentials,
+            _snap_guard: self._snap_guard,
+            image_barrier: ImageBarrier(self.prepared_image),
+        }
+    }
+}
+
+/// Inputs required to assemble a [`LaunchPlan`].
+pub(crate) struct LaunchInputs<'a> {
+    pub(crate) target: LaunchTarget,
+    pub(crate) image: ImageAcquisition,
+    pub(crate) user_network: Option<&'a crate::user_network::UserNetwork>,
+    pub(crate) user_mounts: Option<&'a crate::config_mounts::UserMounts>,
+    pub(crate) set_scopes: &'a crate::set_scope::SetScopes,
+    pub(crate) credential_preflight: CredentialPreflight,
+    pub(crate) resources: crate::resources::ResourceCeiling,
+    pub(crate) trusted_sources: Vec<PathBuf>,
+    pub(crate) args: Args,
+    pub(crate) project: &'a ProjectDir,
+    pub(crate) stdin_is_terminal: bool,
+}
+
+/// Assembled pre-boot specification for a single launch.
+pub(crate) struct LaunchPlan {
+    config: microsandbox::sandbox::SandboxConfig,
+    execution: PreparedExecution,
+    #[cfg(test)]
+    notices: Vec<String>,
+    resources: PreparedResources,
+    session: ProjectSession,
+    network_plan: crate::network::Plan,
+    label: ImageLabel,
+    image_display: String,
+    acquisition_reference: String,
+    project_guest_path: String,
+    exec_user: String,
+    inner_cmd: String,
+    command_display: String,
+    access_prompt_setting: crate::env_flag::FlagValue,
+    access_prompt_warning: Option<String>,
+    notify_settings: crate::notify::Settings,
+    resources_ceiling: crate::resources::ResourceCeiling,
+    project_path: PathBuf,
+}
+
+/// Unpacked [`LaunchPlan`] consumed by `run::boot`.
+pub(crate) struct BootParts {
+    pub(crate) config: microsandbox::sandbox::SandboxConfig,
+    pub(crate) execution: PreparedExecution,
+    pub(crate) resources: BootResources,
+    pub(crate) session: ProjectSession,
+    pub(crate) network_plan: crate::network::Plan,
+    pub(crate) label: ImageLabel,
+    pub(crate) image_display: String,
+    pub(crate) acquisition_reference: String,
+    pub(crate) project_guest_path: String,
+    pub(crate) exec_user: String,
+    pub(crate) inner_cmd: String,
+    pub(crate) command_display: String,
+    pub(crate) access_prompt_setting: crate::env_flag::FlagValue,
+    pub(crate) access_prompt_warning: Option<String>,
+    pub(crate) notify_settings: crate::notify::Settings,
+    pub(crate) resources_ceiling: crate::resources::ResourceCeiling,
+    pub(crate) project_path: PathBuf,
+}
+
+impl LaunchPlan {
+    /// Assemble the complete pre-boot plan, stopping immediately before
+    /// `Sandbox::create_with_pull_progress*`.
+    pub(crate) async fn prepare<W: std::io::Write>(
+        inputs: LaunchInputs<'_>,
+        notices: &mut LaunchNotices<W>,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        let mut notices = notices.record();
+
+        let (grant, invocation) = inputs.target.into_parts(inputs.stdin_is_terminal);
+        let mode = invocation.mode();
+        let provisioned = grant.provisioned();
+        let boot = inputs.image.boot().clone();
+        let config_mount_policy = inputs.args.config_mount_policy();
+        let git_mount_mode = inputs.args.git_mount_mode();
+        let mut network_plan = crate::network::Plan::from_args(
+            inputs.args.network,
+            inputs.user_network,
+            Some(inputs.set_scopes),
+            grant.authorized_tool_egress(),
+        )?;
+        let label = boot.label();
+        let missing_credential_policy = if inputs.args.allow_missing_credentials {
+            MissingCredentialPolicy::Warn
+        } else {
+            MissingCredentialPolicy::Fail
+        };
+        let home_links = crate::guest_home::links(grant.persist());
+
+        let root_mode =
+            user::should_run_root(inputs.args.root, env::var("AGENT_VM_ROOT").ok().as_deref());
+        let guest_identity = user::resolve_guest_identity(root_mode)?;
+        let guest_home_path = guest_identity
+            .as_ref()
+            .map(|identity| PathBuf::from(identity.host_home()))
+            .unwrap_or_else(|| PathBuf::from("/root"));
+        let pi_home_guest = guest_home_path.join(".pi");
+        let mount_home = user::host_home_dir();
+
+        let session = ProjectSession::for_project(inputs.project)?;
+        let host_path = session
+            .project_dir
+            .to_str()
+            .context("project path contains non-UTF-8 bytes; not supported")?;
+        let (project_guest_path, remap_reason) =
+            resolve_project_guest_path(&session.project_dir, host_path);
+        let mut core_volumes = user::core_dir_volumes(
+            guest_identity
+                .as_ref()
+                .map(|gi| (gi.host_home(), session.guest_home_dir())),
+            &project_guest_path,
+            &session.project_dir,
+            &session.state_dir,
+        );
+        let core_guest_mounts: Vec<PathBuf> = core_volumes
+            .iter()
+            .map(|volume| PathBuf::from(&volume.guest_path))
+            .collect();
+        let core_host_sources: Vec<PathBuf> = core_volumes
+            .iter()
+            .filter(|volume| volume.bind != crate::protected_host_files::CoreBind::ProjectDir)
+            .map(|volume| crate::git_metadata::canonical_host_source(&volume.host_path))
+            .collect();
+        let mount_context = launch_mount_context(
+            session.mount_store_dir(),
+            mount_home,
+            core_guest_mounts.clone(),
+            core_volumes
+                .iter()
+                .map(|volume| CoreHostSource::new(volume.bind, volume.host_path.clone()))
+                .collect(),
+            crate::guest_home::PersistedHome::new(guest_home_path, &home_links),
+            launch_stores(&session)?,
+            inputs.trusted_sources,
+            inputs.project,
+        )?;
+        let mut selection = crate::mount_selection::select(
+            crate::mount_selection::AutomaticMounts {
+                user: inputs.user_mounts,
+                tool: grant.mounts(),
+                sets: Some(&inputs.set_scopes.mounts),
+            },
+            config_mount_policy,
+            &inputs.args.mount,
+        )?;
+        let git_metadata = crate::git_metadata::discover(
+            git_mount_mode,
+            crate::git_metadata::LaunchTopology {
+                project_dir: &session.project_dir,
+                project_guest: Path::new(&project_guest_path),
+                core_guest_mounts: &core_guest_mounts,
+                core_host_sources: &core_host_sources,
+                selected: selection.requests(),
+            },
+        )?;
+        let preparation_context = selection.preparation_context();
+        let (git_requests, git_report) = git_metadata.into_parts();
+        let mut mount_requests = selection.take_requests().into_inner();
+        mount_requests.extend(git_requests);
+        let mount_plan = mount::prepare(MountRequests::new(mount_requests), &mount_context)
+            .map_err(|error| {
+                let error = if error.is::<crate::guest_home::PersistCollision>() {
+                    error
+                } else {
+                    error.context(preparation_context)
+                };
+                git_report.annotate(error)
+            })?;
+        git_report.verify_prepared(&mount_plan)?;
+        let authority_home = crate::config::host_home_dir()?;
+        let resolved_repos =
+            crate::github_repos::resolve_for_launch(crate::github_repos::LaunchRepoInputs {
+                no_git: inputs.args.no_git,
+                cli_repos: &inputs.args.repo,
+                project: inputs.project,
+                home: authority_home.as_deref(),
+                repo_scan_roots: &mount_plan.repo_scan_roots,
+            })?;
+
+        let image_source = match inputs.image {
+            ImageAcquisition::Production(boot_plan) => {
+                let plan = boot_plan.prepare_runtime(&mut notices.raw_writer())?;
+                crate::msb_preflight::ensure_db_not_ahead().await?;
+                crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
+                let built = match plan.build() {
+                    Some(build) => {
+                        notices.emit(build.notice())?;
+                        Some(build.build(plan.runtime(), &label).await?)
+                    }
+                    None => None,
+                };
+                ImageSource::Production { built, boot }
+            }
+            #[cfg(test)]
+            ImageAcquisition::TestStub(stub) => {
+                crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
+                ImageSource::TestStub(stub)
+            }
+        };
+
+        // ADR-0064: LiveSession starts before allowances::for_launch.
+        let live = LiveSession::start(
+            &session,
+            crate::session_control::LiveSetup {
+                project: inputs.project,
+                store: crate::allowances::host_store_handle(),
+                plan: network_plan.live_policy_plan(None),
+            },
+        )
+        .await;
+
+        session.migrate_legacy_pi_home()?;
+        notices.emit(launch_banner(&session))?;
+        notices.emit(boot_notice(&label, &inputs.resources))?;
+        let pi_report = crate::pi_credential_inspection::inspect_project(&session.state_dir);
+        if let Some(warning) = pi_report.launch_warning() {
+            notices.emit_block(warning)?;
+        }
+        session.ensure_dirs(&home_links)?;
+        if !root_mode {
+            session
+                .provision_guest_home(&home_links)
+                .context("provisioning non-root guest HOME")?;
+        }
+        for volume in &mut core_volumes {
+            volume.host_path = volume.host_path.canonicalize().with_context(|| {
+                format!(
+                    "canonicalizing core bind source {} for {}",
+                    one_line::path(&volume.host_path),
+                    one_line::path(Path::new(&volume.guest_path))
+                )
+            })?;
+        }
+        if image_source.should_reap_stale_sandboxes() {
+            reap_stale_project_sandboxes(&session.project_hash).await;
+        }
+
+        let image_display = match &image_source {
+            ImageSource::Production { boot, .. } => boot.contract_display(),
+            #[cfg(test)]
+            ImageSource::TestStub(stub) => stub.boot.contract_display(),
+        };
+
+        if let Some(reason) = remap_reason {
+            notices.emit(format!(
+                "==> Project path {} {reason}; mounting at /workspace instead",
+                one_line::text(host_path)
+            ))?;
+        }
+        let mut patch_builder_steps = mkdir_chain(Path::new(&project_guest_path));
+
+        if let Some(notice) = git_report.notice() {
+            notices.emit(notice)?;
+        }
+        for line in
+            crate::mount_section::lines(selection.sources(), &mount_plan, &session.sandbox_name)
+        {
+            notices.emit(line)?;
+        }
+
+        for warning in resolved_repos.warnings {
+            notices.emit(warning)?;
+        }
+        if let Some(notice) = resolved_repos.no_git_override_notice {
+            notices.emit(notice)?;
+        }
+        let allowed_repos = resolved_repos.allowed_repos;
+        let use_github = !allowed_repos.is_empty();
+        notices.emit(repo_scope_notice(&allowed_repos))?;
+
+        let (launch_credentials, credential_source, credential_sessions) = inputs
+            .credential_preflight
+            .resolve(missing_credential_policy)?;
+
+        let creds = crate::secrets::refresh(
+            &session.state_dir,
+            &project_guest_path,
+            &crate::secrets::CredentialProvisioning {
+                provisioned,
+                replaced: launch_credentials.replaced(),
+                github_egress: use_github,
+            },
+            pi_home_host_root(&mount_plan, &pi_home_guest),
+        )
+        .context("snapshotting host credentials")?;
+
+        let launch_providers = credential_provider::LaunchProviders {
+            provisioned,
+            wired: creds.wired(),
+        };
+        let replaced = launch_credentials.replaced();
+
+        for provider in grant.required().iter() {
+            if replaced.contains(provider) {
+                continue;
+            }
+            if creds.token_file(provider).is_none()
+                && let Some(message) = credential_provider::missing_credential_error(provider)
+            {
+                bail!("{message}");
+            }
+        }
+
+        notices.emit(creds_notice(&creds))?;
+        let _snap_guard = SnapshotGuard(creds.snapshot.clone());
+
+        let host_identity = crate::secrets::discover_host_git_identity();
+        notices.emit(git_identity_notice(host_identity.as_ref()))?;
+        crate::secrets::write_guest_gh_config(
+            &session.state_dir,
+            creds.gh_token_file.is_some(),
+            host_identity.as_ref(),
+        )
+        .context("writing guest gh/git config")?;
+
+        let prepared = match image_source {
+            ImageSource::Production { built, boot } => {
+                let selected = match &built {
+                    Some(built) => crate::image_pin::prepare_unpinned(built, &label).await,
+                    None => crate::image_pin::prepare_selected(&boot, inputs.project).await,
+                }
+                .context("preparing the boot image")?;
+                PreparedImage::Production(Box::new(selected))
+            }
+            #[cfg(test)]
+            ImageSource::TestStub(stub) => PreparedImage::Stub(stub),
+        };
+
+        let sdk_image = prepared.sdk_reference().to_owned();
+        let acquisition_reference = sdk_image.clone();
+        let is_local_registry = prepared.registry_is_insecure(&sdk_image);
+        let krun_workdir = if guest_path_is_cmdline_safe(&project_guest_path) {
+            project_guest_path.clone()
+        } else {
+            "/".to_string()
+        };
+        let mut builder = Sandbox::builder(&session.sandbox_name)
+            .image(sdk_image.as_str())
+            .root_disk(crate::defaults::root_disk_mib(inputs.args.root_disk))
+            .registry(|r| if is_local_registry { r.insecure() } else { r })
+            .pull_policy(prepared.pull_policy())
+            .workdir(krun_workdir);
+        builder = inputs.resources.apply_to(builder);
+        for volume in core_volumes {
+            builder = builder.volume(volume.guest_path, |m| m.bind(volume.host_path));
+        }
+
+        let exec_user = guest_identity
+            .as_ref()
+            .map_or(user::ROOT_USER_SPEC, |gi| gi.user_spec.as_str())
+            .to_owned();
+        builder = builder.user(exec_user.clone());
+
+        let mut extra_mount_mkdirs: Vec<String> = Vec::new();
+        for volume in &mount_plan.volumes {
+            let guest = volume.guest.clone();
+            let guest_str = guest
+                .to_str()
+                .context("--mount guest path must be UTF-8")?
+                .to_owned();
+            match &volume.source {
+                mount::PreparedVolumeSource::WritableBind(host)
+                | mount::PreparedVolumeSource::Fork(host) => {
+                    let host = host.clone();
+                    builder =
+                        builder.volume(guest_str, move |m| m.bind(host).follow_root_symlinks(true));
+                }
+                mount::PreparedVolumeSource::ReadOnlyBind(host) => {
+                    let host = host.clone();
+                    builder = builder.volume(guest_str, move |m| {
+                        m.bind(host).follow_root_symlinks(true).readonly()
+                    });
+                }
+            }
+            match volume.node_kind {
+                mount::PreparedNodeKind::Directory => {
+                    extra_mount_mkdirs.extend(mkdir_chain(&guest));
+                }
+                mount::PreparedNodeKind::File => {
+                    if let Some(parent) = guest.parent() {
+                        extra_mount_mkdirs.extend(mkdir_chain(parent));
+                    }
+                }
+            }
+        }
+        builder = builder.patch(|mut patch| {
+            for parent in extra_mount_mkdirs.drain(..) {
+                patch = patch.mkdir(parent, None);
+            }
+            patch
+        });
+        let mut builder = builder.patch(|mut p| {
+            for parent in patch_builder_steps.drain(..) {
+                p = p.mkdir(parent, None);
+            }
+            if root_mode {
+                for dir in crate::guest_home::link_parent_dirs(&home_links) {
+                    p = p.mkdir(format!("/root/{}", dir.display()), None);
+                }
+                for link in &home_links {
+                    p = p.symlink(
+                        link.guest_target(),
+                        format!("/root/{}", link.home_relative.display()),
+                        true,
+                    );
+                }
+                p
+            } else {
+                let gi = guest_identity
+                    .as_ref()
+                    .expect("non-root mode always resolves a guest identity");
+                p = p.append("/etc/passwd", user::passwd_append_line(gi));
+                if let Some(line) = user::group_append_line(gi.gid) {
+                    p = p.append("/etc/group", line);
+                }
+                p
+            }
+        });
+
+        for note in launch_credentials.notes() {
+            notices.emit(format!("warning: {note}"))?;
+        }
+        for withheld in launch_credentials.withheld() {
+            notices.emit(format!("warning: {}", withheld.notice()))?;
+        }
+
+        let recorded = crate::allowances::for_launch(inputs.project);
+        if let Some(notice) = recorded.notice() {
+            notices.emit(format!("warning: {notice}"))?;
+        }
+        let adopted = match recorded.file() {
+            Some(file) => {
+                let (adopted, notice) = network_plan.adopt_recorded(file, recorded.allowances());
+                if let Some(notice) = notice {
+                    notices.emit(format!("warning: {notice}"))?;
+                }
+                adopted
+            }
+            None => Vec::new(),
+        };
+        for warning in live.adopt_boot_allowances(
+            &recorded,
+            &adopted,
+            network_plan.live_policy_plan(recorded.file()),
+        ) {
+            notices.emit(format!("warning: {warning}"))?;
+        }
+        network_plan
+            .emit_launch_notices_to(&mut notices.raw_writer())
+            .context("writing launch networking notices")?;
+        if let Some(source) = prepared.request_labels() {
+            crate::image_requests::report_before_boot(
+                source,
+                &label,
+                |request| network_plan.covers(request),
+                |line| notices.emit(line),
+            )?;
+        }
+
+        let executable =
+            std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
+        let credential_plan = crate::credential_injection::Plan::new(
+            executable,
+            crate::credential_injection::Inputs {
+                creds: &creds,
+                state_dir: &session.state_dir,
+                allowed_repos: &allowed_repos,
+                provisioned,
+                launch: &launch_credentials,
+            },
+        )?;
+
+        live.record_narrowing(credential_plan.narrowing());
+
+        builder = network_plan.apply_to(builder);
+        builder = credential_plan.apply_to(builder)?;
+
+        if launch_credentials.needs_image_env_check() {
+            let image_env = prepared.resolve_image_env(&sdk_image).await;
+            match image_env {
+                Some(image_env) => {
+                    let image_env: BTreeSet<String> = image_env.into_iter().collect();
+                    if let Some(name) = launch_credentials
+                        .unset_names_in_image_env(&image_env)
+                        .into_iter()
+                        .next()
+                    {
+                        bail!(
+                            "the boot image defines the environment variable `{name}`, which an \
+                             authorized credential declares `sentinelEnv: false` (it must be unset in \
+                             the guest). An image `ENV` cannot be removed through the sandbox builder; \
+                             rename the variable in credentials.yaml"
+                        );
+                    }
+                }
+                None => {
+                    bail!(
+                        "the boot image's environment could not be read, so agent-vm cannot verify that a \
+                         `sentinelEnv: false` variable is unset in the guest for `{image_display}`. Use an OCI \
+                         image so agent-vm can read its environment. Alternatively declare \
+                         `sentinelEnv: true` in credentials.yaml"
+                    );
+                }
+            }
+        }
+
+        let identity: Vec<(&'static str, String)> = match &guest_identity {
+            Some(gi) => user::guest_identity_env(gi).into_iter().collect(),
+            None => user::root_identity_env().into_iter().collect(),
+        };
+        let provider_env = credential_provider::provider_guest_env(launch_providers);
+        let assembled = launch_credentials
+            .assemble_guest_env(crate::credential_resolver::GuestEnvSources {
+                tool_env: grant.guest_env(),
+                path: None,
+                identity: &identity,
+                always: GUEST_ALWAYS_ENV,
+                provider: &provider_env,
+            })
+            .context("assembling the credential-owned guest environment")?;
+        for (key, value) in &assembled {
+            builder = builder.env(key, value);
+        }
+
+        // ADR-0069: read access_prompt and notify settings once for all 4 modes
+        // before PromptMode is chosen or the session starts. Typo warnings are
+        // carried on `LaunchPlan` and emitted best-effort in `run::boot` right
+        // before `start_notifier` so `AGENT_VM_DEBUG_CONFIG=1` and pre-create
+        // stderr ordering remain byte-for-byte identical.
+        let (access_prompt_setting, access_prompt_warning) = crate::access_prompt::read_setting();
+        let notify_settings = crate::notify::read_settings();
+
+        let inner_cmd = invocation.program().to_owned();
+        let command_display = invocation.display().to_owned();
+        let inner_argv = invocation.argv();
+        let execution = AgentShellLine {
+            mode,
+            project_guest_path: &project_guest_path,
+            image: &image_display,
+            command: &inner_cmd,
+            args: inner_argv,
+        }
+        .render();
+
+        let config = builder.build().await.context("preparing sandbox config")?;
+        if let Some(dump) = crate::debug_config::sandbox_config(&config, label.is_redacted())? {
+            notices.emit_block(dump)?;
+            let guest_command = if inner_argv.is_empty() {
+                inner_cmd.clone()
+            } else {
+                format!("{inner_cmd} {}", inner_argv.join(" "))
+            };
+            notices.emit(format!("[debug] guest command: {guest_command}"))?;
+        }
+
+        #[cfg(test)]
+        let recorded_notices = notices.finish();
+
+        Ok(Self {
+            config,
+            execution,
+            #[cfg(test)]
+            notices: recorded_notices,
+            resources: PreparedResources {
+                prepared_image: prepared,
+                _snap_guard,
+                launch_credentials,
+                credential_source,
+                credential_sessions,
+                live,
+            },
+            session,
+            network_plan,
+            label,
+            image_display,
+            acquisition_reference,
+            project_guest_path,
+            exec_user,
+            inner_cmd,
+            command_display,
+            access_prompt_setting,
+            access_prompt_warning,
+            notify_settings,
+            resources_ceiling: inputs.resources,
+            project_path: inputs.project.path().to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &microsandbox::sandbox::SandboxConfig {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> ExecutionMode {
+        self.execution.mode()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execution(&self) -> &PreparedExecution {
+        &self.execution
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> &ProjectSession {
+        &self.session
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_id(&self) -> &crate::refusal::SessionId {
+        self.resources.live.session_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_allowances(&self) -> &Arc<crate::allowances::LiveAllowances> {
+        self.resources.live.allowances()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn access_prompt_warning(&self) -> Option<&str> {
+        self.access_prompt_warning.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_warnings(&self) -> &[String] {
+        &self.notify_settings.warnings
+    }
+
+    pub(crate) fn into_boot_parts(self) -> BootParts {
+        BootParts {
+            config: self.config,
+            execution: self.execution,
+            resources: self.resources.into_boot_resources(),
+            session: self.session,
+            network_plan: self.network_plan,
+            label: self.label,
+            image_display: self.image_display,
+            acquisition_reference: self.acquisition_reference,
+            project_guest_path: self.project_guest_path,
+            exec_user: self.exec_user,
+            inner_cmd: self.inner_cmd,
+            command_display: self.command_display,
+            access_prompt_setting: self.access_prompt_setting,
+            access_prompt_warning: self.access_prompt_warning,
+            notify_settings: self.notify_settings,
+            resources_ceiling: self.resources_ceiling,
+            project_path: self.project_path,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, Mutex};
+
+    use clap::Parser as _;
+    use microsandbox::sandbox::PullPolicy;
+
+    use super::*;
+    use crate::boot_image::{ConfiguredTiers, ImageRef};
+    use crate::config::{USER_CONFIG_DIR_RELATIVE, starter_launch_catalog};
+    use crate::credential_resolver::{CredentialSource, RequestProvenance, RequestedServices};
+    use crate::credential_yaml::CREDENTIALS_FILE_NAME;
+    use crate::direct_terminal::DirectIo;
+    use crate::launch_target::{CatalogGrant, DirectCommand};
+    use crate::secret_store::{Resolved, ServiceName};
+    use crate::set_scope::SetScopes;
+
+    struct TestEnv {
+        _guard: crate::test_env::EnvGuard,
+        _root: tempfile::TempDir,
+        home: PathBuf,
+        project: ProjectDir,
+    }
+
+    impl TestEnv {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let state = root.path().join("state");
+            let config = root.path().join("config");
+            let msb_home = root.path().join("msb");
+            let project_dir = root.path().join("project");
+            for dir in [
+                &home,
+                &state,
+                &state.join("agent-vm"),
+                &config,
+                &msb_home,
+                &project_dir,
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let mut guard = crate::test_env::guard();
+            guard.set_var("HOME", &home);
+            guard.set_var("XDG_STATE_HOME", &state);
+            guard.set_var("XDG_CONFIG_HOME", &config);
+            guard.set_var("MSB_HOME", &msb_home);
+            guard.remove_var("AGENT_VM_ROOT");
+            guard.remove_var(crate::access_prompt::SETTING);
+            guard.remove_var(crate::notify::NO_NOTIFICATIONS_SETTING);
+            guard.remove_var(crate::notify::terminal::TERMINAL_SETTING);
+            guard.remove_var("AGENT_VM_DEBUG_CONFIG");
+            guard.remove_var("AGENT_VM_TEST_CREDENTIAL");
+            let project = ProjectDir::from_path_for_tests(&project_dir).unwrap();
+            Self {
+                _guard: guard,
+                _root: root,
+                home,
+                project,
+            }
+        }
+
+        fn args(&self, extra: &[&str]) -> Args {
+            #[derive(clap::Parser)]
+            struct Cli {
+                #[command(flatten)]
+                args: Args,
+            }
+            let mut argv = vec!["agent-vm"];
+            argv.extend_from_slice(extra);
+            Cli::parse_from(argv).args
+        }
+
+        fn write_alpha_credential(
+            &mut self,
+            env_name: &'static str,
+            sentinel_env: bool,
+        ) -> CredentialPreflight {
+            let cred_dir = self.home.join(USER_CONFIG_DIR_RELATIVE);
+            std::fs::create_dir_all(&cred_dir).unwrap();
+            std::fs::set_permissions(&cred_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cred_file = cred_dir.join(CREDENTIALS_FILE_NAME);
+            std::fs::write(
+                &cred_file,
+                format!(
+                    "credentials:\n  - service: alpha\n    source: env\n    apiKey:\n      \
+                     name: {env_name}\n      sentinelEnv: {sentinel_env}\n      inject: \
+                     [{{domain: api.alpha.example, scheme: bearer}}]\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cred_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            self._guard.set_var(env_name, "secret-val");
+
+            let mut requested = RequestedServices::new();
+            requested.insert(
+                ServiceName::parse("alpha").unwrap(),
+                RequestProvenance::Selected,
+            );
+            CredentialPreflight::capture(requested)
+        }
+    }
+
+    fn stub_image() -> TestImageStub {
+        TestImageStub {
+            boot: BootImage::launch_build(
+                ImageRef::from_override("example/app:dev".to_string()).unwrap(),
+                PathBuf::from("Dockerfile"),
+            ),
+            sdk_reference: "example/app:dev".to_string(),
+            pull_policy: PullPolicy::IfMissing,
+            is_local_registry: false,
+            image_env: Some(vec!["PATH=/usr/local/bin:/usr/bin:/bin".to_string()]),
+            request_labels: None,
+            on_drop: None,
+        }
+    }
+
+    fn tool_target() -> LaunchTarget {
+        let mut catalog = starter_launch_catalog().unwrap();
+        let entry = catalog.take_entry("shell").unwrap();
+        LaunchTarget::Tool {
+            entry: Box::new(entry),
+            tool_args: Vec::new(),
+        }
+    }
+
+    fn direct_target(terminal: DirectIo) -> LaunchTarget {
+        LaunchTarget::Direct {
+            command: DirectCommand::from_os_args(vec!["echo".into(), "hi".into()]).unwrap(),
+            terminal,
+            grant: CatalogGrant::none_for_tests(),
+        }
+    }
+
+    async fn prepare_with_sink(
+        env: &TestEnv,
+        target: LaunchTarget,
+        stub: TestImageStub,
+        args: Args,
+        preflight: CredentialPreflight,
+        stdin_is_terminal: bool,
+    ) -> (Result<LaunchPlan>, Vec<u8>) {
+        let mut sink = Vec::new();
+        let result = {
+            let mut notices = LaunchNotices::new(&mut sink);
+            let resources = match args.resource_ceiling() {
+                Ok(resources) => resources,
+                Err(err) => return (Err(err), sink),
+            };
+            let set_scopes = SetScopes::empty();
+            LaunchPlan::prepare(
+                LaunchInputs {
+                    target,
+                    image: ImageAcquisition::TestStub(Box::new(stub)),
+                    user_network: None,
+                    user_mounts: None,
+                    set_scopes: &set_scopes,
+                    credential_preflight: preflight,
+                    resources,
+                    trusted_sources: Vec::new(),
+                    args,
+                    project: &env.project,
+                    stdin_is_terminal,
+                },
+                &mut notices,
+            )
+            .await
+        };
+        (result, sink)
+    }
+
+    async fn prepare_with(
+        env: &TestEnv,
+        target: LaunchTarget,
+        stub: TestImageStub,
+        args: Args,
+        preflight: CredentialPreflight,
+        stdin_is_terminal: bool,
+    ) -> Result<(LaunchPlan, Vec<u8>)> {
+        let (result, sink) =
+            prepare_with_sink(env, target, stub, args, preflight, stdin_is_terminal).await;
+        Ok((result?, sink))
+    }
+
+    #[tokio::test]
+    async fn prepare_produces_sandbox_config_and_mode_for_all_four_variants() {
+        let env = TestEnv::new();
+        for (target, stdin_is_terminal, expected_mode, expected_fragment) in [
+            (
+                tool_target(),
+                true,
+                ExecutionMode::ToolAttach,
+                "[ -t 0 ] || exec < /dev/null",
+            ),
+            (
+                tool_target(),
+                false,
+                ExecutionMode::ToolStream,
+                "[ -t 0 ] || exec < /dev/null",
+            ),
+            (
+                direct_target(DirectIo::Pty),
+                true,
+                ExecutionMode::DirectPty,
+                "[ -t 0 ] || exec < /dev/null",
+            ),
+            (
+                direct_target(DirectIo::Stream),
+                false,
+                ExecutionMode::DirectStream,
+                "} </dev/null; exec -- ",
+            ),
+        ] {
+            let (plan, _sink) = prepare_with(
+                &env,
+                target,
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                stdin_is_terminal,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.mode(), expected_mode);
+            assert_eq!(plan.execution().mode(), expected_mode);
+            assert!(
+                plan.execution().as_str().contains(expected_fragment),
+                "{expected_mode:?}: {}",
+                plan.execution().as_str()
+            );
+            assert!(
+                matches!(
+                    &plan.config().spec.image,
+                    microsandbox_types::RootfsSource::Oci(oci) if oci.reference == "example/app:dev"
+                ),
+                "unexpected rootfs image: {:?}",
+                plan.config().spec.image
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_base_network_and_credential_overlay_and_emits_image_requests_after_network_notices()
+     {
+        let mut env = TestEnv::new();
+        let preflight = env.write_alpha_credential("ALPHA_OVERLAY_ENV", true);
+
+        let mut stub = stub_image();
+        let mut labels = HashMap::new();
+        labels.insert(
+            format!(
+                "{}image.example",
+                crate::image_requests::REQUEST_LABEL_PREFIX
+            ),
+            "api.example.com".to_string(),
+        );
+        stub.request_labels = Some(("example/app:dev".to_string(), labels));
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git", "--publish", "8080:80"]),
+            preflight,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let notices = plan.notices();
+        let banner_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> agent-vm-"))
+            .expect("launch_banner");
+        let boot_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> Boot image:"))
+            .expect("boot_notice");
+        let repo_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> GitHub repo scope"))
+            .expect("repo_scope_notice");
+        let creds_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> Agent credentials:"))
+            .expect("creds_notice");
+        let git_id_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> Git author identity:"))
+            .expect("git_identity_notice");
+        let net_pos = notices
+            .iter()
+            .position(|l| l.contains("Publishing host") && l.contains(":8080"))
+            .expect("network_plan notice");
+        let req_pos = notices
+            .iter()
+            .position(|l| l.contains("api.example.com"))
+            .expect("image_requests notice");
+        assert!(banner_pos < boot_pos);
+        assert!(boot_pos < repo_pos);
+        assert!(repo_pos < creds_pos);
+        assert!(creds_pos < git_id_pos);
+        assert!(git_id_pos < net_pos);
+        assert!(net_pos < req_pos);
+
+        let network_str = serde_json::to_value(&plan.config().spec.network)
+            .unwrap()
+            .to_string();
+        assert!(
+            network_str.contains("8080"),
+            "published port missing from SandboxConfig network: {network_str}"
+        );
+        assert!(
+            network_str.contains("api.alpha.example"),
+            "authorized credential overlay missing from SandboxConfig network: {network_str}"
+        );
+        assert!(
+            plan.config()
+                .spec
+                .env
+                .iter()
+                .any(|entry| entry.key == "ALPHA_OVERLAY_ENV"),
+            "authorized credential sentinel env missing from SandboxConfig env: {:?}",
+            plan.config().spec.env
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_starts_live_session_and_adopts_recorded_allowances() {
+        let env = TestEnv::new();
+        let store = crate::allowances::host_store_handle();
+        let entry = crate::egress_policy::Allowance::parse("api.recorded.example").unwrap();
+        crate::allowances::record(store, &env.project, &entry, 1_000)
+            .await
+            .unwrap();
+
+        let mut stub = stub_image();
+        let mut labels = HashMap::new();
+        labels.insert(
+            format!(
+                "{}image.unadopted",
+                crate::image_requests::REQUEST_LABEL_PREFIX
+            ),
+            "api.unadopted.example".to_string(),
+        );
+        stub.request_labels = Some(("example/app:dev".to_string(), labels));
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let socket_path = plan
+            .session()
+            .sessions_dir()
+            .join(format!("{}.sock", plan.session_id().as_str()));
+        assert!(
+            socket_path.exists(),
+            "LiveSession socket must exist after prepare: {}",
+            socket_path.display()
+        );
+        assert!(
+            plan.live_allowances().holds(&entry),
+            "ADR-0064: LiveSession must adopt boot recorded allowance"
+        );
+        let network_json = serde_json::to_value(&plan.config().spec.network)
+            .unwrap()
+            .to_string();
+        assert!(
+            network_json.contains("api.recorded.example"),
+            "recorded allowance must be adopted into SandboxConfig network: {network_json}"
+        );
+        let notices = plan.notices();
+        let recorded_pos = notices
+            .iter()
+            .position(|l| l.contains("api.recorded.example"))
+            .expect("recorded allowance notice");
+        let req_pos = notices
+            .iter()
+            .position(|l| l.contains("api.unadopted.example"))
+            .expect("image_requests notice");
+        assert!(
+            recorded_pos < req_pos,
+            "network/recorded allowance notices must precede image_requests notices: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_captures_prompt_and_notify_typo_warnings_for_all_execution_modes() {
+        let mut env = TestEnv::new();
+        env._guard.set_var(crate::access_prompt::SETTING, "bogus");
+        env._guard
+            .set_var(crate::notify::NO_NOTIFICATIONS_SETTING, "bogus");
+        env._guard
+            .set_var(crate::notify::terminal::TERMINAL_SETTING, "bogus");
+
+        for (target, stdin_is_terminal, expected_mode) in [
+            (tool_target(), true, ExecutionMode::ToolAttach),
+            (tool_target(), false, ExecutionMode::ToolStream),
+            (direct_target(DirectIo::Pty), true, ExecutionMode::DirectPty),
+            (
+                direct_target(DirectIo::Stream),
+                false,
+                ExecutionMode::DirectStream,
+            ),
+        ] {
+            let (plan, _sink) = prepare_with(
+                &env,
+                target,
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                stdin_is_terminal,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.mode(), expected_mode);
+            let prompt_warning = plan
+                .access_prompt_warning()
+                .expect("access_prompt typo warning captured");
+            assert!(
+                prompt_warning.contains(crate::access_prompt::SETTING),
+                "{expected_mode:?} unexpected access_prompt warning: {prompt_warning}"
+            );
+            let notify_joined = plan.notify_warnings().join("\n");
+            assert!(
+                notify_joined.contains(crate::notify::NO_NOTIFICATIONS_SETTING),
+                "{expected_mode:?} missed notify warning: {notify_joined}"
+            );
+            assert!(
+                notify_joined.contains(crate::notify::terminal::TERMINAL_SETTING),
+                "{expected_mode:?} missed notify terminal warning: {notify_joined}"
+            );
+            let pre_create = plan.notices().join("\n");
+            assert!(
+                !pre_create.contains(crate::access_prompt::SETTING)
+                    && !pre_create.contains(crate::notify::NO_NOTIFICATIONS_SETTING),
+                "{expected_mode:?} emitted post-create typo warnings prematurely: {pre_create}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_checks_sentinel_env_false_against_stub_image_env() {
+        let mut env = TestEnv::new();
+
+        // 1. Collision: image defines the credential env var -> error, and
+        //    pre-failure notices were already streamed to the live sink.
+        let preflight = env.write_alpha_credential("ALPHA_TEST_ENV", false);
+        let mut stub = stub_image();
+        stub.image_env = Some(vec![
+            "PATH=/usr/bin:/bin".to_string(),
+            "ALPHA_TEST_ENV=baked-in-image".to_string(),
+        ]);
+        let (result, sink) = prepare_with_sink(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("expected sentinelEnv: false collision to fail"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("sentinelEnv: false") && msg.contains("ALPHA_TEST_ENV"),
+            "unexpected error: {msg}"
+        );
+        let streamed = String::from_utf8_lossy(&sink);
+        assert!(
+            streamed.contains("==> agent-vm-"),
+            "banner must stream before partial failure: {streamed}"
+        );
+        assert!(
+            streamed.contains("==> Boot image:"),
+            "boot notice must stream before partial failure: {streamed}"
+        );
+        assert!(
+            streamed.contains("==> GitHub repo scope"),
+            "repo scope notice must stream before partial failure: {streamed}"
+        );
+        assert!(
+            streamed.contains("==> Agent credentials:"),
+            "creds notice must stream before partial failure: {streamed}"
+        );
+        assert!(
+            streamed.contains("==> Git author identity:"),
+            "git identity notice must stream before partial failure: {streamed}"
+        );
+
+        // 2. Non-colliding: image env does not define ALPHA_TEST_ENV -> passes
+        //    and does not inject a sentinel env entry.
+        let preflight = env.write_alpha_credential("ALPHA_TEST_ENV", false);
+        let mut stub = stub_image();
+        stub.image_env = Some(vec!["PATH=/usr/bin:/bin".to_string()]);
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await
+        .expect("non-colliding sentinelEnv: false must succeed");
+        assert!(
+            !plan
+                .config()
+                .spec
+                .env
+                .iter()
+                .any(|entry| entry.key == "ALPHA_TEST_ENV"),
+            "sentinelEnv: false must not inject guest env var: {:?}",
+            plan.config().spec.env
+        );
+
+        // 3. Fail-closed: stub image_env: None must fail closed without
+        //    falling back to the host OCI GlobalCache.
+        let preflight = env.write_alpha_credential("ALPHA_TEST_ENV", false);
+        let mut stub = stub_image();
+        stub.image_env = None;
+        let err = match prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected image_env: None to fail closed for sentinelEnv: false"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("the boot image's environment could not be read"),
+            "unexpected fail-closed error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_disarms_notice_recording_on_early_error() {
+        let env = TestEnv::new();
+        let mut sink = Vec::new();
+        let mut notices = LaunchNotices::new(&mut sink);
+        let args = env.args(&["--no-git", "--allow-egress", "not a valid host!!!"]);
+        let resources = args.resource_ceiling().unwrap();
+        let set_scopes = SetScopes::empty();
+        let result = LaunchPlan::prepare(
+            LaunchInputs {
+                target: direct_target(DirectIo::Stream),
+                image: ImageAcquisition::TestStub(Box::new(stub_image())),
+                user_network: None,
+                user_mounts: None,
+                set_scopes: &set_scopes,
+                credential_preflight: CredentialPreflight::none(),
+                resources,
+                trusted_sources: Vec::new(),
+                args,
+                project: &env.project,
+                stdin_is_terminal: false,
+            },
+            &mut notices,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            !notices.is_recording(),
+            "failed prepare must disarm LaunchNotices recording via RAII guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_invalid_network_and_mount_before_creating_session_state() {
+        for bad_args in [
+            &["--no-git", "--allow-egress", "not a valid host!!!"][..],
+            &["--no-git", "--mount", "relative/host:/guest"][..],
+        ] {
+            let env = TestEnv::new();
+            let expected_session = ProjectSession::for_project(&env.project).unwrap();
+            let (result, _sink) = prepare_with_sink(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                env.args(bad_args),
+                CredentialPreflight::none(),
+                false,
+            )
+            .await;
+            assert!(result.is_err(), "expected refusal for {bad_args:?}");
+            assert!(
+                !expected_session.state_dir.exists(),
+                "refused {bad_args:?} must not create state_dir: {}",
+                expected_session.state_dir.display()
+            );
+            assert!(
+                !expected_session.sessions_dir().exists(),
+                "refused {bad_args:?} must not start LiveSession: {}",
+                expected_session.sessions_dir().display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_emits_debug_config_json_and_guest_command() {
+        let mut env = TestEnv::new();
+        env._guard.set_var("AGENT_VM_DEBUG_CONFIG", "1");
+        // Set typo env vars too so we verify post-create typo warnings do not
+        // appear ahead of `[debug] sandbox config JSON:`.
+        env._guard.set_var(crate::access_prompt::SETTING, "bogus");
+        env._guard
+            .set_var(crate::notify::NO_NOTIFICATIONS_SETTING, "bogus");
+
+        // 1. Direct command with non-empty argv + unredacted image.
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+        let notices = plan.notices();
+        let json_pos = notices
+            .iter()
+            .position(|l| l.starts_with("[debug] sandbox config JSON: "))
+            .expect("debug sandbox config JSON block");
+        let cmd_pos = notices
+            .iter()
+            .position(|l| l == "[debug] guest command: echo hi")
+            .expect("debug guest command with argv");
+        assert!(json_pos < cmd_pos);
+        let parsed: serde_json::Value = serde_json::from_str(
+            notices[json_pos]
+                .strip_prefix("[debug] sandbox config JSON: ")
+                .unwrap(),
+        )
+        .expect("debug sandbox config JSON must parse");
+        assert_eq!(
+            parsed.pointer("/image/Oci/reference"),
+            Some(&serde_json::Value::String("example/app:dev".to_string()))
+        );
+        assert!(
+            !notices[..json_pos]
+                .iter()
+                .any(|l| l.contains(crate::access_prompt::SETTING)
+                    || l.contains(crate::notify::NO_NOTIFICATIONS_SETTING)),
+            "typo warnings must not precede debug config JSON"
+        );
+
+        // 2. Empty argv (direct command with no args) + redacted default-tier image.
+        let mut redacted_stub = stub_image();
+        redacted_stub.boot =
+            crate::boot_image::select(None, ConfiguredTiers::Unreadable, &env.project).unwrap();
+        assert!(redacted_stub.boot.label().is_redacted());
+        let bare_direct = LaunchTarget::Direct {
+            command: DirectCommand::from_os_args(vec!["true".into()]).unwrap(),
+            terminal: DirectIo::Stream,
+            grant: CatalogGrant::none_for_tests(),
+        };
+        let (plan, _sink) = prepare_with(
+            &env,
+            bare_direct,
+            redacted_stub,
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+        let notices = plan.notices();
+        let json_block = notices
+            .iter()
+            .find(|l| l.starts_with("[debug] sandbox config JSON: "))
+            .expect("redacted debug JSON block");
+        let parsed: serde_json::Value = serde_json::from_str(
+            json_block
+                .strip_prefix("[debug] sandbox config JSON: ")
+                .unwrap(),
+        )
+        .expect("redacted debug JSON must parse");
+        assert_eq!(
+            parsed.pointer("/image/Oci/reference"),
+            Some(&serde_json::Value::String(
+                crate::debug_config::REDACTED_REFERENCE.to_string()
+            ))
+        );
+        assert!(
+            !json_block.contains("example/app:dev"),
+            "redacted default-tier image ref must not leak into debug JSON: {json_block}"
+        );
+        assert!(
+            notices.iter().any(|l| l == "[debug] guest command: true"),
+            "empty-argv command must emit bare command without trailing space: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_preserves_pull_policy_and_insecure_registry_from_image_adapter() {
+        let env = TestEnv::new();
+
+        let mut insecure_stub = stub_image();
+        insecure_stub.pull_policy = PullPolicy::Always;
+        insecure_stub.is_local_registry = true;
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            insecure_stub,
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.config().spec.pull_policy, PullPolicy::Always);
+        let config_debug = format!("{:?}", plan.config());
+        assert!(
+            config_debug.contains("insecure: true"),
+            "insecure registry flag missing from SandboxConfig: {config_debug}"
+        );
+
+        let mut secure_stub = stub_image();
+        secure_stub.pull_policy = PullPolicy::IfMissing;
+        secure_stub.is_local_registry = false;
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            secure_stub,
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.config().spec.pull_policy, PullPolicy::IfMissing);
+        let config_debug = format!("{:?}", plan.config());
+        assert!(
+            config_debug.contains("insecure: false"),
+            "insecure registry access must never be unconditional: {config_debug}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_unbooted_launch_plan_releases_image_barrier_before_live_session() {
+        let env = TestEnv::new();
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let expected_socket_holder: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let events_hook = Arc::clone(&events);
+        let socket_hook = Arc::clone(&expected_socket_holder);
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            let socket_path = socket_hook
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("socket path recorded before drop");
+            assert!(
+                socket_path.exists(),
+                "image barrier must drop BEFORE LiveSession unlinks its socket"
+            );
+            events_hook.lock().unwrap().push("image_barrier");
+        }));
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let socket_path = plan
+            .session()
+            .sessions_dir()
+            .join(format!("{}.sock", plan.session_id().as_str()));
+        *expected_socket_holder.lock().unwrap() = Some(socket_path.clone());
+        assert!(socket_path.exists());
+
+        drop(plan);
+
+        assert_eq!(*events.lock().unwrap(), vec!["image_barrier"]);
+        assert!(
+            !socket_path.exists(),
+            "dropping unbooted LaunchPlan must unlink LiveSession socket: {}",
+            socket_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_resources_drop_order_releases_image_barrier_before_credentials_and_live_session()
+     {
+        struct RecordingCredentialSource {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            socket_path: PathBuf,
+        }
+
+        impl CredentialSource for RecordingCredentialSource {
+            fn resolve(&self, _service: &ServiceName) -> Resolved {
+                Resolved::Missing
+            }
+        }
+
+        impl Drop for RecordingCredentialSource {
+            fn drop(&mut self) {
+                assert!(
+                    self.socket_path.exists(),
+                    "credential source must drop BEFORE LiveSession unlinks its socket"
+                );
+                self.events.lock().unwrap().push("credential_source");
+            }
+        }
+
+        let env = TestEnv::new();
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        let network_plan =
+            crate::network::Plan::from_args(env.args(&["--no-git"]).network, None, None, None)
+                .unwrap();
+        let live = LiveSession::start(
+            &session,
+            crate::session_control::LiveSetup {
+                project: &env.project,
+                store: crate::allowances::host_store_handle(),
+                plan: network_plan.live_policy_plan(None),
+            },
+        )
+        .await;
+        let socket_path = session
+            .sessions_dir()
+            .join(format!("{}.sock", live.session_id().as_str()));
+        assert!(socket_path.exists());
+
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_img = Arc::clone(&events);
+        let socket_img = socket_path.clone();
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            assert!(
+                socket_img.exists(),
+                "image barrier must drop BEFORE LiveSession unlinks its socket"
+            );
+            events_img.lock().unwrap().push("prepared_image");
+        }));
+
+        let (launch_credentials, _, credential_sessions) = CredentialPreflight::none()
+            .resolve(MissingCredentialPolicy::Fail)
+            .unwrap();
+        let resources = PreparedResources {
+            prepared_image: PreparedImage::Stub(Box::new(stub)),
+            _snap_guard: SnapshotGuard(None),
+            launch_credentials,
+            credential_source: Some(Arc::new(RecordingCredentialSource {
+                events: Arc::clone(&events),
+                socket_path: socket_path.clone(),
+            })),
+            credential_sessions,
+            live,
+        };
+
+        drop(resources);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["prepared_image", "credential_source"]
+        );
+        assert!(!socket_path.exists());
+    }
+
+    #[test]
+    fn agent_shell_line_render_binds_each_execution_mode_structurally() {
+        for (mode, expects_reserved_stdin) in [
+            (ExecutionMode::ToolAttach, false),
+            (ExecutionMode::ToolStream, false),
+            (ExecutionMode::DirectPty, false),
+            (ExecutionMode::DirectStream, true),
+        ] {
+            let execution = AgentShellLine {
+                mode,
+                project_guest_path: "/work/proj",
+                image: "stub-image",
+                command: "cat",
+                args: &[],
+            }
+            .render();
+            assert_eq!(execution.mode(), mode);
+            let argv = match execution {
+                PreparedExecution::ToolAttach(a) => {
+                    assert_eq!(mode, ExecutionMode::ToolAttach);
+                    a.into_bash_argv()
+                }
+                PreparedExecution::ToolStream(a) => {
+                    assert_eq!(mode, ExecutionMode::ToolStream);
+                    a.into_bash_argv()
+                }
+                PreparedExecution::DirectPty(a) => {
+                    assert_eq!(mode, ExecutionMode::DirectPty);
+                    a.into_bash_argv()
+                }
+                PreparedExecution::DirectStream(a) => {
+                    assert_eq!(mode, ExecutionMode::DirectStream);
+                    a.into_bash_argv()
+                }
+            };
+            assert_eq!(argv.len(), 2);
+            assert_eq!(argv[0], "-c");
+            if expects_reserved_stdin {
+                assert!(argv[1].contains("} </dev/null; exec -- "));
+            } else {
+                assert!(argv[1].contains("[ -t 0 ] || exec < /dev/null"));
+            }
+        }
+    }
+}

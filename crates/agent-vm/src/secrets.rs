@@ -1250,7 +1250,7 @@ pub fn verify_snapshot(before: &HostCredsSnapshot) {
         }
     }
     if !changed.is_empty() {
-        // A `Drop` impl (`SnapshotGuard` in run.rs) has nowhere to propagate
+        // A `Drop` impl (`SnapshotGuard` in launch_plan.rs) has nowhere to propagate
         // to and must never panic — which `eprintln` does on a stderr write
         // error, converting a clean launch failure back into an abrupt
         // exit-101 panic instead (issue #70). This safety-net notice is

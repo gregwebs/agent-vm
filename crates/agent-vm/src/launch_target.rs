@@ -66,7 +66,7 @@ impl LaunchTarget {
         matches!(self, Self::Direct { .. })
     }
 
-    pub(crate) fn into_parts(self) -> (CatalogGrant, GuestInvocation) {
+    pub(crate) fn into_parts(self, stdin_is_terminal: bool) -> (CatalogGrant, GuestInvocation) {
         match self {
             Self::Direct {
                 command,
@@ -77,8 +77,7 @@ impl LaunchTarget {
                     display: crate::config::escape_str(command.program()),
                     program: command.program,
                     argv: command.args,
-                    guard: ProgramGuard::Direct,
-                    direct_io: Some(terminal),
+                    mode: crate::launch_plan::ExecutionMode::for_direct(terminal),
                 };
                 (grant, invocation)
             }
@@ -114,10 +113,7 @@ impl LaunchTarget {
                     program: tool.command().to_owned(),
                     display: tool.command().to_owned(),
                     argv: crate::run::inner_argv(tool, tool_args),
-                    guard: ProgramGuard::ImageContract,
-                    // A tool launch keeps the legacy stdin-only predicate; only a
-                    // direct command carries a resolved terminal mode.
-                    direct_io: None,
+                    mode: crate::launch_plan::ExecutionMode::for_tool(stdin_is_terminal),
                 };
                 (grant, invocation)
             }
@@ -166,6 +162,11 @@ impl CatalogGrant {
             guest_env: BTreeMap::new(),
             tool_egress: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn none_for_tests() -> Self {
+        Self::none()
     }
 
     /// A direct command's grant: the **authored** `default_tools` closure and
@@ -256,10 +257,7 @@ pub(crate) struct GuestInvocation {
     program: String,
     display: String,
     argv: Vec<String>,
-    guard: ProgramGuard,
-    /// `Some` only for a direct launch, whose I/O mode was resolved before any
-    /// runtime setup. `None` means "keep the legacy selection".
-    direct_io: Option<crate::direct_terminal::DirectIo>,
+    mode: crate::launch_plan::ExecutionMode,
 }
 
 impl GuestInvocation {
@@ -272,11 +270,12 @@ impl GuestInvocation {
     pub(crate) fn argv(&self) -> &[String] {
         &self.argv
     }
-    pub(crate) fn guard(&self) -> ProgramGuard {
-        self.guard
+    pub(crate) fn mode(&self) -> crate::launch_plan::ExecutionMode {
+        self.mode
     }
-    pub(crate) fn direct_io(&self) -> Option<crate::direct_terminal::DirectIo> {
-        self.direct_io
+    #[cfg(test)]
+    pub(crate) fn guard(&self) -> ProgramGuard {
+        self.mode.program_guard()
     }
 }
 
@@ -328,7 +327,7 @@ mod tests {
         };
         assert!(target.requested_services().is_empty());
         assert!(target.is_direct());
-        let (grant, invocation) = target.into_parts();
+        let (grant, invocation) = target.into_parts(true);
         assert_eq!(grant.provisioned().iter().count(), 0);
         assert_eq!(grant.required().iter().count(), 0);
         assert!(grant.persist().is_empty());
@@ -386,7 +385,7 @@ mod tests {
             entry: Box::new(entry),
             tool_args: Vec::new(),
         }
-        .into_parts();
+        .into_parts(false);
         assert_eq!(grant.mounts(), &expected);
         // Both the own and the inherited declaration are present, in arena order.
         let guests: Vec<String> = grant
@@ -404,11 +403,11 @@ mod tests {
             terminal: crate::direct_terminal::DirectIo::Stream,
             grant: CatalogGrant::none(),
         }
-        .into_parts();
+        .into_parts(true);
         assert!(grant.mounts().is_empty());
         assert_eq!(
-            invocation.direct_io(),
-            Some(crate::direct_terminal::DirectIo::Stream),
+            invocation.mode(),
+            crate::launch_plan::ExecutionMode::DirectStream,
             "lowering must carry the resolved mode, not default it"
         );
     }
@@ -418,9 +417,14 @@ mod tests {
     #[test]
     fn both_direct_modes_survive_lowering() {
         use crate::direct_terminal::DirectIo;
-        for (mode, argv) in [
-            (DirectIo::Pty, vec!["x", ""]),
-            (DirectIo::Stream, vec!["--tty", "-T"]),
+        use crate::launch_plan::ExecutionMode;
+        for (terminal, expected_mode, argv) in [
+            (DirectIo::Pty, ExecutionMode::DirectPty, vec!["x", ""]),
+            (
+                DirectIo::Stream,
+                ExecutionMode::DirectStream,
+                vec!["--tty", "-T"],
+            ),
         ] {
             let command = DirectCommand::from_os_args(
                 std::iter::once("日本語".to_string())
@@ -431,11 +435,11 @@ mod tests {
             .unwrap();
             let (grant, invocation) = LaunchTarget::Direct {
                 command,
-                terminal: mode,
+                terminal,
                 grant: CatalogGrant::none(),
             }
-            .into_parts();
-            assert_eq!(invocation.direct_io(), Some(mode));
+            .into_parts(false);
+            assert_eq!(invocation.mode(), expected_mode);
             assert_eq!(invocation.guard(), ProgramGuard::Direct);
             assert_eq!(invocation.program(), "日本語");
             assert_eq!(
@@ -485,7 +489,7 @@ mod tests {
                     .collect::<BTreeSet<_>>(),
                 names
             );
-            let (grant, invocation) = target.into_parts();
+            let (grant, invocation) = target.into_parts(false);
             assert_eq!(grant.provisioned(), provisioned);
             assert_eq!(grant.required(), required);
             assert_eq!(grant.persist(), persist);
@@ -503,9 +507,9 @@ mod tests {
             assert_eq!(invocation.argv(), argv);
             assert_eq!(invocation.guard(), ProgramGuard::ImageContract);
             assert_eq!(
-                invocation.direct_io(),
-                None,
-                "a catalog launch carries no terminal mode; its selection stays legacy"
+                invocation.mode(),
+                crate::launch_plan::ExecutionMode::ToolStream,
+                "a catalog launch resolves from stdin_is_terminal"
             );
         }
     }
@@ -563,7 +567,7 @@ mod tests {
             entry: Box::new(entry),
             tool_args: tool_args.clone(),
         };
-        let (grant, invocation) = target.into_parts();
+        let (grant, invocation) = target.into_parts(false);
         assert_eq!(
             grant.provisioned().iter().collect::<Vec<_>>(),
             [CredentialProvider::Anthropic, CredentialProvider::OpenAi],
@@ -623,7 +627,7 @@ mod tests {
             terminal: crate::direct_terminal::DirectIo::Stream,
             grant: CatalogGrant::none(),
         }
-        .into_parts();
+        .into_parts(false);
         assert!(grant.authorized_tool_egress().is_none());
     }
 }

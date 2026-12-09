@@ -28,6 +28,8 @@ use anyhow::{Context, Result};
 /// `emit_launch_notices_to` precedent.
 pub(crate) struct LaunchNotices<W> {
     sink: W,
+    #[cfg(test)]
+    recorded: Option<Vec<String>>,
 }
 
 impl LaunchNotices<std::io::Stderr> {
@@ -60,7 +62,35 @@ impl NoticeSink for std::io::Stderr {
 
 impl<W: std::io::Write> LaunchNotices<W> {
     pub(crate) fn new(sink: W) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            #[cfg(test)]
+            recorded: None,
+        }
+    }
+
+    /// Arm notice recording for the lifetime of the returned guard while
+    /// continuing to stream every notice to the underlying sink immediately.
+    /// Dropping the guard (including on early `Err`) automatically disarms
+    /// recording so a reused `LaunchNotices` never leaks stale recorded lines.
+    #[cfg(test)]
+    pub(crate) fn record(&mut self) -> NoticeRecording<'_, W> {
+        self.recorded = Some(Vec::new());
+        NoticeRecording { notices: self }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recorded.is_some()
+    }
+
+    /// Return a raw `std::io::Write` adapter that buffers per line and streams
+    /// each complete line to the underlying sink in one `write_all`.
+    pub(crate) fn raw_writer(&mut self) -> RawNoticeWriter<'_, W> {
+        RawNoticeWriter {
+            notices: self,
+            pending: Vec::new(),
+        }
     }
 
     /// Deliver one notice line.
@@ -105,7 +135,104 @@ impl<W: std::io::Write> LaunchNotices<W> {
         rendered.push('\n');
         self.sink
             .write_all(rendered.as_bytes())
-            .with_context(|| format!("writing the launch notice {:?}", rendered.trim_end()))
+            .with_context(|| format!("writing the launch notice {:?}", rendered.trim_end()))?;
+        #[cfg(test)]
+        if let Some(recorded) = &mut self.recorded {
+            recorded.push(line.to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// RAII recording scope over [`LaunchNotices`]: disarms recording on drop so
+/// early `Err` returns cannot leave recording armed on a reused sink.
+#[cfg(test)]
+pub(crate) struct NoticeRecording<'a, W: std::io::Write> {
+    notices: &'a mut LaunchNotices<W>,
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> NoticeRecording<'_, W> {
+    pub(crate) fn finish(self) -> Vec<String> {
+        self.notices.recorded.take().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> std::ops::Deref for NoticeRecording<'_, W> {
+    type Target = LaunchNotices<W>;
+
+    fn deref(&self) -> &Self::Target {
+        self.notices
+    }
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> std::ops::DerefMut for NoticeRecording<'_, W> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.notices
+    }
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> Drop for NoticeRecording<'_, W> {
+    fn drop(&mut self) {
+        self.notices.recorded = None;
+    }
+}
+
+/// Raw `std::io::Write` adapter over [`LaunchNotices`] for callers that format
+/// their own lines (such as `network::Plan::emit_launch_notices_to` and
+/// `BootPlan::prepare_runtime`). Buffers until `\n` so each line goes to the
+/// underlying sink in a single `write_all`, matching [`LaunchNotices::emit`].
+pub(crate) struct RawNoticeWriter<'a, W: std::io::Write> {
+    notices: &'a mut LaunchNotices<W>,
+    pending: Vec<u8>,
+}
+
+impl<W: std::io::Write> RawNoticeWriter<'_, W> {
+    fn flush_line(&mut self, include_newline: bool) -> std::io::Result<()> {
+        if !include_newline && self.pending.is_empty() {
+            return Ok(());
+        }
+        let line_len = self.pending.len();
+        if include_newline {
+            self.pending.push(b'\n');
+        }
+        let result = self.notices.sink.write_all(&self.pending);
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(recorded) = &mut self.notices.recorded
+        {
+            recorded.push(String::from_utf8_lossy(&self.pending[..line_len]).into_owned());
+        }
+        let _ = line_len;
+        self.pending.clear();
+        result
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for RawNoticeWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut remaining = buf;
+        while let Some(newline) = remaining.iter().position(|&b| b == b'\n') {
+            self.pending.extend_from_slice(&remaining[..newline]);
+            self.flush_line(true)?;
+            remaining = &remaining[newline + 1..];
+        }
+        self.pending.extend_from_slice(remaining);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_line(false)?;
+        self.notices.sink.flush()
+    }
+}
+
+impl<W: std::io::Write> Drop for RawNoticeWriter<'_, W> {
+    fn drop(&mut self) {
+        let _ = self.flush_line(false);
     }
 }
 
