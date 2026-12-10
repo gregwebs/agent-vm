@@ -378,3 +378,120 @@ fn an_uncaptured_tier_reaches_the_same_store() {
     let named = fs::metadata(f.store()).unwrap();
     assert_eq!(facts.identity(), (named.dev(), named.ino()));
 }
+
+/// The admitted store, or a panic saying why the walk refused it (`StoreDir` has
+/// no `Debug`, so `expect` is unavailable).
+fn admitted(f: &Fixture) -> StoreDir {
+    match f.inspect() {
+        Ok(Some(dir)) => dir,
+        Ok(None) => panic!("the walk must admit the store"),
+        Err(error) => panic!("the walk must admit the store, refused {error:?}"),
+    }
+}
+
+/// §1.6.3's reader fence, statement for statement: a healthy store with a held
+/// lock is anchored; `projects/` made writable is untrusted; a store renamed
+/// aside and recreated, a held lock's name replaced by another file, and that
+/// name made a symlink are all displaced — never absent.
+#[test]
+fn the_reader_fence_reports_what_head_reported() {
+    use crate::config_authority::AuthorityRefusal;
+    use crate::host_paths::FileIdentity;
+
+    if !not_root() {
+        return;
+    }
+    let f = Fixture::new();
+    f.store_only(0o700);
+    let lock_name = crate::config_pins::LOCK_FILE;
+    let lock_path = f.store().join(lock_name);
+    fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let held = fs::symlink_metadata(&lock_path).unwrap();
+    let held = FileIdentity {
+        dev: held.dev(),
+        ino: held.ino(),
+    };
+
+    // A healthy store is anchored, with and without a held lock.
+    let dir = admitted(&f);
+    dir.verify_store_anchored(None)
+        .expect("a healthy store is anchored");
+    dir.verify_store_anchored(Some((std::ffi::OsStr::new(lock_name), held)))
+        .expect("a healthy store and its held lock are anchored");
+
+    // `projects/` made writable after the walk is untrusted, not displaced: the
+    // fence re-measures authority, as HEAD's did.
+    fs::set_permissions(f.projects(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        matches!(
+            dir.verify_store_anchored(None),
+            Err(super::StoreFence::Untrusted(AuthorityRefusal::DirWritable))
+        ),
+        "a writable projects directory is untrusted"
+    );
+    fs::set_permissions(f.projects(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir.verify_store_anchored(None)
+        .expect("restoring the mode re-anchors the walk");
+
+    // The opened store made writable after the walk is untrusted for the same reason: the
+    // fence re-measures the store descriptor's own authority too, not `projects/` alone.
+    fs::set_permissions(f.store(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        matches!(
+            dir.verify_store_anchored(None),
+            Err(super::StoreFence::Untrusted(AuthorityRefusal::DirWritable))
+        ),
+        "a writable store is untrusted"
+    );
+    fs::set_permissions(f.store(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir.verify_store_anchored(None)
+        .expect("restoring the store's mode re-anchors the walk");
+
+    // A store renamed aside and recreated under the same name is displaced.
+    let moved = f.home.join("moved-store");
+    fs::rename(f.store(), &moved).unwrap();
+    fs::create_dir(f.store()).unwrap();
+    fs::set_permissions(f.store(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(
+            dir.verify_store_anchored(None),
+            Err(super::StoreFence::Displaced)
+        ),
+        "a replaced store is displaced"
+    );
+    fs::remove_dir(f.store()).unwrap();
+    fs::rename(&moved, f.store()).unwrap();
+    dir.verify_store_anchored(None)
+        .expect("restoring the store re-anchors the walk");
+
+    // A held lock's name replaced by another file is displaced.
+    let replacement = f.home.join("replacement.lock");
+    fs::write(&replacement, b"").unwrap();
+    fs::rename(&replacement, &lock_path).unwrap();
+    assert!(
+        matches!(
+            dir.verify_store_anchored(Some((std::ffi::OsStr::new(lock_name), held))),
+            Err(super::StoreFence::Displaced)
+        ),
+        "a replaced lock is displaced"
+    );
+
+    // ... and so is that name made a symlink, whatever it points at.
+    let target = f.home.join("lock-target");
+    fs::write(&target, b"").unwrap();
+    fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+    let linked = fs::metadata(&lock_path).unwrap();
+    let linked = FileIdentity {
+        dev: linked.dev(),
+        ino: linked.ino(),
+    };
+    assert!(
+        matches!(
+            dir.verify_store_anchored(Some((std::ffi::OsStr::new(lock_name), linked))),
+            Err(super::StoreFence::Displaced)
+        ),
+        "a symlinked lock is displaced even when the identity matches"
+    );
+}

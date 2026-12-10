@@ -2,15 +2,16 @@
 //! shares. The writer half is `walk_for`/`verify_anchored` in the parent; readers apply HEAD's
 //! reader rule (§1.6.2).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::Level;
 use crate::config_authority::{AuthorityRefusal, authority_dir_refusal};
+use crate::host_paths::{FileIdentity, OpenedDirFacts};
 use crate::project_config::{ProjectTierPaths, RouteAnchor};
 
 /// Which syscall of the walk failed.
@@ -25,10 +26,11 @@ pub(crate) enum RouteCall {
 /// renders these in its own HEAD words (§1.7).
 #[derive(Debug)]
 pub(crate) enum InspectError {
-    /// The tier's path has no store directory, parent or name. (A unit variant in this
-    /// phase: the `config.toml` load renders all three as HEAD's one no-parent sentence.
-    /// Phase 3 adds the `&'static str` text the pin store renders, with its first reader.)
-    NoStorePath,
+    /// The tier's path has no store directory, parent or name. The text is HEAD's own
+    /// (`config_pins/store.rs`: "the store has no directory" and its two siblings), which
+    /// the pin store renders unchanged; the `config.toml` load renders all three as
+    /// HEAD's one no-parent sentence.
+    NoStorePath(&'static str),
     /// `call` on `level` failed with `errno`. `entry` is what the no-follow stat said the
     /// name is, when it said anything (only for an `Open` of `projects` or the store).
     Call {
@@ -47,9 +49,89 @@ pub(crate) enum InspectError {
 
 /// The opened route down to one project store. Cannot be built outside this module.
 pub(crate) struct StoreDir {
+    pub(crate) projects_fd: OwnedFd,
     pub(crate) store_fd: OwnedFd,
-    /// `$HOME`, `.config`, `agent-vm` and `projects`, held for the walk's lifetime.
-    _held: Vec<OwnedFd>,
+    pub(crate) project_id: OsString,
+    /// The store directory in the caller's spelling (the tier's `config.parent()`).
+    pub(crate) store_dir: PathBuf,
+    pub(crate) store_dir_id: FileIdentity,
+    /// `fstat` of `store_fd` at open; each surface judges its authority in its own order.
+    pub(crate) store_facts: OpenedDirFacts,
+    pub(crate) euid: u32,
+    /// `$HOME`, `.config`, `agent-vm` (empty for an uncaptured test tier).
+    _upper: Vec<OwnedFd>,
+}
+
+/// What HEAD's reader fence found (§1.6.3).
+#[derive(Debug)]
+pub(crate) enum StoreFence {
+    Unreadable(anyhow::Error),
+    Untrusted(AuthorityRefusal),
+    Displaced,
+}
+
+impl StoreDir {
+    /// HEAD's reader fence, statement for statement (it was `VerifiedStoreDir::verify_anchored`,
+    /// `config_pins/store.rs:2264-2305`, and `VerifiedDir::verify_anchored`,
+    /// `github_repos/store.rs:630-671`): re-measure `projects/` and the store, state
+    /// `<project-id>` again from `projects_fd`, and state a held lock's name again from
+    /// `store_fd`. A replaced store or lock fails closed, never looks absent.
+    ///
+    /// The pin store's fence now has this owner rather than its own copy. The GitHub reader
+    /// still carries its own walk (`VerifiedDir`, `github_repos/store.rs:523-628`) and its own
+    /// copy of this fence (`github_repos/store.rs:659-704`) and moves onto this one in Phase 4.
+    ///
+    /// `$HOME`, `.config` and `agent-vm` are not re-measured: readers trust them by their
+    /// spelling (ADR-0040's accepted gap, ADR-0073), so this fence re-states the names
+    /// below `projects/` only.
+    pub(crate) fn verify_store_anchored(
+        &self,
+        lock: Option<(&OsStr, FileIdentity)>,
+    ) -> Result<(), StoreFence> {
+        let projects_facts =
+            crate::host_paths::opened_dir_facts(&self.projects_fd, &"the projects directory")
+                .map_err(StoreFence::Unreadable)?;
+        if let Some(refusal) = authority_dir_refusal(
+            crate::authority_manifest::dir_facts(&projects_facts),
+            self.euid,
+        ) {
+            return Err(StoreFence::Untrusted(refusal));
+        }
+        let store_facts = crate::host_paths::opened_dir_facts(&self.store_fd, &"the project store")
+            .map_err(StoreFence::Unreadable)?;
+        if let Some(refusal) = authority_dir_refusal(
+            crate::authority_manifest::dir_facts(&store_facts),
+            self.euid,
+        ) {
+            return Err(StoreFence::Untrusted(refusal));
+        }
+        let anchored = rustix::fs::statat(
+            &self.projects_fd,
+            &self.project_id,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|_| StoreFence::Displaced)?;
+        if FileType::from_raw_mode(anchored.st_mode) != FileType::Directory
+            || anchored.st_dev as u64 != self.store_dir_id.dev
+            || anchored.st_ino != self.store_dir_id.ino
+        {
+            return Err(StoreFence::Displaced);
+        }
+        if let Some((name, identity)) = lock {
+            let live = rustix::fs::statat(&self.store_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| StoreFence::Displaced)?;
+            let live_identity = FileIdentity {
+                dev: live.st_dev as u64,
+                ino: live.st_ino,
+            };
+            if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
+                || live_identity != identity
+            {
+                return Err(StoreFence::Displaced);
+            }
+        }
+        Ok(())
+    }
 }
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -62,10 +144,17 @@ pub(crate) fn inspect(
     euid: u32,
     label: &dyn Fn(&Path) -> String,
 ) -> Result<Option<StoreDir>, InspectError> {
-    let store_dir = route.config.parent().ok_or(InspectError::NoStorePath)?;
-    let projects_dir = store_dir.parent().ok_or(InspectError::NoStorePath)?;
-    let project_id = store_dir.file_name().ok_or(InspectError::NoStorePath)?;
-    let mut held = Vec::new();
+    let store_dir = route
+        .config
+        .parent()
+        .ok_or(InspectError::NoStorePath("the store has no directory"))?;
+    let projects_dir = store_dir
+        .parent()
+        .ok_or(InspectError::NoStorePath("the store has no parent"))?;
+    let project_id = store_dir
+        .file_name()
+        .ok_or(InspectError::NoStorePath("the store has no name"))?;
+    let mut upper = Vec::new();
     let projects_fd = match &route.route {
         RouteAnchor::Captured { home, .. } => {
             let mut dir = match rustix::fs::open(home, DIR_FLAGS, Mode::empty()) {
@@ -96,7 +185,7 @@ pub(crate) fn inspect(
                         });
                     }
                 };
-                held.push(std::mem::replace(&mut dir, next));
+                upper.push(std::mem::replace(&mut dir, next));
             }
             let fd = match open_no_follow_dir(
                 &dir,
@@ -106,7 +195,7 @@ pub(crate) fn inspect(
                 Some(fd) => fd,
                 None => return Ok(None),
             };
-            held.push(dir);
+            upper.push(dir);
             fd
         }
         // A hand-built test tier (`ProjectTierPaths::uncaptured`): HEAD opened
@@ -137,13 +226,21 @@ pub(crate) fn inspect(
         return Ok(None);
     };
     // Measured here so a non-directory is refused by the same function every reader uses;
-    // the facts themselves are each surface's to judge (Phase 3 keeps them).
-    crate::host_paths::opened_dir_facts(&store_fd, &label(store_dir))
+    // the facts themselves are each surface's to judge, in its own order.
+    let store_facts = crate::host_paths::opened_dir_facts(&store_fd, &label(store_dir))
         .map_err(InspectError::Measure)?;
-    held.push(projects_fd);
     Ok(Some(StoreDir {
+        projects_fd,
         store_fd,
-        _held: held,
+        project_id: project_id.to_os_string(),
+        store_dir: store_dir.to_path_buf(),
+        store_dir_id: FileIdentity {
+            dev: store_facts.dev,
+            ino: store_facts.ino,
+        },
+        store_facts,
+        euid,
+        _upper: upper,
     }))
 }
 

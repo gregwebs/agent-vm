@@ -4089,7 +4089,7 @@ fn store_route_error(
     };
     let kind = |errno: rustix::io::Errno| std::io::Error::from(errno).kind();
     match error {
-        InspectError::NoStorePath => R::NoParent,
+        InspectError::NoStorePath(_) => R::NoParent,
         InspectError::Call {
             level: Level::Home | Level::Config | Level::AgentVm,
             errno,
