@@ -1029,7 +1029,7 @@ impl Unavailable {
             Self::Missing => "missing".to_owned(),
             Self::NotTrusted(refusal) => format!(
                 "not trusted: {}",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::NotAFile => "not a regular file".to_owned(),
             Self::TooLarge => format!("larger than {MAX_SNAPSHOT_BYTES} byte(s)"),

@@ -1287,6 +1287,26 @@ fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
     }
 }
 
+/// #863 C9/B14: the pin store's oversized-manifest probe stays HEAD's 64-byte
+/// window, so a manifest whose `"v"` is not the leading key is still protected
+/// as `Newer` from `config rm`. The strict leading-key probe the other two
+/// stores use would call this one damage, which the removal may delete.
+#[test]
+fn an_oversized_manifest_with_a_later_v_in_the_window_is_newer() {
+    let f = Fixture::new();
+    f.create_store_dir();
+    let mut text = String::from("{\"x\":0,\"v\":3,");
+    text.push_str(&" ".repeat(usize::try_from(MAX_PIN_STORE_BYTES).unwrap() + 1 - text.len()));
+    std::fs::write(f.pins_path(), &text).unwrap();
+    std::fs::set_permissions(f.pins_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let problem = f.store().observe().unwrap_err();
+    assert!(
+        matches!(problem, Problem::Newer { v: 3 }),
+        "the window probe finds the later `v`: {problem:?}"
+    );
+}
+
 // ---- #739 removal: a revocation barrier, not just an unlink ----
 
 #[test]

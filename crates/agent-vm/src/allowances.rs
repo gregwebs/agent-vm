@@ -64,6 +64,7 @@ use microsandbox_network::policy::{
     Action, Destination as RuleDestination, Direction, DomainName, NetworkPolicy, Protocol, Rule,
 };
 
+use crate::authority_manifest::refusal_clause;
 use crate::egress_grammar::AllowanceError;
 use crate::egress_hostname::{HostnameAllowance, InterceptedPorts, domain_rules};
 use crate::egress_policy::Allowance;
@@ -590,21 +591,6 @@ fn problem_notice(file: &Path, problem: &store::Problem) -> String {
         store::Problem::Unsettled => format!(
             "project allowances not applied: {file} changed while being read; the next launch reads it again"
         ),
-    }
-}
-
-/// The kernel's verdict in this file's own words. One row per
-/// `AuthorityRefusal`, so a new verdict fails to compile until it has a clause.
-pub(crate) fn refusal_clause(refusal: &crate::config_authority::AuthorityRefusal) -> String {
-    use crate::config_authority::AuthorityRefusal::*;
-    match refusal {
-        FileOwner => "is owned by another user".to_owned(),
-        FileWritable => "is group- or other-writable".to_owned(),
-        FileLinks(nlinks) => format!("has {nlinks} hard links"),
-        ThroughSymlink => "is a symbolic link".to_owned(),
-        DirOwner => "is in a directory owned by another user".to_owned(),
-        DirWritable => "is in a group- or other-writable directory".to_owned(),
-        DirNotDirectory => "is not in a directory".to_owned(),
     }
 }
 

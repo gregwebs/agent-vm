@@ -3,6 +3,7 @@
 mod access_cmd;
 mod access_prompt;
 mod allowances;
+mod authority_manifest;
 mod boot_image;
 mod boot_plan;
 mod cli;

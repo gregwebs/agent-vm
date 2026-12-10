@@ -219,7 +219,7 @@ pub(crate) fn check_store_route(project: &ProjectTierPaths) -> anyhow::Result<St
         anyhow::bail!(
             "config: {}: the project config refuses a projects directory that {}; make it owned by you and not group- or other-writable",
             crate::one_line::quoted_path(config_path),
-            crate::allowances::refusal_clause(&refusal),
+            crate::authority_manifest::refusal_clause(&refusal),
         );
     }
     let Some(parent) = config_path.parent() else {

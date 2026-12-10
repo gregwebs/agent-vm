@@ -1598,7 +1598,7 @@ fn the_binary_checks_the_mutation_anchors() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("the anchor report is UTF-8"),
-        "PASS: 433 mutation anchors (find text only; --check-compiles proves a replacement still \
+        "PASS: 435 mutation anchors (find text only; --check-compiles proves a replacement still \
          builds)\n"
     );
 }

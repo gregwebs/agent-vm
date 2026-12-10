@@ -1554,7 +1554,7 @@ fn verify_level(
             "config: {}: the project config refuses {} that {}; make it owned by you and not group- or other-writable",
             quoted_path(config),
             level.level.label(),
-            crate::allowances::refusal_clause(&refusal),
+            crate::authority_manifest::refusal_clause(&refusal),
         ));
     }
     if level.facts.mode & 0o100 == 0 {

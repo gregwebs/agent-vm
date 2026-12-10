@@ -23,15 +23,16 @@ use super::{
     GITHUB_REPOS_FILE, MAX_APPROVED_REPOS_PER_PROJECT, MAX_GITHUB_REPOS_STORE_BYTES, RepoSlug,
     repo_store_within_limits,
 };
-use crate::config_authority::{
-    AuthorityRefusal, DirFacts, FileFacts, Reached, authority_dir_refusal, authority_refusal,
-    raw_mode_u32,
+use crate::authority_manifest::{
+    self, Attempt, AuthorityRefusal, Growth, KEY_VERSION, ManifestDamage, ManifestPolicy,
+    ManifestProblem, Measured, Probe, VersionProbe, dir_facts, error_line, leading_version,
+    not_a_file_clause,
 };
+use crate::config_authority::{authority_dir_refusal, raw_mode_u32};
 use crate::host_paths::{
-    FileIdentity, FlockWait, HostFileFacts, OpenNoFollowOutcome, OpenedDirFacts, OpenedLock,
-    ReadBoundedError, atomic_write_at_with_prefix, current_euid, flock_exclusive_within,
-    open_regular_no_follow_at_classified_checkpointed, open_verified_lock_at,
-    open_verified_lock_if_present_at, opened_dir_facts,
+    FileIdentity, FlockWait, OpenNoFollowOutcome, OpenedLock, atomic_write_at_with_prefix,
+    current_euid, flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
+    open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
 use crate::one_line;
 use crate::project::ProjectDir;
@@ -41,9 +42,16 @@ use crate::project_config_writer::ProjectConfigStore;
 pub(crate) const LOCK_FILE: &str = "github-repos.lock";
 const GITHUB_REPOS_TMP_PREFIX: &str = ".agent-vm-repos-tmp-";
 const STORE_VERSION: u32 = 1;
-const VERSION_PROBE_BYTES: usize = 4096;
-const READ_ATTEMPTS: usize = 3;
 const COMMIT_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// This store's manifest policy: the shared read, with the strict
+/// `"version"` key the GitHub manifest has always used.
+const POLICY: ManifestPolicy = ManifestPolicy {
+    max_bytes: MAX_GITHUB_REPOS_STORE_BYTES,
+    probe: Probe::Strict { key: KEY_VERSION },
+    versions: STORE_VERSION..=STORE_VERSION,
+    growth: Growth::Damaged,
+    unreadable: error_line,
+};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -121,12 +129,23 @@ pub(crate) enum Damage {
 impl Damage {
     pub(crate) fn clause(&self) -> String {
         match self {
-            Self::NotAFile(kind) if kind.is_dir() => "a directory".to_owned(),
-            Self::NotAFile(_) => "not a regular file".to_owned(),
-            Self::TooLarge => format!("larger than {MAX_GITHUB_REPOS_STORE_BYTES} byte(s)"),
-            Self::Undecodable => "not a JSON document this build reads".to_owned(),
-            Self::OlderVersion(v) => format!("version {v}, which this build cannot read"),
+            Self::NotAFile(kind) => not_a_file_clause(kind.is_dir()),
+            Self::TooLarge => ManifestDamage::TooLarge.clause(MAX_GITHUB_REPOS_STORE_BYTES),
+            Self::Undecodable => ManifestDamage::Undecodable.clause(MAX_GITHUB_REPOS_STORE_BYTES),
+            Self::OlderVersion(v) => {
+                ManifestDamage::OlderVersion(*v).clause(MAX_GITHUB_REPOS_STORE_BYTES)
+            }
             Self::Invalid(reason) => (*reason).to_owned(),
+        }
+    }
+}
+
+impl From<ManifestDamage> for Damage {
+    fn from(damage: ManifestDamage) -> Self {
+        match damage {
+            ManifestDamage::TooLarge => Self::TooLarge,
+            ManifestDamage::Undecodable => Self::Undecodable,
+            ManifestDamage::OlderVersion(v) => Self::OlderVersion(v),
         }
     }
 }
@@ -145,7 +164,7 @@ impl Problem {
         let text = match self {
             Self::Untrusted(refusal) => format!(
                 "the GitHub repo approval store is not trusted: {}; review it before trusting it",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::Damaged(damage) => format!(
                 "the GitHub repo approval store could not be used ({}); agent-vm does not repair \
@@ -187,7 +206,7 @@ impl WriteError {
         let text = match self {
             Self::Untrusted(refusal) => format!(
                 "the GitHub repo approval store is not trusted: {}; review it before trusting it",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::Damaged(damage) => format!(
                 "the GitHub repo approval store could not be used ({}); agent-vm does not repair \
@@ -224,6 +243,16 @@ impl WriteError {
             ),
         };
         one_line::text(&text).to_string()
+    }
+}
+
+impl From<ManifestProblem> for Problem {
+    fn from(problem: ManifestProblem) -> Self {
+        match problem {
+            ManifestProblem::Untrusted(refusal) => Self::Untrusted(refusal),
+            ManifestProblem::Damaged(damage) => Self::Damaged(damage.into()),
+            ManifestProblem::Unreadable(error) => Self::Unreadable(error),
+        }
     }
 }
 
@@ -677,72 +706,49 @@ impl VerifiedDir {
         mut after_open: impl FnMut(),
     ) -> Result<ReadOutcome, Problem> {
         let path = self.store_dir.join(GITHUB_REPOS_FILE);
-        for _ in 0..READ_ATTEMPTS {
+        authority_manifest::read_settled(|| {
             let opened = match open_regular_no_follow_at_classified_checkpointed(
                 &self.store_fd,
                 OsStr::new(GITHUB_REPOS_FILE),
                 &path,
                 &mut before_open,
                 &mut after_open,
-            )
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?
-            {
-                OpenNoFollowOutcome::File(opened) => opened,
-                OpenNoFollowOutcome::Symlink => {
-                    return Err(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
-                }
-                OpenNoFollowOutcome::NotRegular(kind) => {
-                    return Err(Problem::Damaged(Damage::NotAFile(kind)));
-                }
-                OpenNoFollowOutcome::NotFound => return Ok(ReadOutcome::Absent),
-            };
-
-            let facts = opened.facts();
-            if facts.nlink == 0 {
-                continue;
-            }
-            let store_dir_facts = opened_dir_facts(&self.store_fd, &"the project store")
-                .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-            if let Some(refusal) = authority_refusal(
-                Reached::Direct(file_facts(&facts)),
-                dir_facts(&store_dir_facts),
-                self.euid,
             ) {
-                return Err(Problem::Untrusted(refusal));
-            }
-
-            if facts.size > MAX_GITHUB_REPOS_STORE_BYTES {
-                let probe = opened
-                    .prefix(VERSION_PROBE_BYTES)
-                    .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-                return match leading_version(&probe) {
-                    VersionProbe::Known(v) if v > STORE_VERSION => {
-                        Ok(ReadOutcome::Newer { version: v })
-                    }
-                    VersionProbe::Known(v) => Err(Problem::Damaged(if v < STORE_VERSION {
-                        Damage::OlderVersion(v)
-                    } else {
-                        Damage::TooLarge
-                    })),
-                    VersionProbe::Malformed => Err(Problem::Damaged(Damage::Undecodable)),
-                    VersionProbe::Undecided => Err(Problem::Damaged(Damage::TooLarge)),
-                };
-            }
-
-            let bytes = match opened.read_bounded_classified(MAX_GITHUB_REPOS_STORE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(ReadBoundedError::TooLarge) => return Err(Problem::Damaged(Damage::TooLarge)),
-                Err(ReadBoundedError::Io(error)) => {
-                    return Err(Problem::Unreadable(error_line(&error)));
+                Err(error) => {
+                    return Attempt::Done(Err(Problem::Unreadable(error_line(&error))));
                 }
+                Ok(OpenNoFollowOutcome::File(opened)) => opened,
+                Ok(OpenNoFollowOutcome::Symlink) => {
+                    return Attempt::Done(Err(Problem::Untrusted(
+                        AuthorityRefusal::ThroughSymlink,
+                    )));
+                }
+                Ok(OpenNoFollowOutcome::NotRegular(kind)) => {
+                    return Attempt::Done(Err(Problem::Damaged(Damage::NotAFile(kind))));
+                }
+                Ok(OpenNoFollowOutcome::NotFound) => return Attempt::Done(Ok(ReadOutcome::Absent)),
             };
-            return decode_manifest(
-                &bytes,
-                expected_project_hex,
-                raw_mode_u32(facts.mode) & 0o777,
-            );
-        }
-        Err(Problem::Unsettled)
+            let dir = || {
+                opened_dir_facts(&self.store_fd, &"the project store")
+                    .map(|facts| dir_facts(&facts))
+                    .map_err(|error| ManifestProblem::Unreadable(error_line(&error)))
+            };
+            match authority_manifest::classify_opened(opened, dir, self.euid, &POLICY) {
+                Attempt::Retry => Attempt::Retry,
+                Attempt::Done(Ok(Measured::Bytes { bytes, facts })) => {
+                    Attempt::Done(decode_manifest(
+                        &bytes,
+                        expected_project_hex,
+                        raw_mode_u32(facts.mode) & 0o777,
+                    ))
+                }
+                Attempt::Done(Ok(Measured::OversizedNewer { v })) => {
+                    Attempt::Done(Ok(ReadOutcome::Newer { version: v }))
+                }
+                Attempt::Done(Err(problem)) => Attempt::Done(Err(problem.into())),
+            }
+        })
+        .unwrap_or(Err(Problem::Unsettled))
     }
 }
 
@@ -751,7 +757,7 @@ fn decode_manifest(
     expected_project_hex: &str,
     mode: u32,
 ) -> Result<ReadOutcome, Problem> {
-    match leading_version(bytes) {
+    match leading_version(bytes, KEY_VERSION) {
         VersionProbe::Known(v) if v > STORE_VERSION => {
             return Ok(ReadOutcome::Newer { version: v });
         }
@@ -831,78 +837,4 @@ fn encode_manifest(project_hex: &str, repos: &[ApprovedRepo]) -> Result<Vec<u8>,
         return Err(WriteError::Full);
     }
     Ok(encoded)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum VersionProbe {
-    Known(u32),
-    Malformed,
-    Undecided,
-}
-
-fn leading_version(prefix: &[u8]) -> VersionProbe {
-    fn skip_space(mut bytes: &[u8]) -> &[u8] {
-        while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = bytes {
-            bytes = rest;
-        }
-        bytes
-    }
-    let Some(rest) = skip_space(prefix).strip_prefix(&b"{"[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let Some(rest) = skip_space(rest).strip_prefix(&b"\"version\""[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let Some(rest) = skip_space(rest).strip_prefix(&b":"[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let rest = skip_space(rest);
-    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    if digits == 0 {
-        return if rest.is_empty() {
-            VersionProbe::Undecided
-        } else {
-            VersionProbe::Malformed
-        };
-    }
-    let after = &rest[digits..];
-    match after.first() {
-        None => return VersionProbe::Undecided,
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') => {}
-        Some(_) => return VersionProbe::Malformed,
-    }
-    if digits > 1 && rest[0] == b'0' {
-        return VersionProbe::Malformed;
-    }
-    match skip_space(after).first() {
-        Some(b',' | b'}') => {}
-        _ => return VersionProbe::Undecided,
-    }
-    match std::str::from_utf8(&rest[..digits])
-        .ok()
-        .and_then(|digits| digits.parse::<u32>().ok())
-    {
-        Some(v) => VersionProbe::Known(v),
-        None => VersionProbe::Malformed,
-    }
-}
-
-fn dir_facts(facts: &OpenedDirFacts) -> DirFacts {
-    DirFacts {
-        is_dir: true,
-        uid: facts.uid,
-        mode: facts.mode,
-    }
-}
-
-fn file_facts(facts: &HostFileFacts) -> FileFacts {
-    FileFacts {
-        uid: facts.uid,
-        mode: raw_mode_u32(facts.mode),
-        nlink: facts.nlink,
-    }
-}
-
-fn error_line(error: &dyn std::fmt::Display) -> String {
-    one_line::text(&format!("{error:#}")).to_string()
 }

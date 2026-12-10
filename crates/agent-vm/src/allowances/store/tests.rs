@@ -18,6 +18,10 @@ use std::{
 
 use super::*;
 
+use crate::authority_manifest::{READ_ATTEMPTS, VERSION_PROBE_BYTES};
+use crate::config_authority::{FileFacts, Reached, authority_refusal};
+use crate::host_paths::HostFileFacts;
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -640,38 +644,6 @@ fn a_version_cut_at_the_probe_boundary_is_not_invented() {
     );
 }
 
-/// The probe itself, row for row: a valid leading integer is `Known`, a value
-/// the schema could not hold is `Malformed`, and anything the prefix cannot
-/// prove is `Undecided` — never a guess from partial digits.
-#[test]
-fn leading_version_is_a_proof_or_nothing() {
-    let cases: Vec<(&[u8], VersionProbe)> = vec![
-        (br#"{"v":2,"records":[]}"#, VersionProbe::Known(2)),
-        (br#"{"v":2}"#, VersionProbe::Known(2)),
-        (br#"{"v":2 }"#, VersionProbe::Known(2)),
-        (br#"{"v":0}"#, VersionProbe::Known(0)),
-        (br#"  {  "v"  :  10  ,  "#, VersionProbe::Known(10)),
-        // Malformed: not this schema's version.
-        (br#"{"v":2.5}"#, VersionProbe::Malformed),
-        (br#"{"v":2abc}"#, VersionProbe::Malformed),
-        (br#"{"v":02}"#, VersionProbe::Malformed),
-        (br#"{"v":-1}"#, VersionProbe::Malformed),
-        (br#"{"v":20000000000}"#, VersionProbe::Malformed),
-        // Undecided: the prefix proves nothing.
-        (br#"{"v":2"#, VersionProbe::Undecided),
-        (br#"{"v":"#, VersionProbe::Undecided),
-        (br#"{"v"#, VersionProbe::Undecided),
-        (br#"{"records":[],"v":2}"#, VersionProbe::Undecided),
-        (br#"["v"]"#, VersionProbe::Undecided),
-        // A byte where a delimiter must be: not JSON at all, so the bounded
-        // path would call the same file undecodable.
-        (b"{\"v\":2\xff", VersionProbe::Malformed),
-    ];
-    for (prefix, expected) in cases {
-        assert_eq!(leading_version(prefix), expected, "{prefix:?}");
-    }
-}
-
 /// A later release's file is `Newer`, never damage — and its records are read
 /// as far as this build can, for `doctor`'s counts only.
 #[test]
@@ -745,6 +717,26 @@ fn not_a_file_matrix() {
     assert_eq!(AuthoritySnapshot::take(&dir), before);
     assert_eq!(before.entries[&OsString::from(FILE)].kind, "socket");
     drop(listener);
+}
+
+/// The trust adapter: the descriptor's facts, the directory's metadata and the
+/// euid in, the proved kernel's verdict out.
+///
+/// Separate from [`Store::read_with`] so a test can hand it a foreign file over
+/// a trusted directory and vice versa, which is the only way to show the two
+/// ownership checks are decided independently (ADR-0065 C10a).
+fn trust(file: &HostFileFacts, dir: &std::fs::Metadata, euid: u32) -> Option<AuthorityRefusal> {
+    let reached = Reached::Direct(FileFacts {
+        uid: file.uid,
+        mode: raw_mode_u32(file.mode),
+        nlink: file.nlink,
+    });
+    let dir = DirFacts {
+        is_dir: dir.is_dir(),
+        uid: dir.uid(),
+        mode: dir.mode(),
+    };
+    authority_refusal(reached, dir, euid)
 }
 
 /// The kernel's verdict, twice over: as a table over injected facts, so each
@@ -1783,4 +1775,44 @@ fn a_store_path_below_a_regular_file_is_the_directory_refusal_for_both_verbs() {
         Err(WriteError::Untrusted(AuthorityRefusal::DirNotDirectory))
     ));
     assert!(!parent.join("agent-vm").exists(), "nothing was created");
+}
+
+/// A record measured within the bound at open that grows past it before the read
+/// is unreadable, as at HEAD (`read_bounded`), not damaged: allowances' policy
+/// keeps `Growth::Unreadable` (#863 B03).
+#[test]
+fn growth_after_the_measurement_is_unreadable_as_at_head() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE);
+    std::fs::write(&path, b"{}").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let opened = crate::host_paths::open_regular_no_follow_checkpointed(&path, || {})
+        .unwrap()
+        .expect("a regular file");
+    let mut grow = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    grow.write_all(&vec![b' '; usize::try_from(MAX_BYTES).unwrap() + 1])
+        .unwrap();
+    let euid = crate::host_paths::current_euid();
+    let dir_facts = || {
+        Ok(crate::config_authority::DirFacts {
+            is_dir: true,
+            uid: euid,
+            mode: 0o700,
+        })
+    };
+    match crate::authority_manifest::classify_opened(opened, dir_facts, euid, &POLICY) {
+        crate::authority_manifest::Attempt::Done(Err(
+            crate::authority_manifest::ManifestProblem::Unreadable(_),
+        )) => {}
+        crate::authority_manifest::Attempt::Done(Err(
+            crate::authority_manifest::ManifestProblem::Damaged(_),
+        )) => panic!("growth after the measurement must stay unreadable for allowances"),
+        _ => panic!("growth past the bound must refuse"),
+    }
 }
