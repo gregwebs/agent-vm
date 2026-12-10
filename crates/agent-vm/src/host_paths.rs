@@ -529,6 +529,29 @@ pub(crate) fn open_regular_no_follow_checkpointed(
     }
 }
 
+/// [`open_regular_no_follow_checkpointed`] relative to an already-verified directory
+/// descriptor: the same flags, the same `ELOOP` → `None`, the same error contexts.
+pub(crate) fn open_regular_no_follow_at_checkpointed(
+    dir_fd: &OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    after_open: impl FnOnce(),
+) -> Result<Option<OpenedRegularFile>> {
+    match rfs::openat(
+        dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            after_open();
+            opened_regular_from_descriptor(fd, path).map(Some)
+        }
+        Err(Errno::LOOP) => Ok(None),
+        Err(error) => Err(anyhow!(error).context(format!("opening {}", path_in_line(path)))),
+    }
+}
+
 /// How [`open_regular_no_follow_at_classified_checkpointed`] ended.
 ///
 /// The classifications are values rather than errors because the pin store

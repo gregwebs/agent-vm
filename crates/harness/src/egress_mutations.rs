@@ -5056,12 +5056,30 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // ADR-0073: a captured project config load measures the store descriptor's authority after the open (#863).
+            //
+            // F-3: this row grades the captured load only, through `verify_project_at`, which now
+            // delegates to `verify_measured_project`. The test-only uncaptured tier
+            // (`read_unchecked_pathname`) still verifies through the pathname `verify_project`, which
+            // this row leaves ungraded; the row keeps its name because the gate selects it by name.
             name: r#"project-config-verify-skipped"#,
             path: r#"crates/agent-vm/src/config_authority.rs"#,
-            old: r#"    measure_facts(path, final_component, false)
-        .map_err(|measurement| measurement.into_untrusted(AuthoritySubject::ProjectConfig))?;"#,
-            new: r#"    let _ = measure_facts(path, final_component, false);"#,
+            old: r#"    let measured = measure_facts_at(parent, final_component);
+    verify_measured_project(path, measured, final_component)"#,
+            new: r#"    verify_measured_project(path, Ok(()), final_component)"#,
             run: Run::AgentBin(r#"unsafe_project_config_mounts_and_network_are_refused"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #863 C3: the descriptor walk reports a `projects` symbolic link in HEAD's
+            // own words. A mutant that maps it to the generic open failure changes a
+            // diagnostic the route table pins.
+            name: r#"config-load-projects-symlink-relabelled"#,
+            path: r#"crates/agent-vm/src/config.rs"#,
+            old: r#"=> R::ProjectsSymlink,"#,
+            new: r#"=> R::ProjectsOpen { projects, errno: rustix::io::Errno::LOOP },"#,
+            run: Run::AgentBin(r#"project_config_load_matches_the_route_table"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

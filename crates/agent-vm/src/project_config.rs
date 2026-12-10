@@ -149,6 +149,111 @@ pub(crate) enum StoreRoute {
     Unchecked,
 }
 
+/// The project store route's refusals, worded as HEAD's `check_store_route` worded them.
+/// One owner for these sentences: the `config.toml` load and the reader stores render
+/// them; nothing else may spell them.
+#[derive(Debug)]
+pub(crate) enum ProjectRouteRefusal {
+    /// `reading metadata for <path>: <kind>` — a route name could not be stated.
+    Metadata {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    ProjectsSymlink,
+    ProjectsOpen {
+        projects: PathBuf,
+        errno: rustix::io::Errno,
+    },
+    ProjectsMeasure(anyhow::Error),
+    ProjectsAuthority(crate::config_authority::AuthorityRefusal),
+    NoParent,
+    StoreSymlink,
+    Unresolvable(std::io::ErrorKind),
+    InsideProject,
+}
+
+impl ProjectRouteRefusal {
+    /// HEAD's sentence, framed `config: <config path>: …`.
+    pub(crate) fn into_error(self, config_path: &Path) -> anyhow::Error {
+        // The literals below are HEAD's `check_store_route` sentences, cut and pasted:
+        // the frame is the only thing this function adds.
+        let config = crate::one_line::quoted_path(config_path);
+        match self {
+            Self::Metadata { path, kind } => anyhow::anyhow!(
+                "config: {}: reading metadata for {}: {}",
+                config,
+                crate::one_line::quoted_path(&path),
+                kind,
+            ),
+            Self::ProjectsSymlink => anyhow::anyhow!(
+                "config: {}: the project config refuses a projects directory reached through a symbolic link",
+                config,
+            ),
+            Self::ProjectsOpen { projects, errno } => {
+                let error = errno;
+                anyhow::anyhow!(
+                    "config: {}: opening {}: {error}",
+                    config,
+                    crate::one_line::quoted_path(&projects),
+                )
+            }
+            Self::ProjectsMeasure(error) => anyhow::anyhow!("config: {}: {error:#}", config),
+            Self::ProjectsAuthority(refusal) => anyhow::anyhow!(
+                "config: {}: the project config refuses a projects directory that {}; make it owned by you and not group- or other-writable",
+                config,
+                crate::authority_manifest::refusal_clause(&refusal),
+            ),
+            Self::NoParent => anyhow::anyhow!(
+                "config: {}: the project config has no parent directory",
+                config,
+            ),
+            Self::StoreSymlink => anyhow::anyhow!(
+                "config: {}: the project config refuses a project store directory reached through a symbolic link",
+                config,
+            ),
+            Self::Unresolvable(kind) => anyhow::anyhow!(
+                "config: {}: resolving project store directory failed ({:?})",
+                config,
+                kind,
+            ),
+            Self::InsideProject => anyhow::anyhow!(
+                "config: {}: the project config refuses a store directory that resolves inside the active project",
+                config,
+            ),
+        }
+    }
+}
+
+/// HEAD's ADR-0073 alias rule, on the same pathnames HEAD used: refuse a store whose
+/// canonical path lands inside the active project unless it is the unaliased spelling.
+/// An uncaptured tier is not checked (HEAD's `Unchecked`).
+pub(crate) fn check_store_alias(project: &ProjectTierPaths) -> Result<(), ProjectRouteRefusal> {
+    let RouteAnchor::Captured { home, root, .. } = &project.route else {
+        return Ok(());
+    };
+    let Some(parent) = project.config.parent() else {
+        return Err(ProjectRouteRefusal::NoParent);
+    };
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|error| ProjectRouteRefusal::Unresolvable(error.kind()))?;
+    let expected_canonical_parent = std::fs::canonicalize(home).ok().and_then(|canon_home| {
+        parent.file_name().map(|id| {
+            canon_home
+                .join(crate::config::USER_CONFIG_DIR_RELATIVE)
+                .join(PROJECTS_DIR)
+                .join(id)
+        })
+    });
+    if resolves_inside_project(
+        &canonical_parent,
+        expected_canonical_parent.as_deref(),
+        root,
+    ) {
+        return Err(ProjectRouteRefusal::InsideProject);
+    }
+    Ok(())
+}
+
 /// Reject store-route symlinks (`projects/` or `projects/<id>`) and any
 /// ancestor alias (e.g. `~/.config/agent-vm -> <checkout>/...`) that redirects
 /// the project store inside the active project before opening `config.toml`.
@@ -160,24 +265,30 @@ pub(crate) enum StoreRoute {
 /// Decision 3). Under the ADR-0040 stable-route assumption this is not a
 /// race-free lookup; concurrent host-side directory swaps remain out of scope.
 pub(crate) fn check_store_route(project: &ProjectTierPaths) -> anyhow::Result<StoreRoute> {
-    let RouteAnchor::Captured { home, root, .. } = &project.route else {
+    check_store_route_refusal(project).map_err(|refusal| refusal.into_error(&project.config))
+}
+
+/// [`check_store_route`]'s checks in HEAD's order, as the typed values whose
+/// rendering [`ProjectRouteRefusal::into_error`] owns.
+fn check_store_route_refusal(
+    project: &ProjectTierPaths,
+) -> Result<StoreRoute, ProjectRouteRefusal> {
+    let RouteAnchor::Captured { home, .. } = &project.route else {
         return Ok(StoreRoute::Unchecked);
     };
-    let config_path = &project.config;
     let projects = projects_dir(home);
     match std::fs::symlink_metadata(&projects) {
-        Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
-            "config: {}: the project config refuses a projects directory reached through a symbolic link",
-            crate::one_line::quoted_path(config_path),
-        ),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ProjectRouteRefusal::ProjectsSymlink);
+        }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreRoute::Absent),
-        Err(e) => anyhow::bail!(
-            "config: {}: reading metadata for {}: {}",
-            crate::one_line::quoted_path(config_path),
-            crate::one_line::quoted_path(&projects),
-            e.kind(),
-        ),
+        Err(e) => {
+            return Err(ProjectRouteRefusal::Metadata {
+                path: projects,
+                kind: e.kind(),
+            });
+        }
     }
     // Descriptor-first directory trust, before the store child is looked up (or
     // declared absent): a `projects/` directory this user does not exclusively
@@ -194,20 +305,11 @@ pub(crate) fn check_store_route(project: &ProjectTierPaths) -> anyhow::Result<St
     ) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(StoreRoute::Absent),
-        Err(error) => anyhow::bail!(
-            "config: {}: opening {}: {error}",
-            crate::one_line::quoted_path(config_path),
-            crate::one_line::quoted_path(&projects),
-        ),
+        Err(errno) => return Err(ProjectRouteRefusal::ProjectsOpen { projects, errno }),
     };
     let projects_facts =
         crate::host_paths::opened_dir_facts(&projects_fd, &crate::one_line::quoted_path(&projects))
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "config: {}: {error:#}",
-                    crate::one_line::quoted_path(config_path)
-                )
-            })?;
+            .map_err(ProjectRouteRefusal::ProjectsMeasure)?;
     if let Some(refusal) = crate::config_authority::authority_dir_refusal(
         crate::config_authority::DirFacts {
             is_dir: true,
@@ -216,57 +318,25 @@ pub(crate) fn check_store_route(project: &ProjectTierPaths) -> anyhow::Result<St
         },
         crate::host_paths::current_euid(),
     ) {
-        anyhow::bail!(
-            "config: {}: the project config refuses a projects directory that {}; make it owned by you and not group- or other-writable",
-            crate::one_line::quoted_path(config_path),
-            crate::authority_manifest::refusal_clause(&refusal),
-        );
+        return Err(ProjectRouteRefusal::ProjectsAuthority(refusal));
     }
-    let Some(parent) = config_path.parent() else {
-        anyhow::bail!(
-            "config: {}: the project config has no parent directory",
-            crate::one_line::quoted_path(config_path),
-        );
+    let Some(parent) = project.config.parent() else {
+        return Err(ProjectRouteRefusal::NoParent);
     };
     match std::fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
-            "config: {}: the project config refuses a project store directory reached through a symbolic link",
-            crate::one_line::quoted_path(config_path),
-        ),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ProjectRouteRefusal::StoreSymlink);
+        }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreRoute::Absent),
-        Err(e) => anyhow::bail!(
-            "config: {}: reading metadata for {}: {}",
-            crate::one_line::quoted_path(config_path),
-            crate::one_line::quoted_path(parent),
-            e.kind(),
-        ),
+        Err(e) => {
+            return Err(ProjectRouteRefusal::Metadata {
+                path: parent.to_path_buf(),
+                kind: e.kind(),
+            });
+        }
     }
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
-        anyhow::anyhow!(
-            "config: {}: resolving project store directory failed ({:?})",
-            crate::one_line::quoted_path(config_path),
-            e.kind(),
-        )
-    })?;
-    let expected_canonical_parent = std::fs::canonicalize(home).ok().and_then(|canon_home| {
-        parent.file_name().map(|id| {
-            canon_home
-                .join(crate::config::USER_CONFIG_DIR_RELATIVE)
-                .join(PROJECTS_DIR)
-                .join(id)
-        })
-    });
-    if resolves_inside_project(
-        &canonical_parent,
-        expected_canonical_parent.as_deref(),
-        root,
-    ) {
-        anyhow::bail!(
-            "config: {}: the project config refuses a store directory that resolves inside the active project",
-            crate::one_line::quoted_path(config_path),
-        );
-    }
+    check_store_alias(project)?;
     Ok(StoreRoute::Present)
 }
 

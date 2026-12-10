@@ -139,6 +139,8 @@ use crate::one_line::quoted_path;
 use crate::project::ProjectDir;
 use crate::project_config::{CONFIG_FILE, CONFIG_LOCK_FILE, ProjectTierPaths, RouteAnchor};
 
+pub(crate) mod route;
+
 /// How long a save waits for another agent-vm config writer. Long enough for a
 /// peer's single-file publication, short enough that a stuck peer is a failed
 /// command rather than a hung one.
@@ -1187,7 +1189,7 @@ enum WalkMode {
 /// Each directory the store route descends through, so a refusal can name the
 /// level that failed instead of only the file it was reached for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     Home,
     Config,
     AgentVm,
