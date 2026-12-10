@@ -3947,15 +3947,95 @@ fn read_verified_bytes(
     project: &crate::project_config::ProjectTierPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
 ) -> Result<Option<VerifiedBytes>> {
+    use crate::project_config_writer::Level;
+    use crate::project_config_writer::route::{InspectError, RouteCall};
+
     let path = project.config.as_path();
-    // Every store-route outcome is named, including the one that checks nothing
-    // (`Unchecked`, reachable only from a hand-built test tier). A measured
-    // absence is an answer for a plain load and a conflict for an expectation.
-    match crate::project_config::check_store_route(project)? {
-        crate::project_config::StoreRoute::Absent => return missing(path, expected),
-        crate::project_config::StoreRoute::Present
-        | crate::project_config::StoreRoute::Unchecked => {}
+    // Only a hand-built test tier has no captured root (`ProjectTierPaths::uncaptured`); it
+    // keeps HEAD's pathname read, with nothing route-checked.
+    if let crate::project_config::RouteAnchor::Uncaptured = project.route {
+        return read_unchecked_pathname(path, expected);
     }
+    let quoted = |p: &Path| crate::one_line::quoted_path(p).to_string();
+    let store = match crate::project_config_writer::route::inspect(
+        project,
+        crate::host_paths::current_euid(),
+        &quoted,
+    ) {
+        Ok(Some(store)) => store,
+        Ok(None) => return missing(path, expected),
+        // HEAD stated `config.toml` (after its alias check) under a store that is not a
+        // directory, and reported that `lstat`'s error.
+        Err(InspectError::Call {
+            level: Level::Store,
+            call: RouteCall::Open,
+            errno,
+            entry: Some(entry),
+        }) if entry != rustix::fs::FileType::Symlink => {
+            crate::project_config::check_store_alias(project)
+                .map_err(|refusal| refusal.into_error(path))?;
+            return Err(safe_io_error(
+                "reading metadata for",
+                path,
+                &std::io::Error::from(errno),
+            ));
+        }
+        Err(error) => return Err(store_route_error(project, error).into_error(path)),
+    };
+    crate::project_config::check_store_alias(project)
+        .map_err(|refusal| refusal.into_error(path))?;
+    match rustix::fs::statat(
+        &store.store_fd,
+        OsStr::new(crate::project_config::CONFIG_FILE),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(_) => {}
+        Err(rustix::io::Errno::NOENT) => return missing(path, expected),
+        Err(errno) => {
+            return Err(safe_io_error(
+                "reading metadata for",
+                path,
+                &std::io::Error::from(errno),
+            ));
+        }
+    }
+    let opened = crate::host_paths::open_regular_no_follow_at_checkpointed(
+        &store.store_fd,
+        OsStr::new(crate::project_config::CONFIG_FILE),
+        path,
+        || {},
+    )
+    .map_err(|error| safe_anyhow_error("reading", path, &error))?;
+    let Some(opened) = opened else {
+        // A final symlink: refused from the no-follow open's own verdict, so the
+        // target is never opened or read.
+        return match config_authority::verify_project_at(
+            path,
+            &store.store_fd,
+            &FinalComponent::Symlink,
+        ) {
+            Err(error) => Err(project_tier_error(path, &error)),
+            Ok(_) => Err(anyhow!(
+                "config: {}: config.toml is a symbolic link; agent-vm will not follow it",
+                crate::one_line::quoted_path(path)
+            )),
+        };
+    };
+    let final_component = FinalComponent::Regular(opened.facts());
+    // Measured before its bytes are read, and whatever the file declares.
+    let verified = config_authority::verify_project_at(path, &store.store_fd, &final_component)
+        .map_err(|error| project_tier_error(path, &error))?;
+    let bytes = opened
+        .read_bounded(MAX_CONFIG_FILE_BYTES)
+        .map_err(|error| safe_anyhow_error("reading", path, &error))?;
+    Ok(Some((verified, bytes)))
+}
+
+/// HEAD's read for a tier with no captured root (3959-3990 at `bdd7724f`, unchanged).
+fn read_unchecked_pathname(
+    path: &Path,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<Option<VerifiedBytes>> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3988,6 +4068,68 @@ fn read_verified_bytes(
         .read_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|error| safe_anyhow_error("reading", path, &error))?;
     Ok(Some((verified, bytes)))
+}
+
+/// §1.7.1's route rows, in HEAD's words.
+fn store_route_error(
+    project: &crate::project_config::ProjectTierPaths,
+    error: crate::project_config_writer::route::InspectError,
+) -> crate::project_config::ProjectRouteRefusal {
+    use crate::project_config::ProjectRouteRefusal as R;
+    use crate::project_config_writer::Level;
+    use crate::project_config_writer::route::{InspectError, RouteCall};
+    let store = project.config.parent().unwrap_or(Path::new(""));
+    let projects = match &project.route {
+        crate::project_config::RouteAnchor::Captured { home, .. } => {
+            crate::project_config::projects_dir(home)
+        }
+        crate::project_config::RouteAnchor::Uncaptured => {
+            store.parent().unwrap_or(Path::new("")).to_path_buf()
+        }
+    };
+    let kind = |errno: rustix::io::Errno| std::io::Error::from(errno).kind();
+    match error {
+        InspectError::NoStorePath => R::NoParent,
+        InspectError::Call {
+            level: Level::Home | Level::Config | Level::AgentVm,
+            errno,
+            ..
+        }
+        | InspectError::Call {
+            level: Level::Projects,
+            call: RouteCall::Stat,
+            errno,
+            ..
+        } => R::Metadata {
+            path: projects,
+            kind: kind(errno),
+        },
+        InspectError::Call {
+            level: Level::Projects,
+            entry: Some(rustix::fs::FileType::Symlink),
+            ..
+        } => R::ProjectsSymlink,
+        InspectError::Call {
+            level: Level::Projects,
+            errno,
+            ..
+        } => R::ProjectsOpen { projects, errno },
+        InspectError::Measure(error) => R::ProjectsMeasure(error),
+        InspectError::ProjectsAuthority(refusal) => R::ProjectsAuthority(refusal),
+        InspectError::Call {
+            level: Level::Store,
+            call: RouteCall::Stat,
+            errno,
+            ..
+        } => R::Metadata {
+            path: store.to_path_buf(),
+            kind: kind(errno),
+        },
+        InspectError::Call {
+            level: Level::Store,
+            ..
+        } => R::StoreSymlink,
+    }
 }
 
 /// A measured absence, which a plain load reports and an expectation refuses.
@@ -14382,6 +14524,653 @@ args = 7
             &TierStatus::Found { declared_tools: 1 }
         );
         assert!(!report.declares_no_tools());
+    }
+
+    /// One project store on a captured route, for §1.7.1's route table: a real
+    /// `$HOME` beside a real checkout, the store path the route names, and the
+    /// private read the table grades.
+    ///
+    /// Every permission row chmods a level the tree cannot be listed through, so
+    /// `Drop` restores the levels before the tempdir removes itself.
+    struct RouteTable {
+        _root: tempfile::TempDir,
+        home: PathBuf,
+        project: crate::project::ProjectDir,
+        config: PathBuf,
+    }
+
+    impl RouteTable {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().canonicalize().unwrap();
+            let home = base.join("home");
+            let checkout = base.join("checkout");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&checkout).unwrap();
+            let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
+            let config = crate::project_config::path(&home, &project);
+            Self {
+                _root: root,
+                home,
+                project,
+                config,
+            }
+        }
+
+        fn checkout(&self) -> &Path {
+            self.project.path()
+        }
+
+        fn config(&self) -> &Path {
+            &self.config
+        }
+
+        fn store(&self) -> &Path {
+            self.config.parent().unwrap()
+        }
+
+        fn projects(&self) -> PathBuf {
+            crate::project_config::projects_dir(&self.home)
+        }
+
+        fn agent_vm(&self) -> PathBuf {
+            self.projects().parent().unwrap().to_path_buf()
+        }
+
+        fn dotconfig(&self) -> PathBuf {
+            self.home.join(".config")
+        }
+
+        /// `config: `<the file>`: ` — the frame every §1.7 route sentence shares.
+        fn framed(&self) -> String {
+            format!("config: {}: ", crate::one_line::quoted_path(&self.config))
+        }
+
+        fn tier(&self) -> crate::project_config::ProjectTierPaths {
+            crate::project_config::ProjectTierPaths {
+                config: self.config.clone(),
+                route: crate::project_config::RouteAnchor::Captured {
+                    home: self.home.clone(),
+                    root: self.project.path().to_path_buf(),
+                    root_id: self.project.identity(),
+                },
+            }
+        }
+
+        /// The load's own read: every route, authority and bound check, no decode.
+        fn read(&self) -> Result<Option<VerifiedBytes>> {
+            read_verified_bytes(&self.tier(), None)
+        }
+
+        fn error(&self) -> String {
+            format!("{:#}", self.read().expect_err("the load must refuse"))
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            self.read()
+                .expect("the load must succeed")
+                .expect("a config file")
+                .1
+        }
+
+        fn mkdir(&self, path: &Path, mode: u32) -> &Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::create_dir_all(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            self
+        }
+
+        /// The whole route with a `0700` store and a `0600` file.
+        fn healthy(&self, body: &str) -> &Self {
+            self.write(0o700, 0o600, body)
+        }
+
+        fn write(&self, store_mode: u32, file_mode: u32, body: &str) -> &Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            self.mkdir(&self.dotconfig(), 0o700);
+            self.mkdir(&self.agent_vm(), 0o700);
+            self.mkdir(&self.projects(), 0o700);
+            self.mkdir(self.store(), store_mode);
+            fs::write(&self.config, body).unwrap();
+            fs::set_permissions(&self.config, fs::Permissions::from_mode(file_mode)).unwrap();
+            self
+        }
+
+        /// The route down to the store, and nothing inside it.
+        fn store_only(&self, store_mode: u32) -> &Self {
+            self.mkdir(&self.dotconfig(), 0o700);
+            self.mkdir(&self.agent_vm(), 0o700);
+            self.mkdir(&self.projects(), 0o700);
+            self.mkdir(self.store(), store_mode)
+        }
+    }
+
+    impl Drop for RouteTable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            for level in [
+                &self.home,
+                &self.dotconfig(),
+                &self.agent_vm(),
+                &self.projects(),
+                &self.config,
+            ] {
+                let _ = fs::set_permissions(level, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    /// §1.7.1's route table, over the private read the load performs
+    /// (`read_verified_bytes`): the route, the alias rule, the `config.toml` stat and
+    /// open, the post-open authority measurement and the bound. Rows 1–9, 11, 12 and
+    /// 14–21 each carry one named fixture and assert HEAD's outcome for that row: the
+    /// exact `{:#}` sentence, built from the fixture's own paths and errno displays so
+    /// Linux and macOS agree, or the absence the row states.
+    ///
+    /// Row 13 ("present, then gone before the open") is a race with no seam at HEAD, so
+    /// it carries no fixture. Row 10 ("the store's canonical path cannot be computed")
+    /// needs `canonicalize` to fail for a directory the walk already opened, which no
+    /// stable mode does, so it carries no fixture either: its sentence is rendered in
+    /// `an_unresolvable_store_path_renders_the_unresolvable_refusal`. A8: this test
+    /// passes on the phase's predecessor and after it (#863 Phase 2).
+    #[test]
+    fn project_config_load_matches_the_route_table() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        const THROUGH_SYMLINK: &str = "the project config requires config.toml to be a regular \
+file, but it is reached through a symbolic link; its target may be writable by a guest or \
+project, so review the project config before trusting the file";
+        const DIR_WRITABLE: &str = "the project config refuses a config.toml whose directory is \
+group- or other-writable; a guest or another account may be able to replace the file, so \
+review the project config before trusting it";
+        const FILE_WRITABLE: &str = "the project config refuses a group- or other-writable \
+config.toml; a guest or another account may have written its project config, so review the \
+project config before trusting the file (fixing the mode does not establish authorship)";
+
+        if crate::host_paths::current_euid() == 0 {
+            eprintln!(
+                "route table fixture NOT RUN: running as root, so permission rows do not hold"
+            );
+            return;
+        }
+        let q = |path: &Path| crate::one_line::quoted_path(path).to_string();
+        let kind =
+            |code: std::ffi::c_int| std::io::Error::from_raw_os_error(code).kind().to_string();
+        let errno = |code: std::ffi::c_int| std::io::Error::from_raw_os_error(code).to_string();
+
+        // Row 1: a missing level, or a dangling `.config` link, is absent.
+        let f = RouteTable::new();
+        assert!(f.read().unwrap().is_none(), "no .config at all is absent");
+        f.mkdir(&f.dotconfig(), 0o700);
+        assert!(
+            f.read().unwrap().is_none(),
+            "no agent-vm directory is absent"
+        );
+        f.mkdir(&f.agent_vm(), 0o700);
+        assert!(
+            f.read().unwrap().is_none(),
+            "no projects directory is absent"
+        );
+        f.mkdir(&f.projects(), 0o700);
+        assert!(f.read().unwrap().is_none(), "no store is absent");
+        f.mkdir(f.store(), 0o700);
+        assert!(f.read().unwrap().is_none(), "no config.toml is absent");
+        let f = RouteTable::new();
+        fs::create_dir_all(f.dotconfig().parent().unwrap()).unwrap();
+        symlink(f.home.join("nowhere"), f.dotconfig()).unwrap();
+        assert!(
+            f.read().unwrap().is_none(),
+            "a dangling .config link is absent"
+        );
+
+        // Row 2: a route level that is not a directory, loops, or is not
+        // searchable. The level is opened before every later check.
+        let f = RouteTable::new();
+        fs::write(f.dotconfig(), b"not a directory").unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                kind(libc::ENOTDIR)
+            )
+        );
+        let f = RouteTable::new();
+        fs::create_dir_all(f.dotconfig().parent().unwrap()).unwrap();
+        symlink(f.dotconfig(), f.dotconfig()).unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                kind(libc::ELOOP)
+            )
+        );
+        let f = RouteTable::new();
+        f.mkdir(&f.dotconfig(), 0o600);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                kind(libc::EACCES)
+            )
+        );
+
+        // Row 3: `projects` is a symbolic link.
+        let f = RouteTable::new();
+        let elsewhere = f.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        f.mkdir(&f.agent_vm(), 0o700);
+        symlink(&elsewhere, f.projects()).unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a projects directory reached through a symbolic link",
+                f.framed()
+            )
+        );
+
+        // Row 4: `projects` exists but cannot be opened as a directory.
+        let f = RouteTable::new();
+        f.mkdir(&f.agent_vm(), 0o700);
+        fs::write(f.projects(), b"not a directory").unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}opening {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                errno(libc::ENOTDIR)
+            )
+        );
+        let f = RouteTable::new();
+        f.mkdir(&f.agent_vm(), 0o700);
+        let fifo = std::ffi::CString::new(f.projects().as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}opening {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                errno(libc::ENOTDIR)
+            )
+        );
+        let f = RouteTable::new();
+        f.mkdir(&f.projects(), 0o100);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}opening {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                errno(libc::EACCES)
+            )
+        );
+
+        // Row 5: `projects` fails the directory authority rule.
+        let f = RouteTable::new();
+        f.mkdir(&f.projects(), 0o770);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a projects directory that is in a group- or other-writable directory; make it owned by you and not group- or other-writable",
+                f.framed()
+            )
+        );
+
+        // Row 6: the store is missing.
+        let f = RouteTable::new();
+        f.mkdir(&f.projects(), 0o700);
+        assert!(f.read().unwrap().is_none(), "a missing store is absent");
+
+        // Row 7: `projects` is not searchable, so the store cannot be stated.
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        f.mkdir(&f.projects(), 0o600);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                q(f.store()),
+                kind(libc::EACCES)
+            )
+        );
+
+        // Row 8: the store is a symbolic link.
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        let elsewhere = f.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::remove_dir(f.store()).unwrap();
+        symlink(&elsewhere, f.store()).unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a project store directory reached through a symbolic link",
+                f.framed()
+            )
+        );
+
+        // Row 9: the store's canonical path lands inside the active project.
+        let f = RouteTable::new();
+        let evil = f.checkout().join("evil/projects");
+        fs::create_dir_all(&evil).unwrap();
+        fs::create_dir_all(f.dotconfig()).unwrap();
+        symlink(f.checkout().join("evil"), f.agent_vm()).unwrap();
+        f.mkdir(f.store(), 0o700);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a store directory that resolves inside the active project",
+                f.framed()
+            )
+        );
+
+        // Row 10 (the store's canonical path cannot be computed) needs `canonicalize`
+        // to fail for a directory the walk has already opened, which no stable mode
+        // does: like row 13 it needs a race, so no fixture is built here. Its sentence
+        // is rendered in `an_unresolvable_store_path_renders_the_unresolvable_refusal`,
+        // because that test names a type the predecessor does not have and this one
+        // must compile there.
+
+        // Row 11: the store is not a directory, or is not searchable by its
+        // owner. Both are this read's `config.toml` stat once the store is the
+        // name it should be.
+        let f = RouteTable::new();
+        f.mkdir(&f.projects(), 0o700);
+        fs::write(f.store(), b"not a directory").unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading metadata for {}: {}",
+                q(f.config()),
+                errno(libc::ENOTDIR)
+            )
+        );
+        let f = RouteTable::new();
+        f.store_only(0o600);
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading metadata for {}: {}",
+                q(f.config()),
+                errno(libc::EACCES)
+            )
+        );
+
+        // Row 12: `config.toml` is missing.
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        assert!(f.read().unwrap().is_none(), "a missing file is absent");
+
+        // Row 13 is a race with no seam at HEAD: the `statat` stays before the
+        // open (Phase 9 audits that order), so no fixture is built here.
+
+        // Row 14: `config.toml` is a symbolic link, store trusted.
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        let target = f.home.join("target.toml");
+        fs::write(&target, b"[[tools]]\nname = \"t\"\n").unwrap();
+        symlink(&target, f.config()).unwrap();
+        assert_eq!(f.error(), format!("{}{THROUGH_SYMLINK}", f.framed()));
+
+        // Row 15: the same link over a store that fails authority: the store's
+        // refusal is reported, as HEAD's `verify_project` reported it.
+        let f = RouteTable::new();
+        f.store_only(0o770);
+        let target = f.home.join("target.toml");
+        fs::write(&target, b"[[tools]]\nname = \"t\"\n").unwrap();
+        symlink(&target, f.config()).unwrap();
+        assert_eq!(f.error(), format!("{}{DIR_WRITABLE}", f.framed()));
+
+        // Row 16: `config.toml` is not a regular file (a directory, then a FIFO).
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        fs::create_dir(f.config()).unwrap();
+        fs::set_permissions(f.config(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading {}: {} is not a regular file",
+                q(f.config()),
+                crate::one_line::path(f.config())
+            )
+        );
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        let fifo = std::ffi::CString::new(f.config().as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading {}: {} is not a regular file",
+                q(f.config()),
+                crate::one_line::path(f.config())
+            )
+        );
+
+        // Row 17: `config.toml` cannot be opened (no owner read).
+        let f = RouteTable::new();
+        f.write(0o700, 0o200, "image = \"debian\"\n");
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading {}: opening {}: {}",
+                q(f.config()),
+                crate::one_line::path(f.config()),
+                errno(libc::EACCES)
+            )
+        );
+
+        // Row 18: the store fails authority over a regular `config.toml`.
+        let f = RouteTable::new();
+        f.write(0o770, 0o600, "image = \"debian\"\n");
+        assert_eq!(f.error(), format!("{}{DIR_WRITABLE}", f.framed()));
+
+        // Row 19: the file fails authority (group-writable, then hard links).
+        let f = RouteTable::new();
+        f.write(0o700, 0o664, "image = \"debian\"\n");
+        assert_eq!(f.error(), format!("{}{FILE_WRITABLE}", f.framed()));
+        let f = RouteTable::new();
+        f.healthy("image = \"debian\"\n");
+        fs::hard_link(f.config(), f.home.join("second-name.toml")).unwrap();
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a config.toml with 2 hard links; another name for it may be guest- or project-writable, so review the project config before trusting the file",
+                f.framed()
+            )
+        );
+
+        // Row 20: larger than `MAX_CONFIG_FILE_BYTES`.
+        let f = RouteTable::new();
+        f.healthy(&" ".repeat(usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap() + 1));
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading {}: {} exceeds its size limit",
+                q(f.config()),
+                crate::one_line::path(f.config())
+            )
+        );
+
+        // Row 21: the store fails authority and `config.toml` is missing: the
+        // store is judged only with a file, so the absence wins.
+        let f = RouteTable::new();
+        f.store_only(0o770);
+        assert!(
+            f.read().unwrap().is_none(),
+            "a store authority fault over a missing file is still absent"
+        );
+
+        // The S03 positives: a read-only store still loads a readable file, and
+        // a read-only `projects/` or `agent-vm` over a missing store creates
+        // nothing.
+        let f = RouteTable::new();
+        f.healthy("image = \"debian\"\n");
+        f.mkdir(f.store(), 0o500);
+        assert_eq!(f.bytes(), b"image = \"debian\"\n");
+        let f = RouteTable::new();
+        f.store_only(0o700);
+        fs::remove_dir(f.store()).unwrap();
+        f.mkdir(&f.projects(), 0o500);
+        assert!(f.read().unwrap().is_none());
+        assert_eq!(fs::read_dir(f.projects()).unwrap().count(), 0);
+        let f = RouteTable::new();
+        f.mkdir(&f.agent_vm(), 0o700);
+        f.mkdir(&f.agent_vm(), 0o500);
+        assert!(f.read().unwrap().is_none());
+        assert_eq!(fs::read_dir(f.agent_vm()).unwrap().count(), 0);
+    }
+
+    /// N1 (#863 §1.4, §1.7.6 S1): a route directory the owner can search but not
+    /// read is refused where HEAD proceeded. A7: fails on the predecessor
+    /// (HEAD loads the healthy file) and passes on this tree.
+    #[test]
+    fn a_dotconfig_the_owner_can_search_but_not_read_refuses_the_load() {
+        if crate::host_paths::current_euid() == 0 {
+            eprintln!(
+                "route table fixture NOT RUN: running as root, so permission rows do not hold"
+            );
+            return;
+        }
+        let f = RouteTable::new();
+        f.healthy("image = \"debian\"\n");
+        assert_eq!(f.bytes(), b"image = \"debian\"\n");
+        f.mkdir(&f.dotconfig(), 0o100);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                crate::one_line::quoted_path(&f.projects()),
+                std::io::ErrorKind::PermissionDenied
+            )
+        );
+        f.mkdir(&f.dotconfig(), 0o755);
+    }
+
+    /// N1 (#863 §1.4, §1.7.6 S1–S3): the Inspect walk opens a route level before
+    /// HEAD's later checks, so its refusal pre-empts every fault and every
+    /// absence below that level; the alias rule still runs before the store's own
+    /// authority judgement. A7: fails on the predecessor and passes on this tree.
+    #[test]
+    fn stable_n1_precedence_matches_the_table() {
+        use std::os::unix::fs::symlink;
+
+        if crate::host_paths::current_euid() == 0 {
+            eprintln!(
+                "route table fixture NOT RUN: running as root, so permission rows do not hold"
+            );
+            return;
+        }
+        let q = |path: &Path| crate::one_line::quoted_path(path).to_string();
+        let row_two = |f: &RouteTable| {
+            format!(
+                "{}reading metadata for {}: {}",
+                f.framed(),
+                q(&f.projects()),
+                std::io::ErrorKind::PermissionDenied
+            )
+        };
+
+        // S1 (i): a search-only `.config` over a missing `projects/`, where HEAD
+        // reported the absent config.
+        let f = RouteTable::new();
+        f.mkdir(&f.dotconfig(), 0o100);
+        assert_eq!(f.error(), row_two(&f));
+
+        // S1 (ii): over a symlinked `projects/`, where HEAD reported row 3.
+        let f = RouteTable::new();
+        let elsewhere = f.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        f.mkdir(&f.agent_vm(), 0o700);
+        symlink(&elsewhere, f.projects()).unwrap();
+        f.mkdir(&f.dotconfig(), 0o100);
+        assert_eq!(f.error(), row_two(&f));
+
+        // S1 (iii): over a group-writable store with a regular file, where HEAD
+        // reported row 18's directory-authority refusal.
+        let f = RouteTable::new();
+        f.write(0o770, 0o600, "image = \"debian\"\n");
+        f.mkdir(&f.dotconfig(), 0o100);
+        assert_eq!(f.error(), row_two(&f));
+
+        // S2 (i): a search-only store over a readable regular file, where HEAD
+        // reported row 18's authority refusal.
+        let f = RouteTable::new();
+        f.healthy("image = \"debian\"\n");
+        f.mkdir(f.store(), 0o120);
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading metadata for {}: {}",
+                q(f.config()),
+                std::io::Error::from_raw_os_error(libc::EACCES)
+            )
+        );
+
+        // S2 (ii): a search-only store over a missing `config.toml`, where HEAD
+        // reported the absent config.
+        let f = RouteTable::new();
+        f.store_only(0o100);
+        assert_eq!(
+            f.error(),
+            format!(
+                "config: reading metadata for {}: {}",
+                q(f.config()),
+                std::io::Error::from_raw_os_error(libc::EACCES)
+            )
+        );
+
+        // S3: a search-only store reached through a checkout alias still reports
+        // row 9, because the alias check runs before the store is measured.
+        let f = RouteTable::new();
+        let evil = f.checkout().join("evil/projects");
+        fs::create_dir_all(&evil).unwrap();
+        fs::create_dir_all(f.dotconfig()).unwrap();
+        symlink(f.checkout().join("evil"), f.agent_vm()).unwrap();
+        f.mkdir(f.store(), 0o100);
+        assert_eq!(
+            f.error(),
+            format!(
+                "{}the project config refuses a store directory that resolves inside the active project",
+                f.framed()
+            )
+        );
+    }
+
+    /// §1.7.1 row 10: the store's canonical path cannot be computed. No stable
+    /// fixture can make `canonicalize` fail for a store the walk has already opened
+    /// (like row 13, it needs a race), so the row's sentence is asserted on the
+    /// refusal value that words it.
+    ///
+    /// Its own test, not a row of `project_config_load_matches_the_route_table`: it
+    /// names this phase's `ProjectRouteRefusal`, and that test must compile unchanged
+    /// on the phase's predecessor (A8).
+    #[test]
+    fn an_unresolvable_store_path_renders_the_unresolvable_refusal() {
+        let f = RouteTable::new();
+        assert_eq!(
+            format!(
+                "{:#}",
+                crate::project_config::ProjectRouteRefusal::Unresolvable(
+                    std::io::ErrorKind::PermissionDenied
+                )
+                .into_error(f.config())
+            ),
+            format!(
+                "{}resolving project store directory failed ({:?})",
+                f.framed(),
+                std::io::ErrorKind::PermissionDenied
+            )
+        );
     }
 
     // -- properties --------------------------------------------------------

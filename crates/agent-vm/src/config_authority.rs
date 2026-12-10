@@ -734,8 +734,35 @@ pub(crate) fn verify_project(
     path: &Path,
     final_component: &FinalComponent,
 ) -> Result<VerifiedProject, UntrustedConfig> {
-    measure_facts(path, final_component, false)
-        .map_err(|measurement| measurement.into_untrusted(AuthoritySubject::ProjectConfig))?;
+    let measured = measure_facts(path, final_component, false);
+    verify_measured_project(path, measured, final_component)
+}
+
+/// [`verify_project`] for a file opened relative to the store descriptor `parent`: the
+/// directory is measured by `fstat` on that descriptor **after** the open, as
+/// `verify_project` measured the parent by path after its open.
+pub(crate) fn verify_project_at(
+    path: &Path,
+    parent: &std::os::fd::OwnedFd,
+    final_component: &FinalComponent,
+) -> Result<VerifiedProject, UntrustedConfig> {
+    let measured = measure_facts_at(parent, final_component);
+    verify_measured_project(path, measured, final_component)
+}
+
+/// The project tier's one authority verdict (#863 Phase 2 review F-2): a
+/// measurement of the directory, plus the [`FinalComponent`] its no-follow open
+/// returned, either admit a [`VerifiedProject`] or refuse in
+/// [`AuthoritySubject::ProjectConfig`]'s words. Both measurement sites —
+/// [`verify_project`] by pathname, [`verify_project_at`] by descriptor — delegate
+/// here, so the verdict, its attribution and its unreachable-symlink arm are
+/// stated once.
+fn verify_measured_project(
+    path: &Path,
+    measured: Result<(), Measurement>,
+    final_component: &FinalComponent,
+) -> Result<VerifiedProject, UntrustedConfig> {
+    measured.map_err(|measurement| measurement.into_untrusted(AuthoritySubject::ProjectConfig))?;
     let FinalComponent::Regular(facts) = final_component else {
         // `authority_refusal` refuses `ThroughSymlink` once the directory passes,
         // so this arm is unreachable; naming the refusal keeps it a load error
@@ -749,6 +776,33 @@ pub(crate) fn verify_project(
         file: path.to_path_buf(),
         identity: facts.identity(),
     })
+}
+
+/// [`measure_facts`] with the parent measured on a descriptor.
+fn measure_facts_at(
+    parent: &std::os::fd::OwnedFd,
+    final_component: &FinalComponent,
+) -> Result<(), Measurement> {
+    let stat = rustix::fs::fstat(parent)
+        .map_err(|error| Measurement::DirUnexaminable(std::io::Error::from(error).kind()))?;
+    let dir = DirFacts {
+        is_dir: rustix::fs::FileType::from_raw_mode(stat.st_mode)
+            == rustix::fs::FileType::Directory,
+        uid: stat.st_uid,
+        mode: raw_mode_u32(stat.st_mode),
+    };
+    let reached = match final_component {
+        FinalComponent::Symlink => Reached::ThroughSymlink,
+        FinalComponent::Regular(f) => Reached::Direct(FileFacts {
+            uid: f.uid,
+            mode: raw_mode_u32(f.mode),
+            nlink: f.nlink,
+        }),
+    };
+    match authority_refusal(reached, dir, crate::host_paths::current_euid()) {
+        Some(refusal) => Err(Measurement::Refused(refusal)),
+        None => Ok(()),
+    }
 }
 
 /// The refusal [`verify_project_file_at`] reports for a final symlink, for a
