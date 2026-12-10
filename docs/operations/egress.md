@@ -544,7 +544,9 @@ Shipped Claude/Codex/OpenCode/Pi declare a [scoped baseline](../default-tool-net
 for provider, provisioned account-refresh, relay and catalog paths, not every
 optional connection. Copilot is deliberately incomplete pending [#340](https://github.com/gregwebs/agent-vm/issues/340).
 Dsh has no configured universal provider; shell has no provider destination of
-its own. Empty metadata does not mean offline, and a custom catalog inherits none
+its own. `agy` declares the hosts of its own in-guest sign-in and backend (four
+names); the launcher provisions no credential for it. Empty metadata does not
+mean offline, and a custom catalog inherits none
 of it: a tool's `network_requests` fold over its own `tools` closure, and a
 `default_tools` grant folds the same way.
 

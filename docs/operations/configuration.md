@@ -616,10 +616,14 @@ explicit-reference target (see
 
 The **templates** in
 [`crates/agent-vm/src/default-tools.toml`](../../crates/agent-vm/src/default-tools.toml)
-are `dsh`, `pi`, `codex`, `opencode`, `claude`, `copilot`, `shell`, in that order.
-They are defined once, embedded into the binary and never written to disk, and
-`agent-vm tools print` renders them as your config
-(see [Generating your tool config](#generating-your-tool-config)). Nothing in
+are `dsh`, `pi`, `codex`, `opencode`, `claude`, `copilot`, `agy`, `shell`, in that
+order. They are defined once, embedded into the binary and never written to disk,
+and `agent-vm tools print` renders them as your config
+(see [Generating your tool config](#generating-your-tool-config)). `agy` is
+**named-only**: the no-argument print leaves it out, because the recommended
+v0.1.3 image does not carry it and `setup` probes every declared command; declare
+it with
+`agent-vm tools print agy >> ~/.config/agent-vm/config.toml`. Nothing in
 them launches until a file declares it (ADR-0083): the templates are the source
 of the paste, not a catalog the launcher carries. The one exception is the
 `shell` block, which the runtime also cuts out as the synthesized fallback.
@@ -775,8 +779,8 @@ guest-side — a tool's config `env`, or an `export` inside `agent-vm shell`.
 
 **Credential warnings.** Because a guest can leave a Pi credential in the
 project's persistent state that any later tool in that project can read, every
-launch (`claude`, `codex`, `opencode`, `copilot`, `pi`, `shell`, and any custom
-tool) prints a field-only advisory on stderr **before** the guest runs when it
+launch (`agy`, `claude`, `codex`, `opencode`, `copilot`, `pi`, `shell`, and any
+custom tool) prints a field-only advisory on stderr **before** the guest runs when it
 finds a non-placeholder or unrecognized entry — for example
 `auth.json: provider=anthropic type=api_key fields=key`. Placeholder-only state
 is quiet. `agent-vm doctor` shows the same facts without starting Pi. This
@@ -788,8 +792,9 @@ environment reference, and it never blocks the launch.
 The shipped `shell` declares **no** `credentials` and no `tools`, so under the
 starter it *provisions* every provider the six `default_tools` names declare
 without *requiring* any of them: the starter names every shipped template but
-`shell`, and the bare shell route is the one that receives the grant. `agent-vm
-shell` still works for a user with no Anthropic or Copilot login, and an in-guest
+`shell` and the named-only `agy`, and the bare shell route is the one that
+receives the grant. `agent-vm shell` still works for a user with no Anthropic or
+Copilot login, and an in-guest
 `copilot` works too. The grant belongs to the route, not to the name: a `shell`
 you declare in your user file or a source is `home:shell`/`<alias>:shell` and
 provisions only its own `tools` closure, while a **project** `shell` claims the
@@ -805,8 +810,9 @@ closure declares it, or codex will start in the guest as signed out.
 
 ## Generating your tool config
 
-`agent-vm tools print` writes this release's shipped tool definitions to stdout
-as user-config TOML; `agent-vm tools print NAME...` writes only those tools, in
+`agent-vm tools print` writes this release's starter definitions to stdout as
+user-config TOML — every shipped tool but the named-only `agy`;
+`agent-vm tools print NAME...` writes only those tools (any shipped name), in
 the order given. The output comes from the binary, never from a config file, so
 it works with a broken or absent config, always matches the installed release,
 and is the only way to make a shipped agent launchable: agent-vm launches only
@@ -854,6 +860,8 @@ no-argument output's own header line is already in that position, which is why
 `>` is the simpler form for a file with nothing in it.
 
 Use one, not both: `>` writes the whole file, `>>` appends to one already there.
+The exception is a named-only template such as `agy`: after `>` writes the
+starter, append it with `>>`.
 What an existing `tools` declaration needs first depends on its TOML form. An
 empty top-level **assignment** (`tools = []`) makes `tools` a value, which
 `[[tools]]` blocks cannot extend: TOML rejects the whole document, so delete

@@ -21,7 +21,8 @@ pub(crate) struct Args {
 pub(crate) enum ToolsCmd {
     /// Print built-in tool definitions as TOML for your user config.
     ///
-    /// With no NAME, prints every built-in tool and a `default_tools` header:
+    /// With no NAME, prints the starter — every built-in tool but `agy`, which
+    /// prints only when named — and a `default_tools` header:
     /// `default_tools` is what `agent-vm shell` provisions, and adopting this
     /// starter opts a direct command in too. Named tools print in the order
     /// given, as blocks only. The output is this binary's definitions, never a
@@ -40,7 +41,7 @@ pub(crate) enum ToolsCmd {
 
 #[derive(ClapArgs)]
 pub(crate) struct PrintArgs {
-    /// Built-in tools to print, in this order [default: all]
+    /// Built-in tools to print, in this order [default: the starter]
     #[arg(value_name = "NAME")]
     pub(crate) names: Vec<String>,
 }

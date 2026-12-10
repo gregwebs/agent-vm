@@ -2719,7 +2719,7 @@ fn mounts_after_a_network_header_is_refused_with_a_hint() {
 }
 
 /// The agent templates, which a `mounts`-only user file must not resurrect.
-const SHIPPED_AGENTS: [&str; 6] = ["dsh", "pi", "codex", "opencode", "claude", "copilot"];
+const SHIPPED_AGENTS: [&str; 7] = ["dsh", "pi", "codex", "opencode", "claude", "copilot", "agy"];
 
 /// A config that only selects mounts declares no tool, so the catalog is the
 /// `shell` fallback alone: the mounts still resolve, and no template becomes a

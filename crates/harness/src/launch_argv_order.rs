@@ -27,7 +27,7 @@ const LAUNCH_OPTIONS: &[&str] = &[
     "--root",
 ];
 const TOOL_VERBS: &[&str] = &[
-    "shell", "dsh", "pi", "codex", "opencode", "claude", "copilot",
+    "shell", "dsh", "pi", "codex", "opencode", "claude", "copilot", "agy",
 ];
 
 #[derive(Debug, Args)]

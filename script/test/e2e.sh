@@ -6114,7 +6114,7 @@ EOF
   # template name is refused with the command that declares it.
   local out tool
   out="$(cd "$empty_proj" && "${CUSTOM_ENV[@]}" HOME="$CUSTOM_HOME" "$AGENT_VM" --help 2>&1)" || return 1
-  for tool in dsh pi codex opencode claude copilot; do
+  for tool in dsh pi codex opencode claude copilot agy; do
     if grep -qE "^  $tool " <<<"$out"; then
       echo "    FAIL: help lists $tool although no config declares it"
       return 1
@@ -6269,7 +6269,7 @@ assert_dump() {
 # image. The synthesized `shell` fallback is not a declaration, so this config
 # declares only `hello-258` (which answers `--version`); `bash` is deliberately
 # not verified. A config that declared nothing would verify no tool at all — not
-# the seven shipped ones, which no longer exist as a catalog (#750) — and that is
+# the shipped templates, which no longer exist as a catalog (#750) — and that is
 # the separate point of the `custom-user-image-*` checks below (they never call
 # setup). After the positive assertions this check
 # also runs `custom_image_setup_verification_negative`, reusing its pushed image.

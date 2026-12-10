@@ -21,9 +21,22 @@ use anyhow::{Result, anyhow};
 
 use super::{DEFAULT_TOOLS_TOML, RawTool, builtin_raw_config, quoted_str};
 
-/// Every built-in tool (`names` empty), or exactly `names` in the given order, as
+/// Templates the no-argument starter leaves out; each prints only when named.
+///
+/// Every declared tool is a `setup` verification target
+/// (`setup::verification_targets`), so a starter declaring a command the
+/// recommended boot image lacks would turn the documented first run —
+/// `tools print > config.toml`, then `agent-vm setup` — into a failure.
+/// `agy` (#474): the recommended v0.1.3 standard image predates it. Drop the
+/// name once the recommended image ships the binary.
+pub(super) const NAMED_ONLY: &[&str] = &["agy"];
+
+/// Every starter tool (`names` empty), or exactly `names` in the given order, as
 /// user-config TOML. Fails, before anything is rendered, on a name that is not built
 /// in or is given twice.
+///
+/// The starter is every template but [`NAMED_ONLY`]; a named-only template prints
+/// only when named.
 ///
 /// The no-argument output is the **complete starter** (#749 E9): it carries the
 /// explicit `default_tools` header — the replacement for a retired `tools = ["*"]`
@@ -39,14 +52,14 @@ pub(crate) fn builtin_tools_toml(names: &[String]) -> Result<String> {
 pub(crate) fn printed_from(text: &str, names: &[String]) -> Result<String> {
     let raw = builtin_raw_config(text)?;
     let selected = select(&raw.tools, names)?;
-    let defaults = names.is_empty().then(|| default_tool_names(&raw.tools));
+    let defaults = names.is_empty().then(|| default_tool_names(&selected));
     Ok(render(&selected, defaults.as_deref()))
 }
 
 /// The shipped list that `default_tools` replaces the retired wildcard with: every
-/// built-in definition but the shell itself — six names, five providers, and no
+/// starter block but the shell itself — six names, five providers, and no
 /// credential requirement (E5).
-fn default_tool_names(tools: &[RawTool]) -> Vec<String> {
+fn default_tool_names(tools: &[&RawTool]) -> Vec<String> {
     tools
         .iter()
         .map(|tool| tool.name.clone())
@@ -59,7 +72,10 @@ fn default_tool_names(tools: &[RawTool]) -> Vec<String> {
 /// user with a typo needs.
 fn select<'a>(tools: &'a [RawTool], names: &[String]) -> Result<Vec<&'a RawTool>> {
     if names.is_empty() {
-        return Ok(tools.iter().collect());
+        return Ok(tools
+            .iter()
+            .filter(|tool| !NAMED_ONLY.contains(&tool.name.as_str()))
+            .collect());
     }
     let mut selected = Vec::with_capacity(names.len());
     let mut unknown: Vec<&str> = Vec::new();
@@ -163,6 +179,13 @@ pub(crate) fn unconfigured_template_refusal(verb: &str) -> Option<String> {
                 .map(|name| format!("`{name}`"))
                 .collect::<Vec<_>>()
                 .join(" and ")
+        ));
+    }
+    // The new-file command above writes the starter, which leaves this template
+    // out, so a reader following it alone would be refused again.
+    if NAMED_ONLY.contains(&verb) {
+        text.push_str(&format!(
+            "\n  `{verb}` is not in the no-argument starter: append it by name, to a new file too."
         ));
     }
     Some(text)
@@ -365,7 +388,9 @@ fn basic_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ConfigPaths, PaneAgentHint, RawConfig, Tool, default_tools, load};
+    use crate::config::{
+        ConfigPaths, PaneAgentHint, RawConfig, Tool, default_tools, load, starter_templates,
+    };
     use crate::credential_provider::CredentialProvider;
     use proptest::prelude::*;
 
@@ -391,7 +416,7 @@ mod tests {
         assert_eq!(
             pasted.len(),
             shipped.len(),
-            "the paste covers every shipped tool"
+            "the paste covers every expected definition"
         );
         for (pasted, shipped) in pasted.iter().zip(shipped) {
             let differing: Vec<&str> = pasted
@@ -408,7 +433,7 @@ mod tests {
     }
 
     /// The whole contract: the no-argument output pasted as a user file declares
-    /// exactly the shipped definitions, down to the per-entry provisioning a
+    /// exactly the starter definitions, down to the per-entry provisioning a
     /// launch folds, and its `default_tools` header reaches the bare `shell`
     /// affordance. The `shell` entry is the trap — its omitted `tools` is `[]`
     /// like every other tool's, so the paste round-trips only because omission
@@ -416,7 +441,7 @@ mod tests {
     #[test]
     fn printed_catalog_round_trips_as_a_user_config() {
         let printed = builtin_tools_toml(&[]).unwrap();
-        let shipped = default_tools().unwrap();
+        let shipped = starter_templates().unwrap();
         let report = load_as_user(&printed);
         assert!(
             !report.declares_no_tools(),
@@ -532,6 +557,93 @@ mod tests {
         assert!(report.into_launch_catalog().is_ok());
     }
 
+    /// The named-only contract: each name in [`NAMED_ONLY`] really is a shipped
+    /// template, is never the shell fallback, and prints only when named. A name
+    /// that stopped being shipped would otherwise silently stop being filtered.
+    #[test]
+    fn named_only_templates_are_shipped_and_left_out_of_the_starter() {
+        for name in NAMED_ONLY {
+            assert!(
+                DEFAULT_TOOLS_TOML.contains(&format!("name = \"{name}\"\n")),
+                "{name} is a shipped template"
+            );
+            assert_ne!(
+                *name,
+                crate::config::SHELL_TOOL_NAME,
+                "the fallback is never filtered"
+            );
+            let starter = builtin_tools_toml(&[]).unwrap();
+            assert!(
+                !starter.contains(&format!("name = \"{name}\"\n")),
+                "{name} is left out of the starter: {starter}"
+            );
+            let named = builtin_tools_toml(&[(*name).to_owned()]).unwrap();
+            assert!(
+                named.contains(&format!("name = \"{name}\"\n")),
+                "{name} prints when named: {named}"
+            );
+        }
+    }
+
+    /// **R5.** The named-only refusal, in full: the same guidance `>` gives, then
+    /// the one line that says the new-file command above does not declare it.
+    #[test]
+    fn the_named_only_refusal_is_pinned() {
+        let guidance = "Write a new file (`>` is for a file that does not exist yet; create its \
+                        directory first):\n  \
+                        mkdir -p ~/.config/agent-vm && agent-vm tools print \
+                        > ~/.config/agent-vm/config.toml\n\
+                        Or append blocks to a file that exists, keeping everything else it sets:\n  \
+                        agent-vm tools print agy >> ~/.config/agent-vm/config.toml\n  \
+                        Name only tools the file does not declare: a second declaration of a name is\n  \
+                        refused. That command appends blocks only; `default_tools = [...]` is a\n  \
+                        separate, optional edit, and when you write it the line goes above the\n  \
+                        file's first [table] section.\n  \
+                        A project config whose `sources` list omits `home` never reads this file.";
+        assert_eq!(
+            unconfigured_template_refusal("agy").unwrap(),
+            format!(
+                "\"agy\" is not configured: agent-vm launches only tools a config file \
+                 declares.\n{guidance}\n  \
+                 `agy` is not in the no-argument starter: append it by name, to a new file too."
+            )
+        );
+    }
+
+    /// A named-only template is a complete, launchable definition when printed by
+    /// name: the four declared hosts and nothing else, no provider, no persist.
+    #[test]
+    fn a_named_only_template_round_trips_when_named() {
+        let printed = builtin_tools_toml(&["agy".to_owned()]).unwrap();
+        let report = load_as_user(&printed);
+        let pasted: Vec<&Tool> = report.resolved().launch_tools().collect();
+        assert_eq!(names(&pasted), ["agy"]);
+        let shipped = default_tools().unwrap();
+        let expected: Vec<&Tool> = shipped.iter().filter(|tool| tool.name() == "agy").collect();
+        assert_same_definitions(&pasted, &expected);
+
+        let agy = pasted[0];
+        assert_eq!(agy.herdr_agent().map(PaneAgentHint::as_str), Some("agy"));
+        assert!(agy.credentials().is_empty());
+        assert!(agy.credential_names().is_empty());
+        assert!(agy.declared_tools().is_empty());
+        assert!(agy.persist().is_empty());
+        assert!(agy.guest_env().is_empty());
+        assert_eq!(agy.argv(), ["--dangerously-skip-permissions"]);
+        assert_eq!(
+            agy.network_requests()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "oauth2.googleapis.com",
+                "www.googleapis.com",
+            ]
+        );
+    }
+
     /// A subset is a fragment for a file that may already hold the rest: printing
     /// `pi` alone loads (syntax and schema are fine) but cannot resolve, and the
     /// header says why. Expanding the reference unasked would change what the user
@@ -556,7 +668,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent-vm tools print: no built-in tool is named \"nope\", \"zz\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, shell"
+            "agent-vm tools print: no built-in tool is named \"nope\", \"zz\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, agy, shell"
         );
         // Each distinct name once, in request order, even when the request repeats
         // one: `zz nope zz` names two problems, not three.
@@ -564,7 +676,7 @@ mod tests {
             builtin_tools_toml(&["zz".to_owned(), "nope".to_owned(), "zz".to_owned()]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent-vm tools print: no built-in tool is named \"zz\", \"nope\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, shell"
+            "agent-vm tools print: no built-in tool is named \"zz\", \"nope\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, agy, shell"
         );
     }
 
@@ -582,7 +694,7 @@ mod tests {
         let error = builtin_tools_toml(&["nope".to_owned(), "nope".to_owned()]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent-vm tools print: no built-in tool is named \"nope\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, shell"
+            "agent-vm tools print: no built-in tool is named \"nope\"; built-in tools: dsh, pi, codex, opencode, claude, copilot, agy, shell"
         );
     }
 
@@ -591,7 +703,7 @@ mod tests {
     /// command, both literal.
     #[test]
     fn an_unconfigured_template_verb_is_refused_with_both_commands() {
-        for verb in ["dsh", "pi", "codex", "opencode", "claude", "copilot"] {
+        for verb in ["dsh", "pi", "codex", "opencode", "claude", "copilot", "agy"] {
             let refusal = unconfigured_template_refusal(verb)
                 .unwrap_or_else(|| panic!("{verb} is a shipped template"));
             assert!(
@@ -630,6 +742,13 @@ mod tests {
                 refusal.contains(
                     "A project config whose `sources` list omits `home` never reads this file."
                 ),
+                "{refusal}"
+            );
+            // Only a named-only template adds the line that says the new-file
+            // command does not declare it.
+            assert_eq!(
+                refusal.contains("is not in the no-argument starter"),
+                verb == "agy",
                 "{refusal}"
             );
         }
@@ -775,6 +894,9 @@ command = "b"
     fn the_starter_carries_the_defaults_header_and_no_retired_grammar() {
         let printed = builtin_tools_toml(&[]).unwrap();
         assert!(!printed.contains("allow_tools"), "{printed}");
+        // A named-only template is in neither the blocks nor the header: `setup`
+        // probes every declaration, and the recommended image predates agy.
+        assert!(!printed.contains("name = \"agy\""), "{printed}");
         assert!(!printed.contains("\"*\""), "{printed}");
         assert!(
             !printed.contains("replaces the whole built-in catalog"),
