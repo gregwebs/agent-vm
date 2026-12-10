@@ -65,6 +65,8 @@ mod intercept_hook;
 mod launch_build;
 mod launch_notice;
 mod launch_plan;
+#[cfg(test)]
+mod launch_plan_tests;
 mod launch_target;
 mod mount;
 mod mount_section;

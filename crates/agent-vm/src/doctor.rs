@@ -179,6 +179,33 @@ pub fn run(
     )
 }
 
+#[cfg(test)]
+pub(crate) struct DoctorOutput {
+    pub(crate) stdout: String,
+    pub(crate) result: Result<()>,
+}
+
+#[cfg(test)]
+pub(crate) fn run_to_output(
+    project: Result<ProjectDir>,
+    declared: Option<crate::config::DeclaredSlot>,
+) -> DoctorOutput {
+    let mut out = Vec::new();
+    let result = run_to(
+        Args {
+            reset_msb_db: false,
+        },
+        project,
+        declared,
+        &mut out,
+        || Ok(Availability::NotProbed),
+    );
+    DoctorOutput {
+        stdout: String::from_utf8(out).expect("doctor output is UTF-8"),
+        result,
+    }
+}
+
 fn write_line(out: &mut impl std::io::Write, line: &str) -> Result<()> {
     let mut rendered = String::with_capacity(line.len() + 1);
     rendered.push_str(line);

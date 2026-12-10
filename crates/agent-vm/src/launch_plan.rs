@@ -606,6 +606,8 @@ pub(crate) struct LaunchPlan {
     execution: PreparedExecution,
     #[cfg(test)]
     notices: Vec<String>,
+    #[cfg(test)]
+    guest_command: String,
     resources: PreparedResources,
     session: ProjectSession,
     network_plan: crate::network::Plan,
@@ -1130,13 +1132,13 @@ impl LaunchPlan {
         .render();
 
         let config = builder.build().await.context("preparing sandbox config")?;
+        let guest_command = if inner_argv.is_empty() {
+            inner_cmd.clone()
+        } else {
+            format!("{inner_cmd} {}", inner_argv.join(" "))
+        };
         if let Some(dump) = crate::debug_config::sandbox_config(&config, label.is_redacted())? {
             notices.emit_block(dump)?;
-            let guest_command = if inner_argv.is_empty() {
-                inner_cmd.clone()
-            } else {
-                format!("{inner_cmd} {}", inner_argv.join(" "))
-            };
             notices.emit(format!("[debug] guest command: {guest_command}"))?;
         }
 
@@ -1148,6 +1150,8 @@ impl LaunchPlan {
             execution,
             #[cfg(test)]
             notices: recorded_notices,
+            #[cfg(test)]
+            guest_command,
             resources: PreparedResources {
                 prepared_image: prepared,
                 _snap_guard,
@@ -1191,6 +1195,11 @@ impl LaunchPlan {
     #[cfg(test)]
     pub(crate) fn notices(&self) -> &[String] {
         &self.notices
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guest_command(&self) -> &str {
+        &self.guest_command
     }
 
     #[cfg(test)]

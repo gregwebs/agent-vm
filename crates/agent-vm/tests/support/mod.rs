@@ -19,6 +19,8 @@ use std::{
 #[path = "../../src/guest_paths.rs"]
 mod guest_paths;
 
+pub mod canary;
+
 /// Where agent-vm reads `project`'s host-managed config under `home` (ADR-0073).
 ///
 /// The digest is computed here, independently of the product, so a wrong id in

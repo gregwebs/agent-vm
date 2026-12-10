@@ -26,7 +26,7 @@ pub(crate) fn guard_held() -> bool {
 
 pub(crate) struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
-    previous: Vec<(&'static str, Option<OsString>)>,
+    previous: Vec<(std::borrow::Cow<'static, str>, Option<OsString>)>,
 }
 
 pub(crate) fn guard() -> EnvGuard {
@@ -43,20 +43,37 @@ pub(crate) fn guard() -> EnvGuard {
 
 impl EnvGuard {
     pub(crate) fn set_var(&mut self, name: &'static str, value: impl AsRef<OsStr>) {
-        self.record(name);
+        self.record(std::borrow::Cow::Borrowed(name));
         // Tests cooperate through the process-wide guard, including child spawns.
         unsafe { std::env::set_var(name, value) };
     }
 
     pub(crate) fn remove_var(&mut self, name: &'static str) {
-        self.record(name);
+        self.record(std::borrow::Cow::Borrowed(name));
         // Tests cooperate through the process-wide guard, including child spawns.
         unsafe { std::env::remove_var(name) };
     }
 
-    fn record(&mut self, name: &'static str) {
-        if !self.previous.iter().any(|(recorded, _)| *recorded == name) {
-            self.previous.push((name, std::env::var_os(name)));
+    pub(crate) fn set_var_str(&mut self, name: &str, value: impl AsRef<OsStr>) {
+        self.record(std::borrow::Cow::Owned(name.to_owned()));
+        // Tests cooperate through the process-wide guard, including child spawns.
+        unsafe { std::env::set_var(name, value) };
+    }
+
+    pub(crate) fn remove_var_str(&mut self, name: &str) {
+        self.record(std::borrow::Cow::Owned(name.to_owned()));
+        // Tests cooperate through the process-wide guard, including child spawns.
+        unsafe { std::env::remove_var(name) };
+    }
+
+    fn record(&mut self, name: std::borrow::Cow<'static, str>) {
+        if !self
+            .previous
+            .iter()
+            .any(|(recorded, _)| recorded.as_ref() == name.as_ref())
+        {
+            let prior = std::env::var_os(name.as_ref());
+            self.previous.push((name, prior));
         }
     }
 }
@@ -67,8 +84,8 @@ impl Drop for EnvGuard {
             // The mutex remains held until after all exact prior values are restored.
             unsafe {
                 match previous {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
+                    Some(value) => std::env::set_var(name.as_ref(), value),
+                    None => std::env::remove_var(name.as_ref()),
                 }
             }
         }
