@@ -725,6 +725,34 @@ async fn a_renamed_default_user_config_answers_to_its_own_alias() {
             && msg.contains("it declares dot"),
         "the refusal must list the declared aliases: {msg}"
     );
+
+    // When an earlier source and the renamed default user file both declare
+    // `agent`, the conflict advice settles using the default user file's own
+    // alias (`dot`), not the first candidate (`corp`).
+    let corp_config = h.home_root.join("corp.toml");
+    std::fs::write(
+        &corp_config,
+        format!(
+            "[mount_sets]\nagent = [\"{}:/corp:ro\"]\n",
+            shared.display()
+        ),
+    )
+    .unwrap();
+    h.write_project(&format!(
+        "[[sources]]\nname = \"corp\"\npath = {:?}\ntrust = true\nallow = true\n\
+         [[sources]]\nname = \"dot\"\npath = {:?}\ntrust = true\nallow = true\n",
+        corp_config.display().to_string(),
+        user_config.display().to_string()
+    ));
+    let (err, _, _) = h
+        .launch("shell", &["--mount", "set:agent"])
+        .await
+        .expect_error();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("use_mounts = [\"dot:agent\"]"),
+        "conflict advice must name the renamed default user alias `dot`: {msg}"
+    );
 }
 
 #[tokio::test]
