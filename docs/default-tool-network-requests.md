@@ -448,20 +448,35 @@ and `openid` — then `Waiting for authentication (timeout 60s)...`, then
 `authentication timed out.` This is a startup observation, not a transport
 trace.
 
-**Refusal logged, role unverified: `play.googleapis.com`.** The same L4 launch
-logged a refusal for `play.googleapis.com`. The notice is shown once per session
-and renders a refused DNS name and a refused host alike, so the receipt does
-**not** establish a request count; the name's role and transport are unverified
-too — its `/log` literal is a clue, not a role determination. It stays
-undeclared: the declaration is the image label's four, and widening it is the
-operator's call, not this audit's.
+**Refusal logged: `play.googleapis.com`, role unverified.** A non-interactive
+launch (`agy -p hi`, no cached auth, 60-second sign-in timeout) recorded
+`network denial dns play.googleapis.com (DNS query, guest-supplied)` with a count
+of 34 attempts inside one minute, and the launch continued to its own timeout.
+The record proves the guest asked for the name; it says nothing about the
+transport or the role — the name's `/log` literal is a clue, not a role
+determination. The notice is emitted once per session and names only the first
+refused destination, so the feed, not the notice, is the receipt.
+
+**Four refusals, one working session (operator-run).** An operator completed the
+host-browser sign-in and then used `agy` interactively against
+`agent-vm-standard:local`. The feed then held refusals for `play.googleapis.com`,
+`aicode.googleapis.com`, `lh3.googleusercontent.com` and `www.gstatic.com`, and
+`agy` worked throughout: the operator reports no functional loss. So none of the
+four is required for sign-in or for a normal session, which is the strongest
+evidence this audit has: the guest dials them and the tool does not need them.
+They stay undeclared — the declaration remains the image label's four, and
+widening it is the operator's call, not this audit's.
+`lh3.googleusercontent.com` and the `aicode.googleapis.com` name appear nowhere
+in the string dump above: they are live-run evidence, not literals read out of
+the binary.
 
 **Not declared, unverified candidates** — literal presence only, with no claim
 about when (or whether) they are dialed:
 
 - `generativelanguage.googleapis.com` — presumably the `GEMINI_API_KEY` mode.
 - `iamcredentials.googleapis.com` and `sts.googleapis.com` — presumably ADC.
-- `www.gstatic.com` — plugin-marketplace assets.
+- `www.gstatic.com` — observed refused in the operator's session (plugin
+  marketplace and web assets in the dump above); role still unverified.
 - Updater traffic: the image disables the auto-updater
   (`AGY_CLI_DISABLE_AUTO_UPDATE=1`), and the root-only self-update observed in
 the image repository is recorded there, not here.
