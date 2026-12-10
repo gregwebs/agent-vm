@@ -21,7 +21,7 @@
 //! passed [`check_record`], and cannot decode a file this build would refuse.
 
 use std::{
-    fs::{FileType, Metadata},
+    fs::FileType,
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -29,13 +29,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config;
-use crate::config_authority::{
-    AuthorityRefusal, DirFacts, FileFacts, Reached, authority_dir_refusal, authority_refusal,
-    raw_mode_u32,
+use crate::authority_manifest::{
+    self, Attempt, Growth, KEY_V, ManifestDamage, ManifestPolicy, ManifestProblem, Measured, Probe,
+    error_line, not_a_file_clause,
 };
+use crate::config;
+use crate::config_authority::{AuthorityRefusal, DirFacts, authority_dir_refusal, raw_mode_u32};
 use crate::host_paths::{
-    FlockWait, HostFileFacts, atomic_write, current_euid, flock_exclusive_within, open_lock_file,
+    FlockWait, atomic_write, current_euid, flock_exclusive_within, open_lock_file,
     open_regular_no_follow_checkpointed,
 };
 
@@ -52,28 +53,21 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const VERSION: u32 = 1;
 /// A store bigger than this is not a record table anyone wrote by hand.
 const MAX_BYTES: u64 = 1024 * 1024;
-/// How much of a file too large to read whole the version probe reads.
-///
-/// The schema puts `v` first (ADR-0065 P1), so this covers every file this or a
-/// later release writes. It is a bound on *reading*, not on the file: a newer
-/// file bigger than [`MAX_BYTES`] is still `Newer`, because a later release
-/// writing a larger body must not be told to move its file aside as damaged. A
-/// file that large whose version is not in the first [`VERSION_PROBE_BYTES`] is
-/// classified as damage — the conservative direction, since it applies nothing
-/// either way (see [`leading_version`]).
-const VERSION_PROBE_BYTES: usize = 4096;
+/// This store's manifest policy: the shared read, with the bound, the strict
+/// version key and the growth verdict allowances has always used (#863 B03).
+const POLICY: ManifestPolicy = ManifestPolicy {
+    max_bytes: MAX_BYTES,
+    probe: Probe::Strict { key: KEY_V },
+    versions: VERSION..=VERSION,
+    growth: Growth::Unreadable,
+    unreadable: error_line,
+};
 /// The record bound, so one project's view cannot grow without end. The live
 /// next-launch set uses the same bound (#501 slice 3 §7.5), so a session cannot
 /// remember more answers than a store could hold.
 pub(crate) const MAX_RECORDS: usize = 4096;
 /// Longer than this is not a canonical allowance spelling.
 const MAX_DESTINATION_BYTES: usize = 512;
-/// Open attempts in all when the descriptor turns out to be unlinked.
-///
-/// A rename is instant, so one retry covers the race; repeated `nlink == 0`
-/// means sustained churn, and a fourth attempt would only make the launch wait
-/// longer for the same answer.
-const READ_ATTEMPTS: usize = 3;
 
 /// The whole file, strictly. An unknown field is refused, because a restricting
 /// field this build silently ignored would widen authority (ADR-0065 P1).
@@ -161,12 +155,21 @@ impl Damage {
     /// The clause inside `could not be used (<this>)`.
     pub(super) fn clause(&self) -> String {
         match self {
-            Self::NotAFile(kind) if kind.is_dir() => "a directory".to_owned(),
-            Self::NotAFile(_) => "not a regular file".to_owned(),
-            Self::TooLarge => format!("larger than {} byte(s)", MAX_BYTES),
-            Self::Undecodable => "not a JSON document this build reads".to_owned(),
-            Self::OlderVersion(v) => format!("version {v}, which this build cannot read"),
+            Self::NotAFile(kind) => not_a_file_clause(kind.is_dir()),
+            Self::TooLarge => ManifestDamage::TooLarge.clause(MAX_BYTES),
+            Self::Undecodable => ManifestDamage::Undecodable.clause(MAX_BYTES),
+            Self::OlderVersion(v) => ManifestDamage::OlderVersion(*v).clause(MAX_BYTES),
             Self::Invalid(reason) => (*reason).to_owned(),
+        }
+    }
+}
+
+impl From<ManifestDamage> for Damage {
+    fn from(damage: ManifestDamage) -> Self {
+        match damage {
+            ManifestDamage::TooLarge => Self::TooLarge,
+            ManifestDamage::Undecodable => Self::Undecodable,
+            ManifestDamage::OlderVersion(v) => Self::OlderVersion(v),
         }
     }
 }
@@ -208,20 +211,28 @@ impl Store {
     /// between `open` and `fstat` (ADR-0065 AC7).
     fn read_with(&self, euid: u32, mut after_open: impl FnMut()) -> Read {
         let file = self.file();
-        for _ in 0..READ_ATTEMPTS {
+        authority_manifest::read_settled(|| {
             // `lstat` first, so the kinds a `stat` would follow or a read would
             // block on — a symlink, a directory, a FIFO, a socket — are decided
             // without opening anything. A FIFO is never opened.
             let stated = match std::fs::symlink_metadata(&file) {
                 Ok(stated) => stated,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Read::Absent,
-                Err(error) => return Read::NotUsed(Problem::Unreadable(error_line(&error))),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Attempt::Done(Read::Absent);
+                }
+                Err(error) => {
+                    return Attempt::Done(Read::NotUsed(Problem::Unreadable(error_line(&error))));
+                }
             };
             if stated.file_type().is_symlink() {
-                return Read::NotUsed(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
+                return Attempt::Done(Read::NotUsed(Problem::Untrusted(
+                    AuthorityRefusal::ThroughSymlink,
+                )));
             }
             if !stated.is_file() {
-                return Read::NotUsed(Problem::Damaged(Damage::NotAFile(stated.file_type())));
+                return Attempt::Done(Read::NotUsed(Problem::Damaged(Damage::NotAFile(
+                    stated.file_type(),
+                ))));
             }
             // Open, then classify in the order the distinctions require:
             // an unlinked descriptor is a rename (retried, AC7), then trust,
@@ -233,62 +244,39 @@ impl Store {
                 // The path became a symlink after the `lstat` above. Still
                 // `O_NOFOLLOW`: a symlink is untrusted, never damaged.
                 Ok(None) => {
-                    return Read::NotUsed(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
+                    return Attempt::Done(Read::NotUsed(Problem::Untrusted(
+                        AuthorityRefusal::ThroughSymlink,
+                    )));
                 }
-                Err(error) => return Read::NotUsed(Problem::Unreadable(error_line(&error))),
+                Err(error) => {
+                    return Attempt::Done(Read::NotUsed(Problem::Unreadable(error_line(&error))));
+                }
             };
-            let facts = opened.facts();
-            if facts.nlink == 0 {
-                // The descriptor outlived its name: the file was renamed over (or
-                // unlinked) after `open`. A rename is what a writer does, not
-                // what an attacker does, so this is retried rather than refused
-                // — before the size or version can turn it into a warning.
-                continue;
-            }
-            let dir = match std::fs::metadata(&self.dir) {
-                Ok(dir) => dir,
-                Err(error) => return Read::NotUsed(Problem::Unreadable(error_line(&error))),
+            let dir = || {
+                std::fs::metadata(&self.dir)
+                    .map(|dir| DirFacts {
+                        is_dir: dir.is_dir(),
+                        uid: dir.uid(),
+                        mode: dir.mode(),
+                    })
+                    .map_err(|error| ManifestProblem::Unreadable(error_line(&error)))
             };
-            if let Some(refusal) = trust(&facts, &dir, euid) {
-                return Read::NotUsed(Problem::Untrusted(refusal));
-            }
-            // A later release's file is classified by what it says it is, not
-            // by how big it grew: a newer file bigger than this build reads is
-            // `Newer` (nothing applied), never damage whose remedy is "move it
-            // aside".
-            if facts.size > MAX_BYTES {
-                let probe = match opened.prefix(VERSION_PROBE_BYTES) {
-                    Ok(probe) => probe,
-                    Err(error) => return Read::NotUsed(Problem::Unreadable(error_line(&error))),
-                };
+            match authority_manifest::classify_opened(opened, dir, euid, &POLICY) {
+                Attempt::Retry => Attempt::Retry,
+                Attempt::Done(Ok(Measured::Bytes { bytes, facts })) => {
+                    Attempt::Done(decode(&bytes, raw_mode_u32(facts.mode) & 0o777))
+                }
                 // An oversized file carries no records: its body is not read, so
                 // any count would be a partial count presented as a count. The
                 // version is the only fact a bounded probe can establish.
-                return match leading_version(&probe) {
-                    VersionProbe::Known(v) if v > VERSION => Read::Newer {
-                        v,
-                        records: Vec::new(),
-                    },
-                    VersionProbe::Known(v) if v < VERSION => {
-                        Read::NotUsed(Problem::Damaged(Damage::OlderVersion(v)))
-                    }
-                    // A version this build reads, and a size it does not.
-                    VersionProbe::Known(_) => Read::NotUsed(Problem::Damaged(Damage::TooLarge)),
-                    // The bytes are not this schema's `v` at all: a non-integer
-                    // value, a leading zero, a digit run inside an identifier.
-                    VersionProbe::Malformed => Read::NotUsed(Problem::Damaged(Damage::Undecodable)),
-                    // The prefix does not decide it. Damage either way, and the
-                    // size is the one fact the reader established.
-                    VersionProbe::Undecided => Read::NotUsed(Problem::Damaged(Damage::TooLarge)),
-                };
+                Attempt::Done(Ok(Measured::OversizedNewer { v })) => Attempt::Done(Read::Newer {
+                    v,
+                    records: Vec::new(),
+                }),
+                Attempt::Done(Err(problem)) => Attempt::Done(Read::NotUsed(problem.into())),
             }
-            let bytes = match opened.read_bounded(MAX_BYTES) {
-                Ok(bytes) => bytes,
-                Err(error) => return Read::NotUsed(Problem::Unreadable(error_line(&error))),
-            };
-            return decode(&bytes, raw_mode_u32(facts.mode) & 0o777);
-        }
-        Read::NotUsed(Problem::Unsettled)
+        })
+        .unwrap_or(Read::NotUsed(Problem::Unsettled))
     }
 }
 
@@ -420,7 +408,7 @@ impl WriteError {
             }
             Self::Untrusted(refusal) => format!(
                 "the project allowance store is not trusted: {}",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::Damaged(damage) => format!(
                 "the project allowance store could not be used ({}); this version does not repair it — move it aside to start over",
@@ -772,6 +760,16 @@ impl Problem {
     }
 }
 
+impl From<ManifestProblem> for Problem {
+    fn from(problem: ManifestProblem) -> Self {
+        match problem {
+            ManifestProblem::Untrusted(refusal) => Self::Untrusted(refusal),
+            ManifestProblem::Damaged(damage) => Self::Damaged(damage.into()),
+            ManifestProblem::Unreadable(error) => Self::Unreadable(error),
+        }
+    }
+}
+
 /// A project path as the record's `path` column spells it, or the writer's
 /// refusal.
 ///
@@ -822,26 +820,6 @@ fn encode(records: &[StoredRecord]) -> Result<Vec<u8>, WriteError> {
         return Err(WriteError::Full);
     }
     Ok(bytes)
-}
-
-/// The trust adapter: the descriptor's facts, the directory's metadata and the
-/// euid in, the proved kernel's verdict out.
-///
-/// Separate from [`Store::read_with`] so a test can hand it a foreign file over
-/// a trusted directory and vice versa, which is the only way to show the two
-/// ownership checks are decided independently (ADR-0065 C10a).
-fn trust(file: &HostFileFacts, dir: &Metadata, euid: u32) -> Option<AuthorityRefusal> {
-    let reached = Reached::Direct(FileFacts {
-        uid: file.uid,
-        mode: raw_mode_u32(file.mode),
-        nlink: file.nlink,
-    });
-    let dir = DirFacts {
-        is_dir: dir.is_dir(),
-        uid: dir.uid(),
-        mode: dir.mode(),
-    };
-    authority_refusal(reached, dir, euid)
 }
 
 /// Classify decoded-capable bytes. The version is decided *before* the strict
@@ -969,108 +947,6 @@ fn lenient_records(bytes: &[u8]) -> Vec<StoredRecord> {
         records.push(record);
     }
     records
-}
-
-/// What a bounded prefix of an oversized file proves about its version.
-#[derive(Debug, PartialEq, Eq)]
-enum VersionProbe {
-    /// A complete, valid JSON integer for the leading `"v"` key, in `u32`.
-    Known(u32),
-    /// The prefix proves the leading `"v"` value is *not* this schema's version:
-    /// a non-integer token (`2.5`), a number that runs into an identifier
-    /// (`2abc`), a leading zero (`02`), or digits that do not fit `u32`.
-    Malformed,
-    /// The prefix does not decide it: no leading `"v"`, or the key, the number
-    /// or its terminating delimiter lies beyond the probe.
-    Undecided,
-}
-
-/// The `v` field of a file too large to decode whole, read from a bounded
-/// prefix.
-///
-/// # What the bound can and cannot prove
-///
-/// The schema puts `v` first (ADR-0065 P1), so the probe reads only the
-/// document's leading key and its number. It accepts that number only when it
-/// is a *whole, valid* JSON integer followed by the object's structure — the
-/// delimiter after the digits and the `,` or `}` after them — because a digit
-/// run alone is not a version: `"v":10` cut after the `1` would otherwise read
-/// as version 1, and `"v":2.5` or `"v":02` would read as 2. A leading zero is
-/// refused (JSON has no such number), as are digits that do not fit `u32`.
-///
-/// So [`VersionProbe::Known`] is a proof, and everything else is the absence of
-/// one: a file whose version field is reordered, padded beyond
-/// [`VERSION_PROBE_BYTES`], or cut inside the number is [`VersionProbe::Undecided`]
-/// and is classified as damage. That is the conservative direction — damage
-/// applies nothing — and the only honest message the reader has, because the
-/// body was never read. What the bound costs is a message: an oversized file
-/// whose version is this build's own, or that the bound cannot decide, says
-/// "larger than N bytes" rather than "not a JSON document this build reads".
-/// Both write nothing and both tell the user to move the file aside; the size is
-/// the one claim the reader established.
-fn leading_version(prefix: &[u8]) -> VersionProbe {
-    /// Leading JSON whitespace: the only four bytes it can be.
-    fn skip_space(mut bytes: &[u8]) -> &[u8] {
-        while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = bytes {
-            bytes = rest;
-        }
-        bytes
-    }
-    let Some(rest) = skip_space(prefix).strip_prefix(&b"{"[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let Some(rest) = skip_space(rest).strip_prefix(&b"\"v\""[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let Some(rest) = skip_space(rest).strip_prefix(&b":"[..]) else {
-        return VersionProbe::Undecided;
-    };
-    let rest = skip_space(rest);
-    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    if digits == 0 {
-        // Nothing after the colon inside the probe: it may still be cut.
-        return if rest.is_empty() {
-            VersionProbe::Undecided
-        } else {
-            VersionProbe::Malformed
-        };
-    }
-    let after = &rest[digits..];
-    match after.first() {
-        // The prefix ended inside the digits: their value is unknown.
-        None => return VersionProbe::Undecided,
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') => {}
-        // `.`, a letter, a non-ASCII byte: not an integer this schema reads.
-        Some(_) => return VersionProbe::Malformed,
-    }
-    if digits > 1 && rest[0] == b'0' {
-        return VersionProbe::Malformed;
-    }
-    // The object's next structural character must be where it belongs, or the
-    // number is not the whole value the document would have (`{"v":2` alone).
-    match skip_space(after).first() {
-        Some(b',' | b'}') => {}
-        // Cut before the delimiter: no proof either way.
-        _ => return VersionProbe::Undecided,
-    }
-    // Every byte is an ASCII digit, so this parse cannot fail on encoding.
-    match std::str::from_utf8(&rest[..digits])
-        .ok()
-        .and_then(|digits| digits.parse::<u32>().ok())
-    {
-        Some(v) => VersionProbe::Known(v),
-        // Digits that do not fit `u32` are not this schema's version either.
-        None => VersionProbe::Malformed,
-    }
-}
-
-/// One line, escaped, for a `Problem::Unreadable`. The message is a measured
-/// operation and its cause; `one_line` is the policy every measured path uses.
-fn error_line(error: &dyn std::fmt::Display) -> String {
-    // `{:#}` keeps the whole `anyhow` chain: `{error}` prints only the outermost
-    // context, which turns "Permission denied" into "could not be read (opening
-    // …)" and leaves the user nothing actionable.
-    crate::one_line::text(&format!("{error:#}")).to_string()
 }
 
 #[cfg(test)]

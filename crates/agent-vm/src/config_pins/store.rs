@@ -59,10 +59,11 @@ use std::{
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::config_authority::{
-    AuthorityRefusal, DirFacts, FileFacts, Reached, authority_dir_refusal, authority_refusal,
-    raw_mode_u32,
+use crate::authority_manifest::{
+    self, Attempt, AuthorityRefusal, Growth, ManifestDamage, ManifestPolicy, ManifestProblem,
+    Measured, Probe, dir_facts, error_chain, file_facts, not_a_file_clause,
 };
+use crate::config_authority::{Reached, authority_dir_refusal, authority_refusal};
 use crate::config_pins::{
     Approval, ContentHash, Current, DecodeFailure, EncodeFailure, KeyState, LOCK_FILE,
     LOCK_HEADER_RECORD_BYTES, LiveGeneration, MAX_APPROVED_PER_SOURCE, MAX_LOCK_HEADER_BYTES,
@@ -70,21 +71,33 @@ use crate::config_pins::{
     PinRecordKey, ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
 };
 use crate::host_paths::{
-    FileIdentity, FlockWait, HostFileFacts, OpenedLock, ReadBoundedError,
-    atomic_write_at_with_prefix, current_euid, flock_within,
-    open_regular_no_follow_at_classified_checkpointed, open_verified_lock_at,
-    open_verified_lock_if_present_at, opened_dir_facts,
+    FileIdentity, FlockWait, OpenedLock, ReadBoundedError, atomic_write_at_with_prefix,
+    current_euid, flock_within, open_regular_no_follow_at_classified_checkpointed,
+    open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
 use crate::project_config::{CONFIG_LOCK_FILE, ProjectTierPaths, check_store_route};
 
-/// Attempts before a manifest that keeps being renamed is `Unsettled`.
-const READ_ATTEMPTS: u32 = 3;
 /// How long the commit path (`approve`, `reset`) waits for `pins.lock` (R15).
 const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the launch path's active-baseline recording waits for `pins.lock`
 /// (R15/D10). Recording is best effort: it gives up and warns rather than
 /// delaying a launch that has already decided to boot.
 const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// This store's manifest policy: the shared read, with the bound, the loose
+/// version window and the growth verdict the pin store has always used.
+///
+/// The window is deliberately not the strict leading-key probe (#863 C9, B14).
+/// The schema boundary is the decoder's (`Current::decode`), not the lock
+/// header's: a known-schema manifest that is merely too large is damage the
+/// removal can recover, and only a version above this build's own is `Newer`
+/// (ADR-0087 R11, M6).
+const POLICY: ManifestPolicy = ManifestPolicy {
+    max_bytes: MAX_PIN_STORE_BYTES,
+    probe: Probe::PinsWindow,
+    versions: crate::config_pins::LEGACY_SCHEMA_VERSION..=crate::config_pins::SCHEMA_VERSION,
+    growth: Growth::Damaged,
+    unreadable: error_chain,
+};
 /// Sweep bounds: entries inspected, and unlink attempts (not successes).
 const MAX_SWEEP_SCAN_ENTRIES: usize = 256;
 const MAX_SWEEP_UNLINKS: usize = 64;
@@ -122,17 +135,26 @@ pub(crate) enum Damage {
 impl Damage {
     pub(crate) fn clause(&self) -> String {
         match self {
-            Self::NotAFile(kind) if kind.is_dir() => "a directory".to_owned(),
-            Self::NotAFile(_) => "not a regular file".to_owned(),
-            Self::TooLarge => format!("larger than {MAX_PIN_STORE_BYTES} byte(s)"),
-            Self::Undecodable => "not a JSON document this build reads".to_owned(),
-            Self::OlderVersion(v) => format!("version {v}, which this build cannot read"),
+            Self::NotAFile(kind) => not_a_file_clause(kind.is_dir()),
+            Self::TooLarge => ManifestDamage::TooLarge.clause(MAX_PIN_STORE_BYTES),
+            Self::Undecodable => ManifestDamage::Undecodable.clause(MAX_PIN_STORE_BYTES),
+            Self::OlderVersion(v) => ManifestDamage::OlderVersion(*v).clause(MAX_PIN_STORE_BYTES),
             Self::Invalid(reason) => (*reason).to_owned(),
             Self::CorruptLockHeader => "a corrupt source pin store lock header".to_owned(),
             Self::InterruptedRotation => "an interrupted source pin store reset".to_owned(),
             Self::GenerationMismatch => {
                 "a manifest generation that disagrees with its lock".to_owned()
             }
+        }
+    }
+}
+
+impl From<ManifestDamage> for Damage {
+    fn from(damage: ManifestDamage) -> Self {
+        match damage {
+            ManifestDamage::TooLarge => Self::TooLarge,
+            ManifestDamage::Undecodable => Self::Undecodable,
+            ManifestDamage::OlderVersion(v) => Self::OlderVersion(v),
         }
     }
 }
@@ -144,7 +166,7 @@ impl Problem {
         let text = match self {
             Self::Untrusted(refusal) => format!(
                 "the source pin store is not trusted: {}; review it before trusting it",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::Damaged(Damage::CorruptLockHeader) => format!(
                 "the source pin store could not be used ({}); nothing can be approved across it and this release cannot repair it in place — quiesce every agent-vm process for this project, then restore `pins.json` and its snapshots from a backup; keep `pins.lock`",
@@ -173,12 +195,18 @@ impl Problem {
     }
 }
 
-fn error_line(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-}
-
 fn display(path: &Path) -> String {
     crate::one_line::path(path).to_string()
+}
+
+impl From<ManifestProblem> for Problem {
+    fn from(problem: ManifestProblem) -> Self {
+        match problem {
+            ManifestProblem::Untrusted(refusal) => Self::Untrusted(refusal),
+            ManifestProblem::Damaged(damage) => Self::Damaged(damage.into()),
+            ManifestProblem::Unreadable(error) => Self::Unreadable(error),
+        }
+    }
 }
 
 /// What one lock-free observation concluded, and which exact store and
@@ -406,7 +434,7 @@ impl WriteError {
             Self::NoStore => "this project has no source pin store".to_owned(),
             Self::Untrusted(refusal) => format!(
                 "the source pin store is not trusted: {}; review it before trusting it",
-                crate::allowances::refusal_clause(refusal)
+                crate::authority_manifest::refusal_clause(refusal)
             ),
             Self::Damaged(damage) => format!(
                 "the source pin store could not be used ({}); agent-vm does not repair it — quiesce every agent-vm process for this project, then move `pins.json` aside to start this project's approvals over; keep `pins.lock`",
@@ -805,7 +833,7 @@ impl PinStore {
             dir.euid,
             &dir.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+        .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         let _held = match &lock {
             Some(lock) => {
                 match flock_within(
@@ -814,7 +842,7 @@ impl PinStore {
                     std::time::Duration::from_secs(2),
                     |_| {},
                 )
-                .map_err(|error| Problem::Unreadable(error_line(&error)))?
+                .map_err(|error| Problem::Unreadable(error_chain(&error)))?
                 {
                     FlockWait::Acquired => {}
                     FlockWait::TimedOut => {
@@ -1050,9 +1078,9 @@ impl PinStore {
             dir.euid,
             &dir.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        .map_err(|error| WriteError::Unreadable(error_chain(&error)))?;
         match crate::host_paths::flock_exclusive_within(&lock.file, lock_wait, |_| {})
-            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+            .map_err(|error| WriteError::LockBusy(error_chain(&error)))?
         {
             FlockWait::Acquired => {}
             FlockWait::TimedOut => {
@@ -1104,14 +1132,14 @@ impl PinStore {
             }
             (None, Some(LockHeader::Live(generation))) => LiveGeneration {
                 store_id: StoreId::generate()
-                    .map_err(|error| WriteError::Unreadable(error_line(&error)))?,
+                    .map_err(|error| WriteError::Unreadable(error_chain(&error)))?,
                 reset_epoch: generation
                     .checked_next_epoch()
                     .map_err(|_| WriteError::EpochExhausted)?,
             },
             (None, None) => LiveGeneration {
                 store_id: StoreId::generate()
-                    .map_err(|error| WriteError::Unreadable(error_line(&error)))?,
+                    .map_err(|error| WriteError::Unreadable(error_chain(&error)))?,
                 reset_epoch: 1,
             },
             (None, Some(LockHeader::Rotating { .. })) => {
@@ -1285,7 +1313,7 @@ impl PinStore {
             0o600,
             &dir.store_dir.join(PINS_FILE),
         ) {
-            return Err(WriteError::Unreadable(error_line(&error)));
+            return Err(WriteError::Unreadable(error_chain(&error)));
         }
         // COMMIT POINT: nothing before this point may leave a staged record.
         rollback.disarm();
@@ -1344,9 +1372,9 @@ impl PinStore {
             dir.euid,
             &dir.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        .map_err(|error| WriteError::Unreadable(error_chain(&error)))?;
         match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
-            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+            .map_err(|error| WriteError::LockBusy(error_chain(&error)))?
         {
             FlockWait::Acquired => {}
             FlockWait::TimedOut => {
@@ -1389,7 +1417,7 @@ impl PinStore {
             .max(2);
         let next = LiveGeneration {
             store_id: StoreId::generate()
-                .map_err(|error| WriteError::Unreadable(error_line(&error)))?,
+                .map_err(|error| WriteError::Unreadable(error_chain(&error)))?,
             reset_epoch: next_epoch,
         };
         let prev = header.and_then(|header| header.generation());
@@ -1404,7 +1432,7 @@ impl PinStore {
             0o600,
             &dir.store_dir.join(PINS_FILE),
         )
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        .map_err(|error| WriteError::Unreadable(error_chain(&error)))?;
         let mut warnings = Vec::new();
         if let Err(error) = write_lock_header(&lock.file, &LockHeader::Live(next)) {
             warnings.push(format!(
@@ -1458,9 +1486,9 @@ impl PinStore {
             dir.euid,
             &dir.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+        .map_err(|error| WriteError::Unreadable(error_chain(&error)))?;
         match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
-            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+            .map_err(|error| WriteError::LockBusy(error_chain(&error)))?
         {
             FlockWait::Acquired => {}
             FlockWait::TimedOut => {
@@ -1529,7 +1557,7 @@ impl PinStore {
         let base_epoch = epochs.into_iter().max().unwrap_or(1);
         let next = LiveGeneration {
             store_id: StoreId::generate()
-                .map_err(|error| WriteError::Unreadable(error_line(&error)))?,
+                .map_err(|error| WriteError::Unreadable(error_chain(&error)))?,
             reset_epoch: base_epoch
                 .checked_add(1)
                 .ok_or(WriteError::EpochExhausted)?
@@ -1632,12 +1660,12 @@ impl PinStore {
             dir.euid,
             &dir.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| WriteError::Unreadable(error_line(&error)))?
+        .map_err(|error| WriteError::Unreadable(error_chain(&error)))?
         else {
             return Ok(LeftoverSweep::Untouched);
         };
         match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
-            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+            .map_err(|error| WriteError::LockBusy(error_chain(&error)))?
         {
             FlockWait::Acquired => {}
             FlockWait::TimedOut => {
@@ -1703,9 +1731,9 @@ fn lock_for_removal(dir: &VerifiedStoreDir) -> Result<OpenedLock, WriteError> {
         dir.euid,
         &dir.store_dir.join(LOCK_FILE),
     )
-    .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
+    .map_err(|error| WriteError::Unreadable(error_chain(&error)))?;
     match crate::host_paths::flock_exclusive_within(&lock.file, COMMIT_LOCK_WAIT, |_| {})
-        .map_err(|error| WriteError::LockBusy(error_line(&error)))?
+        .map_err(|error| WriteError::LockBusy(error_chain(&error)))?
     {
         FlockWait::Acquired => {}
         FlockWait::TimedOut => {
@@ -2115,9 +2143,9 @@ fn open_config_lock(
 ) -> Result<OpenedLock, WriteError> {
     let path = dir.store_dir.join(CONFIG_LOCK_FILE);
     let lock = open_verified_lock_at(&dir.store_fd, OsStr::new(CONFIG_LOCK_FILE), dir.euid, &path)
-        .map_err(|error| WriteError::ConfigLockUnopenable(error_line(&error)))?;
+        .map_err(|error| WriteError::ConfigLockUnopenable(error_chain(&error)))?;
     match crate::host_paths::flock_exclusive_within(&lock.file, wait, |_| {})
-        .map_err(|error| WriteError::ConfigLockBusy(error_line(&error)))?
+        .map_err(|error| WriteError::ConfigLockBusy(error_chain(&error)))?
     {
         FlockWait::Acquired => Ok(lock),
         FlockWait::TimedOut => Err(WriteError::ConfigLockBusy(format!(
@@ -2145,7 +2173,7 @@ impl VerifiedStoreDir {
         // The descriptor is the anchor; the route check adds the ADR-0073 alias
         // refusal. Running it after the descriptor open lets a symlinked store
         // directory be reported as `DirNotDirectory`, not as an opaque route.
-        check_store_route(route).map_err(|error| Problem::Unreadable(error_line(&error)))?;
+        check_store_route(route).map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         Ok(Some(dir))
     }
 
@@ -2155,7 +2183,7 @@ impl VerifiedStoreDir {
     fn open_force(route: &ProjectTierPaths) -> Result<Self, Problem> {
         let dir = Self::open_verified(route)?
             .ok_or_else(|| Problem::Unreadable("no source pin store".to_owned()))?;
-        check_store_route(route).map_err(|error| Problem::Unreadable(error_line(&error)))?;
+        check_store_route(route).map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         Ok(dir)
     }
 
@@ -2192,7 +2220,7 @@ impl VerifiedStoreDir {
             }
         };
         let projects_facts = opened_dir_facts(&projects_fd, &display(&projects_dir))
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), euid) {
             return Err(Problem::Untrusted(refusal));
         }
@@ -2215,7 +2243,7 @@ impl VerifiedStoreDir {
             }
         };
         let store_facts = opened_dir_facts(&store_fd, &display(&store_dir))
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), euid) {
             return Err(Problem::Untrusted(refusal));
         }
@@ -2241,7 +2269,7 @@ impl VerifiedStoreDir {
             &self.store_dir.join(LOCK_FILE),
         ) {
             Ok(lock) => Ok(lock.map(|lock| lock.identity)),
-            Err(error) => Err(Problem::Unreadable(error_line(&error))),
+            Err(error) => Err(Problem::Unreadable(error_chain(&error))),
         }
     }
 
@@ -2252,7 +2280,7 @@ impl VerifiedStoreDir {
             self.euid,
             &self.store_dir.join(LOCK_FILE),
         )
-        .map_err(|error| Problem::Unreadable(error_line(&error)))?
+        .map_err(|error| Problem::Unreadable(error_chain(&error)))?
         else {
             return Ok(None);
         };
@@ -2263,12 +2291,12 @@ impl VerifiedStoreDir {
     /// a replaced store or lock must fail closed, never look like an absent one.
     fn verify_anchored(&self, lock: Option<&OpenedLock>) -> Result<(), Problem> {
         let projects_facts = opened_dir_facts(&self.projects_fd, &"the projects directory")
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), self.euid) {
             return Err(Problem::Untrusted(refusal));
         }
         let store_facts = opened_dir_facts(&self.store_fd, &"the project store")
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
+            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
         if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), self.euid) {
             return Err(Problem::Untrusted(refusal));
         }
@@ -2347,7 +2375,7 @@ impl VerifiedStoreDir {
 
     fn read_manifest_inner(&self) -> Result<Option<Current>, Problem> {
         let path = self.store_dir.join(PINS_FILE);
-        for _ in 0..READ_ATTEMPTS {
+        authority_manifest::read_settled(|| {
             match rustix::fs::statat(
                 &self.store_fd,
                 OsStr::new(PINS_FILE),
@@ -2356,18 +2384,20 @@ impl VerifiedStoreDir {
                 Ok(stat) => {
                     let kind = FileType::from_raw_mode(stat.st_mode);
                     if kind == FileType::Symlink {
-                        return Err(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
+                        return Attempt::Done(Err(Problem::Untrusted(
+                            AuthorityRefusal::ThroughSymlink,
+                        )));
                     }
                     if kind != FileType::RegularFile {
-                        return Err(Problem::Damaged(Damage::NotAFile(kind)));
+                        return Attempt::Done(Err(Problem::Damaged(Damage::NotAFile(kind))));
                     }
                 }
-                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::NOENT) => return Attempt::Done(Ok(None)),
                 Err(error) => {
-                    return Err(Problem::Unreadable(format!(
+                    return Attempt::Done(Err(Problem::Unreadable(format!(
                         "stating {}: {error}",
                         display(&path)
-                    )));
+                    ))));
                 }
             }
             let opened = match open_regular_no_follow_at_classified_checkpointed(
@@ -2376,69 +2406,50 @@ impl VerifiedStoreDir {
                 &path,
                 || {},
                 || {},
-            )
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?
-            {
-                crate::host_paths::OpenNoFollowOutcome::File(opened) => opened,
-                crate::host_paths::OpenNoFollowOutcome::Symlink => {
-                    return Err(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
-                }
-                crate::host_paths::OpenNoFollowOutcome::NotRegular(kind) => {
-                    return Err(Problem::Damaged(Damage::NotAFile(kind)));
-                }
-                crate::host_paths::OpenNoFollowOutcome::NotFound => continue,
-            };
-            let facts = opened.facts();
-            if facts.nlink == 0 {
-                continue;
-            }
-            let store_dir_facts = opened_dir_facts(&self.store_fd, &"the project store")
-                .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-            if let Some(refusal) = authority_refusal(
-                Reached::Direct(file_facts(&facts)),
-                dir_facts(&store_dir_facts),
-                self.euid,
             ) {
-                return Err(Problem::Untrusted(refusal));
-            }
-            if facts.size > MAX_PIN_STORE_BYTES {
-                let probe = opened
-                    .prefix(64)
-                    .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-                // The schema boundary is the decoder's (`Current::decode`), not the
-                // lock header's: a known-schema manifest that is merely too large is
-                // damage the removal can recover, and only a version above this
-                // build's own is `Newer` (ADR-0087 R11, M6).
-                return Err(match leading_version(&probe) {
-                    Some(v) if v > crate::config_pins::SCHEMA_VERSION => Problem::Newer { v },
-                    Some(v) if v < crate::config_pins::LEGACY_SCHEMA_VERSION => {
-                        Problem::Damaged(Damage::OlderVersion(v))
+                Err(error) => {
+                    return Attempt::Done(Err(Problem::Unreadable(error_chain(&error))));
+                }
+                Ok(crate::host_paths::OpenNoFollowOutcome::File(opened)) => opened,
+                Ok(crate::host_paths::OpenNoFollowOutcome::Symlink) => {
+                    return Attempt::Done(Err(Problem::Untrusted(
+                        AuthorityRefusal::ThroughSymlink,
+                    )));
+                }
+                Ok(crate::host_paths::OpenNoFollowOutcome::NotRegular(kind)) => {
+                    return Attempt::Done(Err(Problem::Damaged(Damage::NotAFile(kind))));
+                }
+                Ok(crate::host_paths::OpenNoFollowOutcome::NotFound) => return Attempt::Retry,
+            };
+            let dir = || {
+                opened_dir_facts(&self.store_fd, &"the project store")
+                    .map(|facts| dir_facts(&facts))
+                    .map_err(|error| ManifestProblem::Unreadable(error_chain(&error)))
+            };
+            Attempt::Done(
+                match authority_manifest::classify_opened(opened, dir, self.euid, &POLICY) {
+                    Attempt::Retry => return Attempt::Retry,
+                    Attempt::Done(Ok(Measured::Bytes { bytes, .. })) => {
+                        match Current::decode(&bytes) {
+                            Ok(current) => Ok(Some(current)),
+                            Err(DecodeFailure::Newer { v }) => Err(Problem::Newer { v }),
+                            Err(DecodeFailure::OlderVersion(v)) => {
+                                Err(Problem::Damaged(Damage::OlderVersion(v)))
+                            }
+                            Err(DecodeFailure::Undecodable) => {
+                                Err(Problem::Damaged(Damage::Undecodable))
+                            }
+                            Err(DecodeFailure::Invalid(clause)) => {
+                                Err(Problem::Damaged(Damage::Invalid(clause)))
+                            }
+                        }
                     }
-                    _ => Problem::Damaged(Damage::TooLarge),
-                });
-            }
-            let bytes = match opened.read_bounded_classified(MAX_PIN_STORE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(ReadBoundedError::TooLarge) => {
-                    return Err(Problem::Damaged(Damage::TooLarge));
-                }
-                Err(ReadBoundedError::Io(error)) => {
-                    return Err(Problem::Unreadable(error_line(&error)));
-                }
-            };
-            return match Current::decode(&bytes) {
-                Ok(current) => Ok(Some(current)),
-                Err(DecodeFailure::Newer { v }) => Err(Problem::Newer { v }),
-                Err(DecodeFailure::OlderVersion(v)) => {
-                    Err(Problem::Damaged(Damage::OlderVersion(v)))
-                }
-                Err(DecodeFailure::Undecodable) => Err(Problem::Damaged(Damage::Undecodable)),
-                Err(DecodeFailure::Invalid(clause)) => {
-                    Err(Problem::Damaged(Damage::Invalid(clause)))
-                }
-            };
-        }
-        Err(Problem::Unsettled)
+                    Attempt::Done(Ok(Measured::OversizedNewer { v })) => Err(Problem::Newer { v }),
+                    Attempt::Done(Err(problem)) => Err(problem.into()),
+                },
+            )
+        })
+        .unwrap_or(Err(Problem::Unsettled))
     }
 
     fn entry_kind(&self, name: &OsStr) -> Result<Option<FileType>, Problem> {
@@ -2461,7 +2472,7 @@ impl VerifiedStoreDir {
             0o600,
             &self.store_dir.join(name),
         )
-        .map_err(|error| WriteError::SnapshotUnwritable(error_line(&error)))
+        .map_err(|error| WriteError::SnapshotUnwritable(error_chain(&error)))
     }
 
     fn read_snapshot(&self, store_id: StoreId, hash: &ContentHash) -> Result<String, Unavailable> {
@@ -2707,37 +2718,12 @@ impl SweepPass {
     }
 }
 
-fn dir_facts(facts: &crate::host_paths::OpenedDirFacts) -> DirFacts {
-    DirFacts {
-        is_dir: true,
-        uid: facts.uid,
-        mode: facts.mode,
-    }
-}
-
-fn file_facts(facts: &HostFileFacts) -> FileFacts {
-    FileFacts {
-        uid: facts.uid,
-        mode: raw_mode_u32(facts.mode),
-        nlink: facts.nlink,
-    }
-}
-
 fn kind_name(kind: FileType) -> &'static str {
     if kind.is_dir() {
         "a directory"
     } else {
         "not a regular file"
     }
-}
-
-fn leading_version(bytes: &[u8]) -> Option<u32> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let index = text.find("\"v\"")?;
-    let rest = text[index + 3..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 fn read_header_bytes(file: &std::fs::File) -> Result<Option<LockHeader>, Problem> {

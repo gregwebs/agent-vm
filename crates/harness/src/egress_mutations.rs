@@ -3734,6 +3734,21 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #863 B03: allowances reports a record that grew past its bound after it
+            // was measured as unreadable, as HEAD did; the pin and GitHub stores call
+            // the same growth damage. A mutant that unifies the policies changes an
+            // allowances diagnostic.
+            name: r#"allowances-growth-read-as-damage"#,
+            path: r#"crates/agent-vm/src/allowances/store.rs"#,
+            old: r#"growth: Growth::Unreadable,"#,
+            new: r#"growth: Growth::Damaged,"#,
+            run: Run::AgentBin(
+                r#"allowances::store::tests::growth_after_the_measurement_is_unreadable_as_at_head"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             name: r#"launch-entry-arena-paired"#,
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"            let tool = slots.get_mut(id.0).and_then(Option::take).ok_or_else(|| {"#,
@@ -4654,6 +4669,19 @@ fn ledger() -> Vec<Row> {
         }"#,
             new: r#"        let _ = observed_lock_matches(expected.state, Some(lock.identity));"#,
             run: Run::AgentBin(r#"a_replaced_lock_inode_is_not_the_observed_lock"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #863 C9: the pin store's oversized-manifest probe is HEAD's 64-byte window
+            // (first `"v"` anywhere), not the strict leading-key probe the other stores
+            // use. A mutant that unifies them reads a manifest the window calls newer as
+            // damage, which `config rm` may delete.
+            name: r#"pins-oversized-probe-made-strict"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"probe: Probe::PinsWindow,"#,
+            new: r#"probe: Probe::Strict { key: crate::authority_manifest::KEY_V },"#,
+            run: Run::AgentBin(r#"an_oversized_manifest_with_a_later_v_in_the_window_is_newer"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

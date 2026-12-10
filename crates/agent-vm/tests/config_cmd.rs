@@ -361,6 +361,40 @@ fn rm_removes_config_and_resets_pin_bytes() {
 }
 
 #[test]
+fn rm_refuses_an_oversized_pin_manifest_that_names_a_newer_version() {
+    /// The pin store's own read bound (`config_pins::MAX_PIN_STORE_BYTES`); an
+    /// integration test cannot import a binary crate's constant.
+    const MAX_PIN_STORE_BYTES: usize = 1_048_576;
+
+    let h = Harness::new();
+    h.write_project(b"image = \"example.com/x:1\"\n");
+    // `"v"` is not the leading key, so only the pin store's 64-byte window probe
+    // finds it: this is the manifest the strict probe would call damage and the
+    // removal would then delete (#863 C9, B14).
+    let mut manifest = String::from("{\"x\":0,\"v\":3,");
+    manifest.push_str(&" ".repeat(MAX_PIN_STORE_BYTES + 1 - manifest.len()));
+    let pins = h.store_dir().join("pins.json");
+    write(&pins, manifest.as_bytes());
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&pins, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let config_before = std::fs::read(h.project_config()).unwrap();
+    let pins_before = std::fs::read(&pins).unwrap();
+
+    let out = h.run(&["config", "rm"]);
+    let stderr = stderr_of(&out);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("written by a newer agent-vm (version 3)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was removed"), "{stderr}");
+    // Neither file was touched: the manifest is newer, so it is not recoverable
+    // damage, and the config stays with it.
+    assert_eq!(std::fs::read(h.project_config()).unwrap(), config_before);
+    assert_eq!(std::fs::read(&pins).unwrap(), pins_before);
+}
+
+#[test]
 fn rm_with_nothing_creates_nothing() {
     let h = Harness::new();
     let out = h.run(&["config", "rm"]);
