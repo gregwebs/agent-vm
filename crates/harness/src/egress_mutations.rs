@@ -5394,6 +5394,18 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // ADR-0086 / #863: a refused approval walk is classified by the typed
+            // `RouteKind` the writer attaches, never by its prose. A mutant that drops
+            // the authority kind reports an untrusted `projects/` as an I/O failure.
+            name: r#"github-approve-authority-kind-dropped"#,
+            path: r#"crates/agent-vm/src/github_repos/store.rs"#,
+            old: r#"Some(RouteKind::Authority(refusal)) => WriteError::Untrusted(refusal),"#,
+            new: r#"Some(RouteKind::Authority(_)) => WriteError::Unreadable(error_line(error)),"#,
+            run: Run::AgentBin(r#"github_store_route_matches_the_table"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // D2: a umask that masks the owner's own read or search bit is repaired on
             // the name through the parent descriptor, before the entry is opened. A
             // repair that re-applies the masked mode repairs nothing.

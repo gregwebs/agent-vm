@@ -125,8 +125,8 @@ before any byte is opened:
 
 1. **Parent/ancestor route.** `~/.config` or `~/.config/agent-vm` canonicalized
    inside the active checkout (and not the unaliased `$HOME` layout) refuses the
-   launch. The rule is the one `check_store_route` already uses, shared as
-   `project_config::resolves_inside_project`.
+   launch. The rule is the one `project_config::check_store_alias` applies,
+   shared as `project_config::resolves_inside_project`.
 2. **Final component.** The file is opened with `O_NOFOLLOW`. A symbolic link is
    canonicalized before its target is opened: a dangling or looping link fails
    closed, and a target inside the checkout is refused. An outside-checkout

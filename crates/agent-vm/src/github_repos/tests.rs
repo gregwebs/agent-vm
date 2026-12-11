@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 
@@ -1602,4 +1603,665 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     assert!(sec.contains("not used:"), "{sec}");
     assert!(sec.contains("not trusted"), "{sec}");
     assert!(err.is_some());
+}
+
+// ---- §1.7.3/§1.7.4: the GitHub store's directory route ----
+
+/// A captured `$HOME` beside a real checkout, with every route level created by
+/// hand: one shape on disk per table row, and nothing touching the process's
+/// `HOME` or umask.
+struct RouteFixture {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    project: ProjectDir,
+}
+
+impl RouteFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let checkout = base.join("checkout");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let project = ProjectDir::from_path_for_tests(&checkout).unwrap();
+        Self {
+            _root: root,
+            home,
+            project,
+        }
+    }
+
+    fn store(&self) -> GithubRepoStore<'_> {
+        GithubRepoStore::new(&self.home, &self.project)
+    }
+
+    fn store_dir(&self) -> PathBuf {
+        self.store().store_dir()
+    }
+
+    fn manifest(&self) -> PathBuf {
+        self.store().manifest_path()
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.store_dir().join(LOCK_FILE)
+    }
+
+    fn projects(&self) -> PathBuf {
+        crate::project_config::projects_dir(&self.home)
+    }
+
+    fn agent_vm(&self) -> PathBuf {
+        self.home.join(crate::config::USER_CONFIG_DIR_RELATIVE)
+    }
+
+    fn dotconfig(&self) -> PathBuf {
+        self.home.join(".config")
+    }
+
+    fn mkdir(&self, path: &Path, mode: u32) -> PathBuf {
+        std::fs::create_dir_all(path).unwrap();
+        self.chmod(path, mode);
+        path.to_path_buf()
+    }
+
+    fn chmod(&self, path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `.config/agent-vm/projects/`, and no store.
+    fn route_only(&self) {
+        self.mkdir(&self.dotconfig(), 0o700);
+        self.mkdir(&self.agent_vm(), 0o700);
+        self.mkdir(&self.projects(), 0o700);
+    }
+
+    /// The whole route down to an empty store at `store_mode`.
+    fn store_only(&self, store_mode: u32) {
+        self.route_only();
+        self.mkdir(&self.store_dir(), store_mode);
+    }
+
+    /// One approved slug through the store's own write path, so the manifest's
+    /// shape and mode are the ones a real approval leaves.
+    fn with_manifest(&self) {
+        self.store().approve(&[slug("org/app")], 1000).unwrap();
+    }
+}
+
+impl Drop for RouteFixture {
+    fn drop(&mut self) {
+        // A `0o100`/`0o300`/`0o500` level cannot be listed or removed, so every
+        // level of the route is restored before the tempdir removes itself.
+        for level in [
+            &self.dotconfig(),
+            &self.agent_vm(),
+            &self.projects(),
+            &self.store_dir(),
+            &self.home,
+        ] {
+            let _ = std::fs::set_permissions(level, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// §1.7.3's route outcomes, projected so each row can be asserted exactly:
+/// [`Problem`] and [`WriteError`] carry no `PartialEq` of their own.
+#[derive(Debug, PartialEq, Eq)]
+enum RouteProblem {
+    Untrusted(AuthorityRefusal),
+    Unreadable(String),
+}
+
+fn route_problem(problem: Problem) -> RouteProblem {
+    match problem {
+        Problem::Untrusted(refusal) => RouteProblem::Untrusted(refusal),
+        Problem::Unreadable(text) => RouteProblem::Unreadable(text),
+        other => panic!("the GitHub store route refused with a non-route problem: {other:?}"),
+    }
+}
+
+fn route_write_error(error: WriteError) -> RouteProblem {
+    match error {
+        WriteError::Untrusted(refusal) => RouteProblem::Untrusted(refusal),
+        WriteError::Unreadable(text) => RouteProblem::Unreadable(text),
+        other => panic!("the GitHub store route refused with a non-route error: {other:?}"),
+    }
+}
+
+/// `read()`'s refusal for `row`; the read must not have succeeded instead.
+fn read_refusal(fixture: &RouteFixture, row: &str) -> RouteProblem {
+    match fixture.store().read() {
+        Ok(outcome) => panic!("row {row}: the GitHub store route must refuse, read {outcome:?}"),
+        Err(problem) => route_problem(problem),
+    }
+}
+
+/// `revoke(All)`'s refusal for `row`: its preflight is the same walk.
+fn revoke_refusal(fixture: &RouteFixture, row: &str) -> RouteProblem {
+    match fixture.store().revoke(RevokeTarget::All) {
+        Ok(outcome) => panic!("row {row}: revoke must refuse, got {outcome:?}"),
+        Err(error) => route_write_error(error),
+    }
+}
+
+/// `approve`'s refusal for `row`, as the typed value the caller sees.
+fn approve_refusal(fixture: &RouteFixture, row: &str) -> RouteProblem {
+    match fixture.store().approve(&[slug("org/app")], 1000) {
+        Ok(outcome) => panic!("row {row}: approve must refuse, got {outcome:?}"),
+        Err(error) => route_write_error(error),
+    }
+}
+
+/// `approve` must refuse as unreadable, with the writer's own phrase in the text.
+fn approve_unreadable(fixture: &RouteFixture, row: &str, phrase: &str) {
+    match fixture.store().approve(&[slug("org/app")], 1000) {
+        Err(WriteError::Unreadable(text)) => assert!(
+            text.contains(phrase),
+            "row {row}: the writer's own sentence is kept; got {text}"
+        ),
+        other => panic!("row {row}: expected an unreadable writer refusal, got {other:?}"),
+    }
+}
+
+/// A refused walk creates no file, so it never bootstraps the coordination lock.
+fn assert_no_lock(fixture: &RouteFixture, row: &str) {
+    assert!(
+        !fixture.lock().exists(),
+        "row {row}: a refused walk creates no `{LOCK_FILE}`"
+    );
+}
+
+/// §1.7.3's route table for `read()` and `revoke(All)`, and §1.7.4's verdicts for
+/// `approve`, each in HEAD's words and order.
+///
+/// A8: passes on this phase's predecessor and after it (#863 Phase 4).
+#[test]
+fn github_store_route_matches_the_table() {
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!("route table fixture NOT RUN: running as root, so permission rows do not hold");
+        return;
+    }
+    let p = |path: &Path| crate::one_line::path(path).to_string();
+    let q = |path: &Path| crate::one_line::quoted_path(path).to_string();
+    let errno = |code: std::ffi::c_int| std::io::Error::from_raw_os_error(code).to_string();
+
+    // Row 1: any route level, or the store, missing is `Absent` for both `read()`
+    // and `revoke(All)`, and nothing is created.
+    let f = RouteFixture::new();
+    let levels = [f.dotconfig(), f.agent_vm(), f.projects(), f.store_dir()];
+    for present in 0..=levels.len() {
+        match f.store().read() {
+            Ok(ReadOutcome::Absent) => {}
+            other => {
+                panic!("row 1 ({present} levels present): expected an absent read, got {other:?}")
+            }
+        }
+        assert_eq!(
+            f.store().revoke(RevokeTarget::All).unwrap(),
+            RevokeOutcome::Absent,
+            "row 1 ({present} levels present): revoke reports absence"
+        );
+        if let Some(level) = levels.get(present) {
+            f.mkdir(level, 0o700);
+            f.chmod(level, 0o700);
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(f.store_dir()).unwrap().count(),
+        0,
+        "row 1: a read of an empty store creates nothing"
+    );
+
+    // Row 2: a level up to and including `projects` that cannot be opened for a
+    // reason other than `ELOOP`/`ENOTDIR` is unreadable, named by `projects` —
+    // whichever level the kernel refused, because HEAD named the open that failed.
+    for level in 0..2 {
+        let f = RouteFixture::new();
+        f.store_only(0o700);
+        let refused = if level == 0 {
+            f.dotconfig()
+        } else {
+            f.agent_vm()
+        };
+        f.chmod(&refused, 0o600);
+        let want = RouteProblem::Unreadable(format!(
+            "opening {}: {}",
+            p(&f.projects()),
+            errno(libc::EACCES)
+        ));
+        assert_eq!(
+            read_refusal(&f, "2"),
+            want,
+            "row 2, refusing {}",
+            p(&refused)
+        );
+        assert_eq!(revoke_refusal(&f, "2"), want, "row 2 through revoke");
+    }
+
+    // Row 3: a level up to and including `projects` that is not a directory or
+    // loops, and a symlinked `projects`, is untrusted.
+    let f = RouteFixture::new();
+    f.route_only();
+    let elsewhere = f.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_dir(f.projects()).unwrap();
+    symlink(&elsewhere, f.projects()).unwrap();
+    assert_eq!(
+        read_refusal(&f, "3a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a symlinked `projects` is untrusted"
+    );
+    assert_eq!(
+        revoke_refusal(&f, "3a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    let f = RouteFixture::new();
+    std::fs::write(f.dotconfig(), b"not a directory").unwrap();
+    assert_eq!(
+        read_refusal(&f, "3b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a `.config` that is not a directory is untrusted"
+    );
+    assert_eq!(
+        revoke_refusal(&f, "3b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    let f = RouteFixture::new();
+    symlink(f.dotconfig(), f.dotconfig()).unwrap();
+    assert_eq!(
+        read_refusal(&f, "3c"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a `.config` that loops is untrusted"
+    );
+    assert_eq!(
+        revoke_refusal(&f, "3c"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+
+    // Row 4: `projects` fails the directory authority rule.
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.projects(), 0o770);
+    assert_eq!(
+        read_refusal(&f, "4"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+    assert_eq!(
+        revoke_refusal(&f, "4"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+
+    // Row 5: the store is a symbolic link, or is not a directory.
+    let f = RouteFixture::new();
+    f.route_only();
+    let moved = f.home.join("moved-store");
+    std::fs::create_dir_all(&moved).unwrap();
+    symlink(&moved, f.store_dir()).unwrap();
+    assert_eq!(
+        read_refusal(&f, "5a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    assert_eq!(
+        revoke_refusal(&f, "5a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    let f = RouteFixture::new();
+    f.route_only();
+    std::fs::write(f.store_dir(), b"not a directory").unwrap();
+    assert_eq!(
+        read_refusal(&f, "5b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    assert_eq!(
+        revoke_refusal(&f, "5b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+
+    // Row 6 (§1.7.6 S5): the store cannot be opened for another reason — an owner
+    // who may search but not read it — is unreadable, named by the store. HEAD
+    // already opened it, so this row does not move.
+    let f = RouteFixture::new();
+    f.store_only(0o300);
+    let want = RouteProblem::Unreadable(format!(
+        "opening {}: {}",
+        p(&f.store_dir()),
+        errno(libc::EACCES)
+    ));
+    assert_eq!(read_refusal(&f, "6"), want);
+    assert_eq!(revoke_refusal(&f, "6"), want);
+
+    // Row 7: the store fails the directory authority rule.
+    let f = RouteFixture::new();
+    f.store_only(0o770);
+    assert_eq!(
+        read_refusal(&f, "7"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+    assert_eq!(
+        revoke_refusal(&f, "7"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+
+    // Row 8: the store resolves inside the active project (an `agent-vm` alias).
+    let f = RouteFixture::new();
+    let evil = f.project.path().join("evil");
+    std::fs::create_dir_all(evil.join("projects").join(f.project.digest_hex())).unwrap();
+    f.mkdir(&f.dotconfig(), 0o700);
+    symlink(&evil, f.agent_vm()).unwrap();
+    assert_eq!(
+        read_refusal(&f, "8"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink),
+        "a store reached inside the active project is untrusted"
+    );
+    assert_eq!(
+        revoke_refusal(&f, "8"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+
+    // Row 9: no stable fixture exists — `canonicalize` must fail for a directory
+    // the walk already opened — so GitHub's own alias→`Problem` mapping is exercised
+    // directly: the row asserts the variant that mapping produces, not only the
+    // sentence the refusal carries.
+    let f = RouteFixture::new();
+    let kind = std::io::ErrorKind::NotFound;
+    let route = crate::project_config::ProjectTierPaths::uncaptured(f.manifest());
+    assert_eq!(
+        route_problem(super::store::alias_problem(
+            &route,
+            crate::project_config::ProjectRouteRefusal::Unresolvable(kind)
+        )),
+        RouteProblem::Unreadable(format!(
+            "config: {}: resolving project store directory failed ({kind:?})",
+            q(&f.manifest())
+        )),
+        "a route that cannot be stated is unreadable, in HEAD's sentence"
+    );
+    assert_eq!(
+        route_problem(super::store::alias_problem(
+            &route,
+            crate::project_config::ProjectRouteRefusal::InsideProject
+        )),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink),
+        "the alias rule's own refusal stays untrusted"
+    );
+
+    // §1.7.4: the verdict HEAD's prose matching reached for each writer sentence is
+    // decided by the sentence's kind, and no refusal creates the lock.
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.projects(), 0o770);
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 authority"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable),
+        "a `projects/` this user does not own exclusively keeps its own refusal"
+    );
+    assert_no_lock(&f, "§1.7.4 authority");
+
+    let f = RouteFixture::new();
+    f.route_only();
+    let elsewhere = f.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, f.store_dir()).unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 symbolic link"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+    assert_no_lock(&f, "§1.7.4 symbolic link");
+
+    let f = RouteFixture::new();
+    f.route_only();
+    std::fs::write(f.store_dir(), b"not a directory").unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 not a directory"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    assert_no_lock(&f, "§1.7.4 not a directory");
+
+    let f = RouteFixture::new();
+    f.mkdir(&f.dotconfig(), 0o700);
+    symlink(f.home.join("nowhere"), f.agent_vm()).unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 dangling alias"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+    assert_no_lock(&f, "§1.7.4 dangling alias");
+
+    let f = RouteFixture::new();
+    let evil = f.project.path().join("evil");
+    std::fs::create_dir_all(evil.join("projects").join(f.project.digest_hex())).unwrap();
+    f.mkdir(&f.dotconfig(), 0o700);
+    symlink(&evil, f.agent_vm()).unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 inside the project"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+    assert_no_lock(&f, "§1.7.4 inside the project");
+
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    let captured = f.project.path().with_extension("captured");
+    std::fs::rename(f.project.path(), &captured).unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 project root replaced"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+    assert_no_lock(&f, "§1.7.4 project root replaced");
+    std::fs::rename(&captured, f.project.path()).unwrap();
+
+    let f = RouteFixture::new();
+    let shared = tempfile::tempdir().unwrap();
+    let writable = shared.path().join("shared");
+    let target = writable.join("config");
+    std::fs::create_dir_all(target.join("agent-vm")).unwrap();
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    symlink(&target, f.dotconfig()).unwrap();
+    assert_eq!(
+        approve_refusal(&f, "§1.7.4 uncontrolled ancestry"),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink)
+    );
+    assert_no_lock(&f, "§1.7.4 uncontrolled ancestry");
+
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.agent_vm(), 0o600);
+    approve_unreadable(
+        &f,
+        "§1.7.4 no owner search",
+        "has no owner search permission",
+    );
+    assert_no_lock(&f, "§1.7.4 no owner search");
+
+    let f = RouteFixture::new();
+    f.store_only(0o500);
+    approve_unreadable(
+        &f,
+        "§1.7.4 not owner-writable",
+        "is not writable by its owner",
+    );
+    assert_no_lock(&f, "§1.7.4 not owner-writable");
+}
+
+/// §6.7 F-4 (amended): HEAD compared the rendered line **case-sensitively**, so a
+/// `$HOME` that is not a directory — `open("$HOME", O_DIRECTORY)` failing `ENOTDIR`, the
+/// stable form of the window between the walk's classification and its open — keeps HEAD's
+/// `Unreadable` verdict, sentence and all. The sentence below was captured from `26bdf535`
+/// by running HEAD's `approve` on this fixture in a detached worktree.
+#[test]
+fn a_home_that_is_not_a_directory_keeps_heads_unreadable_verdict() {
+    let f = RouteFixture::new();
+    std::fs::remove_dir(&f.home).unwrap();
+    std::fs::write(&f.home, b"not a directory").unwrap();
+    match f.store().approve(&[slug("org/app")], 1000) {
+        Err(WriteError::Unreadable(text)) => assert_eq!(
+            text,
+            format!(
+                "config: {}: opening $HOME: Not a directory (os error 20)",
+                one_line::quoted_path(&f.manifest())
+            ),
+            "HEAD's refusal for this fixture, verbatim"
+        ),
+        Ok(outcome) => panic!(
+            "an approval must not walk through a `$HOME` that is not a directory; stored {outcome:?}"
+        ),
+        Err(other) => {
+            panic!("a `$HOME` that is not a directory is unreadable, as at HEAD; got {other:?}")
+        }
+    }
+    assert!(
+        !f.lock().exists(),
+        "a refused approval creates no `{LOCK_FILE}`"
+    );
+    assert!(
+        !f.manifest().exists(),
+        "a refused approval writes no manifest"
+    );
+}
+
+/// §6.7 F-4 (amended): `ELOOP` still reaches `Untrusted(ThroughSymlink)`, which is what
+/// HEAD's case-sensitive `symbolic link` match did with "Too many levels of symbolic
+/// links". No fixture makes the walk produce `RouteKind::Io(ELOOP)` — `open_child`
+/// classifies a looping name into `refuse_child`'s `SymbolicLink` before any `Io`
+/// refusal is built — so the mapping itself is asserted, on the error the walk would
+/// build for that syscall.
+#[test]
+fn a_syscall_symbolic_link_loop_is_untrusted() {
+    use crate::project_config_writer::route::{RouteFailure, RouteKind};
+    let error = anyhow::Error::new(RouteFailure::new(
+        RouteKind::Io(rustix::io::Errno::LOOP),
+        "config: q: opening $HOME".to_owned(),
+    ));
+    assert_eq!(
+        route_write_error(super::store::approval_refusal(&error)),
+        RouteProblem::Untrusted(AuthorityRefusal::ThroughSymlink),
+        "a `Too many levels of symbolic links` cause is untrusted, as at HEAD"
+    );
+}
+
+/// §6.7 F-5: HEAD re-opened the created store by pathname before publishing, so a
+/// `projects/` renamed aside and replaced between creation and re-admission refused
+/// with `store directory missing`. The descriptor-only re-admission must refuse the
+/// same way, and must publish nothing into the store it still holds open.
+#[test]
+fn an_approval_refuses_when_projects_is_replaced_after_the_create_walk() {
+    let f = RouteFixture::new();
+    let projects = f.projects();
+    let detached = f.agent_vm().join("projects-moved-aside");
+    let outcome = f
+        .store()
+        .approve_checkpointed_for_tests(&[slug("org/app")], 1000, || {
+            std::fs::create_dir_all(f.agent_vm()).unwrap();
+            std::fs::rename(&projects, &detached).unwrap();
+            std::fs::create_dir(&projects).unwrap();
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+    match outcome {
+        Err(WriteError::Unreadable(text)) => assert_eq!(
+            text, "store directory missing",
+            "a replaced `projects/` is refused in HEAD's words"
+        ),
+        Ok(outcome) => panic!(
+            "an approval must not publish through a replaced `projects/`; stored {outcome:?}"
+        ),
+        Err(other) => panic!("a replaced `projects/` is unreadable; got {other:?}"),
+    }
+    assert!(
+        !f.lock().exists(),
+        "a refused approval creates no `{LOCK_FILE}`"
+    );
+    assert!(
+        !f.manifest().exists(),
+        "a refused approval writes no manifest"
+    );
+    let held = detached.join(f.project.digest_hex());
+    assert!(
+        !held.join(GITHUB_REPOS_FILE).exists() && !held.join(LOCK_FILE).exists(),
+        "the store the walk still holds open gets neither a lock nor a manifest: {}",
+        one_line::path(&held)
+    );
+}
+
+/// §1.7.4's second half: the store the walk created is re-admitted on the
+/// descriptors it holds, and a store made writable once the manifest is open is
+/// untrusted rather than read.
+///
+/// A8: passes on this phase's predecessor and after it (#863 Phase 4).
+#[test]
+fn a_store_made_writable_after_the_manifest_open_is_untrusted() {
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!("reader fence fixture NOT RUN: running as root, so permission rows do not hold");
+        return;
+    }
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.with_manifest();
+    let store_dir = f.store_dir();
+    let outcome = f.store().read_checkpointed_for_tests(
+        || {},
+        || {
+            std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        },
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(Problem::Untrusted(AuthorityRefusal::DirWritable))
+        ),
+        "a store made writable while its manifest is open is untrusted; got {outcome:?}"
+    );
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A read is a read: a healthy store with no coordination lock still reads, and
+/// the read leaves no `github-repos.lock` behind.
+///
+/// A8: passes on this phase's predecessor and after it (#863 Phase 4).
+#[test]
+fn a_read_creates_no_lock() {
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.with_manifest();
+    // The approval created the lock; removing it leaves the healthy store a read
+    // must not re-create it in.
+    std::fs::remove_file(f.lock()).unwrap();
+    match f.store().read() {
+        Ok(ReadOutcome::Present(approved)) => assert_eq!(
+            approved.repos,
+            vec![super::store::ApprovedRepo {
+                slug: slug("org/app"),
+                approved_ms: 1000,
+            }]
+        ),
+        other => panic!("a healthy store without a lock reads, got {other:?}"),
+    }
+    assert!(!f.lock().exists(), "a read creates no `{LOCK_FILE}`");
+}
+
+/// N1 for the GitHub store (§1.7.6 S4): a `.config` the owner can search but not
+/// read refuses the store in §1.7.3 row 2's words, because the descriptor walk
+/// opens the level HEAD only traversed by pathname. HEAD proceeds with the same
+/// route, so A7: fails on this phase's predecessor, passes after it.
+#[test]
+fn a_dotconfig_the_owner_can_search_but_not_read_makes_the_github_store_unreadable() {
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!("N1 fixture NOT RUN: running as root, so permission rows do not hold");
+        return;
+    }
+    let f = RouteFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.dotconfig(), 0o100);
+    let want = RouteProblem::Unreadable(format!(
+        "opening {}: {}",
+        crate::one_line::path(&f.projects()),
+        std::io::Error::from_raw_os_error(libc::EACCES)
+    ));
+    assert_eq!(read_refusal(&f, "N1"), want);
+    assert_eq!(revoke_refusal(&f, "N1"), want);
+    f.chmod(&f.dotconfig(), 0o700);
+    assert_eq!(
+        f.store().read().unwrap(),
+        ReadOutcome::Absent,
+        "restoring the mode makes the same store readable again"
+    );
 }
