@@ -811,6 +811,11 @@ mod tests {
                 .expect("every source was walked from src")
                 .to_string_lossy()
                 .replace('\\', "/");
+            // `launch_plan_tests` is declared `#[cfg(test)]` in `main.rs` and
+            // holds migrated integration tests, never production code.
+            if module == "launch_plan_tests.rs" || module.starts_with("launch_plan_tests/") {
+                continue;
+            }
             let source = std::fs::read_to_string(&path).expect("reading a source module");
             let count = display_sites(&source);
             let baseline = BASELINE.iter().find(|(name, _, _)| *name == module);

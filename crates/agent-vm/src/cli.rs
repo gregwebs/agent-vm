@@ -409,6 +409,47 @@ because a secret value may have been among them. Supported forms:
   agent-vm secret ls
   agent-vm secret rm SERVICE";
 
+#[cfg(test)]
+pub(crate) enum ParseOutcome {
+    Dispatch(Box<Dispatch>),
+    Clap(clap::Error),
+    Error(anyhow::Error),
+}
+
+#[cfg(test)]
+pub(crate) fn try_parse_from<I, T>(argv: I, config: Result<ConfigReport>) -> ParseOutcome
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    parse_from_inner(
+        argv,
+        config,
+        crate::direct_terminal::HostTerminals {
+            stdin: false,
+            stdout: false,
+        },
+    )
+    .into()
+}
+
+enum RawParseOutcome {
+    Dispatch(Box<Dispatch>),
+    Clap(clap::Error),
+    Error(anyhow::Error),
+}
+
+#[cfg(test)]
+impl From<RawParseOutcome> for ParseOutcome {
+    fn from(outcome: RawParseOutcome) -> Self {
+        match outcome {
+            RawParseOutcome::Dispatch(dispatch) => Self::Dispatch(dispatch),
+            RawParseOutcome::Clap(error) => Self::Clap(error),
+            RawParseOutcome::Error(error) => Self::Error(error),
+        }
+    }
+}
+
 /// Build the full command (built-ins + one subcommand per catalog entry) and
 /// parse `argv`.
 ///
@@ -419,6 +460,29 @@ because a secret value may have been among them. Supported forms:
 /// Never panics on user input: help/version/usage errors are handed to clap's
 /// `error.exit()`.
 pub(crate) fn parse_from<I, T>(argv: I, config: Result<ConfigReport>) -> Result<Dispatch>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match parse_from_inner(
+        argv,
+        config,
+        crate::direct_terminal::HostTerminals::detect(),
+    ) {
+        RawParseOutcome::Dispatch(dispatch) => Ok(*dispatch),
+        // Help and version are not failures: clap's own `exit()` writes them to
+        // stdout with status 0. Propagating them as `anyhow::Error` through
+        // main's `?` would print help to *stderr* with status 2.
+        RawParseOutcome::Clap(error) => error.exit(),
+        RawParseOutcome::Error(error) => Err(error),
+    }
+}
+
+fn parse_from_inner<I, T>(
+    argv: I,
+    config: Result<ConfigReport>,
+    terminals: crate::direct_terminal::HostTerminals,
+) -> RawParseOutcome
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -488,106 +552,109 @@ where
     let RawParse { argv, matches } =
         match parse_raw_argv(argv.into_iter().map(Into::into).collect(), &catalog) {
             RawArgv::Matches(parsed) => parsed,
-            // Help and version are not failures: clap's own `exit()` writes them to
-            // stdout with status 0. Propagating them as `anyhow::Error` through
-            // main's `?` would print help to *stderr* with status 2.
-            RawArgv::Clap(error) => error.exit(),
-            RawArgv::Error(error) => return Err(error),
+            RawArgv::Clap(error) => return RawParseOutcome::Clap(error),
+            RawArgv::Error(error) => return RawParseOutcome::Error(error),
         };
     // The dispatch arms below format a usage refusal with clap's own renderer.
     let mut command = build_command(&catalog);
 
-    match (matches.subcommand(), catalog) {
-        // Unreachable in practice: clap returns
-        // `DisplayHelpOnMissingArgumentOrSubcommand` for a bare `agent-vm`
-        // even with external subcommands enabled, so `error.exit()` above has
-        // already handled it. Kept as an explicit error rather than a panic.
-        (None, _) => Err(anyhow!("no subcommand")),
-        // The direct runner is checked first: `run` is never a catalog entry, so
-        // it must not take one (not even shell's fallback) and must not consult
-        // the catalog for anything but its health.
-        (Some((name, sub)), catalog) if name == crate::launch_target::DIRECT_RUN_VERB => {
-            direct_dispatch(&argv, sub, catalog, &matches, captured)
-        }
-        // The catalog is authoritative (checked first) so a future built-in
-        // added without updating `RESERVED_TOOL_NAMES` fails a test rather
-        // than silently shadowing a user's tool.
-        (Some((name, sub)), Catalog::Ready(mut catalog)) => {
-            match catalog.take_entry(name) {
-                Some(entry) => {
-                    // A declaration is the authority, but the read that declared
-                    // it must still have passed. Only the default user config can
-                    // reach here with a failed verdict: it keeps ADR-0040's
-                    // tools-only compatibility at load, and the same read refuses
-                    // the launch (#749, E8).
-                    if let Some(trust) = entry.launch_trust() {
-                        trust.require_for_trusted_tool().map_err(|refusal| {
-                            anyhow!(
-                                "config: {}: {refusal}",
-                                crate::one_line::quoted_path(trust.file())
-                            )
-                        })?;
+    let result = (|| -> Result<Dispatch> {
+        match (matches.subcommand(), catalog) {
+            // Unreachable in practice: clap returns
+            // `DisplayHelpOnMissingArgumentOrSubcommand` for a bare `agent-vm`
+            // even with external subcommands enabled, so `error.exit()` above has
+            // already handled it. Kept as an explicit error rather than a panic.
+            (None, _) => Err(anyhow!("no subcommand")),
+            // The direct runner is checked first: `run` is never a catalog entry, so
+            // it must not take one (not even shell's fallback) and must not consult
+            // the catalog for anything but its health.
+            (Some((name, sub)), catalog) if name == crate::launch_target::DIRECT_RUN_VERB => {
+                direct_dispatch(&argv, sub, catalog, &matches, captured, terminals)
+            }
+            // The catalog is authoritative (checked first) so a future built-in
+            // added without updating `RESERVED_TOOL_NAMES` fails a test rather
+            // than silently shadowing a user's tool.
+            (Some((name, sub)), Catalog::Ready(mut catalog)) => {
+                match catalog.take_entry(name) {
+                    Some(entry) => {
+                        // A declaration is the authority, but the read that declared
+                        // it must still have passed. Only the default user config can
+                        // reach here with a failed verdict: it keeps ADR-0040's
+                        // tools-only compatibility at load, and the same read refuses
+                        // the launch (#749, E8).
+                        if let Some(trust) = entry.launch_trust() {
+                            trust.require_for_trusted_tool().map_err(|refusal| {
+                                anyhow!(
+                                    "config: {}: {refusal}",
+                                    crate::one_line::quoted_path(trust.file())
+                                )
+                            })?;
+                        }
+                        let ValidatedVerb { args, resources } =
+                            validate_verb_launch(&mut command, &matches)?;
+                        Ok(Dispatch::Launch {
+                            images: Box::new(captured.images),
+                            user_network: captured.user_network,
+                            user_mounts: captured.user_mounts,
+                            set_scopes: captured.set_scopes,
+                            resources,
+                            trusted_sources: captured.trusted_sources,
+                            args: Box::new(args),
+                            target: LaunchTarget::Tool {
+                                entry: Box::new(entry),
+                                tool_args: verb_payload(&argv, sub, VerbPayloadMode::ReadyTool)?,
+                            },
+                        })
                     }
-                    let ValidatedVerb { args, resources } =
-                        validate_verb_launch(&mut command, &matches)?;
-                    Ok(Dispatch::Launch {
-                        images: Box::new(captured.images),
-                        user_network: captured.user_network,
-                        user_mounts: captured.user_mounts,
-                        set_scopes: captured.set_scopes,
-                        resources,
-                        trusted_sources: captured.trusted_sources,
-                        args: Box::new(args),
-                        target: LaunchTarget::Tool {
-                            entry: Box::new(entry),
-                            tool_args: verb_payload(&argv, sub, VerbPayloadMode::ReadyTool)?,
-                        },
-                    })
+                    // A bare name two sources claim: both candidates exist, so the
+                    // refusal is theirs, not clap's.
+                    None if catalog.name_conflict(name).is_some() => {
+                        Err(catalog.name_conflict(name).expect("just matched").refusal())
+                    }
+                    // Not a tool, so a fixed built-in: the two name sets are disjoint
+                    // (`RESERVED_TOOL_NAMES`, asserted by a test) and external
+                    // subcommands are off on this path, so clap could not have accepted
+                    // anything else. The catalog (minus the taken launch entry, which
+                    // only a launch verb would have matched) is carried to the built-in
+                    // so `setup` can read it.
+                    None => {
+                        reject_launch_options(&mut command, &matches, name)?;
+                        let mut cmd = Cli::from_arg_matches(&matches)?.cmd;
+                        reconcile_image_args(sub, &mut cmd);
+                        validate_builtin_args(&command, &cmd)?;
+                        Ok(Dispatch::Builtin {
+                            cmd,
+                            catalog: Catalog::Ready(catalog),
+                            images: Box::new(captured.images),
+                            images_read: captured.images_read,
+                        })
+                    }
                 }
-                // A bare name two sources claim: both candidates exist, so the
-                // refusal is theirs, not clap's.
-                None if catalog.name_conflict(name).is_some() => {
-                    Err(catalog.name_conflict(name).expect("just matched").refusal())
-                }
-                // Not a tool, so a fixed built-in: the two name sets are disjoint
-                // (`RESERVED_TOOL_NAMES`, asserted by a test) and external
-                // subcommands are off on this path, so clap could not have accepted
-                // anything else. The catalog (minus the taken launch entry, which
-                // only a launch verb would have matched) is carried to the built-in
-                // so `setup` can read it.
-                None => {
-                    reject_launch_options(&mut command, &matches, name)?;
-                    let mut cmd = Cli::from_arg_matches(&matches)?.cmd;
-                    reconcile_image_args(sub, &mut cmd);
-                    validate_builtin_args(&command, &cmd)?;
-                    Ok(Dispatch::Builtin {
-                        cmd,
-                        catalog: Catalog::Ready(catalog),
-                        images: Box::new(captured.images),
-                        images_read: captured.images_read,
-                    })
+            }
+            (Some((name, sub)), Catalog::Broken(config_error)) => {
+                // A registered built-in still works; anything else is an unknown
+                // verb clap accepted as an external subcommand, and carries the
+                // config error.
+                match Cli::from_arg_matches(&matches) {
+                    Ok(mut cli) => {
+                        reject_launch_options(&mut command, &matches, name)?;
+                        reconcile_image_args(sub, &mut cli.cmd);
+                        validate_builtin_args(&command, &cli.cmd)?;
+                        Ok(Dispatch::Builtin {
+                            cmd: cli.cmd,
+                            catalog: Catalog::Broken(config_error),
+                            images: Box::new(captured.images),
+                            images_read: captured.images_read,
+                        })
+                    }
+                    Err(_) => Err(config_error_with_hint(&config_error, name)),
                 }
             }
         }
-        (Some((name, sub)), Catalog::Broken(config_error)) => {
-            // A registered built-in still works; anything else is an unknown
-            // verb clap accepted as an external subcommand, and carries the
-            // config error.
-            match Cli::from_arg_matches(&matches) {
-                Ok(mut cli) => {
-                    reject_launch_options(&mut command, &matches, name)?;
-                    reconcile_image_args(sub, &mut cli.cmd);
-                    validate_builtin_args(&command, &cli.cmd)?;
-                    Ok(Dispatch::Builtin {
-                        cmd: cli.cmd,
-                        catalog: Catalog::Broken(config_error),
-                        images: Box::new(captured.images),
-                        images_read: captured.images_read,
-                    })
-                }
-                Err(_) => Err(config_error_with_hint(&config_error, name)),
-            }
-        }
+    })();
+    match result {
+        Ok(dispatch) => RawParseOutcome::Dispatch(Box::new(dispatch)),
+        Err(error) => RawParseOutcome::Error(error),
     }
 }
 
@@ -604,13 +671,14 @@ fn direct_dispatch(
     catalog: Catalog,
     matches: &clap::ArgMatches,
     captured: CapturedConfig,
+    terminals: crate::direct_terminal::HostTerminals,
 ) -> Result<Dispatch> {
     let ValidatedDirect {
         command: direct,
         terminal,
         args,
         resources,
-    } = validate_direct_launch(argv, sub, matches)?;
+    } = validate_direct_launch(argv, sub, matches, terminals)?;
     match catalog {
         Catalog::Broken(config_error) => Err(anyhow::Error::new(
             crate::launch_target::DirectLaunchFailure(config_error),
@@ -800,6 +868,7 @@ fn validate_direct_launch(
     argv: &[OsString],
     sub: &clap::ArgMatches,
     matches: &clap::ArgMatches,
+    terminals: crate::direct_terminal::HostTerminals,
 ) -> Result<ValidatedDirect> {
     let vector = after_raw_verb(
         argv,
@@ -830,14 +899,12 @@ fn validate_direct_launch(
             error,
         ))
     })?;
-    let terminal = policy
-        .select(crate::direct_terminal::HostTerminals::detect())
-        .map_err(|error| {
-            anyhow::Error::new(direct_usage_error(
-                clap::error::ErrorKind::ArgumentConflict,
-                error,
-            ))
-        })?;
+    let terminal = policy.select(terminals).map_err(|error| {
+        anyhow::Error::new(direct_usage_error(
+            clap::error::ErrorKind::ArgumentConflict,
+            error,
+        ))
+    })?;
     // A ceiling that cannot boot is the user's input error, so it outranks a broken
     // catalog; the marker keeps a direct launch's 125 (#398) on this parse path.
     let resources = args
@@ -961,6 +1028,27 @@ pub(crate) fn preflight_unapproved_route(
     argv: &[OsString],
     candidates: VerbCandidates<'_>,
 ) -> Option<LaunchRoute> {
+    preflight_unapproved_route_inner(
+        argv,
+        candidates,
+        crate::direct_terminal::HostTerminals::detect(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn preflight_unapproved_route_with_terminals(
+    argv: &[OsString],
+    candidates: VerbCandidates<'_>,
+    terminals: crate::direct_terminal::HostTerminals,
+) -> Option<LaunchRoute> {
+    preflight_unapproved_route_inner(argv, candidates, terminals)
+}
+
+fn preflight_unapproved_route_inner(
+    argv: &[OsString],
+    candidates: VerbCandidates<'_>,
+    terminals: crate::direct_terminal::HostTerminals,
+) -> Option<LaunchRoute> {
     // clap reads and validates the launch bindings from the process environment.
     #[cfg(test)]
     debug_assert!(
@@ -977,7 +1065,7 @@ pub(crate) fn preflight_unapproved_route(
     match name {
         // The direct runner is a launch even though it is a fixed name.
         crate::launch_target::DIRECT_RUN_VERB => {
-            validate_direct_launch(&parsed.argv, sub, &parsed.matches).ok()?;
+            validate_direct_launch(&parsed.argv, sub, &parsed.matches, terminals).ok()?;
             Some(LaunchRoute::Direct)
         }
         // `BUILTIN_SUBCOMMANDS` is the classifier the dispatch itself uses

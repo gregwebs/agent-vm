@@ -597,7 +597,7 @@ fn parse_errors_precede_the_budget_and_the_budget_is_first_exceeded_first() {
 ///
 /// This is not every error family. The budget sentence, `ReferenceOrder`, and the
 /// resolution prefixes carry fixed words by construction and are pinned elsewhere
-/// (`config_launch_driven::set_refusals_never_echo_the_entry_or_its_name`); what
+/// (`launch_plan_tests::egress_sets::set_refusals_never_echo_the_entry_or_its_name`); what
 /// this test covers is the parse and compile diagnostics that render a site.
 #[test]
 fn set_errors_never_echo_keys_or_entries() {
