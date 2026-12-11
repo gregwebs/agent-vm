@@ -53,10 +53,10 @@
 use std::{
     ffi::{OsStr, OsString},
     os::fd::OwnedFd,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType};
 use rustix::io::Errno;
 
 use crate::authority_manifest::{
@@ -75,7 +75,9 @@ use crate::host_paths::{
     current_euid, flock_within, open_regular_no_follow_at_classified_checkpointed,
     open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
-use crate::project_config::{CONFIG_LOCK_FILE, ProjectTierPaths, check_store_route};
+use crate::project_config::{CONFIG_LOCK_FILE, ProjectTierPaths, check_store_alias};
+use crate::project_config_writer::Level;
+use crate::project_config_writer::route::{self, InspectError, StoreDir, StoreFence};
 
 /// How long the commit path (`approve`, `reset`) waits for `pins.lock` (R15).
 const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -749,7 +751,7 @@ impl PinStore {
             store_id: StoreId([0_u8; 16]),
             reset_epoch: 1,
         });
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok((
                 ObservedStore {
                     store_dir_id: None,
@@ -821,7 +823,7 @@ impl PinStore {
         observed: &ObservedStore,
         requests: &[DiffRequest<'_>],
     ) -> Result<DiffState, Problem> {
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Err(Problem::Displaced);
         };
         if observed.store_dir_id != Some(dir.store_dir_id) {
@@ -942,7 +944,7 @@ impl PinStore {
         store_id: StoreId,
         hash: &ContentHash,
     ) -> Result<String, Unavailable> {
-        let dir = VerifiedStoreDir::open(&self.route).map_err(unavailable_problem)?;
+        let dir = PinStoreDir::open(&self.route).map_err(unavailable_problem)?;
         let dir = dir.ok_or(Unavailable::Missing)?;
         dir.read_snapshot(store_id, hash)
     }
@@ -1056,7 +1058,7 @@ impl PinStore {
         // process exactly between the two and put the crash there (#739 C1).
         crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalPending)
             .map_err(|error| WriteError::Unreadable(error.to_string()))?;
-        let dir = VerifiedStoreDir::open(&self.route)?.ok_or(WriteError::NoStore)?;
+        let dir = PinStoreDir::open(&self.route)?.ok_or(WriteError::NoStore)?;
         if expected.store_dir_id != Some(dir.store_dir_id) {
             return Err(WriteError::IncarnationChanged);
         }
@@ -1365,7 +1367,7 @@ impl PinStore {
     /// publish an empty manifest, then sweep every snapshot. `pins.lock` keeps
     /// its inode. `Force` additionally resets a damaged or mismatched store.
     pub(crate) fn reset(&self, mode: ResetMode) -> Result<ResetOutcome, WriteError> {
-        let dir = VerifiedStoreDir::open_force(&self.route)?;
+        let dir = PinStoreDir::open_force(&self.route)?;
         let lock = open_verified_lock_at(
             &dir.store_fd,
             OsStr::new(LOCK_FILE),
@@ -1470,7 +1472,7 @@ impl PinStore {
         &self,
         observation: PinObservation<'_>,
     ) -> Result<PinStart, WriteError> {
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(PinStart::NoStore);
         };
         if let PinObservation::Observed(expected) = observation
@@ -1601,7 +1603,7 @@ impl PinStore {
     /// rotating, so the store stays fail-closed and the next `config rm` finishes
     /// it.
     pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
@@ -1620,7 +1622,7 @@ impl PinStore {
     /// removal it started rather than starting a second one; a state with no
     /// marker is not this protocol's to repair and is refused unchanged.
     pub(crate) fn complete_interrupted_removal(&self) -> Result<PinRemove, WriteError> {
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
         };
         let lock = lock_for_removal(&dir)?;
@@ -1651,7 +1653,7 @@ impl PinStore {
     /// an approval while no manifest exists. What this cannot observe is *why* the
     /// bytes are there, so nothing it reports claims a history.
     pub(crate) fn sweep_leftovers(&self) -> Result<LeftoverSweep, WriteError> {
-        let Some(dir) = VerifiedStoreDir::open(&self.route)? else {
+        let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(LeftoverSweep::NoStore);
         };
         let Some(lock) = open_verified_lock_if_present_at(
@@ -1724,7 +1726,7 @@ pub(crate) fn manifest_presence_of(stat: Result<(), Errno>) -> Result<ManifestPr
 }
 
 /// Open (or create) and exclusively lock the permanent `pins.lock` for a removal.
-fn lock_for_removal(dir: &VerifiedStoreDir) -> Result<OpenedLock, WriteError> {
+fn lock_for_removal(dir: &PinStoreDir) -> Result<OpenedLock, WriteError> {
     let lock = open_verified_lock_at(
         &dir.store_fd,
         OsStr::new(LOCK_FILE),
@@ -1754,7 +1756,7 @@ fn lock_for_removal(dir: &VerifiedStoreDir) -> Result<OpenedLock, WriteError> {
 /// whatever marker is live, which is what a retried `config rm` does when the
 /// config is already gone and the only evidence left is the marker.
 fn finish_removal_locked(
-    dir: &VerifiedStoreDir,
+    dir: &PinStoreDir,
     lock: &OpenedLock,
     expected_next: Option<LiveGeneration>,
     fail_finalize: bool,
@@ -2138,7 +2140,7 @@ fn verify_revision(revision: Option<&ProjectRevision>, config: &Path) -> Result<
 /// a writer that starts after this commit must find and contend on this inode
 /// rather than create a second one.
 fn open_config_lock(
-    dir: &VerifiedStoreDir,
+    dir: &PinStoreDir,
     wait: std::time::Duration,
 ) -> Result<OpenedLock, WriteError> {
     let path = dir.store_dir.join(CONFIG_LOCK_FILE);
@@ -2155,112 +2157,79 @@ fn open_config_lock(
     }
 }
 
-/// One opened and verified project store.
-struct VerifiedStoreDir {
-    projects_fd: OwnedFd,
-    store_fd: OwnedFd,
-    project_id: OsString,
-    store_dir: PathBuf,
-    store_dir_id: FileIdentity,
-    euid: u32,
+/// One admitted project store, as the pin store reads it: the shared Inspect walk plus
+/// HEAD's store-authority and alias checks, in HEAD's order (§1.7.2).
+struct PinStoreDir(StoreDir);
+
+impl std::ops::Deref for PinStoreDir {
+    type Target = StoreDir;
+    fn deref(&self) -> &StoreDir {
+        &self.0
+    }
 }
 
-impl VerifiedStoreDir {
+impl PinStoreDir {
     fn open(route: &ProjectTierPaths) -> Result<Option<Self>, Problem> {
         let Some(dir) = Self::open_verified(route)? else {
             return Ok(None);
         };
-        // The descriptor is the anchor; the route check adds the ADR-0073 alias
-        // refusal. Running it after the descriptor open lets a symlinked store
-        // directory be reported as `DirNotDirectory`, not as an opaque route.
-        check_store_route(route).map_err(|error| Problem::Unreadable(error_chain(&error)))?;
+        // The descriptor is the anchor; the alias check adds ADR-0073's refusal, after the
+        // descriptor walk as HEAD ran it.
+        check_store_alias(route).map_err(|refusal| {
+            Problem::Unreadable(error_chain(&refusal.into_error(&route.config)))
+        })?;
         Ok(Some(dir))
     }
 
-    /// [`Self::open`] for a reset that must reach a store the route refuses only
-    /// because its bytes are damaged. The directory route itself is still
-    /// verified.
+    /// [`Self::open`] for a reset that must reach a store the route refuses only because
+    /// its bytes are damaged. The directory route itself is still verified.
     fn open_force(route: &ProjectTierPaths) -> Result<Self, Problem> {
         let dir = Self::open_verified(route)?
             .ok_or_else(|| Problem::Unreadable("no source pin store".to_owned()))?;
-        check_store_route(route).map_err(|error| Problem::Unreadable(error_chain(&error)))?;
+        check_store_alias(route).map_err(|refusal| {
+            Problem::Unreadable(error_chain(&refusal.into_error(&route.config)))
+        })?;
         Ok(dir)
     }
 
     fn open_verified(route: &ProjectTierPaths) -> Result<Option<Self>, Problem> {
-        let store_dir = route
-            .config
-            .parent()
-            .ok_or_else(|| Problem::Unreadable("the store has no directory".to_owned()))?
-            .to_path_buf();
-        let projects_dir = store_dir
-            .parent()
-            .ok_or_else(|| Problem::Unreadable("the store has no parent".to_owned()))?
-            .to_path_buf();
-        let project_id = store_dir
-            .file_name()
-            .ok_or_else(|| Problem::Unreadable("the store has no name".to_owned()))?
-            .to_os_string();
         let euid = current_euid();
-        let projects_fd = match rustix::fs::open(
-            &projects_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirNotDirectory));
-            }
-            Err(error) => {
-                return Err(Problem::Unreadable(format!(
-                    "opening {}: {error}",
-                    display(&projects_dir)
-                )));
-            }
+        let Some(dir) = route::inspect(route, euid, &|path| display(path))
+            .map_err(|error| route_problem(route, error))?
+        else {
+            return Ok(None);
         };
-        let projects_facts = opened_dir_facts(&projects_fd, &display(&projects_dir))
-            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), euid) {
+        if let Some(refusal) = authority_dir_refusal(dir_facts(&dir.store_facts), euid) {
             return Err(Problem::Untrusted(refusal));
         }
-        let store_fd = match rustix::fs::openat(
-            &projects_fd,
-            &project_id,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirNotDirectory));
-            }
-            Err(error) => {
-                return Err(Problem::Unreadable(format!(
-                    "opening {}: {error}",
-                    display(&store_dir)
-                )));
-            }
-        };
-        let store_facts = opened_dir_facts(&store_fd, &display(&store_dir))
-            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), euid) {
-            return Err(Problem::Untrusted(refusal));
-        }
-        let store_dir_id = FileIdentity {
-            dev: store_facts.dev,
-            ino: store_facts.ino,
-        };
-        Ok(Some(Self {
-            projects_fd,
-            store_fd,
-            project_id,
-            store_dir,
-            store_dir_id,
-            euid,
-        }))
+        Ok(Some(Self(dir)))
     }
+}
 
+/// §1.7.2 rows 2-6, in HEAD's words.
+fn route_problem(route: &ProjectTierPaths, error: InspectError) -> Problem {
+    let store = route.config.parent().unwrap_or(Path::new(""));
+    let projects = store.parent().unwrap_or(Path::new(""));
+    match error {
+        InspectError::NoStorePath(text) => Problem::Unreadable(text.to_owned()),
+        InspectError::Call {
+            errno: Errno::LOOP | Errno::NOTDIR,
+            ..
+        } => Problem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        InspectError::Call {
+            level: Level::Store,
+            errno,
+            ..
+        } => Problem::Unreadable(format!("opening {}: {errno}", display(store))),
+        InspectError::Call { errno, .. } => {
+            Problem::Unreadable(format!("opening {}: {errno}", display(projects)))
+        }
+        InspectError::Measure(error) => Problem::Unreadable(error_chain(&error)),
+        InspectError::ProjectsAuthority(refusal) => Problem::Untrusted(refusal),
+    }
+}
+
+impl PinStoreDir {
     fn lock_identity(&self) -> Result<Option<FileIdentity>, Problem> {
         match open_verified_lock_if_present_at(
             &self.store_fd,
@@ -2290,46 +2259,12 @@ impl VerifiedStoreDir {
     /// Re-verify the descriptor pair and the live names after a lock was taken:
     /// a replaced store or lock must fail closed, never look like an absent one.
     fn verify_anchored(&self, lock: Option<&OpenedLock>) -> Result<(), Problem> {
-        let projects_facts = opened_dir_facts(&self.projects_fd, &"the projects directory")
-            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), self.euid) {
-            return Err(Problem::Untrusted(refusal));
-        }
-        let store_facts = opened_dir_facts(&self.store_fd, &"the project store")
-            .map_err(|error| Problem::Unreadable(error_chain(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), self.euid) {
-            return Err(Problem::Untrusted(refusal));
-        }
-        let anchored = rustix::fs::statat(
-            &self.projects_fd,
-            &self.project_id,
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|_| Problem::Displaced)?;
-        if FileType::from_raw_mode(anchored.st_mode) != FileType::Directory
-            || anchored.st_dev as u64 != self.store_dir_id.dev
-            || anchored.st_ino != self.store_dir_id.ino
-        {
-            return Err(Problem::Displaced);
-        }
-        if let Some(lock) = lock {
-            let live = rustix::fs::statat(
-                &self.store_fd,
-                OsStr::new(LOCK_FILE),
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .map_err(|_| Problem::Displaced)?;
-            let live_identity = FileIdentity {
-                dev: live.st_dev as u64,
-                ino: live.st_ino,
-            };
-            if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
-                || live_identity != lock.identity
-            {
-                return Err(Problem::Displaced);
-            }
-        }
-        Ok(())
+        self.verify_store_anchored(lock.map(|lock| (OsStr::new(LOCK_FILE), lock.identity)))
+            .map_err(|fence| match fence {
+                StoreFence::Unreadable(error) => Problem::Unreadable(error_chain(&error)),
+                StoreFence::Untrusted(refusal) => Problem::Untrusted(refusal),
+                StoreFence::Displaced => Problem::Displaced,
+            })
     }
 
     fn read_manifest(&self) -> Result<Option<Current>, Problem> {

@@ -119,6 +119,60 @@ impl Fixture {
         std::fs::write(self.lock_path(), encode_lock_header(header)).unwrap();
         std::fs::set_permissions(self.lock_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+
+    fn dotconfig(&self) -> PathBuf {
+        self.home.join(".config")
+    }
+
+    fn agent_vm(&self) -> PathBuf {
+        self.projects().parent().unwrap().to_path_buf()
+    }
+
+    fn projects(&self) -> PathBuf {
+        crate::project_config::projects_dir(&self.home)
+    }
+
+    fn config_path(&self) -> PathBuf {
+        crate::project_config::path(&self.home, &self.project)
+    }
+
+    fn mkdir(&self, path: &Path, mode: u32) {
+        std::fs::create_dir_all(path).unwrap();
+        self.chmod(path, mode);
+    }
+
+    fn chmod(&self, path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `$HOME/.config/agent-vm/projects` at `0700`, and nothing in it.
+    fn route_only(&self) {
+        self.mkdir(&self.dotconfig(), 0o700);
+        self.mkdir(&self.agent_vm(), 0o700);
+        self.mkdir(&self.projects(), 0o700);
+    }
+
+    /// The whole route with an empty store at `store_mode`.
+    fn store_only(&self, store_mode: u32) {
+        self.route_only();
+        self.mkdir(&self.store_dir(), store_mode);
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // A `0o100`/`0o300` level cannot be listed, so restore every level of the
+        // route before the tempdir removes itself.
+        for level in [
+            &self.home,
+            &self.dotconfig(),
+            &self.agent_vm(),
+            &self.projects(),
+            &self.store_dir(),
+        ] {
+            let _ = std::fs::set_permissions(level, std::fs::Permissions::from_mode(0o700));
+        }
+    }
 }
 
 // ---- V1/V2: digests ----
@@ -3229,5 +3283,249 @@ fn the_pending_dockerfile_refusal_prints_the_exact_expect_set() {
     assert!(
         text.contains("review it with `agent-vm config diff :dockerfile`"),
         "the review advice names the alias: {text}"
+    );
+}
+
+// ---- §1.7.2: the pin store's directory route ----
+
+/// §1.7.2's route outcomes, projected so each row can be asserted exactly:
+/// [`Problem`] carries no `PartialEq` of its own.
+#[derive(Debug, PartialEq, Eq)]
+enum RouteProblem {
+    Untrusted(AuthorityRefusal),
+    Unreadable(String),
+    Displaced,
+}
+
+fn route_problem(problem: Problem) -> RouteProblem {
+    match problem {
+        Problem::Untrusted(refusal) => RouteProblem::Untrusted(refusal),
+        Problem::Unreadable(text) => RouteProblem::Unreadable(text),
+        Problem::Displaced => RouteProblem::Displaced,
+        other => panic!("the pin store route refused with a non-route problem: {other:?}"),
+    }
+}
+
+/// `result`'s refusal for `row`; the read must not have succeeded instead.
+fn refusal<T>(result: Result<T, Problem>, row: &str) -> RouteProblem {
+    match result {
+        Ok(_) => panic!("row {row}: the pin store route must refuse"),
+        Err(problem) => route_problem(problem),
+    }
+}
+
+/// §1.7.2's route table: one fixture per row, asserting the typed value the pin
+/// store produces before it reads anything, in HEAD's words and order. Rows 1–8
+/// are real filesystem shapes; row 9 (the store's canonical path cannot be
+/// computed) needs `canonicalize` to fail for a directory the walk already
+/// opened, which no stable mode does, so only its sentence's composition is
+/// asserted here.
+///
+/// A8: passes on this phase's predecessor and after it (#863 Phase 3).
+#[test]
+fn pin_store_route_matches_the_table() {
+    use std::os::unix::fs::symlink;
+
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!("route table fixture NOT RUN: running as root, so permission rows do not hold");
+        return;
+    }
+    let p = |path: &Path| crate::one_line::path(path).to_string();
+    let q = |path: &Path| crate::one_line::quoted_path(path).to_string();
+    let errno = |code: std::ffi::c_int| std::io::Error::from_raw_os_error(code).to_string();
+
+    // Row 1: any route level, or the store, missing is the operation's own
+    // absence: `Absent`, `Displaced`, `no source pin store`, `NoStore`.
+    let absent = |f: &Fixture| {
+        assert!(
+            matches!(f.observe().state, ObservedStoreState::Absent { lock: None }),
+            "a missing route level or store observes as absent"
+        );
+        assert_eq!(
+            refusal(f.store().read_for_diff(&f.observe(), &[]), "1"),
+            RouteProblem::Displaced
+        );
+        match f.store().reset(ResetMode::Normal) {
+            Err(WriteError::Unreadable(text)) => assert_eq!(text, "no source pin store"),
+            other => panic!("reset must report no source store; got {other:?}"),
+        }
+        assert!(matches!(
+            f.store().sweep_leftovers(),
+            Ok(LeftoverSweep::NoStore)
+        ));
+    };
+    let f = Fixture::new();
+    absent(&f); // no `.config` at all
+    f.mkdir(&f.dotconfig(), 0o700);
+    absent(&f); // no `agent-vm` directory
+    f.mkdir(&f.agent_vm(), 0o700);
+    absent(&f); // no `projects` directory
+    f.mkdir(&f.projects(), 0o700);
+    absent(&f); // no store
+
+    // Row 2: a level up to and including `projects` that cannot be opened for a
+    // reason other than `ELOOP`/`ENOTDIR` is unreadable, named by `projects` —
+    // whichever of the two levels the kernel refused, because HEAD named the open
+    // that failed at either.
+    for level in 0..2 {
+        let f = Fixture::new();
+        f.store_only(0o700);
+        // Readable but not searchable: `.config` is opened before `agent-vm` is
+        // named inside it, and `agent-vm` before `projects`.
+        let refused = if level == 0 {
+            f.dotconfig()
+        } else {
+            f.agent_vm()
+        };
+        f.chmod(&refused, 0o600);
+        assert_eq!(
+            refusal(f.store().observe(), "2"),
+            RouteProblem::Unreadable(format!(
+                "opening {}: {}",
+                p(&f.projects()),
+                errno(libc::EACCES)
+            )),
+            "row 2, refusing {}",
+            p(&refused)
+        );
+    }
+
+    // Row 3: a level up to and including `projects` that is not a directory or
+    // loops, and a symlinked `projects`, is untrusted: HEAD's own two-descriptor
+    // open said `DirNotDirectory`, and a `.config` loop or non-directory must not
+    // become unreadable across that change.
+    let f = Fixture::new();
+    f.route_only();
+    let elsewhere = f.base_path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_dir(f.projects()).unwrap();
+    symlink(&elsewhere, f.projects()).unwrap();
+    assert_eq!(
+        refusal(f.store().observe(), "3a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a symlinked `projects` is untrusted"
+    );
+    let f = Fixture::new();
+    std::fs::write(f.dotconfig(), b"not a directory").unwrap();
+    assert_eq!(
+        refusal(f.store().observe(), "3b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a `.config` that is not a directory is untrusted"
+    );
+    let f = Fixture::new();
+    symlink(f.dotconfig(), f.dotconfig()).unwrap();
+    assert_eq!(
+        refusal(f.store().observe(), "3c"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        "a `.config` that loops is untrusted"
+    );
+
+    // Row 4: `projects` fails the directory authority rule.
+    let f = Fixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.projects(), 0o770);
+    assert_eq!(
+        refusal(f.store().observe(), "4"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+
+    // Row 5: the store is a symbolic link, or is not a directory.
+    let f = Fixture::new();
+    f.store_only(0o700);
+    let moved = f.base_path().join("moved-store");
+    std::fs::rename(f.store_dir(), &moved).unwrap();
+    symlink(&moved, f.store_dir()).unwrap();
+    assert_eq!(
+        refusal(f.store().observe(), "5a"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+    let f = Fixture::new();
+    f.route_only();
+    std::fs::write(f.store_dir(), b"not a directory").unwrap();
+    assert_eq!(
+        refusal(f.store().observe(), "5b"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirNotDirectory)
+    );
+
+    // Row 6 (§1.7.6 S5): the store cannot be opened for another reason — an owner
+    // who may search but not read it — is unreadable, named by the store.
+    let f = Fixture::new();
+    f.store_only(0o300);
+    assert_eq!(
+        refusal(f.store().observe(), "6"),
+        RouteProblem::Unreadable(format!(
+            "opening {}: {}",
+            p(&f.store_dir()),
+            errno(libc::EACCES)
+        ))
+    );
+
+    // Row 7: the store fails the directory authority rule.
+    let f = Fixture::new();
+    f.store_only(0o770);
+    assert_eq!(
+        refusal(f.store().observe(), "7"),
+        RouteProblem::Untrusted(AuthorityRefusal::DirWritable)
+    );
+
+    // Row 8: the store resolves inside the active project (an `agent-vm` alias).
+    let f = Fixture::new();
+    let evil = f.project.path().join("evil/projects");
+    std::fs::create_dir_all(&evil).unwrap();
+    f.mkdir(&f.dotconfig(), 0o700);
+    symlink(f.project.path().join("evil"), f.agent_vm()).unwrap();
+    f.mkdir(&f.store_dir(), 0o700);
+    assert_eq!(
+        refusal(f.store().observe(), "8"),
+        RouteProblem::Unreadable(format!(
+            "config: {}: the project config refuses a store directory that resolves inside the active project",
+            q(&f.config_path())
+        ))
+    );
+
+    // Row 9: no stable fixture exists (see this test's doc comment), so the
+    // sentence and the way the store carries it — the alias check's typed
+    // `Unresolvable` refusal, rendered by `into_error` and escaped into
+    // `Unreadable` — are asserted on their own.
+    let f = Fixture::new();
+    let kind = std::io::ErrorKind::NotFound;
+    assert_eq!(
+        route_problem(Problem::Unreadable(crate::authority_manifest::error_chain(
+            &crate::project_config::ProjectRouteRefusal::Unresolvable(kind)
+                .into_error(&f.config_path())
+        ))),
+        RouteProblem::Unreadable(format!(
+            "config: {}: resolving project store directory failed ({kind:?})",
+            q(&f.config_path())
+        ))
+    );
+}
+
+/// N1 for the pin store (§1.7.6 S4): a `.config` the owner can search but not
+/// read refuses the store in §1.7.2 row 2's words, because the descriptor walk
+/// opens the level HEAD only traversed by pathname. HEAD proceeds (and observes
+/// the empty store as absent), so A7: fails on this phase's predecessor, passes
+/// after it.
+#[test]
+fn a_dotconfig_the_owner_can_search_but_not_read_makes_the_pin_store_unreadable() {
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!("N1 fixture NOT RUN: running as root, so permission rows do not hold");
+        return;
+    }
+    let f = Fixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.dotconfig(), 0o100);
+    assert_eq!(
+        refusal(f.store().observe(), "N1"),
+        RouteProblem::Unreadable(format!(
+            "opening {}: {}",
+            crate::one_line::path(&f.projects()),
+            std::io::Error::from_raw_os_error(libc::EACCES)
+        ))
+    );
+    f.chmod(&f.dotconfig(), 0o755);
+    assert!(
+        matches!(f.observe().state, ObservedStoreState::Absent { lock: None }),
+        "restoring the mode makes the same store readable again"
     );
 }

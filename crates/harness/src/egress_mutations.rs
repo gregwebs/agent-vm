@@ -4673,6 +4673,27 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #863 C3: a pin-store route level that is not a directory (or a `projects`
+            // link) is untrusted, as HEAD's two-descriptor open said. A mutant that
+            // reports it as unreadable changes the sentence `config diff`, `config
+            // approve` and a launch print.
+            name: r#"pin-route-not-a-directory-relabelled"#,
+            path: r#"crates/agent-vm/src/config_pins/store.rs"#,
+            old: r#"        InspectError::Call {
+            errno: Errno::LOOP | Errno::NOTDIR,
+            ..
+        } => Problem::Untrusted(AuthorityRefusal::DirNotDirectory),"#,
+            new: r#"        InspectError::Call {
+            errno: Errno::LOOP | Errno::NOTDIR,
+            ..
+        } => {
+            Problem::Unreadable("route".to_owned())
+        }"#,
+            run: Run::AgentBin(r#"pin_store_route_matches_the_table"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // #863 C9: the pin store's oversized-manifest probe is HEAD's 64-byte window
             // (first `"v"` anywhere), not the strict leading-key probe the other stores
             // use. A mutant that unifies them reads a manifest the window calls newer as
@@ -5018,12 +5039,16 @@ fn ledger() -> Vec<Row> {
             // the inspected subset accepts one of two pinned sources.
             name: r#"config-approve-expect-subset-accepted"#,
             path: r#"crates/agent-vm/src/config_cmd/approve.rs"#,
-            old: r#"    for (alias, _key) in inspection.declared() {"#,
+            old: r#"    for (alias, _key) in inspection.declared() {
+        let wanted = expected.get(alias).copied();
+        let actual = inspection.digest_of(alias);"#,
             new: r#"    for (alias, _key) in inspection
         .entries()
         .iter()
-        .map(|entry| (&entry.alias, &entry.key))
-    {"#,
+        .map(|entry| (entry.subject.alias(), &entry.key))
+    {
+        let wanted = expected.get(&alias).copied();
+        let actual = inspection.digest_of(&alias);"#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"approve_expect_requires_every_declared_pinned_source_exactly_once"#,
