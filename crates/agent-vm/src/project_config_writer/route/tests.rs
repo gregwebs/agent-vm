@@ -495,3 +495,372 @@ fn the_reader_fence_reports_what_head_reported() {
         "a symlinked lock is displaced even when the identity matches"
     );
 }
+
+// ── §1.6.1/§1.7.4: the writer walk's typed refusals ─────────────────────────
+
+/// One `ProjectConfigStore` over a captured `$HOME` beside a real checkout, driven
+/// through the create walk GitHub approval runs (`create_store_dir_for`).
+struct WriterFixture {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    project: crate::project::ProjectDir,
+}
+
+impl WriterFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let checkout = base.join("checkout");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
+        Self {
+            _root: root,
+            home,
+            project,
+        }
+    }
+
+    fn store(&self) -> crate::project_config_writer::ProjectConfigStore {
+        crate::project_config_writer::ProjectConfigStore::for_project(&self.home, &self.project)
+    }
+
+    fn subject(&self) -> PathBuf {
+        crate::project_config::path(&self.home, &self.project)
+    }
+
+    fn store_dir(&self) -> PathBuf {
+        crate::project_config::project_dir(&self.home, &self.project)
+    }
+
+    fn projects(&self) -> PathBuf {
+        crate::project_config::projects_dir(&self.home)
+    }
+
+    fn agent_vm(&self) -> PathBuf {
+        self.projects().parent().unwrap().to_path_buf()
+    }
+
+    fn dotconfig(&self) -> PathBuf {
+        self.home.join(".config")
+    }
+
+    fn mkdir(&self, path: &std::path::Path, mode: u32) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn chmod(&self, path: &std::path::Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `$HOME/.config/agent-vm/projects/`, and no store.
+    fn route_only(&self) {
+        self.mkdir(&self.dotconfig(), 0o700);
+        self.mkdir(&self.agent_vm(), 0o700);
+        self.mkdir(&self.projects(), 0o700);
+    }
+
+    /// The whole route down to an empty store at `store_mode`.
+    fn store_only(&self, store_mode: u32) {
+        self.route_only();
+        self.mkdir(&self.store_dir(), store_mode);
+    }
+
+    /// The walk's refusal (`StoreDir` deliberately has no `Debug`, so `expect_err`
+    /// is unavailable).
+    fn refusal(&self, case: &str) -> anyhow::Error {
+        match self
+            .store()
+            .create_store_dir_for(&self.subject(), crate::host_paths::current_euid())
+        {
+            Ok(_) => panic!("{case}: the writer walk must refuse"),
+            Err(error) => error,
+        }
+    }
+}
+
+impl Drop for WriterFixture {
+    fn drop(&mut self) {
+        for level in [
+            &self.dotconfig(),
+            &self.agent_vm(),
+            &self.projects(),
+            &self.store_dir(),
+            &self.home,
+        ] {
+            let _ = fs::set_permissions(level, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// The kind the walk attached, or a panic naming the case. A kind this test has not
+/// classified as staged is a panic too, so a new variant forces the decision.
+fn kind_of(case: &str, error: &anyhow::Error) -> super::RouteKind {
+    let kind = error
+        .downcast_ref::<super::RouteFailure>()
+        .unwrap_or_else(|| {
+            panic!("{case}: the walk's outermost error is not a RouteFailure: {error:#}")
+        })
+        .kind();
+    assert!(
+        staged_by_this_test(kind),
+        "{case}: {kind:?} has no fixture here; classify it in `staged_by_this_test`"
+    );
+    kind
+}
+
+/// Which `RouteKind`s this test stages, and why the rest have no fixture. An exhaustive
+/// match, so a new variant cannot be added without deciding which list it belongs to.
+fn staged_by_this_test(kind: super::RouteKind) -> bool {
+    use super::RouteKind;
+    match kind {
+        RouteKind::Authority(_)
+        | RouteKind::NoOwnerSearch
+        | RouteKind::ProjectRootReplaced
+        | RouteKind::Unresolvable(_)
+        | RouteKind::InsideProject
+        | RouteKind::UncontrolledAncestry
+        | RouteKind::SymbolicLink
+        | RouteKind::NotADirectory
+        | RouteKind::DanglingAlias
+        | RouteKind::NotOwnerWritable
+        | RouteKind::Io(_) => true,
+        // No stable fixture, so not staged here:
+        // - `ChangedWhileOpening` needs a level replaced between the walk's open and its
+        //   `canonicalize`, and the only seam for that interval is inside `walk_for`,
+        //   which `create_store_dir_for` drives with production seams.
+        // - `AncestryUnverifiable` needs `uncontrolled_ancestor`'s own measurement to
+        //   fail; no fixture can make measuring an ancestor fail.
+        // - `CreatedModeWrong` is the creation repair's fence: the walk `chmod`s the name
+        //   it created and re-applies the descriptor's mode, so only a filesystem whose
+        //   `fchmod` silently does not apply reaches it.
+        RouteKind::ChangedWhileOpening
+        | RouteKind::AncestryUnverifiable
+        | RouteKind::CreatedModeWrong => false,
+    }
+}
+
+/// §1.6.1's kinds and §1.7.4's mapping: one fixture for every stageable kind — the
+/// refusal the writer walk reaches carries its kind in the outermost error, and still
+/// renders exactly as HEAD's `anyhow!`/context string did for the same fixture. The
+/// expected texts are the ones HEAD's `ensure_store_dir_for` printed for these fixtures
+/// (captured at `26bdf535`). Kinds this test stages and kinds it cannot are both stated
+/// on [`staged_by_this_test`].
+#[test]
+fn every_writer_refusal_carries_its_kind() {
+    use crate::config_authority::AuthorityRefusal;
+    use crate::one_line::quoted_path;
+
+    if crate::host_paths::current_euid() == 0 {
+        eprintln!(
+            "writer refusal fixture NOT RUN: running as root, so permission rows do not hold"
+        );
+        return;
+    }
+
+    // A `projects/` this user does not own exclusively: the authority refusal, still
+    // in its own words.
+    let f = WriterFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.projects(), 0o770);
+    let error = f.refusal("authority");
+    assert_eq!(
+        kind_of("authority", &error),
+        super::RouteKind::Authority(AuthorityRefusal::DirWritable)
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project config refuses the projects directory that is in a group- or other-writable directory; make it owned by you and not group- or other-writable",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // The store is a symbolic link: `ELOOP` on Linux, `ENOTDIR` on macOS, and the
+    // sentence is decided by a no-follow stat either way.
+    let f = WriterFixture::new();
+    f.route_only();
+    let elsewhere = f.home.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.store_dir()).unwrap();
+    let error = f.refusal("symbolic link");
+    assert_eq!(
+        kind_of("symbolic link", &error),
+        super::RouteKind::SymbolicLink
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project config store refuses the project store directory reached through a symbolic link",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // The store is a regular file.
+    let f = WriterFixture::new();
+    f.route_only();
+    fs::write(f.store_dir(), b"not a directory").unwrap();
+    let error = f.refusal("not a directory");
+    assert_eq!(
+        kind_of("not a directory", &error),
+        super::RouteKind::NotADirectory
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project store directory is not a directory, so the project config cannot be created inside it",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // `agent-vm` is a link whose target does not exist: a slot a save must not create.
+    let f = WriterFixture::new();
+    f.mkdir(&f.dotconfig(), 0o700);
+    std::os::unix::fs::symlink(f.home.join("nowhere"), f.agent_vm()).unwrap();
+    let error = f.refusal("dangling alias");
+    assert_eq!(
+        kind_of("dangling alias", &error),
+        super::RouteKind::DanglingAlias
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project config store refuses the agent-vm config directory reached through a symbolic link whose target does not exist",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // An admitted alias whose canonical spelling lands inside the active project.
+    let f = WriterFixture::new();
+    let evil = f.project.path().join("evil");
+    fs::create_dir_all(evil.join("projects").join(f.project.digest_hex())).unwrap();
+    f.mkdir(&f.dotconfig(), 0o700);
+    std::os::unix::fs::symlink(&evil, f.agent_vm()).unwrap();
+    let error = f.refusal("inside the project");
+    assert_eq!(
+        kind_of("inside the project", &error),
+        super::RouteKind::InsideProject
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project config refuses the agent-vm config directory that resolves inside the active project",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // The captured project root was replaced after the capture.
+    let f = WriterFixture::new();
+    f.store_only(0o700);
+    let captured = f.project.path().with_extension("captured");
+    fs::rename(f.project.path(), &captured).unwrap();
+    let error = f.refusal("project root replaced");
+    assert_eq!(
+        kind_of("project root replaced", &error),
+        super::RouteKind::ProjectRootReplaced
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the active project is no longer the directory this command captured, so the project config route cannot be checked; start agent-vm again from the project",
+            quoted_path(&f.subject())
+        )
+    );
+    fs::rename(&captured, f.project.path()).unwrap();
+
+    // A `.config` alias whose parent another user may write.
+    let f = WriterFixture::new();
+    let shared = tempfile::tempdir().unwrap();
+    let writable = shared.path().join("shared");
+    let target = writable.join("config");
+    fs::create_dir_all(target.join("agent-vm")).unwrap();
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+    std::os::unix::fs::symlink(&target, f.dotconfig()).unwrap();
+    let error = f.refusal("uncontrolled ancestry");
+    assert_eq!(
+        kind_of("uncontrolled ancestry", &error),
+        super::RouteKind::UncontrolledAncestry
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project config refuses the .config directory reached through a symbolic link inside {}, which is not a directory this user controls exclusively",
+            quoted_path(&f.subject()),
+            quoted_path(&shared.path().canonicalize().unwrap().join("shared"))
+        )
+    );
+
+    // `agent-vm` is readable but not searchable: HEAD's walk said so in words only.
+    let f = WriterFixture::new();
+    f.store_only(0o700);
+    f.chmod(&f.agent_vm(), 0o600);
+    let error = f.refusal("no owner search");
+    assert_eq!(
+        kind_of("no owner search", &error),
+        super::RouteKind::NoOwnerSearch
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the agent-vm config directory has no owner search permission, so nothing inside it can be opened",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // The store exists but its owner may not write it: nothing could be created there.
+    let f = WriterFixture::new();
+    f.store_only(0o500);
+    let error = f.refusal("not owner-writable");
+    assert_eq!(
+        kind_of("not owner-writable", &error),
+        super::RouteKind::NotOwnerWritable
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: the project store directory is not writable by its owner, so the project config cannot be created or replaced there",
+            quoted_path(&f.subject())
+        )
+    );
+
+    // `$HOME` is a file: the walk's own open fails `ENOTDIR`, which is the syscall a
+    // `$HOME` replaced between the classification and the open produces (§6.7 F-4). The
+    // kind carries the errno; `ENOTDIR` renders "Not a directory", which HEAD's
+    // case-sensitive match left unreadable, and the text below is HEAD's (captured at
+    // `26bdf535`), so this fixture also pins that the sentence did not move.
+    let f = WriterFixture::new();
+    fs::remove_dir(&f.home).unwrap();
+    fs::write(&f.home, b"not a directory").unwrap();
+    let error = f.refusal("$HOME is not a directory");
+    assert_eq!(
+        kind_of("$HOME is not a directory", &error),
+        super::RouteKind::Io(Errno::NOTDIR)
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: opening $HOME: {}",
+            quoted_path(&f.subject()),
+            Errno::NOTDIR
+        )
+    );
+
+    // `$HOME` does not exist: `canonicalize` fails before a descriptor is opened.
+    let f = WriterFixture::new();
+    fs::remove_dir(&f.home).unwrap();
+    let error = f.refusal("$HOME is absent");
+    assert_eq!(
+        kind_of("$HOME is absent", &error),
+        super::RouteKind::Unresolvable(std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        format!("{:#}", error),
+        format!(
+            "config: {}: resolving $HOME failed ({})",
+            quoted_path(&f.subject()),
+            std::io::ErrorKind::NotFound
+        )
+    );
+}

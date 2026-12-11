@@ -3,19 +3,18 @@
 //! Matches the ADR-0040 / ADR-0073 / ADR-0078 trust boundary:
 //! * Read paths create nothing (no directory, no lock, no file).
 //! * Every read and write opens `projects/` and `projects/<id>/` with
-//!   `O_NOFOLLOW | O_DIRECTORY`, enforces `authority_dir_refusal` and
-//!   `check_store_route`, and performs every lock, read, rename, and unlink
-//!   relative to the verified `store_fd`.
+//!   `O_NOFOLLOW | O_DIRECTORY`, enforces `authority_dir_refusal` and the shared
+//!   reader route (`project_config_writer::route`), and performs every lock, read,
+//!   rename, and unlink relative to the verified `store_fd`.
 //! * Authority files that are damaged, untrusted, or written by a newer release
 //!   always fail closed without auto-repair.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
@@ -30,14 +29,20 @@ use crate::authority_manifest::{
 };
 use crate::config_authority::{authority_dir_refusal, raw_mode_u32};
 use crate::host_paths::{
-    FileIdentity, FlockWait, OpenNoFollowOutcome, OpenedLock, atomic_write_at_with_prefix,
-    current_euid, flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
+    FlockWait, OpenNoFollowOutcome, OpenedLock, atomic_write_at_with_prefix, current_euid,
+    flock_exclusive_within, open_regular_no_follow_at_classified_checkpointed,
     open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
 use crate::one_line;
 use crate::project::ProjectDir;
-use crate::project_config::{ProjectTierPaths, RouteAnchor, check_store_route};
+use crate::project_config::{
+    ProjectRouteRefusal, ProjectTierPaths, RouteAnchor, check_store_alias,
+};
+use crate::project_config_writer::Level;
 use crate::project_config_writer::ProjectConfigStore;
+use crate::project_config_writer::route::{
+    self, InspectError, RouteFailure, RouteKind, StoreDir, StoreFence, StoreRouteName,
+};
 
 pub(crate) const LOCK_FILE: &str = "github-repos.lock";
 const GITHUB_REPOS_TMP_PREFIX: &str = ".agent-vm-repos-tmp-";
@@ -334,7 +339,7 @@ impl<'a> GithubRepoStore<'a> {
         mut before_open: impl FnMut(),
         mut after_open: impl FnMut(),
     ) -> Result<ReadOutcome, Problem> {
-        let Some(dir) = VerifiedDir::open(&self.tier_paths(), self.euid)? else {
+        let Some(dir) = GithubStoreDir::open(&self.tier_paths(), self.euid)? else {
             return Ok(ReadOutcome::Absent);
         };
         let _lock = dir.verify_lock_if_present()?;
@@ -351,7 +356,7 @@ impl<'a> GithubRepoStore<'a> {
         slugs: &[RepoSlug],
         now_ms: i64,
     ) -> Result<ApproveOutcome, WriteError> {
-        self.approve_with(slugs, now_ms, || {})
+        self.approve_with(slugs, now_ms, || {}, || {})
     }
 
     #[cfg(test)]
@@ -361,7 +366,19 @@ impl<'a> GithubRepoStore<'a> {
         now_ms: i64,
         under_lock: impl FnOnce(),
     ) -> Result<ApproveOutcome, WriteError> {
-        self.approve_with(slugs, now_ms, under_lock)
+        self.approve_with(slugs, now_ms, under_lock, || {})
+    }
+
+    /// Approval with a checkpoint between the create walk and the re-admission of the
+    /// names it created, so a test can stage a route replaced in that interval.
+    #[cfg(test)]
+    pub(crate) fn approve_checkpointed_for_tests(
+        &self,
+        slugs: &[RepoSlug],
+        now_ms: i64,
+        after_create_walk: impl FnOnce(),
+    ) -> Result<ApproveOutcome, WriteError> {
+        self.approve_with(slugs, now_ms, || {}, after_create_walk)
     }
 
     fn approve_with(
@@ -369,6 +386,7 @@ impl<'a> GithubRepoStore<'a> {
         slugs: &[RepoSlug],
         now_ms: i64,
         under_lock: impl FnOnce(),
+        after_create_walk: impl FnOnce(),
     ) -> Result<ApproveOutcome, WriteError> {
         if slugs.is_empty() {
             return Ok(ApproveOutcome {
@@ -378,12 +396,19 @@ impl<'a> GithubRepoStore<'a> {
         }
 
         let project_id_hex = self.project.digest_hex();
-        ProjectConfigStore::for_project(&self.home, self.project)
-            .ensure_store_dir_for(&self.manifest_path())
-            .map_err(|error| classify_store_dir_error(&error))?;
+        let dir = GithubStoreDir(
+            ProjectConfigStore::for_project(&self.home, self.project)
+                .create_store_dir_for(&self.manifest_path(), self.euid)
+                .map_err(|error| approval_refusal(&error))?,
+        );
+        after_create_walk();
+        // HEAD re-opened `projects/<id>` by pathname here, so a `projects/` renamed
+        // aside and replaced refused before any lock or write. The held descriptors
+        // state the same names again: `projects` inside `agent-vm`, then the store
+        // inside `projects/` and its authority (§1.7.4, plan §6.7 F-5).
+        dir.verify_route_names().map_err(route_name_refusal)?;
+        dir.verify_anchored(None)?;
 
-        let dir = VerifiedDir::open(&self.tier_paths(), self.euid)?
-            .ok_or_else(|| WriteError::Unreadable("store directory missing".to_owned()))?;
         let lock = dir.open_and_lock_exclusive()?;
         under_lock();
         dir.verify_anchored(Some(&lock))?;
@@ -445,7 +470,7 @@ impl<'a> GithubRepoStore<'a> {
         }
 
         let project_id_hex = self.project.digest_hex();
-        let Some(dir) = VerifiedDir::open(&self.tier_paths(), self.euid)? else {
+        let Some(dir) = GithubStoreDir::open(&self.tier_paths(), self.euid)? else {
             return Ok(RevokeOutcome::Absent);
         };
         let lock = dir.open_and_lock_exclusive()?;
@@ -505,128 +530,113 @@ impl<'a> GithubRepoStore<'a> {
     }
 }
 
-fn classify_store_dir_error(error: &anyhow::Error) -> WriteError {
-    let text = error_line(error);
-    if text.contains("symbolic link") || text.contains("active project") {
-        WriteError::Untrusted(AuthorityRefusal::ThroughSymlink)
-    } else if text.contains("not a directory") {
-        WriteError::Untrusted(AuthorityRefusal::DirNotDirectory)
-    } else if text.contains("owned by another user") {
-        WriteError::Untrusted(AuthorityRefusal::DirOwner)
-    } else if text.contains("group- or other-writable") {
-        WriteError::Untrusted(AuthorityRefusal::DirWritable)
-    } else {
-        WriteError::Unreadable(text)
+/// §1.7.4: the verdict HEAD's prose matching reached for each writer sentence, decided
+/// by the sentence's kind.
+pub(super) fn approval_refusal(error: &anyhow::Error) -> WriteError {
+    match error.downcast_ref::<RouteFailure>().map(RouteFailure::kind) {
+        Some(RouteKind::Authority(refusal)) => WriteError::Untrusted(refusal),
+        Some(
+            RouteKind::SymbolicLink
+            | RouteKind::DanglingAlias
+            | RouteKind::AncestryUnverifiable
+            | RouteKind::UncontrolledAncestry
+            | RouteKind::InsideProject
+            | RouteKind::ProjectRootReplaced,
+        ) => WriteError::Untrusted(AuthorityRefusal::ThroughSymlink),
+        Some(
+            RouteKind::NotADirectory | RouteKind::Unresolvable(std::io::ErrorKind::NotADirectory),
+        ) => WriteError::Untrusted(AuthorityRefusal::DirNotDirectory),
+        // §6.7 F-4 (amended): HEAD compared the rendered line **case-sensitively**, so
+        // only a syscall sentence that literally contains `symbolic link` was untrusted.
+        // `ELOOP` renders "Too many levels of symbolic links" and keeps `ThroughSymlink`;
+        // `ENOTDIR` renders "Not a directory", which HEAD's `not a directory` did not
+        // match, so a `$HOME` that is a file stays `Unreadable` — deliberately, because
+        // that condition is stable, not a race (§1.4). The equivalent `Unresolvable` case
+        // is unreachable: `ErrorKind` cannot name `ELOOP` on this toolchain, and a level
+        // that loops is refused by `open_child` before any measurement of it.
+        Some(RouteKind::Io(Errno::LOOP)) => WriteError::Untrusted(AuthorityRefusal::ThroughSymlink),
+        _ => WriteError::Unreadable(error_line(error)),
     }
 }
 
-struct VerifiedDir {
-    projects_fd: OwnedFd,
-    store_fd: OwnedFd,
-    project_id: OsString,
-    store_dir: PathBuf,
-    store_dir_id: FileIdentity,
-    euid: u32,
+/// HEAD's re-admission of the created store by pathname, on the names the create walk
+/// holds: a route replaced under it is "store directory missing", in HEAD's words.
+fn route_name_refusal(refusal: StoreRouteName) -> WriteError {
+    match refusal {
+        StoreRouteName::Displaced => WriteError::Unreadable("store directory missing".to_owned()),
+        StoreRouteName::Unreadable(error) => WriteError::Unreadable(error_line(&error)),
+    }
 }
 
-impl VerifiedDir {
+/// One admitted project store, as this store reads it: the shared Inspect walk plus
+/// HEAD's store-authority and alias checks, in HEAD's order (§1.7.3).
+struct GithubStoreDir(StoreDir);
+
+impl std::ops::Deref for GithubStoreDir {
+    type Target = StoreDir;
+    fn deref(&self) -> &StoreDir {
+        &self.0
+    }
+}
+
+impl GithubStoreDir {
     fn open(route: &ProjectTierPaths, euid: u32) -> Result<Option<Self>, Problem> {
-        let Some(dir) = Self::open_verified(route, euid)? else {
+        let Some(dir) = route::inspect(route, euid, &|path| one_line::path(path).to_string())
+            .map_err(|error| route_problem(route, error))?
+        else {
             return Ok(None);
         };
-        if let Err(error) = check_store_route(route) {
-            let line = error_line(&error);
-            if line.contains("symbolic link") || line.contains("active project") {
-                return Err(Problem::Untrusted(AuthorityRefusal::ThroughSymlink));
-            }
-            if line.contains("owned by another user") {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirOwner));
-            }
-            if line.contains("group- or other-writable") {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirWritable));
-            }
-            return Err(Problem::Unreadable(line));
-        }
-        Ok(Some(dir))
-    }
-
-    fn open_verified(route: &ProjectTierPaths, euid: u32) -> Result<Option<Self>, Problem> {
-        let store_dir = route
-            .config
-            .parent()
-            .ok_or_else(|| Problem::Unreadable("the store has no directory".to_owned()))?
-            .to_path_buf();
-        let projects_dir = store_dir
-            .parent()
-            .ok_or_else(|| Problem::Unreadable("the store has no parent".to_owned()))?
-            .to_path_buf();
-        let project_id = store_dir
-            .file_name()
-            .ok_or_else(|| Problem::Unreadable("the store has no name".to_owned()))?
-            .to_os_string();
-
-        let projects_fd = match rustix::fs::open(
-            &projects_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP | Errno::NOTDIR) => {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirNotDirectory));
-            }
-            Err(error) => {
-                return Err(Problem::Unreadable(format!(
-                    "opening {}: {}",
-                    one_line::path(&projects_dir),
-                    one_line::text(&error.to_string())
-                )));
-            }
-        };
-        let projects_facts = opened_dir_facts(&projects_fd, &one_line::path(&projects_dir))
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), euid) {
+        if let Some(refusal) = authority_dir_refusal(dir_facts(&dir.store_facts), euid) {
             return Err(Problem::Untrusted(refusal));
         }
-
-        let store_fd = match rustix::fs::openat(
-            &projects_fd,
-            &project_id,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP | Errno::NOTDIR) => {
-                return Err(Problem::Untrusted(AuthorityRefusal::DirNotDirectory));
-            }
-            Err(error) => {
-                return Err(Problem::Unreadable(format!(
-                    "opening {}: {}",
-                    one_line::path(&store_dir),
-                    one_line::text(&error.to_string())
-                )));
-            }
-        };
-        let store_facts = opened_dir_facts(&store_fd, &one_line::path(&store_dir))
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), euid) {
-            return Err(Problem::Untrusted(refusal));
+        // HEAD matched "active project" in this sentence; every other alias-check
+        // sentence matched nothing (OPEN-2 for the path text in it).
+        match check_store_alias(route) {
+            Ok(()) => Ok(Some(Self(dir))),
+            Err(refusal) => Err(alias_problem(route, refusal)),
         }
-
-        Ok(Some(Self {
-            projects_fd,
-            store_fd,
-            project_id,
-            store_dir,
-            store_dir_id: FileIdentity {
-                dev: store_facts.dev,
-                ino: store_facts.ino,
-            },
-            euid,
-        }))
     }
+}
 
+/// §1.7.3 rows 8-9: how the alias rule's refusals reach this store. HEAD matched
+/// "active project" in the sentence and reported everything else as unreadable; the
+/// typed refusal decides that here, so the mapping itself is exercised.
+pub(super) fn alias_problem(route: &ProjectTierPaths, refusal: ProjectRouteRefusal) -> Problem {
+    match refusal {
+        ProjectRouteRefusal::InsideProject => Problem::Untrusted(AuthorityRefusal::ThroughSymlink),
+        refusal => Problem::Unreadable(error_line(&refusal.into_error(&route.config))),
+    }
+}
+
+/// §1.7.3 rows 2-6, in HEAD's words.
+fn route_problem(route: &ProjectTierPaths, error: InspectError) -> Problem {
+    let store = route.config.parent().unwrap_or(Path::new(""));
+    let projects = store.parent().unwrap_or(Path::new(""));
+    let opening = |path: &Path, errno: Errno| {
+        format!(
+            "opening {}: {}",
+            one_line::path(path),
+            one_line::text(&errno.to_string())
+        )
+    };
+    match error {
+        InspectError::NoStorePath(text) => Problem::Unreadable(text.to_owned()),
+        InspectError::Call {
+            errno: Errno::LOOP | Errno::NOTDIR,
+            ..
+        } => Problem::Untrusted(AuthorityRefusal::DirNotDirectory),
+        InspectError::Call {
+            level: Level::Store,
+            errno,
+            ..
+        } => Problem::Unreadable(opening(store, errno)),
+        InspectError::Call { errno, .. } => Problem::Unreadable(opening(projects, errno)),
+        InspectError::Measure(error) => Problem::Unreadable(error_line(&error)),
+        InspectError::ProjectsAuthority(refusal) => Problem::Untrusted(refusal),
+    }
+}
+
+impl GithubStoreDir {
     fn verify_lock_if_present(&self) -> Result<Option<OpenedLock>, Problem> {
         open_verified_lock_if_present_at(
             &self.store_fd,
@@ -657,46 +667,12 @@ impl VerifiedDir {
     }
 
     fn verify_anchored(&self, lock: Option<&OpenedLock>) -> Result<(), Problem> {
-        let projects_facts = opened_dir_facts(&self.projects_fd, &"the projects directory")
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&projects_facts), self.euid) {
-            return Err(Problem::Untrusted(refusal));
-        }
-        let store_facts = opened_dir_facts(&self.store_fd, &"the project store")
-            .map_err(|error| Problem::Unreadable(error_line(&error)))?;
-        if let Some(refusal) = authority_dir_refusal(dir_facts(&store_facts), self.euid) {
-            return Err(Problem::Untrusted(refusal));
-        }
-        let anchored = rustix::fs::statat(
-            &self.projects_fd,
-            &self.project_id,
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|_| Problem::Displaced)?;
-        if FileType::from_raw_mode(anchored.st_mode) != FileType::Directory
-            || anchored.st_dev as u64 != self.store_dir_id.dev
-            || anchored.st_ino != self.store_dir_id.ino
-        {
-            return Err(Problem::Displaced);
-        }
-        if let Some(lock) = lock {
-            let live = rustix::fs::statat(
-                &self.store_fd,
-                OsStr::new(LOCK_FILE),
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .map_err(|_| Problem::Displaced)?;
-            let live_identity = FileIdentity {
-                dev: live.st_dev as u64,
-                ino: live.st_ino,
-            };
-            if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
-                || live_identity != lock.identity
-            {
-                return Err(Problem::Displaced);
-            }
-        }
-        Ok(())
+        self.verify_store_anchored(lock.map(|lock| (OsStr::new(LOCK_FILE), lock.identity)))
+            .map_err(|fence| match fence {
+                StoreFence::Unreadable(error) => Problem::Unreadable(error_line(&error)),
+                StoreFence::Untrusted(refusal) => Problem::Untrusted(refusal),
+                StoreFence::Displaced => Problem::Displaced,
+            })
     }
 
     fn read_manifest(

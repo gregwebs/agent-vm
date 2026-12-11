@@ -141,6 +141,8 @@ use crate::project_config::{CONFIG_FILE, CONFIG_LOCK_FILE, ProjectTierPaths, Rou
 
 pub(crate) mod route;
 
+use route::{RouteFailure, RouteKind, refused};
+
 /// How long a save waits for another agent-vm config writer. Long enough for a
 /// peer's single-file publication, short enough that a stuck peer is a failed
 /// command rather than a hung one.
@@ -186,19 +188,20 @@ impl ProjectConfigStore {
         &self.route.config
     }
 
-    /// Ensure `$HOME/.config/agent-vm/projects/<project-id>/` exists through a
-    /// single verified `WalkMode::Create` descriptor walk, without creating
-    /// `config.toml` or `config.lock`.
-    pub(crate) fn ensure_store_dir_for(&self, subject: &Path) -> Result<()> {
+    /// GitHub approval's verified-creation walk: creates every missing route directory
+    /// `0700` exactly as a config publication bootstrap does, creates no file and no lock,
+    /// and hands the opened store to the caller (HEAD closed it and re-opened by path).
+    ///
+    /// A walk that did not reach the store is refused by
+    /// [`route::StoreDir::from_walk`], the one owner of the completed-walk shape.
+    pub(crate) fn create_store_dir_for(
+        &self,
+        subject: &Path,
+        euid: u32,
+    ) -> Result<route::StoreDir> {
         let seams = Seams::default();
         let walk = self.walk_for(WalkMode::Create, DIR_MODE, &seams, subject)?;
-        if walk.store().is_none() {
-            anyhow::bail!(
-                "{}: the project store directory could not be created",
-                quoted_path(subject),
-            );
-        }
-        Ok(())
+        route::StoreDir::from_walk(walk, subject, &self.project_id, euid)
     }
 
     /// Read-only: would there be bytes to compute a replacement from? Creates no
@@ -808,10 +811,13 @@ impl ProjectConfigStore {
         // stated in this spelling, so an answer cannot describe a different
         // directory than the one the write uses.
         let base = std::fs::canonicalize(home).map_err(|error| {
-            anyhow!(
-                "config: {}: resolving $HOME failed ({})",
-                quoted_path(config),
-                error.kind()
+            refused(
+                RouteKind::Unresolvable(error.kind()),
+                format!(
+                    "config: {}: resolving $HOME failed ({})",
+                    quoted_path(config),
+                    error.kind()
+                ),
             )
         })?;
         let home_fd = rustix::fs::open(
@@ -819,8 +825,12 @@ impl ProjectConfigStore {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|error| anyhow!(error))
-        .with_context(|| format!("config: {}: opening $HOME", quoted_path(config)))?;
+        .map_err(|error| {
+            anyhow!(error).context(RouteFailure::new(
+                RouteKind::Io(error),
+                format!("config: {}: opening $HOME", quoted_path(config)),
+            ))
+        })?;
         let home_level = level_with_facts(Level::Home, home_fd, base, config)?;
         verify_level(&home_level, root, root_id, euid, config)?;
         let mut walk = RouteWalk {
@@ -1348,17 +1358,32 @@ fn child_open_flags(step: &RouteStep) -> OFlags {
     flags
 }
 
+/// The kind of a helper's error chain, when its cause is a syscall. A cause that is no
+/// syscall error at all is `Other`, which is every caller's `Unreadable`.
+fn cause_kind(error: &anyhow::Error) -> std::io::ErrorKind {
+    if let Some(errno) = error.downcast_ref::<Errno>() {
+        return std::io::Error::from(*errno).kind();
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return io.kind();
+    }
+    std::io::ErrorKind::Other
+}
+
 fn opening_child_error(
     error: Errno,
     parent: &DirLevel,
     step: &RouteStep,
     config: &Path,
 ) -> anyhow::Error {
-    anyhow!(error).context(format!(
-        "config: {}: opening {} at {}",
-        quoted_path(config),
-        step.level.label(),
-        quoted_path(&parent.path.join(&step.name))
+    anyhow!(error).context(RouteFailure::new(
+        RouteKind::Io(error),
+        format!(
+            "config: {}: opening {} at {}",
+            quoted_path(config),
+            step.level.label(),
+            quoted_path(&parent.path.join(&step.name))
+        ),
     ))
 }
 
@@ -1391,28 +1416,36 @@ fn classify_missing_child(
             // still absent; a link a peer made live instead reaches the successful
             // open above and is verified like every other admitted alias.
             Err(Errno::NOENT) if FileType::from_raw_mode(entry.st_mode) == FileType::Symlink => {
-                Err(anyhow!(
-                    "config: {}: the project config store refuses {} reached through a symbolic link whose target does not exist",
-                    quoted_path(config),
-                    step.level.label(),
+                Err(refused(
+                    RouteKind::DanglingAlias,
+                    format!(
+                        "config: {}: the project config store refuses {} reached through a symbolic link whose target does not exist",
+                        quoted_path(config),
+                        step.level.label(),
+                    ),
                 ))
             }
-            Err(Errno::NOENT) => Err(anyhow!(
-                "config: {}: {} disappeared after a peer created it",
-                quoted_path(config),
-                quoted_path(&path),
+            Err(Errno::NOENT) => Err(refused(
+                // The name is gone again: `ENOENT`.
+                RouteKind::Io(Errno::NOENT),
+                format!(
+                    "config: {}: {} disappeared after a peer created it",
+                    quoted_path(config),
+                    quoted_path(&path),
+                ),
             )),
             Err(Errno::LOOP) | Err(Errno::NOTDIR) => Err(refuse_child(parent, step, config)),
             Err(error) => Err(opening_child_error(error, parent, step, config)),
         },
-        Err(error) => Err(anyhow!(error)).with_context(|| {
+        Err(error) => Err(anyhow!(error).context(RouteFailure::new(
+            RouteKind::Io(error),
             format!(
                 "config: {}: stating {} at {}",
                 quoted_path(config),
                 step.level.label(),
                 quoted_path(&path)
-            )
-        }),
+            ),
+        ))),
     }
 }
 
@@ -1428,16 +1461,22 @@ fn refuse_child(parent: &DirLevel, step: &RouteStep, config: &Path) -> anyhow::E
         Ok(entry) if FileType::from_raw_mode(entry.st_mode) == FileType::Symlink
     );
     if is_link {
-        anyhow!(
-            "config: {}: the project config store refuses {} reached through a symbolic link",
-            quoted_path(config),
-            step.level.label(),
+        refused(
+            RouteKind::SymbolicLink,
+            format!(
+                "config: {}: the project config store refuses {} reached through a symbolic link",
+                quoted_path(config),
+                step.level.label(),
+            ),
         )
     } else {
-        anyhow!(
-            "config: {}: {} is not a directory, so the project config cannot be created inside it",
-            quoted_path(config),
-            step.level.label(),
+        refused(
+            RouteKind::NotADirectory,
+            format!(
+                "config: {}: {} is not a directory, so the project config cannot be created inside it",
+                quoted_path(config),
+                step.level.label(),
+            ),
         )
     }
 }
@@ -1460,22 +1499,27 @@ fn create_child(
             // A peer created it while this walk was deciding. Re-open and verify the
             // winner; never `chmod` a directory this walk did not create.
             let fd = open_child(parent, step, seams, config)?.ok_or_else(|| {
-                anyhow!(
-                    "config: {}: {} disappeared after a peer created it",
-                    quoted_path(config),
-                    quoted_path(path),
+                refused(
+                    // A name that peer just created is gone again: `ENOENT`.
+                    RouteKind::Io(Errno::NOENT),
+                    format!(
+                        "config: {}: {} disappeared after a peer created it",
+                        quoted_path(config),
+                        quoted_path(path),
+                    ),
                 )
             })?;
             return level_with_facts(step.level, fd, path.to_path_buf(), config);
         }
         Err(error) => {
-            return Err(anyhow!(error)).with_context(|| {
+            return Err(anyhow!(error).context(RouteFailure::new(
+                RouteKind::Io(error),
                 format!(
                     "config: {}: creating {}",
                     quoted_path(config),
                     quoted_path(path)
-                )
-            });
+                ),
+            )));
         }
     }
     // A masking umask can create the entry without the owner's own read or search
@@ -1485,31 +1529,37 @@ fn create_child(
     // already verified it exclusively owns: `chmod` needs ownership, not access to
     // the entry it changes. Nothing later compensates, and the descriptor's own mode
     // is re-applied once it can be opened.
-    rustix::fs::chmodat(&parent.fd, &step.name, DIR_MODE, AtFlags::empty())
-        .map_err(|error| anyhow!(error))
-        .with_context(|| {
+    rustix::fs::chmodat(&parent.fd, &step.name, DIR_MODE, AtFlags::empty()).map_err(|error| {
+        anyhow!(error).context(RouteFailure::new(
+            RouteKind::Io(error),
             format!(
                 "config: {}: making {} owner-only failed",
                 quoted_path(config),
                 quoted_path(path)
-            )
-        })?;
+            ),
+        ))
+    })?;
     let fd = open_child(parent, step, seams, config)?.ok_or_else(|| {
-        anyhow!(
-            "config: {}: {} disappeared after it was created",
-            quoted_path(config),
-            quoted_path(path),
+        refused(
+            // The name this walk just created is gone: `ENOENT`.
+            RouteKind::Io(Errno::NOENT),
+            format!(
+                "config: {}: {} disappeared after it was created",
+                quoted_path(config),
+                quoted_path(path),
+            ),
         )
     })?;
-    rustix::fs::fchmod(&fd, DIR_MODE)
-        .map_err(|error| anyhow!(error))
-        .with_context(|| {
+    rustix::fs::fchmod(&fd, DIR_MODE).map_err(|error| {
+        anyhow!(error).context(RouteFailure::new(
+            RouteKind::Io(error),
             format!(
                 "config: {}: making {} owner-only failed",
                 quoted_path(config),
                 quoted_path(path)
-            )
-        })?;
+            ),
+        ))
+    })?;
     let level = level_with_facts(step.level, fd, path.to_path_buf(), config)?;
     // Only a directory this walk created may be judged by its exact mode; a peer's
     // winner was verified as it is, in the branch above.
@@ -1518,12 +1568,16 @@ fn create_child(
 }
 
 fn level_with_facts(level: Level, fd: OwnedFd, path: PathBuf, config: &Path) -> Result<DirLevel> {
-    let facts = opened_dir_facts(&fd, &quoted_path(&path)).with_context(|| {
-        format!(
-            "config: {}: measuring {}",
-            quoted_path(config),
-            quoted_path(&path)
-        )
+    let facts = opened_dir_facts(&fd, &quoted_path(&path)).map_err(|error| {
+        let kind = cause_kind(&error);
+        error.context(RouteFailure::new(
+            RouteKind::Unresolvable(kind),
+            format!(
+                "config: {}: measuring {}",
+                quoted_path(config),
+                quoted_path(&path)
+            ),
+        ))
     })?;
     Ok(DirLevel {
         level,
@@ -1552,18 +1606,24 @@ fn verify_level(
     config: &Path,
 ) -> Result<()> {
     if let Some(refusal) = authority_dir_refusal(level.dir_facts(), euid) {
-        return Err(anyhow!(
-            "config: {}: the project config refuses {} that {}; make it owned by you and not group- or other-writable",
-            quoted_path(config),
-            level.level.label(),
-            crate::authority_manifest::refusal_clause(&refusal),
+        return Err(refused(
+            RouteKind::Authority(refusal),
+            format!(
+                "config: {}: the project config refuses {} that {}; make it owned by you and not group- or other-writable",
+                quoted_path(config),
+                level.level.label(),
+                crate::authority_manifest::refusal_clause(&refusal),
+            ),
         ));
     }
     if level.facts.mode & 0o100 == 0 {
-        return Err(anyhow!(
-            "config: {}: {} has no owner search permission, so nothing inside it can be opened",
-            quoted_path(config),
-            level.level.label(),
+        return Err(refused(
+            RouteKind::NoOwnerSearch,
+            format!(
+                "config: {}: {} has no owner search permission, so nothing inside it can be opened",
+                quoted_path(config),
+                level.level.label(),
+            ),
         ));
     }
     // "Inside the active project" is a statement about a directory, and the project
@@ -1571,39 +1631,54 @@ fn verify_level(
     // the capture makes every route answer below it describe a directory nothing
     // measured.
     if !crate::project_config::captured_root_is_live(root, root_id) {
-        return Err(anyhow!(
-            "config: {}: the active project is no longer the directory this command captured, so the project config route cannot be checked; start agent-vm again from the project",
-            quoted_path(config),
+        return Err(refused(
+            RouteKind::ProjectRootReplaced,
+            format!(
+                "config: {}: the active project is no longer the directory this command captured, so the project config route cannot be checked; start agent-vm again from the project",
+                quoted_path(config),
+            ),
         ));
     }
     let canonical = std::fs::canonicalize(&level.path).map_err(|error| {
-        anyhow!(
-            "config: {}: resolving {} failed ({})",
-            quoted_path(config),
-            level.level.label(),
-            error.kind(),
+        refused(
+            RouteKind::Unresolvable(error.kind()),
+            format!(
+                "config: {}: resolving {} failed ({})",
+                quoted_path(config),
+                level.level.label(),
+                error.kind(),
+            ),
         )
     })?;
     let measured = std::fs::metadata(&canonical).map_err(|error| {
-        anyhow!(
-            "config: {}: measuring {} failed ({})",
-            quoted_path(config),
-            level.level.label(),
-            error.kind(),
+        refused(
+            RouteKind::Unresolvable(error.kind()),
+            format!(
+                "config: {}: measuring {} failed ({})",
+                quoted_path(config),
+                level.level.label(),
+                error.kind(),
+            ),
         )
     })?;
     if (measured.dev(), measured.ino()) != level.facts.identity() {
-        return Err(anyhow!(
-            "config: {}: {} changed while it was being opened, so the project config cannot be written through it",
-            quoted_path(config),
-            level.level.label(),
+        return Err(refused(
+            RouteKind::ChangedWhileOpening,
+            format!(
+                "config: {}: {} changed while it was being opened, so the project config cannot be written through it",
+                quoted_path(config),
+                level.level.label(),
+            ),
         ));
     }
     if crate::project_config::resolves_inside_project(&canonical, Some(&level.path), root) {
-        return Err(anyhow!(
-            "config: {}: the project config refuses {} that resolves inside the active project",
-            quoted_path(config),
-            level.level.label(),
+        return Err(refused(
+            RouteKind::InsideProject,
+            format!(
+                "config: {}: the project config refuses {} that resolves inside the active project",
+                quoted_path(config),
+                level.level.label(),
+            ),
         ));
     }
     if canonical != level.path {
@@ -1612,19 +1687,25 @@ fn verify_level(
         // may replace, and the reader refuses exactly that (`ancestry_controlled`).
         let ancestor = crate::project_config::uncontrolled_ancestor(&canonical, euid).map_err(
             |error| {
-                anyhow!(
-                    "config: {}: the project config refuses {} reached through a symbolic link whose ancestry cannot be verified ({error:#})",
-                    quoted_path(config),
-                    level.level.label(),
+                refused(
+                    RouteKind::AncestryUnverifiable,
+                    format!(
+                        "config: {}: the project config refuses {} reached through a symbolic link whose ancestry cannot be verified ({error:#})",
+                        quoted_path(config),
+                        level.level.label(),
+                    ),
                 )
             },
         )?;
         if let Some(ancestor) = ancestor {
-            return Err(anyhow!(
-                "config: {}: the project config refuses {} reached through a symbolic link inside {}, which is not a directory this user controls exclusively",
-                quoted_path(config),
-                level.level.label(),
-                quoted_path(&ancestor),
+            return Err(refused(
+                RouteKind::UncontrolledAncestry,
+                format!(
+                    "config: {}: the project config refuses {} reached through a symbolic link inside {}, which is not a directory this user controls exclusively",
+                    quoted_path(config),
+                    level.level.label(),
+                    quoted_path(&ancestor),
+                ),
             ));
         }
     }
@@ -1635,10 +1716,13 @@ fn verify_level(
 /// both, and directories it only passes through need neither.
 fn require_owner_write(level: &DirLevel, config: &Path) -> Result<()> {
     if level.facts.mode & 0o300 != 0o300 {
-        return Err(anyhow!(
-            "config: {}: {} is not writable by its owner, so the project config cannot be created or replaced there",
-            quoted_path(config),
-            level.level.label(),
+        return Err(refused(
+            RouteKind::NotOwnerWritable,
+            format!(
+                "config: {}: {} is not writable by its owner, so the project config cannot be created or replaced there",
+                quoted_path(config),
+                level.level.label(),
+            ),
         ));
     }
     Ok(())
@@ -1649,11 +1733,14 @@ fn require_owner_write(level: &DirLevel, config: &Path) -> Result<()> {
 fn require_created_mode(level: &DirLevel, config: &Path) -> Result<()> {
     let want = raw_mode_u32(DIR_MODE.bits());
     if level.facts.mode & 0o7777 != want {
-        return Err(anyhow!(
-            "config: {}: the {} this write created has mode {:o}, not {want:o}; nothing was written",
-            quoted_path(config),
-            level.level.label(),
-            level.facts.mode & 0o7777,
+        return Err(refused(
+            RouteKind::CreatedModeWrong,
+            format!(
+                "config: {}: the {} this write created has mode {:o}, not {want:o}; nothing was written",
+                quoted_path(config),
+                level.level.label(),
+                level.facts.mode & 0o7777,
+            ),
         ));
     }
     Ok(())

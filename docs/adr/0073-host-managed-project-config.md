@@ -105,10 +105,11 @@ Two properties make the measurement meaningful in the presence of symlinks:
   `ThroughSymlink` without the target being opened or read; a successful open's
   descriptor facts are verified *before* `read_bounded`, so untrusted bytes are
   never decoded.
-- **The store route is checked first.** `project_config::check_store_route`
-  rejects a symlinked `projects/` or `projects/<id>`, and an ancestor alias
-  (`~/.config/agent-vm -> <checkout>/…`) that resolves the store inside the
-  active checkout. A `$HOME`, `$HOME/.config` or `/` project root is **not** an
+- **The store route is checked first.** `project_config_writer::route::inspect`
+  walks the route by descriptor and rejects a symlinked `projects/` or
+  `projects/<id>`, and `project_config::check_store_alias` rejects an ancestor
+  alias (`~/.config/agent-vm -> <checkout>/…`) that resolves the store inside
+  the active checkout. A `$HOME`, `$HOME/.config` or `/` project root is **not** an
   exemption: those runs stay allowed exactly while the store is reached
   unaliased, i.e. its canonical path *is* the canonical
   `$HOME/.config/agent-vm/projects/<id>` (macOS `/var -> /private/var`

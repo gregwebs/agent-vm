@@ -81,8 +81,8 @@ pub(crate) struct ProjectTierPaths {
 
 impl ProjectTierPaths {
     /// A hand-built tier for this crate's own tests, which predate the store and
-    /// have no captured root: [`check_store_route`] then reports
-    /// [`StoreRoute::Unchecked`]. Production builds [`RouteAnchor::Captured`].
+    /// have no captured root: [`check_store_alias`] then checks nothing. Production
+    /// builds [`RouteAnchor::Captured`].
     #[cfg(test)]
     pub(crate) fn uncaptured(config: PathBuf) -> Self {
         Self {
@@ -109,8 +109,8 @@ pub(crate) enum RouteAnchor {
     },
     /// No captured root: only tests build it, and no production caller does.
     /// Named rather than an `Option` field so that a reader which acquires this
-    /// state must write it, and see the cost stated on
-    /// [`StoreRoute::Unchecked`].
+    /// state must write it, and see the cost stated on [`check_store_alias`],
+    /// which checks nothing for it.
     #[cfg_attr(not(test), allow(dead_code))]
     Uncaptured,
 }
@@ -130,23 +130,6 @@ impl RouteAnchor {
             Self::Uncaptured => Ok(None),
         }
     }
-}
-
-/// Whether the host project-config store exists and is safe to descend into
-/// before opening `config.toml` (ADR-0073).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StoreRoute {
-    /// `projects/` or `projects/<id>` does not exist (`NotFound`).
-    Absent,
-    /// `projects/` and `projects/<id>` are real directories and do not alias
-    /// into the active checkout.
-    Present,
-    /// Nothing was checked, because the tier carried no root: reachable only
-    /// through [`RouteAnchor::Uncaptured`]. Neither the symlinked-store refusal
-    /// nor the alias refusal ran, so the caller must let the file's own
-    /// measurement decide. An outcome this module reports, not a branch the
-    /// reader could skip without saying so.
-    Unchecked,
 }
 
 /// The project store route's refusals, worded as HEAD's `check_store_route` worded them.
@@ -252,92 +235,6 @@ pub(crate) fn check_store_alias(project: &ProjectTierPaths) -> Result<(), Projec
         return Err(ProjectRouteRefusal::InsideProject);
     }
     Ok(())
-}
-
-/// Reject store-route symlinks (`projects/` or `projects/<id>`) and any
-/// ancestor alias (e.g. `~/.config/agent-vm -> <checkout>/...`) that redirects
-/// the project store inside the active project before opening `config.toml`.
-///
-/// Running from `$HOME`, `$HOME/.config` or `/` is not exempt. It stays allowed
-/// only where the store is reached unaliased — `canonicalize(parent)` equal to
-/// `canonicalize(home)/.config/agent-vm/projects/<id>` — so a dotfile-managed
-/// `~/.config/agent-vm` symlink refuses the project tier there too (ADR-0073
-/// Decision 3). Under the ADR-0040 stable-route assumption this is not a
-/// race-free lookup; concurrent host-side directory swaps remain out of scope.
-pub(crate) fn check_store_route(project: &ProjectTierPaths) -> anyhow::Result<StoreRoute> {
-    check_store_route_refusal(project).map_err(|refusal| refusal.into_error(&project.config))
-}
-
-/// [`check_store_route`]'s checks in HEAD's order, as the typed values whose
-/// rendering [`ProjectRouteRefusal::into_error`] owns.
-fn check_store_route_refusal(
-    project: &ProjectTierPaths,
-) -> Result<StoreRoute, ProjectRouteRefusal> {
-    let RouteAnchor::Captured { home, .. } = &project.route else {
-        return Ok(StoreRoute::Unchecked);
-    };
-    let projects = projects_dir(home);
-    match std::fs::symlink_metadata(&projects) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ProjectRouteRefusal::ProjectsSymlink);
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreRoute::Absent),
-        Err(e) => {
-            return Err(ProjectRouteRefusal::Metadata {
-                path: projects,
-                kind: e.kind(),
-            });
-        }
-    }
-    // Descriptor-first directory trust, before the store child is looked up (or
-    // declared absent): a `projects/` directory this user does not exclusively
-    // own could redirect a later child lookup, even while the child is missing
-    // now. This deliberately tightens the project-config read path, which
-    // previously trusted `projects/` only by its spelling.
-    let projects_fd = match rustix::fs::open(
-        &projects,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(StoreRoute::Absent),
-        Err(errno) => return Err(ProjectRouteRefusal::ProjectsOpen { projects, errno }),
-    };
-    let projects_facts =
-        crate::host_paths::opened_dir_facts(&projects_fd, &crate::one_line::quoted_path(&projects))
-            .map_err(ProjectRouteRefusal::ProjectsMeasure)?;
-    if let Some(refusal) = crate::config_authority::authority_dir_refusal(
-        crate::config_authority::DirFacts {
-            is_dir: true,
-            uid: projects_facts.uid,
-            mode: projects_facts.mode,
-        },
-        crate::host_paths::current_euid(),
-    ) {
-        return Err(ProjectRouteRefusal::ProjectsAuthority(refusal));
-    }
-    let Some(parent) = project.config.parent() else {
-        return Err(ProjectRouteRefusal::NoParent);
-    };
-    match std::fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ProjectRouteRefusal::StoreSymlink);
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreRoute::Absent),
-        Err(e) => {
-            return Err(ProjectRouteRefusal::Metadata {
-                path: parent.to_path_buf(),
-                kind: e.kind(),
-            });
-        }
-    }
-    check_store_alias(project)?;
-    Ok(StoreRoute::Present)
 }
 
 /// True when `canonical` lands inside the active checkout `root`, excluding the
@@ -1911,8 +1808,15 @@ mod tests {
         );
     }
 
+    /// ADR-0073's alias rule on the pathnames HEAD used: a store whose canonical
+    /// path lands inside the active project is refused, unless it is the unaliased
+    /// `$HOME` spelling — including when the project root is `$HOME` itself.
+    ///
+    /// The symlink and `projects/`-authority rows the retired store-route tests also
+    /// carried are pinned by `project_config_writer/route/tests.rs` and
+    /// `project_config_load_matches_the_route_table`, which own those checks now.
     #[test]
-    fn check_store_route_rejects_symlinks_and_checkout_aliases() {
+    fn check_store_alias_refuses_checkout_aliases_and_admits_home() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("base");
         let home = base.join("home");
@@ -1920,75 +1824,40 @@ mod tests {
         std::fs::create_dir_all(home.join(".config/agent-vm")).unwrap();
         std::fs::create_dir_all(&checkout).unwrap();
         let project = ProjectDir::from_path_for_tests(&checkout).unwrap();
-        let config = path(&home, &project);
 
-        // Nothing created yet.
-        assert_eq!(
-            check_store_route(&tier(&home, &project, project.path())).unwrap(),
-            StoreRoute::Absent
-        );
-
-        // A real store with no `config.toml` is still a route to descend.
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        assert_eq!(
-            check_store_route(&tier(&home, &project, project.path())).unwrap(),
-            StoreRoute::Present
-        );
-
-        // `projects/<id>` itself a symlink, including into the checkout.
-        std::fs::remove_dir_all(home.join(".config/agent-vm/projects")).unwrap();
-        std::fs::create_dir_all(checkout.join(".agent-vm")).unwrap();
-        std::fs::create_dir_all(home.join(".config/agent-vm/projects")).unwrap();
-        symlink(
-            checkout.join(".agent-vm"),
-            home.join(".config/agent-vm/projects")
-                .join(project.digest_hex()),
-        )
-        .unwrap();
-        assert!(check_store_route(&tier(&home, &project, project.path())).is_err());
-        std::fs::remove_dir_all(home.join(".config/agent-vm/projects")).unwrap();
-
-        // `projects/` itself a symlink.
-        symlink(
-            checkout.join(".agent-vm"),
-            home.join(".config/agent-vm/projects"),
-        )
-        .unwrap();
-        assert!(check_store_route(&tier(&home, &project, project.path())).is_err());
-        std::fs::remove_file(home.join(".config/agent-vm/projects")).unwrap();
-
-        // An ancestor alias that redirects the whole authority dir into the
-        // active checkout.
+        // An ancestor alias that redirects the whole authority dir into the active
+        // checkout.
         std::fs::remove_dir(home.join(".config/agent-vm")).unwrap();
         std::fs::create_dir_all(checkout.join("evil/projects")).unwrap();
         symlink(checkout.join("evil"), home.join(".config/agent-vm")).unwrap();
         std::fs::create_dir(checkout.join("evil/projects").join(project.digest_hex())).unwrap();
-        assert!(check_store_route(&tier(&home, &project, project.path())).is_err());
+        assert!(
+            matches!(
+                check_store_alias(&tier(&home, &project, project.path())),
+                Err(ProjectRouteRefusal::InsideProject)
+            ),
+            "a store reached through an alias into the active project is refused"
+        );
         std::fs::remove_file(home.join(".config/agent-vm")).unwrap();
 
-        // A dotfile-symlinked `~/.config/agent-vm` pointing outside the
-        // checkout stays allowed.
+        // A dotfile-symlinked `~/.config/agent-vm` pointing outside the checkout
+        // stays allowed.
         let outside = base.join("outside");
         std::fs::create_dir_all(outside.join("projects")).unwrap();
         std::fs::create_dir(outside.join("projects").join(project.digest_hex())).unwrap();
         symlink(&outside, home.join(".config/agent-vm")).unwrap();
-        assert_eq!(
-            check_store_route(&tier(&home, &project, project.path())).unwrap(),
-            StoreRoute::Present,
-            "an alias outside the checkout does not auto-load the legacy file"
-        );
+        check_store_alias(&tier(&home, &project, project.path()))
+            .expect("an alias outside the checkout is not an active-project alias");
         std::fs::remove_file(home.join(".config/agent-vm")).unwrap();
 
-        // The store reached unaliased from a `$HOME` project root is not an
-        // alias: the canonical store path is the one the route names. (On macOS
-        // `/var` is a symlink to `/private/var`, which is why both sides are
-        // canonicalized.)
+        // The store reached unaliased from a `$HOME` project root is not an alias:
+        // the canonical store path is the one the route names. (On macOS `/var` is a
+        // symlink to `/private/var`, which is why canonicalization is on both sides.)
         let home_project = ProjectDir::from_path_for_tests(&home).unwrap();
         std::fs::create_dir_all(path(&home, &home_project).parent().unwrap()).unwrap();
-        assert_eq!(
-            check_store_route(&tier(&home, &home_project, home_project.path())).unwrap(),
-            StoreRoute::Present
-        );
+        check_store_alias(&tier(&home, &home_project, home_project.path()))
+            .expect("the unaliased spelling under an active project is the route itself");
+
         // The same run with a dotfile-managed `~/.config/agent-vm` living inside
         // `$HOME` is refused: `$HOME` as the project root is not an exemption
         // (ADR-0073 Decision 3).
@@ -1997,36 +1866,11 @@ mod tests {
         std::fs::create_dir_all(dotfiles.join("projects").join(home_project.digest_hex())).unwrap();
         symlink(&dotfiles, home.join(".config/agent-vm")).unwrap();
         assert!(
-            check_store_route(&tier(&home, &home_project, home_project.path())).is_err(),
+            matches!(
+                check_store_alias(&tier(&home, &home_project, home_project.path())),
+                Err(ProjectRouteRefusal::InsideProject)
+            ),
             "a dotfile symlink inside $HOME is refused when the project root is $HOME"
-        );
-    }
-
-    /// ADR-0073: `projects/` itself is verified by descriptor, before the store
-    /// child is looked up — a writable parent could redirect a later child.
-    #[test]
-    fn a_writable_projects_parent_is_refused_before_the_child_lookup() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let home = root.join("home");
-        let projects = crate::project_config::projects_dir(&home);
-        std::fs::create_dir_all(&projects).unwrap();
-        let project_root = root.join("project");
-        std::fs::create_dir(&project_root).unwrap();
-        let project = ProjectDir::from_path_for_tests(&project_root).unwrap();
-        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o770)).unwrap();
-        // The child directory is absent: the refusal must still be the parent's.
-        let error = check_store_route(&tier(&home, &project, &project_root))
-            .expect_err("a writable projects/ parent is refused");
-        assert!(
-            format!("{error:#}").contains("group- or other-writable"),
-            "{error:#}"
-        );
-        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            check_store_route(&tier(&home, &project, &project_root)).unwrap(),
-            StoreRoute::Absent
         );
     }
 
