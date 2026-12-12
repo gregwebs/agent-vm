@@ -1041,3 +1041,83 @@ fn a_config_replaced_after_verification_refuses_and_records_no_approval() {
         "a launch under R' gained the source's authority: {launch_notes}"
     );
 }
+
+/// #863 B08 / D4: the store directory renamed aside and replaced at its path by
+/// a copy with the same bytes, between the first revision check and the rename.
+///
+/// The reviewed revision is re-read **through the store descriptor the commit's
+/// locks were taken in**, so the copy at the store's old path is not the file
+/// this commit is looking at: the commit re-checks the held store's live name
+/// instead and reports the store as replaced (`Displaced`), not the config
+/// (`ConfigReplaced`). HEAD's pathname re-read sees only the copy and blames the
+/// config.
+#[test]
+fn a_store_replaced_by_a_same_bytes_copy_after_verification_is_displaced() {
+    let h = Harness::new();
+    h.write_project();
+    write(
+        &h.source(),
+        b"image = \"localhost:1/repo:latest\"\n\
+          [[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    let digest = source_pins::sha256_hex(&std::fs::read(h.source()).expect("the source bytes"));
+
+    let mut gate = ConfigGate::new(&h.state_root);
+    let mut cmd = h.base_command();
+    gate.attach(&mut cmd);
+    cmd.args([
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{digest}"),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = cmd.spawn().expect("spawn `config approve`");
+
+    // The pause: the review is answered, the store is classified and the reviewed
+    // revision has been verified; nothing has been published.
+    let checkpoint = loop {
+        let (observed, checkpoint) = gate.expect(CHILD_BOUND);
+        if observed == "revision-verified" {
+            break checkpoint;
+        }
+        checkpoint.reply("continue");
+    };
+
+    // A peer moves the store aside and puts a same-bytes copy of `config.toml` at
+    // the store's old path: every byte and both declarations are unchanged.
+    use std::os::unix::fs::PermissionsExt as _;
+    let store = h.store_dir();
+    let aside = store.with_extension("aside");
+    std::fs::rename(&store, &aside).expect("move the store aside");
+    std::fs::create_dir(&store).expect("recreate the store path");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).expect("store mode");
+    let copy = store.join("config.toml");
+    write(
+        &copy,
+        &std::fs::read(aside.join("config.toml")).expect("the reviewed bytes"),
+    );
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).expect("config mode");
+    checkpoint.reply("continue");
+
+    let refused = child.wait_with_output().expect("reap `config approve`");
+    let stderr = stderr_of(&refused);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "the approval was recorded against a store that is no longer at its path: {stderr}"
+    );
+    assert!(
+        stderr.contains("the source pin store was replaced while it was open"),
+        "the refusal names the replaced store: {stderr}"
+    );
+    assert!(
+        !stderr.contains("this project's config was replaced"),
+        "the refusal blames the config, not the store: {stderr}"
+    );
+    assert!(
+        !store.join("pins.json").exists() && !aside.join("pins.json").exists(),
+        "a refused approval publishes no manifest"
+    );
+}

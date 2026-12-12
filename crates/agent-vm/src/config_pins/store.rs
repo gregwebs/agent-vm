@@ -68,16 +68,16 @@ use crate::config_pins::{
     Approval, ContentHash, Current, DecodeFailure, EncodeFailure, KeyState, LOCK_FILE,
     LOCK_HEADER_RECORD_BYTES, LiveGeneration, MAX_APPROVED_PER_SOURCE, MAX_LOCK_HEADER_BYTES,
     MAX_PIN_STORE_BYTES, MAX_PINNED_KEYS, MAX_SNAPSHOT_BYTES, PIN_TMP_PREFIX, PINS_FILE,
-    PinRecordKey, ProjectRevision, StoreId, Unavailable, is_snapshot_name, snapshot_name,
+    PinRecordKey, StoreId, Unavailable, is_snapshot_name, snapshot_name,
 };
 use crate::host_paths::{
     FileIdentity, FlockWait, OpenedLock, ReadBoundedError, atomic_write_at_with_prefix,
     current_euid, flock_within, open_regular_no_follow_at_classified_checkpointed,
     open_verified_lock_at, open_verified_lock_if_present_at, opened_dir_facts,
 };
-use crate::project_config::{CONFIG_LOCK_FILE, ProjectTierPaths, check_store_alias};
-use crate::project_config_writer::Level;
+use crate::project_config::{ProjectTierPaths, check_store_alias};
 use crate::project_config_writer::route::{self, InspectError, StoreDir, StoreFence};
+use crate::project_config_writer::{Level, ReviewAuthority, ReviewFence};
 
 /// How long the commit path (`approve`, `reset`) waits for `pins.lock` (R15).
 const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -460,7 +460,7 @@ impl WriteError {
             ),
             Self::ConfigLockUnopenable(error) => format!(
                 "this project's config lock {} could not be opened or created ({error}); nothing was recorded — waiting will not help, so check that the project store directory is writable and that {} is a regular file this user owns",
-                CONFIG_LOCK_FILE, CONFIG_LOCK_FILE
+                crate::project_config::CONFIG_LOCK_FILE, crate::project_config::CONFIG_LOCK_FILE
             ),
             Self::IncarnationChanged => {
                 "the source pin store incarnation changed while you were reviewing; nothing was approved — rerun to review again".to_owned()
@@ -660,6 +660,47 @@ pub(crate) struct Faults {
     pub(crate) fail_snapshot: bool,
     /// Simulates the manifest rename failing the way a full disk does.
     pub(crate) fail_publish: bool,
+}
+
+/// The four instants inside one commit that a test can observe. Nothing else is
+/// observable, and every method does nothing by default, so the ordering and every
+/// error path are the same with or without an observer: a caller that supplies no
+/// seams is running production's commit.
+pub(crate) trait CommitSeams {
+    /// (a) `config.lock` and `pins.lock` are both held, before the first staged byte.
+    fn locks_held(&mut self, store_dir: &Path) {
+        let _ = store_dir;
+    }
+
+    /// (b) Every snapshot is written, before the manifest's temporary exists.
+    fn before_publish(&mut self, store_dir: &Path) {
+        let _ = store_dir;
+    }
+
+    /// (c) The manifest rename returned, `config.lock` is still held.
+    fn renamed(&mut self, store_dir: &Path) {
+        let _ = store_dir;
+    }
+
+    /// (d) `config.lock` is released; `pins.lock` is still held.
+    fn released(&mut self, store_dir: &Path) {
+        let _ = store_dir;
+    }
+}
+
+/// Production's seams: it observes nothing.
+pub(crate) struct NoSeams;
+
+impl CommitSeams for NoSeams {}
+
+/// [`PinStore::update_checkpointed`]'s single seam, for the store's own interleaving
+/// tests: `config.lock` is not held there, so only (b) can be reached.
+struct OnlyBeforePublish<F>(F);
+
+impl<F: FnMut(&Path)> CommitSeams for OnlyBeforePublish<F> {
+    fn before_publish(&mut self, store_dir: &Path) {
+        (self.0)(store_dir);
+    }
 }
 
 impl PinStore {
@@ -957,40 +998,27 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(
-            expected,
-            batch,
-            None,
-            now_ms,
-            COMMIT_LOCK_WAIT,
-            |_| {},
-            |_| {},
-        )
+        self.update_within(expected, batch, None, now_ms, COMMIT_LOCK_WAIT, NoSeams)
     }
 
-    /// [`Self::update`] with the project config revision the review read.
-    ///
-    /// The revision is re-read under `config.lock` and `pins.lock` — once before
-    /// any byte is staged, once as the final check before the manifest rename — so
-    /// a config replaced while the review was open, or between that check and the
-    /// rename, refuses the batch instead of recording approvals for a file nobody
-    /// reviewed (#739 finding 1). The pin store's own generation fence cannot see
-    /// `config.toml`; this is the missing half.
-    pub(crate) fn update_fenced(
+    /// The commit [`ProjectConfigStore::commit_fenced_pins`] runs; call that
+    /// instead. The `authority` only that module can make is what lets this
+    /// record approvals, and `seams` are the instants a test observes.
+    pub(crate) fn update_reviewed<S: CommitSeams>(
         &self,
         expected: &ObservedStore,
         batch: &CommitBatch,
-        revision: Option<&ProjectRevision>,
+        authority: ReviewAuthority<'_>,
         now_ms: i64,
+        seams: S,
     ) -> Result<CommitOutcome, WriteError> {
         self.update_within(
             expected,
             batch,
-            revision,
+            authority.into_fence(),
             now_ms,
             COMMIT_LOCK_WAIT,
-            |_| {},
-            |_| {},
+            seams,
         )
     }
 
@@ -1005,15 +1033,7 @@ impl PinStore {
         batch: &CommitBatch,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(
-            expected,
-            batch,
-            None,
-            now_ms,
-            RECORD_LOCK_WAIT,
-            |_| {},
-            |_| {},
-        )
+        self.update_within(expected, batch, None, now_ms, RECORD_LOCK_WAIT, NoSeams)
     }
 
     /// [`Self::update`] with the pre-publish checkpoint a test interleaves
@@ -1026,7 +1046,7 @@ impl PinStore {
         expected: &ObservedStore,
         batch: &CommitBatch,
         now_ms: i64,
-        before_publish: impl FnOnce(&Path),
+        before_publish: impl FnMut(&Path),
     ) -> Result<CommitOutcome, WriteError> {
         self.update_within(
             expected,
@@ -1034,24 +1054,21 @@ impl PinStore {
             None,
             now_ms,
             COMMIT_LOCK_WAIT,
-            before_publish,
-            |_| {},
+            OnlyBeforePublish(before_publish),
         )
     }
 
-    /// [`Self::update`] with a caller-chosen lock budget, the observation seams
-    /// the tests use, or both. Production passes no-ops, so there is still one
+    /// [`Self::update`] with a caller-chosen lock budget, the seam set a test
+    /// observes, or both. Production passes [`NoSeams`], so there is still one
     /// commit path.
-    #[allow(clippy::too_many_arguments)]
-    fn update_within(
+    fn update_within<S: CommitSeams>(
         &self,
         expected: &ObservedStore,
         batch: &CommitBatch,
-        revision: Option<&ProjectRevision>,
+        fence: Option<ReviewFence<'_>>,
         now_ms: i64,
         lock_wait: std::time::Duration,
-        before_publish: impl FnOnce(&Path),
-        after_publish: impl FnOnce(&Path),
+        mut seams: S,
     ) -> Result<CommitOutcome, WriteError> {
         // A review can be answered before a `config rm` starts; this is where that
         // review stops being a rendering and becomes a commit, so a test can hold a
@@ -1070,8 +1087,8 @@ impl PinStore {
         // wait on each other. A commit with no revision (the launch path's
         // best-effort baseline recording) is not a review and takes only
         // `pins.lock`.
-        let config_lock = match revision {
-            Some(_) => Some(open_config_lock(&dir, lock_wait)?),
+        let config_lock = match &fence {
+            Some(fence) => Some(fence.acquire(&dir, lock_wait)?),
             None => None,
         };
         let lock = open_verified_lock_at(
@@ -1093,6 +1110,9 @@ impl PinStore {
             }
         }
         dir.verify_anchored(Some(&lock))?;
+        // (a) Both locks are held and nothing is staged yet: a second writer is
+        // excluded from here to the rename, so a test can check exactly that.
+        seams.locks_held(&dir.store_dir);
         // `verify_anchored` proves the descriptor is still the *live name*; it
         // says nothing about which inode the review observed, so a replaced
         // lock would be accepted. The observation's identity is the fence.
@@ -1158,7 +1178,7 @@ impl PinStore {
         // `pins.lock` is held and **after** the removal marker and generation
         // fences classified the store, so an interrupted `rm` keeps its own,
         // more specific refusal. Nothing has been written yet.
-        verify_revision(revision, &self.route.config)?;
+        verify_revision(fence.as_ref(), &dir)?;
         // The review is complete and the store is classified: a test can hold this
         // process exactly between the fence above and the publication below, which
         // is where a peer would have to publish a replacement config.
@@ -1286,21 +1306,22 @@ impl PinStore {
                 Err(problem) => return Err(problem.into()),
             }
         }
-        before_publish(&dir.store_dir);
-        // The final revision check, immediately before the rename and inside both
-        // locks held since it: every byte of this commit is now staged, and the
-        // config a save could publish from here on is excluded by `config.lock`.
-        // A replacement that took neither lock (a same-user write, ADR-0078's
-        // accepted residual) is still caught here.
-        verify_revision(revision, &self.route.config)?;
-        // Immediately before the rename, re-check that this writer still holds
-        // the live lock names. A lock replaced while the old inode is held lets a
-        // second writer lock the replacement concurrently; without this check
-        // both read the same manifest and each publishes a next one, and the
-        // last rename silently loses the other's approval.
+        seams.before_publish(&dir.store_dir);
+        // The final revision check, after the snapshots and before the manifest's
+        // temporary is written and renamed, inside both locks held since it: every
+        // byte of this commit is now staged, and the config a save could publish
+        // from here on is excluded by `config.lock`. A replacement that took
+        // neither lock (a same-user write, ADR-0078's accepted residual) is still
+        // caught here.
+        verify_revision(fence.as_ref(), &dir)?;
+        // Before the manifest's temporary is written and renamed, re-check that this
+        // writer still holds the live lock names. A lock replaced while the old inode
+        // is held lets a second writer lock the replacement concurrently; without
+        // this check both read the same manifest and each publishes a next one, and
+        // the last rename silently loses the other's approval.
         dir.verify_anchored(Some(&lock))?;
         if let Some(config_lock) = &config_lock {
-            dir.verify_config_lock_anchored(config_lock)?;
+            config_lock.verify_anchored(&dir)?;
         }
         if self.injected_publish_failure() {
             return Err(WriteError::Unreadable(
@@ -1319,10 +1340,13 @@ impl PinStore {
         }
         // COMMIT POINT: nothing before this point may leave a staged record.
         rollback.disarm();
+        // (c) The rename returned and `config.lock` is still held, so no config
+        // writer can publish between the rename and its release.
+        seams.renamed(&dir.store_dir);
         // Released here, after the rename and before the finalization and sweep:
         // the config writer waits no longer than the review's commit point.
         drop(config_lock);
-        after_publish(&dir.store_dir);
+        seams.released(&dir.store_dir);
 
         // COMMIT POINT has passed. A finalization failure is reported as a
         // warning: the approvals are on disk and the next writer rolls forward.
@@ -2124,36 +2148,13 @@ fn should_finalize(live_header: Option<LockHeader>) -> bool {
 /// that review read.
 ///
 /// One function so the early check (before any snapshot byte is written) and the
-/// final one (immediately before the manifest rename) cannot drift apart: both
-/// must hold, and both are the same fence (#739 finding 1).
-fn verify_revision(revision: Option<&ProjectRevision>, config: &Path) -> Result<(), WriteError> {
-    match revision {
-        Some(revision) => revision.verify(config),
+/// final one (after the snapshots, before the manifest's temporary is written and
+/// renamed) cannot drift apart: both must hold, and both are the same fence (#739
+/// finding 1).
+fn verify_revision(fence: Option<&ReviewFence<'_>>, dir: &StoreDir) -> Result<(), WriteError> {
+    match fence {
+        Some(fence) => fence.verify_revision(dir),
         None => Ok(()),
-    }
-}
-
-/// Take the project config writer's lock for a commit that records a review.
-///
-/// Verified through the same store descriptor as every other name this commit
-/// touches, and created when absent exactly as the first `save` bootstrap does:
-/// a writer that starts after this commit must find and contend on this inode
-/// rather than create a second one.
-fn open_config_lock(
-    dir: &PinStoreDir,
-    wait: std::time::Duration,
-) -> Result<OpenedLock, WriteError> {
-    let path = dir.store_dir.join(CONFIG_LOCK_FILE);
-    let lock = open_verified_lock_at(&dir.store_fd, OsStr::new(CONFIG_LOCK_FILE), dir.euid, &path)
-        .map_err(|error| WriteError::ConfigLockUnopenable(error_chain(&error)))?;
-    match crate::host_paths::flock_exclusive_within(&lock.file, wait, |_| {})
-        .map_err(|error| WriteError::ConfigLockBusy(error_chain(&error)))?
-    {
-        FlockWait::Acquired => Ok(lock),
-        FlockWait::TimedOut => Err(WriteError::ConfigLockBusy(format!(
-            "timed out after {}s waiting for another agent-vm config writer",
-            wait.as_secs()
-        ))),
     }
 }
 
@@ -2271,33 +2272,6 @@ impl PinStoreDir {
         self.read_manifest_inner()
     }
 
-    /// Re-verify the live `config.lock` name against the inode this commit holds,
-    /// immediately before the manifest rename.
-    ///
-    /// Nothing this protocol runs unlinks that inode, so this can only fail on a
-    /// same-user replacement; when it does, the held descriptor no longer excludes
-    /// a config writer and the commit must not publish.
-    fn verify_config_lock_anchored(&self, held: &OpenedLock) -> Result<(), Problem> {
-        let live = rustix::fs::statat(
-            &self.store_fd,
-            OsStr::new(CONFIG_LOCK_FILE),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|_| Problem::Displaced)?;
-        // `st_dev` is 32-bit on macOS and 64-bit on Linux; the cast is what the
-        // neighbouring fence uses, and clippy rejects a conversion that is a
-        // no-op on the platform it runs on.
-        let live_identity = FileIdentity {
-            dev: live.st_dev as u64,
-            ino: live.st_ino,
-        };
-        if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
-            || live_identity != held.identity
-        {
-            return Err(Problem::Displaced);
-        }
-        Ok(())
-    }
     fn read_manifest_force(&self, force: bool) -> Result<Option<ManifestState>, WriteError> {
         match self.read_manifest_inner() {
             Ok(None) => Ok(None),

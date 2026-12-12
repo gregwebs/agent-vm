@@ -129,6 +129,10 @@ use rustix::io::Errno;
 use crate::boot_image::ImageRef;
 use crate::config_authority::{DirFacts, authority_dir_refusal, raw_mode_u32};
 use crate::config_pins::ProjectRevision;
+use crate::config_pins::store::{
+    CommitBatch, CommitOutcome, CommitSeams, NoSeams, ObservedStore, PinStore,
+    Problem as PinProblem, WriteError as PinWriteError,
+};
 use crate::host_paths::{
     FileIdentity, FinalComponent, FlockWait, HostFileFacts, OpenNoFollowOutcome, OpenedDirFacts,
     OpenedLock, ReadBoundedError, atomic_write_at_with_prefix_pre_rename_and_identity,
@@ -1107,6 +1111,175 @@ impl ConfigConflict {
                  if one is still there"
             }
         }
+    }
+}
+
+/// What a reviewed commit uses to take `config.lock` and to re-read the reviewed revision,
+/// both in the pin store's admitted store directory (#863; ADR-0085 D3, D5). Only
+/// [`ProjectConfigStore::commit_fenced_pins`] makes one, so no other code can take
+/// `config.lock` for a commit or skip the revision fence while recording a review.
+pub(crate) struct ReviewFence<'a> {
+    revision: &'a ProjectRevision,
+}
+
+/// A review that read no project config (`ReviewBatch::revision` is `None`, as at HEAD):
+/// HEAD's commit under `pins.lock` alone, authorized explicitly instead of by `None`.
+pub(crate) struct NoProjectConfigReview {
+    _private: (),
+}
+
+/// What authorizes a commit that records approvals. Only this module makes either payload.
+pub(crate) enum ReviewAuthority<'a> {
+    Revision(ReviewFence<'a>),
+    NoProjectConfig(NoProjectConfigReview),
+}
+
+impl<'a> ReviewAuthority<'a> {
+    /// The fence `update_within` runs, if any (private to the pin store's commit).
+    pub(crate) fn into_fence(self) -> Option<ReviewFence<'a>> {
+        match self {
+            Self::Revision(fence) => Some(fence),
+            Self::NoProjectConfig(_) => None,
+        }
+    }
+}
+
+impl ReviewFence<'_> {
+    /// Take `config.lock` in `dir`, created when absent exactly as the first save bootstrap
+    /// does, so a writer that starts later contends on this inode (HEAD `open_config_lock`).
+    pub(crate) fn acquire(
+        &self,
+        dir: &route::StoreDir,
+        wait: Duration,
+    ) -> std::result::Result<ConfigLockHeld, PinWriteError> {
+        let path = dir.store_dir.join(CONFIG_LOCK_FILE);
+        let lock =
+            open_verified_lock_at(&dir.store_fd, OsStr::new(CONFIG_LOCK_FILE), dir.euid, &path)
+                .map_err(|error| {
+                    PinWriteError::ConfigLockUnopenable(crate::authority_manifest::error_chain(
+                        &error,
+                    ))
+                })?;
+        match flock_exclusive_within(&lock.file, wait, |_| {}).map_err(|error| {
+            PinWriteError::ConfigLockBusy(crate::authority_manifest::error_chain(&error))
+        })? {
+            FlockWait::Acquired => Ok(ConfigLockHeld {
+                lock,
+                store_dir_id: dir.store_dir_id,
+            }),
+            FlockWait::TimedOut => Err(PinWriteError::ConfigLockBusy(format!(
+                "timed out after {}s waiting for another agent-vm config writer",
+                wait.as_secs()
+            ))),
+        }
+    }
+
+    /// Re-read `config.toml` through `dir`'s descriptor and compare it with the reviewed
+    /// revision (D4). One function for both of the commit's checks.
+    pub(crate) fn verify_revision(
+        &self,
+        dir: &route::StoreDir,
+    ) -> std::result::Result<(), PinWriteError> {
+        let path = dir.store_dir.join(CONFIG_FILE);
+        let opened = crate::host_paths::open_regular_no_follow_at_checkpointed(
+            &dir.store_fd,
+            OsStr::new(CONFIG_FILE),
+            &path,
+            || {},
+        )
+        .ok()
+        .flatten();
+        self.revision.verify_opened(opened)
+    }
+}
+
+/// Proof that `config.lock` is held, bound to the store directory it was opened in. Only
+/// this module makes one; dropping it releases the lock.
+pub(crate) struct ConfigLockHeld {
+    lock: OpenedLock,
+    store_dir_id: FileIdentity,
+}
+
+impl ConfigLockHeld {
+    /// The held `config.lock` is still the live name in `dir`, which must be the directory
+    /// it was taken in (HEAD `verify_config_lock_anchored`).
+    pub(crate) fn verify_anchored(
+        &self,
+        dir: &route::StoreDir,
+    ) -> std::result::Result<(), PinProblem> {
+        if dir.store_dir_id != self.store_dir_id {
+            return Err(PinProblem::Displaced);
+        }
+        let live = rustix::fs::statat(
+            &dir.store_fd,
+            OsStr::new(CONFIG_LOCK_FILE),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|_| PinProblem::Displaced)?;
+        // `st_dev` is 32-bit on macOS and 64-bit on Linux; the cast is what the
+        // neighbouring fence uses, and clippy rejects a conversion that is a
+        // no-op on the platform it runs on.
+        let live_identity = FileIdentity {
+            dev: live.st_dev as u64,
+            ino: live.st_ino,
+        };
+        if FileType::from_raw_mode(live.st_mode) != FileType::RegularFile
+            || live_identity != self.lock.identity
+        {
+            return Err(PinProblem::Displaced);
+        }
+        Ok(())
+    }
+}
+
+impl ProjectConfigStore {
+    /// The one production path that records a review (ADR-0085 D3): `config.lock` before
+    /// `pins.lock`, the reviewed revision re-read through the admitted store descriptor
+    /// before any byte is staged and again after the snapshots, before the manifest is
+    /// written (`atomic_write_at_with_prefix` writes a temporary and renames it),
+    /// `config.lock`'s live name re-checked at that same point, and `config.lock` released
+    /// at the commit point. A review with no project config commits under `pins.lock`
+    /// alone, as HEAD's, through the explicit `NoProjectConfig` authority.
+    pub(crate) fn commit_fenced_pins(
+        pins: &PinStore,
+        observed: &ObservedStore,
+        batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
+        now_ms: i64,
+    ) -> std::result::Result<CommitOutcome, PinWriteError> {
+        Self::commit_fenced_pins_observing(pins, observed, batch, revision, now_ms, NoSeams)
+    }
+
+    /// [`Self::commit_fenced_pins`] with the instants a test observes. Production's call
+    /// and this one run the same private implementation, so the authority is constructed in
+    /// one place and the tested path is the dispatched path.
+    #[cfg(test)]
+    pub(crate) fn commit_fenced_pins_checkpointed(
+        pins: &PinStore,
+        observed: &ObservedStore,
+        batch: &CommitBatch,
+        revision: &ProjectRevision,
+        now_ms: i64,
+        seams: impl CommitSeams,
+    ) -> std::result::Result<CommitOutcome, PinWriteError> {
+        Self::commit_fenced_pins_observing(pins, observed, batch, Some(revision), now_ms, seams)
+    }
+
+    /// The one implementation of a reviewed commit: the authority, the dispatch to the pin
+    /// store, and the order all live here.
+    fn commit_fenced_pins_observing<S: CommitSeams>(
+        pins: &PinStore,
+        observed: &ObservedStore,
+        batch: &CommitBatch,
+        revision: Option<&ProjectRevision>,
+        now_ms: i64,
+        seams: S,
+    ) -> std::result::Result<CommitOutcome, PinWriteError> {
+        let authority = match revision {
+            Some(revision) => ReviewAuthority::Revision(ReviewFence { revision }),
+            None => ReviewAuthority::NoProjectConfig(NoProjectConfigReview { _private: () }),
+        };
+        pins.update_reviewed(observed, batch, authority, now_ms, seams)
     }
 }
 

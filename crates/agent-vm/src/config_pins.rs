@@ -130,12 +130,13 @@ impl fmt::Display for ContentHash {
 /// digest of the bytes that were decoded.
 ///
 /// A review is answered against one file, and the commit must not record an
-/// approval under a different one (#739 finding 1). `PinStore::update` takes
-/// this revision and re-reads the file under `pins.lock`, so a replacement
-/// between the answer and the commit refuses the whole batch instead of
-/// publishing approvals for bytes nobody reviewed. A path alone cannot do that:
-/// the writer replaces the file by rename, and a recreated path is a different
-/// revision even when it holds the same bytes.
+/// approval under a different one (#739 finding 1).
+/// `ProjectConfigStore::commit_fenced_pins` re-reads it through the admitted
+/// store descriptor under both locks, so a replacement between the answer and
+/// the commit refuses the whole batch instead of publishing approvals for bytes
+/// nobody reviewed. A path alone cannot do that: the writer replaces the file by
+/// rename, and a recreated path is a different revision even when it holds the
+/// same bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProjectRevision {
     identity: crate::host_paths::FileIdentity,
@@ -150,15 +151,14 @@ impl ProjectRevision {
         }
     }
 
-    /// Re-read `path` the way the loader does and compare it with the reviewed
-    /// revision. Absent, symlinked, replaced or rewritten bytes all refuse: the
-    /// reviewed file is not the one a commit would approve under.
-    pub(crate) fn verify(&self, path: &Path) -> Result<(), store::WriteError> {
-        // Any failure to re-read the reviewed file — absent, symlinked,
-        // unreadable, or different bytes — is the same refusal: this commit
-        // cannot prove it is approving under the revision the operator read.
-        let Ok(Some(opened)) = crate::host_paths::open_regular_no_follow_checkpointed(path, || {})
-        else {
+    /// Compare a re-opened `config.toml` with the reviewed revision. `None` (absent, a
+    /// symbolic link, not a regular file, unopenable) and replaced or rewritten bytes all
+    /// refuse: the reviewed file is not the one a commit would approve under.
+    pub(crate) fn verify_opened(
+        &self,
+        opened: Option<crate::host_paths::OpenedRegularFile>,
+    ) -> Result<(), store::WriteError> {
+        let Some(opened) = opened else {
             return Err(store::WriteError::ConfigReplaced);
         };
         if opened.identity() != self.identity {

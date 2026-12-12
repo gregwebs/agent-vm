@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use super::approve::{ExpectRow, expectations_hold};
 use crate::config::ConfigPaths;
 use crate::config_pins::prompt::{Answer, Outcome};
-use crate::config_pins::store::{ApprovalCandidate, CommitBatch, PinStore};
+use crate::config_pins::store::{ApprovalCandidate, CommitBatch, CommitSeams, PinStore};
 use crate::config_pins::{ContentHash, PinKey, PinRecordKey};
+use crate::project_config_writer::ProjectConfigStore;
 
 /// The kernel's contract against an oracle table, the way
 /// `declarations_equivalent_matches_the_oracle_table` pins its adapter.
@@ -148,6 +149,348 @@ fn approve_candidate(
             1_000,
         )
         .unwrap();
+}
+
+/// A captured project whose config declares two pinned sources, its pin-store
+/// observation, a batch approving source `a`, and the revision the inspection
+/// read: every input `ProjectConfigStore::commit_fenced_pins` takes, from the same
+/// sources a `config approve` uses (`inspect_pinned_sources` → `observed()` /
+/// `batch()`).
+fn with_reviewed_commit(
+    test: impl FnOnce(
+        &Fixture,
+        &PinStore,
+        &crate::config_pins::store::ObservedStore,
+        &CommitBatch,
+        &crate::config_pins::ProjectRevision,
+    ),
+) {
+    let fixture = Fixture::new();
+    let a_path = fixture.write_repo("a.toml", "# a\n");
+    let b_path = fixture.write_repo("b.toml", "# b\n");
+    fixture.write_project(&project_with_two_sources(&a_path, &b_path));
+    let inspection = crate::config::inspect_pinned_sources(
+        &fixture.paths(),
+        &crate::config::SourceSelection::All,
+    )
+    .unwrap();
+    let observed = inspection
+        .observed()
+        .expect("a captured tier observes its pin store");
+    let batch = inspection.batch();
+    let revision = batch
+        .revision
+        .as_ref()
+        .expect("a captured project config has a revision");
+    let source = &inspection.pending()[0];
+    let commit = CommitBatch {
+        approve: vec![ApprovalCandidate {
+            key: source.key().clone(),
+            hash: source.hash,
+            bytes: source.candidate().to_vec(),
+            activate: true,
+        }],
+        retained_keys: batch.all_declared_keys.iter().cloned().collect(),
+        ..CommitBatch::default()
+    };
+    test(&fixture, &fixture.store(), &observed, &commit, revision);
+}
+
+/// `flock(LOCK_EX|LOCK_NB)` on a fresh open of `path`: `true` when this process could take
+/// it (and it is released at once), `false` when another open file description holds it.
+fn lock_is_free(path: &Path) -> bool {
+    let file = fs::File::open(path)
+        .unwrap_or_else(|error| panic!("open {}: {error}", crate::one_line::path(path)));
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::WOULDBLOCK) => false,
+        Err(error) => panic!("flock {}: {error}", crate::one_line::path(path)),
+    }
+}
+
+/// `path` exists and its exclusive lock is held by someone else: a writer that started now
+/// would wait, and a missing lock file excludes nobody either.
+fn holds_lock(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok() && !lock_is_free(path)
+}
+
+/// Would a second *process* be excluded as well? `flock` is per open file description, so a
+/// fresh open in this process answers for this process only; a save that contends is another
+/// `agent-vm`, so the answer that matters is the one a child gives. `true` when the lock is
+/// held elsewhere.
+fn lock_is_held_elsewhere(path: &Path) -> bool {
+    let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "config_cmd::tests::out_of_process_lock_probe"])
+        .env("AGENT_VM_LOCK_PROBE", path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("spawning the lock probe");
+    match status.code() {
+        Some(0) => false,
+        Some(1) => true,
+        other => panic!(
+            "the lock probe for {} exited {other:?}",
+            crate::one_line::path(path)
+        ),
+    }
+}
+
+/// The child half of [`lock_is_held_elsewhere`]: run alone with `--exact`, it answers one
+/// question with its exit status. In a normal run it has nothing to say.
+#[test]
+fn out_of_process_lock_probe() {
+    let Some(path) = std::env::var_os("AGENT_VM_LOCK_PROBE") else {
+        return;
+    };
+    std::process::exit(if lock_is_free(Path::new(&path)) { 0 } else { 1 });
+}
+
+/// The instants one lock-window test observes: each field is the assertion that instant
+/// runs, and an instant the test does not name does nothing.
+#[derive(Default)]
+struct Observed<'a> {
+    locks_held: Option<&'a dyn Fn(&Path)>,
+    before_publish: Option<&'a dyn Fn(&Path)>,
+    renamed: Option<&'a dyn Fn(&Path)>,
+    released: Option<&'a dyn Fn(&Path)>,
+}
+
+impl CommitSeams for Observed<'_> {
+    fn locks_held(&mut self, store_dir: &Path) {
+        observe(self.locks_held, store_dir);
+    }
+
+    fn before_publish(&mut self, store_dir: &Path) {
+        observe(self.before_publish, store_dir);
+    }
+
+    fn renamed(&mut self, store_dir: &Path) {
+        observe(self.renamed, store_dir);
+    }
+
+    fn released(&mut self, store_dir: &Path) {
+        observe(self.released, store_dir);
+    }
+}
+
+fn observe(seam: Option<&dyn Fn(&Path)>, store_dir: &Path) {
+    if let Some(seam) = seam {
+        seam(store_dir);
+    }
+}
+
+/// Is an approved snapshot already on disk in `store_dir`?
+fn has_snapshot(store_dir: &Path) -> bool {
+    fs::read_dir(store_dir).unwrap().any(|entry| {
+        entry
+            .map(|entry| crate::config_pins::is_snapshot_name(&entry.file_name()))
+            .unwrap_or(false)
+    })
+}
+
+/// #863 §1.8.1: before the commit stages its first byte, it already holds `config.lock`
+/// **and** `pins.lock`, so no config writer can publish a replacement for the whole commit,
+/// in this process or another.
+#[test]
+fn the_reviewed_commit_holds_both_locks_before_the_write() {
+    with_reviewed_commit(|fixture, store, observed, commit, revision| {
+        let reached = std::cell::Cell::new(false);
+        let at_locks = |store_dir: &Path| {
+            reached.set(true);
+            assert!(
+                fixture.manifest().is_none(),
+                "a manifest exists before the first staged byte"
+            );
+            assert!(
+                holds_lock(&store_dir.join("config.lock")),
+                "config.lock is not held before the first staged byte, so a save could publish there"
+            );
+            assert!(
+                holds_lock(&store_dir.join("pins.lock")),
+                "pins.lock is not held before the first staged byte"
+            );
+            assert!(
+                lock_is_held_elsewhere(&store_dir.join("config.lock")),
+                "another process can take config.lock before the first staged byte"
+            );
+        };
+        let outcome = ProjectConfigStore::commit_fenced_pins_checkpointed(
+            store,
+            observed,
+            commit,
+            revision,
+            2_000,
+            Observed {
+                locks_held: Some(&at_locks),
+                ..Observed::default()
+            },
+        )
+        .expect("the reviewed commit records the approval");
+        assert_eq!(outcome.receipts.len(), 1, "one candidate is recorded");
+        assert!(reached.get(), "the locks-held checkpoint ran");
+        assert!(
+            fixture.manifest().is_some(),
+            "the commit published a manifest"
+        );
+    });
+}
+
+/// #863 §1.8.1: with every snapshot already written and the manifest not yet staged, both
+/// locks are still held — the interval F-10 found unmeasured, since the pre-publish
+/// checkpoint runs after the snapshots.
+#[test]
+fn the_commit_holds_both_locks_before_publishing_the_manifest() {
+    with_reviewed_commit(|fixture, store, observed, commit, revision| {
+        let reached = std::cell::Cell::new(false);
+        let staged = |store_dir: &Path| {
+            reached.set(true);
+            assert!(
+                has_snapshot(store_dir),
+                "the approved bytes are not on disk, so this checkpoint is not after the snapshots"
+            );
+            assert!(
+                fixture.manifest().is_none(),
+                "a manifest exists before the pre-publish checkpoint"
+            );
+            assert!(
+                holds_lock(&store_dir.join("config.lock")),
+                "config.lock is not held at the pre-publish checkpoint"
+            );
+            assert!(
+                holds_lock(&store_dir.join("pins.lock")),
+                "pins.lock is not held at the pre-publish checkpoint"
+            );
+        };
+        let outcome = ProjectConfigStore::commit_fenced_pins_checkpointed(
+            store,
+            observed,
+            commit,
+            revision,
+            2_000,
+            Observed {
+                before_publish: Some(&staged),
+                ..Observed::default()
+            },
+        )
+        .expect("the reviewed commit records the approval");
+        assert_eq!(outcome.receipts.len(), 1, "one candidate is recorded");
+        assert!(reached.get(), "the pre-publish checkpoint ran");
+        assert!(
+            fixture.manifest().is_some(),
+            "the commit published a manifest"
+        );
+    });
+}
+
+/// #863 §1.8.1: the manifest rename returns while `config.lock` is still held, so no config
+/// writer can publish between the rename and the release — and `pins.lock` is still held for
+/// the rest of the commit.
+#[test]
+fn the_commit_publishes_the_manifest_while_config_lock_is_held() {
+    with_reviewed_commit(|fixture, store, observed, commit, revision| {
+        let reached = std::cell::Cell::new(false);
+        let published = |store_dir: &Path| {
+            reached.set(true);
+            assert!(
+                fixture.manifest().is_some(),
+                "the manifest rename had not returned when this checkpoint ran"
+            );
+            assert!(
+                holds_lock(&store_dir.join("config.lock")),
+                "config.lock was released at the rename, so a save could publish between the \
+                 rename and the release"
+            );
+            assert!(
+                lock_is_held_elsewhere(&store_dir.join("config.lock")),
+                "another process can take config.lock while the manifest is published"
+            );
+            assert!(
+                holds_lock(&store_dir.join("pins.lock")),
+                "pins.lock is not held after the rename"
+            );
+        };
+        let outcome = ProjectConfigStore::commit_fenced_pins_checkpointed(
+            store,
+            observed,
+            commit,
+            revision,
+            2_000,
+            Observed {
+                renamed: Some(&published),
+                ..Observed::default()
+            },
+        )
+        .expect("the reviewed commit records the approval");
+        assert_eq!(outcome.receipts.len(), 1, "one candidate is recorded");
+        assert!(reached.get(), "the rename checkpoint ran");
+    });
+}
+
+/// #863 §1.8.1: `config.lock` is released at the commit point — after the
+/// manifest rename and before the finalization and sweep — while `pins.lock` is
+/// still held for the rest of the commit.
+#[test]
+fn the_reviewed_commit_releases_config_lock_at_the_commit_point() {
+    with_reviewed_commit(|fixture, store, observed, commit, revision| {
+        let reached = std::cell::Cell::new(false);
+        let released = |store_dir: &Path| {
+            reached.set(true);
+            assert!(
+                fixture.manifest().is_some(),
+                "the commit point passed before the manifest was published"
+            );
+            assert!(
+                lock_is_free(&store_dir.join("config.lock")),
+                "config.lock is still held after the commit point"
+            );
+            assert!(
+                !lock_is_held_elsewhere(&store_dir.join("config.lock")),
+                "another process cannot take config.lock after the commit point"
+            );
+            assert!(
+                holds_lock(&store_dir.join("pins.lock")),
+                "pins.lock is not held after the commit point"
+            );
+        };
+        let outcome = ProjectConfigStore::commit_fenced_pins_checkpointed(
+            store,
+            observed,
+            commit,
+            revision,
+            2_000,
+            Observed {
+                released: Some(&released),
+                ..Observed::default()
+            },
+        )
+        .expect("the reviewed commit records the approval");
+        assert_eq!(outcome.receipts.len(), 1, "one candidate is recorded");
+        assert!(reached.get(), "the post-publish checkpoint ran");
+    });
+}
+
+/// #863 §1.10: a reviewed commit creates `config.lock` in an existing store that
+/// has none, `0600` and one link, exactly as the first save's bootstrap does — so
+/// a writer starting later contends on this inode instead of creating a second.
+#[test]
+fn a_store_without_config_lock_gets_one_from_the_reviewed_commit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    with_reviewed_commit(|fixture, store, observed, commit, revision| {
+        let lock = fixture.store_dir().join("config.lock");
+        assert!(!lock.exists(), "the fixture writes only config.toml");
+        ProjectConfigStore::commit_fenced_pins(store, observed, commit, Some(revision), 2_000)
+            .expect("the reviewed commit records the approval");
+        let facts = fs::symlink_metadata(&lock).expect("the commit created config.lock");
+        assert!(facts.file_type().is_file(), "config.lock is a regular file");
+        assert_eq!(
+            facts.permissions().mode() & 0o777,
+            0o600,
+            "config.lock is 0600"
+        );
+        assert_eq!(facts.nlink(), 1, "config.lock has one link");
+    });
 }
 
 /// #739 finding 1, the exact-set half: the commit records only the candidates
@@ -395,6 +738,75 @@ fn a_project_config_replaced_during_the_review_refuses_and_writes_nothing() {
         "# replaced after the review\n{}",
         project_with_two_sources(&a_path, &b_path)
     ));
+
+    let error = crate::pins_cmd::commit_reviewed(
+        &store,
+        &inspection.batch(),
+        &reviewed,
+        &mut Vec::new(),
+        2_000,
+    )
+    .expect_err("a replaced config refuses the batch");
+    assert!(
+        format!("{error:#}").contains("this project's config was replaced"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fixture.manifest(),
+        before,
+        "a refused batch writes no manifest bytes"
+    );
+}
+
+/// #863 B08, the identity half: a project config replaced while the review is
+/// open by a *new* file with the **same bytes** refuses the batch.
+///
+/// The digest of the bytes is unchanged, so only the opened file's identity
+/// tells the replacement from the reviewed file. A fence that compared bytes
+/// alone would record the approval under a file nobody answered for.
+#[test]
+fn a_reviewed_config_replaced_by_identical_bytes_refuses_and_writes_nothing() {
+    let fixture = Fixture::new();
+    let a_path = fixture.write_repo("a.toml", "# a\n");
+    let b_path = fixture.write_repo("b.toml", "# b\n");
+    fixture.write_project(&project_with_two_sources(&a_path, &b_path));
+    let inspection = crate::config::inspect_pinned_sources(
+        &fixture.paths(),
+        &crate::config::SourceSelection::All,
+    )
+    .unwrap();
+    let store = fixture.store();
+    let state = store
+        .read_for_diff(
+            &inspection.observed().unwrap(),
+            &inspection
+                .pending()
+                .iter()
+                .map(|source| crate::config_pins::store::DiffRequest {
+                    key: source.key(),
+                    candidate: source.candidate(),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let mut terminal = FakeTerminal(Answer::Approve);
+    let mut transcript = Vec::new();
+    let Outcome::Approved(reviewed) = crate::config_pins::prompt::run(
+        inspection.pending(),
+        &state,
+        &mut terminal,
+        &mut transcript,
+    )
+    .unwrap() else {
+        panic!("the review is answered");
+    };
+    let before = fixture.manifest();
+    // A peer publishes the *same* bytes as a new file: the declarations, the
+    // length and every byte are identical, and only the inode differs.
+    let bytes = fs::read(&fixture.config).unwrap();
+    let replacement = fixture.store_dir().join(".replacement");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &fixture.config).unwrap();
 
     let error = crate::pins_cmd::commit_reviewed(
         &store,

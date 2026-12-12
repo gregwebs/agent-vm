@@ -425,8 +425,13 @@ pub(crate) fn commit_reviewed_typed(
     // keys this load used, and every declared key protected so the commit can
     // never evict a live one.
     let decision = commit_batch(batch, reviewed);
-    let committed = match store.update_fenced(&observed, &decision, batch.revision.as_ref(), now_ms)
-    {
+    let committed = match crate::project_config_writer::ProjectConfigStore::commit_fenced_pins(
+        store,
+        &observed,
+        &decision,
+        batch.revision.as_ref(),
+        now_ms,
+    ) {
         Ok(committed) => committed,
         Err(error) => {
             return CommitDone::Failed(anyhow!("config: {project_config}: {}", error.line()));
