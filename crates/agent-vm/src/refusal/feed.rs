@@ -135,24 +135,25 @@ impl LiveRefusals {
 
     /// Fold one record in and publish the result, if it changed anything.
     ///
-    /// The entry that moved comes back so the caller can name its destination in
-    /// the once-per-session hint; `None` is a record that changed nothing.
+    /// Whether the attempt may be announced comes back so the caller can fire the
+    /// once-per-session hint; `None` is a record that changed nothing. Every update
+    /// is published and marked dirty, quiet and lost ones included, so a session
+    /// whose only activity is ignored refusals still records them.
     pub(crate) fn ingest(
         &self,
         record: &NetworkLogRecord,
         dirty: &mut bool,
         now_ms: i64,
-    ) -> Option<Box<super::RefusalEntry>> {
+    ) -> Option<super::Ingested> {
         let mut state = self.lock();
         state.session.beat(now_ms);
-        let update = state.session.ingest(record)?;
-        let entry = update.entry.clone();
+        let (update, ingested) = state.session.ingest_attempt(record)?;
         // Sent while the lock is held: `broadcast::Sender::send` never blocks, and
         // sending outside it would let a subscriber take a snapshot that already
         // contains the entry and then receive it again as an update.
         let _ = state.updates.send(update);
         *dirty = true;
-        entry
+        Some(ingested)
     }
 
     fn mark_gap(&self, dirty: &mut bool) {
@@ -825,8 +826,11 @@ pub(crate) fn accept(
         live.mark_gap(dirty);
         return;
     };
-    if let Some(entry) = live.ingest(&record, dirty, now_ms()) {
-        hint.fire(entry.key.destination.hint_target());
+    // Only an announced attempt may spend the hint's once-ness: an ignored
+    // refusal is recorded, published and never announced, and 512 of them must not
+    // silence the first refusal of a destination the tool really needs.
+    if let Some(super::Ingested::Announced(destination)) = live.ingest(&record, dirty, now_ms()) {
+        hint.fire(destination);
     }
 }
 

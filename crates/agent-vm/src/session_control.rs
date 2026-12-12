@@ -114,6 +114,10 @@ pub(crate) struct LiveSetup<'a> {
     pub(crate) project: &'a crate::project::ProjectDir,
     pub(crate) store: crate::allowances::StoreHandle,
     pub(crate) plan: crate::network::LivePolicyPlan,
+    /// This launch's declared ignores (ADR-0088), fixed here and never changed:
+    /// the feed decides which attempts are announced, and the log's rows carry the
+    /// mark, so no later mutation path exists (that is #904).
+    pub(crate) ignores: crate::ignores::DeclaredIgnores,
 }
 
 pub(crate) struct LiveSession {
@@ -196,6 +200,7 @@ impl LiveSession {
                     ..info
                 },
                 allowances,
+                &setup.ignores,
             );
         }
 
@@ -220,6 +225,7 @@ impl LiveSession {
                             ..info
                         },
                         allowances,
+                        &setup.ignores,
                     );
                 }
                 Err(error) => {
@@ -233,6 +239,7 @@ impl LiveSession {
                             ..info
                         },
                         allowances,
+                        &setup.ignores,
                     );
                 }
             };
@@ -252,10 +259,13 @@ impl LiveSession {
                         ..reserved.snapshot.info
                     },
                     allowances,
+                    &setup.ignores,
                 );
             }
         };
-        let listening = LiveRefusals::new(SessionRefusals::resume(reserved.snapshot.clone()));
+        let listening = LiveRefusals::new(
+            SessionRefusals::resume(reserved.snapshot.clone()).with_ignores(setup.ignores.clone()),
+        );
         let persister = Persister::new(dir.clone());
         let (stop, receiver) = watch::channel(false);
         let narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>> =
@@ -309,8 +319,10 @@ impl LiveSession {
         dir: &SessionsDir,
         info: SessionInfo,
         allowances: Arc<crate::allowances::LiveAllowances>,
+        ignores: &crate::ignores::DeclaredIgnores,
     ) -> Self {
-        let live = LiveRefusals::new(SessionRefusals::new(info.clone()));
+        let live =
+            LiveRefusals::new(SessionRefusals::new(info.clone()).with_ignores(ignores.clone()));
         let persister = Persister::new(dir.clone());
         // The session's empty record is written now, so `access --session` can
         // name a session that exists but has refused nothing yet.

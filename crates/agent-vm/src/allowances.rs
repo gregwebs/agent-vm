@@ -70,7 +70,7 @@ use crate::egress_hostname::{HostnameAllowance, InterceptedPorts, domain_rules};
 use crate::egress_policy::Allowance;
 use crate::image_pin::ProjectId;
 use crate::project::ProjectDir;
-use crate::refusal::{Destination, Kind, RefusalEntry};
+use crate::refusal::{Destination, GuestName, Kind, RefusalEntry};
 
 /// How many unusable destinations the one warning names before it counts the
 /// rest. Three is enough to identify a typo or a stale spelling; the rest are a
@@ -706,34 +706,85 @@ fn admits_dns_query(
     policy.evaluate_dns_query(name, Protocol::Udp, 53) == Action::Allow
 }
 
-/// The allowance a refusal entry would become, or why it cannot become one.
+/// The decision facts of one attempt, and nothing else.
+///
+/// Two callers ask the same question from different material: `access allow` (and
+/// the prompt, and `doctor`) has a whole `RefusalEntry`, while ingestion has only
+/// the runtime record it just decoded and no row yet. Passing the facts keeps a
+/// future rule from reading an ID, a timestamp, a revision or a count that the
+/// record path would have had to invent.
+pub(crate) struct GrantableAttempt<'a> {
+    /// The runtime's platform-vs-tenant wire value.
+    pub(crate) layer: &'a str,
+    pub(crate) kind: Kind,
+    pub(crate) destination: &'a Destination,
+    /// The latest attempt's site, which is the only one a decision may read.
+    pub(crate) site: &'a str,
+    /// The latest attempt's guest-supplied name evidence.
+    pub(crate) evidence: Option<&'a GuestName>,
+}
+
+impl<'a> GrantableAttempt<'a> {
+    /// The attempt one row records.
+    pub(crate) fn of(entry: &'a RefusalEntry) -> Self {
+        Self {
+            layer: &entry.layer,
+            kind: entry.key.kind,
+            destination: &entry.key.destination,
+            site: &entry.last_site,
+            evidence: entry.name.as_ref(),
+        }
+    }
+}
+
+/// What one attempt could become, before the row-only reason text is attached.
+///
+/// Separate from [`CannotAllow`] for exactly one reason: a "[not a] network
+/// denial" refusal carries the row's own sentence, and only a caller with a row
+/// can render it. Splitting the decision from that attachment is what lets the
+/// record path reuse the decision with no row at all.
+pub(crate) enum Grantable {
+    Allowance(Allowance),
+    NotNetworkDenial,
+    /// A hostname the runtime only ever saw through plain HTTP.
+    PlainHttpHostname,
+    /// A destination whose site this release will not turn into a rule.
+    SiteNotAllowable {
+        site: String,
+    },
+    /// The spelling does not parse as an allowance.
+    InvalidDestination(AllowanceError),
+}
+
+/// The allowance this attempt would become, or why it cannot become one.
 ///
 /// This is the one place the two vocabularies meet: the refusal feed's
 /// destination and the grammar's `Allowance`. The result is checked to round-trip
 /// through the same canonical comparison `covers` uses, so a name this command
 /// would grant is a name `covers` can later recognise.
-pub(crate) fn grantable_destination(entry: &RefusalEntry) -> Result<Allowance, CannotAllow> {
-    if entry.layer == "platform" || entry.key.kind != Kind::NetworkDenial {
-        return Err(CannotAllow::NotNetworkDenial(entry.reason()));
+pub(crate) fn grantable_attempt(attempt: &GrantableAttempt<'_>) -> Grantable {
+    if attempt.layer == "platform" || attempt.kind != Kind::NetworkDenial {
+        return Grantable::NotNetworkDenial;
     }
-    match &entry.key.destination {
+    match attempt.destination {
         Destination::DnsName { name } => {
-            if entry.last_site != "dns-query" {
-                return Err(CannotAllow::SiteNotAllowable {
-                    site: entry.last_site.clone(),
-                });
+            if attempt.site != "dns-query" {
+                return Grantable::SiteNotAllowable {
+                    site: attempt.site.to_owned(),
+                };
             }
-            let domain: DomainName = name
-                .parse()
-                .map_err(|_| CannotAllow::InvalidDestination(AllowanceError::MalformedAddress))?;
-            let allowance = Allowance::parse(name).map_err(CannotAllow::InvalidDestination)?;
+            let Ok(domain) = name.parse::<DomainName>() else {
+                return Grantable::InvalidDestination(AllowanceError::MalformedAddress);
+            };
+            let allowance = match Allowance::parse(name) {
+                Ok(allowance) => allowance,
+                Err(error) => return Grantable::InvalidDestination(error),
+            };
             if !matches!(&allowance, Allowance::Hostname(hostname) if hostname.domain() == &domain)
             {
-                return Err(CannotAllow::InvalidDestination(
-                    AllowanceError::MalformedAddress,
-                ));
+                return Grantable::InvalidDestination(AllowanceError::MalformedAddress);
             }
-            Ok(allowance)
+            Grantable::Allowance(allowance)
         }
         Destination::Host {
             protocol,
@@ -741,31 +792,34 @@ pub(crate) fn grantable_destination(entry: &RefusalEntry) -> Result<Allowance, C
             port: Some(port),
         } => {
             if protocol != "tcp"
-                || !matches!(entry.last_site.as_str(), "tls-sni" | "tcp-hostname")
-                || !entry.name.as_ref().is_some_and(|name| name.source == "sni")
+                || !matches!(attempt.site, "tls-sni" | "tcp-hostname")
+                || !attempt
+                    .evidence
+                    .is_some_and(|evidence| evidence.source == "sni")
             {
-                return Err(CannotAllow::PlainHttpHostname);
+                return Grantable::PlainHttpHostname;
             }
             let spelling = format!("tcp://{name}:{port}");
-            let allowance = Allowance::parse(&spelling).map_err(CannotAllow::InvalidDestination)?;
+            let allowance = match Allowance::parse(&spelling) {
+                Ok(allowance) => allowance,
+                Err(error) => return Grantable::InvalidDestination(error),
+            };
             if !matches!(&allowance, Allowance::Hostname(hostname) if hostname.domain().as_str() == name)
             {
-                return Err(CannotAllow::InvalidDestination(
-                    AllowanceError::MalformedAddress,
-                ));
+                return Grantable::InvalidDestination(AllowanceError::MalformedAddress);
             }
-            Ok(allowance)
+            Grantable::Allowance(allowance)
         }
-        Destination::Host { .. } => Err(CannotAllow::PlainHttpHostname),
+        Destination::Host { .. } => Grantable::PlainHttpHostname,
         Destination::Address {
             protocol,
             ip: Some(ip),
             port,
         } => {
-            if !matches!(entry.last_site.as_str(), "tcp-syn" | "udp" | "icmp") {
-                return Err(CannotAllow::SiteNotAllowable {
-                    site: entry.last_site.clone(),
-                });
+            if !matches!(attempt.site, "tcp-syn" | "udp" | "icmp") {
+                return Grantable::SiteNotAllowable {
+                    site: attempt.site.to_owned(),
+                };
             }
             let ip = ip.to_canonical();
             let prefix = if ip.is_ipv4() { 32 } else { 128 };
@@ -774,16 +828,31 @@ pub(crate) fn grantable_destination(entry: &RefusalEntry) -> Result<Allowance, C
                 ("tcp" | "udp", None) => format!("{protocol}://{ip}/{prefix}"),
                 ("icmpv4" | "icmpv6", None) => format!("{ip}/{prefix}"),
                 _ => {
-                    return Err(CannotAllow::SiteNotAllowable {
-                        site: entry.last_site.clone(),
-                    });
+                    return Grantable::SiteNotAllowable {
+                        site: attempt.site.to_owned(),
+                    };
                 }
             };
-            Allowance::parse(&spelling).map_err(CannotAllow::InvalidDestination)
+            match Allowance::parse(&spelling) {
+                Ok(allowance) => Grantable::Allowance(allowance),
+                Err(error) => Grantable::InvalidDestination(error),
+            }
         }
-        Destination::Address { ip: None, .. } => Err(CannotAllow::SiteNotAllowable {
-            site: entry.last_site.clone(),
-        }),
+        Destination::Address { ip: None, .. } => Grantable::SiteNotAllowable {
+            site: attempt.site.to_owned(),
+        },
+    }
+}
+
+/// [`grantable_attempt`] for a row, with the row's own sentence attached to the
+/// one refusal that needs it.
+pub(crate) fn grantable_destination(entry: &RefusalEntry) -> Result<Allowance, CannotAllow> {
+    match grantable_attempt(&GrantableAttempt::of(entry)) {
+        Grantable::Allowance(allowance) => Ok(allowance),
+        Grantable::NotNetworkDenial => Err(CannotAllow::NotNetworkDenial(entry.reason())),
+        Grantable::PlainHttpHostname => Err(CannotAllow::PlainHttpHostname),
+        Grantable::SiteNotAllowable { site } => Err(CannotAllow::SiteNotAllowable { site }),
+        Grantable::InvalidDestination(error) => Err(CannotAllow::InvalidDestination(error)),
     }
 }
 

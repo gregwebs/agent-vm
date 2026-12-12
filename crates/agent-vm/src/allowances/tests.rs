@@ -420,6 +420,7 @@ fn entry(
         last_reason: None,
         last_revision: 1,
         count: 1,
+        ignored: None,
         first_ms: 0,
         last_ms: 0,
     }

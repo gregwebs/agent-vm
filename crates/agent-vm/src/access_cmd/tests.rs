@@ -46,6 +46,7 @@ fn entry(id: &str, destination: Destination, last_ms: i64) -> RefusalEntry {
         last_reason: None,
         last_revision: 1,
         count: 1,
+        ignored: None,
         first_ms: last_ms,
         last_ms,
     }
@@ -988,6 +989,15 @@ async fn a_live_session_is_listed_before_it_has_ended() {
 /// Start a session with a temporary store: no test may touch the real
 /// `~/.config/agent-vm` (R13).
 async fn start_live(root: &Path) -> crate::session_control::LiveSession {
+    start_live_ignoring(root, &[]).await
+}
+
+/// [`start_live`] with the session's declared ignores (ADR-0088), fixed before
+/// the feed follows anything.
+async fn start_live_ignoring(
+    root: &Path,
+    pairs: &[(&str, &str)],
+) -> crate::session_control::LiveSession {
     let session = project(root);
     let project = crate::project::ProjectDir::from_path_for_tests(root).expect("a project");
     let store = crate::allowances::StoreHandle::at_for_tests(&root.join("allowances-store"));
@@ -998,6 +1008,7 @@ async fn start_live(root: &Path) -> crate::session_control::LiveSession {
             project: &project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::for_tests(pairs),
         },
     )
     .await
@@ -1451,6 +1462,7 @@ async fn start_fixture(
             project: &project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
         },
     )
     .await;
@@ -1973,6 +1985,7 @@ async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
             project: &live_project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
         },
     )
     .await;
@@ -2654,6 +2667,7 @@ async fn start_fixture_plan(
             project: &project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
         },
     )
     .await;
@@ -3109,4 +3123,216 @@ fn in_guest_is_exactly_is_sandbox_1() {
     for value in [None, Some("0"), Some("true"), Some(" 1"), Some("1 ")] {
         assert!(!egress::in_guest(lookup(value)), "{value:?}");
     }
+}
+
+/// Ingest one named refusal into a live session's feed, as the runtime would.
+fn ingest_named(
+    live: &crate::session_control::LiveSession,
+    site: microsandbox::logs::RefusalSite,
+    name: &str,
+    port: u16,
+    source: microsandbox::logs::NameSource,
+) {
+    let now_ms = crate::refusal::feed::now_ms();
+    let record = microsandbox::logs::NetworkLogRecord {
+        v: 1,
+        t: chrono::DateTime::from_timestamp_millis(now_ms).unwrap(),
+        s: microsandbox::logs::LogSource::Network,
+        event: microsandbox::logs::NetworkLogEvent::Refusal(microsandbox::logs::NetworkRefusal {
+            site,
+            layer: microsandbox::logs::RefusalLayer::Tenant,
+            protocol: microsandbox_types::Protocol::Tcp,
+            dst_ip: Some("198.51.100.7".parse().unwrap()),
+            dst_port: Some(port),
+            name: Some(name.to_owned()),
+            name_source: source,
+            revision: 1,
+            credential: None,
+            location: None,
+            reason: None,
+        }),
+    };
+    let feed = live.refusals().expect("a live refusal feed");
+    let mut dirty = false;
+    assert!(feed.ingest(&record, &mut dirty, now_ms).is_some());
+}
+
+/// T-access-1 (ADR-0088 A4): an ignored refusal is marked in the ACTION cell for
+/// a live session and for an ended one, with the allow command unchanged; a mixed
+/// row counts only what was announced; and a mark the log forged is not a mark.
+#[tokio::test]
+async fn ignored_rows_are_marked_with_their_tool_on_running_and_ended_sessions() {
+    use microsandbox::logs::{NameSource, RefusalSite};
+
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live_ignoring(root.path(), &[("play.googleapis.com", "agy")]).await;
+    let sid = live.session_id().as_str().to_owned();
+    // Two ignored DNS attempts: the whole row is ignored.
+    for _ in 0..2 {
+        ingest_named(
+            &live,
+            RefusalSite::DnsQuery,
+            "play.googleapis.com",
+            53,
+            NameSource::DnsQuery,
+        );
+    }
+    // One ignored SNI attempt and one plain-HTTP attempt that share the `Host`
+    // row: only the first is announcable, so the row is mixed — and the second
+    // makes the row ungrantable, so its action is a sentence with no command.
+    ingest_named(
+        &live,
+        RefusalSite::TlsSni,
+        "play.googleapis.com",
+        443,
+        NameSource::Sni,
+    );
+    ingest_named(
+        &live,
+        RefusalSite::HttpAuthority,
+        "play.googleapis.com",
+        443,
+        NameSource::HttpHost,
+    );
+
+    let (status, table, err) = run_logged(&session_dir(root.path()), table_args()).await;
+    assert_eq!(status, 0, "{err}");
+    let row = |needle: &str| -> String {
+        table
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no row for {needle} in:\n{table}"))
+            .to_owned()
+    };
+    let full = row("dns play.googleapis.com");
+    let dns_id = full.split(' ').next().expect("the ID column").to_owned();
+    assert!(
+        full.ends_with(&format!(
+            "ignored (tool agy); run `agent-vm access allow {dns_id} --session {sid}` (session) or \
+             `agent-vm access allow {dns_id} --session {sid} --project`"
+        )),
+        "the mark precedes the unchanged allow command: {full}"
+    );
+    let mixed = row("tcp play.googleapis.com");
+    assert!(
+        mixed.contains("ignored (tool agy) for 1 of 2; "),
+        "the mixed row counts only the announced attempt: {mixed}"
+    );
+    assert!(
+        mixed.contains("this hostname was seen over plain HTTP"),
+        "and keeps its no-command action after the prefix: {mixed}"
+    );
+
+    // The ended session renders the same mark, with the ended command.
+    live.finish().await;
+    let (status, table, err) = run_logged(&session_dir(root.path()), table_args()).await;
+    assert_eq!(status, 0, "{err}");
+    let ended = table
+        .lines()
+        .find(|line| line.contains("dns play.googleapis.com"))
+        .unwrap_or_else(|| panic!("no ended row in:\n{table}"))
+        .to_owned();
+    assert!(
+        ended.ends_with(&format!(
+            "ignored (tool agy); session ended; run `agent-vm access allow {dns_id} --session {sid} \
+             --project`"
+        )),
+        "{ended}"
+    );
+
+    // A log-only fixture: a doubled ID and a forged label are both no-command or
+    // unmarked, and neither may put a terminal escape on the screen.
+    let other = tempfile::tempdir().unwrap();
+    let dir = session_dir(other.path());
+    let mut ignored = entry(
+        "aaaaaaa1",
+        Destination::DnsName {
+            name: "quiet.example".into(),
+        },
+        NOW - 1_000,
+    );
+    ignored.last_site = "dns-query".into();
+    ignored.count = 2;
+    ignored.ignored = Some(crate::ignores::Ignored {
+        tool: "agy".into(),
+        count: 2,
+    });
+    // Two rows the log records under one ID: `access allow` refuses the ID, so
+    // neither row may print a command.
+    let mut doubled_second = ignored.clone();
+    doubled_second.id = "aaaaaaa2".into();
+    doubled_second.key.destination = Destination::DnsName {
+        name: "also-quiet.example".into(),
+    };
+    let mut doubled_first = doubled_second.clone();
+    doubled_first.key.destination = Destination::DnsName {
+        name: "quiet.example".into(),
+    };
+    let mut forged = ignored.clone();
+    forged.id = "aaaaaaa3".into();
+    forged.key.destination = Destination::DnsName {
+        name: "forged.example".into(),
+    };
+    forged.name = None;
+    forged.ignored = Some(crate::ignores::Ignored {
+        tool: "forged".into(),
+        count: 2,
+    });
+    let mut unmarked = entry(
+        "aaaaaaa4",
+        Destination::DnsName {
+            name: "plain.example".into(),
+        },
+        NOW - 1_000,
+    );
+    unmarked.last_site = "dns-query".into();
+    let snapshot = snapshot(
+        "00000001",
+        NOW - 10_000,
+        vec![ignored, doubled_first, doubled_second, forged, unmarked],
+    );
+    dir.write(&snapshot, NOW).unwrap();
+    // `serde_json` writes the escape as `\u001b`, so the forged mark is exactly
+    // the shape a newer or hostile writer could produce.
+    let text = std::fs::read_to_string(dir.record()).unwrap();
+    let forged_text = text.replace(
+        "\"tool\":\"forged\"",
+        "\"tool\":\"forged\\u001b[31mdo-not-print\"",
+    );
+    assert_ne!(forged_text, text, "the forged mark was planted");
+    std::fs::write(dir.record(), forged_text).unwrap();
+
+    let (status, table, err) = run_logged(&dir, table_args()).await;
+    assert_eq!(status, 0, "{err}");
+    let row_of = |id: &str| -> String {
+        table
+            .lines()
+            .find(|line| line.starts_with(&format!("{id}  ")))
+            .unwrap_or_else(|| panic!("no row for {id} in:\n{table}"))
+            .to_owned()
+    };
+    assert!(
+        row_of("aaaaaaa1")
+            .contains("ignored (tool agy); session ended; run `agent-vm access allow"),
+        "{}",
+        row_of("aaaaaaa1")
+    );
+    assert!(
+        row_of("aaaaaaa2").contains(
+            "ignored (tool agy); the ID is recorded twice in this session, so no command can name \
+             it; the refusal log is damaged"
+        ),
+        "{}",
+        row_of("aaaaaaa2")
+    );
+    let forged_row = row_of("aaaaaaa3");
+    assert!(!forged_row.contains("ignored (tool"), "{forged_row}");
+    assert!(!forged_row.contains('\u{1b}'), "{forged_row}");
+    assert!(!table.contains("do-not-print"), "{table}");
+    let plain_row = row_of("aaaaaaa4");
+    assert!(!plain_row.contains("ignored (tool"), "{plain_row}");
+    assert!(
+        plain_row.contains("session ended; run `agent-vm access allow aaaaaaa4"),
+        "{plain_row}"
+    );
 }

@@ -43,6 +43,7 @@ fn entry(id: &str, key: &str, last_ms: i64) -> RefusalEntry {
         last_reason: None,
         last_revision: 1,
         count: 1,
+        ignored: None,
         first_ms: last_ms,
         last_ms,
     }
@@ -308,6 +309,114 @@ fn serialized_size_never_exceeds_2_mib() {
         dir.write(&other, NOW).unwrap();
     }
     let bytes = std::fs::read(dir.record()).unwrap();
+    assert!(bytes.len() as u64 <= MAX_LOG_BYTES, "{} bytes", bytes.len());
+
+    // #895 (ADR-0088 B4): the same bound for the two snapshots this change can
+    // now write — 512 maximal marked rows, and the near-cap mixed one — and for
+    // every row, count and mark they hold. Each owns a fresh store, so "alone"
+    // means alone.
+    let (_marked_root, marked_dir) = self::dir();
+    let marked = crate::refusal::tests::maximal_marked_snapshot();
+    marked_dir.write(&marked, NOW).unwrap();
+    let bytes = std::fs::read(marked_dir.record()).unwrap();
+    assert!(bytes.len() <= 560_462, "{} bytes", bytes.len());
+    let loaded = match marked_dir.load().unwrap() {
+        Loaded::Current(log) => log,
+        _ => panic!("the maximal marked log must read"),
+    };
+    let own = loaded
+        .sessions
+        .iter()
+        .find(|session| session.info.id == marked.info.id)
+        .expect("the writer's own session");
+    assert_eq!(own.entries.len(), crate::refusal::MAX_ENTRIES_PER_SESSION);
+    assert_eq!(own.entries, marked.entries, "every row and mark recovered");
+
+    // The near-cap mixed session: rows at the per-row encoded bound, one maximal
+    // marked row, the clipping-boundary labels, and the two proposals the guard
+    // refuses (a new row and a same-key update).
+    let (_mixed_root, mixed_dir) = self::dir();
+    let mixed = crate::refusal::tests::near_cap_mixed();
+    // Pinned as the documented literal, not read back from the constant.
+    assert_eq!(mixed.row_bound, 2_046);
+    assert_eq!(
+        mixed.snapshot.entries.len(),
+        mixed.intended_rows,
+        "every row the fixture meant to admit was admitted, at exactly the bound"
+    );
+    assert_eq!(mixed.admitted_row_bytes, mixed.row_bound);
+    assert_eq!(
+        mixed.unmarked_row_bytes,
+        mixed.row_bound - crate::ignores::MAX_ENCODED_MARK_BYTES + 1
+    );
+    assert_eq!(
+        mixed.marked_row_bytes,
+        mixed.row_bound + 1,
+        "the same row with a maximal mark would exceed the bound"
+    );
+    assert_eq!(
+        mixed.lost, 2,
+        "the over-limit new row and the over-limit update are both lost"
+    );
+    assert_eq!(
+        mixed.accepted_before, mixed.accepted_after,
+        "neither over-limit attempt changes an accepted row"
+    );
+    assert!(
+        mixed.update_was_entryless,
+        "a refused update publishes no row"
+    );
+    assert!(
+        mixed.update_left_row_unchanged,
+        "and leaves the row it aimed at byte for byte as it was"
+    );
+    assert!(mixed.widened_row_bytes > mixed.row_bound);
+    assert_eq!(
+        mixed.solo_lost, 1,
+        "and with room the guard still refuses it"
+    );
+    assert_eq!(mixed.solo_entries, 0);
+    mixed_dir.write(&mixed.snapshot, NOW).unwrap();
+    let bytes = std::fs::read(mixed_dir.record()).unwrap();
+    assert!(bytes.len() <= 1_048_398, "{} bytes", bytes.len());
+    let loaded = match mixed_dir.load().unwrap() {
+        Loaded::Current(log) => log,
+        _ => panic!("the near-cap mixed log must read"),
+    };
+    let own = loaded
+        .sessions
+        .iter()
+        .find(|session| session.info.id == mixed.snapshot.info.id)
+        .expect("the writer's own session");
+    assert_eq!(own.entries, mixed.snapshot.entries);
+    assert_eq!(own.lost, mixed.snapshot.lost);
+    assert!(
+        own.entries.iter().any(|entry| entry.ignored.is_some()),
+        "the maximal marked row is still marked"
+    );
+    // Every clipping-boundary label survives the persisted record exactly as the
+    // mark clipped it: a prefix ending on byte 64, and one that lost its last
+    // scalar.
+    let marks: Vec<&str> = own
+        .entries
+        .iter()
+        .filter_map(|entry| entry.ignored.as_ref().map(|mark| mark.tool.as_str()))
+        .collect();
+    for expected in &mixed.boundary_marks {
+        assert!(
+            marks.contains(&expected.as_str()),
+            "the boundary label {expected:?} survived the log: {marks:?}"
+        );
+    }
+
+    // The eviction loop again, with the mixed session in place: other sessions
+    // evict, the writer's own never does.
+    for index in 0..6u8 {
+        let mut other = filled(session(&format!("0000001{index}"), true), 512, NOW - 100);
+        other.ended_ms = Some(NOW - 50);
+        mixed_dir.write(&other, NOW).unwrap();
+    }
+    let bytes = std::fs::read(mixed_dir.record()).unwrap();
     assert!(bytes.len() as u64 <= MAX_LOG_BYTES, "{} bytes", bytes.len());
 }
 
@@ -705,4 +814,257 @@ fn prune_drops_history_and_keeps_the_writer() {
         ids.contains(&"00000006"),
         "a socket bound but not yet renamed is not gone: {ids:?}"
     );
+}
+
+/// T-mark-4 (ADR-0088 B4): a log holding marks this build does not recognise is
+/// still a `Current` log. Nothing is set aside, because a display record must not
+/// be damaged by a field it can ignore.
+#[test]
+fn a_log_with_malformed_ignore_marks_is_not_set_aside() {
+    let (_root, dir) = dir();
+    let mut target = session("00000100", true);
+    target.entries = vec![entry("0000000a", "dns-query", NOW)];
+    let text = String::from_utf8(serde_json::to_vec(&target).unwrap()).unwrap();
+    let marks = [
+        "5",
+        "\"x\"",
+        "{}",
+        "{\"tool\":\"\",\"count\":1}",
+        "{\"tool\":\"has space\",\"count\":1}",
+        "{\"tool\":\"has\\u001b[31m\",\"count\":1}",
+        "{\"tool\":\"agy\",\"count\":1,\"extra\":2}",
+        // Valid JSON nested past serde_json's recursion limit: a value the log
+        // must *skip*, not buffer (ADR-0088 B4).
+        &format!(
+            "{{\"nested\":{}1{}}}",
+            "{\"nested\":".repeat(200),
+            "}".repeat(200)
+        ),
+        // Valid JSON numbers outside the float range: the direct parser rejects
+        // them if anything *reads* them, so they are only ever skipped (B4).
+        "1e500",
+        "{\"tool\":1e500,\"count\":1}",
+        "{\"tool\":\"agy\",\"count\":1e500}",
+        // A repeated key is not the one shape this build writes.
+        "{\"tool\":\"agy\",\"tool\":\"other\",\"count\":1}",
+        "{\"tool\":\"agy\",\"count\":1,\"count\":2}",
+        // A positional array is not an object: a derived struct would read it as
+        // the fields in order, which is not the shape the log stores.
+        "[\"agy\",1]",
+        "[]",
+    ];
+    // One row per malformed mark, distinct IDs, and one row with the mark this
+    // build *does* write — all in the same fixture, so the reader has to keep the
+    // good one and give up only the bad ones.
+    let mut document = String::from("{\"v\":1,\"evicted_sessions\":0,\"sessions\":[");
+    for (index, mark) in marks.iter().enumerate() {
+        // One session per mark, each with its own ID, so every mark decodes alone.
+        let shaped = text
+            .replacen(
+                "\"count\":1",
+                &format!("\"ignored\":{mark},\"count\":{}", index + 10),
+                1,
+            )
+            .replacen(
+                "\"id\":\"0000000a\"",
+                &format!("\"id\":\"0000000{index}\""),
+                1,
+            )
+            .replacen(
+                "\"id\":\"00000100\"",
+                &format!("\"id\":\"000001{index:02x}\""),
+                1,
+            );
+        if index > 0 {
+            document.push(',');
+        }
+        document.push_str(&shaped);
+    }
+    // The valid mark, in the same file.
+    let mut control = session("00000200", true);
+    control.entries = vec![entry("0000000f", "dns-query", NOW)];
+    control.entries[0].count = 7;
+    control.entries[0].ignored = Some(crate::ignores::Ignored {
+        tool: "agy".into(),
+        count: 3,
+    });
+    document.push(',');
+    document.push_str(&String::from_utf8(serde_json::to_vec(&control).unwrap()).unwrap());
+    // An unrelated session whose counters and rows must survive the writer.
+    let mut other = session("00000201", true);
+    other.entries = vec![
+        entry("0000000c", "tcp-syn", NOW - 100),
+        entry("0000000d", "dns-query", NOW - 200),
+    ];
+    other.entries[0].count = 11;
+    other.suppressed = 4;
+    other.lost = 2;
+    document.push(',');
+    document.push_str(&String::from_utf8(serde_json::to_vec(&other).unwrap()).unwrap());
+    document.push_str("]}");
+    std::fs::write(dir.record(), document.as_bytes()).unwrap();
+
+    let log = match dir.load().unwrap() {
+        Loaded::Current(log) => log,
+        _ => panic!("a malformed mark must not damage the log"),
+    };
+    // One session per marked row (plus the valid one), so each mark is decoded on
+    // its own.
+    assert_eq!(log.sessions.len(), marks.len() + 2);
+    fn session_of<'a>(log: &'a Log, id: &str) -> &'a SessionSnapshot {
+        log.sessions
+            .iter()
+            .find(|session| session.info.id.as_str() == id)
+            .unwrap_or_else(|| panic!("session {id} missing"))
+    }
+    for (index, entry) in log
+        .sessions
+        .iter()
+        .filter(|session| session.info.id.as_str() != "00000201")
+        .flat_map(|session| session.entries.iter())
+        .filter(|entry| entry.id != "0000000f")
+        .enumerate()
+    {
+        assert_eq!(entry.ignored, None);
+        // Every other field of the row survives: the mark is the only thing the
+        // decode gave up (§2.4's additive contract), including its count.
+        assert_eq!(entry.id, format!("0000000{index}"));
+        assert_eq!(entry.count, index as u64 + 10);
+        assert_eq!(entry.last_site, "dns-query");
+        assert_eq!(entry.key.kind, Kind::NetworkDenial);
+    }
+    let control = &session_of(&log, "00000200").entries[0];
+    assert_eq!(
+        control.ignored,
+        Some(crate::ignores::Ignored {
+            tool: "agy".into(),
+            count: 3
+        }),
+        "a valid mark in the same file still decodes"
+    );
+    assert_eq!(control.count, 7);
+    // The unrelated session's rows and counters survive the read.
+    let untouched = session_of(&log, "00000201");
+    assert_eq!(untouched.entries.len(), 2);
+    assert_eq!(untouched.entries[0].count, 11);
+    assert_eq!(untouched.suppressed, 4);
+    assert_eq!(untouched.lost, 2);
+    assert!(!dir.path().join("refusals.json.damaged").exists());
+
+    // The writer, over **that same file**: no repair notice, and nothing the file
+    // already held is lost.
+    let mut own = session("00000202", true);
+    own.entries = vec![entry("0000000e", "tls-sni", NOW)];
+    let report = dir.write(&own, NOW).unwrap();
+    assert_eq!(
+        report.warning, None,
+        "a log with unsupported marks needs no repair"
+    );
+    let log = match dir.load().unwrap() {
+        Loaded::Current(log) => log,
+        _ => panic!("the log a writer just wrote must read"),
+    };
+    assert_eq!(log.sessions.len(), marks.len() + 3);
+    assert_eq!(session_of(&log, "00000201").entries, untouched.entries);
+    assert_eq!(session_of(&log, "00000201").suppressed, 4);
+    assert_eq!(session_of(&log, "00000201").lost, 2);
+    // Every unsupported shape is *still* unmarked after the rewrite, and its row
+    // still carries its own count: the mark was the only thing lost.
+    let rewritten: Vec<&RefusalEntry> = log
+        .sessions
+        .iter()
+        .filter(|session| session.info.id.as_str().starts_with("000001"))
+        .flat_map(|session| session.entries.iter())
+        .collect();
+    assert_eq!(rewritten.len(), marks.len());
+    for (index, entry) in rewritten.iter().enumerate() {
+        assert_eq!(entry.ignored, None, "mark {index} stayed absent");
+        assert_eq!(entry.count, index as u64 + 10, "row {index} kept its count");
+    }
+    let control = &session_of(&log, "00000200").entries[0];
+    assert_eq!(
+        control.ignored.as_ref().map(|mark| mark.tool.as_str()),
+        Some("agy")
+    );
+    assert_eq!(control.count, 7);
+    for entry in session_of(&log, "00000202").entries.iter() {
+        assert_eq!(entry.id, "0000000e");
+    }
+}
+
+/// T-mark-4's other half (ADR-0088 B4's accepted limitation): an *older* build
+/// rewrites the record without the field. Every row and count survives; only the
+/// marks are lost.
+#[test]
+fn an_older_writer_drops_ignore_marks_and_keeps_rows() {
+    /// The pre-change log shape, restated locally.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OldEntry {
+        id: String,
+        key: EntryKey,
+        layer: String,
+        last_site: String,
+        last_ip: Option<std::net::IpAddr>,
+        name: Option<crate::refusal::GuestName>,
+        last_location: Option<String>,
+        last_reason: Option<String>,
+        last_revision: u64,
+        count: u64,
+        first_ms: i64,
+        last_ms: i64,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OldSnapshot {
+        info: crate::refusal::SessionInfo,
+        rev: u64,
+        ended_ms: Option<i64>,
+        heartbeat_ms: Option<i64>,
+        suppressed: u64,
+        lost: u64,
+        gap: bool,
+        entries: Vec<OldEntry>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OldLogFile {
+        v: u32,
+        evicted_sessions: u64,
+        sessions: Vec<OldSnapshot>,
+    }
+
+    let (_root, dir) = dir();
+    let mut snapshot = session("00000001", true);
+    snapshot.entries = vec![
+        entry("0000000a", "dns-query", NOW),
+        entry("0000000b", "tls-sni", NOW),
+    ];
+    for (index, entry) in snapshot.entries.iter_mut().enumerate() {
+        entry.count = index as u64 + 3;
+        entry.ignored = Some(crate::ignores::Ignored {
+            tool: "agy".into(),
+            count: entry.count,
+        });
+    }
+    dir.write(&snapshot, NOW).unwrap();
+
+    // The older build's read-modify-write: decode with the old shape, re-encode.
+    let bytes = std::fs::read(dir.record()).unwrap();
+    let old: OldLogFile = serde_json::from_slice(&bytes).unwrap();
+    std::fs::write(dir.record(), serde_json::to_vec(&old).unwrap()).unwrap();
+
+    let log = match dir.load().unwrap() {
+        Loaded::Current(log) => log,
+        _ => panic!("an older writer's record must still read"),
+    };
+    assert_eq!(log.sessions.len(), 1);
+    let reloaded = &log.sessions[0];
+    assert_eq!(reloaded.entries.len(), snapshot.entries.len());
+    for (before, after) in snapshot.entries.iter().zip(&reloaded.entries) {
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.count, before.count);
+        assert_eq!(after.key, before.key);
+        assert_eq!(
+            after.ignored, None,
+            "the marks are what the limitation costs"
+        );
+    }
 }

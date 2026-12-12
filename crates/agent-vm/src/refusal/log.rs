@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{SessionId, SessionSnapshot};
+use super::{SessionId, SessionSnapshot, SnapshotFields};
 use crate::host_paths::{self, FlockWait};
 
 /// The log's own schema version. A file with a greater one is a newer build's
@@ -208,10 +208,10 @@ impl SessionsDir {
         if v < LOG_VERSION {
             return Ok(Loaded::Damaged(Damage::OlderVersion(v)));
         }
-        match serde_json::from_slice::<LogFile>(&bytes) {
+        match serde_json::from_slice::<LogFileRead>(&bytes) {
             Ok(file) => Ok(Loaded::Current(Log {
                 evicted_sessions: file.evicted_sessions,
-                sessions: file.sessions,
+                sessions: file.sessions.into_iter().map(Into::into).collect(),
                 writable: true,
                 damaged: None,
             })),
@@ -599,13 +599,28 @@ fn eviction_order(a: &SessionSnapshot, b: &SessionSnapshot) -> std::cmp::Orderin
 }
 
 /// The on-disk shape. `v` decides whether this build may write the file.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct LogFile {
     v: u32,
     #[serde(default)]
     evicted_sessions: u64,
     #[serde(default)]
     sessions: Vec<SessionSnapshot>,
+}
+
+/// The same shape as **read**. Its sessions decode with the raw mark decoder: this
+/// is a directly driven parser, and a raw capture is a textual skip, so a mark this
+/// build cannot read — a number outside the float range, or any depth of nesting —
+/// costs the mark and never the file (ADR-0088 B4). The socket wire cannot do that:
+/// its tagged envelope buffers the payload first, so it walks the value instead.
+#[derive(Deserialize)]
+struct LogFileRead {
+    #[allow(dead_code)]
+    v: u32,
+    #[serde(default)]
+    evicted_sessions: u64,
+    #[serde(default)]
+    sessions: Vec<SnapshotFields<crate::ignores::RawMark>>,
 }
 
 /// Just the version, so a newer file is recognised from `v` alone.
@@ -681,13 +696,13 @@ fn decode_newer(bytes: &[u8]) -> Log {
     #[derive(Deserialize, Default)]
     struct Sessions {
         #[serde(default)]
-        sessions: Vec<SessionSnapshot>,
+        sessions: Vec<crate::refusal::SnapshotFields<crate::ignores::RawMark>>,
     }
     let counters = serde_json::from_slice::<Counters>(bytes).unwrap_or_default();
     let sessions = serde_json::from_slice::<Sessions>(bytes).unwrap_or_default();
     Log {
         evicted_sessions: counters.evicted_sessions,
-        sessions: sessions.sessions,
+        sessions: sessions.sessions.into_iter().map(Into::into).collect(),
         writable: false,
         damaged: None,
     }

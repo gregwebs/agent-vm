@@ -99,6 +99,10 @@ impl LaunchTarget {
                     // The entry's folded env: the tool's own, plus whatever the
                     // effective `default_tools` closure brings (#749).
                     guest_env: entry.guest_env().clone(),
+                    // ADR-0088: declared ignores reach the launch's announcement
+                    // seams and nothing else. Deliberately beside, and not inside,
+                    // `authorized_tool_egress`: an ignore is not authority.
+                    ignored: entry.ignore_egress().clone(),
                     // #735: authorization is what makes a tool's own
                     // `network_requests` authoritative egress. The folded
                     // requests carry that authority, for the same reason as
@@ -149,6 +153,9 @@ pub(crate) struct CatalogGrant {
     mounts: ResolvedMountList,
     guest_env: BTreeMap<String, String>,
     tool_egress: Option<ToolEgress>,
+    /// This launch's ignored destinations (ADR-0088). Empty for a direct launch
+    /// that carries none and for every grant with no declarations.
+    ignored: crate::ignores::DeclaredIgnores,
 }
 
 impl CatalogGrant {
@@ -161,6 +168,7 @@ impl CatalogGrant {
             mounts: ResolvedMountList::empty(),
             guest_env: BTreeMap::new(),
             tool_egress: None,
+            ignored: crate::ignores::DeclaredIgnores::default(),
         }
     }
 
@@ -205,6 +213,10 @@ impl CatalogGrant {
             persist: defaults.persist().to_vec(),
             mounts: defaults.mounts().clone(),
             guest_env: defaults.guest_env().clone(),
+            // The same carried fold the shell affordance gets: a direct command
+            // inherits the authored `default_tools` ignores, because an ignore is
+            // not authority (ADR-0088 decision 3).
+            ignored: defaults.ignore_egress().clone(),
             tool_egress,
         })
     }
@@ -232,6 +244,11 @@ impl CatalogGrant {
     }
     pub(crate) fn guest_env(&self) -> &BTreeMap<String, String> {
         &self.guest_env
+    }
+    /// The destinations this launch records but does not announce. Read by the
+    /// refusal feed's launch setup, never by the egress plan.
+    pub(crate) fn ignored(&self) -> &crate::ignores::DeclaredIgnores {
+        &self.ignored
     }
     /// The authorized-tool view the egress plan takes: `None` for a direct launch
     /// that authored no default request, and for a tool no file declared.
@@ -281,7 +298,60 @@ impl GuestInvocation {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
+
+    /// T-grant-1 (ADR-0088): both routes into a launch carry the folded ignores,
+    /// and neither mixes them into the authorized egress.
+    #[test]
+    fn catalog_grant_carries_the_folded_ignores_on_both_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(
+            &user,
+            "default_tools = [\"child\"]\n\
+             [[tools]]\nname = \"child\"\ncommand = \"child\"\n\
+             ignore_egress = [\"x.example\", \"y.example\"]\n\
+             [[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"child\"]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+            Some(user),
+            dir.path().join("absent-project.toml"),
+        ))
+        .unwrap()
+        .into_launch_catalog()
+        .unwrap();
+        let mut expected = crate::ignores::DeclaredIgnores::default();
+        for name in ["x.example", "y.example"] {
+            expected.insert_first(&crate::ignores::IgnoredName::parse(name).unwrap(), "child");
+        }
+
+        // The tool route: a launch of `t` provisions `child` and inherits its
+        // ignores.
+        let target = LaunchTarget::Tool {
+            entry: Box::new(catalog.take_entry("t").expect("`t` is a verb")),
+            tool_args: Vec::new(),
+        };
+        let (grant, _) = target.into_parts(false);
+        assert_eq!(grant.ignored(), &expected);
+        // Unchanged: an ignore is not authority, so the egress view is what the
+        // declaration alone makes it.
+        let egress = grant
+            .authorized_tool_egress()
+            .expect("a declared tool is an authority");
+        assert_eq!(egress.tool_name, "t");
+        assert!(egress.requests.is_empty(), "`t` requests nothing");
+
+        // The defaults route: a direct command's authored `default_tools`.
+        let grant = CatalogGrant::from_defaults(catalog.direct_defaults()).unwrap();
+        assert_eq!(grant.ignored(), &expected);
+
+        // And a grant no file authored carries none.
+        assert!(CatalogGrant::none().ignored().is_empty());
+    }
 
     #[test]
     fn direct_command_validates_without_replacing_bytes() {

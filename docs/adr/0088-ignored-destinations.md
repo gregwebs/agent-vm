@@ -2,11 +2,20 @@
 
 ## Status
 
-Proposed. Annotates [ADR-0064](0064-read-only-refusal-feed.md) (the hint),
+Accepted for [#895](https://github.com/gregwebs/agent-vm/issues/895) (decisions 1–3
+and 6). Release: **0.8.23**. Annotates
+[ADR-0064](0064-read-only-refusal-feed.md) (the hint),
 [ADR-0069](0069-in-terminal-access-prompt.md) (the access prompt) and
 [ADR-0082](0082-macos-notification-helper.md) (the notification): each surface
 skips an ignored refusal. Sits beside [ADR-0065](0065-project-allowance-record.md)
 and [ADR-0066](0066-live-egress-allowances-and-writer.md) without changing them.
+
+Decisions 4 and 5 are deferred to
+[#904](https://github.com/gregwebs/agent-vm/issues/904): mutation from a refusal
+row, and the project ignore store. Live mutation races announcements already
+queued — the question, the banner and the coalescer's replay all hold counts from
+before the change — and nearly all the correctness risk sits there. This ADR stays
+the design source for both halves.
 
 ## Context
 
@@ -30,10 +39,12 @@ recorded but never announced. It grants nothing.
    it, and `agent-vm access` lists it marked `ignored (<source>)`, still offering
    the allow command.
 2. **Exact names, network denials only.** The hostname-allowance grammar
-   ([ADR-0037](0037-hostname-egress-allowances.md)), matched whether the refusal
-   was seen as a DNS query or a TLS name. Addresses, policy locks, credential
-   refusals and GitHub repository refusals cannot be ignored: those mean the
-   agent tried to use something you have not approved.
+   ([ADR-0037](0037-hostname-egress-allowances.md)), matched per attempt by the
+   same predicate `access allow` uses: an eligible DNS query or TLS name of that
+   hostname is ignored, and an attempt no allowance can name — plain HTTP `Host`
+   evidence included — is still announced. Addresses, policy locks, credential
+   refusals and GitHub repository refusals cannot be ignored: those mean the agent
+   tried to use something you have not approved.
 3. **Declared on the tool.** `[[tools]] ignore_egress = [...]`, legal wherever
    `[[tools]]` is, under the existing whole-definition merge. It applies to a
    launch through the same closure that unions available tools' `network_requests`,
@@ -43,15 +54,32 @@ recorded but never announced. It grants nothing.
    this project. `access ignores` lists ignores with their source;
    `access unignore <DESTINATION> [--project|--session-only]` removes one. A
    declared ignore is owned by its config file and is removed there.
+
+   > **Deferred to [#904](https://github.com/gregwebs/agent-vm/issues/904).** This
+   > release declares ignores only: a session's ignore set is fixed when it
+   > launches, and no command changes it. Mutating it would race announcements
+   > already queued, which is where the correctness risk is.
 5. **A separate, fail-loud store.** Project ignores live in
    `~/.config/agent-vm/ignores.json`, keyed like `allowances.json` by the project
    path's SHA-256. A damaged file is not applied, is named once, and is never
    rewritten, so announcements come back and nothing is lost.
+
+   > **Deferred to [#904](https://github.com/gregwebs/agent-vm/issues/904).** There
+   > is no ignore store yet, and a damaged one cannot be un-applied because nothing
+   > is applied: every ignore in this release is declared in a `[[tools]]` block.
 6. **Allow wins.** An ignore never refuses. When a launch's authority grants a
-   name something also ignores, the name is allowed and the ignore is moot —
-   normal under composition, so silent at launch, and marked `moot: allowed by
-   <source>` in `doctor` and `access ignores`. One declaration that both requests
-   and ignores a name contradicts itself and is refused at load.
+   name something also ignores, the granted traffic is allowed and the ignore is
+   moot there — normal under composition, so silent at launch. Both decisions are
+   per attempt: a grant is port-scoped and a plain HTTP attempt is never ignorable,
+   so another port of that name can still be refused and quiet (an eligible TLS
+   refusal matching the ignore) or refused and announced (a plain HTTP `Host`
+   attempt, which no allowance can name). `doctor` marks a name its tool's
+   own launch requests `moot: requested on port N`; the rest — a grant from a
+   persisted `[network]` entry, a recorded project allowance, a flag or a live
+   grant — is for `access ignores`
+   ([#904](https://github.com/gregwebs/agent-vm/issues/904)) to report, because
+   `doctor` has no set-scope input and cannot resolve them. One declaration that
+   both requests and ignores a name contradicts itself and is refused at load.
 
 ## Considered options
 

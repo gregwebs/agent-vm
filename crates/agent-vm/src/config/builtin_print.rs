@@ -293,6 +293,7 @@ fn render_tool(out: &mut String, tool: &RawTool) {
         interactive_shell,
         env,
         network_requests,
+        ignore_egress,
         herdr_agent,
         // Refused for the built-in tier, by presence, in `builtin_raw_config`.
         mounts: _,
@@ -322,6 +323,9 @@ fn render_tool(out: &mut String, tool: &RawTool) {
     }
     if !network_requests.is_empty() {
         line(out, "network_requests", &array(network_requests));
+    }
+    if !ignore_egress.is_empty() {
+        line(out, "ignore_egress", &array(ignore_egress));
     }
     if let Some(hint) = herdr_agent {
         line(out, "herdr_agent", &basic_string(hint));
@@ -393,6 +397,28 @@ mod tests {
     };
     use crate::credential_provider::CredentialProvider;
     use proptest::prelude::*;
+
+    /// `ignore_egress` prints like `network_requests`: a template that declares
+    /// one must print it, or a pasted copy silently loses the ignore. A template
+    /// without one prints no line, which is what keeps the goldens unchanged.
+    #[test]
+    fn render_tool_prints_ignore_egress() {
+        let printed = printed_from(
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nignore_egress = [\"quiet.example\", \"b.example\"]\n",
+            &["t".to_owned()],
+        )
+        .unwrap();
+        assert!(
+            printed.contains("\nignore_egress = [\"quiet.example\", \"b.example\"]\n"),
+            "{printed}"
+        );
+        let plain = printed_from(
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\n",
+            &["t".to_owned()],
+        )
+        .unwrap();
+        assert!(!plain.contains("ignore_egress"), "{plain}");
+    }
 
     /// The printed block pasted into a **user** config — the tier a paste lands in,
     /// with no project file and no `$HOME`/cwd dependence. #749 needs no separate

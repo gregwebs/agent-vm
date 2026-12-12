@@ -20,6 +20,11 @@ of the grant path, `grant_unless_answered`, and the answers wakeup).
 > rule is what decides whether a banner is owed at all. Nothing in this ADR's own
 > behaviour changes.
 
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
+> destination**'s refusal never becomes a question, and a question's count is the
+> announced attempts only. An all-ignored entry is never even baselined, so nothing
+> about it reaches the notifier through this prompt's signals.
+
 ## Context
 
 #494 settled the shape of the answer ("hold, don't pause the VM"), #317 the keys

@@ -350,6 +350,7 @@ list still requires the verified read.
 | `env` | no | guest environment variables for this tool only. Keys may not be empty, contain `=`/whitespace/control characters, start with `MSB_`, or be `HOME`/`USER`/`LOGNAME`; values are literal |
 | `interactive_shell` | no | default `false`. When true, the user's arguments are joined into one `bash -c` command line (the shipped `shell` sets it) |
 | `network_requests` | no | hostnames (or `HOST:PORT`) granted on a launch of this tool and inherited through `tools`. A declaration only; at most 64 |
+| `ignore_egress` | no | exact hostnames whose **eligible** refusals (a DNS query or a TLS name; not plain HTTP) are recorded but not announced; never grants; inherited through `tools`; at most 64; a name may not also be in this tool's `network_requests` |
 | `herdr_agent` | no | pane-agent hint for herdr, `[a-z0-9-]+`. Host-only public metadata, never inherited |
 | `mounts` | no | **user tier only**: this tool's own mount selections, selected on a launch of the tool and of any tool that references it through `tools` |
 
@@ -454,6 +455,7 @@ persist = [".cache/mytool"]          # optional; guest-HOME-relative, kept under
 env = { VAR = "value" }              # optional; guest env pairs for this tool
 interactive_shell = false            # optional; join tool arguments into `-c`
 network_requests = ["api.example.com"] # optional; granted on launch with this tool's closure
+ignore_egress = ["telemetry.example.com"] # optional; refused and recorded, never announced
 herdr_agent = "mytool"               # optional; herdr pane label for a launch of this tool
 ```
 
@@ -501,7 +503,8 @@ credentials = ["anthropic"]
   the count, never the values.
 - Unknown keys, wrong types, malformed TOML, unknown credential names,
   duplicate tool names in one file, invalid `tools`/`env`/`persist`/
-  `network_requests` entries are all hard errors. There is no silent fallback
+  `network_requests`/`ignore_egress` entries, and one declaration that both
+  requests and ignores a name are all hard errors. There is no silent fallback
   to the defaults.
 
 ### Tool authorization (the declaration is the verb)
@@ -509,7 +512,7 @@ credentials = ["anthropic"]
 A `[[tools]]` block **is** the authorization. Declaring it makes
 `agent-vm <name>` a launch verb and activates every one of its fields:
 `command`, `args`, `interactive_shell`, `env`, `persist`, `credentials`,
-`tools`, `mounts` and `network_requests`.
+`tools`, `mounts`, `network_requests` and `ignore_egress`.
 
 - **The bare name is resolved.** A project declaration wins it; otherwise the
   one user or sourced declaration does. Two files declaring one name leave the

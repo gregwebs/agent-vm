@@ -24,6 +24,11 @@ notification helper and connection listing are **not** decided here.
 > with its own text: `Hint` carries the line and `HintRelay::bytes()` frames that
 > line rather than one fixed frame. The refusal hint's text and rule are unchanged.
 
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** The hint still
+> fires once per session, but an **ignored destination**'s refusal does not fire it
+> and does not use it up: the line goes to the first refusal that is not ignored.
+> The row is still recorded and still listed.
+
 
 The runtime records every refused egress decision in
 `<MSB_HOME>/sandboxes/<name>/logs/network.log`: one JSON line per refusal, with

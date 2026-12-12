@@ -476,7 +476,8 @@ and the bare launch is refused naming both. A reversed pair such as `b` and `a`
 is legal, and `--help` and `doctor` show that order. The merge is a union of
 whole definitions, **not** a field-by-field overlay: a repo cannot fill in an
 omitted `persist`, `credentials`, or `tools` on another file's definition, and a
-differing `network_requests` list is a conflict rather than a merge.
+differing `network_requests` or `ignore_egress` list is a conflict rather than a
+merge.
 
 The top-level `image` is **not** merged: the project config's own `image` wins,
 and otherwise the first `allow = true` source in `[[sources]]` order supplies the

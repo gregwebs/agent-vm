@@ -660,6 +660,10 @@ impl LaunchPlan {
         let boot = inputs.image.boot().clone();
         let config_mount_policy = inputs.args.config_mount_policy();
         let git_mount_mode = inputs.args.git_mount_mode();
+        // ADR-0088: the declared ignores travel beside the authorized requests and
+        // reach only the refusal feed. Taking them from the same grant is what makes
+        // "the tool that declared it" the label a row prints.
+        let ignores = grant.ignored().clone();
         let mut network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
@@ -792,6 +796,7 @@ impl LaunchPlan {
                 project: inputs.project,
                 store: crate::allowances::host_store_handle(),
                 plan: network_plan.live_policy_plan(None),
+                ignores,
             },
         )
         .await;
@@ -1258,6 +1263,8 @@ mod tests {
     use crate::direct_terminal::DirectIo;
     use crate::launch_target::{CatalogGrant, DirectCommand};
     use crate::secret_store::{Resolved, ServiceName};
+
+    mod ignore_acceptance;
     use crate::set_scope::SetScopes;
 
     struct TestEnv {
@@ -1302,6 +1309,23 @@ mod tests {
                 _root: root,
                 home,
                 project,
+            }
+        }
+
+        /// Drop every proxy variable a developer's shell might carry, so what a
+        /// test measures about hostname grants is the fixture's own.
+        fn clear_proxies(&mut self) {
+            for variable in [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                self._guard.remove_var(variable);
             }
         }
 
@@ -1426,6 +1450,137 @@ mod tests {
         let (result, sink) =
             prepare_with_sink(env, target, stub, args, preflight, stdin_is_terminal).await;
         Ok((result?, sink))
+    }
+
+    /// A catalog from one throwaway user config, resolved without touching the
+    /// developer's `$HOME` or cwd (the pattern `setup.rs`'s tests use).
+    fn catalog_from_user(body: &str) -> crate::config::LaunchCatalog {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, body).unwrap();
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::config::load(&crate::config::ConfigPaths::for_test(
+            Some(user),
+            dir.path().join("absent-project.toml"),
+        ))
+        .expect("the fixture config parses")
+        .into_launch_catalog()
+        .expect("the fixture catalog resolves")
+    }
+
+    fn target_of(catalog: &mut crate::config::LaunchCatalog, name: &str) -> LaunchTarget {
+        LaunchTarget::Tool {
+            entry: Box::new(catalog.take_entry(name).expect("a declared verb")),
+            tool_args: Vec::new(),
+        }
+    }
+
+    /// T-grant-2 (ADR-0088 A5): an ignore declaration changes nothing a launch
+    /// assembles for egress. The whole `network::Plan` (which `apply_to` turns
+    /// into the sandbox's policy and TLS ports) and the live policy plan it
+    /// produces are equal with and without it, and the two grants a launch really
+    /// makes — the tool's own `network_requests` and `--allow-egress` — are still
+    /// in it.
+    #[tokio::test]
+    async fn ignore_egress_leaves_the_assembled_network_policy_identical() {
+        let mut env = TestEnv::new();
+        env.clear_proxies();
+        let body = |ignores: &str| {
+            format!(
+                "[[tools]]\nname = \"g\"\ncommand = \"g\"\n\
+                 network_requests = [\"api.example.com\"]\n{ignores}"
+            )
+        };
+        let ignore_line = "ignore_egress = [\"cdn.example.net\", \"other.example\"]\n";
+
+        let mut without = catalog_from_user(&body(""));
+        let (plan, sink) = prepare_with(
+            &env,
+            target_of(&mut without, "g"),
+            stub_image(),
+            env.args(&["--allow-egress", "cdn.example.net"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .expect("the launch prepares without ignores");
+        let without_notices = String::from_utf8_lossy(&sink).into_owned();
+        let parts = plan.into_boot_parts();
+        let without_plan = format!("{:?}", parts.network_plan);
+        let without_policy = format!("{:?}", parts.network_plan.live_policy_plan(None).policy());
+        drop(parts);
+
+        let mut with = catalog_from_user(&body(ignore_line));
+        let (plan, sink) = prepare_with(
+            &env,
+            target_of(&mut with, "g"),
+            stub_image(),
+            env.args(&["--allow-egress", "cdn.example.net"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .expect("the launch prepares with ignores");
+        assert_eq!(
+            without_notices,
+            String::from_utf8_lossy(&sink),
+            "an ignore adds no notice of its own"
+        );
+        let parts = plan.into_boot_parts();
+        let with_plan = format!("{:?}", parts.network_plan);
+        let with_policy = format!("{:?}", parts.network_plan.live_policy_plan(None).policy());
+
+        assert_eq!(without_plan, with_plan, "the whole plan is unchanged");
+        assert_eq!(without_policy, with_policy, "so is the policy plan");
+        for expected in ["api.example.com", "cdn.example.net"] {
+            assert!(
+                with_plan.contains(expected),
+                "the plan still contains {expected}: {with_plan}"
+            );
+            assert!(
+                with_policy.contains(expected),
+                "the policy still contains {expected}: {with_policy}"
+            );
+        }
+
+        // The positive control for everything above: this launch really did carry
+        // the declaration to its refusal feed. Without it the equality could hold
+        // on two launches that both lost the ignore set.
+        let live = parts.resources.live;
+        let refusals = live.refusals().expect("a live refusal feed");
+        let mut dirty = false;
+        for name in ["other.example", "not-ignored.example"] {
+            assert!(
+                refusals
+                    .ingest(
+                        &crate::refusal::tests::dns_query_now(name),
+                        &mut dirty,
+                        crate::refusal::feed::now_ms(),
+                    )
+                    .is_some()
+            );
+        }
+        let snapshot = refusals.snapshot();
+        let row = |name: &str| {
+            snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.destination_cell().contains(name))
+                .unwrap_or_else(|| panic!("no row for {name}: {snapshot:?}"))
+        };
+        assert_eq!(
+            row("other.example")
+                .ignored
+                .as_ref()
+                .map(|mark| mark.tool.as_str()),
+            Some("g"),
+            "the launch's feed ignores a name its declaration named"
+        );
+        assert!(
+            row("not-ignored.example").ignored.is_none(),
+            "and announces one it did not"
+        );
+        live.finish().await;
     }
 
     #[tokio::test]
@@ -2084,6 +2239,7 @@ mod tests {
                 project: &env.project,
                 store: crate::allowances::host_store_handle(),
                 plan: network_plan.live_policy_plan(None),
+                ignores: crate::ignores::DeclaredIgnores::default(),
             },
         )
         .await;

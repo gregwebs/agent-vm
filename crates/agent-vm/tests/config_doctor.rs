@@ -536,6 +536,101 @@ fn unknown_provider_is_a_hard_error_still_prints_the_other_sections() {
     );
 }
 
+/// ADR-0088 (`#895`): one declaration that both requests and ignores a name
+/// contradicts itself. The binary's `doctor` reports the load error — its exit
+/// status is not the oracle, the sentence and the file it names are — instead of
+/// dropping the declaration and reporting the rest.
+#[test]
+fn doctor_refuses_a_declaration_that_requests_and_ignores_one_name() {
+    let h = Harness::new();
+    h.write_user(
+        "[[tools]]\nname = \"both\"\ncommand = \"both\"\n\
+         network_requests = [\"x.example:8443\"]\n\
+         ignore_egress = [\"z.example\", \"X.Example\", \"x.example\"]\n",
+    );
+
+    let out = h.run_doctor();
+    assert_failure(&out);
+    let text = format!("{}{}", stdout_of(&out), stderr_of(&out));
+    assert!(
+        text.contains(
+            "ignore_egress[1]: x.example is also in network_requests; a tool cannot both \
+             request and ignore a name"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&h.user_config().display().to_string()),
+        "the refusing file is named: {text}"
+    );
+}
+
+/// **#895 A3, the composed half (V2b/V2c), through the real binary.** One tool's
+/// folded `network_requests` makes another tool's carried ignore moot, and the
+/// row names the port the grant cannot cover; removing the declaration from the
+/// same fixture then leaves the two rows equal apart from the ignore segment, so
+/// the field reaches no other column.
+///
+/// The shared renderer has its own unit oracle
+/// (`doctor_row_reports_ignore_egress_and_moot_only_from_the_tools_own_requests`);
+/// what only the binary witnesses is the whole load → fold → row chain a
+/// developer runs.
+#[test]
+fn doctor_reports_a_carried_ignore_as_moot_and_changes_no_other_column() {
+    let h = Harness::new();
+    let composed = |ignores: &str| {
+        format!(
+            "[[tools]]\nname = \"parent\"\ncommand = \"sh\"\ntools = [\"child\"]\n\
+             network_requests = [\"x.example\"]\n\n\
+             [[tools]]\nname = \"child\"\ncommand = \"sh\"\n{ignores}"
+        )
+    };
+
+    h.write_user(&composed(
+        "ignore_egress = [\"x.example\", \"y.example\"]\n",
+    ));
+    // The built-in `shell` fallback keeps its own row; these two are the fixture.
+    let fixture_rows = |stdout: &str| -> Vec<String> {
+        tool_rows(stdout)
+            .into_iter()
+            .filter(|row| row.starts_with("parent -> ") || row.starts_with("child -> "))
+            .collect()
+    };
+    let out = h.run_doctor();
+    assert_success(&out);
+    let rows = fixture_rows(&stdout_of(&out));
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0].contains(
+            "; network_requests=x.example; ignore_egress=x.example (moot: requested on port \
+             443),y.example (own 0)"
+        ),
+        "the parent's own grant moots the carried ignore: {}",
+        rows[0]
+    );
+    assert!(
+        rows[1].ends_with("; ignore_egress=x.example,y.example"),
+        "the member's row carries both names: {}",
+        rows[1]
+    );
+
+    // The same fixture without the declaration: each row is the row above minus
+    // its ignore segment, so the field reaches no other column.
+    h.write_user(&composed(""));
+    let plain = h.run_doctor();
+    assert_success(&plain);
+    let plain_rows = fixture_rows(&stdout_of(&plain));
+    assert_eq!(plain_rows.len(), 2, "{plain_rows:?}");
+    let stripped: Vec<&str> = rows
+        .iter()
+        .map(|row| row.split("; ignore_egress=").next().unwrap_or(row))
+        .collect();
+    assert_eq!(
+        stripped, plain_rows,
+        "the declaration changes no other column"
+    );
+}
+
 /// **V14 (#83).** The `persist` rules rejected by `config.rs` are exercised
 /// end to end through the binary: absolute paths, two tools claiming the same
 /// path, an overlapping (ancestor/descendant) pair, and a reserved compiled-in

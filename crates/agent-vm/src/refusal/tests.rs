@@ -26,7 +26,7 @@ fn at(offset_secs: i64) -> At {
     At::from_timestamp_millis(BASE_MS + offset_secs * 1000).unwrap()
 }
 
-fn session() -> SessionRefusals {
+pub(crate) fn session() -> SessionRefusals {
     SessionRefusals::new(SessionInfo {
         id: SessionId::parse(SID).unwrap(),
         pid: 4242,
@@ -36,7 +36,7 @@ fn session() -> SessionRefusals {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn refusal(
+pub(crate) fn refusal(
     offset_secs: i64,
     site: RefusalSite,
     layer: RefusalLayer,
@@ -1205,4 +1205,620 @@ proptest::proptest! {
         let total: u64 = forward.snapshot().entries.iter().map(|e| e.count).sum();
         proptest::prop_assert_eq!(total, records.len() as u64);
     }
+}
+
+// ---------------------------------------------------------------------------
+// #895 (ADR-0088): the row's mark, the encoded guard and the shared fixtures
+// `session_control::tests` and `refusal::log::tests` measure their bounds on.
+// ---------------------------------------------------------------------------
+
+/// A session that declared `pairs`, which is the only thing that turns on B4's
+/// encoded-size guard.
+pub(crate) fn session_with_ignores(pairs: &[(&str, &str)]) -> SessionRefusals {
+    session().with_ignores(crate::ignores::DeclaredIgnores::for_tests(pairs))
+}
+
+/// One DNS-query refusal of `name`: the record shape a grantable name arrives as.
+pub(crate) fn dns_query(offset_secs: i64, name: &str) -> NetworkLogRecord {
+    refusal(
+        offset_secs,
+        RefusalSite::DnsQuery,
+        RefusalLayer::Tenant,
+        Protocol::Udp,
+        "100.96.0.1",
+        Some(53),
+        Some(name),
+        NameSource::DnsQuery,
+        2,
+    )
+}
+
+/// One DNS-query refusal of `name` stamped now, for a fixture driving a live
+/// session (whose start time is the wall clock, not this module's base).
+pub(crate) fn dns_query_now(name: &str) -> NetworkLogRecord {
+    let mut record = dns_query(1, name);
+    record.t = chrono::DateTime::from_timestamp_millis(super::feed::now_ms())
+        .expect("a current timestamp");
+    record
+}
+
+/// One SNI refusal of `name` on `port`.
+pub(crate) fn sni(offset_secs: i64, name: &str, port: u16) -> NetworkLogRecord {
+    refusal(
+        offset_secs,
+        RefusalSite::TlsSni,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "198.51.100.7",
+        Some(port),
+        Some(name),
+        NameSource::Sni,
+        2,
+    )
+}
+
+/// The most expensive label a mark can hold: 64 quotes, each of which JSON
+/// escapes to two bytes.
+fn maximal_label() -> String {
+    "\"".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES)
+}
+
+/// One entry at §2.4's maximal mixed shape: an HTTP `Host` key with 254 bytes of
+/// guest name, 253 bytes of evidence, an address, and the longest numbers.
+pub(crate) fn maximal_entry(
+    index: usize,
+    ignored: Option<crate::ignores::Ignored>,
+) -> RefusalEntry {
+    RefusalEntry {
+        id: format!("{index:08x}"),
+        key: EntryKey {
+            kind: Kind::NetworkDenial,
+            destination: Destination::Host {
+                protocol: "tcp".into(),
+                name: format!("{}.", "x".repeat(MAX_NAME_BYTES)),
+                port: Some(u16::MAX),
+            },
+            credential: None,
+        },
+        layer: "tenant".into(),
+        last_site: "http-authority".into(),
+        last_ip: Some(
+            "2001:db8:ffff:ffff:ffff:ffff:255.255.255.255"
+                .parse()
+                .unwrap(),
+        ),
+        name: Some(GuestName {
+            name: "y".repeat(MAX_NAME_BYTES),
+            source: "http-host".into(),
+            truncated: false,
+        }),
+        last_location: None,
+        last_reason: None,
+        last_revision: u64::MAX,
+        count: u64::MAX,
+        ignored,
+        first_ms: i64::MIN,
+        last_ms: i64::MAX,
+    }
+}
+
+/// 512 rows, each at the maximal marked shape: the worst case the `Session` and
+/// `Snapshot` replies and the project log have to carry.
+pub(crate) fn maximal_marked_snapshot() -> SessionSnapshot {
+    let mut snapshot = session().snapshot();
+    snapshot.entries = (0..MAX_ENTRIES_PER_SESSION)
+        .map(|index| {
+            maximal_entry(
+                index,
+                Some(crate::ignores::Ignored {
+                    tool: maximal_label(),
+                    count: u64::MAX,
+                }),
+            )
+        })
+        .collect();
+    snapshot
+}
+
+/// The encoded size of one *unmarked* `Host` row whose record name is `len` bytes.
+///
+/// Only the evidence name is clipped, so this row grows one byte per byte of the
+/// guest's own name: it is exactly the mixed input B4's guard exists for.
+fn encoded_unmarked_host_row(port: u16, len: usize) -> usize {
+    let mut session = self::session();
+    session.ingest(&sni(1, &"n".repeat(len), port));
+    serde_json::to_vec(&session.snapshot().entries[0])
+        .unwrap()
+        .len()
+}
+
+/// A record name whose unmarked row, on `port`, encodes to `target` bytes.
+fn name_for_encoded_size(port: u16, target: usize) -> String {
+    let slope = encoded_unmarked_host_row(port, 301) - encoded_unmarked_host_row(port, 300);
+    let base = encoded_unmarked_host_row(port, 300) - 300 * slope;
+    let len = (target - base) / slope;
+    assert_eq!(
+        encoded_unmarked_host_row(port, len),
+        target,
+        "the fixture name must encode to exactly {target} bytes"
+    );
+    "n".repeat(len)
+}
+
+/// The raw labels T-mark-1 clips, reused here so the two encoders see a label
+/// that ends exactly on byte 64, and one that must lose the last scalar to stay on
+/// a boundary, for every UTF-8 width.
+pub(crate) fn boundary_labels() -> Vec<String> {
+    let limit = crate::ignores::MAX_IGNORE_LABEL_BYTES;
+    vec![
+        "a".repeat(limit),
+        // 65 bytes: the 2-byte scalar straddles the cut.
+        format!("{}é", "a".repeat(limit - 1)),
+        // 65 bytes: the 3-byte scalar straddles the cut.
+        format!("{}€", "a".repeat(limit - 2)),
+        // Exactly 64 bytes, ending on a 4-byte scalar.
+        format!("{}😀", "a".repeat(limit - 4)),
+        // 65 bytes of ASCII, as the plan names it.
+        format!("{}a", ".".repeat(limit)),
+    ]
+}
+
+/// What [`near_cap_mixed`] built, so its callers assert the guard rather than
+/// take it on trust.
+pub(crate) struct NearCapMixed {
+    pub(crate) snapshot: SessionSnapshot,
+    /// `lost` caused by the two over-limit attempts on this session.
+    pub(crate) lost: u64,
+    pub(crate) accepted_before: Vec<RefusalEntry>,
+    pub(crate) accepted_after: Vec<RefusalEntry>,
+    /// The rows the fixture meant to admit, and how many it did.
+    pub(crate) intended_rows: usize,
+    /// A row that fits the per-row bound, and the same row with a maximal mark,
+    /// which does not.
+    pub(crate) unmarked_row_bytes: usize,
+    pub(crate) marked_row_bytes: usize,
+    pub(crate) row_bound: usize,
+    /// The encoded size of an admitted row at the bound, and of the same row after
+    /// a same-key update that widens `last_revision`.
+    pub(crate) admitted_row_bytes: usize,
+    pub(crate) widened_row_bytes: usize,
+    /// The refused update: it carried no row, and the row it aimed at is byte for
+    /// byte what it was.
+    pub(crate) update_was_entryless: bool,
+    pub(crate) update_left_row_unchanged: bool,
+    /// The same over-limit proposal in a session with room: refused by the size
+    /// guard alone, keeping nothing.
+    pub(crate) solo_lost: u64,
+    pub(crate) solo_entries: usize,
+    /// The clipped label each boundary row must carry back through both encoders.
+    pub(crate) boundary_marks: Vec<String>,
+}
+
+/// A near-cap mixed session: rows at the per-row encoded bound, a maximal marked
+/// row, the T-mark-1 boundary labels, the counterfactual proposal the guard
+/// refuses, and a same-key update the update guard refuses.
+pub(crate) fn near_cap_mixed() -> NearCapMixed {
+    let bound = MAX_ENCODED_ENTRY_BYTES;
+    let counterfactual = bound - crate::ignores::MAX_ENCODED_MARK_BYTES + 1;
+    let over = bound + 1;
+    let labels = boundary_labels();
+    let maximal = maximal_label();
+    let mut pairs: Vec<(&str, &str)> = vec![("x.example", maximal.as_str())];
+    let boundary_names: Vec<String> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("b{index}.example"))
+        .collect();
+    for (name, label) in boundary_names.iter().zip(&labels) {
+        pairs.push((name.as_str(), label.as_str()));
+    }
+    let mut session = session_with_ignores(&pairs);
+
+    // Rows admitted at exactly the per-row bound: each one would be refused with
+    // `>=` instead of `>`, and the count below is what proves they were admitted.
+    let huge_rows = MAX_ENTRIES_PER_SESSION - 8;
+    for index in 0..huge_rows {
+        let port = 1000 + index as u16;
+        session.ingest(&sni(1, &name_for_encoded_size(port, bound), port));
+    }
+    // The one row that can carry a maximal mark: an ignorable key is a hostname,
+    // so this is the largest marked row this build can produce.
+    session.ingest(&sni(1, "x.example", 443));
+    // The clipping-boundary labels, each a marked row of its own.
+    for (index, name) in boundary_names.iter().enumerate() {
+        session.ingest(&dns_query(1, name));
+        let _ = index;
+    }
+    // The rows this fixture means to admit in the end: the huge rows, the maximal
+    // marked one, the boundary labels, and the counterfactual row below.
+    let intended_rows = huge_rows + 1 + boundary_names.len() + 1;
+    assert_eq!(session.snapshot().entries.len(), intended_rows - 1);
+    let admitted_row_bytes = serde_json::to_vec(&session.snapshot().entries[0])
+        .unwrap()
+        .len();
+
+    // A row whose unmarked encoding fits the bound.
+    session.ingest(&sni(1, &name_for_encoded_size(900, counterfactual), 900));
+    let accepted = session.snapshot().entries;
+    let accepted_before = accepted.clone();
+    let lost_before = session.snapshot().lost;
+    let candidate = accepted.last().expect("the counterfactual row").clone();
+    let unmarked_row_bytes = serde_json::to_vec(&candidate).unwrap().len();
+    let mut hypothetical = candidate;
+    hypothetical.ignored = Some(crate::ignores::Ignored {
+        tool: maximal_label(),
+        count: u64::MAX,
+    });
+    let marked_row_bytes = serde_json::to_vec(&hypothetical).unwrap().len();
+
+    // With room for one more row, an over-limit *new* proposal is refused by the
+    // size guard itself and changes nothing.
+    session.ingest(&sni(1, &name_for_encoded_size(901, over), 901));
+
+    // The update guard: the same key, with `last_revision` widened from one digit
+    // to twenty, which pushes its encoded row past the bound.
+    let first_name = name_for_encoded_size(1000, bound);
+    let before_bytes = serde_json::to_vec(&session.snapshot().entries[0]).unwrap();
+    let (update, _) = session
+        .ingest_attempt(&refusal(
+            2,
+            RefusalSite::TlsSni,
+            RefusalLayer::Tenant,
+            Protocol::Tcp,
+            "198.51.100.7",
+            Some(1000),
+            Some(&first_name),
+            NameSource::Sni,
+            u64::MAX,
+        ))
+        .unwrap();
+    let update_was_entryless = update.entry.is_none();
+    let update_left_row_unchanged =
+        serde_json::to_vec(&session.snapshot().entries[0]).unwrap() == before_bytes;
+    let mut widened = session.snapshot().entries[0].clone();
+    widened.last_revision = u64::MAX;
+    let widened_row_bytes = serde_json::to_vec(&widened).unwrap().len();
+
+    let lost = session.snapshot().lost - lost_before;
+    let accepted_after = session.snapshot().entries;
+
+    // With room, the same over-limit proposal is refused by the size guard alone.
+    let mut solo = session_with_ignores(&[("x.example", &maximal_label())]);
+    solo.ingest(&sni(1, &name_for_encoded_size(443, over), 443));
+
+    NearCapMixed {
+        snapshot: session.snapshot(),
+        lost,
+        accepted_before,
+        accepted_after,
+        intended_rows,
+        unmarked_row_bytes,
+        marked_row_bytes,
+        row_bound: bound,
+        admitted_row_bytes,
+        widened_row_bytes,
+        update_was_entryless,
+        update_left_row_unchanged,
+        solo_lost: solo.snapshot().lost,
+        solo_entries: solo.snapshot().entries.len(),
+        boundary_marks: labels
+            .iter()
+            .map(|label| crate::ignores::Ignored::first(label).tool)
+            .collect(),
+    }
+}
+
+/// A full table refuses a new key before it draws an ID: the capacity check has
+/// nothing to learn from the row's size, so the hash and the unused-ID scan would
+/// be work with no outcome.
+#[test]
+fn a_full_table_refuses_a_new_key_before_allocating_its_id() {
+    let mut session = session();
+    for port in 1000..(1000 + MAX_ENTRIES_PER_SESSION as u16) {
+        session.ingest(&sni(1, &format!("n{port}.example"), port));
+    }
+    assert_eq!(session.snapshot().entries.len(), MAX_ENTRIES_PER_SESSION);
+    let drawn = session.id_assignments.get();
+    assert_eq!(drawn, MAX_ENTRIES_PER_SESSION as u64);
+
+    let (update, ingested) = session
+        .ingest_attempt(&sni(1, "y.example", 443))
+        .expect("a refusal changes something");
+    assert_eq!(
+        session.id_assignments.get(),
+        drawn,
+        "no ID is drawn for a key the table cannot hold"
+    );
+    assert!(update.entry.is_none());
+    assert_eq!(session.snapshot().lost, 1);
+    assert!(
+        matches!(ingested, Ingested::Announced(_)),
+        "a full table does not spend the hint: the attempt is still announced"
+    );
+}
+
+/// A row's mark, as a plain pair, so a test states the whole thing.
+fn mark_of(entry: &RefusalEntry) -> Option<(&str, u64)> {
+    entry
+        .ignored
+        .as_ref()
+        .map(|mark| (mark.tool.as_str(), mark.count))
+}
+
+/// A tool label clipped the way the mark clips it: the longest UTF-8 prefix that
+/// fits [`crate::ignores::MAX_IGNORE_LABEL_BYTES`].
+fn clipped(label: &str) -> String {
+    let limit = crate::ignores::MAX_IGNORE_LABEL_BYTES;
+    label[..super::floor_char_boundary(label, limit)].to_owned()
+}
+
+proptest::proptest! {
+    /// T-mark-1 (ADR-0088 B4): an ignored attempt grows the row's `count` *and*
+    /// its mark, a non-matching attempt on the same row grows only `count`, and a
+    /// label is clipped to the longest UTF-8 prefix that fits 64 bytes — and
+    /// survives the real encode/decode because the clip can never split a scalar.
+    #[test]
+    fn an_ignored_attempt_counts_and_marks_its_entry(label in "\\PC{0,80}") {
+        // Counting, and quiet-by-construction: three DNS attempts of one name.
+        let mut session = session_with_ignores(&[("x.example", "agy")]);
+        for offset in 1..=3 {
+            session.ingest(&dns_query(offset, "x.example"));
+        }
+        let entry = &session.snapshot().entries[0];
+        assert_eq!(entry.count, 3);
+        assert_eq!(mark_of(entry), Some(("agy", 3)));
+
+        // One `Host` row, an ignored SNI attempt and then an HTTP `Host` attempt:
+        // they coalesce, and only the first is ignored.
+        let mut mixed = session_with_ignores(&[("x.example", "agy")]);
+        mixed.ingest(&sni(1, "x.example", 443));
+        mixed.ingest(&refusal(
+            2,
+            RefusalSite::HttpAuthority,
+            RefusalLayer::Tenant,
+            Protocol::Tcp,
+            "198.51.100.7",
+            Some(443),
+            Some("x.example"),
+            NameSource::HttpHost,
+            2,
+        ));
+        let entry = &mixed.snapshot().entries[0];
+        assert_eq!(entry.count, 2, "one row for one destination");
+        assert_eq!(mark_of(entry), Some(("agy", 1)));
+        assert_eq!(entry.count - entry.ignored.as_ref().unwrap().count, 1);
+
+        // The boundary labels, fixed: a label that ends exactly on byte 64, and
+        // one that must lose the last scalar to stay on a boundary.
+        for label in [
+            "a".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES),
+            format!("{}é", "a".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES - 1)),
+            format!("{}€", "a".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES - 2)),
+            ".".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES),
+            format!("{}.", ".".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES)),
+        ] {
+            let mut session = session_with_ignores(&[("x.example", label.as_str())]);
+            session.ingest(&dns_query(1, "x.example"));
+            let entry = session.snapshot().entries.remove(0);
+            let encoded = serde_json::to_vec(&entry).unwrap();
+            let decoded: RefusalEntry = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                decoded.ignored,
+                Some(crate::ignores::Ignored {
+                    tool: clipped(&label),
+                    count: 1,
+                }),
+                "label {label:?} of {} bytes",
+                label.len()
+            );
+            proptest::prop_assert!(clipped(&label).len() <= crate::ignores::MAX_IGNORE_LABEL_BYTES);
+        }
+
+        // The property: an arbitrary declaration name, clipped and recovered.
+        proptest::prop_assume!(crate::config::tool_name_rejection(&label).is_none());
+        let expectation = clipped(&label);
+        let mut session = session_with_ignores(&[("x.example", label.as_str())]);
+        session.ingest(&dns_query(1, "x.example"));
+        let entry = session.snapshot().entries.remove(0);
+        let encoded = serde_json::to_vec(&entry).unwrap();
+        let decoded: RefusalEntry = serde_json::from_slice(&encoded).unwrap();
+        proptest::prop_assert_eq!(
+            decoded.ignored,
+            Some(crate::ignores::Ignored {
+                tool: expectation,
+                count: 1,
+            })
+        );
+    }
+}
+
+/// T-mark-2 (ADR-0088 B4): one mark costs at most 179 encoded bytes, and a row at
+/// the maximal mixed shape therefore stays under 1,093 bytes — with its mark
+/// recovered whole, label and all.
+#[test]
+fn an_ignored_entry_serializes_within_two_kibibytes() {
+    let unmarked = maximal_entry(0, None);
+    let marked = maximal_entry(
+        0,
+        Some(crate::ignores::Ignored {
+            tool: "\"".repeat(crate::ignores::MAX_IGNORE_LABEL_BYTES),
+            count: u64::MAX,
+        }),
+    );
+    let base = serde_json::to_vec(&unmarked).unwrap().len();
+    let with_mark = serde_json::to_vec(&marked).unwrap().len();
+    assert_eq!(
+        with_mark - base,
+        crate::ignores::MAX_ENCODED_MARK_BYTES,
+        "one mark adds exactly its documented 179 bytes: base {base}, marked {with_mark}"
+    );
+    assert!(with_mark <= 1_093, "{with_mark} bytes");
+    assert_eq!(
+        serde_json::from_slice::<RefusalEntry>(&serde_json::to_vec(&marked).unwrap())
+            .unwrap()
+            .ignored,
+        marked.ignored,
+        "the escape-heavy label survives the round trip"
+    );
+}
+
+/// T-mark-3 (ADR-0088 B4): the field is additive and both directions hold — an
+/// unmarked entry encodes byte-identically to the pre-change JSON, and a marked
+/// entry still decodes into a shape that predates it.
+#[test]
+fn the_ignored_field_is_compatible_both_ways() {
+    // The pre-change schema, restated locally: no `ignored`, no
+    // `deny_unknown_fields`. Its fields exist to prove the decode, so the ones this
+    // test does not read are deliberate.
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    struct OldEntry {
+        id: String,
+        key: EntryKey,
+        layer: String,
+        last_site: String,
+        last_ip: Option<std::net::IpAddr>,
+        name: Option<GuestName>,
+        last_location: Option<String>,
+        last_reason: Option<String>,
+        last_revision: u64,
+        count: u64,
+        first_ms: i64,
+        last_ms: i64,
+    }
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    struct OldSnapshot {
+        info: SessionInfo,
+        rev: u64,
+        ended_ms: Option<i64>,
+        heartbeat_ms: Option<i64>,
+        suppressed: u64,
+        lost: u64,
+        gap: bool,
+        entries: Vec<OldEntry>,
+    }
+
+    let mut unmarked = maximal_entry(0, None);
+    unmarked.id = "88f5da9d".into();
+    unmarked.key.destination = Destination::DnsName {
+        name: "blocked.example".into(),
+    };
+    unmarked.last_site = "dns-query".into();
+    unmarked.last_ip = None;
+    unmarked.name = None;
+    unmarked.last_revision = 2;
+    unmarked.count = 1;
+    unmarked.first_ms = BASE_MS + 3_000;
+    unmarked.last_ms = BASE_MS + 3_000;
+    // The pinned pre-change bytes, written by hand from the schema above.
+    let pinned = format!(
+        r#"{{"id":"88f5da9d","key":{{"kind":"network_denial","destination":{{"variant":"dns-name","name":"blocked.example"}}}},"layer":"tenant","last_site":"dns-query","last_ip":null,"name":null,"last_revision":2,"count":1,"first_ms":{},"last_ms":{}}}"#,
+        BASE_MS + 3_000,
+        BASE_MS + 3_000
+    );
+    assert_eq!(
+        String::from_utf8(serde_json::to_vec(&unmarked).unwrap()).unwrap(),
+        pinned,
+        "an entry with no mark encodes exactly as it did before the field existed"
+    );
+    let decoded: RefusalEntry = serde_json::from_str(&pinned).unwrap();
+    assert_eq!(decoded.ignored, None);
+
+    // A marked entry, decoded by the shape that predates the field.
+    let marked = maximal_entry(
+        1,
+        Some(crate::ignores::Ignored {
+            tool: "agy".into(),
+            count: 2,
+        }),
+    );
+    let mut snapshot = session().snapshot();
+    snapshot.entries = vec![marked.clone()];
+    let old: OldSnapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    assert_eq!(old.entries.len(), 1);
+    assert_eq!(old.entries[0].id, marked.id);
+    assert_eq!(old.entries[0].count, marked.count);
+    assert_eq!(old.entries[0].key, marked.key);
+    assert_eq!(old.entries[0].last_site, marked.last_site);
+    assert_eq!(old.rev, snapshot.rev);
+    assert_eq!(old.info.id, snapshot.info.id);
+}
+
+/// A valid-JSON mark nested deeper than serde_json's 128-level recursion limit,
+/// which is the shape that must be skipped rather than buffered.
+fn deep_mark() -> String {
+    format!(
+        "{{\"nested\":{}1{}}}",
+        "{\"nested\":".repeat(200),
+        "}".repeat(200)
+    )
+}
+
+/// T-mark-4 (ADR-0088 B4): a mark this build does not recognise decodes as
+/// *absent*, and never costs the entry its own fields.
+#[test]
+fn a_malformed_ignored_field_decodes_as_absent() {
+    let base = || {
+        let mut entry = maximal_entry(0, None);
+        entry.key.destination = Destination::DnsName {
+            name: "blocked.example".into(),
+        };
+        entry.last_site = "dns-query".into();
+        entry.last_ip = None;
+        entry.name = None;
+        entry.ignored = None;
+        entry
+    };
+    let encoded = serde_json::to_vec(&base()).unwrap();
+    let text = String::from_utf8(encoded).unwrap();
+    let with_mark = |mark: &str| {
+        text.replacen(
+            "\"count\":18446744073709551615",
+            &format!("\"ignored\":{mark},\"count\":18446744073709551615"),
+            1,
+        )
+    };
+    for mark in [
+        "5".to_owned(),
+        "\"x\"".to_owned(),
+        "{}".to_owned(),
+        // Deeper than serde_json's recursion limit: a value this build has to
+        // *skip*, not buffer (ADR-0088 B4).
+        deep_mark(),
+        r#"{"tool":"","count":1}"#.to_owned(),
+        r#"{"tool":"has space","count":1}"#.to_owned(),
+        r#"{"tool":"has\u001b[31m","count":1}"#.to_owned(),
+        format!(r#"{{"tool":"{}","count":1}}"#, "a".repeat(65)),
+        r#"{"tool":"agy","count":1,"extra":2}"#.to_owned(),
+        r#"{"tool":"agy"}"#.to_owned(),
+        r#"{"tool":"agy","count":-1}"#.to_owned(),
+        // A repeated key is not the shape this build writes: serde's strict decode
+        // refuses it, so the walk must too rather than take the last value.
+        r#"{"tool":"agy","tool":"other","count":1}"#.to_owned(),
+        r#"{"tool":"agy","count":1,"count":2}"#.to_owned(),
+        // A positional array is not an object: serde's derive would read it as the
+        // fields in order, so a mark must be an object before anything else.
+        r#"["agy",1]"#.to_owned(),
+        r#"[]"#.to_owned(),
+    ] {
+        let decoded: RefusalEntry = serde_json::from_str(&with_mark(&mark))
+            .unwrap_or_else(|error| panic!("mark {mark}: {error}"));
+        assert_eq!(decoded.ignored, None, "mark {mark}");
+        // The rest of the entry is untouched.
+        assert_eq!(decoded.id, base().id);
+        assert_eq!(decoded.count, base().count);
+        assert_eq!(decoded.key, base().key);
+        assert_eq!(decoded.last_site, base().last_site);
+    }
+    // The accepted shape, so the rejections above are not a blanket refusal.
+    let decoded: RefusalEntry =
+        serde_json::from_str(&with_mark(r#"{"tool":"agy","count":7}"#)).unwrap();
+    assert_eq!(
+        decoded.ignored,
+        Some(crate::ignores::Ignored {
+            tool: "agy".into(),
+            count: 7
+        })
+    );
 }

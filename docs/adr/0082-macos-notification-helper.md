@@ -13,6 +13,12 @@ and [ADR-0069](0069-in-terminal-access-prompt.md) (the prompt's transitions feed
 the banner's grace, and an answer is a submitted line). Builds on
 [ADR-0041](0041-single-binary-embedded-runtime.md), which is untouched.
 
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
+> destination**'s refusal is never posted, and a banner that mixes an ignored
+> attempt with an unignored one counts only the announced attempts — the same
+> counts this ADR's prompt grace is keyed on.
+
+
 ## Context
 
 A direct launch that does not relay its terminal — a piped `run`, `-T`, an

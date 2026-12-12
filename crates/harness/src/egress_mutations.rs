@@ -531,8 +531,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"hostname-proxy-unchecked"#,
             path: r#"crates/agent-vm/src/network.rs"#,
-            old: r#"if egress.has_hostnames() && observation.connector_used {"#,
-            new: r#"if false && egress.has_hostnames() && observation.connector_used {"#,
+            old: r#"if egress.has_hostnames() && observation.blocks_hostname_grants() {"#,
+            new: r#"if false && egress.has_hostnames() && observation.blocks_hostname_grants() {"#,
             run: Run::AgentBin(r#"hostname_proxy_selection_mirrors_the_host_connector"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

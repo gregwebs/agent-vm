@@ -133,11 +133,101 @@ On a direct launch whose terminal the launcher relays (`agent-vm run …` /
 in that terminal — see *Answering a refusal in the terminal* below. There the
 question is the notice, so this line is not printed as well: one notice, not two.
 
+### Ignoring a refused hostname
+
+Some tools dial hosts they do not need. A tool declaration can **ignore** an exact
+hostname: its refusals are still refused and still recorded, and they are simply
+not announced. Add the field to the declaration that already wins the verb, and
+keep its other fields:
+
+```toml
+[[tools]]
+name = "agy"
+command = "agy"
+args = ["--profile", "work"]                     # keep what the tool already declares
+network_requests = ["api.example.com"]           # keep those too
+ignore_egress = ["aicode.googleapis.com", "play.googleapis.com"]
+```
+
+`agent-vm doctor`'s tool row names the file that declares the verb in its
+`source=` column; that is the file, and the `[[tools]]` block, to edit. A second
+declaration of the same name in the same file is a load error.
+
+An ignore is matched **per attempt**, and only an attempt an allowance could name
+is eligible:
+
+- a **DNS query** or a **TLS name** (SNI, or a `tcp-hostname`) of that exact
+  hostname is ignored;
+- a name the runtime only saw in a plain HTTP `Host` header is **not** ignorable —
+  no allowance can name a port for it — so that attempt is still announced;
+- an address, a policy lock, a credential refusal and a GitHub repository refusal
+  are not ignorable either: those say the agent tried to use something you have not
+  approved.
+
+What that changes, and what it does not:
+
+- **No hint, no question, no banner** for an eligible refusal of that name, and
+  none of the three is used up: the hint goes to the first refusal that is **not**
+  ignored, and an ignored attempt is never offered as a question or counted in a
+  banner.
+- **It grants nothing.** The destination stays refused. An ignore is not a third
+  answer beside allow and refuse; it only changes whether a refusal is announced.
+- **It is listed.** `agent-vm access` marks each ignored row in ACTION, before the
+  allow command it still offers. The label is display metadata read back from the
+  project refusal log — the tool that declared the ignore when the row was
+  recorded — not proof of the current configuration, so a hand-edited or older log
+  can attribute a row to a tool your config no longer declares:
+
+  ```text
+  ignored (tool agy); run `agent-vm access allow 1a2b3c4d --session 3f9a12c4` (session) or `agent-vm access allow 1a2b3c4d --session 3f9a12c4 --project`
+  ignored (tool agy); session ended; run `agent-vm access allow 1a2b3c4d --session 3f9a12c4 --project`
+  ```
+
+  A row that mixed announced and ignored attempts says so: `ignored (tool agy) for
+  1 of 2; ` and then its usual action. The COUNT column is always every attempt;
+  the question and the banner count only the announced ones. `ignored (tool agy)`
+  names the tool whose declaration the ignore came from, and a name two tools
+  ignore is still one row with one label.
+- **Exact names only.** `ignore_egress` takes the hostname allowance grammar with
+  no scheme and no port, so one entry covers every port a name is refused on —
+  unlike an allowance, which is port-scoped. A subdomain is a different name.
+- **It travels with the tool.** The list folds over the same `tools` closure a
+  launch provisions, so a `shell` that provisions the tool ignores its names too.
+  Every tier may declare one; at most 64 names. One declaration that both requests
+  and ignores a name contradicts itself and is refused at load.
+- **Allow wins, for the traffic the grant covers.** An ignore never refuses, and a
+  grant never silences: both are decided per attempt, so a name that one composed
+  tool requests and another ignores can do all three things at once. Take a launch
+  whose closure requests `x.example` on port 443 and also ignores `x.example`:
+  - its **443 traffic** is allowed by the grant, so it is never refused and no row
+    appears;
+  - an **eligible TLS refusal of `x.example` on 8443** matches no grant (a grant is
+    port-scoped) and is still an ignored destination, so the row is marked
+    `ignored (tool …)` and is quiet;
+  - a **plain HTTP `Host` attempt of `x.example` on 8443** is not ignorable at all
+    (no allowance can name its port), so it is announced as usual.
+
+  `doctor` marks the moot entry — `ignore_egress=x.example (moot: requested on port
+  443)`, or `ports 443/8443` when both are requested — naming the ports, because a
+  grant covers neither every port nor a plain HTTP attempt. A grant from a
+  persisted `[network]` entry, a recorded project allowance or a flag is not
+  evaluated there, and granted traffic produces no refusal row at all.
+- **What an older build costs.** The mark is a field in the project refusal log
+  that older builds do not know. An older `agent-vm` that rewrites
+  `refusals.json` re-encodes every session without it, so ended and socketless
+  sessions lose their marks; the rows and their counts survive, and a running new
+  build's live view is unaffected.
+
+See [ADR-0088](../adr/0088-ignored-destinations.md), and
+[`ignore_egress`](../../USAGE.md#tools) for the field.
+
 ### Answering a refusal in the terminal
 
 A **direct command launched on a terminal** gets an in-terminal question about
 each network refusal. The guest keeps running; what waits is its terminal output
-while the question is up.
+while the question is up. A refusal of an ignored destination is never asked
+about, and a question for a row that mixed attempts counts only the announced
+ones (see [Ignoring a refused hostname](#ignoring-a-refused-hostname)).
 
 ```text
 agent-vm: the sandbox refused a network request from the guest
@@ -259,6 +349,9 @@ you when the terminal does not have your attention.
   [environment knobs](../../USAGE.md#launch-options).
 - **Turning it off.** `AGENT_VM_NO_NOTIFICATIONS` — the accepted values are in the
   same [environment table](../../USAGE.md#launch-options).
+- **Ignored destinations are never posted.** A refusal of an ignored name is not
+  a banner, and a banner that mixes one with an unignored attempt counts only the
+  announced ones (see [Ignoring a refused hostname](#ignoring-a-refused-hostname)).
 - **When notifications are denied** for agent-vm in System Settings, one line
   appears once, through the same route as the hint above (after the question's
   leave, if one is up):

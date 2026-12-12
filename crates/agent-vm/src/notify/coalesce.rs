@@ -1122,6 +1122,7 @@ mod tests {
             last_reason: None,
             last_revision: 1,
             count,
+            ignored: None,
             first_ms: 1_000,
             last_ms: 1_000 + count as i64,
         }

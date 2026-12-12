@@ -143,6 +143,7 @@ use crate::set_scope::{SetChoice, SetKey};
 use crate::user_network::{self, UserNetwork};
 use std::sync::Arc;
 
+use crate::ignores::{DeclaredIgnores, IgnoreEgress};
 use crate::network_requests::NetworkRequests;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -747,6 +748,8 @@ pub(crate) struct DefaultFacets {
     network_requests: NetworkRequests,
     /// The resolved tool names, in contribution order: what `doctor` reports.
     names: Vec<String>,
+    /// The same fold for `ignore_egress`, over every contributor.
+    ignore_egress: DeclaredIgnores,
     /// True when at least one contributor is a declared tool, so its requests are
     /// authority rather than report metadata.
     authored_egress: bool,
@@ -766,6 +769,7 @@ impl DefaultFacets {
             mounts: ResolvedMountList::empty(),
             guest_env: BTreeMap::new(),
             network_requests: NetworkRequests::default(),
+            ignore_egress: DeclaredIgnores::default(),
             names: Vec::new(),
             authored_egress: false,
             refusal: None,
@@ -795,6 +799,13 @@ impl DefaultFacets {
 
     pub(crate) fn network_requests(&self) -> &NetworkRequests {
         &self.network_requests
+    }
+
+    /// The folded ignores every contributor brought, each labelled with its first
+    /// declarer. A carried `default_tools` closure adds to them, so the shell
+    /// affordance reaches a provisioned tool's ignores (ADR-0088).
+    pub(crate) fn ignore_egress(&self) -> &DeclaredIgnores {
+        &self.ignore_egress
     }
 
     pub(crate) fn names(&self) -> &[String] {
@@ -863,6 +874,9 @@ pub(crate) struct CatalogEntry {
     /// *declared* default contributor's. The grant never authorizes a request on
     /// its own: only a declaration does (#749).
     network_requests: NetworkRequests,
+    /// The same fold for `ignore_egress`: every contributor's names, each labelled
+    /// with the first tool in fold order to declare it (ADR-0088).
+    ignore_egress: DeclaredIgnores,
 }
 
 impl CatalogEntry {
@@ -879,6 +893,13 @@ impl CatalogEntry {
     /// The `network_requests` this launch grants, folded over the same closure.
     pub(crate) fn network_requests(&self) -> &NetworkRequests {
         &self.network_requests
+    }
+
+    /// The destinations this launch's closure ignores, folded over the same
+    /// closure. Read by `doctor` and by the launch's announcement seams, never by
+    /// a policy plan (ADR-0088 decision 6).
+    pub(crate) fn ignore_egress(&self) -> &DeclaredIgnores {
+        &self.ignore_egress
     }
 
     /// Whether this entry is the **shell affordance** (#749 F6): the bare `shell`
@@ -923,6 +944,8 @@ impl CatalogEntry {
                 .or_insert_with(|| value.clone());
         }
         self.network_requests = self.network_requests.union(&defaults.network_requests);
+        // The entry's own label wins, as it does for every other carried facet.
+        self.ignore_egress = self.ignore_egress.union(&defaults.ignore_egress);
         // A declared contributor's requests are authority, so a shell launch
         // grants them; the grant alone never does (E5).
         self.authorized_egress |= defaults.authored_egress;
@@ -1482,6 +1505,10 @@ pub(crate) struct Tool {
     env: BTreeMap<String, String>,
     /// Declaration only: never authority and not folded over provisioning.
     network_requests: NetworkRequests,
+    /// Exact hostnames whose refusals this definition's launch keeps quiet.
+    /// Declaration only, like `network_requests`, and — unlike it — folded over
+    /// every visited member, built-in included: an ignore is not authority.
+    ignore_egress: IgnoreEgress,
     /// The agent kind the host's terminal multiplexer should label this
     /// launch's pane with ([`PaneAgentHint`]). Host-only: it labels the
     /// launcher's view of a launch and never enters the guest environment, and
@@ -1600,6 +1627,13 @@ impl Tool {
         &self.network_requests
     }
 
+    /// This definition's own ignored destinations (ADR-0088): exact hostnames
+    /// whose refusals this definition's launch records but does not announce.
+    /// Never authority, and never folded into an egress plan.
+    pub(crate) fn ignore_egress(&self) -> &IgnoreEgress {
+        &self.ignore_egress
+    }
+
     /// This definition's own pane agent hint, if it declares one. Sibling
     /// consumers ([`crate::doctor`], the launcher's re-exec) read it here rather
     /// than from a folded closure: the hint labels **this** tool's launch only.
@@ -1632,6 +1666,7 @@ impl Tool {
             && self.interactive_shell == other.interactive_shell
             && self.env == other.env
             && self.network_requests == other.network_requests
+            && self.ignore_egress == other.ignore_egress
             && self.herdr_agent == other.herdr_agent
             && self.mounts.same_declarations(&other.mounts)
     }
@@ -1677,6 +1712,12 @@ impl Tool {
         // existing differing-field sequences keep their order.
         if self.herdr_agent != other.herdr_agent {
             fields.push(ToolField::HerdrAgent);
+        }
+        // Appended after `herdr_agent`, like every field before it: a differing
+        // list shadows the whole definition like `network_requests`, silently
+        // losing the other tier's ignores is what this warning prevents.
+        if self.ignore_egress != other.ignore_egress {
+            fields.push(ToolField::IgnoreEgress);
         }
         fields
     }
@@ -2079,6 +2120,8 @@ pub(crate) enum ToolField {
     Mounts,
     /// Appended last, like every field before it.
     HerdrAgent,
+    /// Appended last, like every field before it.
+    IgnoreEgress,
 }
 
 impl ToolField {
@@ -2094,6 +2137,7 @@ impl ToolField {
             ToolField::NetworkRequests => "network_requests",
             ToolField::Mounts => "mounts",
             ToolField::HerdrAgent => "herdr_agent",
+            ToolField::IgnoreEgress => "ignore_egress",
         }
     }
 }
@@ -6282,6 +6326,9 @@ struct ResolvedFacets {
     /// The folded requests, over the same mask. A launch grants them when a
     /// declared member authored the closure (E5).
     network_requests: NetworkRequests,
+    /// The folded ignores, over the same mask and every member, each labelled
+    /// with its first declarer. Never authority (ADR-0088).
+    ignore_egress: DeclaredIgnores,
     /// True iff at least one visited definition is a configuration file's own,
     /// which is what makes this launch's requests authority (E5/E10).
     authored_egress: bool,
@@ -6429,6 +6476,7 @@ fn resolve_provisioning(
             Ok(CatalogEntry {
                 guest_env: facets.guest_env,
                 network_requests: facets.network_requests,
+                ignore_egress: facets.ignore_egress,
                 tool,
                 bare_label: launch.bare,
                 qualified_label: launch.qualified,
@@ -6485,8 +6533,12 @@ fn fold_closure(
             None => error.into(),
         }
     })?;
-    let (guest_env, network_requests, authored_egress) =
-        fold_env_and_requests(definitions, visited, roots, requests);
+    let OrderedFacets {
+        guest_env,
+        network_requests,
+        ignore_egress,
+        authored_egress,
+    } = fold_env_and_requests(definitions, visited, roots, requests);
     Ok(ResolvedFacets {
         provisioned,
         requested_names,
@@ -6494,6 +6546,7 @@ fn fold_closure(
         mounts,
         guest_env,
         network_requests,
+        ignore_egress,
         authored_egress,
     })
 }
@@ -6510,8 +6563,20 @@ enum RequestMembers {
     Declared,
 }
 
-/// Fold `env` and `network_requests` over the mask the other four facets use
-/// (#749 AC2/AC3, E10).
+/// The ordered facets one [`fold_env_and_requests`] call produces.
+///
+/// A named struct rather than a positional tuple: three of the four are
+/// collections and two are ordered, and a tuple is exactly where a caller
+/// transposes two facets without the compiler noticing.
+struct OrderedFacets {
+    guest_env: BTreeMap<String, String>,
+    network_requests: NetworkRequests,
+    ignore_egress: DeclaredIgnores,
+    authored_egress: bool,
+}
+
+/// Fold `env`, `network_requests` and `ignore_egress` over the mask the other
+/// four facets use (#749 AC2/AC3, E10).
 ///
 /// The **roots** come first, in contribution order, so a root's own value wins a
 /// collision; every other visited definition follows in arena order, so the
@@ -6521,12 +6586,18 @@ enum RequestMembers {
 /// no egress on its own (E5), and its own requests are the only ones the set can
 /// then hold. (The fold still unions every visited member when a declared one is
 /// present, as [`RequestMembers::Every`] states.)
+///
+/// `ignore_egress` folds like `env` and not like `network_requests`: an ignore is
+/// not authority, so every visited member contributes, built-in included. A
+/// future built-in template that ignores a name must reach a `shell` that
+/// provisions it, and no `RequestMembers` question about who authored the
+/// closure can change that.
 fn fold_env_and_requests(
     definitions: &[Tool],
     visited: &[bool],
     roots: &[DefinitionId],
     requests: RequestMembers,
-) -> (BTreeMap<String, String>, NetworkRequests, bool) {
+) -> OrderedFacets {
     let mut order: Vec<usize> = Vec::with_capacity(visited.len());
     for root in roots {
         if !order.contains(&root.0) {
@@ -6540,6 +6611,7 @@ fn fold_env_and_requests(
     }
     let mut guest_env = BTreeMap::new();
     let mut network_requests = NetworkRequests::default();
+    let mut ignore_egress = DeclaredIgnores::default();
     let mut authored_egress = false;
     for position in order {
         let tool = &definitions[position];
@@ -6553,8 +6625,16 @@ fn fold_env_and_requests(
         if declared || requests == RequestMembers::Every {
             network_requests = network_requests.union(tool.network_requests());
         }
+        for name in tool.ignore_egress().iter() {
+            ignore_egress.insert_first(name, tool.name());
+        }
     }
-    (guest_env, network_requests, authored_egress)
+    OrderedFacets {
+        guest_env,
+        network_requests,
+        ignore_egress,
+        authored_egress,
+    }
 }
 
 /// The union of the closures of `roots`, as one visited mask (#749).
@@ -6598,6 +6678,7 @@ fn fold_defaults(
         mounts: folded.mounts,
         guest_env: folded.guest_env,
         network_requests: folded.network_requests,
+        ignore_egress: folded.ignore_egress,
         names: roots
             .iter()
             .map(|root| definitions[root.0].name().to_owned())
@@ -6846,6 +6927,10 @@ struct RawTool {
     env: BTreeMap<String, String>,
     #[serde(default)]
     network_requests: Vec<String>,
+    /// Exact hostnames whose refusals this tool's launch records but does not
+    /// announce (ADR-0088). Parsed by [`crate::ignores`], never authority.
+    #[serde(default)]
+    ignore_egress: Vec<String>,
     /// The pane agent hint (`[a-z0-9-]+`), host-only. A `String` here so a
     /// rejected token is diagnosed by [`validate_tools`] with the tool and the
     /// field named; a wrong type stays on the generic redacted serde path.
@@ -6935,6 +7020,26 @@ fn validate_tool_drafts(raw: Vec<RawTool>, origin: ToolOrigin) -> Result<Vec<Too
         let env = validate_env(tool.env, &origin, index, &name)?;
         let network_requests = NetworkRequests::parse(&tool.network_requests)
             .map_err(|error| tool_error(&origin, index, &name, error))?;
+        let ignore_egress = IgnoreEgress::parse(&tool.ignore_egress)
+            .map_err(|error| tool_error(&origin, index, &name, error))?;
+        // One declaration that both requests and ignores a name contradicts
+        // itself: the launch would grant it, and the ignore would then label a
+        // refusal that cannot happen. Across composed tools the same pair is
+        // legal and merely moot (ADR-0088 decision 6).
+        if let Some((position, conflict)) =
+            crate::ignores::first_conflict(&tool.ignore_egress, &network_requests)
+        {
+            return Err(tool_error(
+                &origin,
+                index,
+                &name,
+                format!(
+                    "ignore_egress[{position}]: {} is also in network_requests; a tool cannot \
+                     both request and ignore a name",
+                    conflict.as_str()
+                ),
+            ));
+        }
         // The rejected token itself is never echoed: the fixed detail names the
         // field and the grammar, and nothing else.
         let herdr_agent = tool
@@ -6955,6 +7060,7 @@ fn validate_tool_drafts(raw: Vec<RawTool>, origin: ToolOrigin) -> Result<Vec<Too
                 interactive_shell: tool.interactive_shell,
                 env,
                 network_requests,
+                ignore_egress,
                 herdr_agent,
                 // Attached by `finish_tools` from the lists the caller bound: a
                 // user or sourced list is already resolved here, the project's is
@@ -7821,8 +7927,8 @@ fn deserialize_error(file: &Path, text: &str, error: &toml::de::Error) -> anyhow
     anyhow!(
         "config: {}{location}: invalid TOML or tool schema; check syntax and field types. \
          Required: a string `name` and `command`; an optional string `herdr_agent`; \
-         `args`, `credentials`, `tools`, `persist`, `mounts` and `network_requests` are arrays of \
-         strings; `env` is a table of string values; \
+         `args`, `credentials`, `tools`, `persist`, `mounts`, `network_requests` and \
+         `ignore_egress` are arrays of strings; `env` is a table of string values; \
          the top-level `image` and each tool's `command` are strings; the top-level \
          `sources`, accepted only in the project tier, is an array of `[[sources]]` tables \
          (or `sources = []`); the top-level \
@@ -10036,7 +10142,7 @@ mod tests {
         // overlay.
         let f = Fixture::new();
         f.user(&tool(
-            "name = \"t\"\ncommand = \"cmd\"\nmounts = [\"/a:/a:ro\"]\nnetwork_requests = [\"a.example\"]\nherdr_agent = \"user-agent\"\n",
+            "name = \"t\"\ncommand = \"cmd\"\nmounts = [\"/a:/a:ro\"]\nnetwork_requests = [\"a.example\"]\nignore_egress = [\"quiet.example\"]\nherdr_agent = \"user-agent\"\n",
         ));
         f.project(&tool(
             "name = \"t\"\ncommand = \"cmd\"\nnetwork_requests = [\"b.example\"]\n",
@@ -10048,10 +10154,31 @@ mod tests {
             &[
                 ToolField::NetworkRequests,
                 ToolField::Mounts,
-                ToolField::HerdrAgent
+                ToolField::HerdrAgent,
+                ToolField::IgnoreEgress
             ]
         );
         let catalog = report.into_launch_catalog().unwrap();
+        // An ignore list is a field of the definition like any other: a project
+        // definition omitting one never inherits the user's.
+        assert_eq!(
+            entry_of(&catalog, "t")
+                .tool()
+                .ignore_egress()
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            entry_of(&catalog, "home:t")
+                .tool()
+                .ignore_egress()
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["quiet.example"]
+        );
         assert_eq!(
             entry_of(&catalog, "t").tool().herdr_agent(),
             None,
@@ -10398,6 +10525,264 @@ mod tests {
         let error = format!("{:#}", catalog.expect_err("the catalog fold exceeds"));
         assert!(error.contains("tool \"p\""), "{error}");
         assert_eq!(work.used(), LIMIT);
+    }
+
+    // -----------------------------------------------------------------------
+    // #895 (ADR-0088): `ignore_egress` declarations
+    // -----------------------------------------------------------------------
+
+    /// The expected fold for one or more `(name, tool)` pairs, so a test states
+    /// the whole map — names and labels — rather than a count.
+    fn ignores(pairs: &[(&str, &str)]) -> DeclaredIgnores {
+        DeclaredIgnores::for_tests(pairs)
+    }
+
+    /// The launch facts an ignore must never change: requests, the authorization
+    /// flag and the provisioning set.
+    fn egress_facts(catalog: &LaunchCatalog) -> Vec<(String, NetworkRequests, bool, ProviderSet)> {
+        catalog
+            .as_slice()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.label().to_owned(),
+                    entry.network_requests().clone(),
+                    entry.is_authorized_egress(),
+                    entry.provisioned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Each `[[tools]]` tier accepts `ignore_egress`, canonicalizes it, and keeps
+    /// the declaring tool as the label. A tier that dropped or rejected the field
+    /// would leave its ignores silently unannounced-but-loud.
+    #[test]
+    fn ignore_egress_loads_in_every_tools_tier() {
+        let body = tool(
+            "name = \"t\"\ncommand = \"t\"\nignore_egress = [\"Quiet.Example.\", \"b.example\"]\n",
+        );
+        let expected = ignores(&[("quiet.example", "t"), ("b.example", "t")]);
+
+        // The user tier.
+        let fixture = Fixture::new();
+        fixture.user(&body);
+        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+
+        // The project tier.
+        let fixture = Fixture::new();
+        fixture.project(&body);
+        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+
+        // The sourced tier, which is the one a repository can carry. Pinned
+        // rather than trusted: a trusted path may not live in the checkout, and
+        // the fixture approves the pin itself.
+        let f = SourcesFixture::new();
+        let repo = f.write_repo("tools.toml", &body);
+        let report = f
+            .with_project(&sources_block(&[&format!("repo:allow {}", repo.display())]))
+            .unwrap();
+        let catalog = report.into_launch_catalog().unwrap();
+        assert_eq!(entry_of(&catalog, "repo:t").ignore_egress(), &expected);
+
+        // Every tier reports a bad entry by field name and raw index.
+        let bad = tool(
+            "name = \"t\"\ncommand = \"t\"\nignore_egress = [\"ok.example\", \"tcp://nope.example\"]\n",
+        );
+        let fixture = Fixture::new();
+        fixture.user(&bad);
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(
+            error.ends_with(
+                "declaration [0] tool \"t\": ignore_egress[1]: name the host without a scheme; \
+                 an ignore covers the name on every port"
+            ),
+            "a user declaration: {error}"
+        );
+        let fixture = Fixture::new();
+        fixture.project(&bad);
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(
+            error.starts_with("config: project config ")
+                && error.ends_with(
+                    "declaration [0] tool \"t\": ignore_egress[1]: name the host without a \
+                     scheme; an ignore covers the name on every port"
+                ),
+            "a project declaration: {error}"
+        );
+    }
+
+    /// One declaration that requests and ignores one name contradicts itself, and
+    /// the index it reports is the **raw** one: a reader cannot find a canonical
+    /// spelling in the file they wrote, and a port-specific request conflicts just
+    /// the same because an ignore covers every port.
+    #[test]
+    fn requesting_and_ignoring_one_name_is_refused_at_the_raw_index() {
+        let fixture = Fixture::new();
+        fixture.user(&tool(
+            "name = \"t\"\ncommand = \"t\"\nnetwork_requests = [\"x.example:8443\"]\n\
+             ignore_egress = [\"z.example\", \"X.Example\", \"x.example\"]\n",
+        ));
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(
+            error.ends_with(
+                "declaration [0] tool \"t\": ignore_egress[1]: x.example is also in \
+                 network_requests; a tool cannot both request and ignore a name"
+            ),
+            "{error}"
+        );
+        // The `x.example` spelling at raw index 2 would also conflict; reporting 1
+        // is what proves the walk is over the raw list and not the sorted set.
+        assert!(error.contains("ignore_egress[1]"), "{error}");
+
+        // Ports are not coordinates of an ignore, so a request on any port and an
+        // ignore of that name is the same contradiction.
+        let fixture = Fixture::new();
+        fixture.user(&tool(
+            "name = \"t\"\ncommand = \"t\"\nnetwork_requests = [\"y.example\"]\n\
+             ignore_egress = [\"y.example:8443\"]\n",
+        ));
+        // The ignore itself is refused first: `HOST:PORT` is not an ignore.
+        let error = format!("{:#}", fixture.load().unwrap_err());
+        assert!(error.contains("ignore_egress[0]:"), "{error}");
+
+        // Across composed tools the same name is legal: one definition requests it
+        // and another ignores it, so the launch allows it and the ignore is moot.
+        let fixture = Fixture::new();
+        fixture.user(&format!(
+            "{}{}",
+            tool("name = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\nnetwork_requests = [\"x.example\"]\n"),
+            tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"x.example\"]\n"),
+        ));
+        assert!(
+            fixture.load().is_ok(),
+            "a closure may request what another member ignores"
+        );
+    }
+
+    /// An ignore is not authority, so it folds over **every** visited member —
+    /// unlike `network_requests`, whose grant needs a declared author — and it
+    /// reaches the `shell` affordance through `default_tools`. A root's own label
+    /// wins over a member's, because the root is visited first.
+    #[test]
+    fn ignore_egress_folds_over_the_closure_into_the_shell() {
+        let fixture = Fixture::new();
+        fixture.user(&format!(
+            "default_tools = [\"child\"]\n{}{}{}",
+            tool("name = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\nnetwork_requests = [\"x.example\"]\n"),
+            tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"x.example\", \"y.example\"]\n"),
+            tool("name = \"other\"\ncommand = \"other\"\nignore_egress = [\"z.example\"]\n"),
+        ));
+        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        assert_eq!(
+            entry_of(&catalog, "parent").ignore_egress(),
+            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            "a member's ignores reach the tool that provisions it"
+        );
+        assert_eq!(
+            entry_of(&catalog, "shell").ignore_egress(),
+            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            "and the shell affordance through `default_tools`"
+        );
+        for name in ["parent", "shell"] {
+            assert!(
+                !entry_of(&catalog, name)
+                    .ignore_egress()
+                    .doctor_display(0, None)
+                    .contains("z.example"),
+                "{name}: a tool outside the closure contributes nothing"
+            );
+        }
+
+        // A root's own label wins: the fold visits it before any member.
+        let fixture = Fixture::new();
+        fixture.user(&format!(
+            "{}{}",
+            tool("name = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\nignore_egress = [\"y.example\"]\n"),
+            tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"x.example\", \"y.example\"]\n"),
+        ));
+        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        assert_eq!(
+            entry_of(&catalog, "parent").ignore_egress(),
+            &ignores(&[("x.example", "child"), ("y.example", "parent")])
+        );
+    }
+
+    /// A5: an ignore changes no request, no authorization and no provisioning.
+    /// Every shipped template and a composed fixture is measured twice, with and
+    /// without the field, and a launch grants exactly what it granted before.
+    #[test]
+    fn ignore_egress_changes_no_request_or_authorization() {
+        let shipped = crate::config::builtin_tools_toml(&[]).unwrap();
+        // One `ignore_egress` line per declaration: inserted directly after each
+        // `[[tools]]` header, which is where TOML assigns it to that block.
+        let ignored = shipped
+            .split("[[tools]]")
+            .enumerate()
+            .map(|(index, chunk)| {
+                if index == 0 {
+                    chunk.to_owned()
+                } else {
+                    format!("[[tools]]\nignore_egress = [\"quiet.example\"]{chunk}")
+                }
+            })
+            .collect::<String>();
+        assert!(ignored.matches("ignore_egress").count() > 1, "{ignored}");
+
+        let plain = Fixture::new();
+        plain.user(&shipped);
+        let plain_catalog = plain.load().unwrap().into_launch_catalog().unwrap();
+        let ignored_fixture = Fixture::new();
+        ignored_fixture.user(&ignored);
+        let ignored_catalog = ignored_fixture
+            .load()
+            .unwrap()
+            .into_launch_catalog()
+            .unwrap();
+        assert_eq!(
+            egress_facts(&plain_catalog),
+            egress_facts(&ignored_catalog),
+            "every shipped template grants the same requests with and without ignores"
+        );
+
+        // The composed fixture from T-config-3, whose parent gains one ignore. The
+        // catalog keeps the same entries, so the comparison is not a different
+        // verb list; only the root's own ignore set differs.
+        let body = |root_ignores_the_cdn: bool| {
+            format!(
+                "default_tools = [\"child\"]\n{}{}",
+                tool(&format!(
+                    "name = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\n\
+                     network_requests = [\"x.example\"]\n{}",
+                    if root_ignores_the_cdn {
+                        "ignore_egress = [\"cdn.example\"]\n"
+                    } else {
+                        ""
+                    }
+                )),
+                tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"y.example\"]\n"),
+            )
+        };
+        let without = Fixture::new();
+        without.user(&body(false));
+        let without_catalog = without.load().unwrap().into_launch_catalog().unwrap();
+        let with = Fixture::new();
+        with.user(&body(true));
+        let with_catalog = with.load().unwrap().into_launch_catalog().unwrap();
+        assert!(
+            entry_of(&with_catalog, "parent")
+                .ignore_egress()
+                .doctor_display(0, None)
+                .contains("cdn.example"),
+            "the second fixture really declares the ignore"
+        );
+        assert_eq!(
+            egress_facts(&without_catalog),
+            egress_facts(&with_catalog),
+            "an ignore never becomes a request or an authorization"
+        );
     }
 
     /// The published guidance cannot drift from the shipped catalog.
@@ -13659,7 +14044,7 @@ args = 7
 
     #[test]
     fn each_differing_field_is_reported_individually_in_fixed_order() {
-        let base = "[[tools]]\nname = \"t\"\ncommand = \"cmd\"\nargs = [\"a\"]\ncredentials = [\"openai\"]\ntools = [\"base\"]\npersist = [\"p\"]\ninteractive_shell = false\nenv = { A = \"1\" }\nnetwork_requests = [\"a.example\"]\nherdr_agent = \"agent-a\"\n";
+        let base = "[[tools]]\nname = \"t\"\ncommand = \"cmd\"\nargs = [\"a\"]\ncredentials = [\"openai\"]\ntools = [\"base\"]\npersist = [\"p\"]\ninteractive_shell = false\nenv = { A = \"1\" }\nnetwork_requests = [\"a.example\"]\nignore_egress = [\"q.example\"]\nherdr_agent = \"agent-a\"\n";
         let cases = [
             ("command = \"other\"", ToolField::Command),
             ("args = [\"b\"]", ToolField::Args),
@@ -13673,6 +14058,7 @@ args = 7
                 ToolField::NetworkRequests,
             ),
             ("herdr_agent = \"agent-b\"", ToolField::HerdrAgent),
+            ("ignore_egress = [\"r.example\"]", ToolField::IgnoreEgress),
         ];
         for (mutated, expected) in cases {
             let project_body = base.replace(
@@ -13686,6 +14072,7 @@ args = 7
                     ToolField::Env => "env = { A = \"1\" }",
                     ToolField::NetworkRequests => "network_requests = [\"a.example\"]",
                     ToolField::HerdrAgent => "herdr_agent = \"agent-a\"",
+                    ToolField::IgnoreEgress => "ignore_egress = [\"q.example\"]",
                     // Unreachable in this table: a project tool may not declare
                     // `mounts` at all, so its presence is a load error rather than
                     // a differing-field warning. Named here so the match stays
@@ -13705,9 +14092,10 @@ args = 7
         // New fields stay last so existing warning ordering does not change. This
         // fixture cannot produce a `mounts` difference — a project tool may not
         // declare mounts at all — so it pins `herdr_agent` after
-        // `network_requests` and nothing more. The `mounts` → `herdr_agent` tail is
-        // pinned by `whole_definition_merge_never_fills_user_omissions`, which is
-        // the test to keep honest when a field is added.
+        // `network_requests`, and `ignore_egress` after `herdr_agent`, and nothing
+        // more. The `mounts` → `herdr_agent` tail is pinned by
+        // `whole_definition_merge_never_fills_user_omissions`, which is the test to
+        // keep honest when a field is added.
         let project_body = base
             .replace("interactive_shell = false", "interactive_shell = true")
             .replace("env = { A = \"1\" }", "env = { A = \"2\" }")
@@ -13715,7 +14103,11 @@ args = 7
                 "network_requests = [\"a.example\"]",
                 "network_requests = [\"b.example\"]",
             )
-            .replace("herdr_agent = \"agent-a\"", "herdr_agent = \"agent-b\"");
+            .replace("herdr_agent = \"agent-a\"", "herdr_agent = \"agent-b\"")
+            .replace(
+                "ignore_egress = [\"q.example\"]",
+                "ignore_egress = [\"r.example\"]",
+            );
         let fixture = Fixture::new();
         fixture.user(base).project(&project_body);
         let report = fixture.load().unwrap();
@@ -13726,13 +14118,15 @@ args = 7
                 ToolField::InteractiveShell,
                 ToolField::Env,
                 ToolField::NetworkRequests,
-                ToolField::HerdrAgent
+                ToolField::HerdrAgent,
+                ToolField::IgnoreEgress
             ],
-            "herdr_agent is reported after network_requests; the mounts → herdr_agent tail is \
+            "ignore_egress is reported last; the mounts → herdr_agent tail is \
              `whole_definition_merge_never_fills_user_omissions`'s, not this fixture's"
         );
         assert_eq!(ToolField::Env.as_str(), "env");
         assert_eq!(ToolField::HerdrAgent.as_str(), "herdr_agent");
+        assert_eq!(ToolField::IgnoreEgress.as_str(), "ignore_egress");
     }
 
     #[test]

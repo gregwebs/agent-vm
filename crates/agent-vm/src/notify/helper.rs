@@ -939,7 +939,13 @@ impl Driver {
         }
     }
 
+    /// Fold one entry in as [`RefusalEntry::as_announced`] sees it (ADR-0088): the
+    /// `seen` watermark, the coalescer and its replay all work in announced counts,
+    /// which is the same number the prompt's signals carry, so a banner never
+    /// counts an attempt the prompt was told to ignore.
     fn fold_entry(&mut self, entry: &RefusalEntry) {
+        let entry = entry.as_announced();
+        let entry = entry.as_ref();
         let known = self.seen.get(&entry.id).copied().unwrap_or(0);
         if entry.count <= known {
             return;
