@@ -4991,16 +4991,16 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             // #739 finding 1: the commit re-reads the project config revision it
-            // reviewed, once before any byte is staged and once as the final check
-            // before the rename. A mutant that skips it records approvals for a
-            // config the operator never saw.
+            // reviewed, through the admitted store descriptor, once before any byte is
+            // staged and once as the final check before the rename. A mutant that skips
+            // it records approvals for a config the operator never saw.
             name: r#"config-approve-revision-fence-skipped"#,
             path: r#"crates/agent-vm/src/config_pins/store.rs"#,
-            old: r#"    match revision {
-        Some(revision) => revision.verify(config),
+            old: r#"    match fence {
+        Some(fence) => fence.verify_revision(dir),
         None => Ok(()),
     }"#,
-            new: r#"    match revision {
+            new: r#"    match fence {
         Some(_) => Ok(()),
         None => Ok(()),
     }"#,
@@ -5011,19 +5011,47 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            // #863 B08: the revision fence compares the re-opened file's identity. A
+            // mutant that skips it accepts a config replaced by a same-bytes copy (a new
+            // inode), which the digest alone cannot see.
+            name: r#"config-approve-revision-identity-unchecked"#,
+            path: r#"crates/agent-vm/src/config_pins.rs"#,
+            old: r#"        if opened.identity() != self.identity {"#,
+            new: r#"        if false && opened.identity() != self.identity {"#,
+            run: Run::AgentBin(
+                r#"config_cmd::tests::a_reviewed_config_replaced_by_identical_bytes_refuses_and_writes_nothing"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #863 B08: the revision fence compares the re-read bytes' digest. A mutant
+            // that skips it accepts a config rewritten in place (same inode).
+            name: r#"config-approve-revision-digest-unchecked"#,
+            path: r#"crates/agent-vm/src/config_pins.rs"#,
+            old: r#"        if ContentHash::of(&bytes) != self.digest {"#,
+            new: r#"        if false && ContentHash::of(&bytes) != self.digest {"#,
+            run: Run::AgentBin(
+                r#"config_cmd::tests::a_project_config_replaced_during_the_review_refuses_and_writes_nothing"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             // #739 finding 1: a commit that records a review takes `config.lock`
-            // before `pins.lock` and holds both through the manifest rename, so no
-            // config writer can publish a replacement between the revision check
-            // and the publication. A mutant that drops the pair leaves that writer
-            // free in exactly the interval the review found.
+            // (through `ProjectConfigStore`'s `ReviewFence`) before `pins.lock` and holds
+            // both through the manifest rename, so no config writer can publish a
+            // replacement between the revision check and the publication. A mutant that
+            // drops the pair leaves that writer free in exactly the interval the review
+            // found.
             name: r#"config-approve-config-lock-pair-dropped"#,
             path: r#"crates/agent-vm/src/config_pins/store.rs"#,
-            old: r#"        let config_lock = match revision {
-            Some(_) => Some(open_config_lock(&dir, lock_wait)?),
+            old: r#"        let config_lock = match &fence {
+            Some(fence) => Some(fence.acquire(&dir, lock_wait)?),
             None => None,
         };"#,
-            new: r#"        let config_lock = match revision {
-            Some(_) if false => Some(open_config_lock(&dir, lock_wait)?),
+            new: r#"        let config_lock = match &fence {
+            Some(fence) if false => Some(fence.acquire(&dir, lock_wait)?),
             None | Some(_) => None,
         };"#,
             run: Run::AgentTest(
