@@ -4819,7 +4819,7 @@ fn ledger() -> Vec<Row> {
             // justify them, and a retry that reports `Absent`.
             name: r#"pin-removal-marker-after-unlink"#,
             path: r#"crates/agent-vm/src/project_config_writer.rs"#,
-            old: r#"        before_unlink()?;
+            old: r#"        pin_steps.before_unlink(&held)?;
         rustix::fs::unlinkat(&store.fd, OsStr::new(CONFIG_FILE), AtFlags::empty()).map_err(
             |error| {
                 anyhow!(
@@ -4836,7 +4836,7 @@ fn ledger() -> Vec<Row> {
                 )
             },
         )?;
-        before_unlink()?;"#,
+        pin_steps.before_unlink(&held)?;"#,
             run: Run::AgentTest(
                 r#"config_rm_crash"#,
                 r#"a_crash_at_each_removal_state_change_leaves_the_announced_state"#,
@@ -4849,9 +4849,9 @@ fn ledger() -> Vec<Row> {
             // must finish the removal. A mutant that reports `Absent` is the defect:
             // exit 0, "nothing was removed", approvals still staged.
             name: r#"pin-removal-retry-reports-absent"#,
-            path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
-            old: r#"            if let Observation::Pending = observation {"#,
-            new: r#"            if let Some(Observation::Pending) = None::<Observation> {"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"                if let Observation::Pending = observation {"#,
+            new: r#"                if let Some(Observation::Pending) = None::<Observation> {"#,
             run: Run::AgentTest(
                 r#"config_rm_crash"#,
                 r#"a_crash_at_each_removal_state_change_leaves_the_announced_state"#,
@@ -4865,9 +4865,15 @@ fn ledger() -> Vec<Row> {
             // `Absent` there never sweeps the snapshot bytes the crash left, so the
             // state the finding describes survives every retry.
             name: r#"pin-removal-sweep-leftovers-unresumed"#,
-            path: r#"crates/agent-vm/src/config_cmd/rm.rs"#,
-            old: r#"            return sweep_leftovers(&pins, &config_path, &mut err);"#,
-            new: r#"            return Ok(0);"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"                Ok(ConfigAndPinsRemoval::Absent {
+                    dir,
+                    leftovers: pins.sweep_leftovers(),
+                })"#,
+            new: r#"                Ok(ConfigAndPinsRemoval::Absent {
+                    dir,
+                    leftovers: Ok(LeftoverSweep::Untouched),
+                })"#,
             run: Run::AgentTest(
                 r#"config_rm_crash"#,
                 r#"a_kill_inside_the_sweep_is_swept_by_the_next_removal"#,
@@ -4885,11 +4891,11 @@ fn ledger() -> Vec<Row> {
             old: r#"            write_sweep_report(&mut err, &dir, &swept)?;
             Ok(0)
         }
-        PinOutcome::Failed { dir, reason } => {"#,
+        ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure } => {"#,
             new: r#"            write_sweep_report(&mut err, &dir, &swept)?;
             if swept.complete() { Ok(0) } else { Ok(1) }
         }
-        PinOutcome::Failed { dir, reason } => {"#,
+        ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure } => {"#,
             run: Run::AgentTest(
                 r#"config_rm_crash"#,
                 r#"a_sweep_stopped_at_its_bound_is_resumed_instead_of_failing_the_removal"#,

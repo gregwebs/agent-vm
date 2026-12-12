@@ -77,7 +77,7 @@ use crate::host_paths::{
 };
 use crate::project_config::{ProjectTierPaths, check_store_alias};
 use crate::project_config_writer::route::{self, InspectError, StoreDir, StoreFence};
-use crate::project_config_writer::{Level, ReviewAuthority, ReviewFence};
+use crate::project_config_writer::{ConfigLockHeld, Level, ReviewAuthority, ReviewFence};
 
 /// How long the commit path (`approve`, `reset`) waits for `pins.lock` (R15).
 const COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1492,13 +1492,23 @@ impl PinStore {
     /// An absent manifest is marked too, and the generation the marker advances
     /// past is what fences a first-use review that observed the empty store. No
     /// directory or lock is created when the store directory itself is absent.
+    ///
+    /// Takes the proof that the caller holds `config.lock` in this store (ADR-0078
+    /// D7); only `ProjectConfigStore` can produce one, and a proof for another store
+    /// is refused as `Displaced`.
     pub(crate) fn mark_removal(
         &self,
+        held: &ConfigLockHeld,
         observation: PinObservation<'_>,
     ) -> Result<PinStart, WriteError> {
         let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(PinStart::NoStore);
         };
+        // The pin walk must have reached the store whose `config.lock` the caller holds:
+        // a lock taken in one store is no proof for another (#863, OPEN-8).
+        if !held.binds(dir.store_dir_id) {
+            return Err(WriteError::Displaced);
+        }
         if let PinObservation::Observed(expected) = observation
             && expected.store_dir_id != Some(dir.store_dir_id)
         {
@@ -1626,10 +1636,23 @@ impl PinStore {
     /// directory. A refused or failed step before the finalize leaves the marker
     /// rotating, so the store stays fail-closed and the next `config rm` finishes
     /// it.
-    pub(crate) fn finish_removal(&self, mark: &PinMark) -> Result<PinRemove, WriteError> {
+    ///
+    /// Takes the proof that the caller holds `config.lock` in this store (ADR-0078
+    /// D7); only `ProjectConfigStore` can produce one, and a proof for another store
+    /// is refused as `Displaced`.
+    pub(crate) fn finish_removal(
+        &self,
+        held: &ConfigLockHeld,
+        mark: &PinMark,
+    ) -> Result<PinRemove, WriteError> {
         let Some(dir) = PinStoreDir::open(&self.route)? else {
             return Ok(PinRemove::Absent);
         };
+        // The pin walk must have reached the store whose `config.lock` the caller holds:
+        // a lock taken in one store is no proof for another (#863, OPEN-8).
+        if !held.binds(dir.store_dir_id) {
+            return Err(WriteError::Displaced);
+        }
         let lock = lock_for_removal(&dir)?;
         finish_removal_locked(
             &dir,
