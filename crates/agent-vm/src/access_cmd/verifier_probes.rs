@@ -92,6 +92,7 @@ async fn start(
             project: &project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
         },
     )
     .await;

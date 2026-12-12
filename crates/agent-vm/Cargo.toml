@@ -93,7 +93,7 @@ futures = "0.3"
 base64 = "0.22"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 # Parses `~/.config/agent-vm/credentials.yaml` (#161) — untrusted input that
 # decides which origins may receive a real credential, so the parser choice is
 # a security decision, not an ergonomic one. `serde-saphyr` is picked over the

@@ -50,6 +50,7 @@ mod host_cli;
 mod host_credential;
 mod host_paths;
 mod host_signals;
+mod ignores;
 mod image_acquire;
 mod image_build;
 mod image_capabilities;

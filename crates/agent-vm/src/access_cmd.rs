@@ -551,13 +551,20 @@ fn print_table(
                 seen_at(entry.first_ms),
                 seen_at(entry.last_ms),
                 row.state.label().to_owned(),
-                action(
-                    entry,
-                    &row.snapshot.info.id,
-                    row.state,
-                    allowances,
-                    live.get(row.snapshot.info.id.as_str()),
-                    doubled.contains(&(row.snapshot.info.id.as_str(), entry.id.as_str())),
+                // The action is unchanged by an ignore: the destination is still
+                // refused, so the allow command still applies. The mark only says
+                // why nothing announced this row.
+                format!(
+                    "{}{}",
+                    crate::ignores::action_prefix(entry),
+                    action(
+                        entry,
+                        &row.snapshot.info.id,
+                        row.state,
+                        allowances,
+                        live.get(row.snapshot.info.id.as_str()),
+                        doubled.contains(&(row.snapshot.info.id.as_str(), entry.id.as_str())),
+                    )
                 ),
             ]
         })

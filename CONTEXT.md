@@ -1370,6 +1370,22 @@ stroke clears the line. It answers through the same live grant as
 
 _Avoid_: "block prompt"; "pausing the guest".
 
+**Ignored destination**: an exact hostname whose **network denials** are recorded
+but never announced — no hint line, no **access prompt**, no notification. It
+grants nothing: the destination stays refused, and `agent-vm access` still lists
+its refusals, marked ignored and naming where the ignore came from. An ignored
+refusal uses up nothing, so a later refusal of another destination is announced as
+if the ignored one never happened. Only a network denial of a name can be ignored;
+an address, a policy lock, a credential refusal and a GitHub repository refusal
+cannot. Ignoring is not a third answer beside allow and refuse — refusal is the
+default, and an ignore only changes whether it is announced. An ignore never
+refuses: when a launch's authority grants a name that something also ignores, the
+name is allowed and the ignore has nothing to act on. One tool declaration that
+both requests and ignores a name contradicts itself and is refused.
+
+_Avoid_: "ignored domain" (the unit is an exact name, not a suffix); "silenced" or
+"hidden" (it is shown in `access`); "blocked".
+
 **Refusal ID**: the 8-hex ID of one entry in the **project refusal log**,
 derived once from the session and the entry's key — the kind, the destination,
 and, for a credential refusal, the credential refused — and then stored, never

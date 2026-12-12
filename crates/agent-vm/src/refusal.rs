@@ -38,6 +38,14 @@ pub(crate) const MAX_NAME_BYTES: usize = 253;
 /// Every other stored string (protocol, site, layer) is a short wire token.
 const MAX_FIELD_BYTES: usize = 32;
 
+/// The largest encoded entry this build keeps in a session that declared ignores
+/// (ADR-0088 B4).
+///
+/// Well under a 512th of the 1 MiB reply bound, and above every row this build
+/// could write without a forged full name in the key: 254 bytes of key, 253 of
+/// evidence, a 179-byte mark and the longest numbers come to 1,093.
+pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 2_046;
+
 /// The prefix of the ID hash input. Versioned so a later rule can change the
 /// derivation without ever colliding with an ID from this one.
 const ID_DOMAIN: &str = "agent-vm/refusal-id/v1";
@@ -323,7 +331,7 @@ impl GuestName {
 }
 
 /// Cut `text` at or below `limit` without splitting a character.
-fn floor_char_boundary(text: &str, limit: usize) -> usize {
+pub(crate) fn floor_char_boundary(text: &str, limit: usize) -> usize {
     let mut end = limit.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
@@ -332,7 +340,7 @@ fn floor_char_boundary(text: &str, limit: usize) -> usize {
 }
 
 /// One coalesced refusal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct RefusalEntry {
     pub(crate) id: String,
     pub(crate) key: EntryKey,
@@ -361,11 +369,141 @@ pub(crate) struct RefusalEntry {
     /// later without re-reading the runtime's log.
     pub(crate) last_revision: u64,
     pub(crate) count: u64,
+    /// How many of [`Self::count`] were **ignored** attempts, and which tool
+    /// declared the ignore. Absent for a row nothing ignored, and in every row an
+    /// older build wrote.
+    ///
+    /// On the row rather than on the session: an ignore set never changes after
+    /// launch, so this is everything `access`, the prompt and the notifier need,
+    /// and `count - ignored.count` is the announced count of a mixed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ignored: Option<crate::ignores::Ignored>,
     pub(crate) first_ms: i64,
     pub(crate) last_ms: i64,
 }
 
+/// One entry's fields, decoded with a chosen mark decoder.
+///
+/// The mark is the only field whose decoder differs by boundary: the socket wire's
+/// tagged envelope buffers its payload, so it walks the value
+/// ([`crate::ignores::LenientMark`]), while the project log is a direct parser and
+/// captures it raw ([`crate::ignores::RawMark`], a textual skip). One field list, so
+/// a field added here is a compile error in both conversions below rather than a
+/// silent gap in one of the two boundaries.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "M: Deserialize<'de> + Default"))]
+pub(crate) struct EntryFields<M> {
+    id: String,
+    key: EntryKey,
+    layer: String,
+    last_site: String,
+    last_ip: Option<IpAddr>,
+    name: Option<GuestName>,
+    #[serde(default)]
+    last_location: Option<String>,
+    #[serde(default)]
+    last_reason: Option<String>,
+    last_revision: u64,
+    count: u64,
+    #[serde(default)]
+    ignored: M,
+    first_ms: i64,
+    last_ms: i64,
+}
+
+impl<M: Into<Option<crate::ignores::Ignored>>> From<EntryFields<M>> for RefusalEntry {
+    fn from(fields: EntryFields<M>) -> Self {
+        Self {
+            id: fields.id,
+            key: fields.key,
+            layer: fields.layer,
+            last_site: fields.last_site,
+            last_ip: fields.last_ip,
+            name: fields.name,
+            last_location: fields.last_location,
+            last_reason: fields.last_reason,
+            last_revision: fields.last_revision,
+            count: fields.count,
+            ignored: fields.ignored.into(),
+            first_ms: fields.first_ms,
+            last_ms: fields.last_ms,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RefusalEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        EntryFields::<crate::ignores::LenientMark>::deserialize(deserializer).map(Into::into)
+    }
+}
+
+/// One session's fields, decoded with the same chosen mark decoder.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "M: Deserialize<'de> + Default"))]
+pub(crate) struct SnapshotFields<M> {
+    info: SessionInfo,
+    rev: u64,
+    ended_ms: Option<i64>,
+    heartbeat_ms: Option<i64>,
+    suppressed: u64,
+    lost: u64,
+    gap: bool,
+    entries: Vec<EntryFields<M>>,
+}
+
+impl<M: Into<Option<crate::ignores::Ignored>>> From<SnapshotFields<M>> for SessionSnapshot {
+    fn from(fields: SnapshotFields<M>) -> Self {
+        Self {
+            info: fields.info,
+            rev: fields.rev,
+            ended_ms: fields.ended_ms,
+            heartbeat_ms: fields.heartbeat_ms,
+            suppressed: fields.suppressed,
+            lost: fields.lost,
+            gap: fields.gap,
+            entries: fields.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SnapshotFields::<crate::ignores::LenientMark>::deserialize(deserializer).map(Into::into)
+    }
+}
+
 impl RefusalEntry {
+    /// How many of [`Self::count`] attempts were **announced**: every one that was
+    /// not ignored.
+    ///
+    /// The one number the three announcement seams read (ADR-0088): a row that
+    /// mixed an ignored attempt with an announced one must be asked about, counted
+    /// and posted only for the latter.
+    pub(crate) fn announced_count(&self) -> u64 {
+        match &self.ignored {
+            Some(mark) => self.count.saturating_sub(mark.count),
+            None => self.count,
+        }
+    }
+
+    /// The entry as the announcement seams see it: unchanged when nothing about it
+    /// was ignored, otherwise a copy whose `count` is
+    /// [`Self::announced_count`].
+    ///
+    /// Borrowed in the common case, because every seam folds whole snapshots: a
+    /// session with no ignores must not pay a clone per row per tick. The
+    /// aggregate facts stay the row's own (its site, its address); only the count
+    /// is the announced one, so a question or a banner still describes the
+    /// destination the table shows.
+    pub(crate) fn as_announced(&self) -> std::borrow::Cow<'_, Self> {
+        if self.ignored.is_none() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut announced = self.clone();
+        announced.count = self.announced_count();
+        std::borrow::Cow::Owned(announced)
+    }
+
     /// The table's destination cell (#501 slice 3 §7.4).
     ///
     /// The destination is what an allowance would have to name, so it comes first
@@ -568,7 +706,10 @@ pub(crate) struct SessionInfo {
 /// One session, whole. The same shape is the in-memory value, the log's record
 /// and the `list` reply, so nothing has to be translated at a boundary and a
 /// field cannot exist on one side only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Deserialize` is written by hand (see [`SnapshotFields`]) only to choose the
+/// mark's decoder: the wire buffers and walks, the log captures raw.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SessionSnapshot {
     pub(crate) info: SessionInfo,
     /// Bumped by every change. Absolute updates carry it, so a subscriber can
@@ -625,11 +766,35 @@ pub(crate) struct Update {
     pub(crate) gap: bool,
 }
 
+/// Whether one ingest may be announced, and what the once-per-session hint would
+/// name.
+///
+/// Not `bool`: the hint names a destination, and a caller that must decide
+/// "announce or not" from a loss also needs the record's own destination — an
+/// attempt that could not be kept still happened, and counting `lost` is not a
+/// reason to burn the hint's once-ness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ingested {
+    /// Not ignored: the hint may fire, naming this destination.
+    Announced(Option<String>),
+    /// Recorded but not announced — an ignored attempt, or a suppressed count.
+    Quiet,
+}
+
 /// One live session's entries, counters and revision.
 #[derive(Debug)]
 pub(crate) struct SessionRefusals {
     snapshot: SessionSnapshot,
     index: HashMap<EntryKey, usize>,
+    /// This launch's declared ignores, fixed before the first record. Empty
+    /// for a session with no declarations and for every test fixture that has
+    /// none.
+    ignores: crate::ignores::DeclaredIgnores,
+    /// Test-only: how many IDs this session has drawn, so a test can prove the
+    /// capacity refusal happens before that work rather than merely giving the
+    /// same answer.
+    #[cfg(test)]
+    id_assignments: std::cell::Cell<u64>,
 }
 
 impl SessionRefusals {
@@ -637,6 +802,9 @@ impl SessionRefusals {
         Self {
             snapshot: SessionSnapshot::new(info),
             index: HashMap::new(),
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            #[cfg(test)]
+            id_assignments: std::cell::Cell::new(0),
         }
     }
 
@@ -651,16 +819,36 @@ impl SessionRefusals {
             .enumerate()
             .map(|(position, entry)| (entry.key.clone(), position))
             .collect();
-        Self { snapshot, index }
+        Self {
+            snapshot,
+            index,
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            #[cfg(test)]
+            id_assignments: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Fix this launch's ignore set. Called once, before the feed follows the
+    /// runtime: nothing may change it afterwards, which is what lets the row carry
+    /// its own mark.
+    pub(crate) fn with_ignores(mut self, ignores: crate::ignores::DeclaredIgnores) -> Self {
+        self.ignores = ignores;
+        self
     }
 
     pub(crate) fn snapshot(&self) -> SessionSnapshot {
         self.snapshot.clone()
     }
 
-    /// Fold one runtime record in. `None` when it changes nothing (a record from
-    /// before this session started), so the caller does not notify or persist.
-    pub(crate) fn ingest(&mut self, record: &NetworkLogRecord) -> Option<Update> {
+    /// Fold one runtime record in: the update to publish, plus whether this
+    /// attempt is *announced*, which is what the once-per-session hint needs.
+    ///
+    /// `None` when it changes nothing (a record from before this session
+    /// started), so the caller neither notifies nor persists.
+    pub(crate) fn ingest_attempt(
+        &mut self,
+        record: &NetworkLogRecord,
+    ) -> Option<(Update, Ingested)> {
         let at_ms = record.t.timestamp_millis();
         if at_ms < self.snapshot.info.started_ms {
             // The sandbox name carries the launcher PID, and a PID is reused. A
@@ -673,7 +861,9 @@ impl SessionRefusals {
             NetworkLogEvent::Suppressed(suppressed) => {
                 self.snapshot.suppressed =
                     self.snapshot.suppressed.saturating_add(suppressed.count);
-                Some(self.bump(None))
+                // A suppressed count names no destination and is not an
+                // announcement: the runtime already decided not to write it.
+                Some((self.bump(None), Ingested::Quiet))
             }
             // Required by `NetworkLogEvent`'s `#[non_exhaustive]`, and
             // unreachable for a record that decoded at all: an unknown `event`
@@ -684,7 +874,14 @@ impl SessionRefusals {
         }
     }
 
-    fn ingest_refusal(&mut self, refusal: &NetworkRefusal, at_ms: i64) -> Update {
+    /// [`Self::ingest_attempt`] without the announcement, for the tests that only
+    /// ask whether anything moved.
+    #[cfg(test)]
+    pub(crate) fn ingest(&mut self, record: &NetworkLogRecord) -> Option<Update> {
+        self.ingest_attempt(record).map(|(update, _)| update)
+    }
+
+    fn ingest_refusal(&mut self, refusal: &NetworkRefusal, at_ms: i64) -> (Update, Ingested) {
         let layer = wire(refusal.layer);
         let kind = classify(refusal.site, refusal.layer);
         // The three refusal facts are set on a `secret-violation` record only, and
@@ -712,49 +909,117 @@ impl SessionRefusals {
             .as_deref()
             .filter(|name| !name.is_empty())
             .map(|name| GuestName::new(name, wire(refusal.name_source)));
+        let site = wire(refusal.site);
+        // Asked of this one record, never of the aggregate row: a row keeps its
+        // first `name`, and an SNI attempt and an HTTP `Host` attempt can share one
+        // `Host` row, so a row-level answer would mark attempts it never saw.
+        let ignored_by =
+            crate::ignores::ignored_by(&self.ignores, &key, &layer, &site, name.as_ref());
+        // The hint's own destination, taken from the record either way: a lost
+        // attempt still happened, and 512 ignored rows must not swallow the first
+        // announcement that is not ignored.
+        let announcement = if ignored_by.is_some() {
+            Ingested::Quiet
+        } else {
+            Ingested::Announced(key.destination.hint_target())
+        };
+
         if let Some(position) = self.index.get(&key).copied() {
-            let entry = &mut self.snapshot.entries[position];
-            entry.count = entry.count.saturating_add(1);
-            entry.last_ms = at_ms;
-            entry.last_ip = refusal.dst_ip;
-            entry.last_site = wire(refusal.site);
-            entry.layer = layer;
-            entry.last_revision = refusal.revision;
+            // The candidate is built whole and the guard runs before anything is
+            // committed, so a refused update leaves the row exactly as a reader
+            // already sees it.
+            let mut candidate = self.snapshot.entries[position].clone();
+            candidate.count = candidate.count.saturating_add(1);
+            candidate.last_ms = at_ms;
+            candidate.last_ip = refusal.dst_ip;
+            candidate.last_site = site;
+            candidate.layer = layer;
+            candidate.last_revision = refusal.revision;
             // Only a record that stated a field overwrites it: evidence a later
             // record stayed silent about is still what the runtime last said.
             if last_location.is_some() {
-                entry.last_location = last_location;
+                candidate.last_location = last_location;
             }
             if last_reason.is_some() {
-                entry.last_reason = last_reason;
+                candidate.last_reason = last_reason;
             }
-            let entry = entry.clone();
-            return self.bump(Some(entry));
+            // A non-matching attempt leaves the mark alone, so a mixed row's mark
+            // counts exactly the ignored attempts and `count - ignored.count`
+            // counts exactly the announced ones.
+            if let Some(tool) = ignored_by {
+                candidate.ignored = Some(match candidate.ignored.take() {
+                    Some(mut mark) => {
+                        mark.count = mark.count.saturating_add(1);
+                        mark
+                    }
+                    None => crate::ignores::Ignored::first(tool),
+                });
+            }
+            if self.over_encoded_bound(&candidate) {
+                self.snapshot.lost = self.snapshot.lost.saturating_add(1);
+                return (self.bump(None), announcement);
+            }
+            self.snapshot.entries[position] = candidate.clone();
+            return (self.bump(Some(candidate)), announcement);
         }
+        // A new row has two bounds, and the capacity one is decided **first, before
+        // any ID is drawn**: on a full table every new key is refused the same way
+        // whatever its size, so hashing the key and scanning for an unused ID would
+        // be work with no outcome — and a launch that declared no ignores did none
+        // on this path before #895. Both refusals count one `lost` and both leave
+        // the announcement to the attempt, so no reader can tell the order.
         if self.snapshot.entries.len() >= MAX_ENTRIES_PER_SESSION {
-            // A guest can open destinations forever. Count what did not fit,
-            // rather than evicting an entry a reader is already looking at.
             self.snapshot.lost = self.snapshot.lost.saturating_add(1);
-            return self.bump(None);
+            return (self.bump(None), announcement);
         }
         let id = self.assign_id(&key);
         let entry = RefusalEntry {
             id,
             key: key.clone(),
             layer,
-            last_site: wire(refusal.site),
+            last_site: site,
             last_ip: refusal.dst_ip,
             name,
             last_location,
             last_reason,
             last_revision: refusal.revision,
             count: 1,
+            ignored: ignored_by.map(crate::ignores::Ignored::first),
             first_ms: at_ms,
             last_ms: at_ms,
         };
+        if self.over_encoded_bound(&entry) {
+            // A forged full name can make one row cost more than the reply it must
+            // fit in. Count what was not kept, rather than evicting a row a reader
+            // is already looking at.
+            self.snapshot.lost = self.snapshot.lost.saturating_add(1);
+            return (self.bump(None), announcement);
+        }
         self.index.insert(key, self.snapshot.entries.len());
         self.snapshot.entries.push(entry.clone());
-        self.bump(Some(entry))
+        (self.bump(Some(entry)), announcement)
+    }
+
+    /// B4's mixed-input guard: with declarations in this session, a row that is
+    /// already this large would overflow the socket reply or the session log once
+    /// a mark (at most 179 encoded bytes) is added to it, so the attempt is
+    /// counted as lost instead of kept.
+    ///
+    /// The bound is the encoded entry, mark included: 512 of them plus framing fit
+    /// the 1 MiB reply bound, and every row this build could already write is far
+    /// below it. The guard's cost is exactly the case it refuses — a *forged* full
+    /// name in the key, which is not clipped and not a name any allow could cover.
+    /// The bound applies to an unmarked proposal too, because then the proposal is
+    /// its own including-mark encoding.
+    ///
+    /// A session with no ignores keeps the pre-#895 behaviour exactly: no new
+    /// restriction on a launch that declared nothing, and none on reading a
+    /// historical log.
+    fn over_encoded_bound(&self, entry: &RefusalEntry) -> bool {
+        if self.ignores.is_empty() {
+            return false;
+        }
+        serde_json::to_vec(entry).is_ok_and(|encoded| encoded.len() > MAX_ENCODED_ENTRY_BYTES)
     }
 
     /// The smallest `u8` that gives an ID this session has not used.
@@ -764,6 +1029,8 @@ impl SessionRefusals {
     /// birthday probability is small but not zero. Bumping `n` is deterministic,
     /// which is what makes an ID stable across a restart from the log.
     fn assign_id(&self, key: &EntryKey) -> String {
+        #[cfg(test)]
+        self.id_assignments.set(self.id_assignments.get() + 1);
         let mut n: u8 = 0;
         loop {
             let id = refusal_id(self.snapshot.info.id.as_str(), key, n);
@@ -906,5 +1173,7 @@ pub(crate) fn classify(site: RefusalSite, layer: RefusalLayer) -> Kind {
 pub(crate) mod feed;
 pub(crate) mod log;
 
+// `session_control::tests` and `refusal::log::tests` measure their two encoders
+// against the same snapshots (ADR-0088 B4), so the fixtures are shared.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

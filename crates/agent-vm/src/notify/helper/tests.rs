@@ -247,6 +247,34 @@ async fn grant(allowances: &LiveAllowances, refusals: &LiveRefusals, ip: &str) {
     );
 }
 
+/// One SNI or HTTP `Host` refusal of `name` on 443.
+fn host_record(
+    name: &str,
+    source: NameSource,
+    site: RefusalSite,
+    revision: u64,
+) -> NetworkLogRecord {
+    NetworkLogRecord {
+        v: 1,
+        t: chrono::DateTime::from_timestamp_millis(1_760_000_000_000 + revision as i64 * 1000)
+            .expect("a timestamp"),
+        s: LogSource::Network,
+        event: NetworkLogEvent::Refusal(NetworkRefusal {
+            site,
+            layer: RefusalLayer::Tenant,
+            protocol: Protocol::Tcp,
+            dst_ip: Some("198.51.100.7".parse().unwrap()),
+            dst_port: Some(443),
+            name: Some(name.to_owned()),
+            name_source: source,
+            revision,
+            credential: None,
+            location: None,
+            reason: None,
+        }),
+    }
+}
+
 fn ingest(refusals: &LiveRefusals, ip: &str, revision: u64) {
     let mut dirty = false;
     assert!(
@@ -278,18 +306,27 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::ignoring(&[])
+    }
+
+    /// A fixture whose session declared `pairs` as ignored destinations
+    /// (ADR-0088), so the driver's folds see announced counts.
+    fn ignoring(pairs: &[(&str, &str)]) -> Self {
         let root = tempfile::tempdir().expect("a temp directory");
         let project = crate::project::ProjectDir::from_path_for_tests(root.path())
             .expect("a project directory");
         let store = StoreHandle::at_for_tests(&root.path().join("store"));
         let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
         let allowances = LiveAllowances::new(&project, store, plan);
-        let refusals = LiveRefusals::new(SessionRefusals::new(SessionInfo {
-            id: session(),
-            pid: 1,
-            started_ms: 0,
-            socket: true,
-        }));
+        let refusals = LiveRefusals::new(
+            SessionRefusals::new(SessionInfo {
+                id: session(),
+                pid: 1,
+                started_ms: 0,
+                socket: true,
+            })
+            .with_ignores(crate::ignores::DeclaredIgnores::for_tests(pairs)),
+        );
         Self {
             refusals,
             allowances,
@@ -403,6 +440,19 @@ impl Bench {
 
     fn ingest(&self, ip: &str, revision: u64) {
         ingest(&self.refusals, ip, revision);
+    }
+
+    /// One DNS refusal of `name`, as the runtime writes a refused query.
+    fn ingest_name(&self, name: &str, revision: u64) {
+        self.ingest_record(&crate::refusal::tests::dns_query(revision as i64, name));
+    }
+
+    fn ingest_record(&self, record: &NetworkLogRecord) {
+        let mut dirty = false;
+        assert!(
+            self.refusals.ingest(record, &mut dirty, 0).is_some(),
+            "every record here changes the entry"
+        );
     }
 
     async fn grant(&self, ip: &str) {
@@ -2324,4 +2374,141 @@ mod child_contract {
             "a cancelled driver never got the child's verdict, so the reap was the guard's"
         );
     }
+}
+
+/// The four names ADR-0088's `agy` declares, and the one refusal that is not
+/// ignored.
+const AGY_IGNORES: [&str; 4] = [
+    "play.googleapis.com",
+    "aicode.googleapis.com",
+    "lh3.googleusercontent.com",
+    "www.gstatic.com",
+];
+const FIFTH: &str = "fifth.example";
+
+fn agy_ignores() -> Vec<(&'static str, &'static str)> {
+    AGY_IGNORES.iter().map(|name| (*name, "agy")).collect()
+}
+
+/// T-notify-1 (ADR-0088 A1): an ignored refusal is never posted — on the live
+/// update path, on the lag-recovery path, or at the persisted `finish` flush —
+/// and an announced refusal introduced beside it still is.
+#[tokio::test(start_paused = true)]
+async fn an_ignored_refusal_is_never_posted() {
+    // (a) Live: four ignored names and one announced control, all introduced
+    // through the update path after the subscription.
+    let mut bench = Fixture::ignoring(&agy_ignores()).start(PromptMode::Immediate);
+    for name in AGY_IGNORES {
+        bench.ingest_name(name, 1);
+    }
+    bench.ingest_name(FIFTH, 1);
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    let text = banner_text(&post);
+    assert!(text.contains(FIFTH), "the control is posted: {text}");
+    for name in AGY_IGNORES {
+        assert!(!text.contains(name), "{name} is not: {text}");
+    }
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    advance(10).await;
+    assert!(
+        helper.try_command().is_none(),
+        "exactly the one post, never one per ignored name"
+    );
+
+    // (b) Forced lag: 300 ignored updates overflow the driver's 256-slot
+    // receiver, so the only way it can see either entry is the recovery
+    // snapshot — which must filter the ignored ones there too.
+    let mut bench = Fixture::ignoring(&agy_ignores()).start(PromptMode::Immediate);
+    for revision in 1..=300 {
+        bench.ingest_name(AGY_IGNORES[0], revision);
+    }
+    bench.ingest_name(FIFTH, 1);
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    let text = banner_text(&post);
+    assert!(text.contains(FIFTH), "{text}");
+    assert!(!text.contains(AGY_IGNORES[0]), "{text}");
+
+    // (c) The persisted `finish` flush: the control is owed when the session
+    // ends, and the four ignored names are in the same snapshot.
+    let mut bench = Fixture::ignoring(&agy_ignores()).start(PromptMode::Immediate);
+    bench.ingest_name(FIFTH, 1);
+    let mut helper = bench.next_child().await;
+    let first = helper.next_command().await;
+    helper.send(posted(seq_of(&first), true));
+    settle().await;
+    for name in AGY_IGNORES {
+        bench.ingest_name(name, 1);
+    }
+    // A later count for the control leaves the payload dirty; flood control holds
+    // the post back, so the finish is what decides.
+    bench.ingest_name(FIFTH, 2);
+    let snapshot = bench.refusals.snapshot();
+    tokio::join!(
+        bench.handle.finish(snapshot, FinalWriteStatus::Persisted),
+        async {
+            let final_post = helper.next_command().await;
+            let text = banner_text(&final_post);
+            assert!(text.contains(FIFTH), "the control is flushed: {text}");
+            for name in AGY_IGNORES {
+                assert!(!text.contains(name), "{name} is not: {text}");
+            }
+            helper.send(posted(seq_of(&final_post), true));
+        }
+    );
+
+    // (d) Ignores only: nothing is owed, so no helper is even spawned.
+    let mut bench = Fixture::ignoring(&agy_ignores()).start(PromptMode::Immediate);
+    for name in AGY_IGNORES {
+        bench.ingest_name(name, 1);
+    }
+    settle().await;
+    advance(10).await;
+    assert!(
+        bench.spawned.try_recv().is_err(),
+        "an all-ignored session posts nothing"
+    );
+}
+
+/// T-notify-2 (ADR-0088): a `Host` row that mixed an ignored SNI attempt with an
+/// announced HTTP `Host` attempt is posted once, counting only the announced
+/// attempt.
+#[tokio::test(start_paused = true)]
+async fn a_mixed_row_posts_only_its_announced_count() {
+    let mut bench = Fixture::ignoring(&[("mixed.example", "agy")]).start(PromptMode::Immediate);
+    bench.ingest_record(&host_record(
+        "mixed.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    bench.ingest_record(&host_record(
+        "mixed.example",
+        NameSource::HttpHost,
+        RefusalSite::HttpAuthority,
+        2,
+    ));
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    // The row really is mixed: two attempts, one of them ignored.
+    let snapshot = bench.refusals.snapshot();
+    assert_eq!(snapshot.entries.len(), 1, "one row for one destination");
+    assert_eq!(snapshot.entries[0].count, 2);
+    assert_eq!(
+        snapshot.entries[0].ignored.as_ref().map(|mark| mark.count),
+        Some(1)
+    );
+    // The banner's count suffix is rendered for anything above one, so its
+    // absence is exactly "the payload counts the announced attempt".
+    let text = banner_text(&post);
+    assert!(text.contains("mixed.example"), "{text}");
+    assert!(
+        !text.contains('\u{d7}'),
+        "the banner counts the one announced attempt: {text}"
+    );
 }

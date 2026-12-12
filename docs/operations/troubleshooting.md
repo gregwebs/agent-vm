@@ -231,6 +231,56 @@ The report is advisory, not enforcement: it neither blocks a launch nor promises
 that a host substitution exists. Your decision whether to remove or rotate a
 guest-managed credential.
 
+## A tool keeps announcing refusals it does not need
+
+Some tools dial hosts they do not need, and each refusal is announced once. If the
+tool works without those hosts, **add one field to the declaration that already
+wins the tool's verb** — not a new `[[tools]]` block, and not a replacement:
+
+1. Run `agent-vm doctor` and find the row for **the verb you launch**
+   (`1. agy -> ...`). Its `source=` column names the declaration that wins it:
+   `source=user:<file>`, `source=project:<file>`, or `source=sourced:<alias>:<file>`
+   for a file the project sources. Two cases have no file to edit yet:
+   - `source=built-in` means no file's declaration wins **this** verb. (A
+     qualified same-name declaration can still exist — doctor lists it as its own
+     row, e.g. `home:shell` beside the built-in `shell`.) For a tool other than
+     `shell`, `agent-vm tools print <name> >> ~/.config/agent-vm/config.toml`
+     writes the shipped definition into your user config, and because nothing else
+     declares that name, the bare verb you already launch is the one you just
+     edited.
+   - **The bare `shell` verb is special.** A user or sourced `shell` never claims
+     the bare route — it is reachable only as `home:shell` (or `<alias>:shell`) —
+     so `tools print shell` plus steps 2–3 changes `home:shell`, not the `shell`
+     you ran. Either launch `agent-vm home:shell` after that edit, or declare
+     `shell` in the **project** config (`agent-vm config edit`), which does claim
+     the bare route; then keep launching `agent-vm shell`.
+2. Open that file and find the `[[tools]]` block whose `name` is the tool.
+3. Add the `ignore_egress` line inside that block and leave every other field as it
+   is:
+
+   ```toml
+   [[tools]]
+   name = "agy"
+   command = "agy"
+   args = ["--profile", "work"]                  # keep: replacing the block drops it
+   network_requests = ["api.example.com"]        # keep: the tool's own authority
+   ignore_egress = ["aicode.googleapis.com", "play.googleapis.com"]
+   ```
+
+A second declaration of the same name in one file is a load error, and replacing
+the block silently drops its `args` and `network_requests` — the shipped `agy`
+template declares both.
+
+The refusals stay refused and stay listed in `agent-vm access`, marked
+`ignored (tool agy)`; the eligible ones are simply not announced — no hint, no
+question, no banner. An ignore never widens what the guest can reach, which is what
+allowing the name would do. It covers an exact hostname on every port, so a
+subdomain needs its own entry. Only an attempt an allowance could name is ignored
+(a DNS query or a TLS name), so a plain HTTP `Host` attempt of that name can still
+be announced, and an address, a policy lock or a credential refusal cannot be
+covered at all.
+See [Ignoring a refused hostname](refusals.md#ignoring-a-refused-hostname).
+
 ## Recovering from a forward-migrated microsandbox db
 
 sea-orm migrations in microsandbox are one-way. If a newer, separately

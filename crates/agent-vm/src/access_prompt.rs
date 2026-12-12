@@ -312,10 +312,13 @@ impl Prompt {
 
     fn build(feed: Feed, size: Size, timings: relay::Timings, route_hints: bool) -> Self {
         let (snapshot, refusals) = feed.refusals.subscribe();
+        // The announced counts, for the same reason the signals below use them: a
+        // row that is all ignored has announced nothing, and baselining its full
+        // count would let a later announced attempt look already announced.
         let baseline = snapshot
             .entries
             .iter()
-            .map(|entry| (entry.id.clone(), entry.count))
+            .map(|entry| (entry.id.clone(), entry.announced_count()))
             .collect();
         let answers = feed.allowances.subscribe_answers();
         // Both lines are routed only when stderr is the same terminal the prompt
@@ -350,15 +353,29 @@ impl Prompt {
         // R6/B1: the snapshot is the baseline, so a refusal that existed before this
         // subscription (a retry of an older entry) can never become a question — or
         // a banner. Every entry is named, not only the ones the prompt can see.
+        //
+        // An entry with nothing announced is not named at all (ADR-0088): there is
+        // no announced count to baseline, and `Baselined { count: 0 }` would tell
+        // the notifier a zero was seen.
         let now = Instant::now();
         for entry in &snapshot.entries {
-            prompt.relay.baseline(&entry.id, entry.count, now);
+            let announced = entry.announced_count();
+            if announced > 0 {
+                prompt.relay.baseline(&entry.id, announced, now);
+            }
         }
         prompt
     }
 
     /// Fold one refusal in: baseline it, or ask about it.
+    ///
+    /// The entry is taken as [`crate::refusal::RefusalEntry::as_announced`] sees it,
+    /// so an ignored attempt never advances the watermark, never offers a question
+    /// and never creates one (ADR-0088): the counts this seam compares, queues and
+    /// signals are all announced counts.
     fn consider(&mut self, entry: &crate::refusal::RefusalEntry, now: Instant) {
+        let entry = entry.as_announced();
+        let entry = entry.as_ref();
         let previous = self.baseline.get(&entry.id).copied().unwrap_or(0);
         if entry.count <= previous {
             return;
@@ -483,7 +500,7 @@ impl Prompt {
                 self.baseline = snapshot
                     .entries
                     .iter()
-                    .map(|entry| (entry.id.clone(), entry.count))
+                    .map(|entry| (entry.id.clone(), entry.announced_count()))
                     .collect();
                 self.trace_phase();
             }

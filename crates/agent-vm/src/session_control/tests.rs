@@ -35,6 +35,7 @@ async fn start_live(session: &ProjectSession) -> LiveSession {
             project: &project,
             store,
             plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
         },
     )
     .await
@@ -2125,4 +2126,139 @@ async fn the_session_s_own_answer_is_not_refused_by_its_own_ending() {
         "an answer the operator already gave is not refused by the ending: {grant:?}"
     );
     live.finish().await;
+}
+
+/// T-snap-1 (ADR-0088 B4): the two worst snapshots — 512 maximal marked rows and
+/// the near-cap mixed one — fit the `Session` and `Snapshot` replies after
+/// encoding, and decode back with every entry, count and mark.
+///
+/// The bounds are §2.4's: 560,438 / 560,439 for the marked case (311 bytes of
+/// framing, 512 maximal 1,093-byte rows and 511 commas, plus the reply's own one
+/// byte for the `Snapshot` tag) and 1,048,374 / 1,048,375 for the mixed one.
+#[tokio::test]
+async fn marked_and_mixed_snapshots_fit_the_reply_bound() {
+    let marked = crate::refusal::tests::maximal_marked_snapshot();
+    let session_reply = Reply::Session {
+        v: CLIENT_READ_VERSION,
+        session: marked.clone(),
+    }
+    .encode();
+    let snapshot_reply = Reply::Snapshot {
+        v: CLIENT_READ_VERSION,
+        session: marked.clone(),
+    }
+    .encode();
+    assert!(
+        session_reply.len() <= 560_438,
+        "a session reply: {} bytes",
+        session_reply.len()
+    );
+    assert!(
+        snapshot_reply.len() <= 560_439,
+        "a snapshot reply: {} bytes",
+        snapshot_reply.len()
+    );
+    assert!(session_reply.len() <= MAX_REPLY_BYTES);
+    for bytes in [&session_reply, &snapshot_reply] {
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let line = read_reply_line(std::path::Path::new("<test>"), &mut reader)
+            .await
+            .expect("a reply this build wrote is a reply it reads")
+            .expect("one line");
+        let decoded: Reply = serde_json::from_str(&line).expect("the reply decodes");
+        let session = match decoded {
+            Reply::Session { session, .. } | Reply::Snapshot { session, .. } => session,
+            other => panic!("unexpected reply: {}", other.kind()),
+        };
+        assert_eq!(session.entries, marked.entries, "every mark recovered");
+    }
+
+    // The near-cap mixed snapshot, whose rows are larger but fewer bytes in total
+    // than a forged unguarded input could reach.
+    let mixed = crate::refusal::tests::near_cap_mixed();
+    // The bound is pinned here as the documented literal, not read back from the
+    // implementation: a change to the constant has to be a change to this line.
+    assert_eq!(mixed.row_bound, 2_046);
+    assert_eq!(
+        mixed.snapshot.entries.len(),
+        mixed.intended_rows,
+        "every row the fixture meant to admit was admitted"
+    );
+    assert_eq!(
+        mixed.admitted_row_bytes, mixed.row_bound,
+        "a row at exactly the bound is admitted, so the guard is `>`, not `>=`"
+    );
+    assert_eq!(mixed.lost, 2, "the over-limit new row and update are lost");
+    assert_eq!(
+        mixed.accepted_before, mixed.accepted_after,
+        "neither over-limit attempt changes an accepted row"
+    );
+    assert!(
+        mixed.update_was_entryless,
+        "a refused update publishes no row"
+    );
+    assert!(
+        mixed.update_left_row_unchanged,
+        "and leaves the row it aimed at byte for byte as it was"
+    );
+    assert!(
+        mixed.widened_row_bytes > mixed.row_bound,
+        "the same-key update really does cross the bound: {}",
+        mixed.widened_row_bytes
+    );
+    assert_eq!(mixed.solo_lost, 1, "and with room the guard refuses it");
+    assert_eq!(mixed.solo_entries, 0);
+    assert_eq!(
+        mixed.unmarked_row_bytes,
+        mixed.row_bound - crate::ignores::MAX_ENCODED_MARK_BYTES + 1
+    );
+    assert_eq!(mixed.marked_row_bytes, mixed.row_bound + 1);
+    let session_reply = Reply::Session {
+        v: CLIENT_READ_VERSION,
+        session: mixed.snapshot.clone(),
+    }
+    .encode();
+    let snapshot_reply = Reply::Snapshot {
+        v: CLIENT_READ_VERSION,
+        session: mixed.snapshot.clone(),
+    }
+    .encode();
+    assert!(
+        session_reply.len() <= 1_048_374,
+        "a mixed session reply: {} bytes",
+        session_reply.len()
+    );
+    assert!(
+        snapshot_reply.len() <= 1_048_375,
+        "a mixed snapshot reply: {} bytes",
+        snapshot_reply.len()
+    );
+    for bytes in [&session_reply, &snapshot_reply] {
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let line = read_reply_line(std::path::Path::new("<test>"), &mut reader)
+            .await
+            .expect("readable")
+            .expect("one line");
+        let decoded: Reply = serde_json::from_str(&line).expect("the reply decodes");
+        let session = match decoded {
+            Reply::Session { session, .. } | Reply::Snapshot { session, .. } => session,
+            other => panic!("unexpected reply: {}", other.kind()),
+        };
+        assert_eq!(session.entries, mixed.snapshot.entries);
+        assert_eq!(session.lost, mixed.snapshot.lost);
+        // The clipping-boundary labels come back exactly as the mark clipped them:
+        // a prefix that ends on byte 64, and one that had to lose its last scalar.
+        let marks: Vec<&str> = session
+            .entries
+            .iter()
+            .filter_map(|entry| entry.ignored.as_ref().map(|mark| mark.tool.as_str()))
+            .filter(|tool| tool.starts_with('a') || tool.starts_with('.'))
+            .collect();
+        for expected in &mixed.boundary_marks {
+            assert!(
+                marks.contains(&expected.as_str()),
+                "the boundary label {expected:?} survived the reply: {marks:?}"
+            );
+        }
+    }
 }

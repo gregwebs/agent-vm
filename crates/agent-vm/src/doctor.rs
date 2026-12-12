@@ -270,7 +270,8 @@ fn run_to(
                     .into_iter()
                     .map(Path::to_path_buf)
                     .collect();
-                let (section, failure, catalog) = describe_config(report);
+                let (section, failure, catalog) =
+                    describe_config(report, |variable| std::env::var(variable).ok());
                 (section, failure, catalog, Some(images), Some(listed))
             }
             // M8: the load's own classification, not a second unclassified read.
@@ -1288,7 +1289,16 @@ fn describe_launch_view(view: &LaunchView) -> String {
 /// The verb list is authoritative; it shows argument *counts* rather than
 /// values (a user may have mistakenly put a secret in `args`) and never
 /// resolves a path or builds an image.
-fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Option<LaunchCatalog>) {
+///
+/// `lookup` answers the one environment question the rows need: a host proxy in
+/// use turns every hostname grant into a refusal, so nothing an ignore names can
+/// be moot. It is a parameter rather than a direct
+/// [`std::env::var`] so the wording is testable without mutating the test
+/// process's environment, exactly like [`crate::network::Plan::from_args`]'s.
+fn describe_config(
+    report: ConfigReport,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (String, Option<anyhow::Error>, Option<LaunchCatalog>) {
     // Everything that needs a borrow is rendered before `report` is consumed
     // by `into_launch_catalog`.
     let tiers = format!(
@@ -1316,10 +1326,17 @@ fn describe_config(report: ConfigReport) -> (String, Option<anyhow::Error>, Opti
     out.push_str(&tiers);
     out.push_str(&sources);
     out.push_str(resolved_label);
+    // Asked once, before the rows: every row's moot decision reads this boolean,
+    // and a launch asks the same question before it refuses a hostname grant.
+    let hostname_grants_blocked = crate::network::host_proxy_blocks_hostname_grants(lookup);
     let (failure, catalog) = match report.into_launch_catalog() {
         Ok(catalog) => {
             for (index, entry) in catalog.as_slice().iter().enumerate() {
-                out.push_str(&format!("  {}. {}\n", index + 1, describe_tool(entry)));
+                out.push_str(&format!(
+                    "  {}. {}\n",
+                    index + 1,
+                    describe_tool(entry, hostname_grants_blocked)
+                ));
             }
             if catalog.has_shell_fallback() {
                 out.push_str(
@@ -1915,7 +1932,11 @@ fn describe_configured_image(image: Option<&ConfiguredImage>) -> String {
 /// paths the row's own tool does not declare, so the resolved persist count
 /// names the own count in parentheses when the two differ (`persist=3 (own
 /// 1)`); equal counts render as a bare number.
-fn describe_tool(entry: &CatalogEntry) -> String {
+///
+/// `hostname_grants_blocked` is the launch's own host-proxy decision: with a
+/// proxy in use nothing this row requests can be granted, so no ignore can be
+/// moot.
+fn describe_tool(entry: &CatalogEntry, hostname_grants_blocked: bool) -> String {
     let tool = entry.tool();
     // Both provider columns render through the same helper, in
     // `CredentialProvider::ALL` order. `credentials` is stored in *declaration*
@@ -1981,6 +2002,18 @@ fn describe_tool(entry: &CatalogEntry) -> String {
             own_requests.len()
         )
     };
+    // Moot is claimed from exactly one authority: this row's own folded launch
+    // requests. Persisted `[network]` grants, recorded project allowances, flags
+    // and live grants are not evaluated — `doctor` has no set-scope input and
+    // cannot resolve them, so claiming a grant it cannot name would be a lie. A
+    // row a launch would refuse claims nothing at all, and an ignore this fold
+    // cannot name leaves a name simply unmarked.
+    let trust_refused = entry.launch_trust().and_then(launch_refusal_note).is_some();
+    let granting = (!hostname_grants_blocked && !trust_refused && entry.is_authorized_egress())
+        .then(|| entry.network_requests());
+    let ignores = entry
+        .ignore_egress()
+        .doctor_display(tool.ignore_egress().len(), granting);
     // A blocked or unverified declaring read still loads, but every launch
     // refuses it; the row says so with the launch's own sentence (E8/V4).
     let unavailable = entry
@@ -1990,7 +2023,7 @@ fn describe_tool(entry: &CatalogEntry) -> String {
         .unwrap_or_default();
     format!(
         "{} -> \"{}\"; args={}; credentials={credentials}; \
-         provisions={provisions}; persist={persist}; source={source}{interactive_shell}{env}{herdr_agent}{requests}{unavailable}",
+         provisions={provisions}; persist={persist}; source={source}{interactive_shell}{env}{herdr_agent}{requests}{ignores}{unavailable}",
         crate::config::escape_str(entry.label()),
         crate::config::escape_str(tool.command()),
         tool.arg_count(),
@@ -4577,6 +4610,24 @@ substituted."#;
 
     // -- tool-configuration preview ---------------------------------------
 
+    /// An environment with no host proxy in it, for every row that is not about
+    /// the proxy: `cargo test`'s own environment must never decide what a doctor
+    /// test measures. A row that needs a proxy calls [`super::describe_config`]
+    /// with its own lookup.
+    fn no_proxy(_: &str) -> Option<String> {
+        None
+    }
+
+    /// [`super::describe_config`] with [`no_proxy`]. Every existing row reads
+    /// this one; only the moot row
+    /// (`doctor_row_reports_ignore_egress_and_moot_only_from_the_tools_own_requests`)
+    /// injects a proxy, and it calls [`super::describe_config`] directly.
+    fn describe_config(
+        report: ConfigReport,
+    ) -> (String, Option<anyhow::Error>, Option<LaunchCatalog>) {
+        super::describe_config(report, no_proxy)
+    }
+
     /// Build a report by loading real files: config construction is private,
     /// and a real `load` keeps the renderer test free of a duplicate schema.
     fn config_report(user: Option<&Path>, project: &Path) -> crate::config::ConfigReport {
@@ -5506,7 +5557,7 @@ credentials:
             let mut catalog = config_report(Some(user), project)
                 .into_launch_catalog()
                 .expect("one launch winner");
-            describe_tool(&catalog.take_entry("t").expect("`t` is a verb"))
+            describe_tool(&catalog.take_entry("t").expect("`t` is a verb"), false)
         };
         assert!(
             describe(&user, &project)
@@ -5537,6 +5588,134 @@ credentials:
         let row = describe(&user, &project);
         assert!(row.ends_with("; network_requests=sk-test-sensitivevalue"));
         assert_eq!(row.matches("sk-test-sensitivevalue").count(), 1);
+    }
+
+    /// ADR-0088 (`#895`): the row reports the folded ignores, marks a name that
+    /// this row's own launch requests as moot, and claims nothing it cannot
+    /// resolve. `doctor` reads **one** authority — the row's folded launch
+    /// requests — and only for a row a launch would not refuse, so a persisted
+    /// `[network]` grant, a blocked read and a host proxy each leave the name
+    /// unmarked instead of claiming a grant.
+    #[test]
+    fn doctor_row_reports_ignore_egress_and_moot_only_from_the_tools_own_requests() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let project = dir.path().join("absent-project.toml");
+        let fixture = |body: &str| {
+            write_config(&user, body);
+            // A regular, unshared file: `network_requests` is authority-bearing, so
+            // a group-readable one would carry a read verdict and suppress the very
+            // moot these rows measure.
+            std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+            config_report(Some(&user), &project)
+        };
+        let row_of = |text: &str, verb: &str| {
+            text.lines()
+                .find(|line| line.contains(&format!(". {verb} -> ")))
+                .unwrap_or_else(|| panic!("no row for {verb} in:\n{text}"))
+                .to_owned()
+        };
+        let parent_body = |requests: &str| {
+            format!(
+                "[[tools]]\nname = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\n\
+                 network_requests = [{requests}]\n\n[[tools]]\nname = \"child\"\n\
+                 command = \"child\"\nignore_egress = [\"x.example\", \"y.example\"]\n"
+            )
+        };
+
+        // The exact rows, through an injected empty lookup: no proxy, so the
+        // parent's own request makes `x.example` moot and `y.example`, which
+        // nothing requests, is not.
+        let (text, failure, _) = describe_config(fixture(&parent_body("\"x.example\"")));
+        assert!(failure.is_none(), "{text}");
+        assert!(
+            row_of(&text, "parent").ends_with(
+                "; network_requests=x.example; ignore_egress=x.example (moot: requested on \
+                 port 443),y.example (own 0)"
+            ),
+            "{}",
+            row_of(&text, "parent")
+        );
+        assert!(
+            row_of(&text, "child").ends_with("; ignore_egress=x.example,y.example"),
+            "{}",
+            row_of(&text, "child")
+        );
+
+        // The port comes from the request, not from a default: a name granted on
+        // 8443 alone says so, because a name grant is not every port.
+        let (text, _, _) = describe_config(fixture(&parent_body("\"tcp://x.example:8443\"")));
+        assert!(
+            row_of(&text, "parent").contains("x.example (moot: requested on port 8443)"),
+            "{}",
+            row_of(&text, "parent")
+        );
+        let (text, _, _) =
+            describe_config(fixture(&parent_body("\"x.example\", \"x.example:8443\"")));
+        assert!(
+            row_of(&text, "parent").contains("x.example (moot: requested on ports 443/8443)"),
+            "{}",
+            row_of(&text, "parent")
+        );
+
+        // A persisted `[network]` grant is *not* the row's authority: `doctor` has
+        // no set-scope input and a recorded hostname is skipped at launch under a
+        // host proxy, so it leaves `y.example` unmarked rather than claiming it.
+        let persisted = format!(
+            "[network]\nallow_egress = [\"y.example\"]\n\n{}",
+            parent_body("\"x.example\"")
+        );
+        let (text, failure, _) = describe_config(fixture(&persisted));
+        assert!(failure.is_none(), "{text}");
+        let parent = row_of(&text, "parent");
+        assert!(
+            parent.ends_with(
+                "; network_requests=x.example; ignore_egress=x.example (moot: requested on \
+                 port 443),y.example (own 0)"
+            ),
+            "a persisted grant is not evaluated: {parent}"
+        );
+
+        // A row a launch would refuse claims no moot at all — but it keeps both
+        // lists, because the reader still needs to see what it declares.
+        let target = dir.path().join("dotfile.toml");
+        write_config(&target, parent_body("\"x.example\""));
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(&user).unwrap();
+        std::os::unix::fs::symlink(&target, &user).unwrap();
+        let (text, failure, _) = describe_config(config_report(Some(&user), &project));
+        assert!(failure.is_none(), "{text}");
+        let parent = row_of(&text, "parent");
+        assert!(parent.contains("unavailable:"), "{parent}");
+        assert!(
+            parent.contains("; network_requests=x.example; ignore_egress=x.example,y.example"),
+            "{parent}"
+        );
+        assert!(!parent.contains("moot:"), "{parent}");
+
+        // A usable injected host proxy blocks every hostname grant, so nothing is
+        // moot — and `AGENT_VM_PROXY_FROM_ENV=off` does not un-block it, exactly as
+        // it does not lift a launch's refusal.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = fixture(&parent_body("\"x.example\""));
+        let proxied = |variable: &str| -> Option<String> {
+            match variable {
+                "HTTPS_PROXY" => Some("http://127.0.0.1:3128".to_owned()),
+                "AGENT_VM_PROXY_FROM_ENV" => Some("off".to_owned()),
+                _ => None,
+            }
+        };
+        let (text, failure, _) = super::describe_config(report, proxied);
+        assert!(failure.is_none(), "{text}");
+        let parent = row_of(&text, "parent");
+        assert!(
+            parent.contains("; network_requests=x.example; ignore_egress=x.example,y.example"),
+            "both lists survive a proxy: {parent}"
+        );
+        assert!(!parent.contains("moot:"), "{parent}");
     }
 
     /// A pane agent hint is a definition field like any other: a project shadow

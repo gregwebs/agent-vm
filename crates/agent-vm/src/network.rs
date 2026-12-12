@@ -276,7 +276,7 @@ impl Plan {
             )
         });
         let observation = observe_host_proxy(lookup);
-        if egress.has_hostnames() && observation.connector_used {
+        if egress.has_hostnames() && observation.blocks_hostname_grants() {
             // The parenthetical names *which* hostnames are in play, and, when an
             // egress reference granted any of them, names the reference: removing
             // an entry from `[network]` also removes its expansion (ADR-0059 R19).
@@ -713,6 +713,26 @@ struct HostProxyObservation {
     notice: Option<ProxyNotice>,
     connector_used: bool,
     no_proxy_wildcard: bool,
+}
+
+impl HostProxyObservation {
+    /// The one decision a launch and `doctor` share: with a usable host proxy in
+    /// play the guest's hostnames travel through the connector, so no hostname
+    /// grant is expressed as a policy rule. `doctor` reads this to decide whether
+    /// anything can be moot, which is why it is not inlined at the refusal site.
+    ///
+    /// `AGENT_VM_PROXY_FROM_ENV` is deliberately not consulted: switching the
+    /// proxy *off* is what the refusal reports, and it never un-blocks a grant.
+    fn blocks_hostname_grants(&self) -> bool {
+        self.connector_used
+    }
+}
+
+/// The launch decision above, for a caller that will never launch anything:
+/// `doctor`'s moot row must agree with the refusal a launch would print, so both
+/// call [`observe_host_proxy`] and ask the same question.
+pub(crate) fn host_proxy_blocks_hostname_grants(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    observe_host_proxy(lookup).blocks_hostname_grants()
 }
 /// Pure proxy lookup, taking a function instead of reading the real process
 /// environment so tests don't need unsafe

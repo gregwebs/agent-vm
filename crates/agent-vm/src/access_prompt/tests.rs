@@ -128,19 +128,25 @@ fn session() -> SessionId {
 }
 
 fn feed() -> (Feed, tempfile::TempDir) {
-    let root = tempfile::tempdir().unwrap();
-    let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
-    let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
-    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-    let allowances = crate::allowances::LiveAllowances::new(&project, store, plan);
-    let refusals = crate::refusal::feed::LiveRefusals::new(crate::refusal::SessionRefusals::new(
+    feed_over(crate::refusal::SessionRefusals::new(
         crate::refusal::SessionInfo {
             id: session(),
             pid: 1,
             started_ms: 0,
             socket: true,
         },
-    ));
+    ))
+}
+
+/// [`feed`] over a session the caller built, so a test can declare ignores or
+/// ingest records before the prompt subscribes.
+fn feed_over(session_refusals: crate::refusal::SessionRefusals) -> (Feed, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    let allowances = crate::allowances::LiveAllowances::new(&project, store, plan);
+    let refusals = crate::refusal::feed::LiveRefusals::new(session_refusals);
     (
         Feed {
             refusals,
@@ -175,6 +181,7 @@ fn refusal() -> crate::refusal::RefusalEntry {
         last_reason: None,
         last_revision: 1,
         count: 1,
+        ignored: None,
         first_ms: 0,
         last_ms: 0,
     }
@@ -339,6 +346,224 @@ fn the_prompt_starts_idle() {
     // No crash on an ended input, and no further prompt.
     prompt.input_ended(now);
     assert_eq!(prompt.relay.phase_name(), "idle");
+}
+
+/// One DNS-query refusal of `name`, optionally with `ignored` of its `count`
+/// attempts marked ignored by `agy` (ADR-0088).
+fn dns_refusal(id: &str, name: &str, count: u64, ignored: u64) -> crate::refusal::RefusalEntry {
+    let mut entry = refusal();
+    entry.id = id.to_owned();
+    entry.key.destination = crate::refusal::Destination::DnsName {
+        name: name.to_owned(),
+    };
+    entry.last_site = "dns-query".to_owned();
+    entry.last_ip = None;
+    entry.name = Some(crate::refusal::GuestName {
+        name: name.to_owned(),
+        source: "dns-query".to_owned(),
+        truncated: false,
+    });
+    entry.count = count;
+    entry.ignored = (ignored > 0).then(|| crate::ignores::Ignored {
+        tool: "agy".to_owned(),
+        count: ignored,
+    });
+    entry
+}
+
+fn update(entry: crate::refusal::RefusalEntry) -> FeedEvent {
+    FeedEvent::Refusal(Ok(Update {
+        rev: 1,
+        entry: Some(Box::new(entry)),
+        suppressed: 0,
+        lost: 0,
+        gap: false,
+    }))
+}
+
+/// T-prompt-1 (ADR-0088 decision 1): an ignored refusal never becomes a
+/// question — not as a startup baseline at zero, not on the live path and not on
+/// the lag-recovery path — while an announced one beside it is offered.
+#[tokio::test]
+async fn an_ignored_refusal_never_becomes_a_question() {
+    use crate::notify::PromptSignal;
+
+    let size = Size { rows: 30, cols: 80 };
+    // (a) Startup: an all-ignored entry and an announced control are both in the
+    // subscription snapshot.
+    let mut session = crate::refusal::SessionRefusals::new(crate::refusal::SessionInfo {
+        id: session(),
+        pid: 1,
+        started_ms: 0,
+        socket: true,
+    })
+    .with_ignores(crate::ignores::DeclaredIgnores::for_tests(&[(
+        "play.googleapis.com",
+        "agy",
+    )]));
+    session.ingest(&crate::refusal::tests::dns_query(1, "play.googleapis.com"));
+    session.ingest(&crate::refusal::tests::dns_query(2, "announced.example"));
+    let snapshot = session.snapshot();
+    let ignored_id = snapshot.entries[0].id.clone();
+    let control_id = snapshot.entries[1].id.clone();
+    let (feed, _root) = feed_over(session);
+    let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let signals = prompt.relay.drain_signals();
+    assert_eq!(
+        signals.len(),
+        1,
+        "only the announced control is baselined: {signals:?}"
+    );
+    match &signals[0] {
+        PromptSignal::Baselined {
+            entry_id, count, ..
+        } => {
+            assert_eq!(entry_id, &control_id);
+            assert_eq!(*count, 1);
+        }
+        other => panic!("expected a baseline, got {other:?}"),
+    }
+    assert!(
+        !signals.iter().any(|signal| matches!(
+            signal,
+            PromptSignal::Baselined { entry_id, .. } if *entry_id == ignored_id
+        )),
+        "the all-ignored entry is not named"
+    );
+    assert!(
+        !signals
+            .iter()
+            .any(|signal| matches!(signal, PromptSignal::Baselined { count: 0, .. })),
+        "and nothing is baselined at zero: {signals:?}"
+    );
+    assert_eq!(prompt.relay.phase_name(), "idle", "no question was offered");
+
+    // (b) Live: a previously unseen ignored row, then an announced control.
+    let (feed, _root) = self::feed();
+    let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let now = Instant::now();
+    prompt.handle_feed(
+        update(dns_refusal("bbbbbb01", "play.googleapis.com", 2, 2)),
+        now,
+    );
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        signals.is_empty(),
+        "an all-ignored row offers nothing: {signals:?}"
+    );
+    assert_eq!(prompt.relay.phase_name(), "idle");
+    prompt.handle_feed(
+        update(dns_refusal("bbbbbb02", "announced.example", 1, 0)),
+        now,
+    );
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        signals.iter().any(|signal| matches!(
+            signal,
+            PromptSignal::Queued { entry_id, count, .. }
+                if entry_id == "bbbbbb02" && *count == 1
+        )),
+        "the announced control is offered: {signals:?}"
+    );
+    assert!(
+        !signals.iter().any(|signal| matches!(
+            signal,
+            PromptSignal::Queued { entry_id, .. } if entry_id == "bbbbbb01"
+        )),
+        "and the ignored row still is not"
+    );
+
+    // (c) The lag-recovery path: both rows are in the snapshot it re-considers,
+    // and neither was ever delivered as an update.
+    let (feed, _root) = feed_over(
+        crate::refusal::SessionRefusals::new(crate::refusal::SessionInfo {
+            id: self::session(),
+            pid: 1,
+            started_ms: 0,
+            socket: true,
+        })
+        .with_ignores(crate::ignores::DeclaredIgnores::for_tests(&[(
+            "play.googleapis.com",
+            "agy",
+        )])),
+    );
+    let refusals = Arc::clone(&feed.refusals);
+    let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let mut dirty = false;
+    let at = crate::refusal::feed::now_ms();
+    for name in ["play.googleapis.com", "announced.example"] {
+        assert!(
+            refusals
+                .ingest(&crate::refusal::tests::dns_query(1, name), &mut dirty, at)
+                .is_some()
+        );
+    }
+    let snapshot = refusals.snapshot();
+    let ignored_id = snapshot.entries[0].id.clone();
+    let control_id = snapshot.entries[1].id.clone();
+    assert!(snapshot.entries[0].ignored.is_some());
+    assert!(snapshot.entries[1].ignored.is_none());
+    prompt.handle_feed(
+        FeedEvent::Refusal(Err(tokio::sync::broadcast::error::RecvError::Lagged(3))),
+        Instant::now(),
+    );
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        !signals.iter().any(|signal| matches!(
+            signal,
+            PromptSignal::Queued { entry_id, .. } | PromptSignal::Declined { entry_id, .. }
+                if *entry_id == ignored_id
+        )),
+        "no ignored row is offered or declined on the lag path: {signals:?}"
+    );
+    assert!(
+        signals.iter().any(|signal| matches!(
+            signal,
+            PromptSignal::Queued { entry_id, .. } if *entry_id == control_id
+        )),
+        "the announced control is: {signals:?}"
+    );
+}
+
+/// T-prompt-2 (ADR-0088): a question counts only the attempts that were
+/// announced.
+#[tokio::test]
+async fn a_question_counts_only_announced_attempts() {
+    use crate::notify::PromptSignal;
+
+    let size = Size { rows: 30, cols: 80 };
+    let (feed, _root) = self::feed();
+    let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let now = Instant::now();
+    // Three attempts, all ignored: nothing to ask about.
+    prompt.handle_feed(
+        update(dns_refusal("cccccccc", "announced.example", 3, 3)),
+        now,
+    );
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        signals.is_empty(),
+        "an all-ignored row asks nothing: {signals:?}"
+    );
+    assert_eq!(prompt.relay.phase_name(), "idle");
+    // One more attempt, and only that one is announced.
+    prompt.handle_feed(
+        update(dns_refusal("cccccccc", "announced.example", 4, 3)),
+        now,
+    );
+    let signals = prompt.relay.drain_signals();
+    let queued: Vec<u64> = signals
+        .iter()
+        .filter_map(|signal| match signal {
+            PromptSignal::Queued { count, .. } => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        [1],
+        "the question is about one attempt: {signals:?}"
+    );
 }
 
 /// A feed whose live refusals already hold `entries`: what the prompt sees when it

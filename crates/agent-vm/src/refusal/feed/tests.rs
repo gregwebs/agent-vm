@@ -59,6 +59,11 @@ fn entry(data: String, offset: u64) -> LogEntry {
 }
 
 fn live() -> Arc<LiveRefusals> {
+    live_with_ignores(&[])
+}
+
+/// A live feed whose session declared `pairs` (ADR-0088).
+fn live_with_ignores(pairs: &[(&str, &str)]) -> Arc<LiveRefusals> {
     Arc::new(LiveRefusals {
         state: Mutex::new(LiveState {
             session: SessionRefusals::new(SessionInfo {
@@ -66,10 +71,22 @@ fn live() -> Arc<LiveRefusals> {
                 pid: 1,
                 started_ms: BASE_MS,
                 socket: true,
-            }),
+            })
+            .with_ignores(crate::ignores::DeclaredIgnores::for_tests(pairs)),
             updates: broadcast::channel(UPDATE_BUFFER).0,
         }),
     })
+}
+
+/// One SDK log entry holding `record`, as the runtime would write it.
+fn log_entry(record: &microsandbox::logs::NetworkLogRecord, offset: u64) -> LogEntry {
+    LogEntry {
+        timestamp: chrono::DateTime::from_timestamp_millis(BASE_MS).unwrap(),
+        source: LogSource::Network,
+        session_id: None,
+        data: serde_json::to_vec(record).unwrap().into(),
+        cursor: cursor(offset),
+    }
 }
 
 fn dir() -> (tempfile::TempDir, SessionsDir) {
@@ -1001,4 +1018,122 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
     // The decode went through the runtime's own record type.
     assert!(record_line(1, 3001, None).contains("tls-sni"));
     let _ = Protocol::Tcp;
+}
+
+/// T-feed-1 (ADR-0088 A1/A2): an ignored refusal is recorded, published and
+/// silent, and it spends none of the hint's once-ness — the first refusal that is
+/// not ignored gets the line.
+#[tokio::test]
+async fn ignored_refusals_are_quiet_and_the_first_other_refusal_is_hinted() {
+    use crate::refusal::tests::dns_query;
+    let names = ["play.googleapis.com", "aicode.googleapis.com"];
+    let live = live_with_ignores(&[(names[0], "agy"), (names[1], "agy")]);
+    let (hint, lines) = Hint::capture();
+    let hint = Arc::new(hint);
+    let mut dirty = false;
+    let mut cursor = None;
+    let mut offset = 0u64;
+    for _ in 0..2 {
+        for name in names {
+            accept(
+                log_entry(&dns_query(offset as i64 + 1, name), offset),
+                &live,
+                &hint,
+                &mut dirty,
+                &mut cursor,
+            );
+            offset += 1;
+        }
+    }
+    assert!(
+        lines.lock().unwrap().is_empty(),
+        "four ignored refusals said nothing"
+    );
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.entries.len(), 2, "one row per destination");
+    for entry in &snapshot.entries {
+        assert_eq!(entry.count, 2, "every attempt is still counted");
+        assert_eq!(
+            entry
+                .ignored
+                .as_ref()
+                .map(|mark| (mark.tool.as_str(), mark.count)),
+            Some(("agy", 2))
+        );
+    }
+    assert!(dirty, "a quiet update is still published and persisted");
+
+    // The first refusal that is not ignored is the one the line names.
+    accept(
+        log_entry(&dns_query(offset as i64 + 1, "fifth.example"), offset),
+        &live,
+        &hint,
+        &mut dirty,
+        &mut cursor,
+    );
+    assert_eq!(
+        lines.lock().unwrap()[..],
+        [hint_line(Some("fifth.example"))]
+    );
+    assert_eq!(live.snapshot().entries.len(), 3);
+
+    // And the hint is spent: a further refusal adds no line.
+    accept(
+        log_entry(&dns_query(offset as i64 + 2, "sixth.example"), offset + 1),
+        &live,
+        &hint,
+        &mut dirty,
+        &mut cursor,
+    );
+    assert_eq!(lines.lock().unwrap().len(), 1);
+}
+
+/// T-feed-2 (ADR-0088 A2): 512 ignored rows fill the session's entry table; the
+/// first refusal that is not ignored is refused *a row* and still gets the hint, because the
+/// announcement is the record's and not the row's.
+#[tokio::test]
+async fn a_lost_refusal_that_is_not_ignored_still_fires_the_hint() {
+    use crate::refusal::tests::sni;
+    let live = live_with_ignores(&[("x.example", "agy")]);
+    let (hint, lines) = Hint::capture();
+    let hint = Arc::new(hint);
+    let mut dirty = false;
+    let mut cursor = None;
+    for offset in 0..crate::refusal::MAX_ENTRIES_PER_SESSION as u64 {
+        accept(
+            log_entry(
+                &sni(offset as i64 + 1, "x.example", 1000 + offset as u16),
+                offset,
+            ),
+            &live,
+            &hint,
+            &mut dirty,
+            &mut cursor,
+        );
+    }
+    let snapshot = live.snapshot();
+    assert_eq!(
+        snapshot.entries.len(),
+        crate::refusal::MAX_ENTRIES_PER_SESSION
+    );
+    assert_eq!(snapshot.lost, 0);
+    assert!(
+        lines.lock().unwrap().is_empty(),
+        "512 ignored refusals were quiet"
+    );
+
+    accept(
+        log_entry(&sni(600, "y.example", 443), 600),
+        &live,
+        &hint,
+        &mut dirty,
+        &mut cursor,
+    );
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.lost, 1, "the row could not be kept");
+    assert_eq!(
+        snapshot.entries.len(),
+        crate::refusal::MAX_ENTRIES_PER_SESSION
+    );
+    assert_eq!(lines.lock().unwrap()[..], [hint_line(Some("y.example"))]);
 }

@@ -563,6 +563,24 @@ destinations, Pi's 11 folded through `tools` plus `models.opencode.ai`; see
 [the list](../default-tool-network-requests.md#the-starters-twelve-destinations)
 and the evidence document for versions, exclusions and maintenance ownership.
 
+A tool may also declare `ignore_egress`: exact hostnames whose refusals are
+recorded but never announced. It grants nothing — the names stay refused — and it
+folds over the closure like `env` rather than like `network_requests`: every
+visited member contributes, the built-in included, because an ignore is not
+authority. So a `shell` that provisions a tool carries that tool's ignores. One
+declaration that both requests and ignores a name contradicts itself and is
+refused at load; the same name across two composed tools is legal, and the launch
+then allows the traffic its grant covers, so the ignore is moot there.
+
+Announcements are suppressed per **attempt**, by the same rule that decides what
+`access allow` could grant: an eligible DNS query or TLS name of the exact hostname
+is quiet, while an attempt no allowance can name — plain HTTP `Host` evidence, an
+address, a policy lock, a credential refusal — is still announced. Because a grant
+is port-scoped too, the two rules can apply to different ports of one name: a
+request on 443 allows that traffic, an ignored eligible TLS refusal on 8443 is
+quiet and marked, and a plain HTTP `Host` attempt on 8443 is still announced. See
+[Ignoring a refused hostname](refusals.md#ignoring-a-refused-hostname).
+
 The report that **does** print is about an **image's** declared hosts, below:
 those are requests, never authority, and the launch continues. Its coverage check
 is lookup-free and syntactic, not a promise of connectivity, and the same check
