@@ -645,21 +645,23 @@ pub(crate) struct DiffRequest<'a> {
 /// operations is `Displaced` rather than silently used.
 pub(crate) struct PinStore {
     route: ProjectTierPaths,
+    /// Fault seams for `config_pins`'s own tests only (#863): every other test
+    /// drives the store through on-disk states.
     #[cfg(test)]
-    pub(crate) faults: Faults,
+    pub(super) faults: Faults,
 }
 
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct Faults {
+pub(super) struct Faults {
     /// Simulates a failed post-rename `pins.lock` finalization.
-    pub(crate) fail_finalize: bool,
+    pub(super) fail_finalize: bool,
     /// Simulates a snapshot whose content-addressed name is occupied, the arm
     /// that reports `SnapshotUnwritable`. The target generation's store id is
     /// generated inside the commit, so a test cannot occupy the real name.
-    pub(crate) fail_snapshot: bool,
+    pub(super) fail_snapshot: bool,
     /// Simulates the manifest rename failing the way a full disk does.
-    pub(crate) fail_publish: bool,
+    pub(super) fail_publish: bool,
 }
 
 /// The four instants inside one commit that a test can observe. Nothing else is
