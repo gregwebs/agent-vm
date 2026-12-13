@@ -199,29 +199,3 @@ fn paths(
     crate::config::ConfigPaths::discover(project)
         .map_err(|error| anyhow!("config {verb}: {error:#}"))
 }
-
-/// Refuse coherently while a `config rm` marker is live.
-///
-/// A marker makes the pin store `InterruptedRotation` to every reader, but a
-/// config that was already unlinked leaves `inspect_pinned_sources` with nothing
-/// to inspect and nothing to open. Both `diff` and `approve` call this first, so
-/// they say "finish the removal" rather than "nothing is pinned" or "nothing to
-/// approve" over a half-removed store. Other damage is deliberately not fatal
-/// here: a project that declares no pinned source must still work (#739 finding
-/// 6), and `inspect_pinned_sources` reports the rest when a source needs it.
-fn refuse_live_removal(tier: &crate::project_config::ProjectTierPaths, verb: &str) -> Result<()> {
-    use crate::config_pins::PINS_FILE;
-    use crate::config_pins::store::{Damage, PinStore, Problem};
-
-    let pins = PinStore::new(tier.clone());
-    match pins.observe() {
-        Err(Problem::Damaged(Damage::InterruptedRotation)) => Err(anyhow!(
-            "config {verb}: {}: an interrupted `agent-vm config rm` staged its source pin removal \
-             and did not finish it, so no approval can be recorded or read across it — run \
-             `agent-vm config rm` in this project to finish the removal; that command also \
-             deletes this project's config file, so copy it elsewhere first if you want to keep it",
-            crate::one_line::quoted_path(&pins.store_dir().join(PINS_FILE)),
-        )),
-        _ => Ok(()),
-    }
-}

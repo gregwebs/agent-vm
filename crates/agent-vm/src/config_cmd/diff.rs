@@ -25,6 +25,7 @@ use crate::config_pins::diff::{self, TooLarge};
 use crate::config_pins::prompt;
 use crate::config_pins::store::{DiffRequest, PinStore};
 use crate::config_pins::{PinAlias, PinInspection};
+use crate::project_config_writer::ProjectConfigStore;
 
 /// The trouble status, distinct from "a diff was printed" (1) and "no
 /// difference" (0), as `diff(1)` uses it.
@@ -54,19 +55,20 @@ pub(crate) fn run(
         }
         return no_project_config(&paths);
     };
-    super::refuse_live_removal(tier, "diff")?;
+    let no_removal = ProjectConfigStore::refuse_live_removal(tier, "diff")?;
     let selection = if named {
         SourceSelection::Aliases(sources.iter().cloned().collect())
     } else {
         SourceSelection::All
     };
-    let inspection = match crate::config::inspect_pinned_sources(&paths, &selection) {
-        Ok(inspection) => inspection,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            return Ok(TROUBLE);
-        }
-    };
+    let inspection =
+        match crate::config::inspect_pinned_sources_fenced(&paths, &selection, no_removal) {
+            Ok(inspection) => inspection,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                return Ok(TROUBLE);
+            }
+        };
     let project_config = if inspection.project_config().as_os_str().is_empty() {
         tier.config.as_path()
     } else {

@@ -26,6 +26,7 @@ use crate::config::SourceSelection;
 use crate::config_pins::prompt::{Reviewed, StdTerminal};
 use crate::config_pins::store::PinStore;
 use crate::config_pins::{ContentHash, InspectedStatus, PinAlias, PinInspection};
+use crate::project_config_writer::ProjectConfigStore;
 
 use super::Expectation;
 
@@ -108,7 +109,7 @@ pub(crate) fn run(
             return Ok(TROUBLE);
         }
     }
-    super::refuse_live_removal(tier, "approve")?;
+    let no_removal = ProjectConfigStore::refuse_live_removal(tier, "approve")?;
 
     let aliases: BTreeSet<PinAlias> = expect.iter().map(|item| item.alias.clone()).collect();
     let named = !aliases.is_empty();
@@ -117,7 +118,7 @@ pub(crate) fn run(
     } else {
         SourceSelection::All
     };
-    let inspection = crate::config::inspect_pinned_sources(&paths, &selection)?;
+    let inspection = crate::config::inspect_pinned_sources_fenced(&paths, &selection, no_removal)?;
     let project_config = if inspection.project_config().as_os_str().is_empty() {
         tier.config.as_path()
     } else {

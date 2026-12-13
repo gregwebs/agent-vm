@@ -32,7 +32,7 @@
 //! lock (B7), never the pre-lock inspection's `PendingReason`: the locked read is
 //! given the keys and their candidates, and derives each baseline from the
 //! manifest it reads. An approval commits
-//! every reviewed candidate in one locked [`PinStore::update`]; the reload then
+//! every reviewed candidate in one locked `PinStore::update`; the reload then
 //! happens **once**. If the source changed again meanwhile, the reload returns the
 //! same typed refusal and this module does not prompt a second time: the R8 text
 //! is the answer.
@@ -659,19 +659,19 @@ pub(crate) fn record_active(paths: Option<&ConfigPaths>, updates: &ActiveUpdates
         .and_then(|paths| paths.project.as_ref())
         .ok_or_else(|| anyhow!("this project has no source pin store"))?;
     let store = PinStore::new(project.clone());
-    let batch = CommitBatch {
-        approve: Vec::new(),
-        witness: Vec::new(),
-        activate: updates
-            .updates
-            .iter()
-            .map(|(subject, hash)| (subject.key().clone(), *hash))
-            .collect(),
-        retained_keys: updates.retained_keys.clone(),
-    };
+    let activate = updates
+        .updates
+        .iter()
+        .map(|(subject, hash)| (subject.key().clone(), *hash))
+        .collect();
     // The load's own observation, never a fresh one: a store reset or replaced
     // between the load and here is a generation the launch never read.
-    match store.update_recording(&updates.observed, &batch, now_ms()) {
+    match store.update_recording(
+        &updates.observed,
+        activate,
+        updates.retained_keys.clone(),
+        now_ms(),
+    ) {
         Ok(_) => Ok(()),
         // Activation is not an approval: a reset in that window, or a peer's
         // eviction, removed a digest this launch used, so there is nothing left
@@ -739,13 +739,12 @@ impl DockerfileActiveUpdate {
 /// continues; a build that fails afterwards does not undo a completed recording.
 pub(crate) fn record_dockerfile_active_in(update: &DockerfileActiveUpdate) -> Result<()> {
     let store = PinStore::new(update.store.clone());
-    let batch = CommitBatch {
-        approve: Vec::new(),
-        witness: Vec::new(),
-        activate: vec![(update.subject.key().clone(), update.hash)],
-        retained_keys: update.retained_keys.clone(),
-    };
-    match store.update_recording(&update.observed, &batch, now_ms()) {
+    match store.update_recording(
+        &update.observed,
+        vec![(update.subject.key().clone(), update.hash)],
+        update.retained_keys.clone(),
+        now_ms(),
+    ) {
         Ok(_) => Ok(()),
         Err(WriteError::BatchStale | WriteError::ResetConflict) => Ok(()),
         Err(error) => Err(anyhow!("{}", error.line())),

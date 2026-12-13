@@ -992,6 +992,11 @@ impl PinStore {
 
     /// Commit one batch under `LOCK_EX`, re-verifying store and generation after
     /// the lock. Nothing is written until the whole next manifest encodes.
+    ///
+    /// Test-only: production records a review through
+    /// `ProjectConfigStore::commit_fenced_pins` and a launch's activations through
+    /// [`Self::update_recording`], which carries no approval.
+    #[cfg(test)]
     pub(crate) fn update(
         &self,
         expected: &ObservedStore,
@@ -1022,18 +1027,26 @@ impl PinStore {
         )
     }
 
-    /// [`Self::update`] for the launch path's best-effort active-baseline
+    /// `update` for the launch path's best-effort active-baseline
     /// recording (R15/D10): the same one commit path, with a brief lock budget
     /// instead of the commit path's. Recording may never delay a launch that has
     /// already decided to boot, so a busy store answers `LockBusy` and the caller
-    /// warns and continues; nothing is retried here.
+    /// warns and continues; nothing is retried here. It takes activations only, so
+    /// a launch's recording cannot carry an approval (§1.9).
     pub(crate) fn update_recording(
         &self,
         expected: &ObservedStore,
-        batch: &CommitBatch,
+        activate: Vec<(PinRecordKey, ContentHash)>,
+        retained_keys: Vec<PinRecordKey>,
         now_ms: i64,
     ) -> Result<CommitOutcome, WriteError> {
-        self.update_within(expected, batch, None, now_ms, RECORD_LOCK_WAIT, NoSeams)
+        let batch = CommitBatch {
+            approve: Vec::new(),
+            activate,
+            witness: Vec::new(),
+            retained_keys,
+        };
+        self.update_within(expected, &batch, None, now_ms, RECORD_LOCK_WAIT, NoSeams)
     }
 
     /// [`Self::update`] with the pre-publish checkpoint a test interleaves
@@ -1058,7 +1071,7 @@ impl PinStore {
         )
     }
 
-    /// [`Self::update`] with a caller-chosen lock budget, the seam set a test
+    /// `update` with a caller-chosen lock budget, the seam set a test
     /// observes, or both. Production passes [`NoSeams`], so there is still one
     /// commit path.
     fn update_within<S: CommitSeams>(
