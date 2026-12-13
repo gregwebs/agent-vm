@@ -17,6 +17,23 @@ queued — the question, the banner and the coalescer's replay all hold counts f
 before the change — and nearly all the correctness risk sits there. This ADR stays
 the design source for both halves.
 
+### What shipped, and what is still deferred
+
+Release **0.8.24** ships the first, **read-only** part of #904: `agent-vm access
+ignores [--session ID]`, over a new `v: 4` control-socket operation. It lists the
+destinations each observable running launcher **adopted** — per session, per
+source, first declaring tool in fold order, before any refusal exists — and marks
+the names and TLS ports an applied grant already covers. The page is bounded,
+validated and read-only; it advertises no capability and the client infers none
+from the version.
+
+That release deliberately does **not** read or create `ignores.json`, expose
+either mutation, or change the log, hint, prompt, banner, `doctor` or the
+declaration fold. Decisions 4 and 5 above — in-memory session mutation, the
+project store, `ignore`/`unignore`, and the delivery fences a live change owes
+already-queued output — remain deferred, and the deferred notes below still
+apply.
+
 ## Context
 
 Some tools dial hosts they do not need. Signed in and working against
@@ -80,6 +97,11 @@ recorded but never announced. It grants nothing.
    ([#904](https://github.com/gregwebs/agent-vm/issues/904)) to report, because
    `doctor` has no set-scope input and cannot resolve them. One declaration that
    both requests and ignores a name contradicts itself and is refused at load.
+
+   > **Reported, unchanged, in 0.8.24.** `agent-vm access ignores` now reports
+   > exactly this join for running sessions: the adopted names from every applied
+   > tier, with the TLS ports a grant already covers. It adds no rule to this
+   > decision; it only makes the decision visible before a refusal exists.
 
 ## Considered options
 

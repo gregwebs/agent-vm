@@ -94,14 +94,16 @@ crates/agent-vm/src/
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
 │   └── prompt.rs           #   foreground-terminal `[y/N]` approval prompt
-├── access_cmd.rs           # the `access` report and allow/allowances/revoke (ADR-0064, ADR-0066)
+├── access_cmd.rs           # the `access` report and allow/allowances/egress/ignores/revoke (ADR-0064, ADR-0066, ADR-0088)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
 │   └── apply.rs            #   LiveAllowances: session grants, the one-computation swap, queued boot flush
 ├── refusal.rs              # coalescing, entry keys, kinds, refusal IDs (pure)
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
-├── session_control.rs      # the per-session control socket, protocol v1+v2, discovery (ADR-0064, ADR-0066)
+├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
+│   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
+├── session_control.rs      # the per-session control socket, protocol v1–v4, discovery (ADR-0064, ADR-0066, ADR-0088)
 ├── msb_install.rs          # locate + version-verify the bundled msb; MSB_HOME
 ├── msb_preflight.rs        # fail fast on a forward-migrated msb.db
 ├── doctor.rs               # operator diagnostics and db recovery

@@ -60,6 +60,24 @@ const RESERVE_TRIES: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) struct SessionsDir {
     path: PathBuf,
+    /// The seams `access ignores`'s race tests open. `None` in production, and
+    /// per-instance so a hook can never leak into another reader.
+    #[cfg(test)]
+    hooks: Hooks,
+}
+
+/// Test-only observation points in one read of the record.
+///
+/// `before_record_stat` fires after the directory listing and before the stat, so
+/// a test can remove a record the listing just saw. `before_record_open` fires
+/// after the stat classified the file and immediately before the bounded open, so
+/// a test can remove it in the one window the stat cannot see. Both are plain
+/// function pointers: no global flag, no sleep, and no synthetic `Discovery`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Hooks {
+    before_record_stat: Option<fn(&Path)>,
+    before_record_open: Option<fn(&Path)>,
 }
 
 impl SessionsDir {
@@ -114,6 +132,8 @@ impl SessionsDir {
         }
         Ok(Some(Self {
             path: path.to_path_buf(),
+            #[cfg(test)]
+            hooks: Hooks::default(),
         }))
     }
 
@@ -148,17 +168,41 @@ impl SessionsDir {
     /// refused anything. A transient failure to open or read the file is not
     /// damage and is returned as an error.
     pub(crate) fn read(&self) -> Result<Log> {
-        match self.load()? {
-            Loaded::Absent => Ok(Log::empty()),
-            Loaded::Current(log) => Ok(log),
-            Loaded::Newer(log) => Ok(Log {
-                writable: false,
-                ..log
-            }),
-            Loaded::Damaged(damage) => Ok(Log {
-                damaged: Some(damage),
-                ..Log::empty()
-            }),
+        Ok(self.load()?.into_log())
+    }
+
+    /// The same single read, keeping the two kinds of absence apart (#904 R3).
+    ///
+    /// `read` returns an empty log for both, which is right for a caller that only
+    /// wants the rows and wrong for one that must tell "this project never wrote a
+    /// record" from "the record it had is gone". Classifications are unchanged: no
+    /// second stat, no reread.
+    pub(crate) fn read_for_ignores(&self) -> Result<ObservedLog> {
+        Ok(match self.load()? {
+            Loaded::Absent(Absence::AtStat) => ObservedLog::MissingAtStat,
+            Loaded::Absent(Absence::AfterStat) => ObservedLog::Vanished,
+            loaded => ObservedLog::Present(loaded.into_log()),
+        })
+    }
+
+    /// The test seam for R3's second window: after the listing, before the stat.
+    #[cfg(test)]
+    pub(crate) fn with_before_record_stat_for_test(mut self, hook: fn(&Path)) -> Self {
+        self.hooks.before_record_stat = Some(hook);
+        self
+    }
+
+    /// The test seam for the post-stat, pre-open window.
+    #[cfg(test)]
+    pub(crate) fn with_before_record_open_for_test(mut self, hook: fn(&Path)) -> Self {
+        self.hooks.before_record_open = Some(hook);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_record_stat(&self) {
+        if let Some(hook) = self.hooks.before_record_stat {
+            hook(&self.record());
         }
     }
 
@@ -182,11 +226,19 @@ impl SessionsDir {
                 return Ok(Loaded::Damaged(Damage::TooLarge));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Loaded::Absent),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Loaded::Absent(Absence::AtStat));
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("stating {}", crate::one_line::path(&record)));
             }
+        }
+        // The metadata above classified a file; this is the one window between
+        // that classification and the open, and a test can open it.
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.before_record_open {
+            hook(&record);
         }
         let bytes = match host_paths::read_optional_bounded_regular_file_no_follow(
             &record,
@@ -195,7 +247,7 @@ impl SessionsDir {
             Ok(Some(bytes)) => bytes,
             // It vanished between the stat and the open, or a transient failure
             // interrupted the read: neither is damage.
-            Ok(None) => return Ok(Loaded::Absent),
+            Ok(None) => return Ok(Loaded::Absent(Absence::AfterStat)),
             Err(error) => return Err(error),
         };
         let v = match serde_json::from_slice::<Version>(&bytes) {
@@ -246,7 +298,7 @@ impl SessionsDir {
             bail!("the refusal log is locked by another session");
         }
         let mut log = match self.load()? {
-            Loaded::Absent => Log::empty(),
+            Loaded::Absent(_) => Log::empty(),
             Loaded::Current(log) => log,
             // A newer build's log may hold fields this one would silently drop.
             Loaded::Newer(log) => log,
@@ -333,7 +385,7 @@ impl SessionsDir {
             return Ok(None);
         }
         let mut log = match self.load()? {
-            Loaded::Absent => Log::empty(),
+            Loaded::Absent(_) => Log::empty(),
             Loaded::Newer(_) => return Ok(None),
             Loaded::Damaged(damage) => {
                 self.set_aside();
@@ -629,9 +681,32 @@ struct Version {
     v: u32,
 }
 
+/// Why a read found no file.
+///
+/// The two are not the same fact: `AtStat` is a project that has never written a
+/// record, and `AfterStat` is one whose record was there when the listing saw it
+/// and gone when the open reached it. Nothing is inferred by a second stat or a
+/// reread: the open's own `Ok(None)` is the evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Absence {
+    AtStat,
+    AfterStat,
+}
+
+/// What one strict read found, with the absence kinds kept apart (#904 R3).
+pub(crate) enum ObservedLog {
+    /// The stat found no record.
+    MissingAtStat,
+    /// The record was there, and the bounded open found it gone.
+    Vanished,
+    /// A record this build can use, or one it can only partly read; `into_log`
+    /// already applied the newer/damaged classification.
+    Present(Log),
+}
+
 /// What one read of the record found.
 enum Loaded {
-    Absent,
+    Absent(Absence),
     /// This build's version, decoded whole.
     Current(Log),
     /// A newer build's version. Carries whatever of it still decodes, and is
@@ -640,6 +715,26 @@ enum Loaded {
     /// Not a log this build can use. Nothing has been done about it: only a
     /// writer, under the lock, may set it aside.
     Damaged(Damage),
+}
+
+impl Loaded {
+    /// The log a reader sees for this result, with the classifications `read` has
+    /// always applied. Shared with [`SessionsDir::read_for_ignores`] so the two
+    /// entry points cannot disagree about a newer or damaged record.
+    fn into_log(self) -> Log {
+        match self {
+            Loaded::Absent(_) => Log::empty(),
+            Loaded::Current(log) => log,
+            Loaded::Newer(log) => Log {
+                writable: false,
+                ..log
+            },
+            Loaded::Damaged(damage) => Log {
+                damaged: Some(damage),
+                ..Log::empty()
+            },
+        }
+    }
 }
 
 /// Why the record is not a log this build can use.

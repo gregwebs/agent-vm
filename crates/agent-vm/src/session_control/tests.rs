@@ -90,9 +90,15 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_ignores(crate::ignores::DeclaredIgnores::default()).await
+    }
+
+    /// [`Self::new`] with the session's declared ignores fixed before the socket
+    /// is served, which is the only moment a launch can fix them.
+    async fn with_ignores(ignores: crate::ignores::DeclaredIgnores) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
-        let live = LiveRefusals::new(session(true));
+        let live = LiveRefusals::new(session(true).with_ignores(ignores));
         let socket = dir.socket_path(&SessionId::parse(SID).unwrap());
         let listener = UnixListener::bind(&socket).unwrap();
         let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
@@ -374,7 +380,7 @@ async fn unknown_version_gets_unsupported_version() {
             code, supported, ..
         } => {
             assert_eq!(code, "unsupported-version");
-            assert_eq!(supported, Some(vec![1, 2, 3]));
+            assert_eq!(supported, Some(vec![1, 2, 3, 4]));
         }
         other => panic!("{other:?}"),
     }
@@ -1370,7 +1376,7 @@ async fn protocol_v1_and_v2_coexist_and_reject_unknown_versions() {
             code, supported, ..
         } => {
             assert_eq!(code, "unsupported-version");
-            assert_eq!(supported, Some(vec![1, 2, 3]));
+            assert_eq!(supported, Some(vec![1, 2, 3, 4]));
         }
         other => panic!("{other:?}"),
     }
@@ -2259,6 +2265,953 @@ async fn marked_and_mixed_snapshots_fit_the_reply_bound() {
                 marks.contains(&expected.as_str()),
                 "the boundary label {expected:?} survived the reply: {marks:?}"
             );
+        }
+    }
+}
+
+// -- v4 `ignores` (#904 PR 1) ----------------------------------------------
+
+/// A `Reply::Ignores` line, newline-framed, from a raw page value.
+fn refuses_reply(page: serde_json::Value) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"reply": "ignores", "v": IGNORES_VERSION, "page": page})
+    )
+}
+
+/// A page value with one `tool` source per row.
+fn page_value(
+    session: &str,
+    generation: u64,
+    capabilities: &[&str],
+    rows: &[(&str, &str, bool)],
+    more: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "session": session,
+        "generation": generation,
+        "capabilities": capabilities,
+        "rows": rows
+            .iter()
+            .map(|(name, label, clipped)| serde_json::json!({
+                "name": name,
+                "sources": [{"kind": "tool", "label": label, "clipped": clipped}],
+            }))
+            .collect::<Vec<_>>(),
+        "more": more,
+    })
+}
+
+/// A launcher that answers the next `answers` requests on one socket, one
+/// connection each, and then stops accepting.
+///
+/// `answers` is consumed in order, so the first connection gets the first answer;
+/// `None` closes the connection without a line, which is the EOF case.
+async fn scripted_ignores(
+    dir: &SessionsDir,
+    id: &SessionId,
+    answers: Vec<Option<String>>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let listener = UnixListener::bind(dir.socket_path(id)).unwrap();
+    // Every request this peer was actually sent, so a case can assert the cursor
+    // it received and the number of pages it was asked for.
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        for answer in answers {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut request).await;
+            recorded.lock().unwrap().push(request.trim_end().to_owned());
+            let mut stream = reader.into_inner();
+            if let Some(answer) = answer {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await;
+            }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+        }
+    });
+    (task, requests)
+}
+
+/// Ask `ignores` against a scripted launcher in its own private directory.
+///
+/// A fresh directory per case, because two scripted listeners for the same path
+/// would collide: aborting the task does not synchronously unbind its socket.
+async fn ask_scripted(
+    id: &SessionId,
+    answers: Vec<Option<String>>,
+) -> (Result<IgnoresAnswer>, Vec<String>) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
+    let (task, requests) = scripted_ignores(&dir, id, answers).await;
+    let socket = dir.socket_path(id);
+    let answer = ignores(&socket, id).await;
+    task.abort();
+    let seen = requests.lock().unwrap().clone();
+    (answer, seen)
+}
+
+#[tokio::test]
+async fn v4_ignores_is_read_only_and_older_versions_reject_it() {
+    let harness = Harness::with_ignores(crate::ignores::DeclaredIgnores::for_tests(&[
+        ("x.example", "agy"),
+        ("a.example", "build"),
+    ]))
+    .await;
+    harness.ingest(443);
+    let before = harness.live.snapshot();
+    let id = SessionId::parse(SID).unwrap();
+
+    // No older version can reach the operation, and the refusal is the shared
+    // `bad-request` rather than an empty page.
+    for version in [1u32, 2, 3] {
+        let mut client = Client::connect(&harness.socket).await;
+        client
+            .send(&format!("{{\"v\":{version},\"op\":\"ignores\"}}"))
+            .await;
+        match client.reply().await {
+            Reply::Error { code, .. } => assert_eq!(code, "bad-request", "v{version}"),
+            other => panic!("v{version} was served {other:?}"),
+        }
+    }
+
+    // The page itself: canonical order, one tool source, and no mutation shape.
+    let mut client = Client::connect(&harness.socket).await;
+    client
+        .send(&format!("{{\"v\":{IGNORES_VERSION},\"op\":\"ignores\"}}"))
+        .await;
+    match client.reply().await {
+        Reply::Ignores { v, page } => {
+            assert_eq!(v, IGNORES_VERSION);
+            let names: Vec<&str> = page.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names, vec!["a.example", "x.example"]);
+            assert_eq!(page.session, id);
+            assert_eq!(
+                page.generation, 0,
+                "an immutable set advertises no generation"
+            );
+            assert!(page.capabilities.is_empty(), "read-only advertises nothing");
+            assert!(!page.more);
+            for row in &page.rows {
+                let [crate::ignores::WireSource::Tool { label, clipped }] = row.sources.as_slice()
+                else {
+                    panic!("one tool source per name");
+                };
+                assert!(!*clipped);
+                let expected = match row.name.as_str() {
+                    "a.example" => "build",
+                    "x.example" => "agy",
+                    other => panic!("unexpected name {other}"),
+                };
+                assert_eq!(label, expected);
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // `v: 4` still serves every earlier operation, at its own version.
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":4,\"op\":\"list\"}").await;
+    match client.reply().await {
+        Reply::Session { v, session } => {
+            assert_eq!(v, 4);
+            assert_eq!(session.info.id, id);
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":4,\"op\":\"egress\"}").await;
+    match client.reply().await {
+        Reply::Egress { v, .. } => assert_eq!(v, 4),
+        other => panic!("{other:?}"),
+    }
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":4,\"op\":\"allowances\"}").await;
+    match client.reply().await {
+        Reply::Allowances { v, .. } => assert_eq!(v, 4),
+        other => panic!("{other:?}"),
+    }
+
+    // An unrelated field, a noncanonical cursor and an empty one are all refused:
+    // the cursor is a name this build could have returned, or nothing.
+    for bad in [
+        "{\"v\":4,\"op\":\"ignores\",\"future\":1}",
+        "{\"v\":4,\"op\":\"ignores\",\"after\":\"X.Example\"}",
+        "{\"v\":4,\"op\":\"ignores\",\"after\":\"x.example.\"}",
+        "{\"v\":4,\"op\":\"ignores\",\"after\":\"\"}",
+        "{\"v\":4,\"op\":\"ignores\",\"after\":\"192.0.2.1\"}",
+        "{\"v\":4,\"op\":\"ignores\",\"after\":null,\"scope\":\"session\"}",
+    ] {
+        let mut client = Client::connect(&harness.socket).await;
+        client.send(bad).await;
+        match client.reply().await {
+            Reply::Error { code, .. } => assert_eq!(code, "bad-request", "{bad}"),
+            other => panic!("{bad} answered {other:?}"),
+        }
+    }
+
+    // A valid cursor selects the page after it.
+    let mut client = Client::connect(&harness.socket).await;
+    client
+        .send(&format!(
+            "{{\"v\":{IGNORES_VERSION},\"op\":\"ignores\",\"after\":\"a.example\"}}"
+        ))
+        .await;
+    match client.reply().await {
+        Reply::Ignores { page, .. } => {
+            let names: Vec<&str> = page.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names, vec!["x.example"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Nothing moved: no entry, no revision, no capability.
+    assert_eq!(harness.live.snapshot(), before);
+    harness.shutdown().await;
+
+    // A real round trip over a real page boundary: 513 names needs a second
+    // request carrying the cursor, so a client that dropped `after` (or a server
+    // that ignored it) returns the first page twice or stops at 512.
+    let mut declared = crate::ignores::DeclaredIgnores::default();
+    for index in 0..=crate::ignores::PAGE_NAMES {
+        declared.insert_first(
+            &crate::ignores::IgnoredName::parse(&format!("host{index:04}.example")).unwrap(),
+            "agy",
+        );
+    }
+    let harness = Harness::with_ignores(declared).await;
+    match ignores(&harness.socket, &id).await.expect("the real pages") {
+        IgnoresAnswer::Adopted(rows) => {
+            assert_eq!(
+                rows.len(),
+                crate::ignores::PAGE_NAMES + 1,
+                "every name once"
+            );
+            let names: Vec<&str> = rows.iter().map(|row| row.name().as_str()).collect();
+            for (index, name) in names.iter().enumerate() {
+                assert_eq!(
+                    *name,
+                    format!("host{index:04}.example"),
+                    "in canonical order"
+                );
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn worst_ignore_page_fits_one_reply() {
+    // 512 maximal names: four labels, the first three at the 63-byte limit.
+    let mut declared = crate::ignores::DeclaredIgnores::default();
+    for index in 0..crate::ignores::PAGE_NAMES {
+        // Not all digits: a numeric final label reads as an address attempt,
+        // which an ignore correctly refuses.
+        let tail = format!("h{index:060}");
+        let name = format!(
+            "{}.{}.{}.{tail}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63)
+        );
+        assert_eq!(name.len(), 253, "a maximal name");
+        // A label that expands twofold in JSON: 64 bytes of quote and backslash.
+        let label = format!("{}{}", "\"".repeat(32), "\\".repeat(32));
+        assert_eq!(label.len(), 64);
+        declared.insert_first(&crate::ignores::IgnoredName::parse(&name).unwrap(), &label);
+    }
+    let id = SessionId::parse(SID).unwrap();
+    let page = declared.page(&id, None);
+    assert_eq!(page.rows.len(), crate::ignores::PAGE_NAMES);
+    assert!(!page.more, "exactly one page is not more than one page");
+    let reply = Reply::Ignores {
+        v: IGNORES_VERSION,
+        page: page.clone(),
+    };
+    let encoded = reply.encode();
+    assert!(
+        encoded.len() <= MAX_REPLY_BYTES,
+        "the worst page is {} bytes, over the {MAX_REPLY_BYTES}-byte reply bound",
+        encoded.len()
+    );
+    assert!(encoded.ends_with(b"\n"));
+    assert_eq!(
+        encoded.iter().filter(|byte| **byte == b'\n').count(),
+        1,
+        "one newline-framed reply"
+    );
+    // The page this build wrote is a page it reads.
+    let (rows, more) = page.checked(&id, None).expect("a page this build wrote");
+    assert_eq!(rows.len(), crate::ignores::PAGE_NAMES);
+    assert!(!more);
+}
+
+/// A valid page whose names run `prefix0000.example`, `prefix0001.example`, … from
+/// `start`, so every page in a fixture is a page this build would accept.
+fn page_run(prefix: &str, start: usize, count: usize, more: bool) -> serde_json::Value {
+    page_run_owned(prefix, start, count, more).0
+}
+
+/// [`page_run`] and the names it contains, for asserting the cursor.
+fn page_run_owned(
+    prefix: &str,
+    start: usize,
+    count: usize,
+    more: bool,
+) -> (serde_json::Value, Vec<String>) {
+    let names: Vec<(String, String, bool)> = (start..start + count)
+        .map(|index| {
+            (
+                format!("{prefix}{index:04}.example"),
+                "agy".to_owned(),
+                false,
+            )
+        })
+        .collect();
+    let borrowed: Vec<(&str, &str, bool)> = names
+        .iter()
+        .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+        .collect();
+    (
+        page_value("aaaabbbb", 0, &[], &borrowed, more),
+        names.into_iter().map(|(name, _, _)| name).collect(),
+    )
+}
+
+/// Every rejection below is a **valid page except for the one fault under test**:
+/// a page that is already invalid for another reason would satisfy `is_err()`
+/// without exercising the rule it names.
+///
+/// The scripted peer records what it was sent, so the cases can also assert the
+/// cursor the client actually transmitted — a client that dropped `after` would
+/// otherwise pass every negative case while returning the wrong set.
+#[tokio::test]
+async fn ignore_pages_fail_closed_on_incomplete_or_mixed_snapshots() {
+    let id = SessionId::parse("aaaabbbb").unwrap();
+    let full = crate::ignores::PAGE_NAMES;
+
+    // A page for another session is refused: it says nothing about this one.
+    let (answer, _) = ask_scripted(
+        &id,
+        vec![Some(refuses_reply(page_value(
+            "ccccdddd",
+            0,
+            &[],
+            &[("a.example", "agy", false)],
+            false,
+        )))],
+    )
+    .await;
+    assert!(
+        answer.is_err(),
+        "a page for another session is not this one"
+    );
+
+    // A `v: 4` operation whose reply is not at `v: 4`. The page itself is valid,
+    // so only the version check can refuse it.
+    let valid = page_value("aaaabbbb", 0, &[], &[("a.example", "agy", false)], false);
+    let wrong_version = format!(
+        "{}\n",
+        serde_json::json!({"reply": "ignores", "v": 3, "page": valid.clone()})
+    );
+    let (answer, _) = ask_scripted(&id, vec![Some(wrong_version)]).await;
+    assert!(answer.is_err(), "a v3 ignores reply is not a v4 answer");
+
+    // An empty continuation: the preceding page is a genuine full page, so only
+    // the empty continuation itself can be refused.
+    let (first, first_names) = page_run_owned("a", 0, full, true);
+    let (answer, seen) = ask_scripted(
+        &id,
+        vec![
+            Some(refuses_reply(first)),
+            Some(refuses_reply(page_value("aaaabbbb", 0, &[], &[], false))),
+        ],
+    )
+    .await;
+    assert!(answer.is_err(), "an empty continuation is not an end");
+    assert_eq!(seen.len(), 2, "the client asked for the continuation");
+    assert!(
+        seen[1].contains(&format!("\"after\":\"{}\"", first_names[full - 1])),
+        "the continuation carried the last returned name: {}",
+        seen[1]
+    );
+
+    // A page that repeats the cursor: same generation, a valid page, one name at
+    // or below the cursor, so only the cross-page progress rule can refuse it.
+    let (answer, _) = ask_scripted(
+        &id,
+        vec![
+            Some(refuses_reply(page_run("a", 0, full, true))),
+            Some(refuses_reply(page_run("a", full - 1, 2, false))),
+        ],
+    )
+    .await;
+    assert!(
+        answer.is_err(),
+        "a page that repeats the cursor is not progress"
+    );
+
+    // Within one page: a repeated name, an out-of-order pair, a non-canonical
+    // spelling, a control label, an oversized label, and a second source kind.
+    let long_label = "x".repeat(65);
+    for (why, bad_page) in [
+        (
+            "a repeated name",
+            page_value(
+                "aaaabbbb",
+                0,
+                &[],
+                &[("a.example", "agy", false), ("a.example", "agy", false)],
+                false,
+            ),
+        ),
+        (
+            "an out-of-order pair",
+            page_value(
+                "aaaabbbb",
+                0,
+                &[],
+                &[("b.example", "agy", false), ("a.example", "agy", false)],
+                false,
+            ),
+        ),
+        (
+            "a non-canonical spelling",
+            page_value("aaaabbbb", 0, &[], &[("A.Example", "agy", false)], false),
+        ),
+        (
+            "a trailing-dot spelling",
+            page_value("aaaabbbb", 0, &[], &[("a.example.", "agy", false)], false),
+        ),
+        (
+            "a control label",
+            page_value(
+                "aaaabbbb",
+                0,
+                &[],
+                &[("a.example", "a\u{7}b", false)],
+                false,
+            ),
+        ),
+        (
+            "an oversized label",
+            page_value(
+                "aaaabbbb",
+                0,
+                &[],
+                &[("a.example", long_label.as_str(), false)],
+                false,
+            ),
+        ),
+        (
+            "`more` without a full page",
+            page_value("aaaabbbb", 0, &[], &[("a.example", "agy", false)], true),
+        ),
+    ] {
+        let (answer, _) = ask_scripted(&id, vec![Some(refuses_reply(bad_page))]).await;
+        assert!(answer.is_err(), "{why} must be refused");
+    }
+
+    // A second source kind is a version this build does not read.
+    let mut two_sources = page_value("aaaabbbb", 0, &[], &[("a.example", "agy", false)], false);
+    two_sources["rows"][0]["sources"] = serde_json::json!([
+        {"kind": "tool", "label": "agy", "clipped": false},
+        {"kind": "project", "record_id": "x"}
+    ]);
+    let (answer, _) = ask_scripted(&id, vec![Some(refuses_reply(two_sources))]).await;
+    assert!(answer.is_err(), "an unknown source kind is not adopted");
+
+    // A generation that changes and then holds: the read restarts once and
+    // returns the **second** generation only, cursors included.
+    let (gen_one, gen_one_names) = {
+        let names: Vec<(String, String, bool)> = (0..full)
+            .map(|index| (format!("a{index:04}.example"), "agy".to_owned(), false))
+            .collect();
+        let borrowed: Vec<(&str, &str, bool)> = names
+            .iter()
+            .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+            .collect();
+        (
+            page_value("aaaabbbb", 1, &[], &borrowed, true),
+            names
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (gen_two_second, gen_two_second_names) = {
+        let names: Vec<(String, String, bool)> = (0..full)
+            .map(|index| (format!("b{index:04}.example"), "agy".to_owned(), false))
+            .collect();
+        let borrowed: Vec<(&str, &str, bool)> = names
+            .iter()
+            .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+            .collect();
+        (
+            page_value("aaaabbbb", 2, &[], &borrowed, true),
+            names
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let gen_two_tail = page_value(
+        "aaaabbbb",
+        2,
+        &[],
+        &[("b9999.example", "agy", false)],
+        false,
+    );
+    let (answer, seen) = ask_scripted(
+        &id,
+        vec![
+            // Attempt one: a full page of generation 1, then a generation-2 page.
+            Some(refuses_reply(gen_one.clone())),
+            Some(refuses_reply(gen_two_second.clone())),
+            // Attempt two: the same generation, from the start, to the end.
+            Some(refuses_reply(gen_two_second.clone())),
+            Some(refuses_reply(gen_two_tail)),
+        ],
+    )
+    .await;
+    match answer.expect("one restart is allowed") {
+        IgnoresAnswer::Adopted(rows) => {
+            let names: Vec<&str> = rows.iter().map(|row| row.name().as_str()).collect();
+            assert_eq!(
+                names.len(),
+                full + 1,
+                "the restart's set only, not the two spliced: {}",
+                names.len()
+            );
+            assert_eq!(names[0], gen_two_second_names[0]);
+            assert_eq!(names[full - 1], gen_two_second_names[full - 1]);
+            assert_eq!(names[full], "b9999.example");
+            assert!(
+                !names.iter().any(|name| *name == gen_one_names[0]),
+                "no row from the discarded generation survives"
+            );
+        }
+        _ => panic!("a readable set"),
+    }
+    // Four pages, and the cursor is the last name of each page actually returned.
+    assert_eq!(seen.len(), 4, "one restart re-read the set: {seen:?}");
+    assert_eq!(seen[0], "{\"v\":4,\"op\":\"ignores\"}");
+    assert!(
+        seen[1].contains(&format!("\"after\":\"{}\"", gen_one_names[full - 1])),
+        "{}",
+        seen[1]
+    );
+    assert_eq!(
+        seen[2], seen[0],
+        "the restart begins at the start, with no cursor"
+    );
+    assert!(
+        seen[3].contains(&format!("\"after\":\"{}\"", gen_two_second_names[full - 1])),
+        "{}",
+        seen[3]
+    );
+
+    // A second change fails: the generation moved again after the restart.
+    let third = page_value(
+        "aaaabbbb",
+        3,
+        &[],
+        &[("c9999.example", "agy", false)],
+        false,
+    );
+    let (answer, seen) = ask_scripted(
+        &id,
+        vec![
+            Some(refuses_reply(gen_one.clone())),
+            Some(refuses_reply(gen_two_second.clone())),
+            Some(refuses_reply(gen_two_second.clone())),
+            Some(refuses_reply(third)),
+        ],
+    )
+    .await;
+    assert!(answer.is_err(), "a second generation change is not merged");
+    assert!(seen.len() >= 3, "{seen:?}");
+
+    // The page budget is one budget per session, counted across a restart. The
+    // fixture spends 254 pages on one generation and then changes it, so the
+    // restart happens *inside* the budget; a valid terminating page is also
+    // waiting, so a client that started a fresh count after the restart would
+    // complete the read and pass — which is why the case asserts the budget
+    // reason and the exact request count, not merely `is_err()`.
+    let mut over_budget = Vec::new();
+    for page_index in 0..MAX_IGNORE_PAGES {
+        let names: Vec<(String, String, bool)> = (0..full)
+            .map(|offset| {
+                (
+                    format!("p{:06}.example", page_index * full + offset),
+                    "agy".to_owned(),
+                    false,
+                )
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str, bool)> = names
+            .iter()
+            .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+            .collect();
+        // The generation changes on the 255th page: a restart, then more pages.
+        let generation = if page_index < MAX_IGNORE_PAGES - 2 {
+            0
+        } else {
+            1
+        };
+        over_budget.push(Some(refuses_reply(page_value(
+            "aaaabbbb",
+            generation,
+            &[],
+            &borrowed,
+            true,
+        ))));
+    }
+    over_budget.push(Some(refuses_reply(page_value(
+        "aaaabbbb",
+        1,
+        &[],
+        &[("zzzz.example", "agy", false)],
+        false,
+    ))));
+    let (answer, seen) = ask_scripted(&id, over_budget).await;
+    let error = answer.expect_err("the page budget is not a truncation point");
+    assert!(
+        format!("{error:#}").contains("more ignore pages"),
+        "the reason is the budget, not a transport failure: {error:#}"
+    );
+    assert_eq!(
+        seen.len(),
+        MAX_IGNORE_PAGES,
+        "exactly the budget was spent across the restart, and neither the next \
+         page nor the terminating page was asked for"
+    );
+
+    // A change that arrives on the very last page this build reads: there is no
+    // budget left to reread, so the reason must name the change. Reporting "too
+    // many pages" here would name a cause that is not the one that stopped it.
+    let mut last_page_change = Vec::new();
+    for page_index in 0..MAX_IGNORE_PAGES - 1 {
+        let names: Vec<(String, String, bool)> = (0..full)
+            .map(|offset| {
+                (
+                    format!("q{:06}.example", page_index * full + offset),
+                    "agy".to_owned(),
+                    false,
+                )
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str, bool)> = names
+            .iter()
+            .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+            .collect();
+        last_page_change.push(Some(refuses_reply(page_value(
+            "aaaabbbb",
+            0,
+            &[],
+            &borrowed,
+            true,
+        ))));
+    }
+    let changed: Vec<(String, String, bool)> = (0..full)
+        .map(|offset| (format!("r{offset:04}.example"), "agy".to_owned(), false))
+        .collect();
+    let borrowed: Vec<(&str, &str, bool)> = changed
+        .iter()
+        .map(|(name, label, clipped)| (name.as_str(), label.as_str(), *clipped))
+        .collect();
+    last_page_change.push(Some(refuses_reply(page_value(
+        "aaaabbbb",
+        1,
+        &[],
+        &borrowed,
+        true,
+    ))));
+    // A terminating page, so a client that tried to continue would succeed.
+    last_page_change.push(Some(refuses_reply(page_value(
+        "aaaabbbb",
+        1,
+        &[],
+        &[("zzzz.example", "agy", false)],
+        false,
+    ))));
+    let (answer, seen) = ask_scripted(&id, last_page_change).await;
+    let error = answer.expect_err("a change with no budget left is not a listing");
+    assert!(
+        format!("{error:#}").contains("changed its ignores on the last page"),
+        "the reason names the change, not the page count: {error:#}"
+    );
+    assert_eq!(
+        seen.len(),
+        MAX_IGNORE_PAGES,
+        "and the budget was the whole read"
+    );
+
+    // EOF before the first answer.
+    let (answer, _) = ask_scripted(&id, vec![None]).await;
+    assert!(answer.is_err(), "no answer is not an empty set");
+
+    // A reply larger than the bound, and **otherwise valid**: the page decodes if
+    // the byte limit is removed, so only the limit can refuse it, and its payload
+    // never reaches the message.
+    // A fixed size, never the bound itself: a padding derived from
+    // `MAX_REPLY_BYTES` grows with any mutation of it and would refuse itself
+    // again, proving nothing. 4 MiB is above the 1 MiB bound and below any
+    // plausible "raise the bound" mutant.
+    let padding = "x".repeat(4 * 1024 * 1024);
+    let mut oversized_page = page_value("aaaabbbb", 0, &[], &[("a.example", "agy", false)], false);
+    oversized_page["padding"] = serde_json::Value::String(padding);
+    let oversized = format!(
+        "{}\n",
+        serde_json::json!({"reply": "ignores", "v": 4, "page": oversized_page})
+    );
+    let (answer, _) = ask_scripted(&id, vec![Some(oversized)]).await;
+    let error = answer.expect_err("an oversized line is refused");
+    assert!(
+        format!("{error:#}").contains("larger than"),
+        "the reason is the size: {error:#}"
+    );
+    assert!(
+        !format!("{error:#}").contains("xxxx"),
+        "the payload is not echoed: {error:#}"
+    );
+
+    // A peer that delays past the exchange deadline fails, and the whole read is
+    // bounded rather than hanging.
+    let slow_root = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(slow_root.path().join("dddddddd.sock")).unwrap();
+    let slow = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let delayed = SessionId::parse("dddddddd").unwrap();
+    let started = Instant::now();
+    let answer = ignores(&slow_root.path().join("dddddddd.sock"), &delayed).await;
+    assert!(answer.is_err(), "a delayed peer is not a listing");
+    assert!(
+        started.elapsed() < IGNORES_READ_TIMEOUT + Duration::from_secs(2),
+        "the read is bounded"
+    );
+    slow.abort();
+}
+
+/// A `v`-versioned `Session` reply line for `id`, with `rev` as its marker.
+///
+/// `rev` is what makes a retained snapshot **attributable**: when one peer answers
+/// with another's snapshot, identical-looking rows cannot say which socket the
+/// accepted one came from.
+fn session_reply_line_with(version: u32, id: &SessionId, rev: u64) -> String {
+    let mut snapshot = SessionSnapshot::new(SessionInfo {
+        id: id.clone(),
+        pid: 4242,
+        started_ms: 0,
+        socket: true,
+    });
+    snapshot.rev = rev;
+    Reply::Session {
+        v: version,
+        session: snapshot,
+    }
+    .encode()
+    .into_iter()
+    .map(char::from)
+    .collect()
+}
+
+fn session_reply_line(version: u32, id: &SessionId) -> String {
+    session_reply_line_with(version, id, 1)
+}
+
+/// A launcher that answers one `list` request with `answer`, optionally waiting on
+/// a gate first and unlocking another server when its own answer is written.
+async fn gated_list(
+    socket: PathBuf,
+    answer: String,
+    gate: Option<Gate>,
+    unlock: Option<Arc<tokio::sync::Notify>>,
+) -> tokio::task::JoinHandle<()> {
+    gated_list_with(socket, answer, gate, unlock, None).await
+}
+
+/// [`gated_list`] with a shared `inflight` barrier: the peer does not answer until
+/// **both** requests have arrived, which is a property of the client (it issued
+/// both probes concurrently), not of the servers' write order.
+async fn gated_list_with(
+    socket: PathBuf,
+    answer: String,
+    gate: Option<Gate>,
+    unlock: Option<Arc<tokio::sync::Notify>>,
+    inflight: Option<Arc<tokio::sync::Barrier>>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut request = String::new();
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut request).await;
+        if let Some(inflight) = inflight {
+            inflight.wait().await;
+        }
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+        let mut stream = reader.into_inner();
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await;
+        if let Some(unlock) = unlock {
+            // `notify_one` stores a permit, so it cannot lose a race with a waiter
+            // that has not registered yet.
+            unlock.notify_one();
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    })
+}
+
+/// How one order is forced: a gate on each server, and the unlock it fires.
+#[derive(Clone)]
+enum Gate {
+    Notify(Arc<tokio::sync::Notify>),
+    Barrier(Arc<tokio::sync::Barrier>),
+}
+
+impl Gate {
+    async fn wait(self) {
+        match self {
+            Gate::Notify(notify) => notify.notified().await,
+            Gate::Barrier(barrier) => {
+                barrier.wait().await;
+            }
+        }
+    }
+}
+
+/// The legacy `list` contract, pinned: it never read the reply's version and never
+/// compared the snapshot's ID to the socket's filename, so both answers are
+/// accepted. `access ignores` is the command that tightened those rules, and it
+/// must not have tightened them for anyone else.
+#[tokio::test]
+async fn legacy_list_keeps_its_existing_reply_contract() {
+    for (version, claimed) in [(1u32, "0000bbbb"), (2, SID), (3, "0000cccc")] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
+        let socket_id = SessionId::parse("0000aaaa").unwrap();
+        let claimed = SessionId::parse(claimed).unwrap();
+        let task = gated_list(
+            dir.socket_path(&socket_id),
+            session_reply_line(version, &claimed),
+            None,
+            None,
+        )
+        .await;
+        let snapshot = list(&dir.socket_path(&socket_id))
+            .await
+            .expect("the legacy client accepts the reply it always did");
+        assert_eq!(snapshot.info.id, claimed, "v{version}");
+        task.abort();
+    }
+}
+
+/// R2's completion order: the classification and the observed set must not depend
+/// on which probe settled first.
+///
+/// Each order is forced by a dependency, never by timing: the server that settles
+/// last waits on the other's permit, and the interleaved case makes both wait for
+/// each other so the two requests are genuinely in flight together. The assertion
+/// is the whole `Discovery`, so a run in which A's snapshot leaks into `live` — or
+/// in which B's own probe is skipped because A claimed B — fails in every order.
+#[tokio::test]
+async fn ignores_probe_completion_order_cannot_change_the_answer() {
+    let a = SessionId::parse("0000aaaa").unwrap();
+    let b = SessionId::parse("0000bbbb").unwrap();
+    // A answers with B's snapshot (wrong session), and separately with its own at
+    // a version this build's discovery does not accept (wrong version).
+    // A's forged B snapshot and B's own are otherwise identical; only `rev` tells
+    // them apart, so the retained row's `rev` says which socket supplied it.
+    for (a_line, expected) in [
+        (session_reply_line_with(1, &b, 11), ProbeIssue::WrongSession),
+        (session_reply_line_with(2, &a, 22), ProbeIssue::WrongVersion),
+    ] {
+        for order in ["first", "last", "interleaved"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir =
+                SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (a_gate, a_unlock, b_gate, b_unlock) = match order {
+                "first" => (
+                    None,
+                    Some(Arc::clone(&notify)),
+                    Some(Gate::Notify(Arc::clone(&notify))),
+                    None,
+                ),
+                "last" => (
+                    Some(Gate::Notify(Arc::clone(&notify))),
+                    None,
+                    None,
+                    Some(Arc::clone(&notify)),
+                ),
+                "interleaved" => (
+                    Some(Gate::Barrier(Arc::clone(&barrier))),
+                    None,
+                    Some(Gate::Barrier(Arc::clone(&barrier))),
+                    None,
+                ),
+                other => panic!("unhandled order {other}"),
+            };
+            // Both peers wait until both requests have arrived: the client must
+            // have issued them concurrently, whatever order they finish in.
+            let inflight = Arc::new(tokio::sync::Barrier::new(2));
+            let a_task = gated_list_with(
+                dir.socket_path(&a),
+                a_line.clone(),
+                a_gate,
+                a_unlock,
+                Some(Arc::clone(&inflight)),
+            )
+            .await;
+            let b_task = gated_list_with(
+                dir.socket_path(&b),
+                session_reply_line_with(1, &b, 77),
+                b_gate,
+                b_unlock,
+                Some(Arc::clone(&inflight)),
+            )
+            .await;
+            let discovery =
+                tokio::time::timeout(Duration::from_secs(10), discover_ignores(&dir, BASE_MS))
+                    .await
+                    .expect("the probes settle without each other");
+            a_task.abort();
+            b_task.abort();
+
+            assert_eq!(
+                discovery.unresolved,
+                vec![(a.clone(), expected)],
+                "{order}: A is the only unresolved session"
+            );
+            assert!(
+                discovery.live.iter().all(|session| session.info.id == b),
+                "{order}: only B's own socket establishes B"
+            );
+            assert_eq!(discovery.live.len(), 1, "{order}: B is listed exactly once");
+            assert_eq!(
+                discovery.live[0].rev, 77,
+                "{order}: the retained snapshot is B's own, not A's copy"
+            );
+            assert_eq!(discovery.unresponsive, vec![a.clone()], "{order}");
+            assert!(!discovery.directory_notice.is_some(), "{order}");
+            assert_eq!(discovery.directory, DirectoryObservation::Enumerated);
+            assert_eq!(discovery.log, LogObservation::InitiallyAbsent);
         }
     }
 }

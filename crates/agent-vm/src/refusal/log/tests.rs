@@ -1068,3 +1068,54 @@ fn an_older_writer_drops_ignore_marks_and_keeps_rows() {
         );
     }
 }
+
+/// #904 R3: the legacy read keeps treating a post-stat disappearance as an empty,
+/// undamaged log, exactly as it always did.
+///
+/// This is the oracle the new strict read must *not* change: `access ignores`
+/// distinguishes the same race ([`SessionsDir::read_for_ignores`]), and every
+/// existing command keeps this answer.
+#[test]
+fn legacy_read_keeps_post_stat_absence_empty() {
+    let (_root, dir) = dir();
+    let own = filled(session("00000001", true), 1, NOW);
+    dir.write(&own, NOW).unwrap();
+    // The stat classified a regular file; the open finds it gone.
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_open_for_test(remove_record);
+    let log = hooked.read().expect("a post-stat absence is not an error");
+    assert!(log.sessions.is_empty());
+    assert!(log.damaged.is_none(), "absence is not damage");
+    assert_eq!(log.evicted_sessions, 0);
+    assert!(!hooked.record().exists(), "the fixture proved the race");
+
+    // The same race, seen strictly: it is a disappearance, not initial absence.
+    let (strict_root, strict_dir) = self::dir();
+    let _ = strict_root;
+    let own = filled(session("00000002", true), 1, NOW);
+    strict_dir.write(&own, NOW).unwrap();
+    let hooked = SessionsDir::open(strict_dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_open_for_test(remove_record);
+    match hooked.read_for_ignores().expect("a read, not an error") {
+        ObservedLog::Vanished => {}
+        ObservedLog::MissingAtStat => panic!("the stat saw a file"),
+        ObservedLog::Present(_) => panic!("the open found nothing"),
+    }
+
+    // A record that was never there is `MissingAtStat`, and stays absent for both.
+    let (absent_root, absent) = self::dir();
+    let _ = absent_root;
+    assert!(matches!(
+        absent.read_for_ignores().unwrap(),
+        ObservedLog::MissingAtStat
+    ));
+    assert!(absent.read().unwrap().sessions.is_empty());
+}
+
+fn remove_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}

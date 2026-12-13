@@ -341,7 +341,10 @@ impl ProjectView {
     }
 
     /// An empty view: a command with no store.
-    #[cfg(test)]
+    ///
+    /// `access ignores` reads adoption and never a grant tier, so it builds this
+    /// instead of opening `allowances.json` — a damaged store must not change or
+    /// silence a listing that never asked it anything.
     pub(crate) fn empty() -> Self {
         Self {
             store: StoreHandle::without_a_store(),

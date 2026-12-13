@@ -279,7 +279,14 @@ subdomain needs its own entry. Only an attempt an allowance could name is ignore
 (a DNS query or a TLS name), so a plain HTTP `Host` attempt of that name can still
 be announced, and an address, a policy lock or a credential refusal cannot be
 covered at all.
-See [Ignoring a refused hostname](refusals.md#ignoring-a-refused-hostname).
+See [Ignoring a refused hostname](refusals.md#ignoring-a-refused-hostname). To see
+what a running launch actually adopted — before, during or after any refusal —
+run `agent-vm access ignores [--session ID]`. It also names the ports an applied
+hostname grant already covers: a name listed as `moot: TLS port 443` has a grant
+row on that port, so the ignore has nothing of its own to act on there — which is
+not a promise that the traffic succeeds, and a plain HTTP `Host` attempt of the
+same name is still announced. See
+[Seeing what a running session ignored](refusals.md#seeing-what-a-running-session-ignored).
 
 ## Recovering from a forward-migrated microsandbox db
 
