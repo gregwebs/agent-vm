@@ -322,7 +322,7 @@ impl ParsedUserNetwork {
 pub(crate) fn from_authorized_value(
     authority: &AdoptedAuthority<'_>,
     value: &toml::Value,
-    policy: crate::set_reference::ReferencePolicy,
+    policy: crate::config_sets::reference::ReferencePolicy,
 ) -> Result<ParsedUserNetwork, UserNetworkError> {
     let table = value.as_table().ok_or(UserNetworkError::Setting {
         setting: SettingPath::Table,
@@ -345,13 +345,17 @@ fn parse_table_same_file(
     file: &Path,
     table: &toml::Table,
 ) -> Result<ParsedUserNetwork, UserNetworkError> {
-    parse_table(file, table, crate::set_reference::ReferencePolicy::SameFile)
+    parse_table(
+        file,
+        table,
+        crate::config_sets::reference::ReferencePolicy::SameFile,
+    )
 }
 
 fn parse_table(
     file: &Path,
     table: &toml::Table,
-    policy: crate::set_reference::ReferencePolicy,
+    policy: crate::config_sets::reference::ReferencePolicy,
 ) -> Result<ParsedUserNetwork, UserNetworkError> {
     let mut groups = SavedGroups::default();
     let mut parsed_entries = Vec::new();

@@ -1,10 +1,14 @@
-//! The mount-set graph: exact names, definitions, reference resolution,
-//! iterative cycle rejection and index-compiled closures.
+//! The mount leaf adapter over the shared set compiler (#882).
+//!
+//! The graph itself — sorted names, exact binding, local/foreign classification,
+//! the cycle walk, deduplicated children, postorder closure compilation and the
+//! proved 65,536-visit budget — is [`crate::config_sets::graph`]. This module owns
+//! the mount *policy*: what one entry is, what a closure folds into, and every
+//! sentence a refusal prints.
 //!
 //! `config_mounts` owns the *verified* configuration value and its diagnostics;
-//! this private submodule owns the graph those diagnostics describe, so no caller
-//! — the CLI included — can reach a second named-set resolver. The only
-//! constructor is [`UserMounts::parse`].
+//! this private submodule owns the adapter those diagnostics describe, so no
+//! caller — the CLI included — can reach a second named-set resolver.
 //!
 //! Two properties shape the implementation, and both are about cost rather than
 //! what is valid:
@@ -22,7 +26,8 @@
 //!   per tool or per launch — turns a pathological config into a value-free
 //!   config error instead of a hang. `mount::same_declaration` and
 //!   `mount::claim_decision` stay the authority for whether two claims at one
-//!   path agree; only the *lookup* is indexed.
+//!   path agree; only the *lookup* is indexed. The engine charges each candidate
+//!   it folds; this adapter charges its own consumer folds with the same counter.
 //!
 //! Nothing here opens, stats or canonicalizes a declared path. Every list holds
 //! shared [`ConfigMountLeaf`] handles, so a shared child closure is iterated,
@@ -34,279 +39,188 @@ use super::{
     ConfigMountLeaf, EntrySite, MountSelector, MountSetName, MountValues, ResolvedMountList,
     ToolMountLists, UserMountsError, parse_selector,
 };
+use crate::config_sets::graph::{
+    Compiled, CompiledId, EntryInput, ExpansionWork, GraphError, Item, LeafPolicy, Parsed,
+    ReferenceFailure, Site, compile_scope, parse_file_sets,
+};
+use crate::config_sets::reference::ReferencePolicy;
 use crate::mount::{
     ClaimDecision, ClaimFacts, ExtraMount, HostSyntax, MountOrigin, MountRequest, claim_decision,
     normalize_request, same_declaration,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
-// The walk's colour kernel and the two worked limits are the kernels in
-// `config_sets` (#881); these re-exports are the paths every existing caller uses
-// until #882 migrates them.
-pub(crate) use crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK;
-use crate::config_sets::mount_set_expansion_work_allowed;
-pub(crate) use crate::config_sets::{VisitDecision, VisitState, visit_decision};
 
-/// Where one admitted candidate sits in the shared budget, which decides the
-/// sentence an exhaustion prints.
+/// The two namespaces' shared engine, specialized to mount declarations.
 ///
-/// Two stages, not one flag, because the two refusals are deliberately different
-/// text: the set stage's bytes predate #396 and are pinned, while a tool-list or
-/// tool-closure exhaustion names the wider scope it was caused by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExpansionStage {
-    /// Compiling one declared set's closure.
-    SetClosure,
-    /// Merging a tool's own list, or folding a launch's tool closure.
-    ToolMounts,
-}
-
-/// The one leaf-visit counter for the entire user file, continued into catalog
-/// construction.
-///
-/// Plainly mutable and not a Verus value: the proved half is the exhaustion
-/// predicate above, and `admit` is the trusted adapter that applies it before the
-/// increment (so the counter can reach the limit and never overflow).
-///
-/// Owned and moved, never copied: `config::load` creates the one counter, threads
-/// it through every tier read and `build_tier`, and then moves it into
-/// `ConfigReport::mount_work` for the single catalog build (#735, D6). Nothing
-/// can duplicate a continuation, so a second, independent budget cannot appear by
-/// accident.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct MountExpansionWork {
-    used: usize,
-}
-
-impl MountExpansionWork {
-    /// The counter a catalog build starts from when no user mount model exists
-    /// (the built-in defaults, which cannot carry tool mounts and therefore
-    /// consume nothing).
-    pub(crate) fn fresh() -> Self {
-        Self::default()
-    }
-
-    /// How many candidates this budget has admitted, whether the last one was
-    /// refused or not. A test-only reader: the resource rule is otherwise
-    /// observable only as the refusal.
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> usize {
-        self.used
-    }
-
-    /// Admit one candidate leaf, or refuse the stage that spent it.
-    fn admit(&mut self, stage: ExpansionStage) -> Result<(), UserMountsError> {
-        if !mount_set_expansion_work_allowed(self.used) {
-            return Err(match stage {
-                ExpansionStage::SetClosure => UserMountsError::ExpansionWorkLimit,
-                ExpansionStage::ToolMounts => UserMountsError::ToolExpansionWorkLimit,
-            });
-        }
-        self.used += 1;
-        Ok(())
-    }
-}
-
-/// Which child sets one closure, defaults list or tool list has already expanded.
-///
-/// Generation-stamped slots, not a growing `Vec` searched linearly: a list that
-/// references N distinct children must cost N admissions, while a scan of
-/// already-seen ids costs N(N-1)/2 membership comparisons — and a leaf-visit
-/// budget cannot see that work at all, because an empty child closure contributes
-/// no leaf.
-///
-/// The cost property is structural: one indexed slot read per admission, with the
-/// generation stamp doing the "already seen" test in O(1). One instance serves
-/// every list in the file — including every tool list (#396) — so a tool-scoped
-/// map does not cost an O(number-of-sets) clear per list. `admissions` is the only
-/// counter, and it exists to show that *every* traversal uses this tracker (a
-/// revert of one to a growing `Vec` drops the count); it cannot witness what
-/// `admit` itself does. Nothing in-process can: a counter the traversal increments
-/// itself is self-reported, so the linearity evidence for the tracker is
-/// instruction scaling, not a kernel.
+/// The whole per-domain surface the engine asks for: how one entry is
+/// classified, which error a graph refusal becomes, what one closure's leaves
+/// are, how one candidate folds, and what a finished closure is.
 #[derive(Debug)]
-struct ChildTracker {
-    /// One slot per declared set, stamped with the generation that last admitted
-    /// it. Never cleared per list.
-    seen: Vec<u32>,
-    /// One slot per **foreign** identity this file has admitted, stamped the same
-    /// way (#738 B4.4). A project list may name the same foreign set twice; the
-    /// closure is already unique, so the second visit is skipped *before* it is
-    /// traversed, and the map is bounded by the file's distinct references rather
-    /// than by the number of lists.
-    foreign: std::collections::HashMap<crate::set_scope::SetIdentity, u32>,
-    generation: u32,
-    #[cfg_attr(not(test), allow(dead_code))]
-    admissions: usize,
+pub(crate) struct MountPolicy;
+
+/// What one file's set entries are parsed against: the declaring file (which a
+/// leaf's [`MountOrigin`] names) and the host grammar its `~/` and relative
+/// spellings expand through.
+pub(crate) struct MountContext<'a> {
+    file: &'a Path,
+    syntax: HostSyntax<'a>,
 }
 
-impl ChildTracker {
-    fn new(sets: usize) -> Self {
-        Self {
-            seen: vec![0; sets],
-            foreign: std::collections::HashMap::new(),
-            generation: 0,
-            admissions: 0,
-        }
-    }
-
-    /// Start one membership list. The stamp advances instead of clearing the
-    /// per-set slots, which would charge an O(sets) reset to every list; the one
-    /// wrap is unreachable from a 1 MiB file (it needs 2^32 lists) and clears them
-    /// once rather than panicking.
-    fn next_list(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.seen.fill(0);
-            self.generation = 1;
-        }
-    }
-
-    /// Admit one foreign identity into the current list: `true` the first time it
-    /// appears, so a repeated foreign child is skipped before traversal.
-    fn admit_foreign(&mut self, child: &crate::set_scope::SetIdentity) -> bool {
-        self.admissions += 1;
-        match self.foreign.get_mut(child) {
-            Some(stamp) if *stamp == self.generation => false,
-            Some(stamp) => {
-                *stamp = self.generation;
-                true
-            }
-            None => {
-                self.foreign.insert(child.clone(), self.generation);
-                true
-            }
-        }
-    }
-
-    /// Admit `child` into the current list: `true` the first time it appears.
-    fn admit(&mut self, child: SetId) -> bool {
-        self.admissions += 1;
-        if self.seen[child.0] == self.generation {
-            return false;
-        }
-        self.seen[child.0] = self.generation;
-        true
-    }
-}
-
-/// One definition's position, in name order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SetId(usize);
-
-/// One declaration in the arena.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LeafId(usize);
-
-/// One entry of a definition, the defaults list or a tool's own list, after name
-/// binding.
-#[derive(Clone, Copy, Debug)]
-enum Entry {
-    Direct(LeafId),
-    Reference(SetId),
-}
-
-/// Which list an entry list came from, so one binder can serve all three and each
-/// still names its own site and its own schema sentence.
-#[derive(Clone, Copy, Debug)]
-enum ListSite {
-    Defaults,
-    Tool { declaration: usize },
-}
-
-impl ListSite {
-    fn entry(self, index: usize) -> EntrySite {
-        match self {
-            Self::Defaults => EntrySite::Defaults { index },
-            Self::Tool { declaration } => EntrySite::ToolEntry { declaration, index },
-        }
-    }
-
-    fn not_array(self) -> UserMountsError {
-        match self {
-            Self::Defaults => UserMountsError::NotArray,
-            Self::Tool { declaration } => UserMountsError::ToolListNotArray { declaration },
-        }
-    }
-
-    fn not_string(self, index: usize) -> UserMountsError {
-        match self {
-            Self::Defaults => UserMountsError::NotString { index },
-            Self::Tool { declaration } => UserMountsError::ToolListNotString { declaration, index },
-        }
-    }
-}
-
-/// Whether a list merge spends the shared leaf-visit budget.
+/// One closure's fold: the guest-path index and the first-seen leaf handles.
 ///
-/// An enum rather than `Option<&mut MountExpansionWork>`, because the defaults
-/// list's *exemption* is a documented decision (decision R1) and must not read as
-/// a missing argument: its direct entries are bounded by the config file size and
-/// every closure it can reference was already admitted when that closure was
-/// compiled, so charging it again would double-count the same work.
-///
-/// #738 keeps that bound true once a defaults list may name a foreign set: each
-/// distinct foreign closure is traversed **once per list** (the child tracker's
-/// identity key), and its size was charged when its holder compiled it, so the
-/// exempt work never exceeds work the load has already admitted.
-enum Charge<'a> {
-    /// The one historical exemption: the top-level defaults merge.
-    Exempt,
-    /// A tool's own list, and the launch-time tool-closure fold.
-    ToolMounts(&'a mut MountExpansionWork),
+/// The index is by path only; equivalence is still `mount::claim_decision`, so a
+/// duplicate path costs one probe and one six-field comparison, never a scan.
+#[derive(Default)]
+pub(crate) struct MountFold<'a> {
+    index: BTreeMap<&'a Path, &'a Arc<ConfigMountLeaf>>,
+    unique: Vec<Arc<ConfigMountLeaf>>,
 }
 
-struct SetDefinition {
-    entries: Vec<Entry>,
+impl LeafPolicy for MountPolicy {
+    const KEY: crate::config_sets::scope::SetKey = crate::config_sets::scope::SetKey::Mounts;
+    type Context<'a> = MountContext<'a>;
+    type Leaf = Arc<ConfigMountLeaf>;
+    type Closure = ResolvedMountList;
+    type Table = MountSetTable;
+    type Error = UserMountsError;
+    type Fold<'a> = MountFold<'a>;
+
+    /// One set entry: a direct declaration becomes a leaf carrying its set
+    /// origin, and a `set:` reference is handed to the graph to place.
+    ///
+    /// `parse_selector` owns the grammar and the *name* rule, so a malformed
+    /// reference is refused here — before any qualification question — which is
+    /// what keeps the mount half's `set:home:-x` a `MalformedSetReference`.
+    fn parse_entry(
+        ctx: &MountContext<'_>,
+        input: EntryInput<'_>,
+    ) -> Result<Item<Arc<ConfigMountLeaf>>, UserMountsError> {
+        let site = set_site(input.site);
+        match parse_selector(input.text, ctx.syntax) {
+            Ok(MountSelector::Direct(mount)) => Ok(Item::Direct(leaf(
+                MountOrigin::UserSet {
+                    file: ctx.file.to_path_buf(),
+                    // The engine's one allocation for this definition, shared by
+                    // every leaf it declares: never a per-leaf copy of the key.
+                    set: Arc::clone(input.name),
+                    index: input.site.index,
+                },
+                site,
+                mount,
+                input.text,
+                ctx.syntax,
+            )?)),
+            Ok(MountSelector::Set(reference)) => Ok(Item::Reference(reference)),
+            Err(error) => Err(UserMountsError::selector(
+                site, error, input.text, ctx.syntax,
+            )),
+        }
+    }
+
+    /// The graph's refusal, in this domain's words. Every variant keeps the
+    /// sentence the entry used to get and the site it names.
+    fn reference_error(
+        input: EntryInput<'_>,
+        _: &crate::config_sets::reference::SetReference,
+        why: ReferenceFailure,
+    ) -> UserMountsError {
+        let site = set_site(input.site);
+        match why {
+            ReferenceFailure::MalformedName => UserMountsError::MalformedSetReference {
+                site,
+                declaration: input.text.to_string(),
+            },
+            ReferenceFailure::QualifiedInSource => UserMountsError::QualifiedReference {
+                site,
+                declaration: input.text.to_string(),
+            },
+            ReferenceFailure::UnknownLocal => UserMountsError::UnknownSet {
+                site,
+                declaration: input.text.to_string(),
+            },
+        }
+    }
+
+    fn leaves(closure: &ResolvedMountList) -> &[Arc<ConfigMountLeaf>] {
+        closure.leaves()
+    }
+
+    /// One charged candidate: the shared guest-path claim, naming the declaring
+    /// file when the two leaves came from different files.
+    fn fold<'a>(
+        state: &mut MountFold<'a>,
+        leaf: &'a Arc<ConfigMountLeaf>,
+    ) -> Result<(), UserMountsError> {
+        admit_leaf(state, leaf)
+    }
+
+    fn finish(state: MountFold<'_>) -> ResolvedMountList {
+        share(&state.unique)
+    }
+}
+
+/// The engine's [`Site`] as the diagnostic site every mount sentence prints.
+fn set_site(site: Site) -> EntrySite {
+    EntrySite::SetEntry {
+        definition: site.definition,
+        index: site.index,
+    }
+}
+
+/// Map the engine's refusal onto this domain's, preserving which question failed
+/// and at which site. A policy error is already the domain's own sentence, so it
+/// is unwrapped rather than re-wrapped.
+fn mount_graph_error(error: GraphError<UserMountsError>) -> UserMountsError {
+    match error {
+        GraphError::NotTable => UserMountsError::SetsNotTable,
+        GraphError::TopLevelKey { definition, key } => {
+            UserMountsError::TopLevelKey { definition, key }
+        }
+        GraphError::Name { definition } => UserMountsError::SetName { definition },
+        GraphError::NotArray { definition } => UserMountsError::SetNotArray { definition },
+        GraphError::NotString(site) => UserMountsError::SetNotString {
+            definition: site.definition,
+            index: site.index,
+        },
+        GraphError::Entry { error, .. } | GraphError::Fold(error) => *error,
+        GraphError::Cycle(site) => UserMountsError::Cycle {
+            site: set_site(site),
+        },
+        GraphError::Scope { site, error } => UserMountsError::Scope {
+            site: set_site(site),
+            error,
+        },
+        GraphError::ExpansionWorkLimit => UserMountsError::ExpansionWorkLimit,
+        GraphError::ReferenceOrder => UserMountsError::ReferenceOrder,
+    }
 }
 
 /// One file's validated set namespace: exact names, and each declared set's
-/// compiled closure in the table the dependency-first compiler filled.
+/// compiled closure, both owned by the engine's table.
 ///
-/// Staged as soon as that table exists and *before* the defaults list and the
-/// tool lists are bound, so all three selections call the same lookup
-/// ([`Self::requests_for_set`]) rather than the binder resolving a name against a
-/// raw name map. The set graph itself is compiled by
-/// [`validate_references_and_cycles`] and [`compile_closures`] before this type
-/// exists: a definition's reference cannot call the interface because the closure
-/// it would return is what that walk is computing.
+/// A wrapper, never a parallel table: the name index and the closure vector are
+/// the engine's one copy, and every lookup here is a checked read of it. The
+/// closures are shared handles, so a lookup is an `Arc` bump rather than a payload
+/// copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MountSetTable {
-    /// Name to definition, exact spelling, no folding.
-    index: BTreeMap<MountSetName, SetId>,
-    /// Per set, its unique leaves in first-seen order, as a shared list so a
-    /// lookup is an `Arc` bump rather than a payload clone.
-    closures: Vec<ResolvedMountList>,
-}
+pub(crate) struct MountSetTable(Compiled<ResolvedMountList>);
 
-/// One named set as a selection: the definition's position, which the per-list
-/// child tracker needs, and the shared compiled closure itself.
-///
-/// One value rather than two lookups, so a list that skips a repeated reference
-/// cannot disagree with the bytes it expands.
-struct SetSelection {
-    set: SetId,
-    list: ResolvedMountList,
-}
-
-impl crate::set_scope::SetTable for MountSetTable {
+impl crate::config_sets::scope::SetTable for MountSetTable {
     type Closure = ResolvedMountList;
 
     /// Whether this file declares `name`, without compiling or cloning anything.
     fn declares(&self, name: &str) -> bool {
-        MountSetName::parse(name).is_ok_and(|name| self.index.contains_key(&name))
+        self.0.declares(name)
     }
 
     /// The already-compiled closure, as a shared handle: a lookup is one refcount
     /// bump, never a payload copy and never a second validation pass.
     fn closure(&self, name: &str) -> Option<ResolvedMountList> {
-        MountSetName::parse(name)
-            .ok()
-            .and_then(|name| self.requests_for_set(&name))
-            .map(|selected| selected.list)
+        self.0.closure(name)
     }
 }
 
@@ -317,10 +231,13 @@ impl MountSetTable {
     /// it is refused as unknown, and a `--mount set:NAME` cannot select a name
     /// here.
     pub(crate) fn empty() -> Self {
-        Self {
-            index: BTreeMap::new(),
-            closures: Vec::new(),
-        }
+        Self(Compiled::empty())
+    }
+
+    /// How many sets this file declares: what a per-file question needs, and what
+    /// a presence decision must not mistake for a selection.
+    fn count(&self) -> usize {
+        self.0.count()
     }
 
     /// The declarations one named set expands to, or `None` when this file
@@ -329,29 +246,30 @@ impl MountSetTable {
     /// An exact lookup: no case folding, no trimming, no cwd path, no directory or
     /// tool discovery, and no second parser. The closure was validated at load, so
     /// this hands out the already-compiled shared list — it is never a second
-    /// validation pass — and it is the **only** name-to-selection interface: the
-    /// defaults list, every tool list and `--mount` all select through it.
-    fn requests_for_set(&self, name: &MountSetName) -> Option<SetSelection> {
-        let set = *self.index.get(name)?;
-        Some(SetSelection {
-            set,
-            list: self.closures[set.0].clone(),
-        })
+    /// validation pass.
+    #[cfg(test)]
+    fn requests_for_set(&self, name: &MountSetName) -> Option<ResolvedMountList> {
+        self.0
+            .id(name.as_str())
+            .and_then(|id| self.0.at(id))
+            .cloned()
     }
 
     /// The selection one `set:` reference names, or why it cannot be one.
     ///
-    /// The one place a reference becomes a selection, shared by the set-entry
-    /// binder, the defaults binder and the tool-list binder, so the qualified
-    /// refusal (AC3) and the name rule cannot differ per list.
+    /// The one place a consumer list's reference becomes a position, shared by the
+    /// defaults binder and the tool-list binder, so the qualified refusal (AC3)
+    /// and the name rule cannot differ per list. A *set definition's* reference is
+    /// bound by the engine, which refuses the same two questions in the same
+    /// order.
     fn reference_selection(
         &self,
-        reference: &crate::set_reference::SetReference,
+        reference: &crate::config_sets::reference::SetReference,
         site: EntrySite,
         text: &str,
-        policy: super::ReferencePolicy,
-    ) -> Result<SetSelection, UserMountsError> {
-        if reference.is_qualified() && policy == super::ReferencePolicy::SameFile {
+        policy: ReferencePolicy,
+    ) -> Result<CompiledId, UserMountsError> {
+        if reference.is_qualified() && policy == ReferencePolicy::SameFile {
             return Err(UserMountsError::QualifiedReference {
                 site,
                 declaration: text.to_string(),
@@ -365,26 +283,28 @@ impl MountSetTable {
                 declaration: text.to_string(),
             }
         })?;
-        self.requests_for_set(&name)
+        self.0
+            .id(name.as_str())
             .ok_or_else(|| UserMountsError::UnknownSet {
                 site,
                 declaration: text.to_string(),
             })
     }
 
-    /// The compiled closure at a position an earlier `requests_for_set` returned.
+    /// The compiled closure at a position an earlier [`Self::reference_selection`]
+    /// returned.
     ///
-    /// A table read, not a selection: no name is involved, so a merge that already
-    /// resolved its references cannot reach a second lookup by using it.
-    fn list(&self, set: SetId) -> &ResolvedMountList {
-        &self.closures[set.0]
+    /// A checked table read, not a selection: no name is involved, so a merge that
+    /// already resolved its references cannot reach a second lookup by using it.
+    fn list(&self, set: CompiledId) -> Option<&ResolvedMountList> {
+        self.0.at(set)
     }
 }
 
 /// One verified user file's mount configuration: the file, its optional defaults,
 /// its validated set namespace and every tool's own list.
 ///
-/// [`Self::defaults`] and [`Self::requests_for_set`] are *selection sources*
+/// [`Self::defaults`] and the table's own `requests_for_set` are *selection sources*
 /// already normalized and deduplicated, so a later claim against `--mount` needs
 /// no second pass. Neither mounts anything by being present, and neither does a
 /// tool's own list until a launch of that tool folds it.
@@ -411,10 +331,11 @@ pub(crate) struct UserMounts {
     /// leaf-visit counter itself belongs to the caller (#735, D6).
     #[cfg_attr(not(test), allow(dead_code))]
     entries: usize,
-    /// Reference admissions across every traversal, test-only for the same
-    /// reason: the linearity guarantee is about raw-edge work that spends no leaf
-    /// visit, and the count is what shows each traversal uses the indexed tracker
-    /// rather than a growing `Vec`.
+    /// Reference admissions across every **consumer** traversal, test-only for
+    /// the same reason: the linearity guarantee is about raw-edge work that spends
+    /// no leaf visit, and the count is what shows each list traversal uses the one
+    /// indexed tracker rather than a growing `Vec`. Set-definition traversals are
+    /// the engine's (`config_sets::graph`'s own tests cover them).
     #[cfg_attr(not(test), allow(dead_code))]
     references: usize,
 }
@@ -456,9 +377,7 @@ impl UserMounts {
     /// test-only reader now that `--mount` answers through the scope.
     #[cfg(test)]
     pub(crate) fn requests_for_set(&self, name: &MountSetName) -> Option<ResolvedMountList> {
-        self.sets
-            .requests_for_set(name)
-            .map(|selected| selected.list)
+        self.sets.requests_for_set(name)
     }
 
     /// This file's validated namespace, as the resolver's table (#738). A cheap
@@ -484,11 +403,11 @@ impl UserMounts {
         self.entries
     }
 
-    /// Reference admissions across every traversal. One admission per reference
-    /// however wide the fan-out is, and zero for a traversal that scans a growing
-    /// `Vec` instead of using the tracker — the wiring property this counter can
-    /// actually witness. What each admission costs is O(1) by the indexed slot's
-    /// construction, not by this count. Test-only.
+    /// Reference admissions across every consumer traversal. One admission per
+    /// reference however wide the fan-out is, and zero for a traversal that scans
+    /// a growing `Vec` instead of using the tracker — the wiring property this
+    /// counter can actually witness. What each admission costs is O(1) by the
+    /// indexed set's construction, not by this count. Test-only.
     #[cfg(test)]
     pub(crate) fn reference_admissions(&self) -> usize {
         self.references
@@ -497,10 +416,11 @@ impl UserMounts {
     /// Validate the file, every mount field and the caller's host grammar.
     ///
     /// `pub(super)` on purpose: [`crate::config_mounts::from_verified_value`] is the
-    /// only caller, and it demands the `AuthorizedConfig` token. Keeping the raw
-    /// parser inside its owning module is what makes "no mount declaration is
-    /// parsed from an unverified read" a compile-time property rather than a
-    /// convention.
+    /// only caller for the user tier, and it demands the `AuthorizedConfig` token;
+    /// [`crate::config_mounts::from_source_value`] is the one tokenless caller, for
+    /// a source whose own read was its gate. Keeping the raw parser inside its
+    /// owning module is what makes "no mount declaration is parsed from an
+    /// unverified read" a compile-time property rather than a convention.
     ///
     /// Validation order is fixed, and each stage completes before the next, so the
     /// diagnostic a given file produces never depends on TOML key order: set names,
@@ -512,8 +432,8 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
-        policy: super::ReferencePolicy,
-        work: &mut MountExpansionWork,
+        policy: ReferencePolicy,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<Self, UserMountsError> {
         Self::build(file, values, syntax, policy, work)
     }
@@ -526,9 +446,9 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
-        policy: super::ReferencePolicy,
+        policy: ReferencePolicy,
     ) -> (Result<Self, UserMountsError>, usize) {
-        let mut work = MountExpansionWork::fresh();
+        let mut work = ExpansionWork::<MountPolicy>::fresh();
         let parsed = Self::build(file, values, syntax, policy, &mut work);
         (parsed, work.used())
     }
@@ -537,140 +457,39 @@ impl UserMounts {
         file: PathBuf,
         values: MountValues<'_>,
         syntax: HostSyntax<'_>,
-        policy: super::ReferencePolicy,
-        work: &mut MountExpansionWork,
+        policy: ReferencePolicy,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<Self, UserMountsError> {
-        let mut builder = Builder {
-            file,
-            leaves: Vec::new(),
-            entries: 0,
+        let context = MountContext {
+            file: &file,
+            syntax,
         };
-
-        // Names first, in sorted order, so a forward reference resolves and the
-        // definition numbers do not depend on TOML's key order.
-        let mut names: Vec<MountSetName> = Vec::new();
-        let mut index: BTreeMap<MountSetName, SetId> = BTreeMap::new();
-        let mut pairs: Vec<(&String, &toml::Value)> = Vec::new();
-        if let Some(value) = values.sets {
-            let table = value.as_table().ok_or(UserMountsError::SetsNotTable)?;
-            pairs.extend(table.iter());
-            pairs.sort_by(|a, b| a.0.cmp(b.0));
-        }
-        for (definition, (key, _)) in pairs.iter().enumerate() {
-            // Reserved on the *name*, before the shape check, because shape is what
-            // hides two of these: `mounts = [...]` is a valid set definition that
-            // would select nothing. A top-level key written after the `[mount_sets]`
-            // header lands here (TOML scoping), so the sentence names that instead of
-            // only this position.
-            if let Some(top_level) = crate::config::top_level_field(key) {
-                return Err(UserMountsError::TopLevelKey {
-                    definition,
-                    key: top_level,
-                });
+        // The table first: every declared closure is validated here, unused sets
+        // included, and its leaves are charged to the caller's one counter.
+        let sets = match values.sets {
+            Some(value) => {
+                let parsed = parse_file_sets::<MountPolicy>(value, policy, &context)
+                    .map_err(mount_graph_error)?;
+                let compiled = compile_scope(parsed, None, work).map_err(mount_graph_error)?;
+                MountSetTable(compiled)
             }
-            let name =
-                MountSetName::parse(key).map_err(|_| UserMountsError::SetName { definition })?;
-            index.insert(name.clone(), SetId(definition));
-            names.push(name);
-        }
-
-        // One name allocation per definition, shared by every leaf's origin: a
-        // set's key may be as long as the rest of the file allows, so copying it
-        // per leaf would multiply retained memory by the leaf count.
-        let shared: Vec<Arc<str>> = names.iter().map(|name| Arc::from(name.as_str())).collect();
-
-        let mut definitions: Vec<SetDefinition> = Vec::with_capacity(pairs.len());
-        for (definition, (_, value)) in pairs.iter().enumerate() {
-            let entries = value
-                .as_array()
-                .ok_or(UserMountsError::SetNotArray { definition })?;
-            let mut bound: Vec<Entry> = Vec::with_capacity(entries.len());
-            for (entry_index, entry) in entries.iter().enumerate() {
-                let site = EntrySite::SetEntry {
-                    definition,
-                    index: entry_index,
-                };
-                let text = entry.as_str().ok_or(UserMountsError::SetNotString {
-                    definition,
-                    index: entry_index,
-                })?;
-                builder.entries += 1;
-                bound.push(match parse_selector(text, syntax) {
-                    Ok(MountSelector::Direct(mount)) => Entry::Direct(builder.push_leaf(
-                        MountOrigin::UserSet {
-                            file: builder.file.clone(),
-                            set: Arc::clone(&shared[definition]),
-                            index: entry_index,
-                        },
-                        site,
-                        mount,
-                        text,
-                        syntax,
-                    )?),
-                    Ok(MountSelector::Set(reference)) => {
-                        // A definition may only reach its own file's sets, so a
-                        // qualified reference is refused here whatever the
-                        // caller's policy is (AC3). The closure table does not
-                        // exist yet, so this binds the definition's position from
-                        // the name index the walk below uses.
-                        if reference.is_qualified() {
-                            return Err(UserMountsError::QualifiedReference {
-                                site: site.clone(),
-                                declaration: text.to_string(),
-                            });
-                        }
-                        let target = MountSetName::parse(reference.name()).map_err(|_| {
-                            UserMountsError::MalformedSetReference {
-                                site: site.clone(),
-                                declaration: text.to_string(),
-                            }
-                        })?;
-                        match index.get(&target) {
-                            Some(&target) => Entry::Reference(target),
-                            None => {
-                                return Err(UserMountsError::UnknownSet {
-                                    site: site.clone(),
-                                    declaration: text.to_string(),
-                                });
-                            }
-                        }
-                    }
-                    Err(error) => return Err(UserMountsError::selector(site, error, text, syntax)),
-                });
-            }
-            definitions.push(SetDefinition { entries: bound });
-        }
-
-        let order = validate_references_and_cycles(&definitions)?;
-        // One tracker for every list in the file, so a tool-scoped map costs no
-        // per-list allocation or reset.
-        let mut tracker = ChildTracker::new(definitions.len());
-        let closures = compile_closures(&definitions, &builder.leaves, &order, work, &mut tracker)?;
-
-        // Stage the validated namespace now, before either automatic selection is
-        // bound: from here on a set is selected by name only through
-        // `MountSetTable::requests_for_set`, the same call `--mount` makes.
-        let sets = MountSetTable { index, closures };
+            None => MountSetTable::empty(),
+        };
 
         // Defaults next. They are validated even when a launch suppresses them,
         // but they are not charged to the shared budget (decision R1, see
         // `Charge::Exempt`).
+        let mut tracker = ConsumerTracker::default();
         let defaults = match bind_entries(
             values.defaults,
             ListSite::Defaults,
             &sets,
             syntax,
             policy,
-            &mut builder,
+            &file,
         )? {
             None => None,
-            Some(bound) => Some(merge_entries(
-                &bound,
-                &builder.leaves,
-                &sets,
-                Charge::Exempt,
-                &mut tracker,
-            )?),
+            Some(bound) => Some(merge_entries(&bound, &sets, Charge::Exempt, &mut tracker)?),
         };
 
         // Every tool's own list last, in declaration order, and charged: unlike
@@ -681,29 +500,59 @@ impl UserMounts {
             &sets,
             syntax,
             policy,
-            &mut builder,
+            &file,
             &mut tracker,
             work,
         )?;
 
-        let declares_sets = !sets.index.is_empty();
+        let declares_sets = sets.count() > 0;
         let files = if defaults.is_some() {
-            vec![builder.file.clone()]
+            vec![file.clone()]
         } else {
             Vec::new()
         };
-        let sets_file = declares_sets.then(|| builder.file.clone());
+        let sets_file = declares_sets.then(|| file.clone());
         Ok(Self {
-            file: builder.file,
+            file,
             files,
             sets_file,
             defaults,
             sets,
             tool_lists,
-            entries: builder.entries,
+            entries: raw_entries(values),
             references: tracker.admissions,
         })
     }
+}
+
+/// How many raw entries the caller handed over: every string in the set table,
+/// the defaults list and each tool list.
+///
+/// Counted from the values rather than from a traversal, so it stays available
+/// after the engine has consumed the parsed table. A non-array is a shape error
+/// raised before any model exists, so it contributes nothing here.
+fn raw_entries(values: MountValues<'_>) -> usize {
+    let sets = values
+        .sets
+        .and_then(toml::Value::as_table)
+        .map_or(0, |table| {
+            table
+                .values()
+                .filter_map(toml::Value::as_array)
+                .map(Vec::len)
+                .sum()
+        });
+    let defaults = values
+        .defaults
+        .and_then(toml::Value::as_array)
+        .map_or(0, Vec::len);
+    let tools = values
+        .tools
+        .iter()
+        .filter_map(|tool| tool.value.as_array())
+        .map(Vec::len)
+        .sum::<usize>();
+    sets + defaults + tools
 }
 
 /// Union every adopted top-level `mounts` list into the one automatic selection a
@@ -802,17 +651,17 @@ pub(crate) fn merge_adopted_mounts(
 /// The one tool-list loop, shared by the verified user parser and the inert
 /// project/sourced parser (#735, D6).
 ///
-/// Declaration order, `Charge::ToolMounts(work)` and the file's shared child
+/// Declaration order, `Charge::ToolMounts(work)` and the file's shared consumer
 /// tracker: extracting it is what stops charging and conflict rules from
-/// diverging between the two entry points, because there is only one.
+/// diverging between the entry points, because there is only one.
 fn bind_tool_lists(
     tools: &[super::ToolMountValue<'_>],
     sets: &MountSetTable,
     syntax: HostSyntax<'_>,
-    policy: super::ReferencePolicy,
-    builder: &mut Builder,
-    tracker: &mut ChildTracker,
-    work: &mut MountExpansionWork,
+    policy: ReferencePolicy,
+    file: &Path,
+    tracker: &mut ConsumerTracker,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<ToolMountLists, UserMountsError> {
     let mut tool_lists = ToolMountLists::empty();
     let mut ordered: Vec<&super::ToolMountValue<'_>> = tools.iter().collect();
@@ -826,16 +675,10 @@ fn bind_tool_lists(
             sets,
             syntax,
             policy,
-            builder,
+            file,
         )?
         .expect("a present tool list binds to a present list");
-        let list = merge_entries(
-            &bound,
-            &builder.leaves,
-            sets,
-            Charge::ToolMounts(work),
-            tracker,
-        )?;
+        let list = merge_entries(&bound, sets, Charge::ToolMounts(&mut *work), tracker)?;
         tool_lists.set(tool.declaration, list);
     }
     Ok(tool_lists)
@@ -848,11 +691,10 @@ fn bind_tool_lists(
 /// normalization all happen early, so a malformed project loses to its own syntax
 /// error rather than to a pending pin. A `set:` reference keeps only the words it
 /// was written with; the lookup is the one thing that moves after the reads.
-#[derive(Clone, Debug)]
 enum PendingEntry {
-    Direct(LeafId),
+    Direct(Arc<ConfigMountLeaf>),
     Reference {
-        reference: crate::set_reference::SetReference,
+        reference: crate::config_sets::reference::SetReference,
         site: EntrySite,
     },
 }
@@ -860,151 +702,55 @@ enum PendingEntry {
 /// One entry after its references resolved: a local leaf, or an
 /// already-compiled foreign closure with the identity it belongs to.
 enum ProjectEntry {
-    Direct(LeafId),
-    Foreign(crate::set_scope::SetIdentity, ResolvedMountList),
-}
-
-/// One entry of one **project** set definition (#738 P3).
-///
-/// A bare name the project itself declares is a local graph edge, so a forward
-/// local reference can never bind to a source's set. A qualified reference, and a
-/// bare name the project does not declare, are foreign leaves answered after the
-/// reads (`b'1.1`).
-enum SetEntry {
-    Direct(LeafId),
-    Local(SetId),
-    Foreign(crate::set_reference::SetReference, EntrySite),
-}
-
-/// One project set entry after its foreign lookups resolved, for compilation.
-enum CompiledSetEntry {
-    Direct(LeafId),
-    Local(SetId),
-    External(crate::set_scope::SetIdentity, ResolvedMountList),
+    Direct(Arc<ConfigMountLeaf>),
+    Foreign(crate::config_sets::scope::SetIdentity, ResolvedMountList),
 }
 
 /// The project config's mount declarations: parsed early, bound late (G11).
 ///
 /// Two halves of one grammar. [`Self::parse`] does everything a decision about
 /// the project's **own bytes** can do — entry syntax, direct-path normalization,
-/// the direct–direct claim, the set names and the local edges between them — and
-/// keeps each `set:` reference unresolved. [`Self::compile_sets`] then answers
-/// its own sets' references through the load's sources and compiles the project
-/// table; [`Self::bind_consumers`] answers the defaults and tool lists through the
-/// [`crate::set_scope::LaunchScope`] that holds it.
+/// the direct–direct claim, the set names, the local edges between them and their
+/// cycle walk — and keeps each `set:` reference unresolved. [`Self::compile_sets`]
+/// then answers its own sets' references through the load's sources and compiles
+/// the project table; [`Self::bind_consumers`] answers the defaults and tool lists
+/// through the [`crate::config_sets::scope::LaunchScope`] that holds it.
 ///
 /// Why the split: resolving a reference against a file whose content is not yet
 /// approved would decide access from unapproved bytes, so a pending pin must
 /// report first (G3). Nothing else moves.
-pub(crate) struct DeclaredMounts {
-    leaves: Vec<Arc<ConfigMountLeaf>>,
+pub(crate) struct ProjectMounts {
+    /// The project's own parsed set table, compiled once the sources are read.
+    parsed: Option<Parsed<MountPolicy>>,
     defaults: Option<Vec<PendingEntry>>,
     /// Each full `[[tools]]` definition's own list, in declaration order.
     tools: Vec<(usize, Vec<PendingEntry>)>,
-    index: BTreeMap<MountSetName, SetId>,
-    definitions: Vec<Vec<SetEntry>>,
-    /// The dependency-first order of the local edges, decided at parse (E4).
-    order: Vec<SetId>,
 }
 
-impl DeclaredMounts {
-    /// Parse every mount field of a project config: the defaults list and each
-    /// tool's own list, in declaration order.
+impl ProjectMounts {
+    /// Parse every mount field of a project config: its set table, the defaults
+    /// list and each tool's own list, in declaration order.
     ///
     /// `pub(crate)` with no authority token on purpose (B3.4): the project tier's
     /// read is verified unconditionally by `read_project_tier`, before any of this
     /// text is decoded, so the caller cannot reach here from an unverified read.
-    /// `values.sets` is refused by presence before this call until P3 gives the
-    /// project its own table.
     pub(crate) fn parse(
         file: &Path,
         values: super::MountValues<'_>,
         syntax: HostSyntax<'_>,
-        work: &mut MountExpansionWork,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<Self, UserMountsError> {
-        let mut builder = Builder {
-            file: file.to_path_buf(),
-            leaves: Vec::new(),
-            entries: 0,
+        let context = MountContext { file, syntax };
+        // The project's own set names, entry syntax, local edges and their cycle
+        // walk are decided here (E4); only lookups move after the reads (G11).
+        let parsed = match values.sets {
+            Some(value) => Some(
+                parse_file_sets::<MountPolicy>(value, ReferencePolicy::Project, &context)
+                    .map_err(mount_graph_error)?,
+            ),
+            None => None,
         };
-        // The project's own set names first, in sorted order, so a forward local
-        // reference resolves and the definition numbers do not depend on TOML's
-        // key order. Names, reserved names and entry syntax are decided here (E4);
-        // only lookups move after the reads (G11).
-        let mut names: Vec<MountSetName> = Vec::new();
-        let mut set_index: BTreeMap<MountSetName, SetId> = BTreeMap::new();
-        let mut pairs: Vec<(&String, &toml::Value)> = Vec::new();
-        if let Some(value) = values.sets {
-            let table = value.as_table().ok_or(UserMountsError::SetsNotTable)?;
-            pairs.extend(table.iter());
-            pairs.sort_by(|a, b| a.0.cmp(b.0));
-        }
-        for (definition, (key, _)) in pairs.iter().enumerate() {
-            if let Some(top_level) = crate::config::top_level_field(key) {
-                return Err(UserMountsError::TopLevelKey {
-                    definition,
-                    key: top_level,
-                });
-            }
-            let name =
-                MountSetName::parse(key).map_err(|_| UserMountsError::SetName { definition })?;
-            set_index.insert(name.clone(), SetId(definition));
-            names.push(name);
-        }
-        let shared: Vec<Arc<str>> = names.iter().map(|name| Arc::from(name.as_str())).collect();
-        let mut definitions: Vec<Vec<SetEntry>> = Vec::with_capacity(pairs.len());
-        for (definition, (_, value)) in pairs.iter().enumerate() {
-            let entries = value
-                .as_array()
-                .ok_or(UserMountsError::SetNotArray { definition })?;
-            let mut bound: Vec<SetEntry> = Vec::with_capacity(entries.len());
-            for (entry_index, entry) in entries.iter().enumerate() {
-                let site = EntrySite::SetEntry {
-                    definition,
-                    index: entry_index,
-                };
-                let text = entry.as_str().ok_or(UserMountsError::SetNotString {
-                    definition,
-                    index: entry_index,
-                })?;
-                builder.entries += 1;
-                bound.push(match parse_selector(text, syntax) {
-                    Ok(MountSelector::Direct(mount)) => SetEntry::Direct(builder.push_leaf(
-                        MountOrigin::UserSet {
-                            file: builder.file.clone(),
-                            set: Arc::clone(&shared[definition]),
-                            index: entry_index,
-                        },
-                        site,
-                        mount,
-                        text,
-                        syntax,
-                    )?),
-                    Ok(MountSelector::Set(reference)) => {
-                        let target = MountSetName::parse(reference.name()).map_err(|_| {
-                            UserMountsError::MalformedSetReference {
-                                site: site.clone(),
-                                declaration: text.to_string(),
-                            }
-                        })?;
-                        match (!reference.is_qualified())
-                            .then(|| set_index.get(&target).copied())
-                            .flatten()
-                        {
-                            Some(target) => SetEntry::Local(target),
-                            None => SetEntry::Foreign(reference, site),
-                        }
-                    }
-                    Err(error) => return Err(UserMountsError::selector(site, error, text, syntax)),
-                });
-            }
-            definitions.push(bound);
-        }
-        // Local edges and their cycle walk, at parse: a project cycle is the
-        // project's own syntax error and must beat a pending pin (E4, G11).
-        let order = validate_set_edges(&definitions)?;
-        let defaults =
-            bind_pending_entries(values.defaults, ListSite::Defaults, syntax, &mut builder)?;
+        let defaults = bind_pending_entries(values.defaults, ListSite::Defaults, syntax, file)?;
         let mut tools: Vec<(usize, Vec<PendingEntry>)> = Vec::new();
         let mut ordered: Vec<&super::ToolMountValue<'_>> = values.tools.iter().collect();
         ordered.sort_by_key(|tool| tool.declaration);
@@ -1015,18 +761,15 @@ impl DeclaredMounts {
                     declaration: tool.declaration,
                 },
                 syntax,
-                &mut builder,
+                file,
             )?
             .expect("a present tool list binds to a present list");
             tools.push((tool.declaration, bound));
         }
         let parsed = Self {
-            leaves: builder.leaves,
+            parsed,
             defaults,
             tools,
-            index: set_index,
-            definitions,
-            order,
         };
         parsed.claim_direct_entries(work)?;
         Ok(parsed)
@@ -1036,61 +779,22 @@ impl DeclaredMounts {
     ///
     /// `scope` holds every read source and **no** project table, so this is the
     /// only place a project-local name can be told apart from a foreign one:
-    /// [`crate::set_scope::SourceScope::bind_project_entry`] consults the local
-    /// index for a bare reference first and never for a qualified one. A foreign
-    /// leaf is not an edge of this graph, so the project's cycle cannot escape into
-    /// another file, and a foreign file's `x` cannot name this project's `x`
-    /// because that file compiled without a project table.
+    /// [`crate::config_sets::scope::SourceScope::bind_project_entry`] consults the
+    /// local index for a bare reference first and never for a qualified one. A
+    /// foreign leaf is not an edge of this graph, so the project's cycle cannot
+    /// escape into another file, and a foreign file's `x` cannot name this
+    /// project's `x` because that file compiled without a project table.
     pub(crate) fn compile_sets(
         &mut self,
-        scope: &crate::set_scope::SourceScope<MountSetTable>,
-        work: &mut MountExpansionWork,
+        scope: &crate::config_sets::scope::SourceScope<MountSetTable>,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<MountSetTable, UserMountsError> {
-        if self.definitions.is_empty() {
-            return Ok(MountSetTable::empty());
+        match self.parsed.take() {
+            None => Ok(MountSetTable::empty()),
+            Some(parsed) => compile_scope(parsed, Some(scope), work)
+                .map(MountSetTable)
+                .map_err(mount_graph_error),
         }
-        let mut definitions: Vec<Vec<CompiledSetEntry>> =
-            Vec::with_capacity(self.definitions.len());
-        for entries in &self.definitions {
-            let mut bound: Vec<CompiledSetEntry> = Vec::with_capacity(entries.len());
-            for entry in entries {
-                match entry {
-                    SetEntry::Direct(leaf) => bound.push(CompiledSetEntry::Direct(*leaf)),
-                    SetEntry::Local(target) => bound.push(CompiledSetEntry::Local(*target)),
-                    SetEntry::Foreign(reference, site) => {
-                        let local = |name: &str| {
-                            MountSetName::parse(name)
-                                .ok()
-                                .and_then(|parsed| self.index.get(&parsed).copied())
-                        };
-                        match scope
-                            .bind_project_entry(reference, local)
-                            .map_err(|error| UserMountsError::Scope {
-                                site: site.clone(),
-                                error: Box::new(error),
-                            })? {
-                            crate::set_scope::ProjectEdge::Local(target) => {
-                                bound.push(CompiledSetEntry::Local(target));
-                            }
-                            crate::set_scope::ProjectEdge::Foreign(resolved) => {
-                                bound.push(CompiledSetEntry::External(
-                                    resolved.identity,
-                                    resolved.closure,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            definitions.push(bound);
-        }
-        let mut tracker = ChildTracker::new(definitions.len());
-        let closures =
-            compile_project_closures(&definitions, &self.leaves, &self.order, work, &mut tracker)?;
-        Ok(MountSetTable {
-            index: std::mem::take(&mut self.index),
-            closures,
-        })
     }
 
     /// The direct–direct claims, at their historical position (E5, E7).
@@ -1101,21 +805,18 @@ impl DeclaredMounts {
     /// refusal: it is decided before any source is read. Each direct leaf's one
     /// extra probe in the late merge is bounded by the charge this pass already
     /// spent on it.
-    fn claim_direct_entries(&self, work: &mut MountExpansionWork) -> Result<(), UserMountsError> {
-        let mut tracker = ChildTracker::new(0);
+    fn claim_direct_entries(
+        &self,
+        work: &mut ExpansionWork<MountPolicy>,
+    ) -> Result<(), UserMountsError> {
+        let mut tracker = ConsumerTracker::default();
         if let Some(defaults) = &self.defaults {
             let direct = direct_entries(defaults);
-            merge_project(&direct, &self.leaves, Charge::Exempt, true, &mut tracker)?;
+            merge_project(&direct, Charge::Exempt, true, &mut tracker)?;
         }
         for (_, entries) in &self.tools {
             let direct = direct_entries(entries);
-            merge_project(
-                &direct,
-                &self.leaves,
-                Charge::ToolMounts(work),
-                true,
-                &mut tracker,
-            )?;
+            merge_project(&direct, Charge::ToolMounts(&mut *work), true, &mut tracker)?;
         }
         Ok(())
     }
@@ -1128,15 +829,14 @@ impl DeclaredMounts {
     /// leaves are charged; direct leaves are not, because the early claim did.
     pub(crate) fn bind_consumers(
         self,
-        scope: &crate::set_scope::LaunchScope<MountSetTable>,
-        work: &mut MountExpansionWork,
+        scope: &crate::config_sets::scope::LaunchScope<MountSetTable>,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<(Option<ResolvedMountList>, ToolMountLists), UserMountsError> {
-        let mut tracker = ChildTracker::new(0);
+        let mut tracker = ConsumerTracker::default();
         let defaults = match &self.defaults {
             None => None,
             Some(entries) => Some(merge_project(
                 &resolve_entries(entries, scope)?,
-                &self.leaves,
                 Charge::Exempt,
                 false,
                 &mut tracker,
@@ -1147,13 +847,7 @@ impl DeclaredMounts {
             let bound = resolve_entries(entries, scope)?;
             lists.set(
                 *declaration,
-                merge_project(
-                    &bound,
-                    &self.leaves,
-                    Charge::ToolMounts(work),
-                    false,
-                    &mut tracker,
-                )?,
+                merge_project(&bound, Charge::ToolMounts(&mut *work), false, &mut tracker)?,
             );
         }
         Ok((defaults, lists))
@@ -1165,7 +859,7 @@ fn direct_entries(entries: &[PendingEntry]) -> Vec<ProjectEntry> {
     entries
         .iter()
         .filter_map(|entry| match entry {
-            PendingEntry::Direct(leaf) => Some(ProjectEntry::Direct(*leaf)),
+            PendingEntry::Direct(leaf) => Some(ProjectEntry::Direct(Arc::clone(leaf))),
             PendingEntry::Reference { .. } => None,
         })
         .collect()
@@ -1179,7 +873,7 @@ fn bind_pending_entries(
     value: Option<&toml::Value>,
     site: ListSite,
     syntax: HostSyntax<'_>,
-    builder: &mut Builder,
+    file: &Path,
 ) -> Result<Option<Vec<PendingEntry>>, UserMountsError> {
     let Some(value) = value else {
         return Ok(None);
@@ -1189,16 +883,15 @@ fn bind_pending_entries(
     for (entry_index, entry) in entries.iter().enumerate() {
         let entry_site = site.entry(entry_index);
         let text = entry.as_str().ok_or_else(|| site.not_string(entry_index))?;
-        builder.entries += 1;
         bound.push(match parse_selector(text, syntax) {
-            Ok(MountSelector::Direct(mount)) => PendingEntry::Direct(builder.push_leaf(
+            Ok(MountSelector::Direct(mount)) => PendingEntry::Direct(leaf(
                 match site {
                     ListSite::Defaults => MountOrigin::UserConfig {
-                        file: builder.file.clone(),
+                        file: file.to_path_buf(),
                         index: entry_index,
                     },
                     ListSite::Tool { declaration } => MountOrigin::Tool {
-                        file: builder.file.clone(),
+                        file: file.to_path_buf(),
                         declaration,
                         index: entry_index,
                     },
@@ -1229,12 +922,12 @@ fn bind_pending_entries(
 /// Answer every reference in one list, in written order.
 fn resolve_entries(
     entries: &[PendingEntry],
-    scope: &crate::set_scope::LaunchScope<MountSetTable>,
+    scope: &crate::config_sets::scope::LaunchScope<MountSetTable>,
 ) -> Result<Vec<ProjectEntry>, UserMountsError> {
     let mut bound: Vec<ProjectEntry> = Vec::with_capacity(entries.len());
     for entry in entries {
         match entry {
-            PendingEntry::Direct(leaf) => bound.push(ProjectEntry::Direct(*leaf)),
+            PendingEntry::Direct(leaf) => bound.push(ProjectEntry::Direct(Arc::clone(leaf))),
             PendingEntry::Reference {
                 reference, site, ..
             } => {
@@ -1252,109 +945,23 @@ fn resolve_entries(
     Ok(bound)
 }
 
-/// Merge one project list into unique leaves, in written order.
+/// One candidate leaf, normalized through the shared claim with nothing else in
+/// it.
 ///
-/// A repeated foreign child is skipped **before** it is traversed: its closure is
-/// already unique by guest path, so a second visit could contribute nothing but
-/// duplicate candidates and a second charge. A first visit is charged, and a
-/// direct leaf is not — its early claim already spent that probe.
-fn merge_project(
-    entries: &[ProjectEntry],
-    leaves: &[Arc<ConfigMountLeaf>],
-    charge: Charge<'_>,
-    charge_direct: bool,
-    tracker: &mut ChildTracker,
-) -> Result<ResolvedMountList, UserMountsError> {
-    let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
-    let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
-    let mut charge = charge;
-    tracker.next_list();
-    for entry in entries {
-        match entry {
-            ProjectEntry::Direct(leaf) => {
-                let early = if charge_direct { charge.borrow() } else { None };
-                admit_project_candidate(&mut index, &mut unique, &leaves[leaf.0], early)?
-            }
-            ProjectEntry::Foreign(identity, closure) => {
-                if !tracker.admit_foreign(identity) {
-                    continue;
-                }
-                for leaf in closure.leaves() {
-                    admit_project_candidate(&mut index, &mut unique, leaf, charge.borrow())?;
-                }
-            }
-        }
-    }
-    Ok(share(&unique))
-}
-
-/// [`admit_candidate`], naming the declaring file when the two leaves came from
-/// different files (#738 G4).
-///
-/// One claim path, not two: the shared candidate adjudication decides, and only
-/// the *sentence* differs, because a reader with two edits to make needs to be
-/// told which file the other one is in. A same-file conflict keeps `Conflict`'s
-/// bytes exactly.
-fn admit_project_candidate<'a>(
-    index: &mut BTreeMap<&'a Path, &'a Arc<ConfigMountLeaf>>,
-    unique: &mut Vec<&'a Arc<ConfigMountLeaf>>,
-    candidate: &'a Arc<ConfigMountLeaf>,
-    charge: Option<(&mut MountExpansionWork, ExpansionStage)>,
-) -> Result<(), UserMountsError> {
-    let guest: &'a Path = candidate.request.mount.guest.as_path();
-    // Read before the mutable borrow, and only for the refusal sentence: the
-    // candidate adjudication itself is shared with every other list.
-    let first_file = index
-        .get(guest)
-        .and_then(|leaf| leaf.request.origin.config_file())
-        .map(Path::to_path_buf);
-    match admit_candidate(index, unique, candidate, charge) {
-        Err(UserMountsError::Conflict { site, other }) => {
-            match (candidate.request.origin.config_file(), first_file) {
-                (Some(candidate_file), Some(first_file)) if candidate_file != first_file => {
-                    Err(UserMountsError::ForeignConflict {
-                        site,
-                        other_file: first_file,
-                        other_site: other,
-                    })
-                }
-                _ => Err(UserMountsError::Conflict { site, other }),
-            }
-        }
-        other => other,
-    }
-}
-
-/// The arena under construction: every declaration this file contains and the
-/// caller's host grammar.
-struct Builder {
-    file: PathBuf,
-    leaves: Vec<Arc<ConfigMountLeaf>>,
-    entries: usize,
-}
-
-impl Builder {
-    /// Normalize one already-parsed direct declaration through the shared claim
-    /// with nothing else in it.
-    ///
-    /// One leaf and no core paths is exactly the work an entry needs, and it
-    /// deliberately avoids `mount::claim`'s growing-vector scan: a closure of *k*
-    /// leaves compiled against an index is linear, while the same *k* through
-    /// `claim` is quadratic and, once every declared closure is claimed, cubic.
-    fn push_leaf(
-        &mut self,
-        origin: MountOrigin,
-        site: EntrySite,
-        mount: ExtraMount,
-        text: &str,
-        syntax: HostSyntax<'_>,
-    ) -> Result<LeafId, UserMountsError> {
-        let request = normalize_request(MountRequest { origin, mount })
-            .map_err(|error| UserMountsError::from_claim(error, &site, text, syntax))?;
-        self.leaves
-            .push(Arc::new(ConfigMountLeaf { request, site }));
-        Ok(LeafId(self.leaves.len() - 1))
-    }
+/// One leaf and no core paths is exactly the work an entry needs, and it
+/// deliberately avoids `mount::claim`'s growing-vector scan: a closure of *k*
+/// leaves compiled against an index is linear, while the same *k* through
+/// `claim` is quadratic and, once every declared closure is claimed, cubic.
+fn leaf(
+    origin: MountOrigin,
+    site: EntrySite,
+    mount: ExtraMount,
+    text: &str,
+    syntax: HostSyntax<'_>,
+) -> Result<Arc<ConfigMountLeaf>, UserMountsError> {
+    let request = normalize_request(MountRequest { origin, mount })
+        .map_err(|error| UserMountsError::from_claim(error, &site, text, syntax))?;
+    Ok(Arc::new(ConfigMountLeaf { request, site }))
 }
 
 /// Bind one entry list's selectors, whether it is the defaults list or a tool's
@@ -1370,8 +977,8 @@ fn bind_entries(
     site: ListSite,
     sets: &MountSetTable,
     syntax: HostSyntax<'_>,
-    policy: super::ReferencePolicy,
-    builder: &mut Builder,
+    policy: ReferencePolicy,
+    file: &Path,
 ) -> Result<Option<Vec<Entry>>, UserMountsError> {
     let Some(value) = value else {
         return Ok(None);
@@ -1381,16 +988,15 @@ fn bind_entries(
     for (entry_index, entry) in entries.iter().enumerate() {
         let entry_site = site.entry(entry_index);
         let text = entry.as_str().ok_or_else(|| site.not_string(entry_index))?;
-        builder.entries += 1;
         bound.push(match parse_selector(text, syntax) {
-            Ok(MountSelector::Direct(mount)) => Entry::Direct(builder.push_leaf(
+            Ok(MountSelector::Direct(mount)) => Entry::Direct(leaf(
                 match site {
                     ListSite::Defaults => MountOrigin::UserConfig {
-                        file: builder.file.clone(),
+                        file: file.to_path_buf(),
                         index: entry_index,
                     },
                     ListSite::Tool { declaration } => MountOrigin::Tool {
-                        file: builder.file.clone(),
+                        file: file.to_path_buf(),
                         declaration,
                         index: entry_index,
                     },
@@ -1400,285 +1006,217 @@ fn bind_entries(
                 text,
                 syntax,
             )?),
-            Ok(MountSelector::Set(reference)) => Entry::Reference(
-                sets.reference_selection(&reference, entry_site, text, policy)?
-                    .set,
-            ),
+            Ok(MountSelector::Set(reference)) => {
+                Entry::Reference(sets.reference_selection(&reference, entry_site, text, policy)?)
+            }
             Err(error) => return Err(UserMountsError::selector(entry_site, error, text, syntax)),
         });
     }
     Ok(Some(bound))
 }
 
-/// Bind every entry's references and reject every cycle, dependency-first.
+/// Which child sets one consumer list has already expanded.
 ///
-/// Explicit frames with a colour per set, never recursion: a 4,000-set chain must
-/// not touch the Rust call stack. Every definition is a root, so a cycle in a
-/// component nothing references is still refused; a set is appended to the
-/// postorder only once complete, which is what makes the result dependency-first.
-fn validate_references_and_cycles(
-    definitions: &[SetDefinition],
-) -> Result<Vec<SetId>, UserMountsError> {
-    let mut colors = vec![VisitState::Unseen; definitions.len()];
-    let mut order: Vec<SetId> = Vec::with_capacity(definitions.len());
-    let mut stack: Vec<(SetId, usize)> = Vec::new();
-    for root in 0..definitions.len() {
-        if colors[root] != VisitState::Unseen {
-            continue;
-        }
-        colors[root] = VisitState::Active;
-        stack.push((SetId(root), 0));
-        while let Some((set, next)) = stack.last_mut() {
-            let entries = &definitions[set.0].entries;
-            if *next == entries.len() {
-                colors[set.0] = VisitState::Complete;
-                order.push(*set);
-                stack.pop();
-                continue;
-            }
-            let index = *next;
-            *next += 1;
-            let Entry::Reference(target) = entries[index] else {
-                continue;
-            };
-            match visit_decision(colors[target.0]) {
-                VisitDecision::Enter => {
-                    colors[target.0] = VisitState::Active;
-                    stack.push((target, 0));
-                }
-                // The edge that closes the cycle, named by the entry that makes
-                // it, so the reader can find the line without echoing a key.
-                VisitDecision::Cycle => {
-                    return Err(UserMountsError::Cycle {
-                        site: EntrySite::SetEntry {
-                            definition: set.0,
-                            index,
-                        },
-                    });
-                }
-                VisitDecision::Skip => {}
-            }
-        }
-    }
-    Ok(order)
+/// The set-definition walk's child identity is the engine's now; what remains
+/// here is the *consumer* traversal (the defaults list and every tool list), which
+/// still needs one admission per repeated reference rather than a scan of
+/// already-seen children.
+///
+/// The cost property is structural: one hash probe per admission, with the
+/// per-list sets cleared between lists (O(children of that list), never an
+/// O(number-of-sets) reset). One instance serves every list in the file —
+/// including every tool list (#396) — and `admissions` is the only counter; it
+/// exists to show that *every* consumer traversal uses this tracker (a revert of
+/// one to a growing `Vec` drops the count); it cannot witness what `admit` itself
+/// does. Nothing in-process can: a counter the traversal increments itself is
+/// self-reported, so the linearity evidence for the tracker is instruction
+/// scaling, not a kernel.
+#[derive(Debug, Default)]
+struct ConsumerTracker {
+    /// Sets this list already expanded, by the position the table minted for the
+    /// name: no per-list `String` and no second name index.
+    local: HashSet<CompiledId>,
+    /// Foreign identities this list already expanded (#738 B4.4). A project list
+    /// may name the same foreign set twice; the closure is already unique, so the
+    /// second visit is skipped *before* it is traversed, and the set is bounded by
+    /// the file's distinct references rather than by the number of lists.
+    foreign: HashSet<crate::config_sets::scope::SetIdentity>,
+    admissions: usize,
 }
 
-/// Compile every declared set's unique closure, dependency-first.
-///
-/// A child's closure is iterated in its own first-seen order, so the merge is
-/// associative and the first equivalent declaration keeps its origin. Repeated
-/// references to the same child in one list are skipped: the child's closure is
-/// already unique by guest path, so a second pass could contribute nothing but
-/// duplicate candidates — and a reference to an empty closure costs no leaf.
-fn compile_closures(
-    definitions: &[SetDefinition],
-    leaves: &[Arc<ConfigMountLeaf>],
-    order: &[SetId],
-    work: &mut MountExpansionWork,
-    tracker: &mut ChildTracker,
-) -> Result<Vec<ResolvedMountList>, UserMountsError> {
-    let mut closures: Vec<ResolvedMountList> = vec![ResolvedMountList::empty(); definitions.len()];
-    let mut compiled = vec![false; definitions.len()];
-    for set in order {
-        tracker.next_list();
-        let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
-        let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
-        for entry in &definitions[set.0].entries {
-            match entry {
-                Entry::Direct(leaf) => admit_candidate(
-                    &mut index,
-                    &mut unique,
-                    &leaves[leaf.0],
-                    Some((work, ExpansionStage::SetClosure)),
-                )?,
-                Entry::Reference(child) => {
-                    // A repeated reference to one child contributes nothing: the
-                    // child's closure is already unique by guest path. Skipping it
-                    // costs one membership probe, not a scan of the list.
-                    if !tracker.admit(*child) {
-                        continue;
-                    }
-                    if !compiled[child.0] {
-                        // Cannot happen: `order` is dependency-first. Refusing
-                        // keeps a wrong traversal fail-closed instead of quietly
-                        // dropping a child's declarations from validation.
-                        return Err(UserMountsError::ReferenceOrder);
-                    }
-                    for leaf in closures[child.0].leaves() {
-                        admit_candidate(
-                            &mut index,
-                            &mut unique,
-                            leaf,
-                            Some((work, ExpansionStage::SetClosure)),
-                        )?;
-                    }
-                }
-            }
-        }
-        closures[set.0] = share(&unique);
-        compiled[set.0] = true;
+impl ConsumerTracker {
+    /// Start one list: nothing outside it has been admitted yet.
+    fn next_list(&mut self) {
+        self.local.clear();
+        self.foreign.clear();
     }
-    Ok(closures)
+
+    /// Admit one local set into the current list: `true` the first time it
+    /// appears, so a repeated child is skipped before traversal.
+    fn admit(&mut self, child: CompiledId) -> bool {
+        self.admissions += 1;
+        self.local.insert(child)
+    }
+
+    /// Admit one foreign identity into the current list: `true` the first time it
+    /// appears.
+    fn admit_foreign(&mut self, child: &crate::config_sets::scope::SetIdentity) -> bool {
+        self.admissions += 1;
+        self.foreign.insert(child.clone())
+    }
 }
 
-/// Bind every project set's **local** edges and reject every local cycle,
-/// dependency-first.
-///
-/// A foreign leaf is not an edge: it was compiled by another file, so it can
-/// neither close a project cycle nor be closed by one (`b'1.1`). Same walk as the
-/// sourced compiler, over the project's own edges only.
-fn validate_set_edges(definitions: &[Vec<SetEntry>]) -> Result<Vec<SetId>, UserMountsError> {
-    let mut colors = vec![VisitState::Unseen; definitions.len()];
-    let mut order: Vec<SetId> = Vec::with_capacity(definitions.len());
-    let mut stack: Vec<(SetId, usize)> = Vec::new();
-    for root in 0..definitions.len() {
-        if colors[root] != VisitState::Unseen {
-            continue;
-        }
-        colors[root] = VisitState::Active;
-        stack.push((SetId(root), 0));
-        while let Some((set, next)) = stack.last_mut() {
-            let entries = &definitions[set.0];
-            if *next == entries.len() {
-                colors[set.0] = VisitState::Complete;
-                order.push(*set);
-                stack.pop();
-                continue;
-            }
-            let index = *next;
-            *next += 1;
-            let SetEntry::Local(target) = entries[index] else {
-                continue;
-            };
-            match visit_decision(colors[target.0]) {
-                VisitDecision::Enter => {
-                    colors[target.0] = VisitState::Active;
-                    stack.push((target, 0));
-                }
-                VisitDecision::Cycle => {
-                    return Err(UserMountsError::Cycle {
-                        site: EntrySite::SetEntry {
-                            definition: set.0,
-                            index,
-                        },
-                    });
-                }
-                VisitDecision::Skip => {}
-            }
-        }
-    }
-    Ok(order)
+/// One declaration in a consumer list, after name binding.
+enum Entry {
+    Direct(Arc<ConfigMountLeaf>),
+    Reference(CompiledId),
 }
 
-/// Compile every **project** set's unique closure, dependency-first.
+/// Which list an entry list came from, so one binder can serve all three and each
+/// still names its own site and its own schema sentence.
+#[derive(Clone, Copy, Debug)]
+enum ListSite {
+    Defaults,
+    Tool { declaration: usize },
+}
+
+impl ListSite {
+    fn entry(self, index: usize) -> EntrySite {
+        match self {
+            Self::Defaults => EntrySite::Defaults { index },
+            Self::Tool { declaration } => EntrySite::ToolEntry { declaration, index },
+        }
+    }
+
+    fn not_array(self) -> UserMountsError {
+        match self {
+            Self::Defaults => UserMountsError::NotArray,
+            Self::Tool { declaration } => UserMountsError::ToolListNotArray { declaration },
+        }
+    }
+
+    fn not_string(self, index: usize) -> UserMountsError {
+        match self {
+            Self::Defaults => UserMountsError::NotString { index },
+            Self::Tool { declaration } => UserMountsError::ToolListNotString { declaration, index },
+        }
+    }
+}
+
+/// Whether a list merge spends the shared leaf-visit budget.
 ///
-/// The sourced compiler's twin, with one more entry kind: a foreign leaf's closure
-/// is traversed once per definition (`ChildTracker::admit_foreign`), charged on
-/// its first visit like a local child, so a repeated foreign child can contribute
-/// nothing but duplicate candidates and a second charge.
-fn compile_project_closures(
-    definitions: &[Vec<CompiledSetEntry>],
-    leaves: &[Arc<ConfigMountLeaf>],
-    order: &[SetId],
-    work: &mut MountExpansionWork,
-    tracker: &mut ChildTracker,
-) -> Result<Vec<ResolvedMountList>, UserMountsError> {
-    let mut closures: Vec<ResolvedMountList> = vec![ResolvedMountList::empty(); definitions.len()];
-    let mut compiled = vec![false; definitions.len()];
-    for set in order {
-        tracker.next_list();
-        let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
-        let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
-        for entry in &definitions[set.0] {
-            match entry {
-                CompiledSetEntry::Direct(leaf) => admit_project_candidate(
-                    &mut index,
-                    &mut unique,
-                    &leaves[leaf.0],
-                    Some((work, ExpansionStage::SetClosure)),
-                )?,
-                CompiledSetEntry::Local(child) => {
-                    if !tracker.admit(*child) {
-                        continue;
-                    }
-                    if !compiled[child.0] {
-                        return Err(UserMountsError::ReferenceOrder);
-                    }
-                    for leaf in closures[child.0].leaves() {
-                        admit_project_candidate(
-                            &mut index,
-                            &mut unique,
-                            leaf,
-                            Some((work, ExpansionStage::SetClosure)),
-                        )?;
-                    }
+/// An enum rather than `Option<&mut ExpansionWork<MountPolicy>>`, because the
+/// defaults list's *exemption* is a documented decision (decision R1) and must not
+/// read as a missing argument: its direct entries are bounded by the config file
+/// size and every closure it can reference was already admitted when that closure
+/// was compiled, so charging it again would double-count the same work.
+///
+/// #738 keeps that bound true once a defaults list may name a foreign set: each
+/// distinct foreign closure is traversed **once per list** (the tracker's identity
+/// key), and its size was charged when its holder compiled it, so the exempt work
+/// never exceeds work the load has already admitted.
+enum Charge<'a> {
+    /// The one historical exemption: the top-level defaults merge.
+    Exempt,
+    /// A tool's own list, and the launch-time tool-closure fold.
+    ToolMounts(&'a mut ExpansionWork<MountPolicy>),
+}
+
+impl Charge<'_> {
+    /// Re-borrow for one candidate. The candidate is charged before it is looked
+    /// up, so the budget bounds comparisons rather than being checked after them.
+    fn borrow(&mut self) -> Option<&mut ExpansionWork<MountPolicy>> {
+        match self {
+            Self::Exempt => None,
+            Self::ToolMounts(work) => Some(work),
+        }
+    }
+}
+
+/// Spend one consumer admission, or refuse the tool-stage sentence.
+///
+/// The engine maps its own failed admission to [`UserMountsError::ExpansionWorkLimit`];
+/// a consumer fold is the stage the other sentence names, so the mapping is here
+/// and only here.
+fn spend(work: Option<&mut ExpansionWork<MountPolicy>>) -> Result<(), UserMountsError> {
+    match work {
+        None => Ok(()),
+        Some(work) => work
+            .admit()
+            .map_err(|_| UserMountsError::ToolExpansionWorkLimit),
+    }
+}
+
+/// Merge one project list into unique leaves, in written order.
+///
+/// A repeated foreign child is skipped **before** it is traversed: its closure is
+/// already unique by guest path, so a second visit could contribute nothing but
+/// duplicate candidates and a second charge. A first visit is charged, and a
+/// direct leaf is not unless this is the early claim pass — the late merge's one
+/// extra probe is bounded by the charge that pass already spent on it.
+fn merge_project(
+    entries: &[ProjectEntry],
+    charge: Charge<'_>,
+    charge_direct: bool,
+    tracker: &mut ConsumerTracker,
+) -> Result<ResolvedMountList, UserMountsError> {
+    let mut state = MountFold::default();
+    let mut charge = charge;
+    tracker.next_list();
+    for entry in entries {
+        match entry {
+            ProjectEntry::Direct(leaf) => {
+                let early = if charge_direct { charge.borrow() } else { None };
+                spend(early)?;
+                admit_leaf(&mut state, leaf)?
+            }
+            ProjectEntry::Foreign(identity, closure) => {
+                if !tracker.admit_foreign(identity) {
+                    continue;
                 }
-                CompiledSetEntry::External(identity, closure) => {
-                    if !tracker.admit_foreign(identity) {
-                        continue;
-                    }
-                    for leaf in closure.leaves() {
-                        admit_project_candidate(
-                            &mut index,
-                            &mut unique,
-                            leaf,
-                            Some((work, ExpansionStage::SetClosure)),
-                        )?;
-                    }
+                for leaf in closure.leaves() {
+                    spend(charge.borrow())?;
+                    admit_leaf(&mut state, leaf)?;
                 }
             }
         }
-        closures[set.0] = share(&unique);
-        compiled[set.0] = true;
     }
-    Ok(closures)
+    Ok(share(&state.unique))
 }
 
 /// Merge one ordered entry list into unique leaves, indexed by normalized guest
 /// path.
 ///
 /// References are read out of the namespace the binder selected them from, by
-/// position: the same shared closure `requests_for_set` returned, never a second
-/// name lookup.
+/// position: the same shared closure the table stores, never a second name lookup.
 fn merge_entries(
     entries: &[Entry],
-    leaves: &[Arc<ConfigMountLeaf>],
     sets: &MountSetTable,
     charge: Charge<'_>,
-    tracker: &mut ChildTracker,
+    tracker: &mut ConsumerTracker,
 ) -> Result<ResolvedMountList, UserMountsError> {
-    let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
-    let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
+    let mut state = MountFold::default();
     let mut charge = charge;
     tracker.next_list();
     for entry in entries {
         match entry {
             Entry::Direct(leaf) => {
-                admit_candidate(&mut index, &mut unique, &leaves[leaf.0], charge.borrow())?
+                spend(charge.borrow())?;
+                admit_leaf(&mut state, leaf)?;
             }
             Entry::Reference(child) => {
                 if !tracker.admit(*child) {
                     continue;
                 }
-                for leaf in sets.list(*child).leaves() {
-                    admit_candidate(&mut index, &mut unique, leaf, charge.borrow())?;
+                let closure = sets.list(*child).ok_or(UserMountsError::ReferenceOrder)?;
+                for leaf in closure.leaves() {
+                    spend(charge.borrow())?;
+                    admit_leaf(&mut state, leaf)?;
                 }
             }
         }
     }
-    Ok(share(&unique))
-}
-
-impl Charge<'_> {
-    /// Re-borrow for one candidate. `admit_candidate` charges before it looks the
-    /// guest path up, so the budget bounds comparisons rather than being checked
-    /// after them.
-    fn borrow(&mut self) -> Option<(&mut MountExpansionWork, ExpansionStage)> {
-        match self {
-            Self::Exempt => None,
-            Self::ToolMounts(work) => Some((work, ExpansionStage::ToolMounts)),
-        }
-    }
+    Ok(share(&state.unique))
 }
 
 /// Fold one launch's own tool mount lists — already resolved, normalized and
@@ -1691,47 +1229,50 @@ impl Charge<'_> {
 /// lookup and the shared equivalence kernel.
 pub(crate) fn merge_tool_mounts<'a>(
     lists: impl IntoIterator<Item = &'a ResolvedMountList>,
-    work: &mut MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<ResolvedMountList, UserMountsError> {
-    let mut index: BTreeMap<&Path, &Arc<ConfigMountLeaf>> = BTreeMap::new();
-    let mut unique: Vec<&Arc<ConfigMountLeaf>> = Vec::new();
+    let mut state = MountFold::default();
     for list in lists {
         for leaf in list.leaves() {
-            admit_candidate(
-                &mut index,
-                &mut unique,
-                leaf,
-                Some((work, ExpansionStage::ToolMounts)),
-            )?;
+            spend(Some(&mut *work))?;
+            admit_leaf(&mut state, leaf)?;
         }
     }
-    Ok(share(&unique))
+    Ok(share(&state.unique))
 }
 
-fn share(unique: &[&Arc<ConfigMountLeaf>]) -> ResolvedMountList {
-    ResolvedMountList::from_leaves(unique.iter().map(|leaf| Arc::clone(leaf)).collect())
+fn share(unique: &[Arc<ConfigMountLeaf>]) -> ResolvedMountList {
+    ResolvedMountList::from_leaves(unique.iter().map(Arc::clone).collect())
 }
 
 /// Adjudicate one candidate leaf against the list being built.
 ///
-/// The order is the contract: charge the budget, look the guest path up in the
-/// index, and only then reach the shared equivalence kernel. No candidate is
-/// copied, compared or normalized before its visit is admitted, which is what
-/// bounds a hostile file to the limit rather than to its size in comparisons.
-fn admit_candidate<'a>(
-    index: &mut BTreeMap<&'a Path, &'a Arc<ConfigMountLeaf>>,
-    unique: &mut Vec<&'a Arc<ConfigMountLeaf>>,
+/// The order is the contract: the caller charges the budget, then the guest path
+/// is looked up in the index, and only then is the shared equivalence kernel
+/// reached. No candidate is copied, compared or normalized before its visit is
+/// admitted, which is what bounds a hostile file to the limit rather than to its
+/// size in comparisons.
+///
+/// A conflict names the declaring file when the two leaves came from different
+/// files (#738 G4): one claim path, not two, and only the *sentence* differs,
+/// because a reader with two edits to make needs to be told which file the other
+/// one is in. A same-file conflict keeps `Conflict`'s bytes exactly.
+fn admit_leaf<'a>(
+    state: &mut MountFold<'a>,
     candidate: &'a Arc<ConfigMountLeaf>,
-    charge: Option<(&mut MountExpansionWork, ExpansionStage)>,
 ) -> Result<(), UserMountsError> {
-    if let Some((work, stage)) = charge {
-        work.admit(stage)?;
-    }
     let guest: &'a Path = candidate.request.mount.guest.as_path();
-    match index.get(guest) {
+    // Read before the mutable borrow, and only for the refusal sentence: the
+    // candidate adjudication itself is shared with every other list.
+    let first_file = state
+        .index
+        .get(guest)
+        .and_then(|leaf| leaf.request.origin.config_file())
+        .map(Path::to_path_buf);
+    match state.index.get(guest) {
         None => {
-            index.insert(guest, candidate);
-            unique.push(candidate);
+            state.index.insert(guest, candidate);
+            state.unique.push(Arc::clone(candidate));
             Ok(())
         }
         Some(&first) => match claim_decision(ClaimFacts {
@@ -1739,10 +1280,23 @@ fn admit_candidate<'a>(
             equivalent: same_declaration(&first.request.mount, &candidate.request.mount),
         }) {
             ClaimDecision::Merge => Ok(()),
-            ClaimDecision::Conflict | ClaimDecision::Distinct => Err(UserMountsError::Conflict {
-                site: candidate.site.clone(),
-                other: first.site.clone(),
-            }),
+            ClaimDecision::Conflict | ClaimDecision::Distinct => {
+                match (candidate.request.origin.config_file(), first_file) {
+                    (Some(candidate_file), Some(first_file))
+                        if candidate_file != first_file.as_path() =>
+                    {
+                        Err(UserMountsError::ForeignConflict {
+                            site: candidate.site.clone(),
+                            other_file: first_file,
+                            other_site: first.site.clone(),
+                        })
+                    }
+                    _ => Err(UserMountsError::Conflict {
+                        site: candidate.site.clone(),
+                        other: first.site.clone(),
+                    }),
+                }
+            }
         },
     }
 }
@@ -1755,8 +1309,9 @@ mod tests {
         SelectorError, SelectorFacts, SelectorKind, from_verified_value_fresh,
         from_verified_value_with_work, mount_set_name_bytes, selector_kind,
     };
+    use crate::config_sets::{MAX_MOUNT_SET_EXPANSION_WORK, mount_set_expansion_work_allowed};
     use crate::host_paths::read_bounded_regular_file_noting_symlink;
-    use crate::mount::{MountPolicy, MountSpecErrorKind, Spelling};
+    use crate::mount::{MountPolicy as MountMode, MountSpecErrorKind, Spelling};
     use proptest::prelude::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -1830,14 +1385,17 @@ mod tests {
     /// fold from it exactly as `config::load` does (#735, D6).
     fn parse_document_keeping_work(
         body: &str,
-    ) -> (Result<UserMounts, UserMountsError>, MountExpansionWork) {
+    ) -> (
+        Result<UserMounts, UserMountsError>,
+        ExpansionWork<MountPolicy>,
+    ) {
         with_authorized(body, |authorized, values| {
-            let mut work = MountExpansionWork::fresh();
+            let mut work = ExpansionWork::<MountPolicy>::fresh();
             let parsed = UserMounts::parse(
                 authorized.file().to_path_buf(),
                 values,
                 crate::config_mounts::host_syntax(Some(Path::new(HOME)), None),
-                crate::config_mounts::ReferencePolicy::SameFile,
+                ReferencePolicy::SameFile,
                 &mut work,
             );
             (parsed, work)
@@ -1888,7 +1446,7 @@ mod tests {
                 (
                     request.mount.source_spelling.clone(),
                     request.mount.guest.display().to_string(),
-                    matches!(request.mount.policy, MountPolicy::BindReadOnly { .. }),
+                    matches!(request.mount.policy, MountMode::BindReadOnly { .. }),
                 )
             })
             .collect()
@@ -2118,60 +1676,6 @@ mod tests {
             parse_selector("~/x", HostSyntax::AbsoluteOnly),
             Err(SelectorError::Direct(error)) if error.kind() == MountSpecErrorKind::HostNotAccepted
         ));
-    }
-
-    /// Definitions alone mount nothing, and an empty table or empty set is a
-    /// namespace that selects nothing.
-    #[test]
-    fn definitions_alone_select_nothing() {
-        for body in [
-            "",
-            "empty = []\n",
-            "empty = []\nouter = [\"set:empty\", \"set:empty\"]\n",
-        ] {
-            let mounts = sets(body).expect(body);
-            assert!(mounts.defaults().is_none(), "{body}");
-            assert!(!mounts.has_defaults(), "{body}");
-        }
-        let mounts = defaults_and_sets("[]", "empty = []\n").unwrap();
-        assert!(mounts.has_defaults());
-        assert!(mounts.defaults().is_some_and(|list| list.is_empty()));
-        assert!(expansion(&mounts, "empty").is_empty());
-    }
-
-    /// Forward references, multi-hop nesting and a diamond all resolve, in list
-    /// order, with the declaring leaf's own origin.
-    #[test]
-    fn forward_and_nested_references_resolve_in_list_order() {
-        let mounts = sets(
-            "agent = [\"set:docs\", \"/h/scratch:/scratch:rw\"]\n             docs = [\"/h/notes:/notes:ro\"]\n             deep = [\"set:agent\", \"set:docs\"]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            expansion(&mounts, "agent"),
-            [
-                (Spelling::new("/h/notes"), "/notes".to_string(), true),
-                (Spelling::new("/h/scratch"), "/scratch".to_string(), false),
-            ]
-        );
-        // A shared child contributes once, and the parent's own order is kept.
-        assert_eq!(
-            expansion(&mounts, "deep"),
-            [
-                (Spelling::new("/h/notes"), "/notes".to_string(), true),
-                (Spelling::new("/h/scratch"), "/scratch".to_string(), false),
-            ]
-        );
-        // The origin names the declaring leaf's set, not the selected one.
-        let requests = mounts.requests_for_set(&set("deep")).unwrap();
-        assert_eq!(
-            requests.requests().next().unwrap().origin,
-            MountOrigin::UserSet {
-                file: mounts.file().to_path_buf(),
-                set: Arc::from("docs"),
-                index: 0,
-            }
-        );
     }
 
     /// Every reference error names the site, and an entry that names no set is
@@ -2497,20 +2001,18 @@ mod tests {
         for used in [65_536, 65_537, usize::MAX] {
             assert!(!mount_set_expansion_work_allowed(used), "{used}");
         }
-        // An exhausted counter refuses and does not advance.
-        let mut work = MountExpansionWork {
-            used: MAX_MOUNT_SET_EXPANSION_WORK,
-        };
-        assert!(work.admit(ExpansionStage::SetClosure).is_err());
-        assert_eq!(work.used, MAX_MOUNT_SET_EXPANSION_WORK);
-        // A counter one below the limit admits exactly one more visit.
-        let mut work = MountExpansionWork {
-            used: MAX_MOUNT_SET_EXPANSION_WORK - 1,
-        };
-        assert!(work.admit(ExpansionStage::SetClosure).is_ok());
-        assert_eq!(work.used, MAX_MOUNT_SET_EXPANSION_WORK);
-        assert!(work.admit(ExpansionStage::SetClosure).is_err());
-        assert_eq!(work.used, MAX_MOUNT_SET_EXPANSION_WORK);
+        // A counter one below the limit admits exactly one more visit, and an
+        // exhausted counter refuses without advancing. The counter is lent, so
+        // the only way to reach a given position is to admit up to it.
+        let mut work = ExpansionWork::<MountPolicy>::fresh();
+        for _ in 0..MAX_MOUNT_SET_EXPANSION_WORK - 1 {
+            work.admit().expect("one below the limit admits");
+        }
+        assert_eq!(work.used(), MAX_MOUNT_SET_EXPANSION_WORK - 1);
+        assert!(work.admit().is_ok());
+        assert_eq!(work.used(), MAX_MOUNT_SET_EXPANSION_WORK);
+        assert!(work.admit().is_err());
+        assert_eq!(work.used(), MAX_MOUNT_SET_EXPANSION_WORK);
     }
 
     /// One *new* leaf per set, chained — the shape whose per-closure `claim` work
@@ -2554,7 +2056,7 @@ mod tests {
             assert_eq!(rendered(parsed), limit, "{length}");
             assert_eq!(
                 used,
-                crate::config_mounts::sets::MAX_MOUNT_SET_EXPANSION_WORK,
+                crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK,
                 "{length}: the refusal happens after every admitted visit"
             );
         }
@@ -2662,29 +2164,38 @@ mod tests {
             ),
             "a clone must share the name"
         );
+        // One extra handle is the clone's *shared index* entry — never a per-leaf
+        // copy of the key, which would add one allocation per surviving leaf and
+        // make this count roughly `2 * LEAVES`.
         assert_eq!(
             Arc::strong_count(&first),
-            before,
-            "cloning the model must not duplicate the leaf handles at all"
+            before + 1,
+            "cloning the model shares the one index name rather than copying it per leaf"
         );
     }
 
-    /// Wide empty-child fan-out is linear in admissions, not quadratic in
-    /// already-seen ids — in both traversals.
+    /// Wide empty-child fan-out is linear in consumer admissions, not quadratic
+    /// in already-seen ids.
     ///
-    /// One set listing N distinct empty children spends zero leaf visits (an empty
-    /// closure contributes no leaf), so the leaf budget cannot see this work: it is
-    /// the raw-edge processing the plan requires to be linear. The oracle is
-    /// `admissions`: exactly one per reference, in *both* traversals. That kills a
-    /// revert of either traversal to a growing `Vec` (the count drops to zero), and
-    /// it is honest about being a wiring check, not a cost check — what each
-    /// admission costs is O(1) by the indexed slot's construction, and a scan
-    /// placed *inside* `admit` is invisible to any counter the traversal keeps
-    /// itself (see ADR-0018: the tracker's linearity rests on instruction-scaling
-    /// evidence, not on an in-process kernel).
+    /// One list naming N distinct empty children spends zero leaf visits (an
+    /// empty closure contributes no leaf), so the leaf budget cannot see this
+    /// work: it is the raw-edge processing the plan requires to be linear. The
+    /// oracle is `admissions`: exactly one per reference, in *every* consumer
+    /// traversal. That kills a revert of any traversal to a growing `Vec` (the
+    /// count drops to zero), and it is honest about being a wiring check, not a
+    /// cost check — what each admission costs is O(1) by the indexed set's
+    /// construction, and a scan placed *inside* `admit` is invisible to any
+    /// counter the traversal keeps itself (see ADR-0018: the tracker's linearity
+    /// rests on instruction-scaling evidence, not on an in-process kernel).
+    ///
+    /// Set-definition traversals are the engine's now, so this counts the
+    /// defaults list and every tool list: the consumer tracker.
     #[test]
     fn mount_set_wide_empty_fanout_is_linear() {
-        const CHILDREN: usize = 20_000;
+        // Three lists name every child, and the config read is bounded at 1 MiB,
+        // so the fan-out is 16,000 distinct empty children: still far past any
+        // quadratic scan, and every admission is counted exactly.
+        const CHILDREN: usize = 16_000;
         let mut body = String::new();
         body.push_str("parent = [");
         for index in 0..CHILDREN {
@@ -2697,7 +2208,27 @@ mod tests {
         for index in 0..CHILDREN {
             body.push_str(&format!("c{index:05} = []\n"));
         }
-        let (mounts, work) = parse_document_keeping_work(&format!("[mount_sets]\n{body}"));
+        let mut fanout = String::from("mounts = [");
+        for index in 0..CHILDREN {
+            if index > 0 {
+                fanout.push_str(", ");
+            }
+            fanout.push_str(&format!("\"set:c{index:05}\""));
+        }
+        fanout.push_str("]\n");
+
+        // A tool list naming every distinct empty child: one admission per
+        // reference, and no leaf visit at all.
+        let mut tool_list = String::from("[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [");
+        for index in 0..CHILDREN {
+            if index > 0 {
+                tool_list.push_str(", ");
+            }
+            tool_list.push_str(&format!("\"set:c{index:05}\""));
+        }
+        tool_list.push_str("]\n");
+        let (mounts, work) =
+            parse_document_keeping_work(&format!("[mount_sets]\n{body}{tool_list}"));
         let mounts = mounts.expect("the fan-out is valid");
         assert_eq!(
             mounts.reference_admissions(),
@@ -2710,20 +2241,10 @@ mod tests {
             "the parent selects nothing"
         );
 
-        // The same fan-out in the *defaults* list, whose merge is a second
-        // traversal with its own tracker.
-        let mut defaults = String::from("mounts = [");
-        for index in 0..CHILDREN {
-            if index > 0 {
-                defaults.push_str(", ");
-            }
-            defaults.push_str(&format!("\"set:c{index:05}\""));
-        }
-        defaults.push_str("]\n");
-        let mounts = parse_document(&format!("{defaults}[mount_sets]\n{body}"))
+        // The same fan-out in the *defaults* list beside the tool list: both
+        // traversals must reach the same tracker, so the count doubles.
+        let mounts = parse_document(&format!("{fanout}[mount_sets]\n{body}{tool_list}"))
             .expect("the defaults fan-out is valid");
-        // One walk over the parent's list plus one over the defaults list: both
-        // traversals must reach the same tracker.
         assert_eq!(
             mounts.reference_admissions(),
             CHILDREN * 2,
@@ -2732,7 +2253,7 @@ mod tests {
         assert!(mounts.defaults().is_some_and(|list| list.is_empty()));
 
         // Repeated references to *one* child cost one admission each and never
-        // grow a seen list.
+        // grow a seen set.
         let mut repeated = String::from("mounts = [");
         for index in 0..CHILDREN {
             if index > 0 {
@@ -2838,7 +2359,7 @@ mod tests {
     /// guest, policy, exclusions)`.
     fn describe(
         requests: &[MountRequest],
-    ) -> Vec<(Spelling, PathBuf, PathBuf, MountPolicy, Vec<PathBuf>)> {
+    ) -> Vec<(Spelling, PathBuf, PathBuf, MountMode, Vec<PathBuf>)> {
         requests
             .iter()
             .map(|request| {
@@ -2948,32 +2469,6 @@ mod tests {
             })
     }
 
-    /// An enormous but well-shaped graph is refused by the budget, not by a hang or
-    /// a stack overflow; a share-shaped graph well inside the budget flattens once.
-    #[test]
-    fn a_wide_graph_is_refused_without_recursion() {
-        let mut body = String::from("shared = [\n");
-        for index in 0..1_000 {
-            body.push_str(&format!("\"/h/{index}:/g/{index}:ro\",\n"));
-        }
-        body.push_str("]\n");
-        for index in 0..1_000 {
-            body.push_str(&format!("s{index:04} = [\"set:shared\"]\n"));
-        }
-        assert_eq!(
-            rendered(parse_document(&format!("[mount_sets]\n{body}"))),
-            "mount_sets: expansion work exceeds limit of 65536 leaf visits"
-        );
-        let (mounts, work) = parse_document_keeping_work(
-            "[mount_sets]\nshared = [\"/h/x:/x:ro\", \"/h/y:/y:ro\"]\n             a = [\"set:shared\"]\nb = [\"set:shared\"]\n",
-        );
-        let mounts = mounts.unwrap();
-        assert_eq!(expansion(&mounts, "a").len(), 2);
-        assert_eq!(expansion(&mounts, "b").len(), 2);
-        // shared (2) + a (2) + b (2): shared's closure is iterated, not re-expanded.
-        assert_eq!(work.used(), 6);
-    }
-
     /// Tool lists reuse the same selector, the same `~/` spelling rule and the
     /// same compiled set closures as the defaults list, and an inherited set leaf
     /// keeps the origin of the set that declared it.
@@ -3061,19 +2556,18 @@ mod tests {
     /// The shared budget continues across set compilation, tool lists **and** the
     /// launch-time fold, and never resets per list, per tool or per launch.
     ///
-    /// #735 (D6): the counter is the caller's, so the parse reports how far it got
-    /// and the *same* value funds the fold — one counter per load, in the test as
-    /// in production.
+    /// #735 (D6): the counter is the caller's, so the parse hands it back and the
+    /// *same* value funds the fold — one counter per load, in the test as in
+    /// production.
     #[test]
     fn mount_budget_is_shared_by_sets_tool_lists_and_launch_folds() {
         // Sets first: one set with two leaves costs 2.
         let document = "[mount_sets]\ns = [\"/h/a:/a:ro\", \"/h/b:/b:ro\"]\n                        [[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:s\", \"/h/c:/c:ro\"]\n";
-        let (mounts, used) = parse_document_with_work(document);
+        let (mounts, mut work) = parse_document_keeping_work(document);
         let mut mounts = mounts.unwrap();
         // 2 for the set closure + 3 for the tool list (2 set leaves + 1 direct).
-        assert_eq!(used, 5);
+        assert_eq!(work.used(), 5);
         let lists = mounts.take_tool_lists();
-        let mut work = MountExpansionWork { used };
         // The fold re-admits the tool list's three leaves: 5 + 3 = 8.
         let folded = merge_tool_mounts([&lists.get(0)], &mut work).unwrap();
         assert_eq!(work.used(), 8);
@@ -3122,9 +2616,9 @@ mod tests {
         assert!(parse_document(&one).is_ok());
     }
 
-    /// Wide empty-child fan-out **inside tool lists** stays linear: one tracker for
-    /// every list in the file, so a tool-scoped map costs no per-list allocation and
-    /// no O(number-of-sets) reset.
+    /// Wide empty-child fan-out across **consumer lists** stays linear: one
+    /// tracker for every list in the file, so a tool-scoped set costs no per-list
+    /// allocation and no O(number-of-sets) reset.
     #[test]
     fn empty_set_fanout_across_tool_lists_uses_indexed_tracking() {
         const CHILDREN: usize = 5_000;
@@ -3139,14 +2633,16 @@ mod tests {
                 .join(", ")
         };
         body.push_str(&format!("parent = [{}]\n", references(CHILDREN)));
-        // Two tool lists each naming the parent once: the parent's closure is
-        // empty, so no leaf visit is spent — the count is pure reference work.
-        body.push_str(
-            "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"set:parent\"]\n             [[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"set:parent\"]\n",
-        );
-        let (mounts, work) = parse_document_keeping_work(&body);
+        // The defaults list names every child once, and two tool lists each name
+        // the (empty) parent once: no leaf visit is spent, so the count is pure
+        // reference work across three consumer traversals.
+        let tools = "[[tools]]\nname = \"a\"\ncommand = \"a\"\nmounts = [\"set:parent\"]\n             [[tools]]\nname = \"b\"\ncommand = \"b\"\nmounts = [\"set:parent\"]\n";
+        let (mounts, work) = parse_document_keeping_work(&format!(
+            "mounts = [{}]\n{body}{tools}",
+            references(CHILDREN)
+        ));
         let mounts = mounts.expect("the fan-out is valid");
-        // parent's own compile (CHILDREN) + one admission per tool list = +2.
+        // one admission per defaults reference (CHILDREN) + one per tool list (+2).
         assert_eq!(
             mounts.reference_admissions(),
             CHILDREN + 2,
@@ -3240,25 +2736,5 @@ mod tests {
         assert_eq!(mounts.requests_for_set(&set("pi")).unwrap().len(), 1);
         assert!(mounts.requests_for_set(&set("shell")).is_none());
         assert!(mounts.requests_for_set(&set("PI")).is_none());
-    }
-
-    /// `visit_decision`'s executable form, against an independent table.
-    #[test]
-    fn visit_decision_matches_the_three_colours() {
-        for (state, expected) in [
-            (VisitState::Unseen, VisitDecision::Enter),
-            (VisitState::Active, VisitDecision::Cycle),
-            (VisitState::Complete, VisitDecision::Skip),
-        ] {
-            assert_eq!(visit_decision(state), expected);
-        }
-        // Only `Active` refuses: a completed node is legal shared structure.
-        assert_eq!(
-            [VisitState::Unseen, VisitState::Active, VisitState::Complete]
-                .into_iter()
-                .filter(|state| visit_decision(*state) == VisitDecision::Cycle)
-                .count(),
-            1
-        );
     }
 }

@@ -226,7 +226,7 @@ impl Plan {
     pub(crate) fn from_args(
         args: Args,
         user: Option<&crate::user_network::UserNetwork>,
-        set_scopes: Option<&crate::set_scope::SetScopes>,
+        set_scopes: Option<&crate::config_sets::scope::SetScopes>,
         tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
     ) -> Result<Self> {
         Self::with_scope(args, user, set_scopes, tool, |variable| {
@@ -242,7 +242,7 @@ impl Plan {
     fn from_args_with_proxy_lookup(
         args: Args,
         user: Option<&crate::user_network::UserNetwork>,
-        set_scopes: Option<&crate::set_scope::SetScopes>,
+        set_scopes: Option<&crate::config_sets::scope::SetScopes>,
         tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
@@ -253,7 +253,7 @@ impl Plan {
     fn with_scope(
         args: Args,
         user: Option<&crate::user_network::UserNetwork>,
-        set_scopes: Option<&crate::set_scope::SetScopes>,
+        set_scopes: Option<&crate::config_sets::scope::SetScopes>,
         tool: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
@@ -991,13 +991,13 @@ mod tests {
     /// a single `Plan`.
     fn scopes_for(
         sets: &crate::egress_reference::EgressNamespace,
-    ) -> &'static crate::set_scope::SetScopes {
+    ) -> &'static crate::config_sets::scope::SetScopes {
         static HOME: std::sync::LazyLock<crate::config_sources::SourceAlias> =
             std::sync::LazyLock::new(crate::config_sources::SourceAlias::home);
-        let empty = crate::set_scope::SetScopes::empty();
-        Box::leak(Box::new(crate::set_scope::SetScopes {
+        let empty = crate::config_sets::scope::SetScopes::empty();
+        Box::leak(Box::new(crate::config_sets::scope::SetScopes {
             mounts: empty.mounts,
-            egress: crate::set_scope::LaunchScope::single_holder(
+            egress: crate::config_sets::scope::LaunchScope::single_holder(
                 HOME.clone(),
                 sets.file(),
                 sets.clone(),

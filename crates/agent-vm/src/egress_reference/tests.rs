@@ -1,12 +1,12 @@
-//! The `egress_reference` tests, and the A37 source guard over the production
-//! files.
+//! The `egress_reference` tests, and the A37 source guard over its production
+//! file.
 //!
-//! Tests live in their own modules by construction, not by a rule the code has to
-//! detect: `egress_reference.rs` and `egress_reference/sets.rs` hold only
-//! production code, and their tests live in `egress_reference/tests.rs` and
-//! `egress_reference/sets/tests.rs`, so the guard's scans of
-//! `include_str!("../egress_reference.rs")` and `include_str!("sets.rs")` cover
-//! production in full and need no boundary marker to look for.
+//! Tests live in their own module by construction, not by a rule the code has to
+//! detect: `egress_reference.rs` holds only production code, and its tests live
+//! here, so the guard's scan of `include_str!("../egress_reference.rs")` covers
+//! production in full and needs no boundary marker to look for. The set grammar
+//! itself moved to `config_sets/graph.rs` (#882), whose tests are its own
+//! sibling module.
 //!
 //! #735 (ADR-0075) removed the `tool:` reference, so what is left to test is the
 //! `set:` claim, the set graph, and the one converter from an authorized tool's
@@ -41,9 +41,9 @@ pub(crate) mod test_support {
         egress_sets: Option<&str>,
     ) -> EgressNamespace {
         let table: toml::Table = egress_sets.unwrap_or_default().parse().expect("test TOML");
-        let parsed = sets::parse(
+        let parsed = parse_egress_sets(
             &toml::Value::Table(table),
-            crate::set_reference::ReferencePolicy::SameFile,
+            crate::config_sets::reference::ReferencePolicy::SameFile,
         )
         .expect("test [egress_sets] is valid");
         EgressNamespace::new(ReferenceTrust::verified_for_test(file), Some(parsed))
@@ -331,13 +331,13 @@ fn set_reference_names_match_mount_set_names() {
         // A colon-bearing body is a *shape* decision, so only a colon-free body
         // is the name rule's own question (B8.4).
         if !name.contains(':') {
-            let body_accepts = crate::set_reference::SetReference::parse_body(&name)
+            let body_accepts = crate::config_sets::reference::SetReference::parse_body(&name)
                 .map(|reference| {
-                    crate::config_mounts::mount_set_name_bytes(reference.name().as_bytes())
+                    crate::config_sets::reference::mount_set_name_bytes(reference.name().as_bytes())
                 })
                 .unwrap_or(false);
             assert_eq!(
-                crate::config_mounts::mount_set_name_bytes(name.as_bytes()),
+                crate::config_sets::reference::mount_set_name_bytes(name.as_bytes()),
                 body_accepts,
                 "the two name rules disagreed for {name:?}"
             );
@@ -349,7 +349,7 @@ fn set_reference_names_match_mount_set_names() {
                 Ok(AllowanceEntry::Reference(_))
             );
             assert_eq!(
-                crate::config_mounts::mount_set_name_bytes(candidate.as_bytes()),
+                crate::config_sets::reference::mount_set_name_bytes(candidate.as_bytes()),
                 qualified,
                 "set:a:{candidate:?} disagreed with the name rule"
             );
@@ -379,9 +379,9 @@ fn claimed_text_is_only_an_error_or_the_set_hostname(text: &str) {
     // #738 (G9): after `set:` the shape decides first — one interior colon is
     // alias plus name — and only then must the *name* half pass the shared name
     // rule.
-    let written = crate::set_reference::SetReference::parse_body(body);
+    let written = crate::config_sets::reference::SetReference::parse_body(body);
     let name_is_valid = written.as_ref().is_ok_and(|reference| {
-        crate::config_mounts::mount_set_name_bytes(reference.name().as_bytes())
+        crate::config_sets::reference::mount_set_name_bytes(reference.name().as_bytes())
     });
     let entry = AllowanceEntry::parse(text);
     match &entry {
@@ -745,9 +745,9 @@ fn a_set_reference_is_refused_for_an_untrusted_file() {
     let declarations: toml::Table = format!("{SENTINEL} = [\"10.0.0.1\"]")
         .parse()
         .expect("test TOML");
-    let parsed = super::sets::parse(
+    let parsed = parse_egress_sets(
         &toml::Value::Table(declarations),
-        crate::set_reference::ReferencePolicy::SameFile,
+        crate::config_sets::reference::ReferencePolicy::SameFile,
     )
     .expect("a literal-only set compiles");
     let namespace = EgressNamespace::new(trust, Some(parsed)).expect("literal-only set");
@@ -834,34 +834,59 @@ fn forbidden_violations(source: &str) -> Vec<String> {
     violations
 }
 
-/// The obligation specific to `egress_reference/sets.rs` (#511 R29): the text of
-/// the set graph contains no `Allowance::parse(`.
+/// The obligation specific to the egress policy (#511 R29, #882): the leaf adapter
+/// classifies an entry by delegating to `AllowanceEntry::parse_in_file` exactly
+/// once and never mints an allowance of its own.
 ///
-/// A filename-scoped list rather than a shared one, because `Allowance::parse(`
-/// *is* how the entry side re-enters the grammar (`fn expand`), so the same token
-/// means opposite things in the two files.
-const SET_OBLIGATIONS: [&str; 1] = ["Allowance::parse("];
+/// A filename-scoped rule rather than a shared one, because `Allowance::parse(` is
+/// *how* the entry side re-enters the grammar (`fn expand`), so the same token
+/// means opposite things in the same file. The check is therefore a *region*: the
+/// text between `impl LeafPolicy for EgressPolicy {` and its closing brace.
+const SET_DELEGATION: &str = "AllowanceEntry::parse_in_file(input.text, input.policy)";
 
-/// The same one obligation, written out again, independently of
-/// [`SET_OBLIGATIONS`].
-const SET_OBLIGATIONS_ORACLE: [&str; 1] = ["Allowance::parse("];
+/// The text of `impl LeafPolicy for EgressPolicy {` through the next line that is
+/// exactly `}` in column 0 — how rustfmt formats a top-level item's closing
+/// brace.
+fn policy_region(source: &str) -> Option<&str> {
+    let start = source.find("impl LeafPolicy for EgressPolicy {")?;
+    let rest = &source[start..];
+    let mut end = 0usize;
+    for line in rest.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_end() == "}" {
+            return Some(&rest[..end]);
+        }
+    }
+    None
+}
 
-/// Every [`FORBIDDEN`] token or [`SET_OBLIGATIONS`] token on a line of `source`
-/// that is not a leading `//` comment.
-fn set_violations(source: &str) -> Vec<String> {
+/// The policy region's obligations: exactly one delegated entry parse, and no
+/// direct minting.
+fn policy_violations(source: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (index, line) in source.lines().enumerate() {
+    let Some(region) = policy_region(source) else {
+        return vec![
+            "the `impl LeafPolicy for EgressPolicy` region could not be delimited: no such impl or \
+             no closing brace on its own line"
+                .to_owned(),
+        ];
+    };
+    let delegations = region.matches(SET_DELEGATION).count();
+    if delegations != 1 {
+        violations.push(format!(
+            "the egress policy delegates entry parsing {delegations} times; the one policy call is \
+             `{SET_DELEGATION}`"
+        ));
+    }
+    for (index, line) in region.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
         }
-        for forbidden in FORBIDDEN.iter().chain(SET_OBLIGATIONS.iter()) {
-            if line.contains(forbidden) {
-                violations.push(format!(
-                    "line {}: the egress-set graph reaches `{forbidden}`; it may only forward \
-                     allowances the file already declared",
-                    index + 1
-                ));
-            }
+        if line.contains("Allowance::parse(") {
+            violations.push(format!(
+                "line {index}: the egress policy mints an allowance directly; it may only forward \
+                 what `AllowanceEntry::parse_in_file` classified"
+            ));
         }
     }
     violations
@@ -883,8 +908,9 @@ fn expand_region(source: &str) -> Option<&str> {
     None
 }
 
-/// A37's obligations about the production file: the resolver is still here, and
-/// its expansion still re-enters the proved grammar.
+/// A37's obligations about the production file: the resolver is still here, its
+/// expansion still re-enters the proved grammar, and the egress policy still
+/// delegates entry parsing exactly once.
 fn seam_violations(source: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for required in ["fn resolve(", "fn expand("] {
@@ -904,10 +930,11 @@ fn seam_violations(source: &str) -> Vec<String> {
     violations
 }
 
-/// Both A37 checks over the whole production file.
+/// Every A37 check over the whole production file.
 fn production_violations(source: &str) -> Vec<String> {
     let mut violations = forbidden_violations(source);
     violations.extend(seam_violations(source));
+    violations.extend(policy_violations(source));
     violations
 }
 
@@ -922,14 +949,22 @@ fn the_resolver_reparses_and_never_reads_a_catalog() {
     );
 }
 
-/// A37, as amended: the set graph's **source text** contains no forbidden token
-/// and no `Allowance::parse(` outside the permitted seam.
+/// A37, as amended: the egress policy's own source region delegates entry parsing
+/// once and never mints an allowance.
 #[test]
-fn the_set_graph_source_contains_no_forbidden_token() {
-    let violations = set_violations(include_str!("sets.rs"));
+fn the_egress_policy_delegates_entry_parsing_once() {
+    let source = include_str!("../egress_reference.rs");
+    let region = policy_region(source).expect("the policy impl is a delimited top-level item");
+    assert_eq!(
+        region.matches(SET_DELEGATION).count(),
+        1,
+        "the policy region's one policy call moved or multiplied"
+    );
+    assert!(!region.contains("Allowance::parse("), "{region}");
+    let violations = policy_violations(source);
     assert!(
         violations.is_empty(),
-        "the A37 check over sets.rs found violations: {violations:?}"
+        "the A37 policy-region check found violations: {violations:?}"
     );
 }
 
@@ -942,11 +977,6 @@ fn the_tripwire_rejects_forbidden_edits_to_production() {
         &FORBIDDEN[..],
         &OBLIGATIONS[..],
         "the forbidden list lost, gained or swapped an obligation"
-    );
-    assert_eq!(
-        &SET_OBLIGATIONS[..],
-        &SET_OBLIGATIONS_ORACLE[..],
-        "the set-graph obligation list lost, gained or swapped an entry"
     );
 
     // Every forbidden token, independently: a code line is flagged, the same
@@ -978,13 +1008,7 @@ fn the_tripwire_rejects_forbidden_edits_to_production() {
     // replaced call, an absent function and an undelimitable body are each a
     // violation.
     let seam = "fn resolve() {}\nfn expand(requests: &NetworkRequests) {\n    let _ = Allowance::parse(&text);\n}\n";
-    assert!(
-        production_violations(seam).is_empty(),
-        "the unmutated seam must pass: {:?}",
-        production_violations(seam)
-    );
-    let rejected = |source: &str, needle: &str| {
-        let violations = production_violations(source);
+    let rejected = |violations: Vec<String>, needle: &str| {
         assert!(
             violations
                 .iter()
@@ -993,55 +1017,60 @@ fn the_tripwire_rejects_forbidden_edits_to_production() {
         );
     };
     rejected(
-        &seam.replace("Allowance::parse(", "H::from_target("),
+        seam_violations(&seam.replace("Allowance::parse(", "H::from_target(")),
         "no longer re-enters",
     );
     rejected(
-        &seam.replace("fn expand(", "fn expansion("),
+        seam_violations(&seam.replace("fn expand(", "fn expansion(")),
         "lost `fn expand(`",
     );
     rejected(
-        &seam.replace("fn resolve(", "fn resolution("),
+        seam_violations(&seam.replace("fn resolve(", "fn resolution(")),
         "lost `fn resolve(`",
     );
     rejected(
-        "fn resolve() {}\nfn expand() {\n    let _ = Allowance::parse(&text);\n",
+        seam_violations("fn resolve() {}\nfn expand() {\n    let _ = Allowance::parse(&text);\n"),
         "could not be delimited",
     );
 
-    // The set graph's own obligation, independently.
-    for forbidden in SET_OBLIGATIONS_ORACLE {
-        let code = format!("    let _ = {forbidden}text);\n");
-        let flagged = set_violations(&code);
-        assert_eq!(
-            flagged.len(),
-            1,
-            "`{forbidden}` was not flagged in sets.rs: {flagged:?}"
-        );
-        assert!(flagged[0].contains(forbidden), "{flagged:?}");
-        let comment = format!("    // the set graph must not call {forbidden}\n");
-        assert!(
-            set_violations(&comment).is_empty(),
-            "`{forbidden}` was flagged inside a leading comment"
-        );
-    }
-    for forbidden in OBLIGATIONS {
-        let code = format!("    let _ = {forbidden};\n");
-        assert_eq!(
-            set_violations(&code).len(),
-            1,
-            "`{forbidden}` was not flagged in sets.rs"
-        );
-    }
+    // The policy region, independently: one delegation, no direct mint, and a
+    // region that can always be delimited.
+    let policy = format!(
+        "impl LeafPolicy for EgressPolicy {{\n    fn parse_entry() {{\n        let _ = {SET_DELEGATION};\n    }}\n}}\n"
+    );
+    assert!(
+        policy_violations(&policy).is_empty(),
+        "the unmutated policy must pass: {:?}",
+        policy_violations(&policy)
+    );
+    rejected(
+        policy_violations(&policy.replace(SET_DELEGATION, "AllowanceEntry::parse(text)")),
+        "delegates entry parsing 0 times",
+    );
+    let doubled = policy.replace(
+        SET_DELEGATION,
+        &format!("{SET_DELEGATION};\n        let _ = {SET_DELEGATION}"),
+    );
+    rejected(
+        policy_violations(&doubled),
+        "delegates entry parsing 2 times",
+    );
+    rejected(
+        policy_violations(&policy.replace(
+            "let _ = AllowanceEntry::parse_in_file(input.text, input.policy);",
+            "let _ = Allowance::parse(input.text);",
+        )),
+        "mints an allowance directly",
+    );
+    rejected(
+        policy_violations("impl LeafPolicy for EgressPolicy {\n"),
+        "could not be delimited",
+    );
 
-    // And the files that ship pass both checks.
+    // And the file that ships passes every check.
     assert!(
         production_violations(include_str!("../egress_reference.rs")).is_empty(),
         "the production file itself must pass"
-    );
-    assert!(
-        set_violations(include_str!("sets.rs")).is_empty(),
-        "the set graph itself must pass"
     );
 }
 
@@ -1072,4 +1101,654 @@ fn render_list_matches_the_shared_grammar() {
         let borrowed: Vec<&_> = references[..count].to_vec();
         assert_eq!(render_list(&labels, &borrowed), expected);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The egress namespace's own tests, moved with the adapter (#882)
+// ---------------------------------------------------------------------------
+
+/// One `[egress_sets]` body as a TOML table, i.e. what `RawConfig`'s untyped field
+/// holds.
+fn table(text: &str) -> toml::Value {
+    let table: toml::Table = text.parse().expect("test body is TOML");
+    toml::Value::Table(table)
+}
+
+fn parsed_egress_table(text: &str) -> Result<Parsed<EgressPolicy>, EgressSetError> {
+    parse_egress_sets(
+        &table(text),
+        crate::config_sets::reference::ReferencePolicy::SameFile,
+    )
+}
+
+/// The parse result with its table dropped, so a refusal can be compared without
+/// asking the engine's parse output for value equality.
+fn parsed_egress(text: &str) -> Result<(), EgressSetError> {
+    parsed_egress_table(text).map(|_| ())
+}
+
+/// Compile one body through the production constructor: a declared file's
+/// namespace, with its own fresh counter.
+fn compiled_egress(text: &str) -> Result<EgressNamespace, EgressSetError> {
+    EgressNamespace::declared(Path::new(USER_FILE), Some(parsed_egress_table(text)?))
+}
+
+fn egress_sets(text: &str) -> EgressNamespace {
+    compiled_egress(text).unwrap_or_else(|error| panic!("fixture must compile: {error}"))
+}
+
+fn rendered_egress(sets: &EgressNamespace, name: &str) -> Vec<String> {
+    use crate::config_sets::scope::SetTable as _;
+    sets.closure(name)
+        .expect("the closure the fixture declares")
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// A set of `count` distinct address literals, the width the budget tests need.
+fn literals(count: usize) -> String {
+    (0..count)
+        .map(|i| format!("\"10.0.{}.{}\"", i / 256, i % 256))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A14: every top-level field name is refused as a set name, by name and at the
+/// position TOML gave it.
+#[test]
+fn top_level_keys_are_reserved_set_names() {
+    for field in crate::config::TOP_LEVEL_FIELDS {
+        let error = parsed_egress(&format!("{field} = []")).unwrap_err();
+        assert_eq!(
+            error,
+            EgressSetError::TopLevelKey {
+                definition: 0,
+                key: field,
+            },
+            "{field}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "egress_sets[0]: {field} is not an egress set; a top-level {field} must be written \
+                 before the first table header (keys after [egress_sets] belong to it)"
+            )
+        );
+    }
+    // Numbering follows the sorted key order, so a reserved key is named at the
+    // position a reader counting sorted definitions would find it in.
+    let error = parsed_egress("network = []\ntools = []\na = []").unwrap_err();
+    assert_eq!(
+        error,
+        EgressSetError::TopLevelKey {
+            definition: 1,
+            key: "network",
+        }
+    );
+    // The same sort decides which definition's *value* a schema error names.
+    assert_eq!(
+        parsed_egress("z = 7\na = []"),
+        Err(EgressSetError::NotArray { definition: 1 })
+    );
+    // Every name is checked before any value.
+    assert_eq!(
+        parsed_egress("a = 7\n\"z bad\" = []"),
+        Err(EgressSetError::Name { definition: 1 })
+    );
+}
+
+/// R11: reservation is exactly the six top-level field names, nothing more. A key
+/// of `[network]` is an ordinary set name.
+#[test]
+fn network_setting_keys_are_ordinary_set_names() {
+    for key in crate::user_network::SETTINGS {
+        let sets = egress_sets(&format!("{key} = [\"10.0.0.5\"]"));
+        assert_eq!(rendered_egress(&sets, key), ["10.0.0.5/32"], "{key}");
+    }
+}
+
+/// A14: an invalid key is refused by its numeric position, and the sentence
+/// carries no byte of it.
+#[test]
+fn invalid_set_names_are_numeric_and_value_free() {
+    const SENTINEL: &str = "SENTINEL7";
+    for key in [
+        "\"\"",
+        "\"-x\"",
+        "\".x\"",
+        "\"a/b\"",
+        "\"a b\"",
+        "\"a:b\"",
+        "\"caf\u{e9}\"",
+        "\"\\u001bSENTINEL7\"",
+        "\"..\"",
+    ] {
+        let error = parsed_egress(&format!("{key} = []")).unwrap_err();
+        assert!(
+            matches!(error, EgressSetError::Name { .. }),
+            "{key}: {error:?}"
+        );
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "egress_sets: definition 0 has an invalid name; an egress-set name is one or more \
+             ASCII characters: [A-Za-z0-9_] first, then [A-Za-z0-9_.-]",
+            "{key}"
+        );
+        assert!(!text.contains(SENTINEL), "{text}");
+    }
+    // A numeric name is a name, not a malformed one.
+    let sets = egress_sets("8443 = [\"10.0.0.1\"]\n0 = []");
+    assert_eq!(rendered_egress(&sets, "8443"), ["10.0.0.1/32"]);
+    assert!(rendered_egress(&sets, "0").is_empty());
+}
+
+/// A16: schema errors and entry errors are named by their site, in the order
+/// within one definition that the loader promises.
+#[test]
+fn schema_and_entry_errors_are_named_by_site() {
+    assert!(parsed_egress("").is_ok());
+    assert_eq!(
+        parse_egress_sets(
+            &toml::Value::Integer(7),
+            crate::config_sets::reference::ReferencePolicy::SameFile,
+        )
+        .map(|_| ()),
+        Err(EgressSetError::NotTable)
+    );
+    assert_eq!(
+        EgressSetError::NotTable.to_string(),
+        "egress_sets: must be a table of named arrays of egress allowances and references"
+    );
+    assert_eq!(
+        parsed_egress("a = \"10.0.0.1\""),
+        Err(EgressSetError::NotArray { definition: 0 })
+    );
+    assert_eq!(
+        EgressSetError::NotArray { definition: 0 }.to_string(),
+        "egress_sets[0]: must be an array of strings"
+    );
+    assert_eq!(
+        parsed_egress("a = [7]"),
+        Err(EgressSetError::NotString {
+            definition: 0,
+            index: 0,
+        })
+    );
+    assert_eq!(
+        EgressSetError::NotString {
+            definition: 0,
+            index: 0
+        }
+        .to_string(),
+        "egress_sets[0][0]: must be a string"
+    );
+    // The entry's own error, rendered by the entry's own `Display`.
+    let error = parsed_egress("a = [\"10.0.0.1\", \"not an allowance\"]").unwrap_err();
+    assert_eq!(
+        error,
+        EgressSetError::Entry {
+            definition: 0,
+            index: 1,
+            error: EntryError::Allowance(crate::egress_grammar::AllowanceError::MalformedAddress),
+        }
+    );
+    // Not-a-string wins over the entry syntax of a later entry, and the shape of
+    // the *definition* wins over both.
+    assert_eq!(
+        parsed_egress("a = [\"bad entry\", 7]"),
+        Err(EgressSetError::Entry {
+            definition: 0,
+            index: 0,
+            error: EntryError::Allowance(crate::egress_grammar::AllowanceError::MalformedAddress),
+        })
+    );
+    assert_eq!(
+        parsed_egress("a = 7\nb = [\"bad entry\"]"),
+        Err(EgressSetError::NotArray { definition: 0 })
+    );
+}
+
+/// A17, the chain itself: `a -> b -> c` in reverse declaration order, and the
+/// work its compilation costs.
+#[test]
+fn a_nested_chain_resolves_forward() {
+    let sets = egress_sets(
+        "a = [\"set:b\", \"10.0.0.1\"]\nb = [\"set:c\", \"10.0.0.2\"]\nc = [\"10.0.0.3\"]",
+    );
+    assert_eq!(
+        rendered_egress(&sets, "a"),
+        ["10.0.0.3/32", "10.0.0.2/32", "10.0.0.1/32"],
+        "a child's closure is iterated in its own first-seen order"
+    );
+    // Work: c 1, b 1 + 1, a 1 + 2 = 6. Each set charges its own entries and its
+    // child's closure, never the whole graph.
+    assert_eq!(sets.work(), 6);
+}
+
+#[test]
+fn unknown_set_is_named_by_site() {
+    let error = parsed_egress("a = [\"10.0.0.1\"]\nb = [\"10.0.0.2\", \"set:nope\"]").unwrap_err();
+    assert_eq!(
+        error,
+        EgressSetError::Entry {
+            definition: 1,
+            index: 1,
+            error: EntryError::Scope(Box::new(
+                crate::config_sets::scope::SetScopeError::Unknown {
+                    key: crate::config_sets::scope::SetKey::Egress,
+                    reference: crate::config_sets::reference::SetReference::parse_body("nope")
+                        .expect("a bare name"),
+                }
+            )),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "egress_sets[1][1]: no file this project reads declares an egress set of that name"
+    );
+}
+
+/// A18: every cycle is refused, at the entry that closes it, whether or not
+/// anything references the component it sits in.
+#[test]
+fn cycles_are_refused_by_site() {
+    // A self-reference at [0][0].
+    assert_eq!(
+        parsed_egress("a = [\"set:a\"]"),
+        Err(EgressSetError::Cycle {
+            definition: 0,
+            index: 0,
+        })
+    );
+    // `a <-> b`, closed by `b`'s first entry.
+    assert_eq!(
+        parsed_egress("a = [\"set:b\"]\nb = [\"set:a\"]"),
+        Err(EgressSetError::Cycle {
+            definition: 1,
+            index: 0,
+        })
+    );
+    // A cycle inside an unreferenced component, in the last-sorted definition: it
+    // is still a root, so it is still walked.
+    assert_eq!(
+        parsed_egress("a = [\"10.0.0.1\"]\nzz = [\"set:zz\"]"),
+        Err(EgressSetError::Cycle {
+            definition: 1,
+            index: 0,
+        })
+    );
+    let error = parsed_egress("a = [\"set:b\"]\nb = [\"set:a\"]").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "egress_sets[1][0]: egress-set reference cycle"
+    );
+    // A diamond is not a cycle: shared structure is what `Skip` means.
+    let sets = egress_sets("a = [\"set:c\"]\nb = [\"set:c\"]\nc = [\"10.0.0.1\"]");
+    assert_eq!(rendered_egress(&sets, "a"), ["10.0.0.1/32"]);
+    assert_eq!(rendered_egress(&sets, "b"), ["10.0.0.1/32"]);
+}
+
+/// A19: a 10,000-set chain walks on a 2 MiB stack.
+///
+/// The edges point **forward**, so the first root in sorted order descends all
+/// 10,000 sets before it reaches the literal: the walk's own stack reaches depth
+/// 10,000 here. That is what this exercises — depth.
+#[test]
+fn a_long_chain_loads() {
+    const DEPTH: usize = 10_000;
+    let mut body = String::new();
+    for i in 0..DEPTH - 1 {
+        body.push_str(&format!("s{i:05} = [\"set:s{:05}\"]\n", i + 1));
+    }
+    body.push_str(&format!("s{:05} = [\"10.0.0.1\"]\n", DEPTH - 1));
+    let sets = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let sets = egress_sets(&body);
+            assert_eq!(sets.work(), DEPTH, "one visit per link in the chain");
+            rendered_egress(&sets, "s00000")
+        })
+        .unwrap()
+        .join()
+        .expect("the walk must not overflow a 2 MiB stack");
+    assert_eq!(sets, ["10.0.0.1/32"]);
+}
+
+/// A20: every declaration is compiled, unused ones included, so a bad entry
+/// inside a set nothing references still fails the load.
+#[test]
+fn unused_sets_are_compiled() {
+    let error = compiled_egress("a = [\"10.0.0.1\"]\nb = []\nzz = [\"tool:nope\"]").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "egress_sets[2][0]: port must be a decimal number 1-65535"
+    );
+    // The same entry with a number instead of a name: `tool` is then an ordinary
+    // hostname, so the unused set compiles and grants nothing.
+    let sets = egress_sets("a = [\"10.0.0.1\"]\nb = []\nzz = [\"tool:443\"]");
+    assert_eq!(rendered_egress(&sets, "a"), ["10.0.0.1/32"]);
+    assert!(rendered_egress(&sets, "b").is_empty());
+    assert_eq!(rendered_egress(&sets, "zz"), ["tcp://tool:443"]);
+}
+
+/// A23: the budget predicate against a table.
+#[test]
+fn expansion_work_allowed_matches_the_table() {
+    use crate::config_sets::{MAX_EGRESS_SET_EXPANSION_WORK, egress_set_expansion_work_allowed};
+    for (used, allowed) in [
+        (0usize, true),
+        (1, true),
+        (65_535, true),
+        (65_536, false),
+        (65_537, false),
+        (usize::MAX, false),
+    ] {
+        assert_eq!(
+            egress_set_expansion_work_allowed(used),
+            allowed,
+            "work {used}"
+        );
+    }
+    assert_eq!(MAX_EGRESS_SET_EXPANSION_WORK, 65_536);
+}
+
+/// A22(i): the literal boundary is exactly 65,536 visits, and the visit after it
+/// is refused with the fixed sentence.
+#[test]
+fn egress_set_expansion_work_boundary() {
+    let mut body = format!("a = [{}]\n", literals(256));
+    // 255 children of 256 allowances each: 256 + 255 * 256 = 65,536.
+    for i in 0..255 {
+        body.push_str(&format!("b{i:03} = [\"set:a\"]\n"));
+    }
+    let sets = egress_sets(&body);
+    assert_eq!(sets.work(), 65_536);
+    assert_eq!(rendered_egress(&sets, "b254").len(), 256);
+
+    // One literal more, in the last-sorted definition, is the 65,537th visit.
+    body.push_str("c = [\"10.9.9.9\"]\n");
+    assert_eq!(
+        compiled_egress(&body),
+        Err(EgressSetError::ExpansionWorkLimit)
+    );
+    assert_eq!(
+        compiled_egress(&body).unwrap_err().to_string(),
+        "egress_sets: expansion work exceeds limit of 65536 allowance visits"
+    );
+}
+
+/// A22(ii): a child's closure is charged per allowance, so the budget can be
+/// straddled by one entry of ten.
+#[test]
+fn egress_set_expansion_work_child_straddles_the_budget() {
+    // One charge per candidate allowance: 256 for `a`, 253 children folding all
+    // 256 of `a`'s, 492 for `c`, and `z` folding `w`'s ten — exactly 65,536.
+    let mut body = format!("a = [{}]\n", literals(256));
+    for i in 0..253 {
+        body.push_str(&format!("b{i:03} = [\"set:a\"]\n"));
+    }
+    body.push_str(&format!("c = [{}]\n", literals(492)));
+    body.push_str(&format!("w = [{}]\n", literals(10)));
+    body.push_str("z = [\"set:w\"]\n");
+
+    let sets = egress_sets(&body);
+    assert_eq!(sets.work(), 65_536);
+    assert_eq!(rendered_egress(&sets, "z").len(), 10);
+
+    // One more literal in the child exhausts the budget on the parent's fold.
+    let over = body.replace(
+        &format!("w = [{}]", literals(10)),
+        &format!("w = [{}]", literals(11)),
+    );
+    assert_eq!(
+        compiled_egress(&over),
+        Err(EgressSetError::ExpansionWorkLimit)
+    );
+}
+
+/// A24: repeats and empty fan-out are free.
+#[test]
+fn repeated_references_are_free_and_empty_fanout_costs_nothing() {
+    let mut body = String::new();
+    for i in 0..1_000 {
+        body.push_str(&format!("e{i:03} = []\n"));
+    }
+    let children: Vec<String> = (0..1_000).map(|i| format!("\"set:e{i:03}\"")).collect();
+    body.push_str(&format!("w = [{}, \"set:e000\"]\n", children.join(", ")));
+    body.push_str("r = [\"10.0.0.1\"]\n");
+    body.push_str("q = [\"set:r\", \"set:r\", \"set:r\"]\n");
+    let sets = egress_sets(&body);
+    // r 1 + q 1; the thousand empty children and every repeat cost nothing.
+    assert_eq!(sets.work(), 2);
+    assert_eq!(rendered_egress(&sets, "q"), ["10.0.0.1/32"]);
+    assert_eq!(rendered_egress(&sets, "w"), Vec::<String>::new());
+}
+
+/// A25(i): the issue's example, with its exact closures and its exact cost.
+#[test]
+fn issue_example_closures() {
+    let sets = egress_sets(
+        "agents = [\"set:codex\", \"set:claude\", \"set:corp\"]\n\
+         codex = [\"tcp://api.openai.com:443\"]\n\
+         claude = [\"tcp://api.anthropic.com:443\"]\n\
+         corp = [\"git.corp.example\", \"tcp://registry.corp.example:8443\", \"10.0.0.5\"]",
+    );
+    assert_eq!(
+        rendered_egress(&sets, "corp"),
+        [
+            "git.corp.example",
+            "tcp://registry.corp.example:8443",
+            "10.0.0.5/32"
+        ]
+    );
+    assert_eq!(
+        rendered_egress(&sets, "agents"),
+        [
+            "tcp://api.openai.com:443",
+            "tcp://api.anthropic.com:443",
+            "git.corp.example",
+            "tcp://registry.corp.example:8443",
+            "10.0.0.5/32"
+        ]
+    );
+    // Three `set:` references plus five literals; each reference is one visit and
+    // each child's own literals are folded into the parent's closure.
+    assert_eq!(sets.work(), 10);
+}
+
+/// A25(ii): dedup is by canonical allowance value, not by entry text, and the
+/// first occurrence keeps its position.
+#[test]
+fn canonical_dedup_across_sources_keeps_first_seen_order() {
+    let sets = egress_sets(
+        "m = [\"API.example.com.\", \"api.example.com\", \"10.0.0.5\", \"10.0.0.5/32\", \
+         \"tcp://api.example.com:443\", \"tcp://api.example.com:443\", \"set:n\"]\n\
+         n = [\"tcp://api.example.com:443\", \"10.0.0.5/32\", \"b.example\"]",
+    );
+    assert_eq!(
+        rendered_egress(&sets, "n"),
+        ["tcp://api.example.com:443", "10.0.0.5/32", "b.example"]
+    );
+    assert_eq!(
+        rendered_egress(&sets, "m"),
+        [
+            "api.example.com",
+            "10.0.0.5/32",
+            "tcp://api.example.com:443",
+            "b.example"
+        ]
+    );
+    // m's 5 literal entries + 3 from n, and the `set:n` reference itself, whose
+    // own 3 literals are folded again into m.
+    assert_eq!(sets.work(), 12);
+
+    // The canonical value carries the transport and the port: the same endpoint
+    // under `tcp://` and `udp://` is two allowances, and two ports of one
+    // transport and endpoint are two more.
+    let sets = egress_sets(
+        "p = [\"tcp://10.0.0.5:443\", \"udp://10.0.0.5:443\", \
+         \"tcp://api.example.com:8443\", \"tcp://api.example.com:9443\", \
+         \"udp://10.0.0.5:443\"]",
+    );
+    assert_eq!(
+        rendered_egress(&sets, "p"),
+        [
+            "tcp://[10.0.0.5/32]:443",
+            "udp://[10.0.0.5/32]:443",
+            "tcp://api.example.com:8443",
+            "tcp://api.example.com:9443"
+        ]
+    );
+    assert_eq!(sets.work(), 5);
+}
+
+/// A26(b), restated for #735: a `set:` reference is bound during *parse*, so an
+/// unknown set anywhere in the file is reported before any closure is folded —
+/// the budget is the only compile-stage error left, and it is reported for the
+/// first definition that exceeds it.
+#[test]
+fn parse_errors_precede_the_budget_and_the_budget_is_first_exceeded_first() {
+    let mut exhausting = format!("a = [{}]\n", literals(256));
+    for i in 0..255 {
+        exhausting.push_str(&format!("b{i:03} = [\"set:a\"]\n"));
+    }
+    exhausting.push_str("c = [\"10.9.9.9\"]\n");
+
+    let first = format!("0bad = [\"set:nope\"]\n{exhausting}");
+    let error = compiled_egress(&first).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "egress_sets[0][0]: no file this project reads declares an egress set of that name"
+    );
+
+    // `zbad` sorts last, but parse binds every reference before compile folds any
+    // closure, so the unknown set still wins over the exhaustion `exhausting`
+    // alone produces.
+    let last = format!("{exhausting}zbad = [\"set:nope\"]\n");
+    assert_eq!(
+        compiled_egress(&last),
+        Err(EgressSetError::Entry {
+            definition: 257,
+            index: 0,
+            error: EntryError::Scope(Box::new(
+                crate::config_sets::scope::SetScopeError::Unknown {
+                    key: crate::config_sets::scope::SetKey::Egress,
+                    reference: crate::config_sets::reference::SetReference::parse_body("nope")
+                        .expect("a bare name"),
+                }
+            )),
+        })
+    );
+    assert_eq!(
+        compiled_egress(&exhausting),
+        Err(EgressSetError::ExpansionWorkLimit)
+    );
+}
+
+/// A36's unit half: no load diagnostic echoes a key, a set name or an entry.
+#[test]
+fn set_errors_never_echo_keys_or_entries() {
+    const SENTINEL: &str = "SENTINEL7";
+    let echo = |label: &str, text: &str| {
+        assert!(
+            !text.contains(SENTINEL),
+            "{label} echoed the sentinel: {text}"
+        );
+    };
+
+    // Parse phase: schema, name, entry syntax, unknown set, and a cycle whose own
+    // definition name carries the sentinel.
+    for (body, expected) in [
+        (
+            format!("\"{SENTINEL}\" = 7"),
+            EgressSetError::NotArray { definition: 0 },
+        ),
+        (
+            format!("\"\\u001b{SENTINEL}\" = []"),
+            EgressSetError::Name { definition: 0 },
+        ),
+        (
+            format!("a = [{{\"s\" = \"{SENTINEL}\"}}]"),
+            EgressSetError::NotString {
+                definition: 0,
+                index: 0,
+            },
+        ),
+        (
+            format!("a = [\"\\u001b{SENTINEL}\"]"),
+            EgressSetError::Entry {
+                definition: 0,
+                index: 0,
+                error: EntryError::Allowance(
+                    crate::egress_grammar::AllowanceError::MalformedAddress,
+                ),
+            },
+        ),
+        (
+            format!("a = [\"set:{SENTINEL}\"]"),
+            EgressSetError::Entry {
+                definition: 0,
+                index: 0,
+                error: EntryError::Scope(Box::new(
+                    crate::config_sets::scope::SetScopeError::Unknown {
+                        key: crate::config_sets::scope::SetKey::Egress,
+                        reference: crate::config_sets::reference::SetReference::parse_body(
+                            SENTINEL,
+                        )
+                        .expect("a bare name"),
+                    },
+                )),
+            },
+        ),
+        (
+            format!("{SENTINEL} = [\"10.0.0.1\", \"set:{SENTINEL}\"]"),
+            EgressSetError::Cycle {
+                definition: 0,
+                index: 1,
+            },
+        ),
+    ] {
+        let error = parsed_egress(&body).unwrap_err();
+        assert_eq!(error, expected, "{body:?}");
+        echo(&body, &error.to_string());
+    }
+
+    // Compile phase, which is where a name could leak: the grammar refuses the
+    // text before any name is looked up, and the sentence is fixed.
+    let body = format!("a = [\"tool:{SENTINEL}\"]");
+    let error = compiled_egress(&body).unwrap_err();
+    assert_eq!(
+        error,
+        EgressSetError::Entry {
+            definition: 0,
+            index: 0,
+            error: EntryError::Allowance(crate::egress_grammar::AllowanceError::MalformedPort),
+        }
+    );
+    echo(&body, &error.to_string());
+}
+
+/// The precedence split the two namespaces must keep (#882, spec 8): egress asks
+/// qualification *before* the name, so `set:home:-x` in a sourced file is the
+/// qualification refusal while the malformed name is what the project policy
+/// reports. `set://x` stays a scheme error in either policy.
+#[test]
+fn qualification_precedes_name_validation_in_a_sourced_file() {
+    use crate::config_sets::reference::ReferencePolicy;
+    assert_eq!(
+        AllowanceEntry::parse_in_file("set:home:-x", ReferencePolicy::SameFile),
+        Err(EntryError::QualifiedInSourcedFile)
+    );
+    assert_eq!(
+        AllowanceEntry::parse_in_file("set:home:-x", ReferencePolicy::Project),
+        Err(EntryError::MalformedSetReference)
+    );
+    assert_eq!(
+        AllowanceEntry::parse_in_file("set://x", ReferencePolicy::SameFile)
+            .unwrap_err()
+            .to_string(),
+        Allowance::parse("set://x").unwrap_err().to_string()
+    );
 }

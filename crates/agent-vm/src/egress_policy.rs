@@ -447,7 +447,7 @@ impl EgressAuthority {
     pub(crate) fn resolve(
         cli: CliEgress<'_>,
         user: Option<UserEgress<'_>>,
-        set_scope: Option<&crate::set_scope::LaunchScope<EgressNamespace>>,
+        set_scope: Option<&crate::config_sets::scope::LaunchScope<EgressNamespace>>,
         tool: Option<AuthorizedToolEgress<'_>>,
     ) -> anyhow::Result<Self> {
         let internet = resolve_grant(
@@ -2297,7 +2297,7 @@ mod tests {
         EgressAuthority::resolve(
             cli,
             Some(user.egress()),
-            Some(&crate::set_scope::LaunchScope::single_holder(
+            Some(&crate::config_sets::scope::LaunchScope::single_holder(
                 crate::config_sources::SourceAlias::home(),
                 std::path::Path::new(REFERENCE_USER_FILE),
                 sets.clone(),
@@ -2315,7 +2315,7 @@ mod tests {
                 ..empty_cli()
             },
             None,
-            Some(&crate::set_scope::LaunchScope::single_holder(
+            Some(&crate::config_sets::scope::LaunchScope::single_holder(
                 crate::config_sources::SourceAlias::home(),
                 std::path::Path::new(REFERENCE_USER_FILE),
                 sets.clone(),
@@ -2739,7 +2739,7 @@ mod tests {
                 ..empty_cli()
             },
             None,
-            Some(&crate::set_scope::LaunchScope::single_holder(
+            Some(&crate::config_sets::scope::LaunchScope::single_holder(
                 crate::config_sources::SourceAlias::home(),
                 std::path::Path::new(REFERENCE_USER_FILE),
                 sets.clone(),

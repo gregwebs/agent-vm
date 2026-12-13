@@ -18,10 +18,9 @@
 //! [LeafPolicy] is the whole per-domain surface. The engine owns sorted name
 //! validation, local/foreign classification, the walk, binding, child identity,
 //! charging and compilation; a policy owns entry grammar, leaf construction, its
-//! typed errors, the fold and the closure representation. The seam is provisional
-//! by design: #882 replaces the two domain graphs with adapters and chooses the
-//! consumer representation, so this module type-checks test adapters rather than
-//! production wrappers.
+//! typed errors, the fold and the closure representation. `config_mounts`'s
+//! `MountPolicy` and `egress_reference`'s `EgressPolicy` are the two production
+//! adapters (#882), and this module's tests use their own two test-only ones.
 //!
 //! Nothing here reads a file, the environment, a catalog or an approval, and no
 //! type here can grant authority: a closure is a value the caller folds.
@@ -160,6 +159,7 @@ struct SetId(usize);
 ///
 /// `Foreign` is a leaf already compiled elsewhere: it is *not* an edge, so a cycle
 /// can neither leave this file through it nor be closed by it.
+#[derive(Debug)]
 enum Entry<L, F> {
     Direct(L),
     Local(SetId),
@@ -167,6 +167,7 @@ enum Entry<L, F> {
 }
 
 /// A project entry whose lookup waits for the source reads.
+#[derive(Debug)]
 struct Pending(SetReference);
 
 /// A foreign set already resolved to its declaring file's compiled closure.
@@ -187,6 +188,23 @@ pub(crate) struct Parsed<P: LeafPolicy> {
     order: Vec<SetId>,
 }
 
+// Hand-written so a parse result can be compared and unwrapped in a test without
+// demanding `Clone`/`PartialEq` on a leaf (a mount leaf is an `Arc` whose payload
+// has no value equality, and the engine never asks a leaf to be either).
+impl<P: LeafPolicy> std::fmt::Debug for Parsed<P>
+where
+    P::Leaf: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Parsed")
+            .field("policy", &self.policy)
+            .field("index", &self.index)
+            .field("definitions", &self.definitions)
+            .field("order", &self.order)
+            .finish()
+    }
+}
+
 /// Every declared set's compiled closure.
 ///
 /// `closures` is in sorted id order, not DFS order, so a lookup is the index and
@@ -196,6 +214,62 @@ pub(crate) struct Parsed<P: LeafPolicy> {
 pub(crate) struct Compiled<C> {
     index: BTreeMap<Arc<str>, SetId>,
     closures: Vec<C>,
+}
+
+/// A set's position in a [`Compiled`] table, as `id` returned it.
+///
+/// Opaque so no caller can mint one from an arbitrary number and index with it;
+/// the only number it exposes is [`CompiledId::index`], whose documented use is an
+/// offset into an array this table itself sized through [`Compiled::count`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CompiledId(usize);
+
+impl<C: Clone> Compiled<C> {
+    /// A table that declares nothing: what a file with no set table answers.
+    ///
+    /// Its lookups fail closed like any other table's, so a consumer needs no
+    /// separate "there was no table" branch beyond constructing this one.
+    pub(crate) fn empty() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            closures: Vec::new(),
+        }
+    }
+
+    /// The position `name` was declared at; `None` when this table does not
+    /// declare it. The accessor a consumer uses instead of keeping its own name
+    /// index: ids mean the same thing to every reader of one table.
+    pub(crate) fn id(&self, name: &str) -> Option<CompiledId> {
+        self.index.get(name).map(|set| CompiledId(set.0))
+    }
+
+    /// The closure at a position [`Compiled::id`] returned, or `None` for an id
+    /// this table did not mint. Checked, never indexing: a consumer that stores an
+    /// id across a table's lifetime can fail closed rather than panic in a loader.
+    pub(crate) fn at(&self, id: CompiledId) -> Option<&C> {
+        self.closures.get(id.0)
+    }
+
+    /// How many sets this table declares: the size a consumer's per-list `seen`
+    /// array needs when it tracks children by [`CompiledId::index`].
+    pub(crate) fn count(&self) -> usize {
+        self.closures.len()
+    }
+}
+
+impl CompiledId {
+    /// This id as an offset into an array sized by [`Compiled::count`] of the same
+    /// table. Never an index into anything else, and never a lookup: reading a
+    /// closure from the table itself is [`Compiled::at`].
+    ///
+    /// Both production consumers key their per-list deduplication on
+    /// `HashSet<CompiledId>`, so no caller needs the offset today; it is kept as
+    /// the one documented way to size a `count()`-sized array, and scoped here so
+    /// an unused accessor does not justify a crate-wide allowance.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
 }
 
 impl<C: Clone> SetTable for Compiled<C> {
@@ -209,10 +283,7 @@ impl<C: Clone> SetTable for Compiled<C> {
         // A checked lookup, not indexing: the index and the closure vector are built
         // together, so an out-of-range id would be a defect here. Answering "does not
         // declare it" keeps that defect a refusal rather than a panic in a loader.
-        self.index
-            .get(name)
-            .and_then(|set| self.closures.get(set.0))
-            .cloned()
+        self.id(name).and_then(|id| self.at(id)).cloned()
     }
 }
 
@@ -223,6 +294,7 @@ impl<C: Clone> SetTable for Compiled<C> {
 /// project sets and catalog folds to one counter; egress starts fresh per file).
 /// The type parameter keeps a mount counter out of an egress compile, and the
 /// proved predicate below is the same one each domain's own counter applies.
+#[derive(Debug)]
 pub(crate) struct ExpansionWork<P: LeafPolicy> {
     used: usize,
     policy: PhantomData<fn() -> P>,

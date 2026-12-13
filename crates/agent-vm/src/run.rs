@@ -876,7 +876,7 @@ pub(crate) async fn launch(
     plan: crate::boot_plan::BootPlan,
     user_network: Option<&crate::user_network::UserNetwork>,
     user_mounts: Option<&crate::config_mounts::UserMounts>,
-    set_scopes: &crate::set_scope::SetScopes,
+    set_scopes: &crate::config_sets::scope::SetScopes,
     credential_preflight: CredentialPreflight,
     resources: crate::resources::ResourceCeiling,
     trusted_sources: Vec<PathBuf>,
