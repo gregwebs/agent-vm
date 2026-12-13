@@ -130,8 +130,9 @@ use crate::boot_image::ImageRef;
 use crate::config_authority::{DirFacts, authority_dir_refusal, raw_mode_u32};
 use crate::config_pins::ProjectRevision;
 use crate::config_pins::store::{
-    CommitBatch, CommitOutcome, CommitSeams, NoSeams, ObservedStore, PinStore,
-    Problem as PinProblem, WriteError as PinWriteError,
+    CommitBatch, CommitOutcome, CommitSeams, Damage, LeftoverSweep, NoSeams, ObservedStore,
+    PinMark, PinObservation, PinRemove, PinStart, PinStore, Problem as PinProblem, SweepPass,
+    WriteError as PinWriteError,
 };
 use crate::host_paths::{
     FileIdentity, FinalComponent, FlockWait, HostFileFacts, OpenNoFollowOutcome, OpenedDirFacts,
@@ -171,6 +172,16 @@ pub(crate) struct ProjectConfigStore {
     /// The 64-hex store directory name, taken from the same capture that produced
     /// the path rather than parsed back out of it.
     project_id: OsString,
+}
+
+/// The two steps a removal runs under `config.lock` around the unlink (ADR-0078 D7).
+/// Private: `remove_config_and_pins` implements it for the pin store, and this module's
+/// tests implement it to stage interleavings.
+trait UnlinkSteps {
+    /// Under `config.lock`, before `config.toml` is unlinked.
+    fn before_unlink(&mut self, held: &ConfigLockHeld) -> Result<()>;
+    /// Under the same lock, after the unlink.
+    fn after_unlink(&mut self, held: &ConfigLockHeld) -> Result<()>;
 }
 
 impl ProjectConfigStore {
@@ -299,33 +310,11 @@ impl ProjectConfigStore {
         })
     }
 
-    /// Remove `config.toml` when it is still the file `snapshot` measured.
-    ///
-    /// `before_unlink` runs under `config.lock`, **before** the unlink, and it is
-    /// where `config rm` writes the pin store's removal marker: the announcement
-    /// precedes the destruction, so a crash between them leaves approvals that are
-    /// already unreadable rather than approvals that outlive their config (ADR-0078
-    /// decision 7, #739 C1). `after_unlink` runs under the same lock, after the
-    /// unlink, and finishes what the marker announced. Neither may be skipped: a
-    /// peer cannot publish a replacement config and approve it between the unlink
-    /// and the pin reset, so `rm` can never erase approvals for a config it did not
-    /// remove. An absent store is [`ConfigRemove::Absent`] and nothing is created;
-    /// an absent file is nothing to remove, so neither callback runs.
-    pub(crate) fn remove(
-        &self,
-        snapshot: &ConfigSnapshotRaw,
-        before_unlink: impl FnOnce() -> Result<()>,
-        after_unlink: impl FnOnce() -> Result<()>,
-    ) -> Result<ConfigRemove> {
-        self.remove_with(snapshot, &Seams::default(), before_unlink, after_unlink)
-    }
-
     fn remove_with(
         &self,
         snapshot: &ConfigSnapshotRaw,
         seams: &Seams<'_>,
-        before_unlink: impl FnOnce() -> Result<()>,
-        after_unlink: impl FnOnce() -> Result<()>,
+        pin_steps: &mut dyn UnlinkSteps,
     ) -> Result<ConfigRemove> {
         let config = self.config_path();
         let euid = current_euid();
@@ -393,6 +382,10 @@ impl ProjectConfigStore {
         if verify_anchored(&walk, &steps, &locked, euid).is_err() {
             return Ok(ConfigRemove::Refused(ConfigConflict::Displaced));
         }
+        let held = ConfigLockHeld {
+            lock,
+            store_dir_id: store.identity(),
+        };
         if let Some(checkpoint) = seams.after_lock_before_read {
             checkpoint();
         }
@@ -409,7 +402,7 @@ impl ProjectConfigStore {
         if !final_name_matches_raw(parent, store, &live, config)? {
             return Ok(ConfigRemove::Refused(ConfigConflict::Stale));
         }
-        before_unlink()?;
+        pin_steps.before_unlink(&held)?;
         rustix::fs::unlinkat(&store.fd, OsStr::new(CONFIG_FILE), AtFlags::empty()).map_err(
             |error| {
                 anyhow!(
@@ -421,7 +414,7 @@ impl ProjectConfigStore {
         crate::config_gate::checkpoint(crate::config_gate::Stage::ConfigUnlinked)?;
         // Still under `config.lock` on purpose: the pin reset is one protocol with
         // this unlink, so no replacement config can be published in between.
-        after_unlink()?;
+        pin_steps.after_unlink(&held)?;
         Ok(ConfigRemove::Removed)
     }
 
@@ -1036,7 +1029,7 @@ pub(crate) struct ConfigSnapshotRaw {
 
 /// What a removal did to `config.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ConfigRemove {
+enum ConfigRemove {
     /// The file was unlinked.
     Removed,
     /// There was no file to remove; nothing was created.
@@ -1201,6 +1194,11 @@ pub(crate) struct ConfigLockHeld {
 }
 
 impl ConfigLockHeld {
+    /// Whether this lock was taken in the store directory `store_dir_id` names.
+    pub(crate) fn binds(&self, store_dir_id: FileIdentity) -> bool {
+        self.store_dir_id == store_dir_id
+    }
+
     /// The held `config.lock` is still the live name in `dir`, which must be the directory
     /// it was taken in (HEAD `verify_config_lock_anchored`).
     pub(crate) fn verify_anchored(
@@ -1280,6 +1278,309 @@ impl ProjectConfigStore {
             None => ReviewAuthority::NoProjectConfig(NoProjectConfigReview { _private: () }),
         };
         pins.update_reviewed(observed, batch, authority, now_ms, seams)
+    }
+}
+
+/// The pin store's removal state, read before anything changes.
+enum Observation {
+    /// Healthy: the marker this removal writes must still describe it.
+    Fresh(crate::config_pins::store::ObservedStore),
+    /// A previous `config rm` staged its marker and did not finish.
+    Pending,
+    /// Only the pinned bytes are damaged: mark and repair without a generation
+    /// fence, because no commit can land across them.
+    Fenceless,
+}
+
+fn observe_pins(pins: &PinStore, config_path: &std::path::Path) -> Result<Observation> {
+    match pins.observe() {
+        Ok(observed) => Ok(Observation::Fresh(observed)),
+        Err(PinProblem::Damaged(Damage::InterruptedRotation)) => Ok(Observation::Pending),
+        Err(PinProblem::Damaged(_)) => Ok(Observation::Fenceless),
+        // An untrusted, newer, unreadable or unsettled store is not this removal's
+        // to delete bytes in, and nothing was removed yet.
+        Err(problem) => Err(anyhow::anyhow!(
+            "config: {}: {}; nothing was removed",
+            crate::one_line::quoted_path(config_path),
+            problem.line()
+        )),
+    }
+}
+
+fn observation_of(observation: &Observation) -> PinObservation<'_> {
+    match observation {
+        Observation::Fresh(observed) => PinObservation::Observed(observed),
+        Observation::Pending | Observation::Fenceless => PinObservation::Fenceless,
+    }
+}
+
+enum PinOutcome {
+    Done(PinReset),
+    Failed {
+        dir: PathBuf,
+        failure: PinCleanupFailure,
+    },
+}
+
+/// Why a removal could not finish the pin store after `config.toml` was unlinked.
+///
+/// Typed, so this module reports *which* failure happened and the renderer
+/// ([`crate::config_cmd`]'s `rm`) owns the sentence a user reads — where HEAD
+/// assembled it.
+#[derive(Debug)]
+pub(crate) enum PinCleanupFailure {
+    /// The store directory was gone: there was nothing left to finish.
+    StoreGone,
+    /// Finishing the removal failed with the pin store's own error.
+    Failed(PinWriteError),
+}
+
+fn finish_pins(pins: &PinStore, held: &ConfigLockHeld, mark: &PinMark) -> PinOutcome {
+    let dir = pins.store_dir().to_path_buf();
+    match pins.finish_removal(held, mark) {
+        Ok(PinRemove::Removed {
+            had_manifest,
+            // Reported by the interrupted-removal renderer, which reads
+            // `PinRemove` itself.
+            deleted_manifest: _,
+            swept,
+            warnings,
+            finalized,
+        }) => PinOutcome::Done(PinReset {
+            had_manifest,
+            swept,
+            warnings,
+            dir,
+            staged: mark.staged,
+            finalized,
+        }),
+        Ok(PinRemove::Absent) => PinOutcome::Failed {
+            dir,
+            failure: PinCleanupFailure::StoreGone,
+        },
+        // Every failure that reaches here is one that stopped the removal before
+        // its revocation: a seam failure at the cleanup stage, which runs after
+        // it, is a warning beside a completed removal instead (#789 F5).
+        Err(error) => PinOutcome::Failed {
+            dir,
+            failure: PinCleanupFailure::Failed(error),
+        },
+    }
+}
+
+/// What a removal did to the pin store after the config was unlinked.
+#[derive(Debug)]
+pub(crate) struct PinReset {
+    pub(crate) had_manifest: bool,
+    pub(crate) swept: SweepPass,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) dir: PathBuf,
+    /// Whether this invocation wrote the marker (`false`: it adopted one a crashed
+    /// `config rm` left).
+    pub(crate) staged: bool,
+    /// Whether this invocation established a finalized header.
+    pub(crate) finalized: bool,
+}
+
+/// The whole `config rm` protocol's result (§1.8.2). Nothing here was printed.
+#[derive(Debug)]
+pub(crate) enum ConfigAndPinsRemoval {
+    /// `config.toml` was unlinked and the pin store finished its removal.
+    Removed(PinReset),
+    /// `config.toml` was unlinked; finishing the pin removal failed or its store was gone.
+    RemovedWithPinCleanupWarning {
+        dir: PathBuf,
+        failure: PinCleanupFailure,
+    },
+    /// `config.toml` was unlinked and no pin outcome was recorded (unreachable by HEAD's
+    /// protocol; kept so the report stays HEAD's).
+    RemovedPinStoreNotReset,
+    /// The marker could not be staged; nothing was unlinked.
+    NotStaged { error: PinWriteError },
+    /// The marker was written (the `marked` test gate failed after it); nothing was unlinked.
+    StagedButNotUnlinked { error: PinWriteError },
+    /// The snapshot no longer describes the live store.
+    Refused(ConfigConflict),
+    /// No config; a live marker from an interrupted removal was finished (or failed).
+    InterruptedRemoval {
+        dir: PathBuf,
+        outcome: std::result::Result<PinRemove, PinWriteError>,
+    },
+    /// No config and no marker: one bounded leftover sweep
+    /// ([`PinStore::sweep_leftovers`]), rendered by `config rm`.
+    Absent {
+        dir: PathBuf,
+        leftovers: std::result::Result<LeftoverSweep, PinWriteError>,
+    },
+}
+
+/// `rm`'s two pin steps, with the state they record instead of `RefCell`s.
+struct PinRemovalSteps<'a, F: FnOnce()> {
+    pins: &'a PinStore,
+    observation: &'a Observation,
+    config_path: &'a Path,
+    /// A test's intervention between the two steps: the config is unlinked and
+    /// the pin reset has not run. Production passes a no-op, so the steps are the
+    /// same ones with or without it.
+    before_finish: Option<F>,
+    mark: Option<PinMark>,
+    staging: Option<(bool, PinWriteError)>,
+    finished: Option<PinOutcome>,
+}
+
+impl<F: FnOnce()> UnlinkSteps for PinRemovalSteps<'_, F> {
+    fn before_unlink(&mut self, held: &ConfigLockHeld) -> Result<()> {
+        match self
+            .pins
+            .mark_removal(held, observation_of(self.observation))
+        {
+            // `config.lock` is held in an existing store, yet the pin walk found none:
+            // the store at the path is not the locked one (OPEN-8 (b)). Nothing is
+            // marked, so nothing may be unlinked.
+            Ok(PinStart::NoStore) => {
+                self.staging = Some((false, PinWriteError::Displaced));
+                Err(anyhow!("the source pin removal was not staged"))
+            }
+            Ok(PinStart::Marked(mark)) => {
+                self.mark = Some(mark);
+                Ok(())
+            }
+            Err(error) => {
+                // A seam that failed at the `marked` checkpoint failed *after* writing the
+                // marker (HEAD rm.rs:77-91); every other failure unlinked nothing.
+                let written = matches!(
+                    &error,
+                    PinWriteError::TestGate {
+                        stage: "marked",
+                        ..
+                    }
+                );
+                self.staging = Some((written, error));
+                Err(anyhow!("the source pin removal was not staged"))
+            }
+        }
+    }
+
+    fn after_unlink(&mut self, held: &ConfigLockHeld) -> Result<()> {
+        let Some(staged) = self.mark else {
+            anyhow::bail!(
+                "config: {}: the config was removed but the source pin store was not staged for removal",
+                quoted_path(self.config_path)
+            );
+        };
+        if let Some(before_finish) = self.before_finish.take() {
+            before_finish();
+        }
+        self.finished = Some(finish_pins(self.pins, held, &staged));
+        Ok(())
+    }
+}
+
+impl ProjectConfigStore {
+    /// Remove `config.toml` and this project's source approvals as one protocol
+    /// (ADR-0078 D7, §1.8.2): observe the pin store; compare-and-unlink under
+    /// `config.lock` with the marker staged before and the pin removal finished after; or,
+    /// with no config, finish an interrupted removal or sweep leftovers under `pins.lock`
+    /// only. Prints nothing; holds no lock when it returns.
+    pub(crate) fn remove_config_and_pins(
+        &self,
+        snapshot: &ConfigSnapshotRaw,
+    ) -> Result<ConfigAndPinsRemoval> {
+        self.remove_config_and_pins_with(snapshot, || {}, || {})
+    }
+
+    /// [`Self::remove_config_and_pins`] with a seam between the two pin steps, for
+    /// a test that must make the finish step fail after `config.toml` is gone —
+    /// the half OPEN-8 (b) can only refuse after the unlink.
+    #[cfg(test)]
+    pub(crate) fn remove_config_and_pins_swapping_store(
+        &self,
+        snapshot: &ConfigSnapshotRaw,
+        before_finish: impl FnOnce(),
+    ) -> Result<ConfigAndPinsRemoval> {
+        self.remove_config_and_pins_with(snapshot, || {}, before_finish)
+    }
+
+    /// [`Self::remove_config_and_pins`] with one seam after the pin store was observed
+    /// and before `config.lock` is taken, so a test can change the store between the
+    /// observation and the marker (production passes a no-op; one protocol).
+    fn remove_config_and_pins_with(
+        &self,
+        snapshot: &ConfigSnapshotRaw,
+        after_observe: impl FnOnce(),
+        before_finish: impl FnOnce(),
+    ) -> Result<ConfigAndPinsRemoval> {
+        let pins = PinStore::new(self.route.clone());
+        let observation = observe_pins(&pins, self.config_path())?;
+        after_observe();
+        let mut pin_steps = PinRemovalSteps {
+            pins: &pins,
+            observation: &observation,
+            config_path: self.config_path(),
+            before_finish: Some(before_finish),
+            mark: None,
+            staging: None,
+            finished: None,
+        };
+        let outcome = match self.remove_with(snapshot, &Seams::default(), &mut pin_steps) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return match pin_steps.staging.take() {
+                    Some((true, error)) => Ok(ConfigAndPinsRemoval::StagedButNotUnlinked { error }),
+                    Some((false, error)) => Ok(ConfigAndPinsRemoval::NotStaged { error }),
+                    None => Err(error),
+                };
+            }
+        };
+        let dir = pins.store_dir().to_path_buf();
+        match outcome {
+            ConfigRemove::Absent => {
+                // No config to unlink. If a marker is live the previous `rm` died between
+                // its state changes, and this invocation is that removal's retry.
+                if let Observation::Pending = observation {
+                    return Ok(ConfigAndPinsRemoval::InterruptedRemoval {
+                        dir,
+                        outcome: pins.complete_interrupted_removal(),
+                    });
+                }
+                // Otherwise a removal whose sweep did not finish may have left bytes with
+                // no marker to resume them (#789 F3).
+                Ok(ConfigAndPinsRemoval::Absent {
+                    dir,
+                    leftovers: pins.sweep_leftovers(),
+                })
+            }
+            ConfigRemove::Refused(conflict) => Ok(ConfigAndPinsRemoval::Refused(conflict)),
+            ConfigRemove::Removed => Ok(match pin_steps.finished {
+                Some(PinOutcome::Done(reset)) => ConfigAndPinsRemoval::Removed(reset),
+                Some(PinOutcome::Failed { dir, failure }) => {
+                    ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure }
+                }
+                None => ConfigAndPinsRemoval::RemovedPinStoreNotReset,
+            }),
+        }
+    }
+
+    /// Take this store's `config.lock` for a pin-store unit test that drives
+    /// `mark_removal`/`finish_removal` directly. The store directory must exist.
+    #[cfg(test)]
+    pub(crate) fn hold_config_lock_for_tests(&self) -> ConfigLockHeld {
+        let walk = self
+            .walk(WalkMode::Open, DIR_MODE, &Seams::default())
+            .expect("the store route");
+        let store = walk.store().expect("the store directory exists");
+        let lock = self
+            .open_lock(store, true)
+            .expect("config.lock opens")
+            .expect("config.lock exists");
+        assert!(matches!(
+            flock_exclusive_within(&lock.file, LOCK_WAIT, |_| {}).expect("flock"),
+            FlockWait::Acquired
+        ));
+        ConfigLockHeld {
+            lock,
+            store_dir_id: store.identity(),
+        }
     }
 }
 
@@ -2880,7 +3181,109 @@ fn direct_image_offset_inline(table: &toml_edit::InlineTable) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_pins::store::{
+        LeftoverSweep, LockHeader, PinObservation, PinRemove, WriteError as PinWriteError,
+    };
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// The removal steps of a test that is not about the pin store.
+    struct NoPinSteps;
+
+    impl UnlinkSteps for NoPinSteps {
+        fn before_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            Ok(())
+        }
+
+        fn after_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// HEAD's `after_unlink` closure of the lock-edge test, as `UnlinkSteps`.
+    struct PeerAfterUnlink {
+        peer: Option<ProjectConfigStore>,
+        started_tx: Option<std::sync::mpsc::Sender<()>>,
+        done_tx: Option<std::sync::mpsc::Sender<()>>,
+        started_rx: std::sync::mpsc::Receiver<()>,
+        done_rx: std::sync::mpsc::Receiver<()>,
+        thread: Option<std::thread::JoinHandle<Result<ConfigSave>>>,
+    }
+
+    impl UnlinkSteps for PeerAfterUnlink {
+        fn before_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            Ok(())
+        }
+
+        fn after_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            let peer = self.peer.take().expect("after_unlink runs once");
+            let started_tx = self.started_tx.take().expect("after_unlink runs once");
+            let done_tx = self.done_tx.take().expect("after_unlink runs once");
+            // Started after the unlink, so this observation sees an absent
+            // config — exactly a replacement writer's own snapshot.
+            self.thread = Some(std::thread::spawn(move || {
+                let replacement = peer.snapshot().unwrap();
+                started_tx.send(()).unwrap();
+                let result = peer.save(&replacement, b"image = \"example.com/peer:7\"\n");
+                let _ = done_tx.send(());
+                result
+            }));
+            self.started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the peer started");
+            assert!(
+                self.done_rx
+                    .recv_timeout(Duration::from_millis(300))
+                    .is_err(),
+                "a replacement was published while the removal held config.lock"
+            );
+            Ok(())
+        }
+    }
+
+    /// The same edge one step earlier: the marker is staged under `config.lock`, so
+    /// a peer cannot publish between the staging and the unlink either. HEAD
+    /// observed only the unlink, so a flock taken after `before_unlink` passed every
+    /// assertion this test module had.
+    struct PeerBeforeUnlink {
+        peer: Option<ProjectConfigStore>,
+        started_tx: Option<std::sync::mpsc::Sender<()>>,
+        done_tx: Option<std::sync::mpsc::Sender<()>>,
+        started_rx: std::sync::mpsc::Receiver<()>,
+        done_rx: std::sync::mpsc::Receiver<()>,
+        thread: Option<std::thread::JoinHandle<Result<ConfigSave>>>,
+    }
+
+    impl UnlinkSteps for PeerBeforeUnlink {
+        fn before_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            let peer = self.peer.take().expect("before_unlink runs once");
+            let started_tx = self.started_tx.take().expect("before_unlink runs once");
+            let done_tx = self.done_tx.take().expect("before_unlink runs once");
+            // Started while the marker is being staged: this observation sees the
+            // config the removal is about to unlink, which is what a peer that
+            // means to replace it would publish over.
+            self.thread = Some(std::thread::spawn(move || {
+                let replacement = peer.snapshot().unwrap();
+                started_tx.send(()).unwrap();
+                let result = peer.save(&replacement, b"image = \"example.com/peer:7\"\n");
+                let _ = done_tx.send(());
+                result
+            }));
+            self.started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the peer started");
+            assert!(
+                self.done_rx
+                    .recv_timeout(Duration::from_millis(300))
+                    .is_err(),
+                "a replacement was published while the removal staged its marker under config.lock"
+            );
+            Ok(())
+        }
+
+        fn after_unlink(&mut self, _: &ConfigLockHeld) -> Result<()> {
+            Ok(())
+        }
+    }
 
     struct Fixture {
         _home: tempfile::TempDir,
@@ -2895,6 +3298,23 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let captured = ProjectDir::from_path_for_tests(project.path()).unwrap();
             let home_path = home.path().to_path_buf();
+            Self {
+                _home: home,
+                home: home_path,
+                _project: project,
+                project: captured,
+            }
+        }
+
+        /// A fixture whose `$HOME` is itself named `name`: an expectation that
+        /// spells the config path has to escape it the way the renderer does, which
+        /// a `$HOME` with no byte needing an escape cannot show.
+        fn in_home_named(name: &str) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let home_path = home.path().join(name);
+            std::fs::create_dir(&home_path).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let captured = ProjectDir::from_path_for_tests(project.path()).unwrap();
             Self {
                 _home: home,
                 home: home_path,
@@ -3106,7 +3526,9 @@ mod tests {
         let store = f.store();
         let snapshot = store.snapshot_raw().unwrap();
         assert!(matches!(
-            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            store
+                .remove_with(&snapshot, &Seams::default(), &mut NoPinSteps)
+                .unwrap(),
             ConfigRemove::Absent
         ));
         assert!(!f.store_dir().exists(), "rm created the project store");
@@ -3121,7 +3543,9 @@ mod tests {
         let snapshot = store.snapshot_raw().unwrap();
         std::fs::write(f.config(), NEW).unwrap();
         assert!(matches!(
-            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            store
+                .remove_with(&snapshot, &Seams::default(), &mut NoPinSteps)
+                .unwrap(),
             ConfigRemove::Refused(ConfigConflict::Stale)
         ));
         assert_eq!(std::fs::read_to_string(f.config()).unwrap(), NEW);
@@ -3140,7 +3564,9 @@ mod tests {
         let store = f.store();
         let snapshot = store.snapshot_raw().unwrap();
         assert!(matches!(
-            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            store
+                .remove_with(&snapshot, &Seams::default(), &mut NoPinSteps)
+                .unwrap(),
             ConfigRemove::Removed
         ));
         assert!(!f.config().exists());
@@ -3160,7 +3586,9 @@ mod tests {
         assert!(store.snapshot().is_err());
         let snapshot = store.snapshot_raw().unwrap();
         assert!(matches!(
-            store.remove(&snapshot, || Ok(()), || Ok(())).unwrap(),
+            store
+                .remove_with(&snapshot, &Seams::default(), &mut NoPinSteps)
+                .unwrap(),
             ConfigRemove::Removed
         ));
         assert!(!f.config().exists());
@@ -3187,37 +3615,23 @@ mod tests {
         f.with_config(OLD);
         let store = f.store();
         let snapshot = store.snapshot_raw().unwrap();
-        let peer = f.store();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let mut peer_thread = None;
+        let mut steps = PeerAfterUnlink {
+            peer: Some(f.store()),
+            started_tx: Some(started_tx),
+            done_tx: Some(done_tx),
+            started_rx,
+            done_rx,
+            thread: None,
+        };
         let outcome = store
-            .remove(
-                &snapshot,
-                || Ok(()),
-                || {
-                    // Started after the unlink, so this observation sees an absent
-                    // config — exactly a replacement writer's own snapshot.
-                    peer_thread = Some(std::thread::spawn(move || {
-                        let replacement = peer.snapshot().unwrap();
-                        started_tx.send(()).unwrap();
-                        let result = peer.save(&replacement, b"image = \"example.com/peer:7\"\n");
-                        let _ = done_tx.send(());
-                        result
-                    }));
-                    started_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("the peer started");
-                    assert!(
-                        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-                        "a replacement was published while the removal held config.lock"
-                    );
-                    Ok(())
-                },
-            )
+            .remove_with(&snapshot, &Seams::default(), &mut steps)
             .unwrap();
         assert!(matches!(outcome, ConfigRemove::Removed));
-        let save = peer_thread
+        let save = steps
+            .thread
+            .take()
             .expect("the callback spawned the peer")
             .join()
             .unwrap()
@@ -3229,6 +3643,48 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(f.config()).unwrap(),
             "image = \"example.com/peer:7\"\n"
+        );
+    }
+
+    /// The same edge one step earlier, where the marker is staged: the lock is taken
+    /// before `before_unlink`, so a peer publication driven from that instant cannot
+    /// land until the protocol releases `config.lock`. Moving the flock past
+    /// `before_unlink` leaves the after-unlink test passing and fails this one.
+    #[test]
+    fn a_replacement_cannot_publish_before_the_unlink_either() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut steps = PeerBeforeUnlink {
+            peer: Some(f.store()),
+            started_tx: Some(started_tx),
+            done_tx: Some(done_tx),
+            started_rx,
+            done_rx,
+            thread: None,
+        };
+        let outcome = store
+            .remove_with(&snapshot, &Seams::default(), &mut steps)
+            .unwrap();
+        assert!(matches!(outcome, ConfigRemove::Removed));
+        let save = steps
+            .thread
+            .take()
+            .expect("the callback spawned the peer")
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(save, ConfigSave::Refused(ConfigConflict::Stale)),
+            "the peer ran only after the removal released config.lock, and by then the \
+             config its snapshot described was gone: {save:?}"
+        );
+        assert!(
+            !f.config().exists(),
+            "the peer's save was refused, so the removal's unlink is the only write"
         );
     }
 
@@ -3275,6 +3731,427 @@ mod tests {
                 .reason()
                 .contains("deletes this project's config file"),
             "the refusal states what finishing the removal costs: the config it just refused"
+        );
+    }
+
+    // ---- #863 phase 6: the facade that runs `config rm`'s whole protocol ----
+
+    fn generation(hex: &str, reset_epoch: u64) -> crate::config_pins::LiveGeneration {
+        crate::config_pins::LiveGeneration {
+            store_id: crate::config_pins::StoreId::parse_hex(hex).unwrap(),
+            reset_epoch,
+        }
+    }
+
+    fn pins_path(f: &Fixture) -> PathBuf {
+        f.store_dir().join(crate::config_pins::PINS_FILE)
+    }
+
+    fn pins_lock_path(f: &Fixture) -> PathBuf {
+        f.store_dir().join(crate::config_pins::LOCK_FILE)
+    }
+
+    /// The store directory alone: `0700`, no config, no `config.lock`, no `pins.lock`.
+    fn seed_store_dir(f: &Fixture) {
+        std::fs::create_dir_all(f.store_dir()).unwrap();
+        std::fs::set_permissions(f.store_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn seed_pins_lock(f: &Fixture, header: &LockHeader) {
+        let path = pins_lock_path(f);
+        std::fs::write(&path, crate::config_pins::store::encode_lock_header(header)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn seed_manifest(f: &Fixture, generation: crate::config_pins::LiveGeneration) {
+        let path = pins_path(f);
+        let bytes = crate::config_pins::Current::empty(generation)
+            .encode()
+            .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn read_header(path: &Path) -> Option<LockHeader> {
+        crate::config_pins::store::parse_lock_header(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// One approval through the pin store's own commit, so the store holds a manifest.
+    fn commit_one(pins: &PinStore) -> crate::config_pins::LiveGeneration {
+        use crate::config_pins::store::ApprovalCandidate;
+        let key = || {
+            crate::config_pins::PinRecordKey::source(
+                crate::config_pins::PinKey::for_source(Path::new("/w/a.toml")).unwrap(),
+            )
+        };
+        let observed = pins.observe().unwrap();
+        let batch = CommitBatch {
+            approve: vec![ApprovalCandidate {
+                key: key(),
+                hash: crate::config_pins::ContentHash::of(b"foo\n"),
+                bytes: b"foo\n".to_vec(),
+                activate: true,
+            }],
+            activate: Vec::new(),
+            witness: Vec::new(),
+            retained_keys: vec![key()],
+        };
+        pins.update(&observed, &batch, 1000).unwrap();
+        match pins.observe().unwrap().state {
+            crate::config_pins::store::ObservedStoreState::Existing { generation, .. } => {
+                generation
+            }
+            state => panic!("a commit leaves an existing store: {state:?}"),
+        }
+    }
+
+    #[test]
+    fn a_config_with_an_untouched_pin_store_is_removed_and_the_pins_reset() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let pins = PinStore::at_for_tests(&f.home, &f.project);
+        let before = commit_one(&pins);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        let ConfigAndPinsRemoval::Removed(reset) = outcome else {
+            panic!("the removal completes: {outcome:?}");
+        };
+        assert!(reset.had_manifest);
+        assert!(reset.staged);
+        assert!(reset.finalized);
+        assert!(!f.config().exists());
+        assert!(!pins_path(&f).exists());
+        let Some(LockHeader::Live(next)) = read_header(&pins_lock_path(&f)) else {
+            panic!("the marker is finalized live");
+        };
+        assert_eq!(
+            next.reset_epoch,
+            before.reset_epoch + 1,
+            "the removal advances the generation it finalized over"
+        );
+        assert_ne!(next.store_id, before.store_id);
+    }
+
+    #[test]
+    fn a_seeded_marker_with_no_config_is_finished_as_an_interrupted_removal() {
+        let f = Fixture::new();
+        seed_store_dir(&f);
+        let g1 = generation("11111111111111111111111111111111", 2);
+        let g2 = generation("22222222222222222222222222222222", 3);
+        seed_pins_lock(
+            &f,
+            &LockHeader::Rotating {
+                prev: Some(g1),
+                next: g2,
+            },
+        );
+        seed_manifest(&f, g1);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        let ConfigAndPinsRemoval::InterruptedRemoval { dir, outcome } = outcome else {
+            panic!("the retry finishes the removal: {outcome:?}");
+        };
+        assert_eq!(dir, f.store_dir());
+        assert!(
+            matches!(
+                outcome,
+                Ok(PinRemove::Removed {
+                    had_manifest: true,
+                    deleted_manifest: true,
+                    finalized: true,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(read_header(&pins_lock_path(&f)), Some(LockHeader::Live(g2)));
+        assert!(
+            !f.lock().exists(),
+            "no config to unlink means config.lock is not created"
+        );
+    }
+
+    #[test]
+    fn a_seeded_marker_without_a_manifest_and_without_a_config_is_finished() {
+        let f = Fixture::new();
+        seed_store_dir(&f);
+        let g1 = generation("11111111111111111111111111111111", 2);
+        let g2 = generation("22222222222222222222222222222222", 3);
+        seed_pins_lock(
+            &f,
+            &LockHeader::Rotating {
+                prev: Some(g1),
+                next: g2,
+            },
+        );
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        let ConfigAndPinsRemoval::InterruptedRemoval { outcome, .. } = outcome else {
+            panic!("the retry finishes the removal: {outcome:?}");
+        };
+        assert!(
+            matches!(
+                outcome,
+                Ok(PinRemove::Removed {
+                    had_manifest: false,
+                    deleted_manifest: false,
+                    finalized: true,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(read_header(&pins_lock_path(&f)), Some(LockHeader::Live(g2)));
+    }
+
+    #[test]
+    fn a_config_over_a_seeded_marker_adopts_it_instead_of_staging_another() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let g1 = generation("11111111111111111111111111111111", 2);
+        let g2 = generation("22222222222222222222222222222222", 3);
+        seed_pins_lock(
+            &f,
+            &LockHeader::Rotating {
+                prev: Some(g1),
+                next: g2,
+            },
+        );
+        seed_manifest(&f, g1);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        let ConfigAndPinsRemoval::Removed(reset) = outcome else {
+            panic!("the removal completes: {outcome:?}");
+        };
+        assert!(!reset.staged, "the seeded marker is adopted, not re-staged");
+        assert!(reset.finalized);
+        assert!(!f.config().exists());
+        assert_eq!(
+            read_header(&pins_lock_path(&f)),
+            Some(LockHeader::Live(g2)),
+            "the seeded `next` is finalized, not a third generation"
+        );
+    }
+
+    #[test]
+    fn leftover_snapshots_with_no_marker_and_no_config_are_swept() {
+        let f = Fixture::new();
+        seed_store_dir(&f);
+        let g1 = generation("11111111111111111111111111111111", 2);
+        seed_pins_lock(&f, &LockHeader::Live(g1));
+        let x = f.store_dir().join(crate::config_pins::snapshot_name(
+            g1.store_id,
+            &crate::config_pins::ContentHash::of(b"x"),
+        ));
+        let y = f.store_dir().join(crate::config_pins::snapshot_name(
+            g1.store_id,
+            &crate::config_pins::ContentHash::of(b"y"),
+        ));
+        for (path, bytes) in [(&x, b"x".as_slice()), (&y, b"y".as_slice())] {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        let ConfigAndPinsRemoval::Absent { dir, leftovers } = outcome else {
+            panic!("there is no config to remove: {outcome:?}");
+        };
+        assert_eq!(dir, f.store_dir());
+        let Ok(LeftoverSweep::Swept { swept, .. }) = leftovers else {
+            panic!("the leftovers are swept: {leftovers:?}");
+        };
+        assert_eq!(swept.snapshots, 2);
+        assert!(!x.exists() && !y.exists());
+    }
+
+    #[test]
+    fn an_untrusted_pin_manifest_refuses_and_removes_nothing() {
+        // `$HOME` itself carries a quote and a newline, so the sentence can only be
+        // one line if the path is escaped the way the renderer escapes it.
+        let f = Fixture::in_home_named("un\"trusted\nhome");
+        f.with_config(OLD);
+        seed_manifest(&f, generation("11111111111111111111111111111111", 2));
+        std::fs::set_permissions(pins_path(&f), std::fs::Permissions::from_mode(0o620)).unwrap();
+        let manifest_before = std::fs::read(pins_path(&f)).unwrap();
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let error = store.remove_config_and_pins(&snapshot).unwrap_err();
+        let text = format!("{error:#}");
+        assert_eq!(
+            text,
+            format!(
+                "config: {}: the source pin store is not trusted: is group- or other-writable; review it before trusting it; nothing was removed",
+                quoted_path(&f.config())
+            )
+        );
+        assert!(
+            text.contains("un\\\"trusted\\x0ahome"),
+            "this fixture distinguishes the escaped rendering from `Path::display()`: {text}"
+        );
+        assert_eq!(std::fs::read_to_string(f.config()).unwrap(), OLD);
+        assert_eq!(std::fs::read(pins_path(&f)).unwrap(), manifest_before);
+    }
+
+    #[test]
+    fn a_corrupt_pin_header_is_marked_without_a_fence() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        std::fs::write(
+            pins_lock_path(&f),
+            vec![b'x'; crate::config_pins::LOCK_HEADER_RECORD_BYTES],
+        )
+        .unwrap();
+        std::fs::set_permissions(pins_lock_path(&f), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        assert!(
+            matches!(outcome, ConfigAndPinsRemoval::Removed(_)),
+            "{outcome:?}"
+        );
+        assert!(matches!(
+            read_header(&pins_lock_path(&f)),
+            Some(LockHeader::Live(_))
+        ));
+    }
+
+    #[test]
+    fn a_stale_snapshot_is_refused_and_nothing_is_removed() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        std::fs::write(f.config(), NEW).unwrap();
+        let outcome = store.remove_config_and_pins(&snapshot).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ConfigAndPinsRemoval::Refused(ConfigConflict::Stale)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(f.config()).unwrap(), NEW);
+        assert!(
+            !pins_lock_path(&f).exists(),
+            "a refusal creates no pin lock"
+        );
+    }
+
+    #[test]
+    fn a_pin_lock_that_is_not_a_file_refuses_before_anything_is_removed() {
+        let f = Fixture::new();
+        seed_store_dir(&f);
+        std::fs::write(f.config(), OLD).unwrap();
+        std::fs::set_permissions(f.config(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir(pins_lock_path(&f)).unwrap();
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let error = store.remove_config_and_pins(&snapshot).unwrap_err();
+        let text = format!("{error:#}");
+        let prefix = format!("config: {}: ", quoted_path(&f.config()));
+        assert!(text.starts_with(&prefix), "{text}");
+        assert!(text.ends_with("; nothing was removed"), "{text}");
+        assert_eq!(std::fs::read_to_string(f.config()).unwrap(), OLD);
+        assert!(pins_lock_path(&f).is_dir(), "the fixture was not repaired");
+    }
+
+    #[test]
+    fn a_failed_marker_stage_unlinks_nothing() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let pins = PinStore::at_for_tests(&f.home, &f.project);
+        commit_one(&pins);
+        let manifest_before = std::fs::read(pins_path(&f)).unwrap();
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let outcome = store
+            .remove_config_and_pins_with(
+                &snapshot,
+                || {
+                    std::fs::remove_file(pins_lock_path(&f)).unwrap();
+                    std::fs::create_dir(pins_lock_path(&f)).unwrap();
+                },
+                || {},
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, ConfigAndPinsRemoval::NotStaged { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(f.config()).unwrap(), OLD);
+        assert_eq!(std::fs::read(pins_path(&f)).unwrap(), manifest_before);
+        std::fs::remove_dir(pins_lock_path(&f)).unwrap();
+    }
+
+    /// The finish half of a removal can only fail *after* `config.toml` is gone, so
+    /// the config is removed and the failure is a warning beside it — not a refusal
+    /// that leaves it in place. Here the store directory is gone with it: there is
+    /// nothing left to finish, and nothing may be created for it.
+    #[test]
+    fn a_pin_store_that_vanishes_before_the_reset_is_a_typed_warning() {
+        let f = Fixture::new();
+        f.with_config(OLD);
+        let store = f.store();
+        let snapshot = store.snapshot_raw().unwrap();
+        let store_dir = f.store_dir();
+        let outcome = store
+            .remove_config_and_pins_swapping_store(&snapshot, || {
+                std::fs::remove_dir_all(&store_dir).unwrap();
+            })
+            .unwrap();
+        let ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure } = outcome else {
+            panic!("the config was unlinked, so a finish failure is a warning: {outcome:?}");
+        };
+        assert_eq!(dir, store_dir);
+        assert!(
+            matches!(failure, PinCleanupFailure::StoreGone),
+            "a store that is gone reports that, not a write error: {failure:?}"
+        );
+        assert!(!f.config().exists(), "the config was removed");
+        assert!(
+            !store_dir.exists(),
+            "nothing was created for the absent store"
+        );
+    }
+
+    #[test]
+    fn a_lock_held_in_another_store_is_not_proof_for_this_one() {
+        let home = tempfile::tempdir().unwrap();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let project_a = ProjectDir::from_path_for_tests(root_a.path()).unwrap();
+        let project_b = ProjectDir::from_path_for_tests(root_b.path()).unwrap();
+        let store_a = ProjectConfigStore::for_project(home.path(), &project_a);
+        let store_b = ProjectConfigStore::for_project(home.path(), &project_b);
+        for store in [&store_a, &store_b] {
+            std::fs::create_dir_all(store.config_path().parent().unwrap()).unwrap();
+            std::fs::set_permissions(
+                store.config_path().parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        commit_one(&PinStore::at_for_tests(home.path(), &project_a));
+        commit_one(&PinStore::at_for_tests(home.path(), &project_b));
+        let pins_b = PinStore::at_for_tests(home.path(), &project_b);
+        let header_b_before =
+            std::fs::read(pins_b.store_dir().join(crate::config_pins::LOCK_FILE)).unwrap();
+
+        let held = store_a.hold_config_lock_for_tests();
+        let error = PinStore::new(pins_b.tier_for_tests())
+            .mark_removal(&held, PinObservation::Fenceless)
+            .unwrap_err();
+        assert!(matches!(error, PinWriteError::Displaced), "{error:?}");
+        assert_eq!(
+            std::fs::read(pins_b.store_dir().join(crate::config_pins::LOCK_FILE)).unwrap(),
+            header_b_before,
+            "store B's header is untouched"
         );
     }
 

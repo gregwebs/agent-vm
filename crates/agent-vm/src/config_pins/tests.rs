@@ -16,6 +16,7 @@ use std::{
 use super::*;
 use crate::config_authority::AuthorityRefusal;
 use crate::config_pins::store::*;
+use crate::project_config_writer::ConfigLockHeld;
 
 /// The record key a source path pins, for the store APIs that take one.
 fn key(path: &str) -> PinRecordKey {
@@ -74,6 +75,13 @@ impl Fixture {
 
     fn observe(&self) -> ObservedStore {
         self.store().observe().unwrap()
+    }
+
+    /// This project's `config.lock`, held: the proof `mark_removal`/`finish_removal`
+    /// require (ADR-0078 D7).
+    fn hold_config_lock(&self) -> ConfigLockHeld {
+        crate::project_config_writer::ProjectConfigStore::for_project(&self.home, &self.project)
+            .hold_config_lock_for_tests()
     }
 
     fn commit(&self, path: &str, body: &[u8], now_ms: i64) -> CommitOutcome {
@@ -1374,9 +1382,10 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
     let manifest_before = std::fs::read(f.pins_path()).unwrap();
     assert!(!manifest_before.is_empty());
 
+    let held = f.hold_config_lock();
     let PinStart::Marked(mark) = f
         .store()
-        .mark_removal(PinObservation::Observed(&observed))
+        .mark_removal(&held, PinObservation::Observed(&observed))
         .unwrap()
     else {
         panic!("an existing store directory is marked");
@@ -1415,7 +1424,7 @@ fn the_removal_marker_alone_revokes_approvals_that_are_still_on_disk() {
         swept,
         finalized,
         warnings,
-    } = f.store().finish_removal(&mark).unwrap()
+    } = f.store().finish_removal(&held, &mark).unwrap()
     else {
         panic!("a store with a manifest reports a removal");
     };
@@ -1482,8 +1491,9 @@ fn a_failed_removal_finalize_is_reported_as_unestablished() {
     let observed = f.observe();
     let mut store = f.store();
     store.faults.fail_finalize = true;
+    let held = f.hold_config_lock();
     let PinStart::Marked(mark) = store
-        .mark_removal(PinObservation::Observed(&observed))
+        .mark_removal(&held, PinObservation::Observed(&observed))
         .unwrap()
     else {
         panic!("an existing store directory is marked");
@@ -1494,7 +1504,7 @@ fn a_failed_removal_finalize_is_reported_as_unestablished() {
         swept,
         finalized,
         warnings,
-    } = store.finish_removal(&mark).unwrap()
+    } = store.finish_removal(&held, &mark).unwrap()
     else {
         panic!("a store with a manifest reports a removal");
     };
@@ -1559,9 +1569,10 @@ fn removal_of_an_absent_manifest_still_fences_a_first_use_review() {
         observed.state,
         ObservedStoreState::Absent { lock: None }
     ));
+    let held = f.hold_config_lock();
     let PinStart::Marked(mark) = f
         .store()
-        .mark_removal(PinObservation::Observed(&observed))
+        .mark_removal(&held, PinObservation::Observed(&observed))
         .unwrap()
     else {
         panic!("an existing store directory is fenced");
@@ -1575,7 +1586,7 @@ fn removal_of_an_absent_manifest_still_fences_a_first_use_review() {
         had_manifest,
         swept,
         ..
-    } = f.store().finish_removal(&mark).unwrap()
+    } = f.store().finish_removal(&held, &mark).unwrap()
     else {
         panic!("an existing store directory is fenced");
     };
@@ -1611,9 +1622,10 @@ fn removal_refuses_a_store_a_peer_reset_after_the_observation() {
     // A peer reset the store on after the observation: its generation moved, so
     // this removal would be deleting state it no longer reviewed.
     let reset = f.store().reset(ResetMode::Normal).unwrap();
+    let held = f.hold_config_lock();
     let error = f
         .store()
-        .mark_removal(PinObservation::Observed(&observed))
+        .mark_removal(&held, PinObservation::Observed(&observed))
         .unwrap_err();
     assert!(matches!(error, WriteError::ResetConflict), "{error:?}");
     assert_eq!(

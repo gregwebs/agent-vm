@@ -1,15 +1,18 @@
-//! `agent-vm config rm`: remove this project's config and its source approvals.
+//! `agent-vm config rm`: render one removal's outcome. This module formats and
+//! decides nothing.
 //!
-//! Unlinking a config is not a revocation barrier (#739 findings 3 and 4), so
-//! removal is one protocol with three state changes and one lock order:
+//! The protocol is [`ProjectConfigStore::remove_config_and_pins`]: it observes the
+//! pin store, stages the removal marker and unlinks `config.toml` and this
+//! project's pinned-file approvals, and it prints nothing. Every sentence below
+//! describes the state that protocol reached, because unlinking a config is not a
+//! revocation barrier (#739 findings 3 and 4). The three state changes, in order,
+//! all under `config.lock` (ADR-0078 decision 7):
 //!
-//! 1. the pin store's removal marker is written under `pins.lock`, while
-//!    `config.lock` is held: from here every approval in the store is unreadable
-//!    and no commit can extend one;
-//! 2. `config.toml` is compare-and-unlinked under `config.lock`;
-//! 3. `pins.json` is deleted under `pins.lock`, again with `config.lock` still
-//!    held, the marker is finalized, and one bounded pass attempts the stored
-//!    snapshots.
+//! 1. the pin store's removal marker is written under `pins.lock`: from here every
+//!    approval in the store is unreadable and no commit can extend one;
+//! 2. `config.toml` is compare-and-unlinked;
+//! 3. `pins.json` is deleted under `pins.lock`, the marker is finalized, and one
+//!    bounded pass attempts the stored snapshots.
 //!
 //! The order is announce-then-destroy (#739 C1). A crash after step 1 leaves no
 //! usable approval, and a retried `config rm` finishes step 3 rather than reporting
@@ -21,8 +24,8 @@
 //! once `pins.json` is gone, so what is left is hygiene over bytes nothing names,
 //! whether or not the marker was finalized. Two states need a retry and only one
 //! of them has a marker — a pass stopped at the bound, and a crash *after* the
-//! finalize — so the retry that redoes them walks the directory itself
-//! ([`sweep_leftovers`], #789 F3).
+//! finalize — so the retry that redoes them walks the directory itself, and this
+//! module renders what that pass found ([`ConfigAndPinsRemoval::Absent`], #789 F3).
 //!
 //! The store directory and both lock inodes stay (ADR-0078 decision 7). An absent
 //! project is not created by `rm`: no marker, no directory, no lock, and the sweep
@@ -36,11 +39,10 @@ use std::io::Write as _;
 
 use anyhow::{Context as _, Result};
 
-use crate::config_pins::store::{
-    Damage, LeftoverSweep, PinMark, PinObservation, PinRemove, PinStart, PinStore, Problem,
-    SweepPass, SweepStop, WriteError,
+use crate::config_pins::store::{LeftoverSweep, PinRemove, SweepPass, SweepStop, WriteError};
+use crate::project_config_writer::{
+    ConfigAndPinsRemoval, PinCleanupFailure, PinReset, ProjectConfigStore,
 };
-use crate::project_config_writer::{ConfigRemove, ProjectConfigStore};
 
 pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
     let paths = super::paths(&project, "rm")?;
@@ -60,74 +62,26 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
     let snapshot = store
         .snapshot_raw()
         .context("reading this project's config store")?;
-    let pins = PinStore::new(tier.clone());
-    let observation = observe_pins(&pins, &config_path)?;
-
-    // Both halves of the protocol are recorded, not propagated: `rm` must report a
-    // failure *after* the config is gone, in the same words, rather than lose the
-    // fact that the first state change happened.
-    let mark: std::cell::RefCell<Option<PinMark>> = std::cell::RefCell::new(None);
-    let finished: std::cell::RefCell<Option<PinOutcome>> = std::cell::RefCell::new(None);
-    let outcome = store.remove(
-        &snapshot,
-        || {
-            let start = pins
-                .mark_removal(observation_of(&observation))
-                .map_err(|error| {
-                    // A seam that failed at the `marked` checkpoint failed *after*
-                    // writing the marker, so approvals are already unreadable and
-                    // the sentence may not say nothing happened. Every other failure
-                    // here is a refusal that unlinked nothing.
-                    let state = if matches!(
-                        &error,
-                        WriteError::TestGate {
-                            stage: "marked",
-                            ..
-                        }
-                    ) {
-                        "its removal marker is written, so no approval in this store can be read or recorded until `agent-vm config rm` finishes it"
-                    } else {
-                        "nothing was unlinked from this project"
-                    };
-                    anyhow::anyhow!(
-                        "config: {}: staging the source pin removal failed ({}); {state}",
-                        crate::one_line::quoted_path(&config_path),
-                        write_error_line(&error)
-                    )
-                })?;
-            *mark.borrow_mut() = match start {
-                PinStart::NoStore => None,
-                PinStart::Marked(mark) => Some(mark),
-            };
-            Ok(())
-        },
-        || {
-            let Some(staged) = *mark.borrow() else {
-                anyhow::bail!(
-                    "config: {}: the config was removed but the source pin store was not staged for removal",
-                    crate::one_line::quoted_path(&config_path)
-                );
-            };
-            *finished.borrow_mut() = Some(finish_pins(&pins, &staged));
-            Ok(())
-        },
-    )?;
+    let outcome = store.remove_config_and_pins(&snapshot)?;
     let mut err = std::io::stderr().lock();
     match outcome {
-        ConfigRemove::Absent => {
-            // No config to unlink. If a marker is live the previous `rm` died
-            // between its state changes, and this invocation is that removal's
-            // retry: finish it instead of reporting that nothing happened.
-            if let Observation::Pending = observation {
-                return complete_pending(&pins, &config_path, &mut err);
-            }
-            // Otherwise this may still be a removal the sweep did not outlive: a
-            // kill after the marker was finalized, or a pass its bound stopped,
-            // leaves snapshot bytes with no marker left to resume them. This is
-            // the command that resumes them (#789 F3).
-            return sweep_leftovers(&pins, &config_path, &mut err);
+        ConfigAndPinsRemoval::NotStaged { error } => Err(staging_failed(
+            &config_path,
+            &error,
+            "nothing was unlinked from this project",
+        )),
+        ConfigAndPinsRemoval::StagedButNotUnlinked { error } => Err(staging_failed(
+            &config_path,
+            &error,
+            "its removal marker is written, so no approval in this store can be read or recorded until `agent-vm config rm` finishes it",
+        )),
+        ConfigAndPinsRemoval::InterruptedRemoval { dir, outcome } => {
+            write_pending(&mut err, &config_path, &dir, outcome)
         }
-        ConfigRemove::Refused(conflict) => {
+        ConfigAndPinsRemoval::Absent { dir, leftovers } => {
+            write_leftovers(&mut err, &config_path, &dir, leftovers)
+        }
+        ConfigAndPinsRemoval::Refused(conflict) => {
             writeln!(
                 err,
                 "config: {}: {}; nothing was removed",
@@ -135,31 +89,17 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
                 conflict.reason()
             )
             .context("writing `config rm` output")?;
-            return Ok(1);
+            Ok(1)
         }
-        ConfigRemove::Removed => {}
-    }
-    writeln!(
-        err,
-        "config: removed {}",
-        crate::one_line::quoted_path(&config_path)
-    )
-    .context("writing `config rm` output")?;
-
-    let Some(pins) = finished.into_inner() else {
-        return Err(anyhow::anyhow!(
-            "config rm: the config was removed but the pinned-file store was not reset"
-        ));
-    };
-    match pins {
-        PinOutcome::Done {
+        ConfigAndPinsRemoval::Removed(PinReset {
             had_manifest,
             swept,
             warnings,
             dir,
             staged,
             finalized,
-        } => {
+        }) => {
+            write_removed(&mut err, &config_path)?;
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
             }
@@ -185,109 +125,71 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
             write_sweep_report(&mut err, &dir, &swept)?;
             Ok(0)
         }
-        PinOutcome::Failed { dir, reason } => {
-            writeln!(
-                err,
-                "config: the source pin store in {} could not be reset ({reason}); the project config was removed",
-                crate::one_line::quoted_path(&dir)
-            )
-            .context("writing `config rm` output")?;
+        ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure } => {
+            write_removed_with_pin_cleanup_warning(&mut err, &config_path, &dir, &failure)?;
             Ok(1)
+        }
+        ConfigAndPinsRemoval::RemovedPinStoreNotReset => {
+            write_removed(&mut err, &config_path)?;
+            Err(anyhow::anyhow!(
+                "config rm: the config was removed but the pinned-file store was not reset"
+            ))
         }
     }
 }
 
-/// The pin store's removal state, read before anything changes.
-enum Observation {
-    /// Healthy: the marker this removal writes must still describe it.
-    Fresh(crate::config_pins::store::ObservedStore),
-    /// A previous `config rm` staged its marker and did not finish.
-    Pending,
-    /// Only the pinned bytes are damaged: mark and repair without a generation
-    /// fence, because no commit can land across them.
-    Fenceless,
+/// HEAD 142-147: the line every removal of a config begins with.
+fn write_removed(err: &mut impl std::io::Write, config_path: &std::path::Path) -> Result<()> {
+    writeln!(
+        err,
+        "config: removed {}",
+        crate::one_line::quoted_path(config_path)
+    )
+    .context("writing `config rm` output")
 }
 
-fn observe_pins(pins: &PinStore, config_path: &std::path::Path) -> Result<Observation> {
-    match pins.observe() {
-        Ok(observed) => Ok(Observation::Fresh(observed)),
-        Err(Problem::Damaged(Damage::InterruptedRotation)) => Ok(Observation::Pending),
-        Err(Problem::Damaged(_)) => Ok(Observation::Fenceless),
-        // An untrusted, newer, unreadable or unsettled store is not this removal's
-        // to delete bytes in, and nothing was removed yet.
-        Err(problem) => Err(anyhow::anyhow!(
-            "config: {}: {}; nothing was removed",
-            crate::one_line::quoted_path(config_path),
-            problem.line()
-        )),
-    }
+/// HEAD 92-96's sentence (states from 88 and 90): the marker could not be staged.
+fn staging_failed(config_path: &std::path::Path, error: &WriteError, state: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "config: {}: staging the source pin removal failed ({}); {state}",
+        crate::one_line::quoted_path(config_path),
+        write_error_line(error)
+    )
 }
 
-fn observation_of(observation: &Observation) -> PinObservation<'_> {
-    match observation {
-        Observation::Fresh(observed) => PinObservation::Observed(observed),
-        Observation::Pending | Observation::Fenceless => PinObservation::Fenceless,
-    }
+/// HEAD 188-196: the config is gone and the pin store's reset did not finish.
+fn write_removed_with_pin_cleanup_warning(
+    err: &mut impl std::io::Write,
+    config_path: &std::path::Path,
+    dir: &std::path::Path,
+    failure: &PinCleanupFailure,
+) -> Result<()> {
+    write_removed(err, config_path)?;
+    writeln!(
+        err,
+        "config: the source pin store in {} could not be reset ({}); the project config was removed",
+        crate::one_line::quoted_path(dir),
+        pin_cleanup_failure_line(failure)
+    )
+    .context("writing `config rm` output")
 }
 
-enum PinOutcome {
-    Done {
-        had_manifest: bool,
-        swept: SweepPass,
-        warnings: Vec<String>,
-        dir: std::path::PathBuf,
-        /// Whether this invocation wrote the marker (`false`: it adopted one a
-        /// crashed `config rm` left).
-        staged: bool,
-        /// Whether this invocation established a finalized header.
-        finalized: bool,
-    },
-    Failed {
-        dir: std::path::PathBuf,
-        reason: String,
-    },
-}
-
-fn finish_pins(pins: &PinStore, mark: &PinMark) -> PinOutcome {
-    let dir = store_dir(pins);
-    match pins.finish_removal(mark) {
-        Ok(PinRemove::Removed {
-            had_manifest,
-            // Reported by `complete_pending`, which reads `PinRemove` itself.
-            deleted_manifest: _,
-            swept,
-            warnings,
-            finalized,
-        }) => PinOutcome::Done {
-            had_manifest,
-            swept,
-            warnings,
-            dir,
-            staged: mark.staged,
-            finalized,
-        },
-        Ok(PinRemove::Absent) => PinOutcome::Failed {
-            dir,
-            reason: "the source pin store directory is gone".to_owned(),
-        },
-        // Every failure that reaches here is one that stopped the removal before
-        // its revocation: a seam failure at the cleanup stage, which runs after
-        // it, is a warning beside a completed removal instead (#789 F5).
-        Err(error) => PinOutcome::Failed {
-            dir,
-            reason: error.line(),
-        },
+/// HEAD 271 and 278's two reasons, where HEAD assembled them.
+fn pin_cleanup_failure_line(failure: &PinCleanupFailure) -> String {
+    match failure {
+        PinCleanupFailure::StoreGone => "the source pin store directory is gone".to_owned(),
+        PinCleanupFailure::Failed(error) => write_error_line(error),
     }
 }
 
 /// Finish a removal whose marker outlived the `config.toml` it announced.
-fn complete_pending(
-    pins: &PinStore,
-    config_path: &std::path::Path,
+fn write_pending(
     err: &mut impl std::io::Write,
+    config_path: &std::path::Path,
+    dir: &std::path::Path,
+    outcome: std::result::Result<PinRemove, WriteError>,
 ) -> Result<i32> {
-    let dir = store_dir(pins);
-    match pins.complete_interrupted_removal() {
+    match outcome {
         Ok(PinRemove::Removed {
             had_manifest,
             deleted_manifest,
@@ -319,10 +221,10 @@ fn complete_pending(
                 err,
                 "config: no project config for this project at {}; {outcome} {} are gone",
                 crate::one_line::quoted_path(config_path),
-                crate::one_line::quoted_path(&dir)
+                crate::one_line::quoted_path(dir)
             )
             .context("writing `config rm` output")?;
-            write_sweep_report(err, &dir, &swept)?;
+            write_sweep_report(err, dir, &swept)?;
             Ok(0)
         }
         Ok(PinRemove::Absent) => {
@@ -338,7 +240,7 @@ fn complete_pending(
             writeln!(
                 err,
                 "config: the source pin store in {} could not be reset ({}); the interrupted removal is still pending",
-                crate::one_line::quoted_path(&dir),
+                crate::one_line::quoted_path(dir),
                 write_error_line(&error)
             )
             .context("writing `config rm` output")?;
@@ -355,13 +257,13 @@ fn complete_pending(
 /// retries that pass. Exit 0 either way — every approval is already gone, and what
 /// is left is bytes no approval names — with the next run named when the pass
 /// stopped short.
-fn sweep_leftovers(
-    pins: &PinStore,
-    config_path: &std::path::Path,
+fn write_leftovers(
     err: &mut impl std::io::Write,
+    config_path: &std::path::Path,
+    dir: &std::path::Path,
+    leftovers: std::result::Result<LeftoverSweep, WriteError>,
 ) -> Result<i32> {
-    let dir = store_dir(pins);
-    match pins.sweep_leftovers() {
+    match leftovers {
         Ok(LeftoverSweep::Swept { swept, warnings }) => {
             for warning in &warnings {
                 writeln!(err, "warning: {warning}").context("writing `config rm` output")?;
@@ -373,13 +275,13 @@ fn sweep_leftovers(
                     err,
                     "config: no project config for this project at {}; the source pin store in {} held no manifest and no removal marker",
                     crate::one_line::quoted_path(config_path),
-                    crate::one_line::quoted_path(&dir)
+                    crate::one_line::quoted_path(dir)
                 )
                 .context("writing `config rm` output")?;
             } else if swept.complete() {
                 write_nothing_removed(err, config_path)?;
             }
-            write_sweep_report(err, &dir, &swept)?;
+            write_sweep_report(err, dir, &swept)?;
             Ok(0)
         }
         Ok(LeftoverSweep::NoStore | LeftoverSweep::Untouched | LeftoverSweep::InUse) => {
@@ -390,7 +292,7 @@ fn sweep_leftovers(
             writeln!(
                 err,
                 "config: the source pin store in {} could not be swept for leftovers ({}); nothing was removed",
-                crate::one_line::quoted_path(&dir),
+                crate::one_line::quoted_path(dir),
                 write_error_line(&error)
             )
             .context("writing `config rm` output")?;
@@ -477,11 +379,6 @@ fn write_nothing_removed(
     .context("writing `config rm` output")
 }
 
-/// The store directory, for this command's messages.
-fn store_dir(pins: &PinStore) -> std::path::PathBuf {
-    pins.store_dir().to_path_buf()
-}
-
 fn write_error_line(error: &WriteError) -> String {
     error.line()
 }
@@ -489,9 +386,20 @@ fn write_error_line(error: &WriteError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_pins::store::ObservedStoreState;
+    use crate::config_pins::store::{
+        Damage, ObservedStoreState, PinObservation, PinStart, PinStore, Problem,
+    };
     use crate::project::ProjectDir;
     use crate::project_config::{ProjectTierPaths, RouteAnchor};
+    use crate::project_config_writer::ConfigLockHeld;
+
+    /// This project's `config.lock`, held: the proof `mark_removal`/`finish_removal`
+    /// require (ADR-0078 D7).
+    fn held(home: &std::path::Path, project: &std::path::Path) -> ConfigLockHeld {
+        let captured = ProjectDir::from_path_for_tests(project).unwrap();
+        crate::project_config_writer::ProjectConfigStore::for_project(home, &captured)
+            .hold_config_lock_for_tests()
+    }
 
     fn tier(home: &std::path::Path, project: &std::path::Path) -> ProjectTierPaths {
         let captured = ProjectDir::from_path_for_tests(project).unwrap();
@@ -517,6 +425,7 @@ mod tests {
         let store_dir = tier.config.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&store_dir).unwrap();
 
+        let held = held(home.path(), project.path());
         let pins = PinStore::new(tier.clone());
         let observed = pins.observe().unwrap();
         assert!(matches!(
@@ -524,7 +433,7 @@ mod tests {
             ObservedStoreState::Absent { lock: None }
         ));
         let PinStart::Marked(mark) = pins
-            .mark_removal(PinObservation::Observed(&observed))
+            .mark_removal(&held, PinObservation::Observed(&observed))
             .unwrap()
         else {
             panic!("an existing store directory is marked, not skipped");
@@ -543,7 +452,7 @@ mod tests {
             swept,
             finalized,
             warnings,
-        } = pins.finish_removal(&mark).unwrap()
+        } = pins.finish_removal(&held, &mark).unwrap()
         else {
             panic!("the removal completes");
         };
@@ -568,20 +477,24 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let tier = tier(home.path(), project.path());
         std::fs::create_dir_all(tier.config.parent().unwrap()).unwrap();
+        let held = held(home.path(), project.path());
         let pins = PinStore::new(tier);
         let observed = pins.observe().unwrap();
         let PinStart::Marked(mark) = pins
-            .mark_removal(PinObservation::Observed(&observed))
+            .mark_removal(&held, PinObservation::Observed(&observed))
             .unwrap()
         else {
             panic!("a marker is written");
         };
 
         // The process died here: no finish, no unlink, just the marker.
-        let Observation::Pending = observe_pins(&pins, std::path::Path::new("/nowhere")).unwrap()
-        else {
-            panic!("the marker makes the store read as an interrupted removal");
-        };
+        assert!(
+            matches!(
+                pins.observe(),
+                Err(Problem::Damaged(Damage::InterruptedRotation))
+            ),
+            "the marker makes the store read as an interrupted removal"
+        );
         let completed = pins.complete_interrupted_removal().unwrap();
         let PinRemove::Removed {
             swept, finalized, ..
@@ -665,5 +578,88 @@ mod tests {
 
     fn tier_lock(pins: &PinStore) -> std::path::PathBuf {
         pins.store_dir().join(crate::config_pins::LOCK_FILE)
+    }
+
+    /// The one branch of the removal output that is only reachable *after* the
+    /// config is gone: the pin reset refused. Both halves are asserted together,
+    /// because the type and the sentence are one contract — the facade reports
+    /// which failure it was and this module words it.
+    #[test]
+    fn a_pin_reset_that_fails_after_the_unlink_is_a_typed_warning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CONFIG: &str = "image = \"example.com/old:1\"\n";
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let tier = tier(home.path(), project.path());
+        let store_dir = tier.config.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_lock = store_dir.join(crate::project_config::CONFIG_LOCK_FILE);
+        std::fs::write(&config_lock, b"").unwrap();
+        std::fs::set_permissions(&config_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&tier.config, CONFIG).unwrap();
+        std::fs::set_permissions(&tier.config, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let captured = ProjectDir::from_path_for_tests(project.path()).unwrap();
+        let store =
+            crate::project_config_writer::ProjectConfigStore::for_project(home.path(), &captured);
+        let snapshot = store.snapshot_raw().unwrap();
+        // A peer replaces the store between the marker and the reset: OPEN-8 (b)'s
+        // finish half, which the removal can only refuse once the config is gone.
+        let aside = store_dir.with_file_name("store-replaced");
+        let outcome = store
+            .remove_config_and_pins_swapping_store(&snapshot, || {
+                std::fs::rename(&store_dir, &aside).unwrap();
+                std::fs::create_dir(&store_dir).unwrap();
+                std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            })
+            .unwrap();
+        let ConfigAndPinsRemoval::RemovedWithPinCleanupWarning { dir, failure } = outcome else {
+            panic!("a finish failure after the unlink is a warning: {outcome:?}");
+        };
+        assert_eq!(dir, store_dir);
+        assert!(
+            matches!(failure, PinCleanupFailure::Failed(WriteError::Displaced)),
+            "a store that is not the locked one is displaced: {failure:?}"
+        );
+        assert!(
+            !tier.config.exists(),
+            "the config is removed even when the reset fails"
+        );
+
+        let mut out = Vec::new();
+        write_removed_with_pin_cleanup_warning(&mut out, &tier.config, &dir, &failure).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "config: removed {}\nconfig: the source pin store in {} could not be reset (the source pin store was replaced while it was open; nothing was written — rerun to review again); the project config was removed\n",
+                crate::one_line::quoted_path(&tier.config),
+                crate::one_line::quoted_path(&dir)
+            )
+        );
+    }
+
+    /// The other typed reason, rendered without a store: the directory the removal
+    /// would have finished in is gone.
+    #[test]
+    fn a_gone_pin_store_is_reported_as_gone() {
+        let dir = std::path::Path::new("/home/.config/agent-vm/projects/1");
+        let config = dir.join("config.toml");
+        let mut out = Vec::new();
+        write_removed_with_pin_cleanup_warning(
+            &mut out,
+            &config,
+            dir,
+            &PinCleanupFailure::StoreGone,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "config: removed \"/home/.config/agent-vm/projects/1/config.toml\"\n\
+             config: the source pin store in \"/home/.config/agent-vm/projects/1\" could not be \
+             reset (the source pin store directory is gone); the project config was removed\n"
+        );
     }
 }
