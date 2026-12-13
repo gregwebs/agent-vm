@@ -18,6 +18,7 @@ mod config_gate;
 #[cfg_attr(not(test), allow(dead_code))]
 mod config_pins;
 mod config_schema;
+mod config_sets;
 mod config_sources;
 #[cfg(test)]
 mod cpu_evidence;
@@ -97,8 +98,6 @@ mod secret_store;
 mod secrets;
 mod session;
 mod session_control;
-mod set_reference;
-mod set_scope;
 mod setup;
 mod shell;
 #[cfg(test)]
@@ -111,6 +110,10 @@ mod test_fixtures;
 mod tools_cmd;
 mod user;
 mod user_network;
+
+// #882 migrates the callers: these two names are the pre-move module paths, so the
+// one move into `config_sets` needs no edit to the load path or to its tests.
+pub(crate) use config_sets::{reference as set_reference, scope as set_scope};
 
 use anyhow::{Context, Result};
 

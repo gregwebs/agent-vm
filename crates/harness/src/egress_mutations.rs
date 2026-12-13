@@ -2570,7 +2570,7 @@ fn ledger() -> Vec<Row> {
         // spells `<` in a shape the body never uses, so the `-proof` twin still bites.
         Row {
             name: r#"mount-sets-budget-off-by-one"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets.rs"#,
             old: r#"{
     used < MAX_MOUNT_SET_EXPANSION_WORK
 }"#,
@@ -2583,7 +2583,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"mount-sets-budget-off-by-one-proof"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets.rs"#,
             old: r#"{
     used < MAX_MOUNT_SET_EXPANSION_WORK
 }"#,
@@ -2876,7 +2876,7 @@ fn ledger() -> Vec<Row> {
         // the body, so the `-proof` twin still bites on the contract.
         Row {
             name: r#"egress-sets-budget-off-by-one-proof"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets.rs"#,
             old: r#"{
     used < MAX_EGRESS_SET_EXPANSION_WORK
 }"#,
@@ -2911,7 +2911,7 @@ fn ledger() -> Vec<Row> {
         // silently keeps its old meaning while `set:8443` becomes a reference.
         Row {
             name: r#"set-claim-case-sensitive"#,
-            path: r#"crates/agent-vm/src/egress_reference.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/reference.rs"#,
             old: r#"    let prefix = (s[0] == 0x73 || s[0] == 0x53)"#,
             new: r#"    let prefix = (s[0] == 0x73)"#,
             run: Run::AgentBin(r#"set_claim_matches_byte_oracle"#),
@@ -2920,7 +2920,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"set-claim-case-sensitive-proof"#,
-            path: r#"crates/agent-vm/src/egress_reference.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/reference.rs"#,
             old: r#"    let prefix = (s[0] == 0x73 || s[0] == 0x53)"#,
             new: r#"    let prefix = (s[0] == 0x73)"#,
             run: Run::Proof,
@@ -5657,18 +5657,20 @@ fn ledger() -> Vec<Row> {
             // G9: exactly one interior colon is a qualified lookup. Loosening the
             // count re-admits `set:a:b:c` as alias `a` + name `b:c`'s prefix.
             name: r#"reference-shape-two-colons-qualified"#,
-            path: r#"crates/agent-vm/src/set_reference.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/reference.rs"#,
             old: r#"    if colons == 1 {
         let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
             new: r#"    if colons >= 1 {
         let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
-            run: Run::AgentBin(r#"set_reference::tests::reference_shape_matches_the_table"#),
+            run: Run::AgentBin(
+                r#"config_sets::reference::tests::reference_shape_matches_the_table"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"reference-shape-two-colons-qualified-proof"#,
-            path: r#"crates/agent-vm/src/set_reference.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/reference.rs"#,
             old: r#"    if colons == 1 {
         let Some(colon) = crate::egress_grammar::first_byte(body, 0x3au8) else {"#,
             new: r#"    if colons >= 1 {
@@ -5828,7 +5830,7 @@ fn ledger() -> Vec<Row> {
             // A6: a *compiling* missing-target skip. The choice must name a set its
             // source declares; skipping the check loads a stale choice silently.
             name: r#"use-set-stale-choice-accepted"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"        if holder.is_some_and(|holder| holder.table.declares(&choice.name)) {
             return Ok(());
         }"#,
@@ -5845,7 +5847,7 @@ fn ledger() -> Vec<Row> {
             // A choice no reference consumes is still a choice the project wrote, so
             // the walk is unconditional.
             name: r#"unused-use-set-choice-skipped"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"        for choice in &scope.choices {
             scope.validate_choice(choice)?;
         }"#,
@@ -5906,20 +5908,20 @@ fn ledger() -> Vec<Row> {
         // two independent kills of the same defect.
         Row {
             name: r#"set-resolution-project-local-skipped"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.project_declares {
         return Resolution::ProjectLocal;
     }"#,
             new: r#"    if false {
         return Resolution::ProjectLocal;
     }"#,
-            run: Run::AgentBin(r#"set_scope::tests::resolution_matches_the_table"#),
+            run: Run::AgentBin(r#"config_sets::scope::tests::resolution_matches_the_table"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"set-resolution-project-local-skipped-proof"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.project_declares {
         return Resolution::ProjectLocal;
     }"#,
@@ -5932,7 +5934,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"set-resolution-use-choice-ignored"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.chosen {
         return Resolution::Chosen;
     }"#,
@@ -5940,14 +5942,14 @@ fn ledger() -> Vec<Row> {
         return Resolution::Chosen;
     }"#,
             run: Run::AgentBin(
-                r#"set_scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
+                r#"config_sets::scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"set-resolution-use-choice-ignored-proof"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.chosen {
         return Resolution::Chosen;
     }"#,
@@ -5960,7 +5962,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"set-resolution-conflict-picks-first"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.others == 1 {
         return Resolution::Unique;
     }"#,
@@ -5968,14 +5970,14 @@ fn ledger() -> Vec<Row> {
         return Resolution::Unique;
     }"#,
             run: Run::AgentBin(
-                r#"set_scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
+                r#"config_sets::scope::tests::a_choice_settles_two_holders_and_is_validated_unused"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"set-resolution-conflict-picks-first-proof"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"    if f.others == 1 {
         return Resolution::Unique;
     }"#,
@@ -5990,12 +5992,14 @@ fn ledger() -> Vec<Row> {
         // unknown name in the named holder is a refusal, not a fallback.
         Row {
             name: r#"set-resolution-qualified-falls-back"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"        if facts.qualified {
             let alias = reference"#,
             new: r#"        if facts.qualified && facts.alias_declares {
             let alias = reference"#,
-            run: Run::AgentBin(r#"set_scope::tests::a_qualified_reference_never_falls_back"#),
+            run: Run::AgentBin(
+                r#"config_sets::scope::tests::a_qualified_reference_never_falls_back"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
@@ -6003,7 +6007,7 @@ fn ledger() -> Vec<Row> {
         // folds two holders' same-named sets into one row.
         Row {
             name: r#"egress-reference-identity-drops-file"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"        Self {
             file: Arc::from(file),
             name: Arc::from(name),
@@ -6041,7 +6045,7 @@ fn ledger() -> Vec<Row> {
         // of the sets it does not declare.
         Row {
             name: r#"unverified-home-reference-unknown"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"            let holder = self.holder(alias);
             if let Some(holder) = holder {
                 holder
@@ -6067,7 +6071,7 @@ fn ledger() -> Vec<Row> {
         // been allowed to read.
         Row {
             name: r#"qualified-holder-verdict-skipped"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"            let holder = self.holder(alias);
             if let Some(holder) = holder {
                 holder
@@ -6100,7 +6104,7 @@ fn ledger() -> Vec<Row> {
         // turns an unsafe tools-only file into "declares no set".
         Row {
             name: r#"choice-holder-verdict-skipped"#,
-            path: r#"crates/agent-vm/src/set_scope.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/scope.rs"#,
             old: r#"        let holder = self.holder(&declared.alias);
         if let Some(holder) = holder {
             holder

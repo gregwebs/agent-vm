@@ -27,9 +27,9 @@
 //!
 //! Nothing here does I/O: every table was compiled by the read that measured it.
 
+use super::reference::SetReference;
 use crate::config_authority::{ReferenceTrust, UntrustedConfig};
 use crate::config_sources::{AliasScope, SourceAlias};
-use crate::set_reference::SetReference;
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -371,6 +371,14 @@ impl<T: SetTable> SourceScope<T> {
             scope.validate_choice(choice)?;
         }
         Ok(scope)
+    }
+
+    /// The namespace this scope answers in.
+    ///
+    /// A compiler that was handed a scope of the other namespace must refuse rather
+    /// than answer from a table of the wrong set kind; this is the only reader.
+    pub(super) fn key(&self) -> SetKey {
+        self.key
     }
 
     /// The holder a declared alias's table lives in, if this load read one.

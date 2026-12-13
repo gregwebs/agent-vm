@@ -67,34 +67,10 @@ use crate::egress_policy::Allowance;
 use crate::network_requests::NetworkRequests;
 use microsandbox_network::policy::DomainName;
 use std::{fmt, path::Path};
-use vstd::prelude::*;
 
-verus! {
-/// #511 R1: `set:` in any ASCII case, not followed by `//`, because `set://host`
-/// is a scheme the allowance grammar refuses and must keep refusing.
-///
-/// #735 removed the `tool:` claim (ADR-0075): an authorized tool's
-/// `network_requests` are granted on launch, so no egress reference reads
-/// `[[tools]]` any more. `set:` is therefore the only claimed prefix, and every
-/// other text reaches `Allowance::parse` unchanged.
-pub open spec fn set_reference_claim_spec(s: Seq<u8>) -> bool {
-    crate::egress_grammar::ci_prefix(s, seq![0x73u8, 0x65, 0x74, 0x3a])
-        && !(s.len() >= 6 && s[4] == 0x2f && s[5] == 0x2f)
-}
-
-/// The four claimed bytes are ASCII, so the adapter may slice the name off
-/// unguarded.
-pub fn set_reference_claim(s: &[u8]) -> (claimed: bool)
-    ensures
-        claimed == set_reference_claim_spec(s@),
-        claimed ==> s@.len() >= 4,
-{
-    if s.len() < 4 { return false; }
-    let prefix = (s[0] == 0x73 || s[0] == 0x53) && (s[1] == 0x65 || s[1] == 0x45)
-        && (s[2] == 0x74 || s[2] == 0x54) && s[3] == 0x3a;
-    prefix && !(s.len() >= 6 && s[4] == 0x2f && s[5] == 0x2f)
-}
-} // verus!
+// The claim is the kernel in `config_sets::reference` (#881); this re-export is the
+// path every existing caller uses until #882 migrates them.
+pub(crate) use crate::config_sets::reference::set_reference_claim;
 
 /// The four claimed bytes of `set:`, ASCII by the claim.
 const SET_PREFIX_LEN: usize = 4;
