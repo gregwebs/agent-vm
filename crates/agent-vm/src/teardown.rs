@@ -1,7 +1,7 @@
 //! Tearing a sandbox down after an exec session: one order, two modes.
 //!
 //! Teardown mechanics live here; *when* a session ends and what status it earns is
-//! `run.rs`'s `after_session`/`forced_after_session`. The split keeps the one
+//! `session_runner`'s `after_session`/`forced_after_session`. The split keeps the one
 //! ordered stop/kill/reap/remove schedule in a single small module, because
 //! everything that runs it — the ordinary end, the forced end (#401) and the
 //! failure path — must not be able to drift.
@@ -20,6 +20,16 @@ use std::time::Duration;
 /// [`cleanup_exec_sandbox_failures`], the one owner of the order.
 pub(crate) trait ExecTeardown: Sync {
     async fn stop_and_wait(&self) -> Result<()>;
+
+    /// Stop the guest and leave the sandbox in place: no wait, no removal.
+    ///
+    /// It exists for one end only — the legacy launch whose project path never
+    /// materialized — where the sandbox deliberately outlives the command. It is
+    /// a lifecycle operation of this trait (not a raw sandbox call reachable from
+    /// an execution projection) so that [`crate::session_control::LaunchTeardown`]
+    /// stays the only value that stops anything.
+    async fn stop_only(&self) -> Result<()>;
+
     async fn kill_with_timeout(&self, timeout: Duration) -> Result<()>;
     async fn wait(&self) -> Result<()>;
     async fn remove(&self) -> Result<()>;
@@ -41,6 +51,9 @@ impl ExecTeardown for Sandbox {
             .await
             .map(|_| ())
             .map_err(anyhow::Error::new)
+    }
+    async fn stop_only(&self) -> Result<()> {
+        Sandbox::stop(self).await.map_err(anyhow::Error::new)
     }
     async fn kill_with_timeout(&self, timeout: Duration) -> Result<()> {
         Sandbox::kill_with_timeout(self, timeout)
@@ -235,6 +248,10 @@ mod tests {
             }
             Ok(())
         }
+        async fn stop_only(&self) -> Result<()> {
+            // The schedule this recorder drives never stops without removing.
+            self.step("stop-only")
+        }
         async fn kill_with_timeout(&self, _timeout: Duration) -> Result<()> {
             self.step("kill")
         }
@@ -302,6 +319,10 @@ mod tests {
                 self.0.lock().unwrap().push("stop");
                 Ok(())
             }
+            async fn stop_only(&self) -> Result<()> {
+                self.0.lock().unwrap().push("stop-only");
+                Ok(())
+            }
             async fn kill_with_timeout(&self, _t: Duration) -> Result<()> {
                 self.0.lock().unwrap().push("kill");
                 Ok(())
@@ -354,6 +375,9 @@ mod tests {
         struct Failing(Mutex<Vec<&'static str>>);
         impl ExecTeardown for Failing {
             async fn stop_and_wait(&self) -> Result<()> {
+                anyhow::bail!("no")
+            }
+            async fn stop_only(&self) -> Result<()> {
                 anyhow::bail!("no")
             }
             async fn kill_with_timeout(&self, _t: Duration) -> Result<()> {

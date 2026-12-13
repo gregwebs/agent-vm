@@ -727,7 +727,7 @@ fn signal_case_child() {
         Err(error) => Err(anyhow::Error::new(error)),
         Ok(handle) => runtime.block_on(async {
             if case.is_streaming() {
-                crate::run::test_support::stream_session(
+                crate::session_runner::test_support::stream_session(
                     &teardown,
                     handle,
                     runtime_wait,
@@ -737,7 +737,14 @@ fn signal_case_child() {
                 )
                 .await
             } else {
-                crate::direct_pty::run(handle, runtime_wait, &mut supervision, None).await
+                crate::direct_pty::run(
+                    handle,
+                    crate::direct_pty::HostFds::stdio,
+                    runtime_wait,
+                    &mut supervision,
+                    None,
+                )
+                .await
             }
         }),
     };
@@ -750,10 +757,11 @@ fn signal_case_child() {
     let stalled = StalledNotice::new();
     let outcome: anyhow::Result<i32> = match ended {
         Ok(end) if case == SignalCase::ForcedNoticeStalled => {
-            let result = runtime.block_on(crate::run::test_support::finish_launch_with(
+            let result = runtime.block_on(crate::session_runner::test_support::finish_launch_with(
                 stalled.clone(),
                 &teardown,
                 end,
+                crate::launch_plan::ExecutionMode::DirectStream,
                 "probe",
                 "/logs/probe",
             ));
@@ -791,9 +799,11 @@ fn signal_case_child() {
             );
             result
         }
-        Ok(end) => runtime.block_on(crate::run::after_session(&teardown, end, "probe")),
+        Ok(end) => runtime.block_on(crate::session_runner::after_session(
+            &teardown, end, "probe",
+        )),
         Err(primary) if case.is_streaming() => Err(primary),
-        Err(primary) => Err(runtime.block_on(crate::run::finish_failed_exec(
+        Err(primary) => Err(runtime.block_on(crate::session_runner::finish_failed_exec(
             &teardown,
             primary,
             "/logs/probe",

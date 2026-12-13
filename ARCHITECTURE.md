@@ -27,7 +27,10 @@ in [open issues](https://github.com/gregwebs/agent-vm/issues?q=is%3Aissue%20is%3
 ```
 crates/agent-vm/src/
 ├── main.rs                 # clap entry; pins MSB_PATH/MSB_HOME before the runtime
-├── run.rs                  # launch(): build the sandbox, attach or stream-exec
+├── run.rs                  # launch(): build the sandbox, create it, hand off to the runner
+├── session_runner.rs       # the post-boot session: one dispatch, the notice order, teardown (#861)
+│   ├── exec.rs             #   the adapters: `Created`/`Execution` over the SDK sandbox, and `Sdk`
+│   └── stream.rs           #   the streamed loop: frames, pump, grace, supervision, one release
 ├── teardown.rs             # exec teardown: one stop/kill/reap/remove order, ordinary or forced
 ├── launch_notice.rs        # launch notices: checked `emit`, detached notice for a forced end
 ├── direct_input.rs         # host stdin → direct-command stdin: detached reader, bounded pump
@@ -754,16 +757,84 @@ direct launch its whole authored closure through `CatalogGrant::from_defaults`
 provisioning and the closure's declared egress. Without that key the grant is
 empty. The credential resolver and network policy remain the authority over
 both. `GuestInvocation` carries the program, argv,
-display text and a `ProgramGuard`; `AgentShellLine` branches in
-`program_guard()` and in `GuestInput` (who owns streamed rather than reserved
-stdin, #399), and the `GuestInput::DiscardWhenNotTerminal` rendering is
-byte-identical for every existing tool, shell and direct-attach launch.
+display text, `ProgramGuard` and the launch's `ExecutionMode`; `program_guard()`
+chooses the bootstrap guard, and `ExecutionMode::reserves_stdin()` decides who
+owns streamed rather than reserved stdin (#399), so the
+`!mode.reserves_stdin()` rendering (`[ -t 0 ] || exec < /dev/null`) is
+byte-identical for every tool, shell and direct-PTY launch.
 
 Shared state is unchanged: image selection, cwd, identity, mounts, HOME links,
 default-deny network, GitHub policy, bootstrap and the project hook all still
 apply to `Direct`. Image-capability furniture (the owned Chrome DevTools MCP
 entry) is image-derived, not catalog-derived, so it is retained for a direct
 launch too.
+
+### The post-boot session runner (#861)
+
+```text
+run::launch ─► LaunchPlan::prepare ─► PreparedExecution ─┐
+run::boot ────► create the sandbox ─► run_created(result) ─┐
+                                                            ▼
+                            SessionRunner::start(&sandbox, &live, &ceiling, logs)
+                                    │ follow, monitor, PATH, log dir (synchronous)
+                                    ▼
+                    run(SessionLaunch, notices, HostIo::stdio())
+                                    │
+         one exhaustive match on ExecutionMode (no second policy)
+         ┌──────────────┬──────────────┬────────────────┬──────────────┐
+    ToolAttach      ToolStream      DirectStream      DirectPty
+   attach()    stream_session    stream_session     exec_stream + direct_pty::run
+  (AttachRequest  (StreamOperation::Tool)  (StreamOperation::Direct)   (ExecStdio::
+   has no stdio)   stdin: Closed, no        stdin: Forwarded, sink      Terminal)
+                   sink checks, code-only   checks, guest signal
+         └──────────────┴──────────────┴────────────────┴──────────────┘
+                                    ▼
+              finish_launch → after_session → LaunchTeardown (once)
+```
+
+Everything after a successful create belongs to `session_runner`: the six
+drivers (`stream_exec_with_cleanup`, `finish_launch`, `after_session`,
+`forced_after_session`, `finish_failed_exec`, `live_launch_result`), the notice
+order, and the one owner of cleanup. `run::boot` does the create, performs the
+create-return bookkeeping (closing the credential sessions, awaiting the progress
+render, releasing the image-publication gate and dropping its barrier) and then
+passes the create *result* to one seam, `run_created`: the success arm constructs
+the runner and runs it, the failure arm translates the create error and returns no
+session. Inside that seam nothing stands between the match and
+`SessionRunner::start`, and the failure arm has no sandbox to construct one from,
+so a create failure cannot reach a teardown; `boot` itself never binds the created
+sandbox, so it has nothing to act on. (What no test observes is the *caller's*
+boundary: an await or `?` that `boot` inserted after the create result and before
+the seam would leave every handoff test green — see
+`a_created_sandbox_reaches_the_runner_first`'s note.) `SessionRunner::start` is synchronous and
+infallible: it follows the feed, hands **this** sandbox's monitor to **this**
+launch's teardown, and captures the resolved exec `PATH`; it stores no raw
+sandbox, only a `Created`/`Execution` projection whose SDK implementation is one
+private struct (`session_runner::exec::Sdk`). That is what keeps the two adapters
+— the production SDK sandbox and the in-process fake the tests drive — behind one
+interface, without a cleanup capability in the driver.
+
+Host policy stays outside the runner: `HostIo` is a set of factories, so the
+stdio readers, writers, terminal and signal handlers are built only by the one
+mode that uses them. That one dispatch also resolves the mode's consequences, and
+each downstream seam is handed the *consequence* rather than the mode:
+
+* a streamed launch hands `stream_session` one `StreamOperation`, and the adapter
+  request's `ExecStdio`, the input pump, the sink policy, the guest-signal
+  decision and the running line all come from that single value, so no two halves
+  of it can disagree;
+* the PTY arm hands `exec_stream` `ExecStdio::Terminal` directly;
+* a legacy attach has a request type (`AttachRequest`) with no stdin or terminal
+  knob at all.
+
+`LaunchTeardown` (in `session_control`) is the only value that can stop, kill,
+reap or remove, and it joins the monitor before the first step; its
+`stop_in_place` is the one named legacy-only operation (stop the guest, keep the
+sandbox, finish the feed) for the launch whose project path never materialized. A
+launch that fails between "a sandbox exists" and "an exec error" returns through
+the same teardown a failed exec gets (125 for a direct launch, unchanged wording
+for a legacy one); a legacy failure is still returned undecorated and cleans
+nothing, which is why `live_launch_result` reads the mode.
 
 ### Interactive attach vs. non-TTY streaming exec
 
@@ -796,11 +867,11 @@ direct                   HostTerminals{stdin,stdout} + -t/-T        direct PTY s
 
 A direct launch's mode is resolved once, in `cli::direct_dispatch`, from the
 parsed `-t`/`-T` and one `HostTerminals::detect()`, and travels
-`LaunchTarget::Direct.terminal → GuestInvocation::direct_io() → ExecIo →
-guest_input_for`. Nothing re-measures the host later: a bootstrap rendered for
-one mode must never be executed by the other. Auto is a PTY only when both stdin
-and stdout are terminals, so a redirected stdout streams with separate guest
-channels instead of merging them into a file.
+`LaunchTarget::Direct.terminal → GuestInvocation::mode() →
+LaunchPlan::prepare → PreparedExecution`. Nothing re-measures the host later: a
+bootstrap rendered for one mode must never be executed by the other. Auto is a
+PTY only when both stdin and stdout are terminals, so a redirected stdout
+streams with separate guest channels instead of merging them into a file.
 
 The streaming form matters: the SDK's buffer-until-exit `exec_with` makes a long
 non-interactive run look hung.
@@ -841,7 +912,7 @@ redirect. Legacy and attach launches do it with `[ -t 0 ] || exec < /dev/null`;
 a direct streamed launch instead runs setup, the project hook and the guard in
 one `{ … } </dev/null` group and lets bash restore the real stdin for the
 program's `exec`. That group is why setup children inherit no copy of the input,
-and why a direct command's input is exclusive (`GuestInput`, ADR-0052).
+and why a direct command's input is exclusive (ADR-0052).
 
 The loop is a `biased;` select whose order is a correctness property: work a
 previous step accepted (a frame on its way to the sink, a signal on its way to
@@ -858,13 +929,15 @@ bytes, offset and write outcome, and borrows the sink only while it is polled,
 because a future that borrowed the sink cannot be stored in a slot every
 iteration reuses. While a frame is in flight the event arm is gated — two frames
 must not interleave on one sink — but the runtime arm is not: a stalled consumer
-must never hide a dead VMM. `stream_exec_with_cleanup` has exactly one release
+must never hide a dead VMM. `session_runner::stream::stream_exec_with_cleanup`
+has exactly one release
 sequence for every outcome, including an input start-up failure: stop the pump,
 drop the wait future, drop the handle, then tear down — in that order, because
 the wait future may hold the child-handle mutex (#258) and a pending sink write
 must not outlive the handle it writes through.
 
-**Direct PTY session (#400).** `direct_pty::run(handle, sandbox.wait())` is one
+**Direct PTY session (#400).** `direct_pty::run(handle, terminal, runtime_exit,
+&mut supervision, prompt)` is one
 owned future, not a spawned task, and it owns the whole host side of the session:
 
 ```
@@ -919,15 +992,17 @@ creates the guest PTY at a fixed 24x80 (`exec_stream_with_pty_size` is
 `resize` to the host's real `TIOCGWINSZ` size. `attach()` puts the real size in
 the exec request itself.
 
-`stream_exec_with_cleanup` owns that loop. It also owns the sink policy: a
-catalog tool or the fallback shell keeps the legacy **best-effort** sink (a
+`session_runner::stream::next_exec_step` owns that loop. The sink policy is not
+a second switch: `report_frame(stream, mode, …)` reads the one
+`ExecutionMode`, so a catalog tool or the fallback shell keeps the legacy
+**best-effort** sink (a
 write or flush error is dropped, so a broken pipe never changes its status), and
 a direct command uses the **checked** policy (a write or flush failure becomes
 the primary error and still tears the sandbox down). The exception is local and
 deliberate — making the legacy path strict would change existing shell/tool
 statuses. Teardown itself is generic over a private `ExecTeardown` adapter
-implemented by `Sandbox`, so failure schedules are unit-testable without a
-booted VM.
+implemented by `Sandbox`, and the post-boot cleanups reach it only through
+`LaunchTeardown`, so failure schedules are unit-testable without a booted VM.
 
 ### Host signal supervision (#401)
 
@@ -1108,7 +1183,8 @@ surfaces in the DB as `TerminationReason::AgentUnresponsive`.
 60 s default; the bounded variant exists for paths that must not wait that long.
 
 **The launcher must never hang on a VMM that is already gone.** agent-vm's
-streaming-exec loop (`next_exec_step` in `run.rs`) races the exec event stream
+streaming-exec loop (`next_exec_step` in `session_runner/stream.rs`) races the
+exec event stream
 against `Sandbox::wait()` with `tokio::select!`. In the ordinary case the relay
 socket closing when the VMM dies ends the event stream promptly (`recv()` →
 `None`, handled as an actionable "stream ended without Exited" error rather

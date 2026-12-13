@@ -12,7 +12,8 @@ Mechanism and rationale live in [ARCHITECTURE.md](ARCHITECTURE.md) and
 The **host-side** `agent-vm` process for a single launch: it resolves the
 **catalog**, selects the **boot image**, acquires it, plumbs credentials and
 mounts, builds the guest env and the in-guest prelude, then hands the sandbox
-config to microsandbox and supervises the session (`run.rs`). It is the host
+config to microsandbox and hands the created sandbox to the **session runner**
+(`run.rs` builds and boots; `session_runner.rs` supervises). It is the host
 half of the pair whose other half is the **in-guest** side (`intercept_hook`,
 agentd).
 
@@ -29,6 +30,35 @@ tool I/O mode, the rendered guest bootstrap, ordered launch notices, and the
 pre-boot host resources (control socket, credential sessions, and image cache
 barrier) ready to hand to microsandbox or release cleanly if the launch aborts
 before boot.
+
+## Session runner
+
+The post-boot half of the **launcher**: everything that happens after a sandbox
+exists and before the process exits — the exec/attach request, host stdin and
+output, the notices in order, the guest status, and the single teardown. It is
+`SessionRunner::start(...).run(...)` in `session_runner.rs`, with the streamed
+loop in `session_runner/stream.rs` and the SDK adapter in
+`session_runner/exec.rs`.
+
+It owns no cleanup capability of its own: it reaches the sandbox only through
+`LaunchTeardown` (stop/kill/reap/remove, in `session_control` — including
+`stop_in_place`, the legacy end that stops the guest and keeps the sandbox) and
+through an `Execution` projection that has no raw accessor and no stop of its own.
+`boot` hands its create *result* to one seam, `run_created`, and never binds the
+created sandbox itself, so the seam is the only place a sandbox can be matched or
+touched before the runner owns it.
+
+The one policy it obeys is the **execution mode** — `ToolAttach`, `ToolStream`,
+`DirectStream`, `DirectPty` — matched once, exhaustively. Downstream seams are
+handed the mode's *resolved consequences*, never the mode for a second decision: a
+streamed session takes one `StreamOperation` (which alone answers the SDK request's
+stdio, the input pump, the sink policy, the guest-signal status and the running
+line), a terminal session takes `ExecStdio::Terminal`, and a legacy attach takes an
+`AttachRequest` that has no stdio knob. Carrying the mode beside any of those would
+be a second policy — a bug.
+
+_Avoid_: calling it the launcher (the launcher is the whole process), or using
+it for pre-boot work (`LaunchPlan::prepare` and `run::boot`).
 
 ## Launch option
 
@@ -110,10 +140,11 @@ _Avoid_: "agent args", "trailing args".
 ## Guest user
 
 The numeric `uid:gid` the in-guest agent process runs as. `.user(...)` is set
-in two places (`run.rs`), both load-bearing: on the **sandbox builder**, driving
+in two places, both load-bearing: on the **sandbox builder** (`run.rs`), driving
 agentd's `InitResolved.default_user` and passthroughfs's `BindIdentityMap`
-owner bits; and on the **per-exec attach/exec builders**, governing the
-`setuid` of the exec'd process (agentd stays root so it *can* `setuid`).
+owner bits; and on the **per-exec attach/exec builders**
+(`session_runner::exec::{stream_call, attach_call}`), governing the `setuid` of
+the exec'd process (agentd stays root so it *can* `setuid`).
 
 **Default: the host user** (`libc::getuid()`/`getgid()`). Matching the host uid
 is what makes passthroughfs grant owner bits on the project/state binds, and it

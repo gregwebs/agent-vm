@@ -23,7 +23,7 @@ const SID: &str = "0a1b2c3d";
 /// Start a session with an explicit `LiveSetup` over a temporary store. Every
 /// test in this file starts a *real* server; none of them may touch the real
 /// `~/.config/agent-vm`, which is why the store handle is a tempdir.
-async fn start_live(session: &ProjectSession) -> LiveSession {
+pub(crate) async fn start_live(session: &ProjectSession) -> LiveSession {
     let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir)
         .expect("a captured project");
     let store =
@@ -693,7 +693,7 @@ fn logs_entry(record: &NetworkLogRecord, offset: u64) -> microsandbox::logs::Log
     }
 }
 
-fn project(root: &std::path::Path) -> ProjectSession {
+pub(crate) fn project(root: &std::path::Path) -> ProjectSession {
     ProjectSession {
         project_dir: root.to_path_buf(),
         project_hash: "ab12cd34ef56".to_owned(),
@@ -1679,6 +1679,10 @@ impl crate::teardown::ExecTeardown for StubTeardown {
         }
         Ok(())
     }
+    async fn stop_only(&self) -> Result<()> {
+        self.record("stop-only");
+        Ok(())
+    }
     async fn kill_with_timeout(&self, _timeout: Duration) -> Result<()> {
         self.record("kill");
         Ok(())
@@ -1704,7 +1708,37 @@ impl crate::teardown::ExecTeardown for StubTeardown {
     }
 }
 
-fn socket_of(session: &ProjectSession, live: &LiveSession) -> PathBuf {
+/// Stage the SDK upstream of a real `finish`: a follower that has already stopped
+/// and left no cursor, and an opener that is the drain's own read.
+///
+/// This stages only the runtime, not `finish`, the socket, the writer or the
+/// cleanup: the record the session persists is the one this opener yields, and
+/// the two events are recorded from inside the production calls.
+pub(crate) fn stage_drain(live: &LiveSession, event: Arc<dyn Fn(&'static str) + Send + Sync>) {
+    let (stop, mut receiver) = watch::channel(false);
+    let stopped = Arc::clone(&event);
+    let task = tokio::spawn(async move {
+        let heard = receiver.changed().await.is_ok() && *receiver.borrow();
+        assert!(heard, "the follower must be stopped before the drain");
+        stopped("producer-stopped");
+        None
+    });
+    *lock(&live.following) = Some(Following { stop, task });
+    let drained = Arc::clone(&event);
+    let opener: Opener = Arc::new(move |options| {
+        assert!(!options.follow, "the drain must not follow");
+        assert!(
+            matches!(options.start, microsandbox::logs::LogStreamStart::Beginning),
+            "the drain reads from the beginning"
+        );
+        drained("drain");
+        let entry = logs_entry(&record_now(8443), 10);
+        Box::pin(async move { Ok(Box::pin(futures::stream::iter(vec![Ok(entry)])) as LogStream) })
+    });
+    *lock(&live.open) = Some(opener);
+}
+
+pub(crate) fn socket_of(session: &ProjectSession, live: &LiveSession) -> PathBuf {
     session
         .sessions_dir()
         .join(format!("{}.sock", live.id().as_str()))

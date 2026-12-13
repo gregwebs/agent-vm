@@ -59,7 +59,7 @@ pub(crate) struct InputChunk(Vec<u8>);
 
 impl InputChunk {
     /// `None` for empty input, so the EOF frame has exactly one producer.
-    fn new(bytes: Vec<u8>) -> Option<Self> {
+    pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
         (!bytes.is_empty()).then_some(Self(bytes))
     }
 
@@ -378,7 +378,7 @@ pub(crate) fn classify_stdin_error(error: &ExecStdinError) -> GuestInputStatus {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! Gated stubs shared with `run.rs`'s lifecycle tests.
+    //! Gated stubs shared with `session_runner`'s lifecycle tests.
     //!
     //! Every concurrency test must prove the state it claims to exercise before
     //! it releases an event, so each stub announces entering (and leaving) the

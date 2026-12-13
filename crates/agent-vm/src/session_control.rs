@@ -147,7 +147,25 @@ pub(crate) struct LiveSession {
     /// What narrows this session's egress, recorded once the credential plan
     /// exists (#631). Empty until then, and the header says `(starting)`.
     narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>,
+    /// A test-only observer of this session's real boundary calls. Absent from
+    /// every production build: the slot and both call sites are `cfg(test)`, so
+    /// nothing here can echo a desired action back to a caller.
+    #[cfg(test)]
+    observer: Mutex<Option<SessionObserver>>,
 }
+
+/// What a session tells a test observer, at the moment it happens.
+#[cfg(test)]
+pub(crate) enum Observation<'a> {
+    /// The real notifier was started with this launch and prompt mode.
+    Notifier(&'a crate::notify::Launch, crate::notify::PromptMode),
+    /// `finish` returned from the notifier's teardown, so the session is over.
+    Finished,
+}
+
+/// The test-only observer type. `Send + Sync` because the session is shared.
+#[cfg(test)]
+pub(crate) type SessionObserver = Box<dyn Fn(Observation<'_>) + Send + Sync>;
 
 /// What a bound socket needs to be served and then closed.
 struct Running {
@@ -294,6 +312,8 @@ impl LiveSession {
             following: Mutex::new(None),
             finished: AtomicBool::new(false),
             narrowing,
+            #[cfg(test)]
+            observer: Mutex::new(None),
         }
     }
 
@@ -311,6 +331,8 @@ impl LiveSession {
             following: Mutex::new(None),
             finished: AtomicBool::new(false),
             narrowing: Arc::default(),
+            #[cfg(test)]
+            observer: Mutex::new(None),
         }
     }
 
@@ -340,6 +362,8 @@ impl LiveSession {
             following: Mutex::new(None),
             finished: AtomicBool::new(false),
             narrowing: Arc::default(),
+            #[cfg(test)]
+            observer: Mutex::new(None),
         }
     }
 
@@ -348,6 +372,13 @@ impl LiveSession {
     #[cfg(test)]
     pub(crate) fn id(&self) -> &SessionId {
         &self.info.id
+    }
+
+    /// Install the test observer. `&mut self`, so it is set before the session is
+    /// shared with the runner.
+    #[cfg(test)]
+    pub(crate) fn observe_for_tests(&mut self, observer: SessionObserver) {
+        self.observer = Mutex::new(Some(observer));
     }
 
     /// The prompt's view of this session (#501 slice 3), or `None` when the feed is
@@ -388,6 +419,10 @@ impl LiveSession {
         let Some(refusals) = self.live.clone() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(observer) = lock(&self.observer).as_ref() {
+            observer(Observation::Notifier(&launch, mode));
+        }
         let handle = crate::notify::NotifierHandle::start(
             launch,
             mode,
@@ -545,6 +580,10 @@ impl LiveSession {
         // 6. Reconcile the drained snapshot and, only when the final write
         // persisted, post it (R9, B5).
         self.finish_notifier(snapshot, final_status).await;
+        #[cfg(test)]
+        if let Some(observer) = lock(&self.observer).as_ref() {
+            observer(Observation::Finished);
+        }
     }
 
     /// Close the notification driver: a final post when the record persisted, then
@@ -1625,6 +1664,26 @@ impl<'a, S: crate::teardown::ExecTeardown> LaunchTeardown<'a, S> {
         }
     }
 
+    /// The legacy missing-project end, as one lifecycle operation: stop the guest
+    /// without removing it, then finish the feed.
+    ///
+    /// One operation because one owner: the join, the stop and the feed's finish
+    /// are the same schedule every other exit runs, minus the removal — the
+    /// sandbox deliberately outlives the command there. The monitor is joined
+    /// first for the same reason every teardown hook does it: it must not resize a
+    /// stopping VM.
+    ///
+    /// The stop's failure is discarded, as it always has been on this branch: the
+    /// end reports the one error it has (the project path that never appeared),
+    /// with its own wording and its own log suffix, and the sandbox outlives the
+    /// command either way, so a stop failure changes neither the status nor the
+    /// text.
+    pub(crate) async fn stop_in_place(&self) {
+        self.stop_resources().await;
+        let _ = crate::teardown::ExecTeardown::stop_only(self.sandbox).await;
+        self.live.finish().await;
+    }
+
     /// Idempotent, so an early exit may call it before a teardown hook calls it again.
     ///
     /// Bounded by [`crate::resources::MONITOR_JOIN_TIMEOUT`], which is well below every
@@ -1657,6 +1716,10 @@ impl<S: crate::teardown::ExecTeardown> crate::teardown::ExecTeardown for LaunchT
         self.stop_resources().await;
         crate::teardown::ExecTeardown::stop_and_wait(self.sandbox).await
     }
+    async fn stop_only(&self) -> Result<()> {
+        self.stop_resources().await;
+        crate::teardown::ExecTeardown::stop_only(self.sandbox).await
+    }
     async fn kill_with_timeout(&self, timeout: Duration) -> Result<()> {
         self.stop_resources().await;
         crate::teardown::ExecTeardown::kill_with_timeout(self.sandbox, timeout).await
@@ -1680,3 +1743,6 @@ impl<S: crate::teardown::ExecTeardown> crate::teardown::ExecTeardown for LaunchT
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{project, socket_of, stage_drain, start_live};
