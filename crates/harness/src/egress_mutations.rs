@@ -6855,27 +6855,38 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // The marker check is not a pre-commit-only preflight: a removal staged
-            // while the operator answered must be reported by the reload, with what
-            // this run recorded beside it.
+            // #863: the reload checks the removal marker
+            // after the approval is recorded. A mutant that checks before the approval-recorded
+            // checkpoint misses a `config rm` started while the operator answered, and reports the
+            // approvals as if the config were staying.
             name: r#"edit-reload-skips-the-removal-marker"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    if let Some(tier) = paths.project.as_ref()
-        && let Err(error) = refuse_live_removal(tier, "edit")
-    {
-        say(
-            err,
-            format_args!(
-                "config: {} {}; {}; {error:#}",
-                wrote.clause(),
-                crate::one_line::quoted_path(config_path),
-                commit.recorded()
-            ),
-        )?;
-        return Ok(Step::Done(1));
-    }
+            old: r#"    crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalRecorded)?;
+    // The reload rechecks the removal marker. The early check ran before the
+    // question, so a `config rm` started while the operator answered would delete
+    // the very file this run has just approved; reporting the approvals without
+    // the pending removal would describe a store that is about to lose its config.
+    let tier = paths
+        .project
+        .as_ref()
+        .expect("`config edit` runs only with a project tier (`run` checks it)");
+    let no_removal = match ProjectConfigStore::refuse_live_removal(tier, "edit") {
+        Ok(fence) => fence,
 "#,
-            new: r#""#,
+            new: r#"    // The reload rechecks the removal marker. The early check ran before the
+    // question, so a `config rm` started while the operator answered would delete
+    // the very file this run has just approved; reporting the approvals without
+    // the pending removal would describe a store that is about to lose its config.
+    let tier = paths
+        .project
+        .as_ref()
+        .expect("`config edit` runs only with a project tier (`run` checks it)");
+    let no_removal = match ProjectConfigStore::refuse_live_removal(tier, "edit") {
+        Ok(fence) => {
+            crate::config_gate::checkpoint(crate::config_gate::Stage::ApprovalRecorded)?;
+            fence
+        }
+"#,
             run: Run::AgentTest(r#"config_cmd_pty"#, r#"a_removal_marker_after_the_commit"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6966,7 +6977,7 @@ fn ledger() -> Vec<Row> {
             // that only the reload can catch.
             name: r#"edit-reload-reports-what-it-assumed"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    let observed = validate(paths, revision);"#,
+            old: r#"    let observed = validate(paths, revision, no_removal);"#,
             new: r#"    let observed = Validation::Loads;"#,
             run: Run::AgentTest(
                 r#"config_cmd_pty"#,
@@ -6997,16 +7008,38 @@ fn ledger() -> Vec<Row> {
             // has already unlinked, instead of the Part A sentence.
             name: r#"edit-advisory-compares-before-the-marker"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    if let Some(tier) = paths.project.as_ref()
-        && let Err(error) = refuse_live_removal(tier, "edit")
-    {
-        return Err(Advisory::Removal(error));
-    }
+            old: r#"    let no_removal =
+        ProjectConfigStore::refuse_live_removal(tier, "edit").map_err(Advisory::Removal)?;
     // A store that cannot be read back at all has not established that the published"#,
-            new: r#"    // A store that cannot be read back at all has not established that the published"#,
+            new: r#"    if store.snapshot().ok().and_then(|fresh| fresh.revision()) != Some(*revision) {
+        return Err(Advisory::Conflict(format!(
+            "config edit: {}: the config changed after {}, so this run validated and approved \
+             nothing further",
+            crate::one_line::quoted_path(store.config_path()),
+            wrote.earlier()
+        )));
+    }
+    let no_removal =
+        ProjectConfigStore::refuse_live_removal(tier, "edit").map_err(Advisory::Removal)?;
+    // A store that cannot be read back at all has not established that the published"#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"a_live_marker_with_the_config_already_unlinked_is_the_removal_report"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #863 B11/B12: every reader verb's proof comes from the store's removal
+            // fence. A mutant that lets an interrupted removal through hands out the
+            // proof over a live marker, and `config edit` spawns its editor.
+            name: r#"removal-fence-ignores-the-marker"#,
+            path: r#"crates/agent-vm/src/project_config_writer.rs"#,
+            old: r#"            Err(PinProblem::Damaged(Damage::InterruptedRotation)) => Err(anyhow!("#,
+            new: r#"            Err(PinProblem::Damaged(Damage::InterruptedRotation)) if false => Err(anyhow!("#,
+            run: Run::AgentTest(
+                r#"config_cmd"#,
+                r#"an_intervening_removal_marker_refuses_before_any_editor"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

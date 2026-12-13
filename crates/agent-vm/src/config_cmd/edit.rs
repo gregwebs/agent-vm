@@ -53,7 +53,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result, anyhow};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-use super::{editor, paths, refuse_live_removal};
+use super::{editor, paths};
 use crate::config::{self, ConfigPaths, MAX_CONFIG_FILE_BYTES};
 use crate::config_pins::ProjectRevision;
 use crate::config_pins::UnapprovedSources;
@@ -62,7 +62,7 @@ use crate::config_pins::store::PinStore;
 use crate::project::ProjectDir;
 use crate::project_config::{CONFIG_FILE, HOME_SOURCES_SEED};
 use crate::project_config_writer::{
-    ConfigSave, ConfigSnapshot, ProjectConfigStore, PublicationReceipt,
+    ConfigSave, ConfigSnapshot, NoLiveRemoval, ProjectConfigStore, PublicationReceipt,
 };
 
 pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
@@ -76,9 +76,9 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
              to the home directory that holds this project's config"
         ));
     };
-    refuse_live_removal(tier, "edit")?;
-    let config_path = tier.config.clone();
     let store = ProjectConfigStore::for_project(home, &project);
+    let no_removal = ProjectConfigStore::refuse_live_removal(tier, "edit")?;
+    let config_path = tier.config.clone();
     let mut err = std::io::stderr();
 
     // The editor is resolved before any scratch exists: a refusal here must not
@@ -92,7 +92,7 @@ pub(crate) fn run(project: Result<ProjectDir>) -> Result<i32> {
     )?;
 
     let snapshot = store
-        .snapshot()
+        .snapshot_for_edit(&no_removal)
         .context("reading this project's config store")?;
     // One installation for the whole invocation: `signal-hook-registry` keeps its
     // slot after `unregister`, so a second `register` for the same signal would
@@ -476,8 +476,8 @@ fn publish_and_report(
     // Its snapshot is **not** what a retry is compared against. It is taken after
     // the writer released `config.lock`, so it can already name a lock this run
     // never held; `cas` was set from the writer's receipt for exactly that reason.
-    match advisory(store, paths, &revision, wrote) {
-        Ok(()) => {}
+    let no_removal = match advisory(store, paths, &revision, wrote) {
+        Ok(no_removal) => no_removal,
         Err(Advisory::Conflict(message)) => {
             say(err, format_args!("{message}"))?;
             return Ok(Step::Done(1));
@@ -496,10 +496,10 @@ fn publish_and_report(
             )?;
             return Ok(Step::Done(1));
         }
-    }
+    };
     crate::config_gate::checkpoint(crate::config_gate::Stage::SavedAdvisoryChecked)?;
 
-    match validate(paths, &revision) {
+    match validate(paths, &revision, no_removal) {
         Validation::Loads => {
             say(
                 err,
@@ -677,27 +677,32 @@ fn approve_then_reload(
     // question, so a `config rm` started while the operator answered would delete
     // the very file this run has just approved; reporting the approvals without
     // the pending removal would describe a store that is about to lose its config.
-    if let Some(tier) = paths.project.as_ref()
-        && let Err(error) = refuse_live_removal(tier, "edit")
-    {
-        say(
-            err,
-            format_args!(
-                "config: {} {}; {}; {error:#}",
-                wrote.clause(),
-                crate::one_line::quoted_path(config_path),
-                commit.recorded()
-            ),
-        )?;
-        return Ok(Step::Done(1));
-    }
+    let tier = paths
+        .project
+        .as_ref()
+        .expect("`config edit` runs only with a project tier (`run` checks it)");
+    let no_removal = match ProjectConfigStore::refuse_live_removal(tier, "edit") {
+        Ok(fence) => fence,
+        Err(error) => {
+            say(
+                err,
+                format_args!(
+                    "config: {} {}; {}; {error:#}",
+                    wrote.clause(),
+                    crate::one_line::quoted_path(config_path),
+                    commit.recorded()
+                ),
+            )?;
+            return Ok(Step::Done(1));
+        }
+    };
     // Exactly one reload, through the same expectation: the bytes a launch will
     // read are read from disk rather than taken from the approval, and a source
     // that drifted after the commit refuses as pending again without a second
     // question. What the commit recorded is reported separately from what this
     // reload observed, because they are different facts and either can be the
     // reason the run stopped.
-    let observed = validate(paths, revision);
+    let observed = validate(paths, revision, no_removal);
     match observed {
         Validation::Loads => {
             say(
@@ -905,21 +910,22 @@ fn advisory(
     paths: &ConfigPaths,
     revision: &ProjectRevision,
     wrote: Wrote,
-) -> std::result::Result<(), Advisory> {
+) -> std::result::Result<NoLiveRemoval, Advisory> {
     // The removal marker is checked **first**: it is the fact that outranks every
     // revision question here, because the removal deletes this config. A marker that
     // is live while the file is already unlinked cannot be read back into a revision
     // comparison, so checking it second reported a conflict only.
-    if let Some(tier) = paths.project.as_ref()
-        && let Err(error) = refuse_live_removal(tier, "edit")
-    {
-        return Err(Advisory::Removal(error));
-    }
+    let tier = paths
+        .project
+        .as_ref()
+        .expect("`config edit` runs only with a project tier (`run` checks it)");
+    let no_removal =
+        ProjectConfigStore::refuse_live_removal(tier, "edit").map_err(Advisory::Removal)?;
     // A store that cannot be read back at all has not established that the published
     // revision is gone — it has established nothing about it, which is the same
     // answer the verified read gives for an unverifiable replacement: a conflict,
     // never a generic error and never a verdict on bytes that were not decoded.
-    let fresh = store.snapshot().map_err(|error| {
+    let fresh = store.snapshot_for_edit(&no_removal).map_err(|error| {
         Advisory::Conflict(format!(
             "config edit: {}: the config could not be read back as the revision this run \
              published, so this run validated and approved nothing further: {error:#}",
@@ -934,7 +940,7 @@ fn advisory(
             wrote.earlier()
         )));
     }
-    Ok(())
+    Ok(no_removal)
 }
 
 /// What one validation pass observed.
@@ -952,8 +958,20 @@ enum Validation {
 }
 
 /// Load with `published` as the expected revision, then build the catalog — one
-/// helper for both passes, so the reload cannot skip the second half.
-fn validate(paths: &ConfigPaths, published: &ProjectRevision) -> Validation {
+/// helper for both passes, so the reload cannot skip the second half. It spends the
+/// witness the reload's own marker check returned; a marker staged after that check is
+/// not excluded from either pass. The tier `debug_assert!` guards a witness taken for
+/// another tier in test and debug builds only — a programming error, not enforcement — so
+/// a release build skips it ([`NoLiveRemoval`]).
+fn validate(paths: &ConfigPaths, published: &ProjectRevision, fence: NoLiveRemoval) -> Validation {
+    if let Some(tier) = &paths.project {
+        debug_assert!(
+            fence.is_for(&tier.config),
+            "a removal-marker proof is spent on the tier it was taken for"
+        );
+    }
+    // Consuming the witness, not holding a guard: nothing here waits on `drop`.
+    drop(fence);
     let report = match config::load_expecting(paths, Some(published)) {
         Ok(report) => report,
         Err(error) => {

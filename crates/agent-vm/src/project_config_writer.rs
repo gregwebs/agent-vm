@@ -1584,6 +1584,99 @@ impl ProjectConfigStore {
     }
 }
 
+/// Witness that a reader verb ran the removal-marker check (§1.8.3) and found no marker
+/// live at that instant, for the tier whose `config.toml` it names.
+///
+/// It is **not** temporal exclusion. The check reads `pins.lock` once; a `config rm`
+/// that stages its marker after that read — including between the check and the read
+/// the witness licenses — is invisible to it, exactly as it was to HEAD's single check,
+/// and the licensed operation then reads a half-removed store.
+///
+/// What the type enforces is that the check ran and that its witness is spent once.
+/// Only [`ProjectConfigStore::refuse_live_removal`] mints one outside this crate's
+/// tests; the gated operations take it, and the last step of each sequence
+/// (`inspect_pinned_sources_fenced`, edit's `validate`) consumes it by value, so nothing
+/// carries a witness past the read HEAD's check covered. Tier association is a
+/// `debug_assert!` in each consumer, so a witness spent on the wrong tier fails every
+/// test and debug build; release builds rely on provenance instead — the one constructor,
+/// called by a verb with its own tier — and on each verb using one tier throughout.
+#[derive(Debug)]
+pub(crate) struct NoLiveRemoval {
+    config: PathBuf,
+}
+
+impl NoLiveRemoval {
+    /// A proof for unit tests that call a gated operation directly.
+    #[cfg(test)]
+    pub(crate) fn assumed_for_tests(config: &Path) -> Self {
+        Self {
+            config: config.to_path_buf(),
+        }
+    }
+
+    /// Whether this witness was taken for the tier whose `config.toml` is `config`.
+    ///
+    /// Each consumer `debug_assert!`s the answer, so a witness spent on another tier
+    /// fails every test and debug build. That is a guard against a programming error in
+    /// this crate, not enforcement: a release build does not run it. See [`NoLiveRemoval`]
+    /// for what the type does promise.
+    pub(crate) fn is_for(&self, config: &Path) -> bool {
+        self.config == config
+    }
+}
+
+impl ProjectConfigStore {
+    /// Refuse coherently while a `config rm` marker is live.
+    ///
+    /// A marker makes the pin store `InterruptedRotation` to every reader, but a
+    /// config that was already unlinked leaves `inspect_pinned_sources` with nothing
+    /// to inspect and nothing to open. Both `diff` and `approve` call this first, so
+    /// they say "finish the removal" rather than "nothing is pinned" or "nothing to
+    /// approve" over a half-removed store. Other damage is deliberately not fatal
+    /// here: a project that declares no pinned source must still work (#739 finding
+    /// 6), and `inspect_pinned_sources` reports the rest when a source needs it.
+    ///
+    /// The `Ok` value is the witness the gated operations require. It records that this
+    /// call observed no marker, at this instant and no other: a marker staged after it is
+    /// not detected by it, and neither this function nor the witness excludes a `config
+    /// rm` that starts while the gated read runs ([`NoLiveRemoval`]).
+    pub(crate) fn refuse_live_removal(
+        tier: &ProjectTierPaths,
+        verb: &str,
+    ) -> Result<NoLiveRemoval> {
+        let pins = PinStore::new(tier.clone());
+        match pins.observe() {
+            Err(PinProblem::Damaged(Damage::InterruptedRotation)) => Err(anyhow!(
+                "config {verb}: {}: an interrupted `agent-vm config rm` staged its source pin removal \
+                 and did not finish it, so no approval can be recorded or read across it — run \
+                 `agent-vm config rm` in this project to finish the removal; that command also \
+                 deletes this project's config file, so copy it elsewhere first if you want to keep it",
+                quoted_path(&pins.store_dir().join(crate::config_pins::PINS_FILE)),
+            )),
+            _ => Ok(NoLiveRemoval {
+                config: tier.config.clone(),
+            }),
+        }
+    }
+
+    /// [`Self::snapshot`] for `config edit`'s base and its post-save advisory, taking the
+    /// witness `config edit`'s marker check returned.
+    ///
+    /// Requiring the witness keeps that check in the path by type; it does not make this
+    /// read atomic with the check, and a marker staged after it is read here as any other
+    /// store state. The tier `debug_assert!` below is a debug-build guard against a
+    /// witness taken for another tier — a programming error, not a condition an operator
+    /// can cause — and is not enforcement: a release build reads whatever store the
+    /// witness names nothing about.
+    pub(crate) fn snapshot_for_edit(&self, fence: &NoLiveRemoval) -> Result<ConfigSnapshot> {
+        debug_assert!(
+            fence.is_for(self.config_path()),
+            "a removal-marker proof is spent on the tier it was taken for"
+        );
+        self.snapshot()
+    }
+}
+
 /// The directory identities one **observation** is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIdentity {
@@ -3492,6 +3585,22 @@ mod tests {
             fixture.project.digest_hex(),
             "the store directory is named by the captured project digest"
         );
+    }
+
+    /// #863 F-18: `snapshot_for_edit` checks that its witness is for its own tier, the
+    /// way `inspect_pinned_sources_fenced` and edit's `validate` do. The check is a
+    /// `debug_assert!`, so a **release** build has no such guard and this test would fail
+    /// there: it is a debug-build guard against a programming error, not enforcement.
+    #[test]
+    #[should_panic(expected = "a removal-marker proof is spent on the tier it was taken for")]
+    fn snapshot_for_edit_refuses_a_witness_taken_for_another_tier() {
+        let fixture = Fixture::new();
+        let elsewhere = fixture.home.join("other-project").join("config.toml");
+        assert_ne!(elsewhere, fixture.config(), "the two paths name two tiers");
+        fixture
+            .store()
+            .snapshot_for_edit(&NoLiveRemoval::assumed_for_tests(&elsewhere))
+            .expect("unreachable in a debug build: the tier guard fires before the read");
     }
 
     #[test]

@@ -2806,6 +2806,61 @@ fn an_intervening_removal_marker_refuses_before_any_editor() {
     }
 }
 
+/// #863 B11: `config edit` checks the removal marker before it resolves an editor, so a
+/// live marker is what a run with no usable editor reports.
+///
+/// `write_project` creates the config's parent, which is also the store directory, so the
+/// `pins.lock` write below needs no `create_dir_all` (#863 F-19).
+#[test]
+fn a_live_marker_is_reported_before_a_missing_editor() {
+    let h = Harness::new();
+    h.write_project(b"image = \"example.com/team/tools:1\"\n");
+    let pins_lock = h.store_dir().join("pins.lock");
+    std::fs::write(
+        &pins_lock,
+        source_pins::marker_header(source_pins::STORE_ID, 2),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &pins_lock,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    // No $VISUAL, no $EDITOR, stdin is not a terminal: the editor cannot resolve.
+    let out = h.run(&["config", "edit"]);
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("an interrupted `agent-vm config rm` staged its source pin removal"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("neither $VISUAL nor $EDITOR is set"),
+        "{stderr}"
+    );
+}
+
+/// #863 B11: with no marker, the editor is resolved before the store is read, so a
+/// missing editor is reported even over a config the snapshot would refuse.
+#[test]
+fn a_missing_editor_is_reported_before_an_unreadable_config() {
+    let h = Harness::new();
+    h.write_project(b"image = \"example.com/team/tools:1\"\n");
+    std::fs::set_permissions(
+        h.project_config(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o620),
+    )
+    .unwrap();
+    let out = h.run(&["config", "edit"]);
+    let stderr = stderr_of(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("neither $VISUAL nor $EDITOR is set and there is no terminal for vi"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("group- or other-writable"), "{stderr}");
+}
+
 /// The early advisory reads the store back before anything is validated. A
 /// replacement it cannot verify — a symlink in place of the saved file — is a
 /// conflict like the verified read's is, not a load verdict and not a generic

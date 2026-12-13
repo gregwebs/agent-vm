@@ -2920,12 +2920,27 @@ impl SourceSelection {
 /// review batch protects it, even one that selects only `:dockerfile` and even
 /// when a selected read then fails. The Dockerfile is read **last**, through the
 /// same budget as the sources, and only when the selection includes it.
-#[cfg_attr(not(test), allow(dead_code))] // #739's `config diff|approve`
-pub(crate) fn inspect_pinned_sources(
+///
+/// `config diff` and `config approve` call it with the witness their own marker check
+/// returned (§1.8.3): a witness, not a lock — the read below can still meet a `config rm`
+/// that staged its marker after that check. The `debug_assert!` on it guards a witness
+/// taken for another tier in test and debug builds only; it is not enforcement, and
+/// release builds skip it ([`crate::project_config_writer::NoLiveRemoval`]).
+pub(crate) fn inspect_pinned_sources_fenced(
     paths: &ConfigPaths,
     selection: &SourceSelection,
+    fence: crate::project_config_writer::NoLiveRemoval,
 ) -> Result<crate::config_pins::PinInspection> {
     use crate::config_pins::{PinAlias, PinKey, PinRecordKey};
+
+    if let Some(tier) = &paths.project {
+        debug_assert!(
+            fence.is_for(&tier.config),
+            "a removal-marker proof is spent on the tier it was taken for"
+        );
+    }
+    // Consuming the witness, not holding a guard: nothing here waits on `drop`.
+    drop(fence);
 
     let Some(project) = paths.project.as_ref() else {
         return Ok(crate::config_pins::PinInspection::empty());
@@ -3123,6 +3138,23 @@ pub(crate) fn inspect_pinned_sources(
         declared,
         Some(revision),
     ))
+}
+
+/// [`inspect_pinned_sources_fenced`] for this crate's tests, which stage no removal marker.
+#[cfg(test)]
+pub(crate) fn inspect_pinned_sources(
+    paths: &ConfigPaths,
+    selection: &SourceSelection,
+) -> Result<crate::config_pins::PinInspection> {
+    let config = paths
+        .project
+        .as_ref()
+        .map_or(Path::new(""), |tier| tier.config.as_path());
+    inspect_pinned_sources_fenced(
+        paths,
+        selection,
+        crate::project_config_writer::NoLiveRemoval::assumed_for_tests(config),
+    )
 }
 
 /// Approve every pending pinned source through one real store commit.
