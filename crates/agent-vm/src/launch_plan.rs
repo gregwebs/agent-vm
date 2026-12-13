@@ -7,6 +7,7 @@
 //! closed variants, and [`PreparedExecution`] couples each mode to the exact
 //! bootstrap rendered for it by [`AgentShellLine::render`] so a bootstrap
 //! rendered for one mode cannot be executed under another.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 use std::collections::BTreeSet;
 use std::env;
@@ -32,7 +33,7 @@ use crate::one_line;
 use crate::project::ProjectDir;
 use crate::protected_host_files::CoreHostSource;
 use crate::run::{
-    Args, GUEST_ALWAYS_ENV, OutputErrorPolicy, boot_notice, creds_notice, git_identity_notice,
+    Args, GUEST_ALWAYS_ENV, boot_notice, creds_notice, git_identity_notice,
     guest_path_is_cmdline_safe, image_config_env, launch_banner, launch_mount_context,
     launch_stores, mkdir_chain, pi_home_host_root, reap_stale_project_sandboxes, repo_scope_notice,
     resolve_project_guest_path,
@@ -146,14 +147,6 @@ impl ExecutionMode {
         matches!(self, Self::DirectStream)
     }
 
-    pub(crate) fn output_error_policy(self) -> OutputErrorPolicy {
-        if self.is_direct() {
-            OutputErrorPolicy::DirectChecked
-        } else {
-            OutputErrorPolicy::LegacyBestEffort
-        }
-    }
-
     pub(crate) fn prompt_mode(
         self,
         setting: &crate::env_flag::FlagValue,
@@ -207,9 +200,9 @@ impl<M> ShellArgv<M> {
 /// Closed 4-variant dispatch pairing an [`ExecutionMode`] with the exact
 /// [`ShellArgv`] rendered for it by [`AgentShellLine::render`].
 ///
-/// `run::boot` matches directly on this enum, so a bootstrap rendered for one
-/// direct terminal policy cannot be executed under another and no runtime check
-/// or bare `?` is needed after `LaunchTeardown::new`.
+/// `SessionRunner::run` matches directly on this enum, so a bootstrap rendered
+/// for one direct terminal policy cannot be executed under another and no
+/// runtime check or bare `?` is needed after `LaunchTeardown::new`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedExecution {
     ToolAttach(ShellArgv<ToolAttachMode>),
@@ -1116,9 +1109,9 @@ impl LaunchPlan {
 
         // ADR-0069: read access_prompt and notify settings once for all 4 modes
         // before PromptMode is chosen or the session starts. Typo warnings are
-        // carried on `LaunchPlan` and emitted best-effort in `run::boot` right
-        // before `start_notifier` so `AGENT_VM_DEBUG_CONFIG=1` and pre-create
-        // stderr ordering remain byte-for-byte identical.
+        // carried on `LaunchPlan` and emitted best-effort by the session runner
+        // right before `start_notifier` so `AGENT_VM_DEBUG_CONFIG=1` and
+        // pre-create stderr ordering remain byte-for-byte identical.
         let (access_prompt_setting, access_prompt_warning) = crate::access_prompt::read_setting();
         let notify_settings = crate::notify::read_settings();
 

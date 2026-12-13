@@ -14,6 +14,7 @@
 //! [`LaunchNotices::emit_detached`] is not escaped, because one of its callers
 //! writes framing control bytes of its own (a `\r` that reclaims a line the guest
 //! is mid-way through); its messages are escaped, or control-free, at their source.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 use anyhow::{Context, Result};
 

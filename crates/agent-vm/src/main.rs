@@ -98,6 +98,7 @@ mod secret_store;
 mod secrets;
 mod session;
 mod session_control;
+mod session_runner;
 mod setup;
 mod shell;
 #[cfg(test)]
@@ -1041,6 +1042,9 @@ mod tests {
         async fn stop_and_wait(&self) -> anyhow::Result<()> {
             self.stage("stop")
         }
+        async fn stop_only(&self) -> anyhow::Result<()> {
+            self.stage("stop-only")
+        }
         async fn kill_with_timeout(&self, _timeout: std::time::Duration) -> anyhow::Result<()> {
             self.stage("kill")
         }
@@ -1660,15 +1664,22 @@ mod tests {
                     // put the case's own process in the way of the terminal it is
                     // observing.
                     let mut supervision = crate::host_signals::Supervision::legacy();
-                    match crate::direct_pty::run(handle, runtime_wait, &mut supervision, None).await
+                    match crate::direct_pty::run(
+                        handle,
+                        crate::direct_pty::HostFds::stdio,
+                        runtime_wait,
+                        &mut supervision,
+                        None,
+                    )
+                    .await
                     {
                         Ok(end) => Ok(end.exit_status()),
-                        Err(error) => {
-                            Err(
-                                crate::run::finish_failed_exec(&teardown, error, "/logs/probe")
-                                    .await,
-                            )
-                        }
+                        Err(error) => Err(crate::session_runner::finish_failed_exec(
+                            &teardown,
+                            error,
+                            "/logs/probe",
+                        )
+                        .await),
                     }
                 }),
             }
@@ -1902,7 +1913,10 @@ mod tests {
         }
 
         /// Wait for the child under a parent-side deadline, then reap it.
-        fn wait_within(&mut self, deadline: std::time::Duration) -> std::process::ExitStatus {
+        pub(super) fn wait_within(
+            &mut self,
+            deadline: std::time::Duration,
+        ) -> std::process::ExitStatus {
             let start = std::time::Instant::now();
             loop {
                 if let Some(status) = self.get().try_wait().expect("try_wait") {

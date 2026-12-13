@@ -50,10 +50,17 @@ struct StubInput {
     written: Mutex<Vec<u8>>,
 }
 
-impl GuestInput for StubInput {
-    async fn write(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
-        self.written.lock().unwrap().extend(bytes);
+impl GuestStdin for StubInput {
+    async fn write(&self, chunk: &InputChunk) -> anyhow::Result<()> {
+        self.written
+            .lock()
+            .unwrap()
+            .extend_from_slice(chunk.as_bytes());
         Ok(())
+    }
+
+    async fn close(&self) -> anyhow::Result<()> {
+        panic!("a PTY session never sends stream EOF")
     }
 }
 

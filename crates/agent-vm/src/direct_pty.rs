@@ -65,18 +65,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use microsandbox::MicrosandboxError;
-use microsandbox::sandbox::exec::{ExecControl, ExecEvent, ExecHandle, ExecSink};
+use microsandbox::sandbox::exec::{ExecControl, ExecEvent};
 
 mod ledger;
 
 use crate::access_prompt::{self, Prompt};
-use crate::direct_input::{GuestInputStatus, classify_stdin_error};
+use crate::direct_input::{GuestInputStatus, GuestStdin, InputChunk, classify_stdin_error};
 use crate::direct_pty::ledger::{Admit, RestoreWait, TerminalLedger};
 use crate::host_signals::{
     GuestSignal, PendingSend, SessionEnd, Supervision, SupervisionStep, signal_send,
     supervision_lost,
 };
 use crate::refusal::feed::write_hint_to_stderr;
+use crate::session_runner::{GuestEvents, GuestExec};
 
 /// The most output the writer may hold, **including the frame it is writing**.
 ///
@@ -122,17 +123,25 @@ const NUDGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 /// reporting: an `Err` here is reported through `contract_spawn_diagnostic` and
 /// the usual teardown, and never becomes an exit code.
 ///
+/// `terminal` supplies the host descriptors this session reads and writes. It is
+/// lazy (and a closure, not a `fn` pointer) so nothing is duplicated on a path
+/// that never reaches a terminal, and so a test can lend the owned descriptors
+/// of an `openpty` pair.
+///
 /// `supervision` is the launch's host-signal supervision (#401). It is inert for
 /// a launch that installed no handlers, and it decides the session's **end**
 /// rather than its status: a forced shutdown comes back as
 /// [`SessionEnd::Forced`] so the caller can tear the sandbox down the forced way.
-pub(crate) async fn run<R>(
-    mut handle: ExecHandle,
+pub(crate) async fn run<X, R>(
+    mut handle: X,
+    terminal: impl FnOnce() -> anyhow::Result<HostFds>,
     runtime_exit: R,
     supervision: &mut Supervision,
     prompt: Option<access_prompt::Source>,
 ) -> anyhow::Result<SessionEnd>
 where
+    X: GuestExec,
+    X::Control: GuestTerminal,
     R: Future<Output = microsandbox::MicrosandboxResult<std::process::ExitStatus>>,
 {
     // A PTY session with no input channel could not be driven at all; that is a
@@ -145,10 +154,7 @@ where
     // `ExecControl` is a cloneable handle, so resizes never borrow the handle the
     // receive loop is reading from.
     let control = handle.control();
-    let fds = HostFds {
-        terminal: duplicate(libc::STDIN_FILENO).context("duplicating the host terminal")?,
-        output: duplicate(libc::STDOUT_FILENO).context("duplicating host stdout")?,
-    };
+    let fds = terminal()?;
     run_session(
         &mut handle,
         control,
@@ -179,7 +185,7 @@ async fn run_with<E, T, I, R>(
 where
     E: GuestEvents,
     T: GuestTerminal,
-    I: GuestInput,
+    I: GuestStdin,
     R: Future<Output = microsandbox::MicrosandboxResult<std::process::ExitStatus>>,
 {
     run_session(
@@ -196,32 +202,10 @@ where
 }
 
 /// The guest half of a session, so `session_loop` runs in tests without a VM
-/// (finding 20).
-///
-/// These extend `host_signals::GuestControl`'s pattern — a narrow trait per
-/// capability, implemented for the SDK's own type in production and for a recording
-/// stub in tests — so the loop has one shape in both.
-pub(crate) trait GuestEvents {
-    fn recv(&mut self) -> impl Future<Output = Option<ExecEvent>> + Send;
-    fn termination_signal(&self) -> Option<i32>;
-}
-
+/// (finding 20). [`GuestEvents`] and [`GuestExec`] come from the shared session
+/// seam; the PTY refinement beside them is this module's own.
 pub(crate) trait GuestTerminal: crate::host_signals::GuestControl {
     fn resize(&self, rows: u16, cols: u16) -> impl Future<Output = anyhow::Result<()>> + Send;
-}
-
-pub(crate) trait GuestInput: Send + Sync + 'static {
-    fn write(&self, bytes: Vec<u8>) -> impl Future<Output = anyhow::Result<()>> + Send;
-}
-
-impl GuestEvents for ExecHandle {
-    async fn recv(&mut self) -> Option<ExecEvent> {
-        ExecHandle::recv(self).await
-    }
-
-    fn termination_signal(&self) -> Option<i32> {
-        ExecHandle::termination_signal(self)
-    }
 }
 
 impl GuestTerminal for ExecControl {
@@ -232,19 +216,23 @@ impl GuestTerminal for ExecControl {
     }
 }
 
-impl GuestInput for ExecSink {
-    async fn write(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
-        ExecSink::write(self, bytes)
-            .await
-            .map_err(anyhow::Error::new)
-    }
-}
-
 /// The host half's two descriptors: the terminal to read and measure, and stdout to
 /// write. Production duplicates fds 0 and 1; a test opens a pair.
 pub(crate) struct HostFds {
     terminal: OwnedFd,
     output: OwnedFd,
+}
+
+impl HostFds {
+    /// The production pair: this process's own terminal and stdout, duplicated
+    /// (CLOEXEC, never fd 0 itself), so raw mode and the reader never touch a
+    /// descriptor a child inherited.
+    pub(crate) fn stdio() -> anyhow::Result<Self> {
+        Ok(Self {
+            terminal: duplicate(libc::STDIN_FILENO).context("duplicating the host terminal")?,
+            output: duplicate(libc::STDOUT_FILENO).context("duplicating host stdout")?,
+        })
+    }
 }
 
 /// One PTY session over the guest and host halves it was given.
@@ -262,7 +250,7 @@ async fn run_session<E, T, I, R>(
 where
     E: GuestEvents,
     T: GuestTerminal,
-    I: GuestInput,
+    I: GuestStdin,
     R: Future<Output = microsandbox::MicrosandboxResult<std::process::ExitStatus>>,
 {
     let mut runtime_exit = Box::pin(runtime_exit);
@@ -313,7 +301,7 @@ where
 
 /// The session's host side. One value so the loop, and the epilogue that must
 /// release it in a fixed order, name the same thing.
-struct Host<T: GuestTerminal, I: GuestInput> {
+struct Host<T: GuestTerminal, I: GuestStdin> {
     terminal: HostTerminal,
     raw: RawTerminal,
     input: InputReader,
@@ -328,7 +316,7 @@ struct Host<T: GuestTerminal, I: GuestInput> {
     prompt: Option<Prompt>,
 }
 
-impl<T: GuestTerminal, I: GuestInput> Host<T, I> {
+impl<T: GuestTerminal, I: GuestStdin> Host<T, I> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         terminal: HostTerminal,
@@ -400,7 +388,7 @@ impl PendingStdinClosure {
         Ok(Self {
             error,
             deadline: Box::pin(tokio::time::sleep(
-                crate::run::STREAM_END_RUNTIME_EXIT_GRACE,
+                crate::session_runner::STREAM_END_RUNTIME_EXIT_GRACE,
             )),
         })
     }
@@ -425,7 +413,7 @@ async fn session_loop<E, T, I, R>(
 where
     E: GuestEvents,
     T: GuestTerminal,
-    I: GuestInput,
+    I: GuestStdin,
     R: Future<Output = microsandbox::MicrosandboxResult<std::process::ExitStatus>>,
 {
     // One mutable borrow per field, so the `select!` arms below borrow disjoint
@@ -652,10 +640,12 @@ where
                             }
                             None => access_prompt::relay::InputRoute::Guest(chunk.bytes),
                         };
-                        if let access_prompt::relay::InputRoute::Guest(bytes) = route {
+                        if let access_prompt::relay::InputRoute::Guest(bytes) = route
+                            && let Some(chunk) = InputChunk::new(bytes)
+                        {
                             let sink = Arc::clone(sink);
                             slots.sending_input = Some(Box::pin(async move {
-                                sink.write(bytes)
+                                sink.write(&chunk)
                                     .await
                                     .context("forwarding host input to the guest")
                             }));
