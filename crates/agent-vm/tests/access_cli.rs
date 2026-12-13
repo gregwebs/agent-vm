@@ -616,11 +616,14 @@ mod control_socket {
     };
     use std::thread::JoinHandle;
 
-    /// The four answers one session can give this command.
+    /// The answers one session can give this command.
     pub struct Replies {
         pub list: String,
         pub allowances: String,
         pub egress: String,
+        /// The `v: 4` `ignores` page. Empty means "no answer at all", which is
+        /// how a launcher that predates the operation answers.
+        pub ignores: String,
         pub grant: String,
         pub revoke: String,
         /// A project grant's *other* half. The launcher, not the CLI, writes the
@@ -730,6 +733,10 @@ mod control_socket {
             &replies.allowances
         } else if line.contains("\"op\":\"egress\"") {
             &replies.egress
+        } else if line.contains("\"op\":\"ignores\"") {
+            // Matched before the revoke fallback on purpose: an operation this
+            // fixture does not know must not be answered with another one's reply.
+            &replies.ignores
         } else if line.contains("\"op\":\"grant\"") {
             if line.contains("\"scope\":\"project\"")
                 && let Some((file, contents)) = &replies.grant_records
@@ -822,6 +829,8 @@ fn replies(now: i64, socket: bool, ended: bool, grant: &str, revoke: &str) -> Re
                 .to_owned(),
         // No answer at all: a session this build cannot ask.
         egress: String::new(),
+        // No answer at all: a launcher that speaks no `v: 4`.
+        ignores: String::new(),
         grant: grant.to_owned(),
         revoke: revoke.to_owned(),
         grant_records: None,
@@ -898,6 +907,7 @@ fn allow_project_writes_store_updates_live_session_and_isolates_other_projects()
                 authority.join("allowances.json"),
                 record_json(&project, DESTINATION),
             )),
+            ignores: String::new(),
             ..replies(
                 now,
                 true,
@@ -1666,6 +1676,7 @@ fn the_action_column_command_runs_as_printed_and_the_next_table_reports_it() {
             grant: "{\"reply\":\"error\",\"v\":2,\"code\":\"probe-refuses-grant\"}".to_owned(),
             revoke: "{\"reply\":\"error\",\"v\":2,\"code\":\"probe-refuses-revoke\"}".to_owned(),
             grant_records: None,
+            ignores: String::new(),
         },
     );
 
@@ -1885,4 +1896,438 @@ fn the_action_column_command_runs_as_printed_and_the_next_table_reports_it() {
         before,
         "it wrote the store"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `access ignores` (#904 PR 1) as a process
+// ---------------------------------------------------------------------------
+
+/// One `v: 4` `ignores` page: one tool source per name, nothing mutable.
+fn ignores_page(id: &str, rows: &[(&str, &str)]) -> String {
+    serde_json::json!({
+        "reply": "ignores",
+        "v": 4,
+        "page": {
+            "session": id,
+            "generation": 0,
+            "capabilities": [],
+            "rows": rows
+                .iter()
+                .map(|(name, label)| serde_json::json!({
+                    "name": name,
+                    "sources": [{"kind": "tool", "label": label, "clipped": false}],
+                }))
+                .collect::<Vec<_>>(),
+            "more": false,
+        }
+    })
+    .to_string()
+}
+
+/// One `v: 3` `egress` answer: a single applied hostname grant.
+fn egress_line(name: &str, ports: &[u16]) -> String {
+    serde_json::json!({
+        "reply": "egress",
+        "v": 3,
+        "egress": {
+            "policy_revision": 2,
+            "rows": [{
+                "destination": {"kind": "hostname", "name": name},
+                "ports": {"kind": "tls", "ports": ports},
+                "via": null,
+                "source": "allow-egress",
+                "status": {"kind": "applied"},
+            }],
+            "dns": {"kind": "denied"},
+            "narrowing": {"credential_rules": false, "github_repos": []},
+        }
+    })
+    .to_string()
+}
+
+/// A session log row carrying an `ignored` mark, which is historical display
+/// metadata and never evidence of adoption.
+fn session_line_with_mark(id: &str, now: i64) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&session_line(id, now, false, false)).expect("the base row is JSON");
+    value["entries"][0]["ignored"] = serde_json::json!({"tool": "agy", "count": 1});
+    value.to_string()
+}
+
+const SCOPE: &str = "Scope: sessions observed through project sockets and the retained refusal log. Sessions \
+                     without either may be missing.";
+
+#[test]
+fn ignores_asks_v4_then_v3_without_loading_config() {
+    let root = tempfile::tempdir().unwrap();
+    // A broken config, no msb and no image: the verb must not need any of them.
+    let home = broken_home(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    let row = session_line(SESSION_ID, now, true, false);
+    write_session_log(&dir, &row);
+    let record = std::fs::read(dir.join("refusals.json")).unwrap();
+    let fake = FakeSession::start(
+        &dir,
+        SESSION_ID,
+        Replies {
+            list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}"),
+            ignores: ignores_page(SESSION_ID, &[("x.example", "agy")]),
+            egress: egress_line("x.example", &[443]),
+            ..replies(now, true, false, "", "")
+        },
+    );
+
+    let out = run(&home, &state, &project, &["access", "ignores"]);
+    let text = stdout(&out);
+    let problems = stderr(&out);
+    assert!(out.status.success(), "stdout: {text}\nstderr: {problems}");
+    assert!(
+        text.starts_with(SCOPE),
+        "an unqualified report is qualified: {text}"
+    );
+    assert!(text.contains("DESTINATION"), "{text}");
+    assert!(text.contains("tool agy"), "{text}");
+    assert!(text.contains("adopted"), "{text}");
+    assert!(text.contains("moot: TLS port 443"), "{text}");
+    assert!(text.contains("x.example"), "{text}");
+    // Exactly the two reads: adoption first, then the authority that marks it.
+    fake.request_at("list", 1);
+    fake.request_at("ignores", 4);
+    fake.request_at("egress", 3);
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|line| !line.contains("\"op\":\"allowances\"")),
+        "the strict discovery does not probe v2: {:?}",
+        fake.requests()
+    );
+    // Nothing was written: not the log, not a store, not an ignore file.
+    assert_eq!(std::fs::read(dir.join("refusals.json")).unwrap(), record);
+    for path in [
+        dir.join("ignores.json"),
+        home.join(".config/agent-vm/ignores.json"),
+        home.join(".config/agent-vm/allowances.json"),
+    ] {
+        assert!(!path.exists(), "{} was created", path.display());
+    }
+
+    // The explicit selector is the same two reads, and no scope line.
+    // The first peer must go first: its `Drop` unblocks its own accept loop by
+    // dialing this path, and a second listener bound to the same path would take
+    // that dial and leave the first thread waiting forever.
+    drop(fake);
+    let fake = FakeSession::start(
+        &dir,
+        SESSION_ID,
+        Replies {
+            list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}"),
+            ignores: ignores_page(SESSION_ID, &[("x.example", "agy")]),
+            egress: egress_line("x.example", &[443]),
+            ..replies(now, true, false, "", "")
+        },
+    );
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "ignores", "--session", SESSION_ID],
+    );
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", stderr(&out));
+    assert!(!text.starts_with(SCOPE), "{text}");
+    assert!(text.contains("moot: TLS port 443"), "{text}");
+    fake.request_at("ignores", 4);
+}
+
+#[test]
+fn ignores_reports_unknown_without_guessing_from_the_log() {
+    let root = tempfile::tempdir().unwrap();
+    let home = broken_home(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    let row = session_line(SESSION_ID, now, true, false);
+
+    // In the guest: this verb has no answer there, and says so in one line.
+    let out = Command::new(agent_vm())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("AGENT_VM_STATE_DIR", &state)
+        .env("MSB_PATH", home.join("no-such-msb"))
+        .env("IS_SANDBOX", "1")
+        .current_dir(&project)
+        .args(["access", "ignores"])
+        .output()
+        .expect("running agent-vm");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("access ignores runs on the host"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A malformed selector is the shared flag error.
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "ignores", "--session", "not-a-session"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("`--session` takes an 8-hex session ID"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A forged historical mark is not adoption: with no live answer, the session
+    // is unknown rather than quietly listed from the mark.
+    write_session_log(&dir, &session_line_with_mark(SESSION_ID, now));
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "ignores", "--session", SESSION_ID],
+    );
+    let text = stdout(&out);
+    let problems = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{problems}");
+    assert!(
+        !text.contains("x.example") && !text.contains("tool agy"),
+        "a mark is not a source: {text}"
+    );
+    assert!(
+        problems.contains("ignored destinations unknown"),
+        "{problems}"
+    );
+
+    // A launcher that predates v4, one that is newer, and one that will not say.
+    for (ignores_reply, expected) in [
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3]}"
+                .to_owned(),
+            "predates",
+        ),
+        // A maximum above `v: 4` and no `v: 4` in the list: this launcher only
+        // speaks newer versions, so upgrading this agent-vm is the right advice.
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,5]}"
+                .to_owned(),
+            "newer",
+        ),
+        // A list that includes `v: 4` while refusing it contradicts itself: that
+        // is neither an older nor a newer launcher, and telling the reader to
+        // upgrade would be a guess.
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4,5]}"
+                .to_owned(),
+            "refused `v: 4` without a consistent list of the versions it speaks",
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\"}".to_owned(),
+            "refused `v: 4` without a consistent list of the versions it speaks",
+        ),
+        (String::new(), "ignored destinations unknown"),
+    ] {
+        write_session_log(&dir, &row);
+        let fake = FakeSession::start(
+            &dir,
+            SESSION_ID,
+            Replies {
+                list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}"),
+                ignores: ignores_reply,
+                egress: egress_line("x.example", &[443]),
+                ..replies(now, true, false, "", "")
+            },
+        );
+        let out = run(
+            &home,
+            &state,
+            &project,
+            &["access", "ignores", "--session", SESSION_ID],
+        );
+        let text = stdout(&out);
+        let problems = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{expected}: {text}{problems}");
+        assert!(problems.contains(expected), "{expected}: {problems}");
+        assert!(
+            !text.contains("x.example"),
+            "{expected}: no rows are guessed: {text}"
+        );
+        fake.request_at("ignores", 4);
+        drop(fake);
+    }
+
+    // A v3 failure loses coverage only: the adopted rows still stand.
+    write_session_log(&dir, &row);
+    let fake = FakeSession::start(
+        &dir,
+        SESSION_ID,
+        Replies {
+            list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}"),
+            ignores: ignores_page(SESSION_ID, &[("x.example", "agy")]),
+            // No answer: the authority cannot be read.
+            egress: String::new(),
+            ..replies(now, true, false, "", "")
+        },
+    );
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "ignores", "--session", SESSION_ID],
+    );
+    let text = stdout(&out);
+    let problems = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{problems}");
+    assert!(text.contains("tool agy"), "the rows survive: {text}");
+    assert!(text.contains("unknown"), "the coverage says so: {text}");
+    // The stderr line names the reason the authority could not be read, instead
+    // of only saying that it could not.
+    assert!(
+        problems.contains("its grants are unknown:")
+            && problems.contains("closed without answering"),
+        "the specific reason reaches the reader: {problems}"
+    );
+    fake.request_at("egress", 3);
+}
+
+#[test]
+fn ignores_rejects_cross_sid_and_wrong_version_before_dedup() {
+    // A answers with B's snapshot, and separately at a version discovery does not
+    // accept. B is the only session that can establish B.
+    for (a_id, b_id) in [("0000aaaa", "0000bbbb"), ("0000dddd", "0000cccc")] {
+        let root = tempfile::tempdir().unwrap();
+        let home = broken_home(root.path());
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = now_ms();
+        let dir = sessions_dir(&state, &project);
+        // A has no log row at all: it is a socket-only peer.
+        write_session_log(&dir, &session_line(b_id, now, true, false));
+        let b_row = session_line(b_id, now, true, false);
+
+        for (a_reply, reason) in [
+            (
+                format!("{{\"reply\":\"session\",\"v\":1,\"session\":{b_row}}}"),
+                "list reply session does not match socket",
+            ),
+            (
+                format!(
+                    "{{\"reply\":\"session\",\"v\":2,\"session\":{}}}",
+                    session_line(a_id, now, true, false)
+                ),
+                "wrong list reply version",
+            ),
+        ] {
+            let a = FakeSession::start(
+                &dir,
+                a_id,
+                Replies {
+                    list: a_reply,
+                    ignores: ignores_page(a_id, &[("a.example", "alpha")]),
+                    egress: egress_line("a.example", &[443]),
+                    ..replies(now, true, false, "", "")
+                },
+            );
+            let b = FakeSession::start(
+                &dir,
+                b_id,
+                Replies {
+                    list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{b_row}}}"),
+                    ignores: ignores_page(b_id, &[("b.example", "beta")]),
+                    egress: egress_line("b.example", &[443]),
+                    ..replies(now, true, false, "", "")
+                },
+            );
+
+            let out = run(&home, &state, &project, &["access", "ignores"]);
+            let text = stdout(&out);
+            let problems = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{text}{problems}");
+            assert!(
+                problems.contains(&format!(
+                    "Session {a_id}: ignored destinations unknown: {reason}"
+                )),
+                "{problems}"
+            );
+            assert_eq!(
+                text.matches(b_id).count(),
+                text.lines().filter(|line| line.starts_with(b_id)).count(),
+                "B is named only in its own rows: {text}"
+            );
+            assert_eq!(
+                text.lines().filter(|line| line.starts_with(b_id)).count(),
+                1,
+                "B is listed exactly once, from its own socket: {text}"
+            );
+            assert!(text.contains("b.example"), "{text}");
+            assert!(
+                !text.contains("a.example"),
+                "A's rows are not inferred: {text}"
+            );
+            b.request_at("ignores", 4);
+            // The reads happen in one order: discovery, then adoption, then the
+            // authority that marks it. A reply read out of order is a different
+            // command's answer.
+            let ops = |session: &FakeSession| -> Vec<String> {
+                session
+                    .requests()
+                    .iter()
+                    .filter_map(|line| {
+                        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                        value["op"].as_str().map(str::to_owned)
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                ops(&b),
+                vec!["list", "ignores", "egress"],
+                "B's three reads, in order"
+            );
+
+            // Naming A is 1 with its exact reason; naming B is 0.
+            let out = run(
+                &home,
+                &state,
+                &project,
+                &["access", "ignores", "--session", a_id],
+            );
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+            let out = run(
+                &home,
+                &state,
+                &project,
+                &["access", "ignores", "--session", b_id],
+            );
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+            assert!(text.contains("b.example"), "{text}");
+            // Even after both explicit selections, A was never asked for details:
+            // its own socket could never establish it.
+            assert!(
+                a.requests()
+                    .iter()
+                    .all(|line| !line.contains("\"op\":\"ignores\"")
+                        && !line.contains("\"op\":\"egress\"")),
+                "A was asked for details: {:?}",
+                a.requests()
+            );
+
+            // Fresh peers for the next invocation, so request counts stay
+            // unambiguous.
+            drop(b);
+            drop(a);
+        }
+    }
 }

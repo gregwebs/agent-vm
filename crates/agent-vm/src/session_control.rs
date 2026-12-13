@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 use microsandbox::Sandbox;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::refusal::feed::{self, Hint, LiveRefusals, LogStream, Opener, Persister};
-use crate::refusal::log::SessionsDir;
+use crate::refusal::log::{ObservedLog, SessionsDir};
 use crate::refusal::{SessionId, SessionInfo, SessionRefusals, SessionSnapshot, Update};
 use crate::session::ProjectSession;
 
@@ -51,9 +51,12 @@ pub(crate) const CLIENT_READ_VERSION: u32 = 1;
 /// answers `unsupported-version`, which is how `access egress` reports a session
 /// it cannot ask.
 pub(crate) const EGRESS_VERSION: u32 = 3;
+/// The version `access ignores` asks for (#904 PR 1). Read-only: the page
+/// advertises no capability and the client must never infer one from `v: 4`.
+pub(crate) const IGNORES_VERSION: u32 = 4;
 /// Every version this build serves. `v: 2` adds `grant`, `revoke`, `allowances`;
-/// `v: 3` adds `egress`.
-const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3];
+/// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page.
+const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4];
 
 /// A request is one short JSON line. Anything longer is not a request.
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
@@ -796,6 +799,27 @@ struct Request {
     scope: Option<String>,
 }
 
+/// One `v: 4` `ignores` request (#904 PR 1).
+///
+/// A private shape rather than another optional field on [`Request`]: the cursor
+/// is the row's own business, and relaxing the shared decoder would let an older
+/// operation carry fields this build never agreed to read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageRequest {
+    v: u32,
+    op: String,
+    /// The last canonical name of the previous page, exclusive.
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// The lenient `op` peek that routes a `v: 4` line before [`Request`] sees it.
+#[derive(Debug, Deserialize)]
+struct OpProbe {
+    op: String,
+}
+
 /// One reply line. `v` is on every variant so a client can refuse a newer
 /// server's reply instead of guessing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -828,6 +852,11 @@ pub(crate) enum Reply {
     Egress {
         v: u32,
         egress: crate::effective_egress::EffectiveEgress,
+    },
+    /// An `ignores` answer (`v: 4`): one bounded page of adopted ignores.
+    Ignores {
+        v: u32,
+        page: crate::ignores::IgnorePage,
     },
     /// A request this server cannot answer.
     Error {
@@ -862,6 +891,7 @@ impl Reply {
             Reply::Revoke { .. } => "a revoke reply".to_owned(),
             Reply::Allowances { .. } => "an allowances reply".to_owned(),
             Reply::Egress { .. } => "an egress reply".to_owned(),
+            Reply::Ignores { .. } => "an ignores reply".to_owned(),
             Reply::Error { code, .. } => {
                 format!("an error reply (code {})", truncated(code, MAX_CAUSE_BYTES))
             }
@@ -989,6 +1019,15 @@ async fn handle_connection(
         return;
     }
     let version = probe.v;
+    // `v: 4`'s `ignores` line has its own field set, so it is routed by a small
+    // `op` peek and decoded strictly on its own. Every other operation, including
+    // every inherited one at `v: 4`, still uses the shared `Request`.
+    if version == IGNORES_VERSION
+        && serde_json::from_slice::<OpProbe>(&request).is_ok_and(|probe| probe.op == "ignores")
+    {
+        serve_ignores(&mut writer, &live, version, &request).await;
+        return;
+    }
     let Ok(request) = serde_json::from_slice::<Request>(&request) else {
         let _ = write_reply(&mut writer, &error("bad-request")).await;
         return;
@@ -998,14 +1037,14 @@ async fn handle_connection(
         return;
     }
     match (version, request.op.as_str()) {
-        (1..=3, "list") => {
+        (1..=4, "list") => {
             let reply = Reply::Session {
                 v: version,
                 session: live.snapshot(),
             };
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (1..=3, "subscribe") => {
+        (1..=4, "subscribe") => {
             let Ok(_slot) = Arc::clone(&subscribers).try_acquire_owned() else {
                 let _ = write_reply(&mut writer, &error("too-many-subscribers")).await;
                 return;
@@ -1013,12 +1052,12 @@ async fn handle_connection(
             subscribe_connection(&mut writer, &live, version, &mut stop).await;
         }
         // An operation is part of the version that introduced it and of every
-        // later one, so `v: 1` cannot reach a `v: 2` operation and `v: 2` cannot
-        // reach the `v: 3` one.
-        (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") => {
+        // later one, so `v: 1` cannot reach a `v: 2` operation, `v: 2` cannot
+        // reach the `v: 3` one and `v: 3` cannot reach the `v: 4` one.
+        (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") | (3, "ignores") => {
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
-        (2 | 3, "grant") => {
+        (2..=4, "grant") => {
             let scope = match request.scope.as_deref() {
                 None | Some("session") => crate::allowances::GrantScope::Session,
                 Some("project") => crate::allowances::GrantScope::Project,
@@ -1038,7 +1077,7 @@ async fn handle_connection(
                 .await;
             let _ = write_reply(&mut writer, &Reply::Grant { v: version, result }).await;
         }
-        (2 | 3, "revoke") => {
+        (2..=4, "revoke") => {
             let scope = match request.scope.as_deref() {
                 None | Some("all") => crate::allowances::RevokeScope::All,
                 Some("session") => crate::allowances::RevokeScope::Session,
@@ -1059,14 +1098,14 @@ async fn handle_connection(
             let result = allowances.revoke(&destination, scope).await;
             let _ = write_reply(&mut writer, &Reply::Revoke { v: version, result }).await;
         }
-        (2 | 3, "allowances") => {
+        (2..=4, "allowances") => {
             let reply = Reply::Allowances {
                 v: version,
                 allowances: allowances.snapshot(),
             };
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (3, "egress") => {
+        (3..=4, "egress") => {
             // Computed per request from memory: session allowances are never
             // written down (ADR-0066).
             let narrowing = narrowing.get().cloned().unwrap_or_default();
@@ -1080,6 +1119,34 @@ async fn handle_connection(
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
     }
+}
+
+/// Serve one `v: 4` `ignores` request: the page strictly after the cursor it
+/// names, or `bad-request` for a cursor this build could not have returned.
+async fn serve_ignores(stream: &mut UnixStream, live: &LiveRefusals, version: u32, raw: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<PageRequest>(raw) else {
+        let _ = write_reply(stream, &error("bad-request")).await;
+        return;
+    };
+    if request.v != version || request.op != "ignores" {
+        let _ = write_reply(stream, &error("bad-request")).await;
+        return;
+    }
+    // A cursor is either absent or the one canonical spelling of a name this
+    // build could have returned; anything else names no continuation.
+    let after = match request.after.as_deref() {
+        None => None,
+        Some(text) => match crate::ignores::IgnoredName::parse(text) {
+            Ok(name) if name.as_str() == text => Some(name),
+            _ => {
+                let _ = write_reply(stream, &error("bad-request")).await;
+                return;
+            }
+        },
+    };
+    // The page is copied under the ingest lock and encoded after it is released.
+    let page = live.ignore_page(after.as_ref());
+    let _ = write_reply(stream, &Reply::Ignores { v: version, page }).await;
 }
 
 async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
@@ -1320,8 +1387,13 @@ async fn read_answer(
     reply.ok_or_else(|| anyhow::anyhow!("{} closed without answering", crate::one_line::path(path)))
 }
 
-/// Ask one session for its snapshot.
-async fn list(path: &Path) -> Result<SessionSnapshot> {
+/// Ask one session for its snapshot, keeping the reply's version.
+///
+/// `discover`'s strict mode needs the version: a `v: 1` `list` answer is the only
+/// shape it accepts, and a peer that answers at another version has not described
+/// the socket it is listening on. The legacy [`list`] still discards it, because
+/// every client that predates `ignores` did.
+async fn list_reply(path: &Path) -> Result<(u32, SessionSnapshot)> {
     let stream = tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path))
         .await
         .map_err(|_| {
@@ -1335,13 +1407,18 @@ async fn list(path: &Path) -> Result<SessionSnapshot> {
         .context("sending the list request")?;
     let line = read_answer(path, &mut reader, EXCHANGE_TIMEOUT).await?;
     match parse_reply(path, &line)? {
-        Reply::Session { session, .. } => Ok(session),
+        Reply::Session { v, session } => Ok((v, session)),
         other => Err(anyhow::anyhow!(
             "{} answered {} instead of a session",
             crate::one_line::path(path),
             other.kind()
         )),
     }
+}
+
+/// Ask one session for its snapshot.
+async fn list(path: &Path) -> Result<SessionSnapshot> {
+    list_reply(path).await.map(|(_, session)| session)
 }
 
 /// Send one request and read its one reply.
@@ -1458,10 +1535,19 @@ fn speaks_past_egress_version(supported: Option<&[u32]>) -> bool {
         .is_some_and(|highest| highest > EGRESS_VERSION)
 }
 
+/// Ask one session for its effective egress, one line, without interpreting it.
+///
+/// Factored so `access ignores` can require an exact `v: 3` answer without
+/// changing what `access egress` accepts: the older client keeps its own
+/// compatibility rules, and this function makes no promise about them.
+async fn egress_reply(path: &Path) -> Result<Reply> {
+    let request = serde_json::json!({"v": EGRESS_VERSION, "op": "egress"});
+    exchange(path, request, EXCHANGE_TIMEOUT).await
+}
+
 /// Ask one session for its effective egress.
 pub(crate) async fn egress(path: &Path) -> Result<EgressAnswer> {
-    let request = serde_json::json!({"v": EGRESS_VERSION, "op": "egress"});
-    match exchange(path, request, EXCHANGE_TIMEOUT).await? {
+    match egress_reply(path).await? {
         Reply::Egress { egress, .. } => Ok(EgressAnswer::Egress(egress)),
         Reply::Error {
             code, supported, ..
@@ -1480,7 +1566,241 @@ pub(crate) async fn egress(path: &Path) -> Result<EgressAnswer> {
     }
 }
 
+/// The coverage half of `access ignores`: an **exact** `v: 3` answer, or nothing
+/// at all. A failure here loses coverage only — the adopted rows still stand.
+pub(crate) async fn ignore_coverage(
+    path: &Path,
+) -> Result<crate::effective_egress::EffectiveEgress> {
+    match egress_reply(path).await? {
+        Reply::Egress { v, egress } if v == EGRESS_VERSION => Ok(egress),
+        other => Err(anyhow::anyhow!(
+            "{} answered {} instead of its effective egress",
+            crate::one_line::path(path),
+            other.kind()
+        )),
+    }
+}
+
+/// What a session answered to `ignores`.
+#[derive(Debug)]
+pub(crate) enum IgnoresAnswer {
+    /// This build's page set, validated and complete.
+    Adopted(Vec<crate::ignores::AdoptedIgnore>),
+    /// The launcher speaks no `v: 4`: it predates `access ignores`.
+    Older,
+    /// Its highest version is above `v: 4`: it is newer than this agent-vm.
+    Newer,
+    /// It refused `v: 4` and did not say what it speaks: this build cannot tell
+    /// which side is old, so it guesses neither.
+    Unsupported,
+}
+
+/// The most pages one session may cost.
+///
+/// 256 × 512 names is an explicit **read budget** for a peer that always answers
+/// `more`: exceeding it is an unavailable listing, never a truncated success. It
+/// is not a launch limit — `MAX_IGNORES` bounds a declaration and nothing bounds
+/// a fold.
+const MAX_IGNORE_PAGES: usize = 256;
+
+/// The whole read, continuation pages included, under one deadline.
+const IGNORES_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Read every adopted ignore page of one session (#904 PR 1).
+///
+/// The rows are buffered until the set is complete, so a partial read never looks
+/// like a shorter listing. A generation change discards the buffer and restarts
+/// once inside the same budget; a second change, a repeated or out-of-order page
+/// and an empty continuation all fail rather than return what happened to arrive.
+pub(crate) async fn ignores(path: &Path, expected: &SessionId) -> Result<IgnoresAnswer> {
+    let read = tokio::time::timeout(IGNORES_READ_TIMEOUT, ignores_pages(path, expected)).await;
+    match read {
+        Ok(answer) => answer,
+        Err(_) => bail!(
+            "{} did not finish its ignores listing in time",
+            crate::one_line::path(path)
+        ),
+    }
+}
+
+async fn ignores_pages(path: &Path, expected: &SessionId) -> Result<IgnoresAnswer> {
+    // One budget for the whole session, counted across a restart as well: a
+    // generation change buys a reread of the same set, not a second allowance.
+    let mut pages = 0usize;
+    let mut restarted = false;
+    'attempt: loop {
+        let mut rows: Vec<crate::ignores::AdoptedIgnore> = Vec::new();
+        let mut after: Option<crate::ignores::IgnoredName> = None;
+        let mut generation: Option<u64> = None;
+        let mut capabilities: Option<Vec<String>> = None;
+        loop {
+            if pages == MAX_IGNORE_PAGES {
+                bail!(
+                    "{} returned more ignore pages than this agent-vm reads",
+                    crate::one_line::path(path)
+                );
+            }
+            pages += 1;
+            // The cursor is the last canonical name of the previous page, and it
+            // is the server's only instruction for where to continue.
+            let mut request = serde_json::json!({"v": IGNORES_VERSION, "op": "ignores"});
+            if let Some(cursor) = &after {
+                request["after"] = serde_json::Value::String(cursor.as_str().to_owned());
+            }
+            let reply = exchange(path, request, EXCHANGE_TIMEOUT).await?;
+            let page = match reply {
+                Reply::Ignores { v, page } if v == IGNORES_VERSION => page,
+                Reply::Error {
+                    code, supported, ..
+                } if code == "unsupported-version" => {
+                    return Ok(unsupported_answer(supported.as_deref()));
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "{} answered {} instead of its ignored destinations",
+                        crate::one_line::path(path),
+                        other.kind()
+                    ));
+                }
+            };
+            // Every page must describe the same immutable set. A change discards
+            // what was buffered and reads again from the start; it never splices
+            // two generations together.
+            match (generation, capabilities.as_ref()) {
+                (None, None) => {
+                    generation = Some(page.generation);
+                    capabilities = Some(page.capabilities.clone());
+                }
+                (Some(seen), Some(seen_capabilities))
+                    if seen == page.generation && seen_capabilities == &page.capabilities => {}
+                _ => {
+                    if restarted {
+                        bail!(
+                            "{} kept changing its ignores while they were read",
+                            crate::one_line::path(path)
+                        );
+                    }
+                    if pages == MAX_IGNORE_PAGES {
+                        // The change arrived on the last page this build reads,
+                        // so the budget, not indifference, is what stops the
+                        // reread. Saying "too many pages" here would name the
+                        // wrong cause.
+                        bail!(
+                            "{} changed its ignores on the last page this agent-vm reads",
+                            crate::one_line::path(path)
+                        );
+                    }
+                    restarted = true;
+                    continue 'attempt;
+                }
+            }
+            let (mut page_rows, more) = page.checked(expected, after.as_ref())?;
+            if page_rows.is_empty() && after.is_some() {
+                bail!(
+                    "{} returned an empty ignores continuation",
+                    crate::one_line::path(path)
+                );
+            }
+            if let Some(last) = page_rows.last() {
+                after = Some(last.name().clone());
+            }
+            rows.append(&mut page_rows);
+            if !more {
+                return Ok(IgnoresAnswer::Adopted(rows));
+            }
+        }
+    }
+}
+
+/// Classify an `unsupported-version` answer by the versions it advertised.
+///
+/// A maximum below `v: 4` is an older launcher; above, a newer one. A missing or
+/// empty list says nothing, and a list that **contains** `v: 4` while refusing it
+/// contradicts itself: that launcher is neither older nor newer, and telling the
+/// reader to upgrade or relaunch would be a guess. So the contradiction is checked
+/// first, by membership, not by maximum — `[1, 2, 3, 4, 5]` answers
+/// `unsupported-version` too.
+fn unsupported_answer(supported: Option<&[u32]>) -> IgnoresAnswer {
+    let Some(versions) = supported else {
+        return IgnoresAnswer::Unsupported;
+    };
+    if versions.contains(&IGNORES_VERSION) {
+        return IgnoresAnswer::Unsupported;
+    }
+    match versions.iter().copied().max() {
+        Some(highest) if highest < IGNORES_VERSION => IgnoresAnswer::Older,
+        Some(highest) if highest > IGNORES_VERSION => IgnoresAnswer::Newer,
+        _ => IgnoresAnswer::Unsupported,
+    }
+}
+
 // -- discovery -------------------------------------------------------------
+
+/// What one observation said about the sessions **directory**.
+///
+/// Separate from the socket probes because the two fail independently: a
+/// directory that vanished after it was opened is not an empty project, and a
+/// project with no directory at all is not an incomplete scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryObservation {
+    /// `SessionsDir::open` said the directory does not exist. Nothing was scanned.
+    InitiallyAbsent,
+    /// The whole listing was read.
+    Enumerated,
+    /// The listing could not be read at all.
+    ReadFailed,
+    /// At least one entry could not be read; the good ones were kept.
+    Partial,
+}
+
+/// What one observation said about the refusal **log**.
+///
+/// `Vanished` is the case F1 names: something said the record was there and the
+/// open found it gone. It is not initial absence, and it must never be reported as
+/// a healthy empty log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogObservation {
+    /// There is no sessions directory, so there is no log to read.
+    NoDirectory,
+    /// Both the stat and the open found nothing: this project has never written one.
+    InitiallyAbsent,
+    /// Read as the file it is.
+    Readable,
+    /// Observed and then lost during discovery.
+    Vanished,
+    /// Written by a newer build: read as far as this build can, never replaced.
+    Newer,
+    /// Not a log this build can use. Reported, never repaired.
+    Damaged,
+    /// A transient failure to open or read it.
+    Unreadable,
+}
+
+/// Why one owned socket did not answer with a usable `v: 1` snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeIssue {
+    /// The socket exists and nothing accepts on it: a session that ended without
+    /// cleaning up, or one that is starting. Never treated as absence.
+    Refused,
+    /// It answered at a `list` version this build does not accept for discovery.
+    WrongVersion,
+    /// Its snapshot named a session other than the socket's own filename.
+    WrongSession,
+    /// Any other transport, framing or decode failure.
+    Unavailable,
+}
+
+impl ProbeIssue {
+    /// The one sentence `access ignores` prints, bounded and peer-independent.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Refused => "control socket refused connection",
+            Self::WrongVersion => "wrong list reply version",
+            Self::WrongSession => "list reply session does not match socket",
+            Self::Unavailable => "control socket unavailable",
+        }
+    }
+}
 
 /// Everything `agent-vm access` can see: the sessions that answered, the ones the
 /// log remembers, the ones that did not answer, and what went wrong on the way.
@@ -1495,6 +1815,70 @@ pub(crate) struct Discovery {
     /// prints one number instead of re-reading the log it just read.
     pub(crate) evicted_sessions: u64,
     pub(crate) warnings: Vec<String>,
+    /// What the directory scan saw. `Enumerated` outside `access ignores`, which
+    /// is the only command that reads it.
+    pub(crate) directory: DirectoryObservation,
+    /// What the log read saw. `Readable` outside `access ignores`.
+    pub(crate) log: LogObservation,
+    /// Every owned socket that did not answer usably, per filename, in `access
+    /// ignores`. Per-invocation only: nothing here is written anywhere. It stays
+    /// empty for every other command, which keeps their `unresponsive` meaning
+    /// unchanged.
+    pub(crate) unresolved: Vec<(SessionId, ProbeIssue)>,
+    /// An enumeration cause `run_in` has no warning for: a post-open
+    /// disappearance or the first skipped entry. Escaped and bounded. `None` in
+    /// the healthy case.
+    pub(crate) directory_notice: Option<String>,
+}
+
+impl Discovery {
+    /// A discovery of a project whose sessions directory is absent.
+    pub(crate) fn absent() -> Self {
+        Self {
+            live: Vec::new(),
+            logged: Vec::new(),
+            unresponsive: Vec::new(),
+            live_allowances: Vec::new(),
+            evicted_sessions: 0,
+            warnings: Vec::new(),
+            directory: DirectoryObservation::InitiallyAbsent,
+            log: LogObservation::NoDirectory,
+            unresolved: Vec::new(),
+            directory_notice: None,
+        }
+    }
+
+    /// Whether anything observed could hide a running session.
+    ///
+    /// True for a partial or failed scan, a log that vanished, was written by a
+    /// newer build, was damaged or could not be read, and for any socket that did
+    /// not answer usably. A healthy directory and log is **not** a registry:
+    /// [`Self::uncertain`] being false means only that this build saw nothing
+    /// missing, never that every launcher is listed.
+    pub(crate) fn uncertain(&self) -> bool {
+        !matches!(
+            self.directory,
+            DirectoryObservation::Enumerated | DirectoryObservation::InitiallyAbsent
+        ) || !matches!(
+            self.log,
+            LogObservation::Readable
+                | LogObservation::InitiallyAbsent
+                | LogObservation::NoDirectory
+        ) || !self.unresolved.is_empty()
+    }
+}
+
+/// Which discovery this call is doing.
+///
+/// `Legacy` preserves every wire call, acceptance rule, cleanup and output the
+/// existing commands have. `Ignores` is the stricter observation `access ignores`
+/// needs: a refused socket is never unlinked, a `v: 1` reply is validated against
+/// its own filename before deduplication, and a log that vanished after it was
+/// stat'ed is not a healthy empty one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryMode {
+    Legacy,
+    Ignores,
 }
 
 /// List the directory and ask every session that is still listening.
@@ -1509,12 +1893,51 @@ pub(crate) struct Discovery {
 /// the pairs run concurrently. A session that answers `list` and then stops
 /// answering costs at most one more `EXCHANGE_TIMEOUT` on this command, and
 /// nothing at all if it refuses the connection.
-pub(crate) async fn discover(dir: &SessionsDir, _now_ms: i64) -> Discovery {
+pub(crate) async fn discover(dir: &SessionsDir, now_ms: i64) -> Discovery {
+    discover_with(dir, now_ms, DiscoveryMode::Legacy).await
+}
+
+/// The same observation, strict enough for `access ignores` (#904 F1, R1–R3).
+///
+/// Not a second scan: the one directory listing, the one `list` request per owned
+/// socket and the one log read stay in [`discover_with`], so the two commands
+/// cannot disagree about what exists.
+pub(crate) async fn discover_ignores(dir: &SessionsDir, now_ms: i64) -> Discovery {
+    discover_with(dir, now_ms, DiscoveryMode::Ignores).await
+}
+
+async fn discover_with(dir: &SessionsDir, _now_ms: i64, mode: DiscoveryMode) -> Discovery {
+    let strict = mode == DiscoveryMode::Ignores;
     let mut warnings = Vec::new();
     let mut candidates: Vec<(PathBuf, SessionId)> = Vec::new();
+    let mut directory = DirectoryObservation::Enumerated;
+    let mut directory_notice: Option<String> = None;
+    // Seen before the `.sock` filter: an entry that names the record is an
+    // observation, and R3's second window is exactly "it was there a moment ago".
+    let mut saw_record = false;
     match std::fs::read_dir(dir.path()) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        if strict {
+                            // The good peers already collected are still used.
+                            directory = DirectoryObservation::Partial;
+                            directory_notice.get_or_insert_with(|| {
+                                format!(
+                                    "could not read an entry of {}: {error}",
+                                    crate::one_line::path(dir.path())
+                                )
+                            });
+                        }
+                        // The legacy path skipped the same entries silently.
+                        continue;
+                    }
+                };
+                if entry.path() == dir.record() {
+                    saw_record = true;
+                }
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 let Some(stem) = name.strip_suffix(".sock") else {
@@ -1526,6 +1949,17 @@ pub(crate) async fn discover(dir: &SessionsDir, _now_ms: i64) -> Discovery {
                 // Only a socket this user owns is even considered: a symlink or
                 // another user's entry is never connected to and never removed.
                 let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                    if strict {
+                        // A plausible socket that vanished between the listing and
+                        // the stat. Not absence: the peer list may be short.
+                        directory = DirectoryObservation::Partial;
+                        directory_notice.get_or_insert_with(|| {
+                            format!(
+                                "could not examine an entry of {}",
+                                crate::one_line::path(dir.path())
+                            )
+                        });
+                    }
                     continue;
                 };
                 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -1537,49 +1971,122 @@ pub(crate) async fn discover(dir: &SessionsDir, _now_ms: i64) -> Discovery {
                 candidates.push((entry.path(), id));
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => warnings.push(format!(
-            "could not read {}: {error}",
-            crate::one_line::path(dir.path())
-        )),
-    }
-
-    // Concurrently, because one hung session must not delay the others by its
-    // whole deadline.
-    let asked = candidates
-        .iter()
-        .map(|(path, id)| {
-            let path = path.clone();
-            let id = id.clone();
-            async move {
-                let result = list(&path).await;
-                (path, id, result)
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // `SessionsDir::open` already said the directory existed, so this is a
+            // post-open disappearance. Only the legacy path keeps treating it as
+            // nothing to do.
+            if strict {
+                directory = DirectoryObservation::ReadFailed;
+                directory_notice = Some(format!(
+                    "could not read {}: {error}",
+                    crate::one_line::path(dir.path())
+                ));
             }
-        })
-        .collect::<Vec<_>>();
-    let answers = futures::future::join_all(asked).await;
+        }
+        Err(error) => {
+            if strict {
+                directory = DirectoryObservation::ReadFailed;
+                directory_notice = Some(format!(
+                    "could not read {}: {error}",
+                    crate::one_line::path(dir.path())
+                ));
+            } else {
+                warnings.push(format!(
+                    "could not read {}: {error}",
+                    crate::one_line::path(dir.path())
+                ));
+            }
+        }
+    }
+    // R3's second window, and the only seam that opens it without a sleep: the
+    // record is removed here, after the listing has seen it and before the log is
+    // stat'ed.
+    #[cfg(test)]
+    dir.run_before_record_stat();
 
     let mut live = Vec::new();
     let mut unresponsive = Vec::new();
     let mut live_allowances = Vec::new();
-    for (path, id, result) in answers {
-        match result {
-            Ok(session) => {
-                // A session that predates `v: 2` answers `unsupported-version`;
-                // that is not a failure to report, it just has no live view.
-                if let Ok(snapshot) = allowances(&path).await {
-                    live_allowances.push((id.clone(), snapshot));
+    let mut unresolved: Vec<(SessionId, ProbeIssue)> = Vec::new();
+    if strict {
+        // Concurrently, because one hung session must not delay the others by its
+        // whole deadline. R2: the reply is validated against **its own socket's**
+        // filename before it can join `live`, so `A` answering with `B`'s snapshot
+        // can neither establish A nor establish B.
+        let asked = candidates
+            .iter()
+            .map(|(path, id)| {
+                let path = path.clone();
+                let id = id.clone();
+                async move {
+                    let result = list_reply(&path).await;
+                    (path, id, result)
                 }
-                live.push(session);
+            })
+            .collect::<Vec<_>>();
+        for (_path, id, result) in futures::future::join_all(asked).await {
+            match result {
+                Ok((version, session)) => {
+                    if version != CLIENT_READ_VERSION {
+                        unresolved.push((id, ProbeIssue::WrongVersion));
+                    } else if session.info.id != id {
+                        // Discarded completely: never keyed by the claimed SID,
+                        // never used as a reason to skip its own probe.
+                        unresolved.push((id, ProbeIssue::WrongSession));
+                    } else {
+                        live.push(session);
+                    }
+                }
+                Err(error) => {
+                    // R1: a refused socket is retained as unresolved, never
+                    // unlinked and never reinterpreted as absence.
+                    unresolved.push((
+                        id,
+                        if is_refused(&error) {
+                            ProbeIssue::Refused
+                        } else {
+                            ProbeIssue::Unavailable
+                        },
+                    ));
+                }
             }
-            Err(error) => {
-                // A refused connection is a stale socket: unlink it, and let the
-                // log speak for that session. A timeout is a session that is alive
-                // but busy; it is reported, not removed.
-                if is_refused(&error) {
-                    let _ = std::fs::remove_file(&path);
-                } else {
-                    unresponsive.push(id);
+        }
+        // Every unresolved filename SID, including the R2 failures, is a session
+        // this build must not claim to have listed.
+        unresponsive = resolved_unresponsive(&candidates, &unresolved);
+    } else {
+        // Concurrently, because one hung session must not delay the others by its
+        // whole deadline.
+        let asked = candidates
+            .iter()
+            .map(|(path, id)| {
+                let path = path.clone();
+                let id = id.clone();
+                async move {
+                    let result = list(&path).await;
+                    (path, id, result)
+                }
+            })
+            .collect::<Vec<_>>();
+        for (path, id, result) in futures::future::join_all(asked).await {
+            match result {
+                Ok(session) => {
+                    // A session that predates `v: 2` answers `unsupported-version`;
+                    // that is not a failure to report, it just has no live view.
+                    if let Ok(snapshot) = allowances(&path).await {
+                        live_allowances.push((id.clone(), snapshot));
+                    }
+                    live.push(session);
+                }
+                Err(error) => {
+                    // A refused connection is a stale socket: unlink it, and let
+                    // the log speak for that session. A timeout is a session that
+                    // is alive but busy; it is reported, not removed.
+                    if is_refused(&error) {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        unresponsive.push(id);
+                    }
                 }
             }
         }
@@ -1592,31 +2099,55 @@ pub(crate) async fn discover(dir: &SessionsDir, _now_ms: i64) -> Discovery {
     // A record this build cannot use is reported, not silently replaced: it is
     // the reader's only chance to tell "nothing was refused" from "the records are
     // gone", and the reading itself repairs nothing (ADR-0064).
-    let (logged, evicted_sessions) = match dir.read() {
-        Ok(log) => {
-            // A newer build's log is read, and never replaced: the one warning is
-            // the reader's only clue that these rows came from a file this build
-            // may only partly understand (ADR-0064 decision 2).
-            if log.written_by_a_newer_version() {
+    let mut log_observation = LogObservation::Readable;
+    let (logged, evicted_sessions) = if strict {
+        match dir.read_for_ignores() {
+            Ok(ObservedLog::MissingAtStat) if !saw_record => {
+                log_observation = LogObservation::InitiallyAbsent;
+                (Vec::new(), 0)
+            }
+            Ok(ObservedLog::MissingAtStat) | Ok(ObservedLog::Vanished) => {
+                log_observation = LogObservation::Vanished;
                 warnings.push(format!(
-                    "the refusal log {} was written by a newer agent-vm; it is read but never \
-                     replaced, so a record this version cannot decode is not shown",
+                    "refusal log {} disappeared during discovery; socketless sessions may be \
+                     missing",
                     crate::one_line::path(&dir.record())
                 ));
+                (Vec::new(), 0)
             }
-            if let Some(damage) = &log.damaged {
-                warnings.push(format!(
-                    "the refusal log {} could not be used ({damage}); the sessions it held are \
-                     not listed here. It is moved to refusals.json.damaged and replaced by the \
-                     next session that writes",
-                    crate::one_line::path(&dir.record())
-                ));
+            Ok(ObservedLog::Present(log)) => {
+                if log.written_by_a_newer_version() {
+                    log_observation = LogObservation::Newer;
+                    warnings.push(newer_log_warning(dir));
+                }
+                if let Some(damage) = &log.damaged {
+                    log_observation = LogObservation::Damaged;
+                    warnings.push(damaged_log_warning(dir, damage));
+                }
+                (log.sessions, log.evicted_sessions)
             }
-            (log.sessions, log.evicted_sessions)
+            Err(error) => {
+                log_observation = LogObservation::Unreadable;
+                warnings.push(format!("could not read the refusal log: {error:#}"));
+                (Vec::new(), 0)
+            }
         }
-        Err(error) => {
-            warnings.push(format!("could not read the refusal log: {error:#}"));
-            (Vec::new(), 0)
+    } else {
+        match dir.read() {
+            Ok(log) => {
+                // A newer build's log is read, and never replaced.
+                if log.written_by_a_newer_version() {
+                    warnings.push(newer_log_warning(dir));
+                }
+                if let Some(damage) = &log.damaged {
+                    warnings.push(damaged_log_warning(dir, damage));
+                }
+                (log.sessions, log.evicted_sessions)
+            }
+            Err(error) => {
+                warnings.push(format!("could not read the refusal log: {error:#}"));
+                (Vec::new(), 0)
+            }
         }
     };
     Discovery {
@@ -1626,7 +2157,44 @@ pub(crate) async fn discover(dir: &SessionsDir, _now_ms: i64) -> Discovery {
         live_allowances,
         evicted_sessions,
         warnings,
+        directory,
+        log: log_observation,
+        unresolved,
+        directory_notice,
     }
+}
+
+/// The filename SIDs that must read as `not responding`, in listing order.
+fn resolved_unresponsive(
+    candidates: &[(PathBuf, SessionId)],
+    unresolved: &[(SessionId, ProbeIssue)],
+) -> Vec<SessionId> {
+    candidates
+        .iter()
+        .map(|(_, id)| id)
+        .filter(|id| {
+            unresolved
+                .iter()
+                .any(|(unresolved_id, _)| &unresolved_id == id)
+        })
+        .cloned()
+        .collect()
+}
+
+fn newer_log_warning(dir: &SessionsDir) -> String {
+    format!(
+        "the refusal log {} was written by a newer agent-vm; it is read but never replaced, so a \
+         record this version cannot decode is not shown",
+        crate::one_line::path(&dir.record())
+    )
+}
+
+fn damaged_log_warning(dir: &SessionsDir, damage: &crate::refusal::log::Damage) -> String {
+    format!(
+        "the refusal log {} could not be used ({damage}); the sessions it held are not listed \
+         here. It is moved to refusals.json.damaged and replaced by the next session that writes",
+        crate::one_line::path(&dir.record())
+    )
 }
 
 fn is_refused(error: &anyhow::Error) -> bool {

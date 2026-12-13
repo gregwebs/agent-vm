@@ -336,8 +336,16 @@ fn moot_suffix(ports: &[u16]) -> String {
     }
 }
 
+mod listing;
 #[cfg(test)]
 pub(crate) mod tests;
+
+// The read side of #904 PR 1 — everything a client needs to ask a session what it
+// adopted and to refuse a page it cannot use — is part of this module's public
+// surface, and only these names.
+pub(crate) use listing::{AdoptedIgnore, IgnorePage};
+#[cfg(test)]
+pub(crate) use listing::{PAGE_NAMES, WireSource};
 
 /// One row's mark: how many of its attempts were ignored, and which tool declared
 /// the ignore.

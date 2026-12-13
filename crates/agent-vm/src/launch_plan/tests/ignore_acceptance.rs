@@ -40,16 +40,26 @@ fn log_entry(
     }
 }
 
-/// The production `access` table over one project's sessions directory.
+/// The production `access` report over one project's sessions directory.
 async fn read_rows(
     sessions: &std::path::Path,
     project: &crate::project::ProjectDir,
+) -> (i32, String, String) {
+    read_rows_with(sessions, project, None).await
+}
+
+/// [`read_rows`] as one `access` subcommand, so the same pre-boot fixture can be
+/// read as adoption (`access ignores`) before any ingest, not only as refusals.
+async fn read_rows_with(
+    sessions: &std::path::Path,
+    project: &crate::project::ProjectDir,
+    command: Option<crate::access_cmd::AccessSubcommand>,
 ) -> (i32, String, String) {
     let dir = crate::refusal::log::SessionsDir::open(sessions)
         .expect("the sessions dir")
         .expect("the launch created it");
     let args = crate::access_cmd::Args {
-        command: None,
+        command,
         session: None,
         all: false,
     };
@@ -423,4 +433,192 @@ async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
         );
     }
     with.live.finish().await;
+}
+
+/// #904 PR 1: the listing answers from the **fold a launch actually adopted**,
+/// before any refusal exists, and a config edit after preparation changes
+/// nothing.
+///
+/// The shell affordance is the entry that carries the `default_tools` closure, so
+/// launching it makes the folded set one that includes an **inherited** name: the
+/// row's label is the tool that declared it, not the entry that launched.
+#[tokio::test]
+async fn prepared_launch_lists_folded_ignores_before_ingest() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("config.toml");
+    std::fs::write(
+        &user,
+        "default_tools = [\"helper\"]\n\n\
+         [[tools]]\nname = \"helper\"\ncommand = \"helper\"\n\
+         ignore_egress = [\"inherited.example.com\"]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let project_config = dir.path().join("absent-project.toml");
+    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+        Some(user.clone()),
+        project_config.clone(),
+    ))
+    .expect("the fixture config parses")
+    .into_launch_catalog()
+    .expect("the fixture catalog resolves");
+    let target = LaunchTarget::Tool {
+        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        tool_args: Vec::new(),
+    };
+    let (plan, _sink) = prepare_with(
+        &env,
+        target,
+        stub_image(),
+        env.args(&[]),
+        CredentialPreflight::none(),
+        false,
+    )
+    .await
+    .expect("the launch prepares");
+
+    let parts = plan.into_boot_parts();
+    let sessions = parts.session.sessions_dir();
+    let live = parts.resources.live;
+    let id = live.session_id().as_str().to_owned();
+    let modify = crate::project::ProjectDir::from_path_for_tests(dir.path()).unwrap();
+
+    // Before any refusal: the inherited name is listed, under the tool that
+    // declared it, and the report is the ignores table rather than the refusals
+    // one.
+    let ignores = || {
+        Some(crate::access_cmd::AccessSubcommand::Ignores(
+            crate::access_cmd::IgnoresArgs {
+                session: Some(id.clone()),
+            },
+        ))
+    };
+    let (status, out, err) = read_rows_with(&sessions, &modify, ignores()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("tool helper"), "the declaring tool: {out}");
+    assert!(out.contains("inherited.example.com"), "{out}");
+    assert!(out.contains("adopted"), "{out}");
+    assert!(
+        !out.contains("COUNT") && !out.contains("FIRST-SEEN"),
+        "no refusal row exists yet: {out}"
+    );
+
+    // The config changes after the launch prepared. The launch fixed its set
+    // before its first refusal, so the answer does not change.
+    std::fs::write(
+        &user,
+        "default_tools = [\"helper\"]\n\n\
+         [[tools]]\nname = \"helper\"\ncommand = \"helper\"\n\
+         ignore_egress = [\"changed.example.com\"]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (status, out, err) = read_rows_with(&sessions, &modify, ignores()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("inherited.example.com"), "{out}");
+    assert!(
+        !out.contains("changed.example.com"),
+        "a config edit cannot rewrite what this launch adopted: {out}"
+    );
+}
+
+/// A real config that names one hostname from **two tools** reaches the listing as
+/// one row under the first declarer.
+///
+/// `config.rs`'s fold is first-wins and `access_cmd/tests.rs` shows the first
+/// label, but the listing's set there enters through `DeclaredIgnores::for_tests`.
+/// This case closes that gap: two `[[tools]]` blocks, both carried by the same
+/// `default_tools` closure, through the real prepared launch to the rendered
+/// table. Under a last-wins fold the row would say `tool other`, and under a fold
+/// that kept both it would appear twice.
+#[tokio::test]
+async fn prepared_launch_lists_one_row_for_a_name_two_tools_declare() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("config.toml");
+    std::fs::write(
+        &user,
+        "default_tools = [\"helper\", \"other\"]\n\n\
+         [[tools]]\nname = \"helper\"\ncommand = \"helper\"\n\
+         ignore_egress = [\"shared.example.com\", \"helper.example.com\"]\n\n\
+         [[tools]]\nname = \"other\"\ncommand = \"other\"\n\
+         ignore_egress = [\"shared.example.com\", \"other.example.com\"]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+        Some(user),
+        dir.path().join("absent-project.toml"),
+    ))
+    .expect("the fixture config parses")
+    .into_launch_catalog()
+    .expect("the fixture catalog resolves");
+    let target = LaunchTarget::Tool {
+        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        tool_args: Vec::new(),
+    };
+    let (plan, _sink) = prepare_with(
+        &env,
+        target,
+        stub_image(),
+        env.args(&[]),
+        CredentialPreflight::none(),
+        false,
+    )
+    .await
+    .expect("the launch prepares");
+
+    let parts = plan.into_boot_parts();
+    let sessions = parts.session.sessions_dir();
+    let live = parts.resources.live;
+    let id = live.session_id().as_str().to_owned();
+    let project = crate::project::ProjectDir::from_path_for_tests(dir.path()).unwrap();
+    let command = || {
+        Some(crate::access_cmd::AccessSubcommand::Ignores(
+            crate::access_cmd::IgnoresArgs {
+                session: Some(id.clone()),
+            },
+        ))
+    };
+    let (status, out, err) = read_rows_with(&sessions, &project, command()).await;
+    assert_eq!(status, 0, "{out}{err}");
+
+    // The shared name: exactly one row, under the first declarer in fold order.
+    assert_eq!(
+        out.matches("shared.example.com").count(),
+        1,
+        "one destination, one row: {out}"
+    );
+    let shared = out
+        .lines()
+        .find(|line| line.ends_with("shared.example.com"))
+        .unwrap_or_else(|| panic!("no shared row in {out}"));
+    assert!(
+        shared.contains("tool helper"),
+        "the first declarer's label: {shared}"
+    );
+    assert!(
+        !shared.contains("tool other"),
+        "the second declarer must not relabel it: {shared}"
+    );
+    // Both tools still contribute their own names, so the closure really is the
+    // two-tool one and not a fixture that collapsed to a single member.
+    let helper = out
+        .lines()
+        .find(|line| line.ends_with("helper.example.com"))
+        .unwrap_or_else(|| panic!("helper's own name in {out}"));
+    assert!(helper.contains("tool helper"), "{helper}");
+    let other = out
+        .lines()
+        .find(|line| line.ends_with("other.example.com"))
+        .unwrap_or_else(|| panic!("other's own name in {out}"));
+    assert!(other.contains("tool other"), "{other}");
+    assert_eq!(
+        out.matches("adopted").count(),
+        3,
+        "three destinations: {out}"
+    );
 }

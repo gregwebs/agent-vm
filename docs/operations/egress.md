@@ -581,6 +581,13 @@ request on 443 allows that traffic, an ignored eligible TLS refusal on 8443 is
 quiet and marked, and a plain HTTP `Host` attempt on 8443 is still announced. See
 [Ignoring a refused hostname](refusals.md#ignoring-a-refused-hostname).
 
+`agent-vm access ignores` is the read that shows this per session: the names a
+launch adopted, and the ports of **applied** authority that already cover them
+(`moot: TLS port 443`). It is not `access egress`: adoption is what a launch
+declared, coverage is what its runtime applied, and a grant that covers a name
+produces no refusal row at all. A queued grant makes nothing moot. See
+[Seeing what a running session ignored](refusals.md#seeing-what-a-running-session-ignored).
+
 The report that **does** print is about an **image's** declared hosts, below:
 those are requests, never authority, and the launch continues. Its coverage check
 is lookup-free and syntactic, not a promise of connectivity, and the same check

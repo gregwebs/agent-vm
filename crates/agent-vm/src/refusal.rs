@@ -840,6 +840,18 @@ impl SessionRefusals {
         self.snapshot.clone()
     }
 
+    /// One bounded page of this launch's adopted ignores (#904 PR 1).
+    ///
+    /// A read: the set was fixed before the first refusal and nothing here can
+    /// change it. Copied under the caller's lock and encoded after it is released,
+    /// so a page never holds the ingest lock across I/O.
+    pub(crate) fn ignore_page(
+        &self,
+        after: Option<&crate::ignores::IgnoredName>,
+    ) -> crate::ignores::IgnorePage {
+        self.ignores.page(&self.snapshot.info.id, after)
+    }
+
     /// Fold one runtime record in: the update to publish, plus whether this
     /// attempt is *announced*, which is what the once-per-session hint needs.
     ///

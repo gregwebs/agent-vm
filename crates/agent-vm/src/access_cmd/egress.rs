@@ -5,8 +5,8 @@
 use anyhow::{Context as _, Result};
 
 use super::{
-    EgressArgs, Row, SessionState, escape, parse_session_flag, socket_of, unknown_session,
-    write_columns,
+    Candidate, EgressArgs, Row, SessionState, candidates, escape, parse_session_flag, socket_of,
+    unknown_session, write_columns,
 };
 use crate::effective_egress::EffectiveEgress;
 use crate::refusal::SessionId;
@@ -31,41 +31,6 @@ pub(super) fn in_guest(lookup: impl Fn(&str) -> Option<String>) -> bool {
 pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
     writeln!(err, "{HOST_ONLY}").context("writing the host-only message")?;
     Ok(1)
-}
-
-/// One session `access egress` can name: every listed row, plus each
-/// unresponsive socket the log has no record of yet.
-struct Candidate {
-    id: SessionId,
-    state: SessionState,
-}
-
-impl Candidate {
-    fn is_active(&self) -> bool {
-        self.state.is_active()
-    }
-}
-
-/// `sessions` as `access` lists them, widened by `discovery.unresponsive` IDs
-/// that have no row (labelled `not responding`). Local to this command: no
-/// other command's output changes.
-fn candidates(sessions: &[Row], discovery: &Discovery) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = sessions
-        .iter()
-        .map(|row| Candidate {
-            id: row.snapshot.info.id.clone(),
-            state: row.state,
-        })
-        .collect();
-    for id in &discovery.unresponsive {
-        if !candidates.iter().any(|candidate| &candidate.id == id) {
-            candidates.push(Candidate {
-                id: id.clone(),
-                state: SessionState::NotResponding,
-            });
-        }
-    }
-    candidates
 }
 
 pub(super) async fn run_egress(

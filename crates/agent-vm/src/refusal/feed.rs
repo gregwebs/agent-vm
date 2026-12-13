@@ -126,6 +126,15 @@ impl LiveRefusals {
         self.lock().session.snapshot()
     }
 
+    /// One bounded page of this launch's adopted ignores, copied under the lock
+    /// and encoded by the caller after it is released (#904 PR 1).
+    pub(crate) fn ignore_page(
+        &self,
+        after: Option<&crate::ignores::IgnoredName>,
+    ) -> crate::ignores::IgnorePage {
+        self.lock().session.ignore_page(after)
+    }
+
     /// A snapshot and a subscription taken together: the one handoff that
     /// neither loses an update nor repeats one.
     pub(crate) fn subscribe(&self) -> (SessionSnapshot, broadcast::Receiver<super::Update>) {

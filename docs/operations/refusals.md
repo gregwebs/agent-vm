@@ -221,6 +221,93 @@ What that changes, and what it does not:
 See [ADR-0088](../adr/0088-ignored-destinations.md), and
 [`ignore_egress`](../../USAGE.md#tools) for the field.
 
+### Seeing what a running session ignored
+
+`agent-vm access ignores [--session ID]` lists the destinations a launch
+**adopted**, per session and per source, whether or not anything has been refused
+yet:
+
+Captured from a two-launch fixture (each launch draws its own session ID):
+
+```text
+$ agent-vm access ignores
+Scope: sessions observed through project sockets and the retained refusal log. Sessions without either may be missing.
+SESSION   SOURCE    ADOPTION  COVERAGE               DESTINATION
+57c465b5  tool agy  adopted   moot: TLS port 443     aicode.googleapis.com
+57c465b5  tool agy  adopted   no applied name grant  play.googleapis.com
+SESSION   SOURCE      ADOPTION  COVERAGE             DESTINATION
+e309ff06  tool build  adopted   moot: TLS port 8443  www.gstatic.com
+```
+
+Each session is its own block, sorted by session ID, because the columns are per
+session and a reader compares one session's rows with another's.
+
+Two observations are joined here, never one number:
+
+```text
+declaration (ignore_egress, folded at launch)   applied authority (the runtime)
+        │                                               │
+        ▼                                               ▼
+   adopted sources                             TLS ports already granted
+        └──────────────► one row per name ◄─────────────┘
+                     ADOPTION + COVERAGE
+```
+
+- **Adoption** is what the launch fixed before its first refusal. The tool label
+  is the **first declaring tool in fold order**, clipped visibly
+  (`tool agy (label clipped)`) when it has to be shortened, and a name two tools
+  ignore is still one destination under the first declarer. A config edit made
+  after the launch prepared changes nothing here: relaunch to change it. Two
+  launches can therefore give different answers, and naming one never imports the
+  other's sources.
+- **Coverage** is that session's **applied** authority, per port. `moot: TLS port
+  443` means the runtime holds an applied **hostname grant** for that name on TLS
+  port 443, so an ignore has nothing of its own to act on there. `no applied name
+  grant` means no applied row names it, so an eligible refusal stays quiet.
+  `starting; no applied grant` means the runtime has not attached yet. `unknown`
+  means the authority could not be read or contradicted itself.
+
+  The cell is a fact about **that grant row**, and nothing more. It is not a
+  promise about connectivity: a credential rule, a GitHub repository rule, a
+  policy lock or a platform decision can still refuse the attempt, and the
+  listing evaluates no attempt at all. It is not a promise about the port either:
+  a plain HTTP `Host` attempt of the same name on 443 is still announced, because
+  no allowance can name a plain-HTTP port. `access egress` is the command that
+  shows what a session may reach.
+
+A grant is port-scoped, so a name can be moot on 443 and still ignored on 8443.
+A queued grant makes nothing moot: it has not reached the runtime. An authority
+whose revision is impossible is `unknown`, not a grant: no policy revision at all
+for a row that claims to be applied, `policy_revision: 0`, a live swap below
+revision 2 (the runtime attaches at 1 and confirms a swap at 2 or later), or a row
+applied above the revision the session reached.
+
+**Scope.** Without `--session`, the report starts with the scope line above and
+covers the sessions it can observe through this project's control sockets and its
+retained refusal log. There is no registry: a launch that wrote no socket and no
+retained heartbeat is invisible, and even a healthy log can evict a session whose
+launcher is still running. So:
+
+- a project with no sessions directory prints the scope line and `No running
+  session observed in this project.` and exits 0, creating nothing;
+- a damaged, unreadable or newer refusal log, a directory that disappeared after
+  it was opened, a socket that refused the connection, or any session whose
+  ignored destinations could not be read makes the project-wide result
+  **incomplete**: verified sessions are still listed, the reason is on stderr,
+  and the exit status is 1. A zero status covers only the observed set;
+- `--session ID` is that session's own answer. A verified live answer exits 0 even
+  while unrelated sessions, the directory or the log are failing; a session that
+  cannot answer says `ignored destinations unknown: …` and exits 1, and a session
+  whose status cannot be established at all says so rather than guessing from the
+  log.
+
+**Read-only.** Listing an ignore creates and changes nothing: no
+`allowances.json`, no `ignores.json`, no refusal snapshot, no assembled policy,
+and no VM, image, valid tool config or credential lookup is needed to run it. This
+release ships only the read; stopping announcements from a refusal ID, and
+remembering that choice per project, remain
+[#904](https://github.com/gregwebs/agent-vm/issues/904) itself.
+
 ### Answering a refusal in the terminal
 
 A **direct command launched on a terminal** gets an in-terminal question about

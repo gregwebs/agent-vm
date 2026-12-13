@@ -1452,24 +1452,13 @@ async fn start_fixture(
     root: &Path,
     updater: Option<crate::allowances::PolicyUpdater>,
 ) -> crate::session_control::LiveSession {
-    let session = project(root);
-    let project = live_project(root);
-    let store = crate::allowances::StoreHandle::at_for_tests(&root.join("allowances-store"));
-    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-    let live = crate::session_control::LiveSession::start(
-        &session,
-        crate::session_control::LiveSetup {
-            project: &project,
-            store,
-            plan,
-            ignores: crate::ignores::DeclaredIgnores::default(),
-        },
+    start_fixture_with_ignores(
+        root,
+        &[],
+        updater,
+        crate::ignores::DeclaredIgnores::default(),
     )
-    .await;
-    if let Some(updater) = updater {
-        live.allowances().attach_updater(updater);
-    }
-    live
+    .await
 }
 
 /// Ingest one `tcp-syn` denial and return its refusal ID.
@@ -2049,6 +2038,10 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
         live_allowances: vec![(id.clone(), snap)],
         evicted_sessions: 0,
         warnings: Vec::new(),
+        directory: crate::session_control::DirectoryObservation::Enumerated,
+        log: crate::session_control::LogObservation::Readable,
+        unresolved: Vec::new(),
+        directory_notice: None,
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -2657,6 +2650,23 @@ async fn start_fixture_plan(
     allow_egress: &[&str],
     updater: Option<crate::allowances::PolicyUpdater>,
 ) -> crate::session_control::LiveSession {
+    start_fixture_with_ignores(
+        root,
+        allow_egress,
+        updater,
+        crate::ignores::DeclaredIgnores::default(),
+    )
+    .await
+}
+
+/// [`start_fixture_plan`] with the launch's declared ignores fixed before the
+/// feed follows anything — the only moment a launch can fix them.
+async fn start_fixture_with_ignores(
+    root: &Path,
+    allow_egress: &[&str],
+    updater: Option<crate::allowances::PolicyUpdater>,
+    ignores: crate::ignores::DeclaredIgnores,
+) -> crate::session_control::LiveSession {
     let session = project(root);
     let project = live_project(root);
     let store = crate::allowances::StoreHandle::at_for_tests(&root.join("allowances-store"));
@@ -2667,7 +2677,7 @@ async fn start_fixture_plan(
             project: &project,
             store,
             plan,
-            ignores: crate::ignores::DeclaredIgnores::default(),
+            ignores,
         },
     )
     .await;
@@ -3335,4 +3345,1350 @@ async fn ignored_rows_are_marked_with_their_tool_on_running_and_ended_sessions()
         plain_row.contains("session ended; run `agent-vm access allow aaaaaaa4"),
         "{plain_row}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `access ignores` (#904 PR 1)
+// ---------------------------------------------------------------------------
+
+fn ignores_request(session: Option<&str>) -> AccessSubcommand {
+    AccessSubcommand::Ignores(IgnoresArgs {
+        session: session.map(str::to_owned),
+    })
+}
+
+/// [`run_command`] with the sessions directory the caller already opened, which
+/// is how the R3/D cases drive a directory that changed after `open`.
+async fn run_command_at(
+    dir: Option<&SessionsDir>,
+    root: &Path,
+    command: AccessSubcommand,
+) -> (i32, String, String) {
+    let args = Args {
+        command: Some(command),
+        session: None,
+        all: false,
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run_in(
+        dir,
+        &live_project(root),
+        &args,
+        &crate::allowances::ProjectView::empty(),
+        NOW,
+        &mut out,
+        &mut err,
+    )
+    .await
+    .expect("the command succeeds");
+    (
+        status,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// A socket that is **bound but never listening**: a connect is refused with
+/// `ECONNREFUSED` while the file stays on disk. `UnixListener` cannot express
+/// that state, and it is the whole R1 fixture.
+fn refused_socket(dir: &SessionsDir, id: &SessionId) -> std::os::fd::OwnedFd {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("a unix socket");
+    let address = SocketAddrUnix::new(dir.socket_path(id)).expect("a socket path");
+    bind(&fd, &address).expect("a bound, unlistening socket");
+    fd
+}
+
+/// Every row of `out` that names `id` in the SESSION column.
+fn rows_for<'a>(out: &'a str, id: &str) -> Vec<&'a str> {
+    out.lines()
+        .filter(|line| line.starts_with(id) || line.split_whitespace().next() == Some(id))
+        .collect()
+}
+
+#[tokio::test]
+async fn ignores_lists_each_live_source_before_any_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    // Two launches adopt `x.example` from different tools, and `x.example` is also
+    // declared in two spellings in the first: one destination, one row.
+    let one = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        // Two declarers of one name, in one launch: the first wins, and the
+        // second is not a second row.
+        crate::ignores::DeclaredIgnores::for_tests(&[
+            ("X.Example.", "agy"),
+            ("z.example", "agy"),
+            ("x.example", "build"),
+        ]),
+    )
+    .await;
+    let two = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "build")]),
+    )
+    .await;
+    let empty = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::default(),
+    )
+    .await;
+    let (one_id, two_id, empty_id) = (
+        one.id().as_str().to_owned(),
+        two.id().as_str().to_owned(),
+        empty.id().as_str().to_owned(),
+    );
+
+    // No refusal has been ingested: this lists adoption, not inference.
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(None),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.starts_with(super::ignores::SCOPE),
+        "an unqualified report is qualified: {out}"
+    );
+    assert!(out.contains("SESSION"), "{out}");
+    assert!(out.contains("SOURCE"), "{out}");
+    assert!(out.contains("ADOPTION"), "{out}");
+    assert!(out.contains("COVERAGE"), "{out}");
+    assert!(out.contains("DESTINATION"), "{out}");
+    // Each session names its own first declarer, and neither imports the other's.
+    let one_rows = rows_for(&out, &one_id);
+    assert_eq!(one_rows.len(), 2, "{out}");
+    assert!(one_rows.iter().all(|row| row.contains("tool agy")), "{out}");
+    assert!(
+        one_rows.iter().any(|row| row.ends_with("x.example")),
+        "{out}"
+    );
+    assert!(
+        one_rows.iter().any(|row| row.ends_with("z.example")),
+        "{out}"
+    );
+    let two_rows = rows_for(&out, &two_id);
+    assert_eq!(two_rows.len(), 1, "{out}");
+    assert!(two_rows[0].contains("tool build"), "{out}");
+    assert!(two_rows[0].ends_with("x.example"), "{out}");
+    // A confirmed empty set says so, and is not an error.
+    assert!(
+        out.contains(&format!("Session {empty_id}: no ignored destinations.")),
+        "{out}"
+    );
+
+    // The selector: one session, no scope line, no other session's rows.
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(Some(&two_id)),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(!out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(!out.contains(&one_id), "{out}");
+    assert!(rows_for(&out, &two_id)[0].contains("tool build"), "{out}");
+
+    // A socket-only peer with no retained log row stays visible, and its own
+    // refusal is the one reason printed.
+    let refused = SessionId::parse("0000dead").unwrap();
+    let held = refused_socket(&session_dir(root.path()), &refused);
+    for (label, selector, expected) in [
+        ("unqualified", None, 1),
+        ("named", Some("0000dead"), 1),
+        // An unrelated failed peer cannot discredit a verified live answer.
+        ("healthy sibling", Some(two_id.as_str()), 0),
+    ] {
+        let (status, out, err) = run_command_at(
+            Some(&session_dir(root.path())),
+            root.path(),
+            ignores_request(selector),
+        )
+        .await;
+        assert_eq!(status, expected, "{label}: {out}{err}");
+        if label != "healthy sibling" {
+            assert!(
+                err.contains(
+                    "Session 0000dead: ignored destinations unknown: control socket refused connection"
+                ),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                err.matches("Session 0000dead").count(),
+                1,
+                "{label}: one bounded reason, not a second generic peer error: {err}"
+            );
+        }
+    }
+    // R1: the strict mode never unlinks the socket it could not reach.
+    assert!(
+        std::fs::symlink_metadata(session_dir(root.path()).socket_path(&refused)).is_ok(),
+        "a refused socket is retained, not cleaned up"
+    );
+    // The healthy rows survived the failure.
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(Some(&one_id)),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(rows_for(&out, &one_id).len(), 2, "{out}");
+
+    // A fresh socketless session and an ended one are observed, and neither is a
+    // live answer. The refused fixture is removed first so this phase's status
+    // has one cause.
+    drop(held);
+    std::fs::remove_file(session_dir(root.path()).socket_path(&refused)).unwrap();
+    let dir = session_dir(root.path());
+    let mut socketless = snapshot(
+        "0000beef",
+        NOW - 10_000,
+        vec![entry("aaaa0001", address("203.0.113.9", 443), NOW - 5_000)],
+    );
+    socketless.info.socket = false;
+    socketless.heartbeat_ms = Some(NOW);
+    dir.write(&socketless, NOW).unwrap();
+    let mut ended = snapshot(
+        "0000cafe",
+        NOW - 20_000,
+        vec![entry("aaaa0002", address("203.0.113.8", 443), NOW - 15_000)],
+    );
+    ended.ended_ms = Some(NOW - 15_000);
+    dir.write(&ended, NOW).unwrap();
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(None),
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("Session 0000beef: ignored destinations unknown: control socket missing"),
+        "{err}"
+    );
+    // An ended session is not a *running* session, so an unqualified report
+    // neither lists it nor fails because of it.
+    assert!(!out.contains("0000cafe"), "{out}");
+    assert!(!err.contains("0000cafe"), "{err}");
+    // Naming it reports the observed state, and says it is not a live answer.
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(Some("0000cafe")),
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("Session 0000cafe: ignored destinations unknown: the session has ended"),
+        "{err}"
+    );
+
+    // A malformed selector is the shared flag error, and costs nothing.
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(Some("nope")),
+    )
+    .await;
+    assert_eq!(status, 1);
+    assert!(
+        err.contains("`--session` takes an 8-hex session ID"),
+        "{err}"
+    );
+    assert!(out.is_empty(), "{out}");
+
+    one.finish().await;
+    two.finish().await;
+    empty.finish().await;
+}
+
+/// One `EffectiveEgress` row, for the join's unit cases.
+fn egress_row(
+    source: crate::effective_egress::RowSource,
+    name: &str,
+    ports: crate::effective_egress::RowPorts,
+    status: crate::effective_egress::RowStatus,
+) -> crate::effective_egress::EgressRow {
+    crate::effective_egress::EgressRow {
+        destination: crate::effective_egress::RowDestination::Hostname {
+            name: name.to_owned(),
+        },
+        ports,
+        via: None,
+        source,
+        status,
+    }
+}
+
+fn tls(ports: &[u16]) -> crate::effective_egress::RowPorts {
+    crate::effective_egress::RowPorts::Tls {
+        ports: ports.to_vec(),
+    }
+}
+
+fn authority(
+    rows: Vec<crate::effective_egress::EgressRow>,
+) -> crate::effective_egress::EffectiveEgress {
+    crate::effective_egress::EffectiveEgress {
+        policy_revision: Some(2),
+        rows,
+        dns: crate::effective_egress::DnsAuthorization::Denied,
+        narrowing: crate::effective_egress::EgressNarrowing::default(),
+    }
+}
+
+/// The join is applied authority, per attempt: every tier that can be applied,
+/// every port, and nothing else.
+#[test]
+fn ignores_join_every_applied_tier_and_no_other_row() {
+    use super::ignores::{Coverage, applied_ports, coverage_cell, coverage_of};
+    use crate::effective_egress::{EgressGroup, RowDestination, RowPorts, RowSource, RowStatus};
+
+    // The five tiers an ignore can be moot against, one name each.
+    let rows = vec![
+        egress_row(
+            RowSource::PersistedGrant,
+            "a.example",
+            tls(&[443]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "b.example",
+            tls(&[8443]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AuthorizedTool,
+            "c.example",
+            tls(&[443]),
+            RowStatus::AppliedAt { revision: 2 },
+        ),
+        egress_row(
+            RowSource::ProjectAllowance,
+            "d.example",
+            tls(&[443]),
+            RowStatus::Applied,
+        ),
+        // A session allowance confirmed by a live swap, at the revision this
+        // session reached: `applied-at` may never exceed `policy_revision`.
+        egress_row(
+            RowSource::SessionAllowance,
+            "e.example",
+            tls(&[443]),
+            RowStatus::AppliedAt { revision: 2 },
+        ),
+        // Duplicate and unsorted ports: one name, ascending, deduplicated.
+        egress_row(
+            RowSource::AllowEgress,
+            "f.example",
+            tls(&[8443, 443, 8443]),
+            RowStatus::Applied,
+        ),
+        // A queued grant has not reached the runtime: it marks nothing moot.
+        egress_row(
+            RowSource::SessionAllowance,
+            "queued.example",
+            tls(&[443]),
+            RowStatus::Queued,
+        ),
+        // One name, an applied 443 and a queued 8443: only 443 is moot.
+        egress_row(
+            RowSource::AllowEgress,
+            "g.example",
+            tls(&[443]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::SessionAllowance,
+            "g.example",
+            tls(&[8443]),
+            RowStatus::Queued,
+        ),
+        // An address and a group are not names an ignore can recognise.
+        crate::effective_egress::EgressRow {
+            destination: RowDestination::Address {
+                network: "203.0.113.10/32".to_owned(),
+            },
+            ports: RowPorts::Address {
+                transport: Some(crate::effective_egress::WireTransport::Tcp),
+                port: Some(443),
+            },
+            via: None,
+            source: RowSource::AllowHost,
+            status: RowStatus::Applied,
+        },
+        crate::effective_egress::EgressRow {
+            destination: RowDestination::Group {
+                group: EgressGroup::Internet,
+            },
+            ports: RowPorts::All,
+            via: None,
+            source: RowSource::AllowInternetEgress,
+            status: RowStatus::Applied,
+        },
+    ];
+    let grants = applied_ports(&authority(rows)).expect("a consistent authority");
+    let names: Vec<&str> = grants.keys().map(|name| name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "a.example",
+            "b.example",
+            "c.example",
+            "d.example",
+            "e.example",
+            "f.example",
+            "g.example"
+        ],
+        "every applied name tier, and no queued or non-name row"
+    );
+    assert_eq!(
+        grants[&crate::ignores::IgnoredName::parse("f.example").unwrap()],
+        [443u16, 8443].into_iter().collect(),
+        "ports are sorted and deduplicated"
+    );
+    assert!(!grants.contains_key(&crate::ignores::IgnoredName::parse("queued.example").unwrap()));
+
+    // A contradictory row is unknown, never an empty map: dropping it would
+    // claim the name is not granted.
+    for bad in [
+        egress_row(
+            RowSource::AllowEgress,
+            "a.example",
+            RowPorts::Address {
+                transport: None,
+                port: None,
+            },
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "a.example",
+            tls(&[]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "a.example",
+            tls(&[0]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "A.Example",
+            tls(&[443]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "a.example:443",
+            tls(&[443]),
+            RowStatus::Applied,
+        ),
+        egress_row(
+            RowSource::AllowEgress,
+            "a.example",
+            tls(&[443]),
+            RowStatus::AppliedAt { revision: 1 },
+        ),
+    ] {
+        assert!(
+            applied_ports(&authority(vec![bad.clone()])).is_err(),
+            "{bad:?}"
+        );
+        assert!(matches!(
+            coverage_of(&authority(vec![bad])),
+            Coverage::Unknown
+        ));
+    }
+
+    // Revisions are checked against the session's own policy revision, not per
+    // row: a revision is a monotone counter, and a row cannot have been applied
+    // at one the session never reached. Each of these would otherwise print a
+    // confident `moot` from an impossible authority.
+    let moot_row = |revision| {
+        vec![egress_row(
+            RowSource::AllowEgress,
+            "a.example",
+            tls(&[443]),
+            revision,
+        )]
+    };
+    for (why, policy_revision, row, reason) in [
+        (
+            "no revision at all",
+            None,
+            RowStatus::Applied,
+            "without a policy revision",
+        ),
+        (
+            "revision zero",
+            Some(0),
+            RowStatus::Applied,
+            "impossible policy revision",
+        ),
+        (
+            "applied-at above the session",
+            Some(2),
+            RowStatus::AppliedAt { revision: 3 },
+            "revision this session never reached",
+        ),
+        (
+            "applied-at 7 under revision 2",
+            Some(2),
+            RowStatus::AppliedAt { revision: 7 },
+            "revision this session never reached",
+        ),
+        (
+            "applied-at 2 under revision 1",
+            Some(1),
+            RowStatus::AppliedAt { revision: 2 },
+            "revision this session never reached",
+        ),
+    ] {
+        let mut view = authority(moot_row(row));
+        view.policy_revision = policy_revision;
+        assert!(applied_ports(&view).is_err(), "{why}");
+        let (coverage, named) = super::ignores::coverage_and_reason(&view);
+        assert!(
+            matches!(coverage, Coverage::Unknown),
+            "{why} is not a confident answer"
+        );
+        // The specific reason reaches the reader instead of the generic sentence.
+        let named = named.unwrap_or_else(|| panic!("{why} must name its reason"));
+        assert!(named.contains(reason), "{why}: {named}");
+    }
+    // The valid cases: plain `applied` under any attached revision, and
+    // `applied-at` equal to the session's own revision.
+    for (policy_revision, row) in [
+        (Some(1), RowStatus::Applied),
+        (Some(2), RowStatus::Applied),
+        (Some(2), RowStatus::AppliedAt { revision: 2 }),
+        (Some(9), RowStatus::AppliedAt { revision: 4 }),
+    ] {
+        let mut view = authority(moot_row(row));
+        view.policy_revision = policy_revision;
+        assert!(
+            matches!(coverage_of(&view), Coverage::Known(_)),
+            "{row:?} at {policy_revision:?} is a grant this session reached"
+        );
+    }
+
+    // Nothing attached yet is `starting`, and it says so rather than "no grant".
+    let mut starting = authority(vec![egress_row(
+        RowSource::SessionAllowance,
+        "a.example",
+        tls(&[443]),
+        RowStatus::Queued,
+    )]);
+    starting.policy_revision = None;
+    assert!(matches!(coverage_of(&starting), Coverage::Starting));
+    let name = crate::ignores::IgnoredName::parse("a.example").unwrap();
+    assert_eq!(
+        coverage_cell(&name, &coverage_of(&starting)),
+        "starting; no applied grant"
+    );
+
+    // An applied row under no revision is a contradiction, not an authority.
+    let mut impossible = authority(Vec::new());
+    impossible.policy_revision = None;
+    impossible.rows.push(egress_row(
+        RowSource::AllowEgress,
+        "a.example",
+        tls(&[443]),
+        RowStatus::Applied,
+    ));
+    assert!(matches!(coverage_of(&impossible), Coverage::Unknown));
+
+    // The cells: one port, several sorted ports, and no grant at all.
+    let grants = Coverage::Known(grants);
+    let a = crate::ignores::IgnoredName::parse("a.example").unwrap();
+    let f = crate::ignores::IgnoredName::parse("f.example").unwrap();
+    let none = crate::ignores::IgnoredName::parse("nothing.example").unwrap();
+    assert_eq!(coverage_cell(&a, &grants), "moot: TLS port 443");
+    assert_eq!(coverage_cell(&f, &grants), "moot: TLS ports 443/8443");
+    assert_eq!(coverage_cell(&none, &grants), "no applied name grant");
+    assert_eq!(coverage_cell(&a, &Coverage::Unknown), "unknown");
+
+    // A destination with more ports than the padded cell holds: a whole-port
+    // prefix that always fits, and a pointer to the rest. Never half a port.
+    let wide: std::collections::BTreeSet<u16> = (1..=4000u16).collect();
+    let mut wide_grants = std::collections::BTreeMap::new();
+    wide_grants.insert(a.clone(), wide.clone());
+    let cell = coverage_cell(&a, &Coverage::Known(wide_grants));
+    assert!(cell.len() <= 120, "the padded cell budget: {cell}");
+    assert!(cell.ends_with("more; see access egress"), "{cell}");
+    assert!(
+        cell.strip_prefix("moot: TLS ports ")
+            .unwrap()
+            .split('+')
+            .next()
+            .unwrap()
+            .split('/')
+            .all(|port| !port.is_empty() && port.parse::<u16>().is_ok()),
+        "no half port: {cell}"
+    );
+}
+
+/// The join in the real command: a launch's own authority marks only the names
+/// and ports it applied, and a queued grant stays out of it until the runtime
+/// confirms it.
+///
+/// The launch intercepts 443 **and** 8443 (`network.rs`'s intercepted-port set is
+/// launch-wide), so `a.example` can really gain 8443 at runtime — the constraint
+/// is that no launch can *add* a port after boot, not that a name cannot hold two.
+/// The `access ignores` report for one session, over `root`'s sessions directory.
+async fn read_ignores(root: &Path, id: &str) -> (i32, String, String) {
+    let dir = session_dir(root);
+    run_command_at(Some(&dir), root, ignores_request(Some(id))).await
+}
+
+#[tokio::test]
+async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
+    let root = tempfile::tempdir().unwrap();
+    // Two names, one intercepted port each, in one launch: 443 and 8443 are both
+    // intercepted for the whole session.
+    let live = start_fixture_with_ignores(
+        root.path(),
+        &["tcp://a.example:443", "tcp://b.example:8443"],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("a.example", "agy"), ("b.example", "agy")]),
+    )
+    .await;
+    let id = live.id().as_str().to_owned();
+
+    let list = |out: &str, name: &str| -> String {
+        out.lines()
+            .find(|line| line.starts_with(&id) && line.ends_with(name))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no row for {name} in {out}"))
+    };
+
+    // Queued before the runtime attaches: the grant has not reached it yet.
+    let queued = live
+        .allowances()
+        .grant(
+            live.refusals().as_ref().expect("a feed").as_ref(),
+            None,
+            Some("tcp://a.example:8443"),
+            crate::allowances::GrantScope::Session,
+            NOW,
+        )
+        .await;
+    assert!(
+        matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    // The runtime attaches with the configured rows applied and the session grant
+    // still queued. The listing must show `a.example` on 443 only.
+    let updater = Arc::new(Updater::default());
+    live.allowances().attach_updater(updater.handle());
+    let (status, out, err) = read_ignores(root.path(), &id).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        list(&out, "a.example").contains("moot: TLS port 443"),
+        "the applied 443 only: {out}"
+    );
+    assert!(
+        !list(&out, "a.example").contains("8443"),
+        "a queued 8443 makes nothing moot: {out}"
+    );
+    assert!(
+        list(&out, "b.example").contains("moot: TLS port 8443"),
+        "{out}"
+    );
+
+    // The flush promotes the queued grant, and the next listing reflects the new
+    // authority — on `a.example` only.
+    assert!(
+        live.allowances().flush_queued().await.is_empty(),
+        "the queued grant flushed without a failure"
+    );
+    let (status, out, err) = read_ignores(root.path(), &id).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        list(&out, "a.example").contains("moot: TLS ports 443/8443"),
+        "the flushed 8443 is moot beside 443: {out}"
+    );
+    assert!(
+        list(&out, "b.example").contains("moot: TLS port 8443"),
+        "the other name's ports did not move: {out}"
+    );
+
+    // A live revoke takes it away again, and still not from the other name.
+    let revoke = live
+        .allowances()
+        .revoke(
+            &crate::egress_policy::Allowance::parse("tcp://a.example:8443").unwrap(),
+            crate::allowances::RevokeScope::Session,
+        )
+        .await;
+    assert!(
+        matches!(revoke, crate::allowances::RevokeResult::Revoked { .. }),
+        "{revoke:?}"
+    );
+    let (status, out, err) = read_ignores(root.path(), &id).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        list(&out, "a.example").contains("moot: TLS port 443"),
+        "back to the applied 443 only: {out}"
+    );
+    assert!(!list(&out, "a.example").contains("8443"), "{out}");
+    assert!(
+        list(&out, "b.example").contains("moot: TLS port 8443"),
+        "{out}"
+    );
+    live.finish().await;
+}
+
+/// The record's bytes, inode and modification time: what "nothing changed" means
+/// for a file.
+struct FileFacts {
+    bytes: Vec<u8>,
+    inode: u64,
+    modified: std::time::SystemTime,
+}
+
+fn file_facts(path: &Path) -> FileFacts {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    FileFacts {
+        bytes: std::fs::read(path).unwrap(),
+        inode: metadata.ino(),
+        modified: metadata.modified().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn ignores_cannot_change_the_session_or_files() {
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture_with_ignores(
+        root.path(),
+        &["a.example.com"],
+        Some(updater.handle()),
+        crate::ignores::DeclaredIgnores::for_tests(&[("a.example.com", "agy")]),
+    )
+    .await;
+    let id = live.id().as_str().to_owned();
+    let dir = session_dir(root.path());
+    let record = file_facts(&dir.record());
+    let feed_before = live.refusals().unwrap().snapshot();
+    let allowances_before = live.allowances().snapshot();
+    let calls_before = updater.calls.load(Ordering::SeqCst);
+
+    for selector in [None, Some(id.as_str())] {
+        let (status, out, err) =
+            run_command_at(Some(&dir), root.path(), ignores_request(selector)).await;
+        assert_eq!(status, 0, "{out}{err}");
+        assert!(out.contains("a.example.com"), "{out}");
+    }
+
+    let record_after = file_facts(&dir.record());
+    assert_eq!(record_after.bytes, record.bytes, "the record's bytes");
+    assert_eq!(
+        record_after.inode, record.inode,
+        "the record is the same file"
+    );
+    assert_eq!(
+        record_after.modified, record.modified,
+        "the record was not rewritten"
+    );
+    assert_eq!(
+        live.refusals().unwrap().snapshot(),
+        feed_before,
+        "no entry, counter or revision moved"
+    );
+    assert_eq!(
+        live.allowances().snapshot(),
+        allowances_before,
+        "no grant tier moved"
+    );
+    assert_eq!(
+        updater.calls.load(Ordering::SeqCst),
+        calls_before,
+        "the runtime was never asked"
+    );
+    // Reading adoption never opens a store and never creates one.
+    assert!(
+        !root
+            .path()
+            .join("allowances-store")
+            .join("allowances.json")
+            .exists(),
+        "no allowance record was created"
+    );
+    for candidate in [
+        dir.path().join("ignores.json"),
+        root.path().join("ignores.json"),
+        root.path()
+            .join(".config")
+            .join("agent-vm")
+            .join("ignores.json"),
+    ] {
+        assert!(
+            !candidate.exists(),
+            "{} was created",
+            crate::one_line::path(&candidate)
+        );
+    }
+    live.finish().await;
+}
+
+#[tokio::test]
+async fn ignores_retains_refused_socket_without_log() {
+    // The endpoint is genuinely refused: a bound socket with no `listen`.
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let a = SessionId::parse("0000aaaa").unwrap();
+    let held = refused_socket(&dir, &a);
+    let error = tokio::net::UnixStream::connect(dir.socket_path(&a))
+        .await
+        .expect_err("a bound, unlistening socket refuses");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "the fixture is a refusal, not a timeout"
+    );
+
+    // Alone: no log row at all, yet not an absent project and not an empty one.
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(!out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(
+        err.contains(
+            "Session 0000aaaa: ignored destinations unknown: control socket refused connection"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains(super::ignores::INCOMPLETE),
+        "an unresolved peer is incomplete discovery: {err}"
+    );
+    assert_eq!(
+        err.matches("Session 0000aaaa").count(),
+        1,
+        "one reason, not a generic peer error as well: {err}"
+    );
+    // Strict discovery keeps the socket; only the legacy path unlinks a stale one.
+    assert!(
+        std::fs::symlink_metadata(dir.socket_path(&a)).is_ok(),
+        "a refused socket is never unlinked by `access ignores`"
+    );
+    // An explicit selection of the refused session is that session's answer, 1.
+    let (status, _, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some("0000aaaa"))).await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("control socket refused connection"), "{err}");
+    drop(held);
+
+    // Alongside a healthy session: the table survives, the global status is 1,
+    // and naming the healthy session is 0.
+    let root = tempfile::tempdir().unwrap();
+    let healthy = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "agy")]),
+    )
+    .await;
+    let healthy_id = healthy.id().as_str().to_owned();
+    let dir = session_dir(root.path());
+    let held = refused_socket(&dir, &a);
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        out.contains("x.example"),
+        "the healthy table survives: {out}"
+    );
+    assert!(rows_for(&out, &healthy_id)[0].contains("tool agy"), "{out}");
+    assert!(
+        !out.contains("0000aaaa"),
+        "no rows are inferred for A: {out}"
+    );
+    assert!(err.contains("Session 0000aaaa"), "{err}");
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some(&healthy_id))).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("x.example"), "{out}");
+    let (status, _, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some("0000aaaa"))).await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("control socket refused connection"));
+
+    // The legacy command is unchanged: the same stale socket is reported ended
+    // from the log and removed.
+    let legacy = run_logged(&dir, table_args()).await;
+    assert_eq!(legacy.0, 0, "{}", legacy.2);
+    assert!(
+        std::fs::symlink_metadata(dir.socket_path(&a)).is_err(),
+        "the legacy discovery still unlinks a stale socket"
+    );
+    drop(held);
+    healthy.finish().await;
+}
+
+/// R3: a record that was there and is gone when the open reaches it is not a
+/// healthy empty project.
+fn move_record_aside(path: &Path) {
+    let _ = std::fs::rename(path, path.with_file_name("refusals.json.moved"));
+}
+
+/// R3's second window: the record is gone before the stat, after the listing.
+fn delete_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn socketless_snapshot(id: &str) -> SessionSnapshot {
+    let mut snapshot = snapshot(
+        id,
+        NOW - 10_000,
+        vec![entry("aaaa0001", address("203.0.113.9", 443), NOW - 5_000)],
+    );
+    snapshot.info.socket = false;
+    snapshot.heartbeat_ms = Some(NOW);
+    snapshot
+}
+
+#[tokio::test]
+async fn ignores_distinguishes_missing_log_from_loss_after_stat() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    dir.write(&socketless_snapshot("0000beef"), NOW).unwrap();
+    let bytes = std::fs::read(dir.record()).unwrap();
+
+    // A normal read observes the socketless heartbeat: it is a session, and a
+    // session with no socket is not a live answer.
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(err.contains("0000beef"), "{err}");
+    std::fs::rename(dir.record().with_file_name("refusals.json"), dir.record()).unwrap();
+    assert_eq!(std::fs::read(dir.record()).unwrap(), bytes);
+
+    // The same read, with the record removed after the stat classified it.
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_open_for_test(move_record_aside);
+    let (status, out, err) =
+        run_command_at(Some(&hooked), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(
+        !out.contains(super::ignores::NO_SESSION),
+        "a lost record is not an empty project: {out}"
+    );
+    assert!(
+        err.contains("refusal log") && err.contains("disappeared during discovery"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("disappeared during discovery").count(),
+        1,
+        "one diagnostic: {err}"
+    );
+    assert!(
+        !err.contains("damaged") && !err.contains("moved to refusals.json.damaged"),
+        "a disappearance is not damage, and no repair is advised: {err}"
+    );
+    assert!(!err.contains("0000beef"), "no rows inferred: {err}");
+    // It moved, and nothing recreated it.
+    assert!(!dir.record().exists(), "the record moved");
+    assert!(
+        dir.path().join("refusals.json.moved").exists(),
+        "the fixture proved the rename"
+    );
+    assert!(
+        !dir.path().join("refusals.json.damaged").exists(),
+        "the reader repaired nothing"
+    );
+    std::fs::rename(dir.path().join("refusals.json.moved"), dir.record()).unwrap();
+    assert_eq!(std::fs::read(dir.record()).unwrap(), bytes, "byte for byte");
+
+    // Control: absent from the start is a healthy, qualified empty success.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_dir = session_dir(fresh.path());
+    let (status, out, err) =
+        run_command_at(Some(&fresh_dir), fresh.path(), ignores_request(None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(err.is_empty(), "{err}");
+
+    // A healthy sibling survives the same race, and naming it is 0.
+    let healthy = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "agy")]),
+    )
+    .await;
+    let healthy_id = healthy.id().as_str().to_owned();
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_open_for_test(move_record_aside);
+    let (status, out, err) =
+        run_command_at(Some(&hooked), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.contains("x.example"), "the live answer survives: {out}");
+    // The verified explicit selection is 0 **under the same race**, not from a
+    // later read of a restored file: the hook must be re-armed for each read.
+    std::fs::write(dir.record(), &bytes).unwrap();
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_open_for_test(move_record_aside);
+    let (status, out, err) = run_command_at(
+        Some(&hooked),
+        root.path(),
+        ignores_request(Some(&healthy_id)),
+    )
+    .await;
+    assert_eq!(
+        status, 0,
+        "an unrelated log race does not discredit B: {out}{err}"
+    );
+    assert!(out.contains("x.example"), "{out}");
+    assert!(
+        err.contains("disappeared during discovery"),
+        "the discovery diagnostic is kept: {err}"
+    );
+    let _ = std::fs::remove_file(dir.path().join("refusals.json.moved"));
+    healthy.finish().await;
+}
+
+#[tokio::test]
+async fn ignores_sees_log_lost_between_enumeration_and_stat() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    dir.write(&socketless_snapshot("0000beef"), NOW).unwrap();
+    let bytes = std::fs::read(dir.record()).unwrap();
+
+    // The record is there when the listing sees it and gone before the stat: the
+    // second absence window, which must read as loss and not as initial absence.
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_stat_for_test(delete_record);
+    let (status, out, err) =
+        run_command_at(Some(&hooked), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(!out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(
+        err.contains("disappeared during discovery"),
+        "a record seen by the listing is not initially absent: {err}"
+    );
+    assert!(!dir.record().exists());
+    std::fs::write(dir.record(), &bytes).unwrap();
+
+    // Control: never present, so the same hook runs and the answer is healthy.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_dir = session_dir(fresh.path());
+    let hooked = SessionsDir::open(fresh_dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_stat_for_test(delete_record);
+    let (status, out, err) =
+        run_command_at(Some(&hooked), fresh.path(), ignores_request(None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(err.is_empty(), "{err}");
+
+    // A healthy sibling created beforehand still lists, and naming it is 0 under
+    // the same pre-stat race.
+    let healthy = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "agy")]),
+    )
+    .await;
+    let healthy_id = healthy.id().as_str().to_owned();
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_stat_for_test(delete_record);
+    let (status, out, err) =
+        run_command_at(Some(&hooked), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.contains("x.example"), "{out}");
+    std::fs::write(dir.record(), &bytes).unwrap();
+    let hooked = SessionsDir::open(dir.path())
+        .unwrap()
+        .unwrap()
+        .with_before_record_stat_for_test(delete_record);
+    let (status, out, err) = run_command_at(
+        Some(&hooked),
+        root.path(),
+        ignores_request(Some(&healthy_id)),
+    )
+    .await;
+    assert_eq!(
+        status, 0,
+        "a verified explicit selection survives the lost record: {out}{err}"
+    );
+    assert!(out.contains("x.example"), "{out}");
+    assert!(
+        err.contains("disappeared during discovery"),
+        "the loss is still reported: {err}"
+    );
+    let _ = std::fs::write(dir.record(), &bytes);
+    healthy.finish().await;
+}
+
+#[tokio::test]
+async fn ignores_uncertain_log_keeps_verified_live_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    dir.write(&socketless_snapshot("0000beef"), NOW).unwrap();
+    // The socketless heartbeat is observed, and it is unknown rather than absent.
+    let (status, _, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("Session 0000beef: ignored destinations unknown: control socket missing"),
+        "{err}"
+    );
+
+    // A live sibling exists before the damage, so its answer can survive it.
+    let healthy = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "agy")]),
+    )
+    .await;
+    let healthy_id = healthy.id().as_str().to_owned();
+
+    // Damage: bytes that are not a refusal log at all.
+    std::fs::write(dir.record(), b"not a refusal log").unwrap();
+    let damaged = std::fs::read(dir.record()).unwrap();
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(!out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(out.contains("x.example"), "the live answer survives: {out}");
+    assert!(err.contains("could not be used"), "{err}");
+    // The reader repaired nothing.
+    assert_eq!(std::fs::read(dir.record()).unwrap(), damaged);
+    assert!(!dir.path().join("refusals.json.damaged").exists());
+
+    // The verified explicit selection is 0 while an unrelated log is unusable.
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some(&healthy_id))).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("x.example"), "{out}");
+    // A SID the log might have held cannot be called absent.
+    let (status, _, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some("00c0ffee"))).await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("cannot establish live status for session ID 00c0ffee"),
+        "{err}"
+    );
+
+    // A newer build's schema this build cannot decode is read, reported, and
+    // never rewritten.
+    let newer = br#"{"v":2,"evicted_sessions":0,"sessions":[{"nonsense":1}]}"#.to_vec();
+    std::fs::write(dir.record(), &newer).unwrap();
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(err.contains("written by a newer agent-vm"), "{err}");
+    assert!(out.contains("x.example"), "{out}");
+    assert_eq!(
+        std::fs::read(dir.record()).unwrap(),
+        newer,
+        "never replaced"
+    );
+    healthy.finish().await;
+}
+
+/// A session record with `entries` entries, for the eviction fixture.
+fn crowded(id: &str, started_ms: i64, entries: usize) -> SessionSnapshot {
+    let mut snapshot = SessionSnapshot::new(SessionInfo {
+        id: SessionId::parse(id).unwrap(),
+        pid: 4242,
+        started_ms,
+        socket: true,
+    });
+    for index in 0..entries {
+        snapshot.entries.push(entry(
+            &format!("{index:08x}"),
+            address("203.0.113.10", 443),
+            started_ms + 1_000,
+        ));
+    }
+    snapshot.rev = 1;
+    snapshot
+}
+
+#[tokio::test]
+async fn ignores_qualifies_a_healthy_log_after_live_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    // Five full sessions: 2,560 entries against a 2,048 cap. The oldest is
+    // socketless with a fresh heartbeat, so it is a session the log drops while
+    // its launcher is still running — the case no eviction counter reports.
+    let oldest = {
+        let mut snapshot = crowded(
+            "0000000a",
+            NOW - 100_000,
+            crate::refusal::MAX_ENTRIES_PER_SESSION,
+        );
+        snapshot.info.socket = false;
+        snapshot.heartbeat_ms = Some(NOW);
+        snapshot
+    };
+    dir.write(&oldest, NOW - 100_000).unwrap();
+    for index in 0..4u8 {
+        let other = crowded(
+            &format!("0000000{index}"),
+            NOW - 1_000 + i64::from(index),
+            crate::refusal::MAX_ENTRIES_PER_SESSION,
+        );
+        dir.write(&other, NOW).unwrap();
+    }
+    let log = dir.read().unwrap();
+    assert!(
+        !log.sessions
+            .iter()
+            .any(|session| session.info.id.as_str() == "0000000a"),
+        "the oldest session was evicted to make room"
+    );
+    assert_eq!(
+        log.evicted_sessions, 0,
+        "an eviction a live owner restores is not counted, so the count is no completeness proof"
+    );
+
+    // The report is qualified even though it saw nothing missing, and it does not
+    // claim the evicted session is absent.
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(!out.contains("0000000a"), "{out}");
+
+    // Its owner's next write restores it, and the no-socket diagnostic returns.
+    dir.write(&oldest, NOW).unwrap();
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("Session 0000000a: ignored destinations unknown: control socket missing"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn ignores_detects_directory_loss_after_open() {
+    // A directory that vanished after `SessionsDir::open` said it existed is not
+    // an absent project.
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let moved = root.path().join("moved-away");
+    std::fs::rename(dir.path(), &moved).unwrap();
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.starts_with(super::ignores::SCOPE), "{out}");
+    assert!(!out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(err.contains("warning: could not read"), "{err}");
+    assert!(err.contains(super::ignores::INCOMPLETE), "{err}");
+    std::fs::rename(&moved, dir.path()).unwrap();
+
+    // The same report for a directory that was absent when it was opened is a
+    // qualified empty success, with no creation.
+    let absent = tempfile::tempdir().unwrap();
+    let absent_path = absent.path().join("ab12cd34ef56.sessions");
+    assert!(SessionsDir::open(&absent_path).unwrap().is_none());
+    let (status, out, err) = run_command_at(None, absent.path(), ignores_request(None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains(super::ignores::NO_SESSION), "{out}");
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        !absent_path.exists(),
+        "asking what a project ignored created nothing"
+    );
+
+    // Both observations failing say so independently: ENOTDIR for the directory
+    // and for the log.
+    let both = tempfile::tempdir().unwrap();
+    let both_dir = session_dir(both.path());
+    std::fs::remove_dir(both_dir.path()).unwrap();
+    std::fs::write(both_dir.path(), b"not a directory").unwrap();
+    let (status, out, err) =
+        run_command_at(Some(&both_dir), both.path(), ignores_request(None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("could not read"),
+        "the directory reason: {err}"
+    );
+    assert!(
+        err.contains("could not read the refusal log"),
+        "the log reason: {err}"
+    );
+    assert!(err.contains(super::ignores::INCOMPLETE), "{err}");
+}
+
+/// The join is per **selected SID**: one launch's grant never marks another
+/// launch's ignore moot.
+///
+/// Two sessions, the same adopted name, one launch with authority for it and one
+/// without. A listing that joined on the name alone — or that asked the authority
+/// once and reused the answer — would make the second row moot.
+#[tokio::test]
+async fn ignores_never_lends_one_launchs_grants_to_another() {
+    let root = tempfile::tempdir().unwrap();
+    // A runtime is attached to both: an unattached one has no applied authority
+    // at all (`starting`), which would make the two rows differ for a reason that
+    // is not the join.
+    let granted = start_fixture_with_ignores(
+        root.path(),
+        &["x.example"],
+        Some(Arc::new(Updater::default()).handle()),
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "agy")]),
+    )
+    .await;
+    let bare = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        Some(Arc::new(Updater::default()).handle()),
+        crate::ignores::DeclaredIgnores::for_tests(&[("x.example", "build")]),
+    )
+    .await;
+    let (granted_id, bare_id) = (
+        granted.id().as_str().to_owned(),
+        bare.id().as_str().to_owned(),
+    );
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(None),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    let row = |id: &str| -> String {
+        out.lines()
+            .find(|line| line.starts_with(id))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no row for {id} in {out}"))
+    };
+    assert!(
+        row(&granted_id).contains("moot: TLS port 443"),
+        "the launch with authority marks its own row moot: {out}"
+    );
+    assert!(
+        row(&bare_id).contains("no applied name grant"),
+        "the launch without authority must not inherit the other's grant: {out}"
+    );
+    granted.finish().await;
+    bare.finish().await;
 }

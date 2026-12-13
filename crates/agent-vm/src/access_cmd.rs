@@ -52,6 +52,9 @@ pub(crate) enum AccessSubcommand {
     Allowances(AllowancesArgs),
     /// Show what one running session's guest may reach now: its effective egress
     Egress(EgressArgs),
+    /// Show the destinations running sessions ignore, and which grants make them
+    /// moot
+    Ignores(IgnoresArgs),
     /// Revoke an allowance from this session and/or this project
     Revoke(RevokeArgs),
 }
@@ -83,6 +86,13 @@ pub(crate) struct EgressArgs {
 }
 
 #[derive(ClapArgs)]
+pub(crate) struct IgnoresArgs {
+    /// Which running session; without it, every session this project can observe
+    #[arg(long, value_name = "ID")]
+    pub(crate) session: Option<String>,
+}
+
+#[derive(ClapArgs)]
 pub(crate) struct RevokeArgs {
     /// The allowance to revoke, spelled as agent-vm records it
     pub(crate) destination: String,
@@ -106,10 +116,16 @@ pub(crate) struct RevokeArgs {
 pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
     // Before anything reads this project: only the launcher can answer, and a
     // guest's copy of this binary would otherwise read the guest's own state.
-    if matches!(args.command, Some(AccessSubcommand::Egress(_)))
-        && egress::in_guest(|name| std::env::var(name).ok())
-    {
-        return egress::print_host_only(&mut std::io::stderr());
+    if egress::in_guest(|name| std::env::var(name).ok()) {
+        match &args.command {
+            Some(AccessSubcommand::Egress(_)) => {
+                return egress::print_host_only(&mut std::io::stderr());
+            }
+            Some(AccessSubcommand::Ignores(_)) => {
+                return ignores::print_host_only(&mut std::io::stderr());
+            }
+            _ => {}
+        }
     }
     // `main`'s one capture (ADR-0073 D5), so this command's notion of the
     // project cannot differ from the catalog's.
@@ -124,7 +140,14 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
     // The project's recorded allowances, read once and before the runtime is
     // built: this command is offline, and a broken store must not stop a user
     // reading what the sandbox refused (ADR-0065).
-    let allowances = crate::allowances::host_view(&crate::image_pin::ProjectId::of(&project));
+    //
+    // `access ignores` reads adoption, never a grant tier, so it opens no store
+    // at all: a damaged allowance file cannot change or silence its answer, and
+    // listing ignores must not depend on one being readable.
+    let allowances = match args.command {
+        Some(AccessSubcommand::Ignores(_)) => crate::allowances::ProjectView::empty(),
+        _ => crate::allowances::host_view(&crate::image_pin::ProjectId::of(&project)),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -199,15 +222,15 @@ pub(crate) async fn run_in(
         None => None,
     };
     let discovery = match dir {
-        Some(dir) => crate::session_control::discover(dir, now_ms).await,
-        None => crate::session_control::Discovery {
-            live: Vec::new(),
-            logged: Vec::new(),
-            unresponsive: Vec::new(),
-            live_allowances: Vec::new(),
-            evicted_sessions: 0,
-            warnings: Vec::new(),
+        // Only this verb needs the stricter evidence, and only it may pay for it:
+        // every other command keeps its own wire calls and acceptance rules.
+        Some(dir) => match args.command {
+            Some(AccessSubcommand::Ignores(_)) => {
+                crate::session_control::discover_ignores(dir, now_ms).await
+            }
+            _ => crate::session_control::discover(dir, now_ms).await,
         },
+        None => crate::session_control::Discovery::absent(),
     };
     for warning in &discovery.warnings {
         writeln!(err, "warning: {warning}").context("writing a warning")?;
@@ -221,8 +244,10 @@ pub(crate) async fn run_in(
     // beside a live session its wording contradicts the table (which shows the
     // boot-adopted rows `applied`). `access allowances` is where it belongs, and
     // the no-session pointer sends the reader there.
-    if !matches!(args.command, Some(AccessSubcommand::Egress(_)))
-        && let Some(notice) = allowances.notice()
+    if !matches!(
+        args.command,
+        Some(AccessSubcommand::Egress(_) | AccessSubcommand::Ignores(_))
+    ) && let Some(notice) = allowances.notice()
     {
         writeln!(err, "warning: {notice}").context("writing the store warning")?;
     }
@@ -265,6 +290,9 @@ pub(crate) async fn run_in(
         }
         Some(AccessSubcommand::Egress(egress)) => {
             return egress::run_egress(dir, &sessions, &discovery, egress, out, err).await;
+        }
+        Some(AccessSubcommand::Ignores(ignores)) => {
+            return ignores::run_ignores(dir, &sessions, &discovery, ignores, out, err).await;
         }
         Some(AccessSubcommand::Revoke(revoke)) => {
             return run_revoke(dir, project, allowances, &sessions, revoke, out, err).await;
@@ -322,6 +350,44 @@ pub(crate) async fn run_in(
     print_table(out, &entries, allowances, &live)?;
     print_footers(out, &sessions, &discovery, args, older)?;
     Ok(0)
+}
+
+/// One session `access egress` and `access ignores` can name: every listed row,
+/// plus each unresponsive socket the log has no record of yet.
+struct Candidate {
+    id: SessionId,
+    state: SessionState,
+}
+
+impl Candidate {
+    fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+}
+
+/// `sessions` as `access` lists them, widened by `discovery.unresponsive` IDs
+/// that have no row (labelled `not responding`).
+///
+/// Local to the commands that take one session: no other command's output
+/// changes. Including the unresolved IDs is what keeps a session with a socket
+/// and no retained log row visible instead of silently absent.
+fn candidates(sessions: &[Row], discovery: &crate::session_control::Discovery) -> Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = sessions
+        .iter()
+        .map(|row| Candidate {
+            id: row.snapshot.info.id.clone(),
+            state: row.state,
+        })
+        .collect();
+    for id in &discovery.unresponsive {
+        if !candidates.iter().any(|candidate| &candidate.id == id) {
+            candidates.push(Candidate {
+                id: id.clone(),
+                state: SessionState::NotResponding,
+            });
+        }
+    }
+    candidates
 }
 
 /// One session's row group: the snapshot and the state its entries carry.
@@ -1643,6 +1709,7 @@ fn report_revoke(
 }
 
 mod egress;
+mod ignores;
 
 #[cfg(test)]
 mod tests;

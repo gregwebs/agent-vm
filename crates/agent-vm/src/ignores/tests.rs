@@ -238,3 +238,159 @@ fn an_attempt_is_ignored_exactly_when_access_allow_would_grant_its_name() {
     assert!(update.entry.unwrap().ignored.is_none());
     assert!(matches!(ingested, Ingested::Announced(_)));
 }
+
+/// #904 PR 1: the paginated read is the whole map, once, in canonical order, and
+/// the first declarer is the one listed.
+///
+/// The oracle is derived independently from one scrambled declaration list, and
+/// the map under test is built by replaying **that same list**, so duplicates and
+/// spelling variants are inside the range a page actually returns. A map rebuilt
+/// from the sorted, deduplicated oracle would page a set that never had the
+/// duplicates in it, and first-wins could be last-wins without failing here.
+///
+/// Page boundaries are driven at the sizes that can differ — 0, 1, one short of a
+/// page, exactly one page, one past it and the whole fixture — because an
+/// off-by-one in `more` or in the cursor only shows there.
+#[test]
+fn adopted_pages_preserve_first_declarer_and_canonical_order() {
+    use crate::refusal::SessionId;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let session = SessionId::parse("aaaabbbb").unwrap();
+
+    // `a.example` is declared three times in three spellings by three tools, and
+    // it is the *first* name, so every non-empty size below pages it.
+    let mut declarations: Vec<(String, String)> = vec![
+        ("A.Example.".to_owned(), "alpha".to_owned()),
+        ("a.example".to_owned(), "beta".to_owned()),
+        ("a.example.".to_owned(), "gamma".to_owned()),
+        ("x.example.com".to_owned(), "delta".to_owned()),
+    ];
+    // 1,024 more, inserted in descending order so no page can match insertion
+    // order by accident. One name carries a tool label whose 64-byte prefix cuts
+    // inside a multibyte scalar, so the listing must cut where the mark cuts.
+    let multibyte = format!("a{}", "ü".repeat(40));
+    let multibyte_prefix = format!("a{}", "ü".repeat(31));
+    assert_eq!(multibyte_prefix.len(), 63);
+    for index in (0..1024).rev() {
+        let tool = if index == 7 {
+            multibyte.clone()
+        } else {
+            "build".to_owned()
+        };
+        declarations.push((format!("host{index:04}.example"), tool));
+    }
+
+    // The oracle: canonical name -> first declarer, in canonical order. First
+    // wins, which is what `insert_first` promises and what the fold relies on.
+    let mut oracle: BTreeMap<String, String> = BTreeMap::new();
+    for (spelling, tool) in &declarations {
+        let name = IgnoredName::parse(spelling).unwrap();
+        oracle
+            .entry(name.as_str().to_owned())
+            .or_insert_with(|| tool.clone());
+    }
+    let expected: Vec<(String, String)> = oracle.into_iter().collect();
+    assert_eq!(
+        expected[0].0, "a.example",
+        "the duplicate group sorts first"
+    );
+    assert_eq!(expected[0].1, "alpha", "the first declarer wins");
+    assert_eq!(expected.last().unwrap().0, "x.example.com");
+
+    // Replay the same declarations, keeping only names in `keep`, so the map a
+    // page reads is built the way a launch builds it.
+    let replay = |keep: &BTreeSet<String>| -> DeclaredIgnores {
+        let mut declared = DeclaredIgnores::default();
+        for (spelling, tool) in &declarations {
+            let name = IgnoredName::parse(spelling).unwrap();
+            if keep.contains(name.as_str()) {
+                declared.insert_first(&name, tool);
+            }
+        }
+        declared
+    };
+
+    for size in [0usize, 1, 2, 511, 512, 513, expected.len()] {
+        let keep: BTreeSet<String> = expected
+            .iter()
+            .take(size)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let declared = replay(&keep);
+        assert_eq!(
+            declared.len(),
+            size,
+            "{size}: the fixture is the subset asked for"
+        );
+        let mut rows: Vec<(String, WireSource)> = Vec::new();
+        let mut after: Option<IgnoredName> = None;
+        let mut pages = 0usize;
+        loop {
+            let page = declared.page(&session, after.as_ref());
+            pages += 1;
+            assert!(
+                page.rows.len() <= super::listing::PAGE_NAMES,
+                "{size}: a page carried more than PAGE_NAMES"
+            );
+            if page.more {
+                assert_eq!(
+                    page.rows.len(),
+                    super::listing::PAGE_NAMES,
+                    "{size}: `more` without a full page"
+                );
+            }
+            let (page_rows, more) = page
+                .clone()
+                .checked(&session, after.as_ref())
+                .expect("a page this build wrote is one it reads");
+            assert_eq!(more, page.more);
+            if let Some(last) = page_rows.last() {
+                after = Some(last.name().clone());
+            }
+            for row in page_rows {
+                assert_eq!(row.sources().len(), 1, "{size}: one tool source per name");
+                let [source] = row.sources() else {
+                    unreachable!()
+                };
+                rows.push((row.name().as_str().to_owned(), source.clone()));
+            }
+            if !more {
+                break;
+            }
+            assert!(pages < 8, "{size}: the continuation did not terminate");
+        }
+        // The concatenation is the fixture, in order, once each.
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        let wanted: Vec<&str> = expected
+            .iter()
+            .take(size)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names, wanted,
+            "{size}: pages lost, repeated or reordered a name"
+        );
+        // The first declarer, with the same clipped prefix the mark would carry.
+        for ((_, source), (_, tool)) in rows.iter().zip(expected.iter().take(size)) {
+            match source {
+                WireSource::Tool { label, clipped } => {
+                    let cut = if tool == &multibyte {
+                        multibyte_prefix.as_str()
+                    } else {
+                        tool.as_str()
+                    };
+                    assert_eq!(label, cut, "{size}: the first declarer's label");
+                    assert_eq!(*clipped, tool.len() != cut.len(), "{size}: clipping");
+                }
+            }
+        }
+        let expected_pages = match size {
+            0 | 1 | 2 | 511 | 512 => 1,
+            513 => 2,
+            size if size == expected.len() => 3,
+            _ => unreachable!(),
+        };
+        assert_eq!(pages, expected_pages, "{size}");
+    }
+}
