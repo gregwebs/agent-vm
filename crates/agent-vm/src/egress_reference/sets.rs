@@ -30,31 +30,10 @@ use std::{
     fmt,
     sync::Arc,
 };
-use vstd::prelude::*;
-
-verus! {
-/// How many allowance visits the whole user file may spend compiling egress-set
-/// closures (#511 R17).
-///
-/// A *visit* is one candidate allowance considered while compiling a set's
-/// closure: a literal entry, one allowance of a child set's closure, or one
-/// allowance of a `set:NAME` reference's expansion. The counter is global and never reset, so
-/// a crafted table cannot turn load into a hang by fanning out widely; 65,536
-/// admits hundreds of ordinary sets (100 sets of 100 allowances costs 10,000)
-/// while bounding the admitted work to 65,536 hash probes and inserts. The
-/// number and the reasoning are the mount graph's (`MAX_MOUNT_SET_EXPANSION_WORK`),
-/// kept as a separate counter because a set reference is a different expansion
-/// from a mount selection and one must not be able to exhaust the other.
-pub const MAX_EGRESS_SET_EXPANSION_WORK: usize = 65_536;
-
-/// Exhaustion polarity. Checked *before* an increment, so the counter can reach
-/// the limit exactly and never overflow.
-pub fn egress_set_expansion_work_allowed(used: usize) -> (r: bool)
-    ensures r == (used < MAX_EGRESS_SET_EXPANSION_WORK),
-{
-    used < MAX_EGRESS_SET_EXPANSION_WORK
-}
-} // verus!
+// Both worked limits are the kernels in `config_sets` (#881); this import is the
+// path this module already used, so the move needed no edit here. The walk's colour
+// kernel reaches this module through `config_mounts`, which re-exports it.
+use crate::config_sets::{MAX_EGRESS_SET_EXPANSION_WORK, egress_set_expansion_work_allowed};
 
 /// One user-declared egress-set name, in its exact spelling.
 ///

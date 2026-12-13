@@ -43,76 +43,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use vstd::prelude::*;
-
-verus! {
-/// How many leaf visits the whole user file may spend admitting mount candidates
-/// (decision R1, widened by #396).
-///
-/// A *leaf visit* is one candidate considered while compiling a set's closure,
-/// while merging a tool's own list, or while folding one launch's tool closure —
-/// including a candidate later deduplicated, and including the same leaf reached
-/// through different parents. The counter is global, never reset per root, per
-/// tool, per list or per launch: 65,536 admits hundreds of ordinary small sets
-/// (100 sets of 100 leaves costs 10,000) while bounding the worst admitted work to
-/// 65,536 guest-index lookups, insertions and six-field equivalence checks — so a
-/// crafted config cannot turn load *or* catalog construction into a hang.
-pub const MAX_MOUNT_SET_EXPANSION_WORK: usize = 65_536;
-
-/// Exhaustion polarity. Checked *before* an increment, so the counter can reach
-/// the limit exactly and never overflow.
-pub fn mount_set_expansion_work_allowed(used: usize) -> (r: bool)
-    ensures r == (used < MAX_MOUNT_SET_EXPANSION_WORK),
-{
-    used < MAX_MOUNT_SET_EXPANSION_WORK
-}
-
-/// The colour of one set in the reference walk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
-pub enum VisitState {
-    /// Not reached yet.
-    Unseen,
-    /// On the path being walked: a set we are inside of.
-    Active,
-    /// Finished, so a reference back to it is shared structure.
-    Complete,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
-pub enum VisitDecision {
-    /// Descend: this is the first time this set is seen.
-    Enter,
-    /// Refuse: the edge closes a cycle.
-    Cycle,
-    /// Do not descend: the set's closure is already compiled.
-    Skip,
-}
-
-/// ADR-0018 kernel: the one decision the reference walk takes for one edge.
-///
-/// Total and exhaustive over the three colours, with `Active` — a set currently
-/// on the walk's own path — exactly the forbidden cycle. A `Complete` set is a
-/// shared subgraph, which a DAG may reference any number of times; that is what
-/// distinguishes a legal diamond from a cycle. It is also why `tools` reference
-/// cycles stay legal: what makes them legal is that they are a *different*
-/// walker reaching a fixed point, and nothing here is reused for them.
-///
-/// Stated plainly: what is proved is the state-to-action correspondence, **not**
-/// that the walker reaches the right states. The explicit stack, the colours and
-/// the postorder order are trusted adapters with their own tests.
-pub fn visit_decision(state: VisitState) -> (d: VisitDecision)
-    ensures
-        (state == VisitState::Unseen) == (d == VisitDecision::Enter),
-        (state == VisitState::Active) == (d == VisitDecision::Cycle),
-        (state == VisitState::Complete) == (d == VisitDecision::Skip),
-{
-    match state {
-        VisitState::Unseen => VisitDecision::Enter,
-        VisitState::Active => VisitDecision::Cycle,
-        VisitState::Complete => VisitDecision::Skip,
-    }
-}
-} // verus!
+// The walk's colour kernel and the two worked limits are the kernels in
+// `config_sets` (#881); these re-exports are the paths every existing caller uses
+// until #882 migrates them.
+pub(crate) use crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK;
+use crate::config_sets::mount_set_expansion_work_allowed;
+pub(crate) use crate::config_sets::{VisitDecision, VisitState, visit_decision};
 
 /// Where one admitted candidate sits in the shared budget, which decides the
 /// sentence an exhaustion prints.

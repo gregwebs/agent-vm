@@ -89,86 +89,9 @@ use crate::{
 use std::{fmt, path::Path, sync::Arc};
 use vstd::prelude::*;
 
-verus! {
-/// Bytes an accepted mount-set name may start with: ASCII letter, digit or `_`.
-///
-/// Deliberately **not** `ToolName`'s alphabet: a leading `-` would read as a flag
-/// to an outer script, `/` and `:` would make a name look like a path or a
-/// modifier, and reserving launch-verb words would forbid `--mount set:pi` selecting
-/// the set a user named `pi`.
-pub open spec fn mount_set_name_first_byte_ok(byte: u8) -> bool {
-    (b'a' <= byte && byte <= b'z')
-        || (b'A' <= byte && byte <= b'Z')
-        || (b'0' <= byte && byte <= b'9')
-        || byte == b'_'
-}
-
-/// Bytes an accepted mount-set name may contain after its first byte: the same
-/// alphabet plus `.` and `-`.
-pub open spec fn mount_set_name_byte_ok(byte: u8) -> bool {
-    mount_set_name_first_byte_ok(byte) || byte == b'.' || byte == b'-'
-}
-
-/// The whole name decision (decision A1): accepted iff the bytes are nonempty,
-/// the first byte is `[A-Za-z0-9_]`, and every remaining byte is
-/// `[A-Za-z0-9_.-]`.
-///
-/// "Not all dots" needs no clause of its own: `.`, `..` and any all-dot sequence
-/// fail at byte zero. Case is significant and there is no folding, so `A` and `a`
-/// are two names. Every non-ASCII byte, being outside all three ranges, fails —
-/// so a Unicode name is rejected at its first non-ASCII byte rather than folded
-/// into an ASCII one.
-pub open spec fn mount_set_name_spec(bytes: Seq<u8>) -> bool {
-    bytes.len() >= 1
-        && mount_set_name_first_byte_ok(bytes[0])
-        && forall|i: int| 1 <= i < bytes.len() ==> mount_set_name_byte_ok(bytes[i])
-}
-
-// The `<=` spelling (rather than clippy's suggested `(b'a'..=b'z').contains`) is
-// kept so the exec bytes stay syntactically the predicate the `verus!` spec fn
-// unfolds to — the same allow and the same reason as
-// `secret_store::service_name_is_valid_bytes`.
-#[allow(clippy::manual_range_contains)]
-pub fn mount_set_name_bytes(bytes: &[u8]) -> (r: bool)
-    ensures r == mount_set_name_spec(bytes@),
-{
-    let len = bytes.len();
-    if len == 0 {
-        return false;
-    }
-    let first = bytes[0];
-    if !((b'a' <= first && first <= b'z')
-        || (b'A' <= first && first <= b'Z')
-        || (b'0' <= first && first <= b'9')
-        || first == b'_')
-    {
-        return false;
-    }
-    let mut i: usize = 1;
-    while i < len
-        invariant
-            i <= len,
-            len == bytes@.len(),
-            len >= 1,
-            mount_set_name_first_byte_ok(bytes@[0]),
-            forall|j: int| 1 <= j < i ==> mount_set_name_byte_ok(bytes@[j]),
-        decreases len - i,
-    {
-        let byte = bytes[i];
-        if !((b'a' <= byte && byte <= b'z')
-            || (b'A' <= byte && byte <= b'Z')
-            || (b'0' <= byte && byte <= b'9')
-            || byte == b'_'
-            || byte == b'.'
-            || byte == b'-')
-        {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-} // verus!
+// The name rule is the kernel in `config_sets::reference` (#881); this re-export is
+// the path every existing caller uses until #882 migrates them.
+pub(crate) use crate::config_sets::reference::mount_set_name_bytes;
 
 /// One user-declared mount-set name, in its exact spelling.
 ///
