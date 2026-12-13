@@ -10,27 +10,11 @@
 //!   -> immutable named closures
 //! ```
 //!
-//! [`graph`] is compiled in normal builds and verified like the rest of the crate;
-//! nothing calls it yet, which is why that one module carries a scoped `dead_code`
-//! allowance rather than the crate. Its leaf-adapter seam is **provisional**: #882
-//! type-checks the real mount and egress adapters and chooses the consumer
-//! representation.
-//!
-//! Two compatibility paths, both deliberate:
-//!
-//! * `crate::set_reference` and `crate::set_scope` are re-exports of
-//!   [`reference`] and [`scope`] (#882 migrates their callers), so one move landed
-//!   without a second copy of either decision and without editing the load path in
-//!   this change.
-//! * `crate::config_mounts::{mount_set_name_bytes, VisitState, VisitDecision,
-//!   visit_decision, MAX_MOUNT_SET_EXPANSION_WORK, mount_set_expansion_work_allowed}`
-//!   and `crate::egress_reference::{set_reference_claim,
-//!   MAX_EGRESS_SET_EXPANSION_WORK, egress_set_expansion_work_allowed}` are
-//!   re-exports of the kernels below. The mount and egress graphs still compile
-//!   their own tables in this change; both reach the *same* proved items, so no
-//!   kernel exists twice while the migration is pending.
+//! [`graph`] is the one production implementation: `config_mounts` and
+//! `egress_reference` are leaf adapters over it (#882), each supplying its own
+//! `LeafPolicy` and its own work counter. Its seam is no longer provisional, so
+//! no compatibility path or re-export into a domain module remains.
 
-#[cfg_attr(not(test), allow(dead_code))] // the engine has no production caller until #882
 pub(crate) mod graph;
 pub(crate) mod reference;
 pub(crate) mod scope;

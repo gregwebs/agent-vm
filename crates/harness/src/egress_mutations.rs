@@ -2433,29 +2433,25 @@ fn ledger() -> Vec<Row> {
         // walk with the same arm, so one mutation reaches both (anchors = 2).
         Row {
             name: r#"mount-sets-cycle-skipped"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
             old: r#"                VisitDecision::Cycle => {
-                    return Err(UserMountsError::Cycle {
-                        site: EntrySite::SetEntry {
-                            definition: set.0,
-                            index,
-                        },
+                    return Err(Site {
+                        definition: set.0,
+                        index,
                     });
                 }"#,
             new: r#"                VisitDecision::Cycle => {}"#,
             run: Run::AgentBin(r#"reference_errors_are_named_by_site"#),
             markers: &[r#"test result: FAILED"#],
-            anchors: 2,
+            anchors: 1,
         },
         Row {
             name: r#"mount-sets-cycle-skipped-launch"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
             old: r#"                VisitDecision::Cycle => {
-                    return Err(UserMountsError::Cycle {
-                        site: EntrySite::SetEntry {
-                            definition: set.0,
-                            index,
-                        },
+                    return Err(Site {
+                        definition: set.0,
+                        index,
                     });
                 }"#,
             new: r#"                VisitDecision::Cycle => {}"#,
@@ -2464,25 +2460,14 @@ fn ledger() -> Vec<Row> {
                 r#"named_mount_sets_reference_errors_refuse_load_under_every_option"#,
             ),
             markers: &[r#"test result: FAILED"#],
-            anchors: 2,
+            anchors: 1,
         },
         // An unknown reference must be refused at load, in an unused set too.
         Row {
             name: r#"mount-sets-unknown-set-skipped"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                        match index.get(&target) {
-                            Some(&target) => Entry::Reference(target),
-                            None => {
-                                return Err(UserMountsError::UnknownSet {
-                                    site: site.clone(),
-                                    declaration: text.to_string(),
-                                });
-                            }
-                        }"#,
-            new: r#"                        match index.get(&target) {
-                            Some(&target) => Entry::Reference(target),
-                            None => Entry::Reference(SetId(0)),
-                        }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"ReferenceFailure::UnknownLocal"#,
+            new: r#"ReferenceFailure::MalformedName"#,
             run: Run::AgentBin(r#"reference_errors_are_named_by_site"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2517,11 +2502,11 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-name-copied-per-leaf"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                            set: Arc::clone(&shared[definition]),"#,
-            new: r#"                            set: Arc::from(names[definition].as_str()),"#,
+            old: r#"set: Arc::clone(input.name),"#,
+            new: r#"set: Arc::from(input.name.as_ref()),"#,
             run: Run::AgentBin(r#"mount_set_key_is_stored_once_across_leaves_and_clones"#),
             markers: &[r#"test result: FAILED"#],
-            anchors: 2,
+            anchors: 1,
         },
         // The differential's left-hand side is the real `mount::claim`, so a fact its
         // fixtures never isolate is a fact the indexed adapter can ignore without
@@ -2533,8 +2518,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-sets-claim-ignores-fork"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"            equivalent: same_declaration(&first.request.mount, &candidate.request.mount),"#,
-            new: r#"            equivalent: { let a = &first.request.mount; let b = &candidate.request.mount; a.source_spelling == b.source_spelling && a.host == b.host && matches!(a.policy, crate::mount::MountPolicy::BindReadOnly { .. }) == matches!(b.policy, crate::mount::MountPolicy::BindReadOnly { .. }) && matches!(a.policy, crate::mount::MountPolicy::BindReadOnly { follow_links: true } | crate::mount::MountPolicy::Fork { follow_links: true }) == matches!(b.policy, crate::mount::MountPolicy::BindReadOnly { follow_links: true } | crate::mount::MountPolicy::Fork { follow_links: true }) && a.exclusions == b.exclusions },"#,
+            old: r#"equivalent: same_declaration(&first.request.mount, &candidate.request.mount),"#,
+            new: r#"equivalent: { let a = &first.request.mount; let b = &candidate.request.mount; a.source_spelling == b.source_spelling && a.host == b.host && matches!(a.policy, crate::mount::MountPolicy::BindReadOnly { .. }) == matches!(b.policy, crate::mount::MountPolicy::BindReadOnly { .. }) && matches!(a.policy, crate::mount::MountPolicy::BindReadOnly { follow_links: true } | crate::mount::MountPolicy::Fork { follow_links: true }) == matches!(b.policy, crate::mount::MountPolicy::BindReadOnly { follow_links: true } | crate::mount::MountPolicy::Fork { follow_links: true }) && a.exclusions == b.exclusions },"#,
             run: Run::AgentBin(r#"mount_set_indexed_claim_matches_claim"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2745,20 +2730,12 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-budget-tier-reset"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"                home,
-                project_root,
-                // Every sourced file — this user file included — resolves a set
-                // reference inside itself and refuses a qualified one (AC3).
-                config_mounts::ReferencePolicy::SameFile,
+            old: r#"                ReferencePolicy::SameFile,
                 work,
-            )
-            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;"#,
-            new: r#"                home,
-                project_root,
-                config_mounts::ReferencePolicy::SameFile,
-                &mut config_mounts::MountExpansionWork::fresh(),
-            )
-            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;"#,
+            )"#,
+            new: r#"                ReferencePolicy::SameFile,
+                &mut ExpansionWork::<MountPolicy>::fresh(),
+            )"#,
             run: Run::AgentBin(r#"mount_budget_spans_project_source_and_user_tiers"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2766,26 +2743,12 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"mount-budget-declared-reset"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            // #738 P3: the sourced declared parse is one call for the file's sets,
-            // adopted defaults and every tool list, so the anchor moved with it.
-            old: r#"                home,
-                project_root,
-                work,
-            )
-            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
-            if raw.mounts.is_some() {
-                adopted_mounts = parsed.defaults().cloned();
-            }
-            mounts = Some(parsed);"#,
-            new: r#"                home,
-                project_root,
-                &mut config_mounts::MountExpansionWork::fresh(),
-            )
-            .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
-            if raw.mounts.is_some() {
-                adopted_mounts = parsed.defaults().cloned();
-            }
-            mounts = Some(parsed);"#,
+            old: r#"                    config_mounts::host_syntax(home, project_root),
+                    work,
+                )"#,
+            new: r#"                    config_mounts::host_syntax(home, project_root),
+                    &mut ExpansionWork::<MountPolicy>::fresh(),
+                )"#,
             run: Run::AgentBin(r#"mount_budget_spans_project_source_and_user_tiers"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2793,8 +2756,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"tool-mounts-budget-reset-handoff"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"        let mut work = mount_work;"#,
-            new: r#"        let mut work = config_mounts::MountExpansionWork::fresh();"#,
+            old: r#"let mut work = mount_work;"#,
+            new: r#"let mut work = ExpansionWork::<MountPolicy>::fresh();"#,
             run: Run::AgentBin(r#"mount_budget_continues_from_combined_tiers_into_the_catalog"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2804,8 +2767,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"tool-mounts-payload-deep-copied"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"    ResolvedMountList::from_leaves(unique.iter().map(|leaf| Arc::clone(leaf)).collect())"#,
-            new: r#"    ResolvedMountList::from_leaves(unique.iter().map(|leaf| Arc::new(ConfigMountLeaf { request: leaf.request.clone(), site: leaf.site.clone() })).collect())"#,
+            old: r#"ResolvedMountList::from_leaves(unique.iter().map(Arc::clone).collect())"#,
+            new: r#"ResolvedMountList::from_leaves(unique.iter().map(|leaf| Arc::new(ConfigMountLeaf { request: leaf.request.clone(), site: leaf.site.clone() })).collect())"#,
             run: Run::AgentBin(r#"tool_closures_share_leaf_payloads_across_catalog_entries"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2827,9 +2790,9 @@ fn ledger() -> Vec<Row> {
         // refusal: the walk completes and the load succeeds.
         Row {
             name: r#"egress-sets-cycle-skipped"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
             old: r#"                VisitDecision::Cycle => {
-                    return Err(EgressSetError::Cycle {
+                    return Err(Site {
                         definition: set.0,
                         index,
                     });
@@ -2843,9 +2806,9 @@ fn ledger() -> Vec<Row> {
         // unvalidated, and compile then finds an order that omits it.
         Row {
             name: r#"egress-sets-unused-unvalidated"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"    for root in 0..definitions.len() {"#,
-            new: r#"    for root in 0..definitions.len().min(1) {"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"for root in 0..definitions.len() {"#,
+            new: r#"for root in 0..definitions.len().min(1) {"#,
             run: Run::AgentBin(r#"unused_sets_are_compiled"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2853,9 +2816,9 @@ fn ledger() -> Vec<Row> {
         // A child's closure is the whole reason a set may nest.
         Row {
             name: r#"egress-sets-nested-closure-dropped"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                    for allowance in closures[child.0].iter() {"#,
-            new: r#"                    for allowance in closures[child.0].iter().take(0) {"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"for leaf in P::leaves(closure) {"#,
+            new: r#"for leaf in P::leaves(closure).iter().take(0) {"#,
             run: Run::AgentBin(r#"issue_example_closures"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2864,9 +2827,11 @@ fn ledger() -> Vec<Row> {
         // every visit a crafted table can produce.
         Row {
             name: r#"egress-sets-budget-unchecked"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"        if !egress_set_expansion_work_allowed(self.used) {"#,
-            new: r#"        if false {"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"work.admit()?;"#,
+            new: r#"if false {
+        work.admit()?;
+    }"#,
             run: Run::AgentBin(r#"egress_set_expansion_work_boundary"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2892,11 +2857,11 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"egress-sets-repeat-reapplied"#,
             path: r#"crates/agent-vm/src/egress_reference.rs"#,
-            old: r#"                if let Some(slot) = resolved.reference_index(&named.identity) {
+            old: r#"if let Some(slot) = resolved.reference_index(&named.identity) {
                     resolved.record_author(slot, scope.author(), reference);
                     continue;
                 }"#,
-            new: r#"                if let Some(slot) = resolved.reference_index(&named.identity) {
+            new: r#"if let Some(slot) = resolved.reference_index(&named.identity) {
                     let expansion = std::sync::Arc::clone(&resolved.references[slot].expansion);
                     for allowance in expansion.iter().cloned() {
                         resolved.insert(allowance, false, Some(slot));
@@ -5748,11 +5713,10 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // AC3: a sourced file refuses a qualified mount reference.
             name: r#"sourced-qualified-mount-reference-accepted"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"        if reference.is_qualified() && policy == super::ReferencePolicy::SameFile {"#,
-            new: r#"        if false {"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"ReferenceFailure::QualifiedInSource"#,
+            new: r#"ReferenceFailure::UnknownLocal"#,
             run: Run::AgentBin(
                 r#"config::tests::a_sourced_file_refuses_every_qualified_set_reference"#,
             ),
@@ -5760,11 +5724,12 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // AC3, the egress half.
             name: r#"sourced-qualified-egress-reference-accepted"#,
             path: r#"crates/agent-vm/src/egress_reference.rs"#,
-            old: r#"            if written.is_qualified() && policy == crate::set_reference::ReferencePolicy::SameFile {"#,
-            new: r#"            if false {"#,
+            old: r#"if written.is_qualified()
+                && policy == crate::config_sets::reference::ReferencePolicy::SameFile
+            {"#,
+            new: r#"if false {"#,
             run: Run::AgentBin(
                 r#"config::tests::a_sourced_file_refuses_every_qualified_set_reference"#,
             ),
@@ -6028,10 +5993,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"egress-reference-identity-compares-spelling"#,
             path: r#"crates/agent-vm/src/egress_reference.rs"#,
-            old: r#"                let slot = resolved.push_reference(ReferenceRow {
-                    identity: named.identity,"#,
-            new: r#"                let slot = resolved.push_reference(ReferenceRow {
-                    identity: crate::set_scope::SetIdentity::new(
+            old: r#"identity: named.identity,"#,
+            new: r#"identity: crate::config_sets::scope::SetIdentity::new(
                         named.identity.file(),
                         &reference.to_string(),
                     ),"#,
@@ -6142,7 +6105,7 @@ fn ledger() -> Vec<Row> {
             old: r#"                .bind_consumers(&set_scopes.mounts, &mut work)"#,
             new: r#"                .bind_consumers(
                     &set_scopes.mounts,
-                    &mut config_mounts::MountExpansionWork::fresh(),
+                    &mut ExpansionWork::<MountPolicy>::fresh(),
                 )"#,
             run: Run::AgentBin(
                 r#"config::tests::mount_budget_spans_project_source_and_user_tiers"#,
@@ -6156,10 +6119,10 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"sourced-sets-namespace-dropped"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"    pub(crate) fn set_table(&self) -> MountSetTable {
+            old: r#"pub(crate) fn set_table(&self) -> MountSetTable {
         self.sets.clone()
     }"#,
-            new: r#"    pub(crate) fn set_table(&self) -> MountSetTable {
+            new: r#"pub(crate) fn set_table(&self) -> MountSetTable {
         MountSetTable::empty()
     }"#,
             run: Run::AgentBin(
@@ -6173,34 +6136,28 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"declared-sets-selected-by-presence"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"        )? {
+            old: r#"        let defaults = match bind_entries(
+            values.defaults,
+            ListSite::Defaults,
+            &sets,
+            syntax,
+            policy,
+            &file,
+        )? {
             None => None,
-            Some(bound) => Some(merge_entries(
-                &bound,
-                &builder.leaves,
-                &sets,
-                Charge::Exempt,
-                &mut tracker,
-            )?),
+            Some(bound) => Some(merge_entries(&bound, &sets, Charge::Exempt, &mut tracker)?),
         };"#,
-            new: r#"        )? {
-            None if sets.index.is_empty() => None,
-            None => Some(merge_entries(
-                &(0..sets.closures.len())
-                    .map(|id| Entry::Reference(SetId(id)))
-                    .collect::<Vec<_>>(),
-                &builder.leaves,
-                &sets,
-                Charge::Exempt,
-                &mut tracker,
-            )?),
-            Some(bound) => Some(merge_entries(
-                &bound,
-                &builder.leaves,
-                &sets,
-                Charge::Exempt,
-                &mut tracker,
-            )?),
+            new: r#"        let defaults = match bind_entries(
+            values.defaults,
+            ListSite::Defaults,
+            &sets,
+            syntax,
+            policy,
+            &file,
+        )? {
+            None if sets.count() == 0 => None,
+            None => Some(ResolvedMountList::empty()),
+            Some(bound) => Some(merge_entries(&bound, &sets, Charge::Exempt, &mut tracker)?),
         };"#,
             run: Run::AgentBin(
                 r#"config::tests::a_declared_set_mounts_and_grants_nothing_in_any_tier"#,
@@ -6239,16 +6196,10 @@ fn ledger() -> Vec<Row> {
         // accepting the name as an empty selection.
         Row {
             name: r#"sourced-bare-reference-crosses-files"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"        self.requests_for_set(&name)
-            .ok_or_else(|| UserMountsError::UnknownSet {
-                site,
-                declaration: text.to_string(),
-            })"#,
-            new: r#"        Ok(self.requests_for_set(&name).unwrap_or(SetSelection {
-            set: SetId(0),
-            list: ResolvedMountList::empty(),
-        }))"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"ReferencePolicy::SameFile => Err(GraphError::Entry"#,
+            new: r#"ReferencePolicy::SameFile => Ok(Entry::Foreign(Pending(reference))),
+        #[allow(unreachable_patterns)] ReferencePolicy::SameFile => Err(GraphError::Entry"#,
             run: Run::AgentBin(
                 r#"config::tests::sourced_set_references_resolve_in_their_own_file"#,
             ),
@@ -6259,29 +6210,22 @@ fn ledger() -> Vec<Row> {
         // parse-time branch hides the project's own cycle from the walk.
         Row {
             name: r#"project-local-edge-bound-foreign"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                        match (!reference.is_qualified())
-                            .then(|| set_index.get(&target).copied())
-                            .flatten()
-                        {
-                            Some(target) => SetEntry::Local(target),
-                            None => SetEntry::Foreign(reference, site),
-                        }"#,
-            new: r#"                        match None::<SetId> {
-                            Some(target) => SetEntry::Local(target),
-                            None => SetEntry::Foreign(reference, site),
-                        }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !reference.is_qualified()
+        && let Some(target) = index.get(reference.name()).copied()"#,
+            new: r#"if false
+        && let Some(target) = index.get(reference.name()).copied()"#,
             run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"project-egress-local-edge-bound-foreign"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                        match (local, policy) {
-                            (Some(target), _) => Bound::Set(target),"#,
-            new: r#"                        match (local, policy) {
-                            (Some(_), _) => Bound::Pending(reference.written.clone()),"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !reference.is_qualified()
+        && let Some(target) = index.get(reference.name()).copied()"#,
+            new: r#"if false
+        && let Some(target) = index.get(reference.name()).copied()"#,
             run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6290,29 +6234,20 @@ fn ledger() -> Vec<Row> {
         // answers `set:home:NAME` with the project's own set.
         Row {
             name: r#"project-qualified-bound-local"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                        match (!reference.is_qualified())
-                            .then(|| set_index.get(&target).copied())
-                            .flatten()
-                        {
-                            Some(target) => SetEntry::Local(target),
-                            None => SetEntry::Foreign(reference, site),
-                        }"#,
-            new: r#"                        match set_index.get(&target).copied() {
-                            Some(target) => SetEntry::Local(target),
-                            None => SetEntry::Foreign(reference, site),
-                        }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !reference.is_qualified()
+        && let Some(target) = index.get(reference.name()).copied()"#,
+            new: r#"if let Some(target) = index.get(reference.name()).copied()"#,
             run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"project-egress-qualified-bound-local"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                        let local = (!reference.written.is_qualified())
-                            .then(|| index.get(reference.set_name()).copied())
-                            .flatten();"#,
-            new: r#"                        let local = index.get(reference.set_name()).copied();"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !reference.is_qualified()
+        && let Some(target) = index.get(reference.name()).copied()"#,
+            new: r#"if let Some(target) = index.get(reference.name()).copied()"#,
             run: Run::AgentBin(r#"config::tests::project_sets_bind_local_edges_before_any_lookup"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6321,42 +6256,18 @@ fn ledger() -> Vec<Row> {
         // every nested project set expand to nothing.
         Row {
             name: r#"project-set-external-closure-dropped"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                CompiledSetEntry::External(identity, closure) => {
-                    if !tracker.admit_foreign(identity) {
-                        continue;
-                    }
-                    for leaf in closure.leaves() {
-                        admit_project_candidate(
-                            &mut index,
-                            &mut unique,
-                            leaf,
-                            Some((work, ExpansionStage::SetClosure)),
-                        )?;
-                    }
-                }"#,
-            new: r#"                CompiledSetEntry::External(_, _) => {}"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"for leaf in P::leaves(&external.closure) {"#,
+            new: r#"for leaf in P::leaves(&external.closure).iter().take(0) {"#,
             run: Run::AgentBin(r#"config::tests::project_sets_nest_local_and_foreign_sets"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"project-egress-set-external-closure-dropped"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                Bound::External { identity, closure } => {
-                    if !children.insert(ChildKey::Foreign(identity.clone())) {
-                        continue;
-                    }
-                    for allowance in closure.iter() {
-                        admit_allowance(&mut seen, &mut unique, allowance, &mut work)?;
-                    }
-                }"#,
-            new: r#"                Bound::External { identity, closure } => {
-                    let _ = closure;
-                    if !children.insert(ChildKey::Foreign(identity.clone())) {
-                        continue;
-                    }
-                }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"for leaf in P::leaves(&external.closure) {"#,
+            new: r#"for leaf in P::leaves(&external.closure).iter().take(0) {"#,
             run: Run::AgentBin(r#"config::tests::project_sets_nest_local_and_foreign_sets"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6365,28 +6276,18 @@ fn ledger() -> Vec<Row> {
         // the work follows the reference count and the budget is spent three times.
         Row {
             name: r#"project-foreign-child-retraversed"#,
-            path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                CompiledSetEntry::External(identity, closure) => {
-                    if !tracker.admit_foreign(identity) {
-                        continue;
-                    }"#,
-            new: r#"                CompiledSetEntry::External(identity, closure) => {
-                    if false {
-                        continue;
-                    }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !children.insert(ChildKey::Foreign(external.identity.clone())) {"#,
+            new: r#"if false {"#,
             run: Run::AgentBin(r#"config::tests::a_repeated_foreign_child_is_traversed_once"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"project-egress-foreign-child-retraversed"#,
-            path: r#"crates/agent-vm/src/egress_reference/sets.rs"#,
-            old: r#"                    if !children.insert(ChildKey::Foreign(identity.clone())) {
-                        continue;
-                    }"#,
-            new: r#"                    if false {
-                        continue;
-                    }"#,
+            path: r#"crates/agent-vm/src/config_sets/graph.rs"#,
+            old: r#"if !children.insert(ChildKey::Foreign(external.identity.clone())) {"#,
+            new: r#"if false {"#,
             run: Run::AgentBin(r#"config::tests::a_repeated_foreign_child_is_traversed_once"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6410,8 +6311,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"foreign-leaf-conflict-names-contribution-file"#,
             path: r#"crates/agent-vm/src/config_mounts/sets.rs"#,
-            old: r#"                        other_file: first_file,"#,
-            new: r#"                        other_file: candidate
+            old: r#"other_file: first_file,"#,
+            new: r#"other_file: candidate
                             .request
                             .origin
                             .config_file()

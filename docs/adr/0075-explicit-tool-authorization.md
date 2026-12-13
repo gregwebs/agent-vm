@@ -173,9 +173,10 @@ activation: an entry is either a verb or inert data.
   is validated (syntax, per-tool conflicts) with zero host I/O and charged to the
   load's one counter. The compiled-in defaults are the only tier that may not
   carry one, because a shipped definition is not something a launch can authorize.
-- One `MountExpansionWork` spans the whole load — project, each source, the user
-  file — and is then *moved* into catalog construction. No tier, adapter or
-  catalog build mints a counter of its own.
+- One mount counter spans the whole load — project, each source, the user file —
+  and is then *moved* into catalog construction. Since #882 it is
+  `config_sets::graph::ExpansionWork<MountPolicy>`; no tier, adapter or catalog
+  build mints a counter of its own.
 - `MountOrigin::UserTool` becomes `MountOrigin::Tool`, and a launch's mount sources
   may be two files (the defaults file and the tool's declaring file).
 

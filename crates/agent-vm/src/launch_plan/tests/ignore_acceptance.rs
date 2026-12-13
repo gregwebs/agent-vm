@@ -246,7 +246,7 @@ async fn prepare_with_user_network(
             Ok(resources) => resources,
             Err(err) => return (Err(err), sink),
         };
-        let set_scopes = crate::set_scope::SetScopes::empty();
+        let set_scopes = crate::config_sets::scope::SetScopes::empty();
         LaunchPlan::prepare(
             LaunchInputs {
                 target,

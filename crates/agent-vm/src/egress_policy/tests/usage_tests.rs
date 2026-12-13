@@ -132,9 +132,9 @@ fn usage_set_examples_print_these_bytes() {
 /// which the twin below pins.
 #[test]
 fn a_two_holder_notice_block_is_pinned() {
+    use crate::config_sets::scope::{LaunchScope, SetKey, SourceHolder, SourceScope};
     use crate::config_sources::SourceAlias;
     use crate::egress_reference::{AllowanceEntry, ReferenceScope, resolve};
-    use crate::set_scope::{LaunchScope, SetKey, SourceHolder, SourceScope};
 
     let home_file = std::path::Path::new(REFERENCE_USER_FILE);
     let repo_file = std::path::Path::new("/home/u/repo/config.toml");
@@ -168,7 +168,7 @@ fn a_two_holder_notice_block_is_pinned() {
             alias: SourceAlias::home(),
             file: std::sync::Arc::from(home_file),
             describe: format!("user config {}", crate::one_line::quoted_path(home_file)),
-            gate: crate::set_scope::HolderGate::ReadGate,
+            gate: crate::config_sets::scope::HolderGate::ReadGate,
             table: home.clone(),
         }];
         if with_repo {
@@ -176,7 +176,7 @@ fn a_two_holder_notice_block_is_pinned() {
                 alias: SourceAlias::parse("repo").unwrap(),
                 file: std::sync::Arc::from(repo_file),
                 describe: format!("source repo {}", crate::one_line::quoted_path(repo_file)),
-                gate: crate::set_scope::HolderGate::ReadGate,
+                gate: crate::config_sets::scope::HolderGate::ReadGate,
                 table: repo.clone(),
             });
         }
@@ -187,7 +187,7 @@ fn a_two_holder_notice_block_is_pinned() {
             Some(project_file),
             aliases,
             holders,
-            vec![crate::set_scope::SetChoice {
+            vec![crate::config_sets::scope::SetChoice {
                 index: 0,
                 alias: SourceAlias::home(),
                 name: "corp".to_owned(),

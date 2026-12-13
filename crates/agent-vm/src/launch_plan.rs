@@ -584,7 +584,7 @@ pub(crate) struct LaunchInputs<'a> {
     pub(crate) image: ImageAcquisition,
     pub(crate) user_network: Option<&'a crate::user_network::UserNetwork>,
     pub(crate) user_mounts: Option<&'a crate::config_mounts::UserMounts>,
-    pub(crate) set_scopes: &'a crate::set_scope::SetScopes,
+    pub(crate) set_scopes: &'a crate::config_sets::scope::SetScopes,
     pub(crate) credential_preflight: CredentialPreflight,
     pub(crate) resources: crate::resources::ResourceCeiling,
     pub(crate) trusted_sources: Vec<PathBuf>,
@@ -1258,7 +1258,7 @@ mod tests {
     use crate::secret_store::{Resolved, ServiceName};
 
     mod ignore_acceptance;
-    use crate::set_scope::SetScopes;
+    use crate::config_sets::scope::SetScopes;
 
     struct TestEnv {
         _guard: crate::test_env::EnvGuard,

@@ -274,22 +274,26 @@ grants by flattening it. Chains are not named because a diamond has several, dep
 is bounded only by the number of sets, and the entry-level reference is the thing
 a user deletes to revoke.
 
-**The A37 guard grew one file, not one weaker rule.** `egress_reference/sets.rs`
-is production-only by the same construction (its tests live in
-`egress_reference/sets/tests.rs`), and it is scanned for the same ten forbidden
-tokens plus one file-specific obligation, `Allowance::parse(`. The token means the
-opposite in the two files — `egress_reference.rs` *must* call `Allowance::parse(`
-in `fn expand` — which is why it is a separate list with its own oracle and its own
-self-test cases.
+**The A37 guard is one file with one region rule (#882).** Since #882 the set
+grammar is `config_sets/graph.rs` and the egress side is a leaf adapter inside
+`egress_reference.rs`; `egress_reference/sets.rs` is deleted, so its separate
+`Allowance::parse(` obligation moved rather than disappeared. The guard now also
+scans the text of `impl LeafPolicy for EgressPolicy {` through its closing brace:
+it must delegate `AllowanceEntry::parse_in_file(input.text, input.policy)` exactly
+once and must contain no `Allowance::parse(` on a non-comment line. That is the
+claim the deleted file's scan used to make, restated where the decision now lives:
+the adapter classifies entries by delegation and never mints an allowance itself.
+`the_egress_policy_delegates_entry_parsing_once` is that check's own test.
 
 **What that scan is, and is not.** It is a pattern check over the file's text, so
 it catches the obvious edit and nothing more: a token split across lines, an `as`
 alias, a `macro_rules!` wrapper, a helper in the parent module, and a `//`-leading
 line that closes a block comment opened earlier all mint an allowance with the scan
-green (five measured, review B). The test is named for what it checks
-(`the_set_graph_source_contains_no_forbidden_token`); allowance provenance and
-data flow are structural review, named in ADR-0018 with this hole recorded rather
-than papered over, and listed in the PR's A46 checklist.
+green (five measured, review B). The tests are named for what they check
+(`the_resolver_reparses_and_never_reads_a_catalog`,
+`the_egress_policy_delegates_entry_parsing_once`); allowance provenance and data
+flow are structural review, named in ADR-0018 with this hole recorded rather than
+papered over, and listed in the PR's A46 checklist.
 
 **R36's counter, and why it exists.** `ResolvedAllowances.insertions` is a plain
 `usize`, not a `#[cfg(test)]` field, incremented on every `insert` call, and

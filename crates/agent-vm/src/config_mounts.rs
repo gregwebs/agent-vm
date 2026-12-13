@@ -64,19 +64,9 @@
 
 mod sets;
 
-#[cfg(test)]
-pub(crate) use sets::MAX_MOUNT_SET_EXPANSION_WORK;
 pub(crate) use sets::{
-    DeclaredMounts, MountExpansionWork, MountSetTable, UserMounts, merge_adopted_mounts,
-    merge_tool_mounts,
+    MountPolicy, MountSetTable, ProjectMounts, UserMounts, merge_adopted_mounts, merge_tool_mounts,
 };
-// The walk's colour kernel and its two types are the only part of the mount-set
-// graph the egress-set graph reuses (#511): "is this edge a cycle, a descent or
-// shared structure?" is the same question for both, and one proved answer is
-// better than two that could drift.
-pub(crate) use sets::{VisitDecision, VisitState, visit_decision};
-
-pub(crate) use crate::set_reference::ReferencePolicy;
 
 use crate::{
     config::quoted_str,
@@ -89,9 +79,7 @@ use crate::{
 use std::{fmt, path::Path, sync::Arc};
 use vstd::prelude::*;
 
-// The name rule is the kernel in `config_sets::reference` (#881); this re-export is
-// the path every existing caller uses until #882 migrates them.
-pub(crate) use crate::config_sets::reference::mount_set_name_bytes;
+use crate::config_sets::reference::{ReferencePolicy, mount_set_name_bytes};
 
 /// One user-declared mount-set name, in its exact spelling.
 ///
@@ -321,7 +309,7 @@ pub(crate) enum MountSelector {
     Direct(ExtraMount),
     /// A `set:NAME` / `set:ALIAS:NAME` reference. Selected only when this entry
     /// is; the definition itself mounts nothing.
-    Set(crate::set_reference::SetReference),
+    Set(crate::config_sets::reference::SetReference),
 }
 
 /// A bare word, refused with the two spellings that work (G1).
@@ -453,18 +441,19 @@ pub(crate) fn parse_selector(
     let name = MountSetName::parse(host).ok();
     let kind = selector_kind(SelectorFacts {
         absolute_or_home: host.starts_with('/') || host.starts_with("~/"),
-        set_claim: crate::egress_reference::set_reference_claim(trimmed.as_bytes()),
+        set_claim: crate::config_sets::reference::set_reference_claim(trimmed.as_bytes()),
         relative_path: crate::mount::relative_spelling_bytes(host.as_bytes()),
-        name_spelling: name.is_some() && !crate::set_reference::set_prefix(trimmed.as_bytes()),
+        name_spelling: name.is_some()
+            && !crate::config_sets::reference::set_prefix(trimmed.as_bytes()),
     });
     match kind {
         SelectorKind::Set => {
             // The claim is ASCII and at least four bytes, so this slice exists;
             // an empty body is `Malformed` below, never a lookup.
             let body = trimmed
-                .get(crate::set_reference::SET_PREFIX_LEN..)
+                .get(crate::config_sets::reference::SET_PREFIX_LEN..)
                 .unwrap_or_default();
-            let reference = crate::set_reference::SetReference::parse_body(body)
+            let reference = crate::config_sets::reference::SetReference::parse_body(body)
                 .map_err(|_| SelectorError::MalformedReference)?;
             // The *name* rule belongs to the namespace this entry is looked up in,
             // and a mount list can only reach `[mount_sets]`.
@@ -510,7 +499,7 @@ pub(crate) fn from_verified_value(
     home: Option<&Path>,
     project_root: Option<&Path>,
     policy: ReferencePolicy,
-    work: &mut MountExpansionWork,
+    work: &mut crate::config_sets::graph::ExpansionWork<MountPolicy>,
 ) -> Result<UserMounts, UserMountsError> {
     UserMounts::parse(
         authorized.file().to_path_buf(),
@@ -555,7 +544,7 @@ pub(crate) fn from_verified_value_fresh(
         home,
         None,
         ReferencePolicy::SameFile,
-        &mut MountExpansionWork::fresh(),
+        &mut crate::config_sets::graph::ExpansionWork::<MountPolicy>::fresh(),
     )
 }
 
@@ -574,29 +563,29 @@ pub(crate) fn from_verified_value_fresh_with_project(
         home,
         Some(project_root),
         ReferencePolicy::SameFile,
-        &mut MountExpansionWork::fresh(),
+        &mut crate::config_sets::graph::ExpansionWork::<MountPolicy>::fresh(),
     )
 }
 
-/// Parse a **declared** file's whole mount configuration — its `[mount_sets]`,
-/// its top-level `mounts` when the project adopts it, and each tool's own list —
-/// with no authority token and a **same-file** reference policy (#738 P3, AC1/AC3).
+/// Parse a **sourced** file's whole mount configuration — its `[mount_sets]`, its
+/// top-level `mounts` when the project adopts it, and each tool's own list — with
+/// no authority token and a **same-file** reference policy (#738 P3, AC1/AC3).
 ///
 /// The token is absent on purpose: declaring sets or mounts grants nothing, and the
 /// authority that matters is the file's own verified or pinned read, which happened
-/// before this parse. Every `set:` reference here resolves inside this one file and
-/// every qualified spelling is refused, because a sourced file cannot know the alias
-/// a project gave it.
+/// before this parse — that read is this tier's gate. Every `set:` reference here
+/// resolves inside this one file and every qualified spelling is refused, because a
+/// sourced file cannot know the alias a project gave it.
 ///
 /// `defaults` is `None` for an `allow = false` source: `record_inert` has already
 /// dropped its top-level `mounts`, so a reference written there is inert rather than
 /// refused (ADR-0076 Decision 3).
-pub(crate) fn from_declared_value(
+pub(crate) fn from_source_value(
     file: &Path,
     values: MountValues<'_>,
     home: Option<&Path>,
     project_root: Option<&Path>,
-    work: &mut MountExpansionWork,
+    work: &mut crate::config_sets::graph::ExpansionWork<MountPolicy>,
 ) -> Result<UserMounts, UserMountsError> {
     UserMounts::parse(
         file.to_path_buf(),
@@ -710,7 +699,7 @@ pub(crate) enum UserMountsError {
         /// Boxed: the resolver's error carries a reference, its alias inventory
         /// and a candidate list, none of which belongs in every `Result` this
         /// module returns.
-        error: Box<crate::set_scope::SetScopeError>,
+        error: Box<crate::config_sets::scope::SetScopeError>,
     },
     /// A leaf collides with one another file contributed, so the sentence names
     /// that file as well as both sites (#738 G4).
@@ -954,13 +943,13 @@ impl fmt::Display for UserMountsError {
             Self::ExpansionWorkLimit => write!(
                 f,
                 "mount_sets: expansion work exceeds limit of {} leaf visits",
-                sets::MAX_MOUNT_SET_EXPANSION_WORK
+                crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK
             ),
             Self::ToolExpansionWorkLimit => write!(
                 f,
                 "mounts: expansion work exceeds limit of {} leaf visits across mount sets and \
                  tool mounts",
-                sets::MAX_MOUNT_SET_EXPANSION_WORK
+                crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK
             ),
             Self::ReferenceOrder => {
                 f.write_str("mount_sets: internal reference order was not resolved (agent-vm bug)")
@@ -980,7 +969,7 @@ mod tests {
     use crate::config_authority::{AuthorityTriggers, verify};
     use crate::config_mounts::from_verified_value_fresh_with_project;
     use crate::host_paths::read_bounded_regular_file_noting_symlink;
-    use crate::mount::{MountPolicy, Spelling};
+    use crate::mount::{MountPolicy as MountMode, Spelling};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     const GUEST_NOT_MOUNTABLE: &str = "guest path must be absolute, must not be /, and must not \
@@ -1183,6 +1172,22 @@ mod tests {
         assert!(rendered.contains(&quoted_str(SENTINEL)), "{rendered}");
     }
 
+    /// The precedence split the two namespaces must keep (#882, spec 8): a mount
+    /// selector asks its own *name* rule before the qualification a sourced file
+    /// refuses, so `set:home:-x` is the malformed-reference sentence at every
+    /// mount site — where egress reports the qualification refusal for the same
+    /// text. The name rule is the selector's, never a later backstop.
+    #[test]
+    fn a_malformed_reference_name_precedes_qualification() {
+        for (site, rendered) in refusal_at_every_site("/h", "set:home:-x") {
+            assert_eq!(
+                rendered,
+                at(site, "set:home:-x") + "a mount-set reference is set:NAME or set:ALIAS:NAME",
+                "{site}"
+            );
+        }
+    }
+
     /// #738: `.`-led and slash-bearing config hosts expand against the captured
     /// `ProjectDir`, the mirror guest follows the expanded host, `..` stays
     /// lexical, and a grammar with no captured project refuses them instead of
@@ -1375,7 +1380,7 @@ mod tests {
             assert_eq!(mount.source_spelling, expected_host, "{text}");
             assert_eq!(mount.guest, PathBuf::from(expected_guest), "{text}");
             assert_eq!(
-                matches!(mount.policy, MountPolicy::BindReadOnly { .. }),
+                matches!(mount.policy, MountMode::BindReadOnly { .. }),
                 readonly,
                 "{text}"
             );
@@ -1458,13 +1463,13 @@ mod tests {
         assert_eq!(guests(&mounts), ["/g/x"]);
         assert!(matches!(
             defaults_requests(&mounts)[0].mount.policy,
-            MountPolicy::BindReadOnly { .. }
+            MountMode::BindReadOnly { .. }
         ));
         assert!(matches!(
             defaults_requests(&parse(r#"["/abs:/g:rw"]"#, None).unwrap())[0]
                 .mount
                 .policy,
-            MountPolicy::BindReadWrite
+            MountMode::BindReadWrite
         ));
     }
 

@@ -16,7 +16,8 @@ issue carries, checked against the implementation that landed. It builds on
 is now one *facet* of an authorization rather than user-tier authority. A project
 or sourced tool's `mounts` is legal and inert until `allow_tools` authorizes the
 tool, the compiled-in defaults are the only tier that may not carry one, and one
-`MountExpansionWork` spans the whole load instead of a per-parser counter. The
+`ExpansionWork<MountPolicy>` spans the whole load instead of a per-parser counter
+(since #882 the engine owns the counter; the mount adapter lends it to every stage). The
 verified read, the defaults parser and every mount-set rule below are unchanged.
 
 **Amended in 0.8.6 by [ADR-0079](0079-declaration-is-the-launch-authority.md):**

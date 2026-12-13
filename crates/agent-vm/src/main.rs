@@ -112,10 +112,6 @@ mod tools_cmd;
 mod user;
 mod user_network;
 
-// #882 migrates the callers: these two names are the pre-move module paths, so the
-// one move into `config_sets` needs no edit to the load path or to its tests.
-pub(crate) use config_sets::{reference as set_reference, scope as set_scope};
-
 use anyhow::{Context, Result};
 
 use cli::{Cmd, Dispatch};
