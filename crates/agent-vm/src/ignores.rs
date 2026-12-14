@@ -278,7 +278,7 @@ impl DeclaredIgnores {
     ///
     /// A name this row's own launch requests is marked `moot: requested on
     /// port(s) …`, because a grant covers neither every port nor an address. Which
-    /// authority decides that is the caller's: [`granting`] is `None` unless the
+    /// authority decides that is the caller's: `granting` is `None` unless the
     /// row's folded requests are the ones this launch would actually grant.
     pub(crate) fn doctor_display(&self, own: usize, granting: Option<&NetworkRequests>) -> String {
         if self.is_empty() {

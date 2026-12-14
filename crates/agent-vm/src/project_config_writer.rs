@@ -12,6 +12,24 @@
 //! a caller can validate and approve exactly what it published without a second
 //! pathname lookup.
 //!
+//! # The store's other owners (#863)
+//!
+//! The same module owns every descriptor walk to the store: [`route::inspect`] is the
+//! reader half that the captured `config.toml` load, the source pin store and the
+//! GitHub store's reads and `revoke` share, while a hand-built test tier with no
+//! captured root bypasses it and keeps HEAD's pathname read.
+//! [`ProjectConfigStore::create_store_dir_for`] is GitHub approval's creation walk; it
+//! creates no file and no lock, and leaves the store's own lock to GitHub approval.
+//! `config.lock` is the writer's: `save_with` opens it for every save, and a reviewed
+//! pin commit takes it through [`ProjectConfigStore::commit_fenced_pins`] only when it
+//! is given a project revision (its `None` branch is `NoProjectConfig` and takes
+//! none). `config rm` runs as [`ProjectConfigStore::remove_config_and_pins`], whose
+//! no-config recovery branch needs no lock. The reader verbs take
+//! [`ProjectConfigStore::refuse_live_removal`]'s proof before they inspect, snapshot or
+//! validate, and it witnesses that check rather than holding a lock: `config edit`'s
+//! retries re-read with a plain `store.snapshot()`, `config show` loads without a
+//! witness, and `validate` spends the proof before it loads.
+//!
 //! # The root `image` is spliced, never re-serialised (ADR-0078 D4)
 //!
 //! [`plan_image_edit`] parses the current bytes **immutably** and copies
@@ -1017,7 +1035,7 @@ impl PublicationReceipt {
     }
 }
 
-/// A raw observation of `config.toml`, for [`ProjectConfigStore::remove`].
+/// A raw observation of `config.toml`, for [`ProjectConfigStore::remove_config_and_pins`].
 ///
 /// Separate from [`ConfigSnapshot`] because removal compares bytes, not text, and
 /// a non-UTF-8 file is still removable.

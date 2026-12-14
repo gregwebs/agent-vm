@@ -4828,7 +4828,9 @@ struct ProjectRead {
     report: TierReport,
     contents: TierContents,
     declared: ProjectDeclarations,
-    /// `Some` when the file existed and passed ADR-0073 [`verify_project`],
+    /// `Some` when the file existed and passed ADR-0073's verification
+    /// ([`config_authority::verify_project_at`], or [`config_authority::verify_project`] for a
+    /// test tier with no captured root, whose read goes through `read_unchecked_pathname`),
     /// carrying its descriptor identity for the real self-source check.
     verified: Option<config_authority::VerifiedProject>,
     /// The identity and digest of the bytes this read decoded, for the review

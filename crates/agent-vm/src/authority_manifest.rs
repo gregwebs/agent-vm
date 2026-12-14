@@ -231,6 +231,15 @@ pub(crate) enum Attempt<T> {
     Done(T),
 }
 
+impl<T> Attempt<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Attempt<U> {
+        match self {
+            Self::Retry => Attempt::Retry,
+            Self::Done(value) => Attempt::Done(f(value)),
+        }
+    }
+}
+
 /// How an oversized manifest's version is probed.
 #[derive(Clone, Copy)]
 pub(crate) enum Probe {

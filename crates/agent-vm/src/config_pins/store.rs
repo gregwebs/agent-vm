@@ -695,8 +695,9 @@ pub(crate) struct NoSeams;
 
 impl CommitSeams for NoSeams {}
 
-/// [`PinStore::update_checkpointed`]'s single seam, for the store's own interleaving
-/// tests: `config.lock` is not held there, so only (b) can be reached.
+/// `PinStore::update_checkpointed`'s single seam, for the store's own interleaving
+/// tests: `config.lock` is not held there, so only (b) runs the callback; the commit
+/// still reaches (a), (c) and (d) as the trait's no-ops.
 struct OnlyBeforePublish<F>(F);
 
 impl<F: FnMut(&Path)> CommitSeams for OnlyBeforePublish<F> {
@@ -1008,7 +1009,7 @@ impl PinStore {
         self.update_within(expected, batch, None, now_ms, COMMIT_LOCK_WAIT, NoSeams)
     }
 
-    /// The commit [`ProjectConfigStore::commit_fenced_pins`] runs; call that
+    /// The commit `ProjectConfigStore::commit_fenced_pins` runs; call that
     /// instead. The `authority` only that module can make is what lets this
     /// record approvals, and `seams` are the instants a test observes.
     pub(crate) fn update_reviewed<S: CommitSeams>(
@@ -2373,28 +2374,25 @@ impl PinStoreDir {
                     .map(|facts| dir_facts(&facts))
                     .map_err(|error| ManifestProblem::Unreadable(error_chain(&error)))
             };
-            Attempt::Done(
-                match authority_manifest::classify_opened(opened, dir, self.euid, &POLICY) {
-                    Attempt::Retry => return Attempt::Retry,
-                    Attempt::Done(Ok(Measured::Bytes { bytes, .. })) => {
-                        match Current::decode(&bytes) {
-                            Ok(current) => Ok(Some(current)),
-                            Err(DecodeFailure::Newer { v }) => Err(Problem::Newer { v }),
-                            Err(DecodeFailure::OlderVersion(v)) => {
-                                Err(Problem::Damaged(Damage::OlderVersion(v)))
-                            }
-                            Err(DecodeFailure::Undecodable) => {
-                                Err(Problem::Damaged(Damage::Undecodable))
-                            }
-                            Err(DecodeFailure::Invalid(clause)) => {
-                                Err(Problem::Damaged(Damage::Invalid(clause)))
-                            }
+            authority_manifest::classify_opened(opened, dir, self.euid, &POLICY).map(|result| {
+                match result {
+                    Ok(Measured::Bytes { bytes, .. }) => match Current::decode(&bytes) {
+                        Ok(current) => Ok(Some(current)),
+                        Err(DecodeFailure::Newer { v }) => Err(Problem::Newer { v }),
+                        Err(DecodeFailure::OlderVersion(v)) => {
+                            Err(Problem::Damaged(Damage::OlderVersion(v)))
                         }
-                    }
-                    Attempt::Done(Ok(Measured::OversizedNewer { v })) => Err(Problem::Newer { v }),
-                    Attempt::Done(Err(problem)) => Err(problem.into()),
-                },
-            )
+                        Err(DecodeFailure::Undecodable) => {
+                            Err(Problem::Damaged(Damage::Undecodable))
+                        }
+                        Err(DecodeFailure::Invalid(clause)) => {
+                            Err(Problem::Damaged(Damage::Invalid(clause)))
+                        }
+                    },
+                    Ok(Measured::OversizedNewer { v }) => Err(Problem::Newer { v }),
+                    Err(problem) => Err(problem.into()),
+                }
+            })
         })
         .unwrap_or(Err(Problem::Unsettled))
     }
