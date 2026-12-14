@@ -64,10 +64,13 @@ crates/agent-vm/src/
 ├── launch_mounts.rs        # pre-session mount preparation: select -> discover -> prepare -> verify
 ├── config_authority.rs     # ADR-0040 verified read: one gate for [network], mounts,
 │                           #   mount_sets and egress_sets (four presence triggers)
+├── authority_manifest.rs   # one bounded read for allowances.json, pins.json, github-repos.json:
+│                           #   retry, version probes, damage (#863)
 ├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
 │   ├── default_selection.rs#   journal-aware host starting choice (bounded shared lock)
 │   └── upgrade.rs          #   set-default order, typed target and notice
-├── project_config_writer.rs# verified project-config route, snapshot, splice and publish (ADR-0078)
+├── project_config_writer.rs# the project config store: walks, snapshot, splice, publish, config.lock, rm (ADR-0078, #863)
+│   └── route.rs            #   the readers' one descriptor walk to the store and their fence (#863)
 ├── project.rs              # the one project capture (canonical cwd → session + approval scope)
 ├── image_pin.rs            # project-scoped OCI approval: prepare before create, explicit pull
 │   ├── project_default.rs  #   a project's own default and the host starting choice
@@ -94,7 +97,7 @@ crates/agent-vm/src/
 │   ├── edit.rs             #   the operator's editor on a private copy, then save + review
 │   ├── editor.rs           #   $VISUAL/$EDITOR/vi as an argv: no shell, no expansion
 │   ├── repos.rs            #   host-managed GitHub repo approval inspection, approval, revocation
-│   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
+│   └── rm.rs               #   renders every ProjectConfigStore::remove_config_and_pins outcome
 ├── github_repos.rs         # host-managed GitHub repo allow-list authority + Verus boundary kernels (ADR-0086)
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
@@ -174,11 +177,18 @@ A launch is one pass, and the ordering is load-bearing:
    approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
    the one commit `config approve` (interactive or `--expect`) and `config edit`
    also use. Every
-   entry point inserts exactly the `(key, digest)` set the prompt returned, then
-   re-verifies the project-config revision it reviewed while holding
-   `config.lock` and `pins.lock` from that check through the `pins.json` rename,
-   so no replacement config can receive the approval. Every other route keeps
-   the refusal and writes nothing.
+   entry point hands `commit_fenced_pins` the `(key, digest)` set the review
+   produced (`--expect` supplies a checked digest set without a prompt). A
+   review with no project revision takes `pins.lock` alone; with a revision
+   `config.lock` precedes `pins.lock`, and the commit re-reads the reviewed
+   revision through the store directory both locks were taken in
+   (`ProjectConfigStore::commit_fenced_pins`) before preparing the next manifest
+   in memory and again before writing `pins.json`, with the final store and lock
+   route checks also before the write; both locks are held through the
+   `pins.json` rename. An unchanged batch can return before the final check and
+   write nothing. This excludes cooperating writers, not a same-user replacement
+   that takes no lock after the final check, and a later config can inherit the
+   approval (ADR-0085). Every other route keeps the refusal and writes nothing.
 
    A dispatched `config` verb may reach that commit without a launch, which a
    launch route may not. `config approve` reviews the file as it is now.
@@ -193,8 +203,18 @@ A launch is one pass, and the ordering is load-bearing:
    of those two the only one that holds `config.lock` and `pins.lock` together; it
    re-reads the project config under both before it records anything, so the
    approval belongs to the revision this run published or found. Neither verb
-   grants a launch anything else, and neither can run while a `config rm` removal
-   marker is live.
+   grants a launch anything else. The check stops a verb only when
+   `ProjectConfigStore::refuse_live_removal` reports `InterruptedRotation`: the
+   pin store reads `pins.json` before classifying a `Rotating` header, so a
+   manifest read error masks an already-staged marker, and the check treats
+   every other error as no refusal. It returns a point-in-time witness with no
+   lock (tier association is a `debug_assert!`), not exclusion of a later
+   removal. `config diff` and `config approve` require it for pinned-source
+   inspection; `config edit` for its initial base snapshot, for the post-save
+   advisory snapshot and the validation that consumes the same witness, and for
+   the reload validation after an approval, though its retries take a plain
+   snapshot; `config show` loads without it. A marker staged after a check is
+   not detected by it.
    `config edit`'s question is asked by the same `config_pins::prompt::ask`, so
    the foreground checks and the input flush are the sequence, not the caller's;
    `config diff` stays read-only.

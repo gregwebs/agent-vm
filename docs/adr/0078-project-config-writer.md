@@ -25,6 +25,25 @@ reads the removal marker before it acquires anything (Decision 6); and `config
 edit` re-asks its admission predicate at hand-off and hand-back, before the edited
 copy is read.
 
+**Amended in 0.8.26 by #863.** Decisions 1, 2 and 7 are owned by
+`ProjectConfigStore` alone: `config.lock` is opened only in that module
+(existing-lock reads such as `existing_bytes`, `snapshot` and `snapshot_raw`,
+the shared `save`/`save_with` path, removal, and the reviewed pin commit's
+`ReviewFence::acquire`); a refusal from the writer's walk carries its typed
+kind, and callers classify it by that kind, not by matching its sentence; and
+`config rm` is one call, `remove_config_and_pins`, whose typed outcome `rm`
+renders after every lock is released. The pin store's marker and finish steps
+require the proof that `config.lock` is held, and refuse a proof taken in a
+different store directory, so a removal never unlinks `config.toml` without a
+marker in the same store; removal either stages that marker or adopts a
+`Rotating` header already present (left by a crashed `config rm`, or by an
+interrupted reviewed pin commit that staged one with no manifest), deciding by
+the header and manifest state rather than by who wrote it, the marker half
+refuses `NotStaged`, and the finish half, which runs after the unlink, becomes
+`RemovedWithPinCleanupWarning`.
+Existing non-crash test interleavings through `AGENT_VM_TEST_CONFIG_GATE` are
+kept.
+
 ## Context
 
 `image set-default --image REF` saves the invoking project's explicit boot-image
