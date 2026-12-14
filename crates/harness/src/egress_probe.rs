@@ -53,7 +53,12 @@ pub const ANSWER: &str = "93.184.216.34";
 
 /// Bound on one peer's whole life: a listener that never sees its dial gives up
 /// rather than outliving the control that started it.
-const PEER_BOUND: Duration = Duration::from_secs(20);
+///
+/// It sits **above** [`PROBE_BOUND`], never below: a peer that expires while the
+/// driver's connection is already queued drops the listener and leaves the case
+/// waiting for a response nobody will write, so a loaded host would fail the
+/// case as the harness's kill instead of as the wire (#914).
+const PEER_BOUND: Duration = Duration::from_secs(120);
 /// Bound on one accepted connection's reads and writes, matching the Python's 6 s.
 const CONNECTION_BOUND: Duration = Duration::from_secs(6);
 /// Bound on joining a peer thread after its stop flag is set.
@@ -1929,6 +1934,17 @@ mod tests {
     }
 
     // Every control is its own named check, as the Python suite's methods were.
+    /// #914: a peer must never be the reason a loaded host fails a case. If it
+    /// gives up while the driver's connection is queued, the listener drops and
+    /// the case waits out the harness's kill instead of reading the wire.
+    #[test]
+    fn every_peer_outlives_the_probes_own_bound() {
+        assert!(
+            PEER_BOUND > PROBE_BOUND,
+            "a peer that expires before {PROBE_BOUND:?} turns a starved host into the failure"
+        );
+    }
+
     /// The classification #813's symptom needed, and its provenance: a case the
     /// harness had to kill is a *bound*, decided by the kill this process
     /// performed -- not by anything the fixture printed.
