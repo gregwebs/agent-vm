@@ -1269,7 +1269,14 @@ mod tests {
 
     impl TestEnv {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            // A launch derives the runtime's control socket under this root, and
+            // `sun_path` is 103 bytes on macOS, so the fixture's own root has to
+            // be short. Inheriting a per-user `$TMPDIR` (`/var/folders/…`) made
+            // prepare refuse before boot (#897).
+            let root = tempfile::Builder::new()
+                .prefix("avm-lp-")
+                .tempdir_in("/tmp")
+                .expect("a short fixture root under /tmp");
             let home = root.path().join("home");
             let state = root.path().join("state");
             let config = root.path().join("config");
@@ -1297,12 +1304,23 @@ mod tests {
             guard.remove_var("AGENT_VM_DEBUG_CONFIG");
             guard.remove_var("AGENT_VM_TEST_CREDENTIAL");
             let project = ProjectDir::from_path_for_tests(&project_dir).unwrap();
-            Self {
+            let env = Self {
                 _guard: guard,
                 _root: root,
                 home,
                 project,
-            }
+            };
+            // The production preflight names the byte budget; asserting it here
+            // makes an over-long fixture fail as itself instead of as an opaque
+            // prepare error deep in the launch (#897).
+            crate::msb_install::ensure_socket_paths_fit("launch-plan-fixture").unwrap_or_else(
+                |error| {
+                    panic!(
+                        "the launch_plan fixture's state root must fit the runtime's control-socket budget: {error}"
+                    )
+                },
+            );
+            env
         }
 
         /// Drop every proxy variable a developer's shell might carry, so what a
