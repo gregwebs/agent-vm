@@ -116,7 +116,8 @@ pub(crate) struct AutomaticMounts<'a> {
     /// The load's mount scope (#738): both the namespace `set:[ALIAS:]NAME`
     /// resolves in and the holders a conflict names. `None` only for a caller
     /// with no load behind it, where every reference is unknown.
-    pub(crate) sets: Option<&'a crate::set_scope::LaunchScope<crate::config_mounts::MountSetTable>>,
+    pub(crate) sets:
+        Option<&'a crate::config_sets::scope::LaunchScope<crate::config_mounts::MountSetTable>>,
 }
 
 /// What one launch did with the user config's automatic mount inputs.
@@ -301,7 +302,7 @@ fn automatic_files(user: Option<&UserMounts>, tool: &ResolvedMountList) -> Vec<P
 /// truthful rather than a list of everything the file defines.
 fn contributing_sets(
     requests: &[MountRequest],
-    scope: Option<&crate::set_scope::LaunchScope<crate::config_mounts::MountSetTable>>,
+    scope: Option<&crate::config_sets::scope::LaunchScope<crate::config_mounts::MountSetTable>>,
 ) -> Vec<String> {
     // Keyed on `(file, set)`: two files may each declare a set of the same name,
     // and the header must not collapse them into one (B4.6).
@@ -371,10 +372,10 @@ fn materialize(user: Option<&UserMounts>, tool: &ResolvedMountList) -> Vec<Mount
 /// surfaces cannot drift (B1.2). It never falls back to a relative path, a
 /// directory or a tool.
 fn explicit_set(
-    sets: Option<&crate::set_scope::LaunchScope<crate::config_mounts::MountSetTable>>,
-    reference: &crate::set_reference::SetReference,
+    sets: Option<&crate::config_sets::scope::LaunchScope<crate::config_mounts::MountSetTable>>,
+    reference: &crate::config_sets::reference::SetReference,
 ) -> Result<SelectedSet> {
-    let error = |error: crate::set_scope::SetScopeError| {
+    let error = |error: crate::config_sets::scope::SetScopeError| {
         anyhow::anyhow!("{error}").context("parsing --mount")
     };
     let Some(sets) = sets else {
@@ -546,8 +547,9 @@ mod tests {
             std::sync::LazyLock::new(ResolvedMountList::empty);
         // Leaked on purpose: the launch path owns one scope beside the report, and
         // a fixture needs a borrow that outlives one `select` call.
-        let sets: &'static crate::set_scope::LaunchScope<crate::config_mounts::MountSetTable> =
-            Box::leak(Box::new(scope_for(user)));
+        let sets: &'static crate::config_sets::scope::LaunchScope<
+            crate::config_mounts::MountSetTable,
+        > = Box::leak(Box::new(scope_for(user)));
         AutomaticMounts {
             user,
             tool: &EMPTY,
@@ -560,10 +562,10 @@ mod tests {
     /// choices.
     fn scope_for(
         user: Option<&UserMounts>,
-    ) -> crate::set_scope::LaunchScope<crate::config_mounts::MountSetTable> {
-        use crate::set_scope::{HolderGate, SetKey, SourceHolder, SourceScope};
+    ) -> crate::config_sets::scope::LaunchScope<crate::config_mounts::MountSetTable> {
+        use crate::config_sets::scope::{HolderGate, SetKey, SourceHolder, SourceScope};
         let Some(user) = user else {
-            return crate::set_scope::SetScopes::empty().mounts;
+            return crate::config_sets::scope::SetScopes::empty().mounts;
         };
         let alias = crate::config_sources::SourceAlias::home();
         let file: std::sync::Arc<std::path::Path> = std::sync::Arc::from(user.file());
@@ -1268,8 +1270,8 @@ mod tests {
     /// every file the reader may have to edit.
     #[test]
     fn two_explicit_sets_name_both_holders() {
+        use crate::config_sets::scope::{HolderGate, SetKey, SourceHolder, SourceScope};
         use crate::config_sources::{AliasScope, DeclaredAlias, SourceAlias};
-        use crate::set_scope::{HolderGate, SetKey, SourceHolder, SourceScope};
         let home = user_mounts_from("[mount_sets]\na = [\"/h/a:/a:ro\"]\n");
         let team = user_mounts_from("[mount_sets]\nb = [\"/t/b:/b:ro\"]\n");
         let home_alias = SourceAlias::home();

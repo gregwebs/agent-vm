@@ -25,7 +25,7 @@
 //! config included — resolves `set:NAME` against its own compiled
 //! `[egress_sets]` and refuses a qualified spelling; the project config's
 //! `[network]` and both CLI flags resolve through the load's one
-//! [`crate::set_scope::LaunchScope`], which may name any holder with
+//! [`crate::config_sets::scope::LaunchScope`], which may name any holder with
 //! `set:ALIAS:NAME`. [`EgressNamespace`] is one file's namespace — its compiled
 //! sets, the file, and (for a sourced file) the verdict its read captured —
 //! built once per read, before the cross-tier merge.
@@ -35,8 +35,9 @@
 //! the file already contains, never a new source of authority — so it shares the
 //! namespace, the namespace's trust verdict, the reference rows and the
 //! attribution. What differs is what a name *resolves to*: a set resolves to a
-//! closure compiled once at load by [`sets`], tools included, rather than to one
-//! tool's request list.
+//! closure compiled once at load by [`crate::config_sets::graph`] through this
+//! module's [`EgressPolicy`] adapter, tools included, rather than to one tool's
+//! request list.
 //!
 //! **Routing is proved, for both kinds.** [`AllowanceEntry::parse`] is a trusted
 //! `&str` adapter over the [`reference_claim`] and [`set_reference_claim`]
@@ -58,19 +59,28 @@
 //! where it always parsed them and calls [`resolve`] once, after
 //! `validate_tools`.
 
-mod sets;
-
-use crate::config_authority::{AuthorizedConfig, ReferenceTrust};
+use crate::config_authority::ReferenceTrust;
+use crate::config_sets::graph::{
+    Compiled, EntryInput, ExpansionWork, GraphError, Item, LeafPolicy, ReferenceFailure,
+    compile_scope, parse_file_sets,
+};
+use crate::config_sets::reference::ReferencePolicy;
+use crate::config_sets::scope::SetKey;
 use crate::egress_grammar::AllowanceError;
 use crate::egress_hostname::HostnameAllowance;
 use crate::egress_policy::Allowance;
 use crate::network_requests::NetworkRequests;
 use microsandbox_network::policy::DomainName;
-use std::{fmt, path::Path};
+use std::{collections::HashSet, fmt, path::Path, sync::Arc};
 
 // The claim is the kernel in `config_sets::reference` (#881); this re-export is the
-// path every existing caller uses until #882 migrates them.
+// path this module's own callers use.
 pub(crate) use crate::config_sets::reference::set_reference_claim;
+
+pub(crate) use crate::config_sets::MAX_EGRESS_SET_EXPANSION_WORK;
+/// The engine's parse output, re-exported so a tier that stores one across the
+/// source reads names it without reaching into the engine's module.
+pub(crate) use crate::config_sets::graph::Parsed;
 
 /// The four claimed bytes of `set:`, ASCII by the claim.
 const SET_PREFIX_LEN: usize = 4;
@@ -78,18 +88,274 @@ const SET_PREFIX_LEN: usize = 4;
 const MALFORMED_SET: &str = "an egress reference must be set:NAME or set:ALIAS:NAME with a valid source alias ([a-z] first, then [a-z0-9_-]) and egress-set name ([A-Za-z0-9_] first, then [A-Za-z0-9_.-])";
 const UNEXPANDABLE: &str = "a declared network request could not be expanded as an exact hostname allowance (internal error; please report it)";
 
+/// One user-declared egress-set name, in its exact spelling.
+///
+/// A distinct type from `config_mounts::MountSetName` on purpose: one name type
+/// for both namespaces would let a mount-set name reach an egress lookup (and the
+/// reverse) with the compiler's blessing. The *rule* is shared — both ask the one
+/// proved [`crate::config_sets::reference::mount_set_name_bytes`], so the two
+/// grammars cannot drift — but the value one table produced stays inside that
+/// table.
+///
+/// Case is preserved: `Corp` and `corp` are two sets.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EgressSetName(String);
+
+impl EgressSetName {
+    /// The proved mount-set name rule, stated once for both namespaces.
+    fn parse(raw: &str) -> Result<Self, InvalidEgressSetName> {
+        if !crate::config_sets::reference::mount_set_name_bytes(raw.as_bytes()) {
+            return Err(InvalidEgressSetName);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A name that failed the shared name rule. Carries no bytes: every sentence this
+/// turns into names the numeric site instead, because the key is exactly the
+/// value a mistyped definition would carry (ADR-0039).
+#[derive(Debug)]
+struct InvalidEgressSetName;
+
+impl fmt::Display for InvalidEgressSetName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "an egress-set name is one or more ASCII characters: [A-Za-z0-9_] first, then \
+             [A-Za-z0-9_.-]",
+        )
+    }
+}
+
+/// Why one `[egress_sets]` table was refused.
+///
+/// Every variant's text is fixed. Two of them may name a *top-level field*
+/// spelling, which is a `&'static str` from the schema rather than bytes read from
+/// the file, and none names a key or an entry: those are exactly the values a
+/// mistyped definition carries (ADR-0039, #511 R28).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EgressSetError {
+    NotTable,
+    /// A key equal to a top-level field name, i.e. a TOML-scoping mistake rather
+    /// than a set definition.
+    TopLevelKey {
+        definition: usize,
+        key: &'static str,
+    },
+    Name {
+        definition: usize,
+    },
+    NotArray {
+        definition: usize,
+    },
+    NotString {
+        definition: usize,
+        index: usize,
+    },
+    /// The entry's own error, reported at the entry's site.
+    Entry {
+        definition: usize,
+        index: usize,
+        error: EntryError,
+    },
+    /// The entry that closes a reference cycle.
+    Cycle {
+        definition: usize,
+        index: usize,
+    },
+    /// A project entry's lookup, refused after the reads (#738 G3): the set
+    /// resolver's value-free sentence at this entry's site.
+    Scope {
+        definition: usize,
+        index: usize,
+        error: Box<crate::config_sets::scope::SetScopeError>,
+    },
+    ExpansionWorkLimit,
+    ReferenceOrder,
+}
+
+impl fmt::Display for EgressSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotTable => f.write_str(
+                "egress_sets: must be a table of named arrays of egress allowances and references",
+            ),
+            // The key is a schema spelling, never a value: a top-level field
+            // written after `[egress_sets]` is scoped into it by TOML, so the
+            // sentence names the fix instead of only the position.
+            Self::TopLevelKey { definition, key } => write!(
+                f,
+                "egress_sets[{definition}]: {key} is not an egress set; a top-level {key} must be \
+                 written before the first table header (keys after [egress_sets] belong to it)"
+            ),
+            Self::Name { definition } => write!(
+                f,
+                "egress_sets: definition {definition} has an invalid name; {InvalidEgressSetName}"
+            ),
+            Self::NotArray { definition } => {
+                write!(f, "egress_sets[{definition}]: must be an array of strings")
+            }
+            Self::NotString { definition, index } => {
+                write!(f, "egress_sets[{definition}][{index}]: must be a string")
+            }
+            Self::Entry {
+                definition,
+                index,
+                error,
+            } => write!(f, "egress_sets[{definition}][{index}]: {error}"),
+            Self::Cycle { definition, index } => write!(
+                f,
+                "egress_sets[{definition}][{index}]: egress-set reference cycle"
+            ),
+            Self::Scope {
+                definition,
+                index,
+                error,
+            } => write!(f, "egress_sets[{definition}][{index}]: {error}"),
+            Self::ExpansionWorkLimit => write!(
+                f,
+                "egress_sets: expansion work exceeds limit of {MAX_EGRESS_SET_EXPANSION_WORK} \
+                 allowance visits"
+            ),
+            Self::ReferenceOrder => {
+                f.write_str("egress_sets: internal reference order was not resolved (agent-vm bug)")
+            }
+        }
+    }
+}
+
+/// The egress namespace's half of the shared compiler.
+///
+/// The engine owns sorted names, exact binding, the walk, child identity and the
+/// charge; this adapter owns what one entry is — the literal-or-reference
+/// classification — and what a closure folds into.
+#[derive(Debug)]
+pub(crate) struct EgressPolicy;
+
+impl LeafPolicy for EgressPolicy {
+    const KEY: SetKey = SetKey::Egress;
+    type Context<'a> = ();
+    type Leaf = Allowance;
+    type Closure = Arc<[Allowance]>;
+    type Table = EgressNamespace;
+    type Error = EntryError;
+    type Fold<'a> = (HashSet<Allowance>, Vec<Allowance>);
+
+    /// The one policy call: `AllowanceEntry::parse_in_file` decides literal versus
+    /// reference, keeps `set://` a scheme error, and refuses a qualified spelling
+    /// in a sourced file *before* the name it carries. Nothing here mints an
+    /// allowance of its own; claimed text never reaches the grammar.
+    fn parse_entry(_: &(), input: EntryInput<'_>) -> Result<Item<Allowance>, EntryError> {
+        match AllowanceEntry::parse_in_file(input.text, input.policy)? {
+            AllowanceEntry::Literal(allowance) => Ok(Item::Direct(allowance)),
+            AllowanceEntry::Reference(reference) => Ok(Item::Reference(reference.written.clone())),
+        }
+    }
+
+    /// The graph's refusal in this domain's words: a name no set can have is a
+    /// syntax error, a qualified spelling in a sourced file is AC3's refusal, and
+    /// a bare name this file does not declare is the resolver's unknown-set
+    /// sentence — all fixed text, no echoed bytes.
+    fn reference_error(
+        _: EntryInput<'_>,
+        reference: &crate::config_sets::reference::SetReference,
+        why: ReferenceFailure,
+    ) -> EntryError {
+        match why {
+            ReferenceFailure::MalformedName => EntryError::MalformedSetReference,
+            ReferenceFailure::QualifiedInSource => EntryError::QualifiedInSourcedFile,
+            ReferenceFailure::UnknownLocal => EntryError::Scope(Box::new(
+                crate::config_sets::scope::SetScopeError::Unknown {
+                    key: SetKey::Egress,
+                    reference: reference.clone(),
+                },
+            )),
+        }
+    }
+
+    fn leaves(closure: &Arc<[Allowance]>) -> &[Allowance] {
+        &closure[..]
+    }
+
+    /// The ordered, deduplicated union: first occurrence keeps its position, and a
+    /// canonical value reached twice is one entry.
+    fn fold<'a>(state: &mut Self::Fold<'a>, allowance: &'a Allowance) -> Result<(), EntryError> {
+        if state.0.insert(allowance.clone()) {
+            state.1.push(allowance.clone());
+        }
+        Ok(())
+    }
+
+    fn finish(state: Self::Fold<'_>) -> Arc<[Allowance]> {
+        Arc::from(state.1)
+    }
+}
+
+/// Map the engine's refusal onto this domain's, preserving every numeric site and
+/// wrapping an entry error at its definition/index.
+fn egress_graph_error(error: GraphError<EntryError>) -> EgressSetError {
+    match error {
+        GraphError::NotTable => EgressSetError::NotTable,
+        GraphError::TopLevelKey { definition, key } => {
+            EgressSetError::TopLevelKey { definition, key }
+        }
+        GraphError::Name { definition } => EgressSetError::Name { definition },
+        GraphError::NotArray { definition } => EgressSetError::NotArray { definition },
+        GraphError::NotString(site) => EgressSetError::NotString {
+            definition: site.definition,
+            index: site.index,
+        },
+        GraphError::Entry { site, error } => EgressSetError::Entry {
+            definition: site.definition,
+            index: site.index,
+            error: *error,
+        },
+        GraphError::Cycle(site) => EgressSetError::Cycle {
+            definition: site.definition,
+            index: site.index,
+        },
+        GraphError::Scope { site, error } => EgressSetError::Scope {
+            definition: site.definition,
+            index: site.index,
+            error,
+        },
+        // The egress fold never refuses, so a fold refusal is an ordering bug
+        // rather than a config error: the same sentence every other impossible
+        // order gets.
+        GraphError::Fold(_) => EgressSetError::ReferenceOrder,
+        GraphError::ExpansionWorkLimit => EgressSetError::ExpansionWorkLimit,
+        GraphError::ReferenceOrder => EgressSetError::ReferenceOrder,
+    }
+}
+
+/// Parse one file's `[egress_sets]` table into names, bound entries and the local
+/// walk — the whole syntax decision, before any source is consulted.
+///
+/// Token-free on purpose: a set declaration grants nothing, so the caller's own
+/// read is the gate. The user and project tiers differ only in the reference
+/// policy they pass, never in this parse.
+pub(crate) fn parse_egress_sets(
+    value: &toml::Value,
+    policy: ReferencePolicy,
+) -> Result<Parsed<EgressPolicy>, EgressSetError> {
+    parse_file_sets::<EgressPolicy>(value, policy, &()).map_err(egress_graph_error)
+}
+
 /// One `set:NAME` or `set:ALIAS:NAME` reference. The name is byte-exact: the
 /// prefix is case-insensitive, the name it holds is not.
 ///
-/// The name is minted only by [`sets::EgressSetName::parse`], over the same rule
+/// The name is minted only by [`EgressSetName::parse`], over the same rule
 /// `[mount_sets]` uses, so a reference can only name a set some file could
 /// declare — and [`Display`] is safe to render. The alias, when present, was
 /// validated by the shared reference grammar (G9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EgressReference {
     /// The written shape, kept so a diagnostic can name the whole reference.
-    written: crate::set_reference::SetReference,
-    name: sets::EgressSetName,
+    written: crate::config_sets::reference::SetReference,
+    name: EgressSetName,
 }
 
 impl EgressReference {
@@ -102,7 +368,7 @@ impl EgressReference {
     }
 
     /// The set it names.
-    pub(in crate::egress_reference) fn set_name(&self) -> &sets::EgressSetName {
+    pub(in crate::egress_reference) fn set_name(&self) -> &EgressSetName {
         &self.name
     }
 }
@@ -133,7 +399,10 @@ impl AllowanceEntry {
     /// parsed as an ordinary allowance text: `tool:443` is the hostname `tool` on
     /// port 443, and `tool:codex` fails as a malformed port.
     pub(crate) fn parse(text: &str) -> Result<Self, EntryError> {
-        Self::parse_in_file(text, crate::set_reference::ReferencePolicy::Project)
+        Self::parse_in_file(
+            text,
+            crate::config_sets::reference::ReferencePolicy::Project,
+        )
     }
 
     /// [`Self::parse`] under a file's reference policy.
@@ -143,7 +412,7 @@ impl AllowanceEntry {
     /// before any resolution could look it up elsewhere.
     pub(crate) fn parse_in_file(
         text: &str,
-        policy: crate::set_reference::ReferencePolicy,
+        policy: crate::config_sets::reference::ReferencePolicy,
     ) -> Result<Self, EntryError> {
         if set_reference_claim(text.as_bytes()) {
             // R3: the name is accepted iff a mount set could be called it, so a
@@ -151,12 +420,14 @@ impl AllowanceEntry {
             let body = text
                 .get(SET_PREFIX_LEN..)
                 .ok_or(EntryError::MalformedSetReference)?;
-            let written = crate::set_reference::SetReference::parse_body(body)
+            let written = crate::config_sets::reference::SetReference::parse_body(body)
                 .map_err(|_| EntryError::MalformedSetReference)?;
-            if written.is_qualified() && policy == crate::set_reference::ReferencePolicy::SameFile {
+            if written.is_qualified()
+                && policy == crate::config_sets::reference::ReferencePolicy::SameFile
+            {
                 return Err(EntryError::QualifiedInSourcedFile);
             }
-            let name = sets::EgressSetName::parse(written.name())
+            let name = EgressSetName::parse(written.name())
                 .map_err(|_| EntryError::MalformedSetReference)?;
             return Ok(Self::Reference(EgressReference { written, name }));
         }
@@ -186,7 +457,7 @@ pub(crate) enum EntryError {
     ///
     /// Boxed: a refusal carries a reference and its candidates, which must not
     /// be paid for by every `[network]` entry that resolves.
-    Scope(Box<crate::set_scope::SetScopeError>),
+    Scope(Box<crate::config_sets::scope::SetScopeError>),
 }
 
 impl fmt::Display for EntryError {
@@ -232,34 +503,6 @@ pub(crate) struct EntryFailure {
     pub(crate) error: EntryError,
 }
 
-/// Parse `[egress_sets]` from a **verified** file, and only from one.
-///
-/// The token is the point: `sets::parse` is private to this module, so there is no
-/// order in which a definition is read unverified — the same shape `[network]`
-/// and the mount fields already have (ADR-0040, #511 R10).
-pub(crate) fn parse_sets(
-    _authorized: &AuthorizedConfig<'_>,
-    value: &toml::Value,
-    policy: crate::set_reference::ReferencePolicy,
-) -> Result<ParsedEgressSets, EgressSetError> {
-    sets::parse(value, policy)
-}
-
-/// Parse `[egress_sets]` from a **declared** file: a `trust = false` source whose
-/// exact bytes a content policy approved (#738 P3).
-///
-/// No token on purpose: a set declaration grants nothing, and the read that
-/// approved these bytes was the authority. The parse is the same one the verified
-/// path takes, so the two cannot disagree about names, entries or the local walk.
-pub(crate) fn parse_declared_sets(
-    value: &toml::Value,
-    policy: crate::set_reference::ReferencePolicy,
-) -> Result<ParsedEgressSets, EgressSetError> {
-    sets::parse(value, policy)
-}
-
-pub(crate) use sets::{EgressSetError, ParsedEgressSets};
-
 /// One file's validated `[egress_sets]` namespace, as the resolver's table (#738).
 ///
 /// Built once per read, from that tier's own `[egress_sets]`, before the cross-tier
@@ -268,9 +511,9 @@ pub(crate) use sets::{EgressSetError, ParsedEgressSets};
 /// (A31, A32).
 ///
 /// #735 removed the `[[tools]] network_requests` map: a `tool`'s requests are
-/// granted when a launch selects it, not by an egress reference
-/// (ADR-0075). What is left is the set graph, the file it came from and the
-/// verdict for it.
+/// granted when a launch selects it, not by an egress reference (ADR-0075). What
+/// is left is the compiled set table, the file it came from and the verdict for
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EgressNamespace {
     /// The read's verdict for a **sourced** file. `None` for the project, whose
@@ -283,30 +526,48 @@ pub(crate) struct EgressNamespace {
     /// Every declared set's closure, compiled here and nowhere else.
     ///
     /// Boxed because a namespace is carried by `cli::Dispatch`'s launch arm, and
-    /// the graph's two fields would otherwise tip that enum past clippy's
-    /// large-variant threshold — the fix belongs here, not in the launch types.
-    sets: Box<sets::EgressSets>,
+    /// the table would otherwise tip that enum past clippy's large-variant
+    /// threshold — the fix belongs here, not in the launch types.
+    sets: Box<Compiled<Arc<[Allowance]>>>,
+    /// How many leaf visits compiling this file cost. A field of the production
+    /// type rather than a test-only one: the budget's exact arithmetic is the
+    /// property the tests discriminate, and every file gets its own fresh counter
+    /// (#511 R17).
+    work: usize,
 }
 
 impl EgressNamespace {
+    /// Compile one table with a **fresh** counter, so a file's budget can never be
+    /// continued from — or spend — another file's.
+    fn compiled(
+        trust: Option<ReferenceTrust>,
+        file: &Path,
+        egress_sets: Option<Parsed<EgressPolicy>>,
+        scope: Option<&crate::config_sets::scope::SourceScope<Self>>,
+    ) -> Result<Self, EgressSetError> {
+        let mut work = ExpansionWork::<EgressPolicy>::fresh();
+        let sets = match egress_sets {
+            None => Compiled::empty(),
+            Some(parsed) => compile_scope(parsed, scope, &mut work).map_err(egress_graph_error)?,
+        };
+        Ok(Self {
+            trust,
+            file: file.to_path_buf(),
+            sets: Box::new(sets),
+            work: work.used(),
+        })
+    }
+
     /// Compile one verified file's egress sets.
     ///
     /// A set is compiled whether or not anything references it, so an unused set
     /// cannot smuggle an unknown reference past the load.
     pub(crate) fn new(
         trust: ReferenceTrust,
-        egress_sets: Option<ParsedEgressSets>,
+        egress_sets: Option<Parsed<EgressPolicy>>,
     ) -> Result<Self, EgressSetError> {
         let file = trust.file().to_path_buf();
-        let sets = match egress_sets {
-            None => sets::EgressSets::default(),
-            Some(parsed) => sets::compile(parsed)?,
-        };
-        Ok(Self {
-            trust: Some(trust),
-            file,
-            sets: Box::new(sets),
-        })
+        Self::compiled(Some(trust), &file, egress_sets, None)
     }
 
     /// Compile the **project** config's egress sets against the load's scopes
@@ -317,18 +578,10 @@ impl EgressNamespace {
     /// which `SourceScope` consults before reading a table (G9).
     pub(crate) fn project(
         file: &Path,
-        egress_sets: Option<ParsedEgressSets>,
-        scope: &crate::set_scope::SourceScope<Self>,
+        egress_sets: Option<Parsed<EgressPolicy>>,
+        scope: &crate::config_sets::scope::SourceScope<Self>,
     ) -> Result<Self, EgressSetError> {
-        let sets = match egress_sets {
-            None => sets::EgressSets::default(),
-            Some(parsed) => sets::compile_with(parsed, scope)?,
-        };
-        Ok(Self {
-            trust: None,
-            file: file.to_path_buf(),
-            sets: Box::new(sets),
-        })
+        Self::compiled(None, file, egress_sets, Some(scope))
     }
 
     /// Compile a **declared** file's egress sets, with no verdict of its own: the
@@ -336,17 +589,9 @@ impl EgressNamespace {
     /// in it resolved inside itself at parse, so no scope is consulted.
     pub(crate) fn declared(
         file: &Path,
-        egress_sets: Option<ParsedEgressSets>,
+        egress_sets: Option<Parsed<EgressPolicy>>,
     ) -> Result<Self, EgressSetError> {
-        let sets = match egress_sets {
-            None => sets::EgressSets::default(),
-            Some(parsed) => sets::compile(parsed)?,
-        };
-        Ok(Self {
-            trust: None,
-            file: file.to_path_buf(),
-            sets: Box::new(sets),
-        })
+        Self::compiled(None, file, egress_sets, None)
     }
 
     /// An empty namespace for `file`: what a read with no `[egress_sets]` answers.
@@ -358,7 +603,8 @@ impl EgressNamespace {
         Self {
             trust: None,
             file: file.to_path_buf(),
-            sets: Box::new(sets::EgressSets::default()),
+            sets: Box::new(Compiled::empty()),
+            work: 0,
         }
     }
 
@@ -367,23 +613,31 @@ impl EgressNamespace {
     pub(crate) fn file(&self) -> &Path {
         &self.file
     }
+
+    /// How many leaf visits compiling this file cost, test-only: on the error path
+    /// the counter is otherwise observable only as the refusal, and the resource
+    /// rule is about how far it got.
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> usize {
+        self.work
+    }
 }
 
-impl crate::set_scope::SetTable for EgressNamespace {
-    type Closure = std::sync::Arc<[Allowance]>;
+impl crate::config_sets::scope::SetTable for EgressNamespace {
+    type Closure = Arc<[Allowance]>;
 
     fn declares(&self, name: &str) -> bool {
-        sets::EgressSetName::parse(name)
+        EgressSetName::parse(name)
             .ok()
-            .is_some_and(|name| self.sets.closure(&name).is_some())
+            .is_some_and(|name| self.sets.declares(name.as_str()))
     }
 
     /// The already-compiled closure, as a shared handle: a lookup is one refcount
     /// bump, never a payload copy (#738 B4.4).
-    fn closure(&self, name: &str) -> Option<std::sync::Arc<[Allowance]>> {
-        sets::EgressSetName::parse(name)
+    fn closure(&self, name: &str) -> Option<Arc<[Allowance]>> {
+        EgressSetName::parse(name)
             .ok()
-            .and_then(|name| self.sets.closure(&name))
+            .and_then(|name| self.sets.closure(name.as_str()))
     }
 }
 
@@ -400,7 +654,7 @@ pub(crate) enum ReferenceScope<'a> {
     },
     /// The project config's `[network]`, or `--allow-egress`: the one scope.
     Project {
-        scope: &'a crate::set_scope::LaunchScope<EgressNamespace>,
+        scope: &'a crate::config_sets::scope::LaunchScope<EgressNamespace>,
         file: &'a Path,
     },
 }
@@ -409,33 +663,37 @@ impl ReferenceScope<'_> {
     fn resolve(&self, reference: &EgressReference) -> Result<ResolvedScope, EntryError> {
         match self {
             Self::SameFile { namespace, alias } => {
-                use crate::set_scope::SetTable as _;
+                use crate::config_sets::scope::SetTable as _;
                 // R21: the file before its contents, unchanged for a sourced
                 // `[network]` (the verdict was captured by its own read). A
                 // project table has no such verdict — its read was the gate — so
                 // this only refuses for a sourced file, where `trust` is present.
                 if let Some(trust) = &namespace.trust {
                     trust.require().map_err(|refusal| {
-                        EntryError::Scope(Box::new(crate::set_scope::SetScopeError::Untrusted {
-                            file: namespace.file().to_path_buf(),
-                            refusal,
-                        }))
+                        EntryError::Scope(Box::new(
+                            crate::config_sets::scope::SetScopeError::Untrusted {
+                                file: namespace.file().to_path_buf(),
+                                refusal,
+                            },
+                        ))
                     })?;
                 }
                 let closure = namespace
                     .closure(reference.set_name().as_str())
                     .ok_or_else(|| {
-                        EntryError::Scope(Box::new(crate::set_scope::SetScopeError::Unknown {
-                            key: crate::set_scope::SetKey::Egress,
-                            reference: reference.written.clone(),
-                        }))
+                        EntryError::Scope(Box::new(
+                            crate::config_sets::scope::SetScopeError::Unknown {
+                                key: crate::config_sets::scope::SetKey::Egress,
+                                reference: reference.written.clone(),
+                            },
+                        ))
                     })?;
                 Ok(ResolvedScope {
-                    identity: crate::set_scope::SetIdentity::new(
+                    identity: crate::config_sets::scope::SetIdentity::new(
                         namespace.file(),
                         reference.set_name().as_str(),
                     ),
-                    holder: crate::set_scope::Holder::Source((*alias).clone()),
+                    holder: crate::config_sets::scope::Holder::Source((*alias).clone()),
                     // A sourced file is always its own holder, so its rows print
                     // the spelling alone; the wording is kept for the one view
                     // that shows two holders (#738 B4.2).
@@ -472,8 +730,8 @@ impl ReferenceScope<'_> {
 
 /// One resolved reference, before the row it becomes is registered.
 struct ResolvedScope {
-    identity: crate::set_scope::SetIdentity,
-    holder: crate::set_scope::Holder,
+    identity: crate::config_sets::scope::SetIdentity,
+    holder: crate::config_sets::scope::Holder,
     describe: String,
     closure: std::sync::Arc<[Allowance]>,
 }
@@ -496,8 +754,8 @@ pub(crate) fn resolve(
             AllowanceEntry::Reference(reference) => {
                 let Some(scope) = scope.as_ref() else {
                     return Err(fail(EntryError::Scope(Box::new(
-                        crate::set_scope::SetScopeError::Unknown {
-                            key: crate::set_scope::SetKey::Egress,
+                        crate::config_sets::scope::SetScopeError::Unknown {
+                            key: crate::config_sets::scope::SetKey::Egress,
                             reference: reference.written.clone(),
                         },
                     ))));
@@ -572,8 +830,8 @@ struct SourcedAllowance {
 /// `authors` is what `doctor` attributes each file's own words through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReferenceRow {
-    identity: crate::set_scope::SetIdentity,
-    holder: crate::set_scope::Holder,
+    identity: crate::config_sets::scope::SetIdentity,
+    holder: crate::config_sets::scope::Holder,
     /// `describe_origin`'s wording for the holder, so `doctor` prints the same
     /// sentence a refusal would.
     describe: String,
@@ -595,7 +853,7 @@ impl fmt::Display for ReferenceRow {
 }
 
 impl ReferenceRow {
-    pub(crate) fn identity(&self) -> &crate::set_scope::SetIdentity {
+    pub(crate) fn identity(&self) -> &crate::config_sets::scope::SetIdentity {
         &self.identity
     }
 
@@ -626,7 +884,7 @@ pub(crate) struct ResolvedAllowances {
     references: Vec<ReferenceRow>,
     /// Identity to row, so a repeated reference is skipped in constant time
     /// rather than by a linear scan (#738 B4.1).
-    index: std::collections::HashMap<crate::set_scope::SetIdentity, usize>,
+    index: std::collections::HashMap<crate::config_sets::scope::SetIdentity, usize>,
     /// How many times [`Self::insert`] was called, deduplicated calls included.
     ///
     /// The bound R23 promises — one tier's *insert* work is bounded by its distinct
@@ -743,7 +1001,7 @@ impl ResolvedAllowances {
     }
 
     /// The row already registered for `identity`, if it has one.
-    fn reference_index(&self, identity: &crate::set_scope::SetIdentity) -> Option<usize> {
+    fn reference_index(&self, identity: &crate::config_sets::scope::SetIdentity) -> Option<usize> {
         self.index.get(identity).copied()
     }
 
@@ -891,7 +1149,7 @@ fn same_row(a: &ReferenceRow, b: &ReferenceRow) -> bool {
 ///   `project` (G15).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReferenceLabels {
-    labels: std::collections::HashMap<crate::set_scope::SetIdentity, (String, String)>,
+    labels: std::collections::HashMap<crate::config_sets::scope::SetIdentity, (String, String)>,
 }
 
 impl ReferenceLabels {
@@ -914,11 +1172,11 @@ impl ReferenceLabels {
             let shared = counts.get(row.identity.name()).copied().unwrap_or(0) > 1;
             let (notice, listing) = match (&row.holder, shared) {
                 (_, false) => (row.identity.name().to_owned(), row.first.to_string()),
-                (crate::set_scope::Holder::Source(alias), true) => (
+                (crate::config_sets::scope::Holder::Source(alias), true) => (
                     format!("{}:{}", alias.as_str(), row.identity.name()),
                     format!("set:{}:{}", alias.as_str(), row.identity.name()),
                 ),
-                (crate::set_scope::Holder::Project, true) => (
+                (crate::config_sets::scope::Holder::Project, true) => (
                     row.identity.name().to_owned(),
                     row.identity.name().to_owned(),
                 ),

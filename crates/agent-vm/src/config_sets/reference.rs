@@ -233,7 +233,7 @@ impl fmt::Display for MalformedSetReference {
 /// The name is held as the exact bytes written; which name type it is depends on
 /// the table it will be looked up in, so this type validates the *shape* and the
 /// caller validates the name against its own namespace's rule (both tables share
-/// [`crate::config_mounts::mount_set_name_bytes`]).
+/// [`mount_set_name_bytes`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SetReference {
     alias: Option<SourceAlias>,

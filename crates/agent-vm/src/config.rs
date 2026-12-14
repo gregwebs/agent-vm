@@ -136,10 +136,12 @@
 //! not declare any of them.
 
 use crate::config_authority::{self, AuthorityTriggers, ContentApprovalPolicy as _};
-use crate::config_mounts::{self, ResolvedMountList, UserMounts};
+use crate::config_mounts::{self, MountPolicy, ResolvedMountList, UserMounts};
+use crate::config_sets::graph::ExpansionWork;
+use crate::config_sets::reference::ReferencePolicy;
+use crate::config_sets::scope::{SetChoice, SetKey};
 use crate::egress_reference::{self, EgressNamespace};
 use crate::host_paths::FinalComponent;
-use crate::set_scope::{SetChoice, SetKey};
 use crate::user_network::{self, UserNetwork};
 use std::sync::Arc;
 
@@ -362,7 +364,7 @@ pub(crate) struct ConfigReport {
     user_mounts: Option<UserMounts>,
     /// The one resolver both set kinds and both flags answer through (#738).
     /// Cheap to clone: every table is a shared handle.
-    set_scopes: crate::set_scope::SetScopes,
+    set_scopes: crate::config_sets::scope::SetScopes,
     declares_no_tools: bool,
     conflicts: Vec<ConfigConflict>,
     /// What the project config sourced (ADR-0074), in declaration order.
@@ -372,7 +374,7 @@ pub(crate) struct ConfigReport {
     project_choices: ProjectChoices,
     /// The load's **one** leaf-visit counter, from `read_project_tier` through
     /// every source read and into the single catalog build (#735, D6).
-    mount_work: config_mounts::MountExpansionWork,
+    mount_work: ExpansionWork<MountPolicy>,
     /// The `(device, inode)` and byte digest of the project config this load read,
     /// `None` when there was no project file. `config edit` compares it with the
     /// revision it published; the comparison itself is enforced at the verified
@@ -458,7 +460,7 @@ impl ConfigReport {
     /// Read before `into_launch_catalog` consumes the report, like
     /// [`Self::images`], because a CLI `set:[ALIAS:]NAME` is parsed after the
     /// catalog build.
-    pub(crate) fn set_scopes(&self) -> &crate::set_scope::SetScopes {
+    pub(crate) fn set_scopes(&self) -> &crate::config_sets::scope::SetScopes {
         &self.set_scopes
     }
 
@@ -517,11 +519,11 @@ impl ConfigReport {
     #[cfg(test)]
     pub(crate) fn into_launch_catalog_with_work(
         self,
-    ) -> (Result<LaunchCatalog>, config_mounts::MountExpansionWork) {
+    ) -> (Result<LaunchCatalog>, ExpansionWork<MountPolicy>) {
         self.catalog_with_work()
     }
 
-    fn catalog_with_work(self) -> (Result<LaunchCatalog>, config_mounts::MountExpansionWork) {
+    fn catalog_with_work(self) -> (Result<LaunchCatalog>, ExpansionWork<MountPolicy>) {
         let ConfigReport {
             resolved,
             mount_work,
@@ -551,7 +553,7 @@ impl ConfigReport {
 /// custom catalog, which declaring any tools must replace.
 fn catalog_from_tools(
     mut tools: ResolvedTools,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<LaunchCatalog> {
     let name_conflicts = std::mem::take(&mut tools.conflicts);
     // Suppression follows **launch slots**, never names: the fallback is added
@@ -919,7 +921,7 @@ impl CatalogEntry {
     fn carry_defaults(
         &mut self,
         defaults: &DefaultFacets,
-        work: &mut config_mounts::MountExpansionWork,
+        work: &mut ExpansionWork<MountPolicy>,
     ) -> Result<()> {
         self.provisioned = self.provisioned.union(defaults.provisioned);
         self.requested_names
@@ -2250,7 +2252,7 @@ fn load_capturing(
     // One leaf-visit counter for the whole load (#735, D6): project tool lists,
     // then each source in `[[sources]]` order. It is moved into the report so
     // the single catalog build continues from exactly here.
-    let mut work = config_mounts::MountExpansionWork::fresh();
+    let mut work = ExpansionWork::<MountPolicy>::fresh();
     let ProjectRead {
         report: project,
         contents: mut project_contents,
@@ -2593,9 +2595,11 @@ fn load_capturing(
     // Every read source is a holder (#738 P3): `trust` true or false, `allow` true
     // or false. Its alias, its file, the wording a refusal uses, the verdict that
     // read captured and its compiled table are what a `set:ALIAS:NAME` asks for.
-    let mut mount_holders: Vec<crate::set_scope::SourceHolder<config_mounts::MountSetTable>> =
+    let mut mount_holders: Vec<
+        crate::config_sets::scope::SourceHolder<config_mounts::MountSetTable>,
+    > = Vec::new();
+    let mut egress_holders: Vec<crate::config_sets::scope::SourceHolder<EgressNamespace>> =
         Vec::new();
-    let mut egress_holders: Vec<crate::set_scope::SourceHolder<EgressNamespace>> = Vec::new();
     for read in &reads {
         let Some(file) = read.tier.path() else {
             continue;
@@ -2610,11 +2614,11 @@ fn load_capturing(
             )
         };
         let gate = match read.contents.reference_trust.clone() {
-            Some(trust) => crate::set_scope::HolderGate::Measured(trust),
-            None => crate::set_scope::HolderGate::ReadGate,
+            Some(trust) => crate::config_sets::scope::HolderGate::Measured(trust),
+            None => crate::config_sets::scope::HolderGate::ReadGate,
         };
         let file: Arc<Path> = Arc::from(file);
-        mount_holders.push(crate::set_scope::SourceHolder {
+        mount_holders.push(crate::config_sets::scope::SourceHolder {
             alias: read.alias.clone(),
             file: Arc::clone(&file),
             describe: describe.clone(),
@@ -2629,7 +2633,7 @@ fn load_capturing(
                 .map(UserMounts::set_table)
                 .unwrap_or_else(config_mounts::MountSetTable::empty),
         });
-        egress_holders.push(crate::set_scope::SourceHolder {
+        egress_holders.push(crate::config_sets::scope::SourceHolder {
             alias: read.alias.clone(),
             file: Arc::clone(&file),
             describe,
@@ -2641,13 +2645,13 @@ fn load_capturing(
                 .unwrap_or_else(|| EgressNamespace::empty_for(&file)),
         });
     }
-    let scope_error = |error: crate::set_scope::SetScopeError| {
+    let scope_error = |error: crate::config_sets::scope::SetScopeError| {
         anyhow!(
             "config: {}: {error}",
             crate::one_line::quoted_path(project_config_path.unwrap_or(Path::new("")))
         )
     };
-    let mounts_sources = crate::set_scope::SourceScope::new(
+    let mounts_sources = crate::config_sets::scope::SourceScope::new(
         SetKey::Mounts,
         project_config_path,
         alias_scope.clone(),
@@ -2655,7 +2659,7 @@ fn load_capturing(
         project_contents.use_mounts.take().unwrap_or_default(),
     )
     .map_err(scope_error)?;
-    let egress_sources = crate::set_scope::SourceScope::new(
+    let egress_sources = crate::config_sets::scope::SourceScope::new(
         SetKey::Egress,
         project_config_path,
         alias_scope.clone(),
@@ -2692,12 +2696,12 @@ fn load_capturing(
         )?),
         None => None,
     };
-    let set_scopes = crate::set_scope::SetScopes {
-        mounts: mounts_sources.launch(Some(crate::set_scope::ProjectHolder {
+    let set_scopes = crate::config_sets::scope::SetScopes {
+        mounts: mounts_sources.launch(Some(crate::config_sets::scope::ProjectHolder {
             file: Arc::from(project_file),
             table: project_mounts.unwrap_or_else(config_mounts::MountSetTable::empty),
         })),
-        egress: egress_sources.launch(Some(crate::set_scope::ProjectHolder {
+        egress: egress_sources.launch(Some(crate::config_sets::scope::ProjectHolder {
             file: Arc::from(project_file),
             table: project_egress,
         })),
@@ -3278,14 +3282,14 @@ struct TierContents {
 /// one value is what keeps `mounts`, tool `mounts` and `[network]` from being
 /// bound at three different moments.
 struct ProjectPending {
-    mounts: Option<config_mounts::DeclaredMounts>,
+    mounts: Option<config_mounts::ProjectMounts>,
     /// Validated in place (E8) but unfinished: `finish_tools` attaches the lists
     /// once they have been bound, so a draft can never reach `catalog_names`.
     tools: Vec<ToolDraft>,
     network: Option<user_network::ParsedUserNetwork>,
     /// #738 P3: the project's own `[egress_sets]`, whose foreign leaves are
     /// answered after the reads and whose cycle was already walked at parse.
-    egress_sets: Option<egress_reference::ParsedEgressSets>,
+    egress_sets: Option<egress_reference::Parsed<egress_reference::EgressPolicy>>,
 }
 
 impl TierContents {
@@ -3339,11 +3343,11 @@ impl FileTierKind<'_> {
 /// refuses a qualified one, because a file cannot know which alias a project gave
 /// it. P1's project namespace is still empty, so a project reference is refused as
 /// unknown rather than resolved; P2 gives it a scope.
-fn reference_policy(kind: FileTierKind<'_>) -> crate::set_reference::ReferencePolicy {
+fn reference_policy(kind: FileTierKind<'_>) -> crate::config_sets::reference::ReferencePolicy {
     match kind {
-        FileTierKind::Project => crate::set_reference::ReferencePolicy::Project,
+        FileTierKind::Project => crate::config_sets::reference::ReferencePolicy::Project,
         FileTierKind::User(_) | FileTierKind::Source(_) => {
-            crate::set_reference::ReferencePolicy::SameFile
+            crate::config_sets::reference::ReferencePolicy::SameFile
         }
     }
 }
@@ -3741,7 +3745,7 @@ fn read_default_user_source(
     route: &crate::project_config::RouteAnchor,
     home: Option<&Path>,
     project_root: Option<&Path>,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
     budget: &mut SourceBytes,
 ) -> Result<(TierReport, TierContents, InertDeclarations)> {
     match std::fs::symlink_metadata(user_path) {
@@ -3862,7 +3866,7 @@ fn read_project_tier(
     home: Option<&Path>,
     project_root: Option<&Path>,
     expected: Option<&crate::config_pins::ProjectRevision>,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> ProjectTierRead {
     let read = read_project_document(project, expected);
     let declared = read.declared;
@@ -4338,7 +4342,7 @@ fn read_trusted_source(
     route: &crate::project_config::RouteAnchor,
     home: Option<&Path>,
     project_root: Option<&Path>,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
     budget: &mut SourceBytes,
 ) -> Result<(TierReport, TierContents, InertDeclarations)> {
     let path = entry.path();
@@ -4407,7 +4411,7 @@ fn read_source_tier(
     boundary: Option<&crate::project_config::CheckoutBoundary>,
     home: Option<&Path>,
     project_root: Option<&Path>,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
     budget: &mut SourceBytes,
 ) -> Result<SourceReadOutcome> {
     let read = read_untrusted_bytes(entry, project, route, boundary, budget)?;
@@ -5111,7 +5115,7 @@ fn build_tier(
     kind: FileTierKind<'_>,
     home: Option<&Path>,
     project_root: Option<&Path>,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<(TierReport, TierContents)> {
     // ADR-0076: flat sourcing. `read_project_tier` has already taken the project's
     // own `sources`, so a remaining key is a sourced file's own.
@@ -5180,20 +5184,16 @@ fn build_tier(
     // still refuses them by presence (`refuse_builtin_authority`).
     let mut parsed_sets = match raw.egress_sets.as_ref() {
         Some(value) => {
-            // A `trust = true` file and the default user config parse under the
-            // verified token they already hold; an approved `trust = false`
-            // source's read was its gate, and it declares sets like any other
-            // file. Presence *is* the trigger, so dropping definitions a file
-            // declares must never be the quiet outcome.
-            let parsed = match authorized {
-                Some(authorized) => {
-                    egress_reference::parse_sets(authorized, value, reference_policy(kind))
-                }
-                None => egress_reference::parse_declared_sets(value, reference_policy(kind)),
-            };
-            Some(parsed.map_err(|error| {
-                anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
-            })?)
+            // One token-free declaration parser for every tier: a set declaration
+            // grants nothing, so the file's own read — the verified one, or the
+            // pin that approved its bytes — is the gate. Presence *is* the
+            // trigger, so dropping definitions a file declares must never be the
+            // quiet outcome.
+            Some(
+                egress_reference::parse_egress_sets(value, reference_policy(kind)).map_err(
+                    |error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)),
+                )?,
+            )
         }
         None => None,
     };
@@ -5233,7 +5233,7 @@ fn build_tier(
                 project_root,
                 // Every sourced file — this user file included — resolves a set
                 // reference inside itself and refuses a qualified one (AC3).
-                config_mounts::ReferencePolicy::SameFile,
+                ReferencePolicy::SameFile,
                 work,
             )
             .map_err(|error| anyhow!("config: {}: {error}", crate::one_line::quoted_path(path)))?;
@@ -5256,7 +5256,7 @@ fn build_tier(
         // after the reads (G3, G11).
         if raw.mounts.is_some() || raw.mount_sets.is_some() || !tool_mount_values.is_empty() {
             declared_mounts = Some(
-                config_mounts::DeclaredMounts::parse(
+                config_mounts::ProjectMounts::parse(
                     path,
                     config_mounts::MountValues {
                         defaults: raw.mounts.as_ref(),
@@ -5280,7 +5280,7 @@ fn build_tier(
         // top-level `mounts` is already gone (`record_inert`), so a reference
         // there is inert rather than refused.
         if raw.mounts.is_some() || raw.mount_sets.is_some() || !tool_mount_values.is_empty() {
-            let parsed = config_mounts::from_declared_value(
+            let parsed = config_mounts::from_source_value(
                 path,
                 config_mounts::MountValues {
                     defaults: raw.mounts.as_ref(),
@@ -5305,7 +5305,7 @@ fn build_tier(
     // tool's. The built-in tier's refusal already fired by presence.
     //
     // The project is the exception (G4): its tool lists live in
-    // `DeclaredMounts`, which answers their `set:` references only after the
+    // `ProjectMounts`, which answers their `set:` references only after the
     // reads, so they cannot be attached here.
     let tool_lists = match mounts.as_mut() {
         Some(mounts) => mounts.take_tool_lists(),
@@ -5350,13 +5350,13 @@ fn build_tier(
         FileTierKind::Project => None,
         _ => Some(match &reference_trust {
             Some(trust) => {
-                EgressNamespace::new(trust.clone(), parsed_sets.clone()).map_err(|error| {
+                EgressNamespace::new(trust.clone(), parsed_sets.take()).map_err(|error| {
                     anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
                 })?
             }
             // An approved `trust = false` source: its read was the gate, and its
             // sets resolve inside itself alone (AC3).
-            None => EgressNamespace::declared(path, parsed_sets.clone()).map_err(|error| {
+            None => EgressNamespace::declared(path, parsed_sets.take()).map_err(|error| {
                 anyhow!("config: {}: {error}", crate::one_line::quoted_path(path))
             })?,
         }),
@@ -6394,7 +6394,7 @@ struct ResolvedFacets {
 /// with the square of the catalog.
 fn resolve_provisioning(
     tools: ResolvedTools,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<(Vec<CatalogEntry>, DefaultFacets, DefaultFacets)> {
     let ResolvedTools {
         definitions,
@@ -6532,7 +6532,7 @@ fn fold_closure(
     visited: &[bool],
     roots: &[DefinitionId],
     requests: RequestMembers,
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<ResolvedFacets> {
     let mut provisioned = ProviderSet::default();
     let mut requested_names = BTreeSet::new();
@@ -6694,7 +6694,7 @@ fn fold_defaults(
     definitions: &[Tool],
     mask: &[bool],
     roots: &[DefinitionId],
-    work: &mut config_mounts::MountExpansionWork,
+    work: &mut ExpansionWork<MountPolicy>,
 ) -> Result<DefaultFacets> {
     if roots.is_empty() {
         return Ok(DefaultFacets::empty());
@@ -7491,9 +7491,9 @@ fn validate_use_sets(
     let mut choices: Vec<SetChoice> = Vec::with_capacity(raw.len());
     for (index, entry) in raw.iter().enumerate() {
         let field = key.field();
-        let Some(reference) = crate::set_reference::SetReference::parse_body(entry)
+        let Some(reference) = crate::config_sets::reference::SetReference::parse_body(entry)
             .ok()
-            .filter(crate::set_reference::SetReference::is_qualified)
+            .filter(crate::config_sets::reference::SetReference::is_qualified)
         else {
             return Err(anyhow!(
                 "config: {}: {field}[{index}]: write the choice as <alias>:<name>, the qualified \
@@ -9889,7 +9889,7 @@ mod tests {
     /// launch, because the catalog is built either way.
     #[test]
     fn tool_mount_work_continues_the_verified_parser_budget() {
-        const LIMIT: usize = crate::config_mounts::MAX_MOUNT_SET_EXPANSION_WORK;
+        const LIMIT: usize = crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK;
         let document = |count: usize| {
             let entries = (0..count)
                 .map(|index| format!("\"/s:/g{index}:ro\""))
@@ -10375,7 +10375,7 @@ mod tests {
     /// user config — each tier alone loads, both together refuse.
     #[test]
     fn mount_budget_spans_project_source_and_user_tiers() {
-        const LIMIT: usize = config_mounts::MAX_MOUNT_SET_EXPANSION_WORK;
+        const LIMIT: usize = crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK;
         let entries = |count: usize, prefix: &str| -> String {
             (0..count)
                 .map(|index| format!("\"{prefix}{index}:/l{index}:ro\""))
@@ -10511,7 +10511,7 @@ mod tests {
     /// continuation that starts fresh would admit a second budget.
     #[test]
     fn mount_budget_continues_from_combined_tiers_into_the_catalog() {
-        const LIMIT: usize = config_mounts::MAX_MOUNT_SET_EXPANSION_WORK;
+        const LIMIT: usize = crate::config_sets::MAX_MOUNT_SET_EXPANSION_WORK;
         let entries = |count: usize, prefix: &str| -> String {
             (0..count)
                 .map(|index| format!("\"{prefix}{index}:/l{index}:ro\""))
@@ -13184,7 +13184,7 @@ args = 7
         assert_eq!(
             resolve_provisioning(
                 ResolvedTools::from_defaults(tools),
-                &mut config_mounts::MountExpansionWork::fresh(),
+                &mut ExpansionWork::<MountPolicy>::fresh(),
             )
             .unwrap_err()
             .to_string(),
@@ -21195,6 +21195,33 @@ project config before trusting the file (fixing the mode does not establish auth
         std::fs::write(
             &holders.repo,
             format!("mounts = [\"set:onlyhome\"]\n{body}"),
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            holders
+                .f
+                .with_project(&format!(
+                    "mounts = [\"set:repo:agent\"]\n{}",
+                    holders.sources()
+                ))
+                .unwrap_err()
+        );
+        assert!(
+            error.contains(&holders.repo.display().to_string())
+                && error.contains("unknown mount set name")
+                && error.contains("\"set:onlyhome\""),
+            "{error}"
+        );
+
+        // The same unknown name written inside a *set definition* is refused by
+        // the set graph's own binder, never answered from another file.
+        let holders = SetHolders::new();
+        std::fs::write(
+            &holders.repo,
+            "mounts = [\"set:agent\"]\n[mount_sets]\n\
+             agent = [\"/repo/agent:/g/repo:ro\"]\nall = [\"set:onlyhome\"]\n\
+             [egress_sets]\ncorp = [\"tcp://repo.corp.example:443\"]\n",
         )
         .unwrap();
         let error = format!(

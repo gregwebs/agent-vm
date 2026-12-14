@@ -1,13 +1,13 @@
 //! The compiler's tests: real TOML values, real source scopes, and two test-only
 //! leaf adapters.
 //!
-//! The adapters are deliberately not the production mount and egress types (the
-//! seam is provisional; #882 owns that migration). What they do share with those
-//! types is the shape of the decision — an opaque identity per leaf, a
-//! first-occurrence ordered fold, a typed conflict, domain error precedence — so a
-//! defect the real adapters would hit is reachable here: a lost origin, a
-//! re-traversed diamond, a charge after the probe, a foreign leaf treated as an
-//! edge.
+//! The adapters are deliberately not the production mount and egress types: the
+//! engine is domain-blind, and these fixtures pin that from the outside. What they
+//! do share with the production adapters is the shape of the decision — an opaque
+//! identity per leaf, a first-occurrence ordered fold, a typed conflict, domain
+//! error precedence — so a defect a real adapter would hit is reachable here: a
+//! lost origin, a re-traversed diamond, a charge after the probe, a foreign leaf
+//! treated as an edge.
 
 use super::*;
 use crate::config_authority::{AuthorityRefusal, Measurement, ReferenceTrust};
@@ -698,6 +698,64 @@ fn ordered_closures() {
     let second = compiled.closure("a").expect("declared");
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(work.used(), 9);
+}
+
+// ---------------------------------------------------------------------------
+// Compiled ids: the accessor a consumer adapter stores instead of a name index
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compiled_ids_are_sorted_positions_with_checked_reads() {
+    // Declared out of order, so the id cannot be the document's order.
+    let compiled = egress_file("b = [\"y\"]\na = [\"x\"]");
+    assert_eq!(compiled.count(), 2);
+    let a = compiled.id("a").expect("declared");
+    let b = compiled.id("b").expect("declared");
+    assert_eq!(a.index(), 0);
+    assert_eq!(b.index(), 1);
+    assert_eq!(
+        compiled.at(a).map(|closure| closure.to_vec()),
+        Some(vec![Arc::from("x")])
+    );
+    assert_eq!(
+        compiled.at(b).map(|closure| closure.to_vec()),
+        Some(vec![Arc::from("y")])
+    );
+    // `id` and `closure` answer the same question from the same index, so a reader
+    // cannot tell which one a consumer used.
+    for name in ["a", "b"] {
+        let id = compiled.id(name).expect("declared");
+        assert_eq!(compiled.at(id), compiled.closure(name).as_ref());
+    }
+    // A name this table does not declare has no position.
+    assert_eq!(compiled.id(""), None);
+    assert_eq!(compiled.id("missing"), None);
+    // An id this table never minted is answered, not indexed: both beyond the end
+    // and at the largest offset a `usize` can hold.
+    for invalid in [compiled.count(), usize::MAX] {
+        assert_eq!(compiled.at(CompiledId(invalid)), None);
+    }
+}
+
+#[test]
+fn compiled_id_reads_do_not_charge_and_keep_the_fold_order() {
+    // The diamond `ordered_closures` uses, read back by id: the counts prove that
+    // neither `id`, `at` nor `count` touches the counter the fold owns.
+    let mut work = ExpansionWork::<Union>::fresh();
+    let parsed = parsed_union(
+        "a = [\"z\", \"set:b\", \"a\", \"z\"]\nb = [\"y\", \"z\"]",
+        ReferencePolicy::SameFile,
+    );
+    let compiled = compile_scope(parsed, None, &mut work).expect("compiles");
+    assert_eq!(work.used(), 7);
+    let mut read: Vec<Vec<String>> = Vec::new();
+    for name in ["a", "b"] {
+        let id = compiled.id(name).expect("declared");
+        let closure = compiled.at(id).expect("minted by this table");
+        read.push(closure.iter().map(ToString::to_string).collect());
+    }
+    assert_eq!(read, [vec!["z", "y", "a"], vec!["y", "z"]]);
+    assert_eq!(work.used(), 7);
 }
 
 #[test]

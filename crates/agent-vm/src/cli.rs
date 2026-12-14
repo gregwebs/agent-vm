@@ -310,7 +310,7 @@ pub(crate) enum Dispatch {
         /// CLI `set:[ALIAS:]NAME` on either flag answers through it, so the
         /// command line and the project config cannot disagree. Boxed: two
         /// launched scopes are wider than the built-in arms.
-        set_scopes: Box<crate::set_scope::SetScopes>,
+        set_scopes: Box<crate::config_sets::scope::SetScopes>,
         /// Verified user `mounts`, captured the same way (ADR-0046). `None` when
         /// the file declared none, so a launch can tell "no declarations" from
         /// "an empty list" — but both select nothing.
@@ -341,7 +341,7 @@ pub(crate) struct CapturedConfig {
     images_read: bool,
     user_network: Option<Box<crate::user_network::UserNetwork>>,
     user_mounts: Option<crate::config_mounts::UserMounts>,
-    set_scopes: Box<crate::set_scope::SetScopes>,
+    set_scopes: Box<crate::config_sets::scope::SetScopes>,
     trusted_sources: Box<[std::path::PathBuf]>,
 }
 
@@ -464,7 +464,7 @@ where
                         images_read: true,
                         user_network: None,
                         user_mounts: None,
-                        set_scopes: Box::new(crate::set_scope::SetScopes::empty()),
+                        set_scopes: Box::new(crate::config_sets::scope::SetScopes::empty()),
                         trusted_sources,
                     },
                 ),
@@ -479,7 +479,7 @@ where
                 images_read: false,
                 user_network: None,
                 user_mounts: None,
-                set_scopes: Box::new(crate::set_scope::SetScopes::empty()),
+                set_scopes: Box::new(crate::config_sets::scope::SetScopes::empty()),
                 trusted_sources: Box::default(),
             },
         ),
