@@ -2299,7 +2299,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_guard_clears_the_hash_once_before_the_lookup() {
+    fn direct_guard_clears_the_hash_before_the_lookup_and_after_the_checks() {
         let guard = AgentShellLine {
             mode: ExecutionMode::DirectPty,
             project_guest_path: "/work",
@@ -2308,19 +2308,80 @@ mod tests {
             args: &[],
         }
         .program_guard();
-        assert_eq!(guard.matches("hash -r").count(), 1, "{guard}");
-        let clear = guard.find("hash -r").unwrap();
-        assert!(
-            clear < guard.find("case \"$_avm_command\"").unwrap(),
+        assert_eq!(guard.matches("hash -r").count(), 2, "{guard}");
+        assert_eq!(
+            guard
+                .matches("builtin hash -r 2>/dev/null || builtin :")
+                .count(),
+            2,
             "{guard}"
         );
-        assert!(clear < guard.find("builtin type -P").unwrap(), "{guard}");
+        let first = guard.find("hash -r").unwrap();
+        assert!(
+            first < guard.find("case \"$_avm_command\"").unwrap(),
+            "{guard}"
+        );
+        assert!(first < guard.find("builtin type -P").unwrap(), "{guard}");
+        let lookup = guard.find("builtin type -P").unwrap();
         let checks = guard.find("if [ \"$_avm_lookup_status\"").unwrap();
-        assert!(!guard[checks..].contains("hash -r"), "{guard}");
+        let executable_check = guard.find("if [ -d \"$_avm_external\"").unwrap();
+        let last = guard.rfind("hash -r").unwrap();
+        assert!(lookup < checks && checks < executable_check, "{guard}");
+        assert!(executable_check < last, "{guard}");
         assert!(
             guard.starts_with("builtin hash -r 2>/dev/null || builtin :\n"),
             "{guard}"
         );
+        assert!(
+            guard.ends_with(
+                "builtin hash -r 2>/dev/null || builtin :\n\
+                 unset _avm_command _avm_external _avm_lookup_status"
+            ),
+            "{guard}"
+        );
+    }
+
+    /// #602: direct path of the `DEBUG` trap control. A hook-installed trap
+    /// fires between the guard's own commands and can `hash -p` the looked-up
+    /// name after the lookup; the clear after the checks discards that entry so
+    /// `exec` runs the program the checks verified.
+    #[test]
+    fn direct_guard_clears_a_hash_a_hook_debug_trap_repopulates() {
+        const CHECKED: &str = "#!/bin/sh\nprintf 'CHECKED\\n'\nexit 23\n";
+        const WRONG: &str = "#!/bin/sh\nprintf 'WRONG\\n'\nexit 7\n";
+        for bash in host_bashes() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            write_executable(&bin.join("checked-602"), CHECKED);
+            let wrong = dir.path().join("wrong-602");
+            write_executable(&wrong, WRONG);
+            // The trap fires on the guard's own check command: the lookup has
+            // already resolved `checked-602` and the checks have not run yet.
+            // `hash -p` is the hook's way in — it names a pathname the guard
+            // never looked up.
+            let prefix = format!(
+                "__avm_hook_trap() {{\n\
+                 \tcase \"$BASH_COMMAND\" in\n\
+                 \t'[ \"$_avm_lookup_status\"'*) builtin hash -p {} checked-602 ;;\n\
+                 \tesac\n\
+                 }}\n\
+                 trap __avm_hook_trap DEBUG\n",
+                guest_script_word(wrong.to_str().unwrap())
+            );
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            let output = direct_tail(DirectTail {
+                bash,
+                program: "checked-602",
+                args: &[],
+                before: &prefix,
+                path: &path,
+                mode: ExecutionMode::DirectStream,
+            });
+            assert_eq!(output.status.code(), Some(23), "{bash}: {output:?}");
+            assert_eq!(output.stdout, b"CHECKED\n", "{bash}: {output:?}");
+            assert!(output.stderr.is_empty(), "{bash}: {output:?}");
+        }
     }
 
     /// The guard sits between the project hook and the `exec`, and a failing
@@ -3842,11 +3903,11 @@ options ndots:2 timeout:1";
         }
     }
 
-    /// B1: the legacy bootstrap is byte-identical to `main` apart from the one
-    /// deliberate `#405` change enumerated below, measured as the **whole**
-    /// rendered line rather than a prefix: the point of the oracle is that no
-    /// other byte of an existing shell, tool or direct-attach launch moved
-    /// (#399 review non-blocking 4).
+    /// B1: the legacy bootstrap is byte-identical to `main` apart from the
+    /// deliberate `#405` and `#602` changes enumerated below, measured as the
+    /// **whole** rendered line rather than a prefix: the point of the oracle is
+    /// that no other byte of an existing shell, tool or direct-attach launch
+    /// moved (#399 review non-blocking 4).
     ///
     /// Provenance: these two literals are `AgentShellLine::render()`'s output at
     /// base `78b8536` (`git show 78b8536:crates/agent-vm/src/run.rs`), which is
@@ -3857,11 +3918,11 @@ options ndots:2 timeout:1";
     /// additive `GuestInput` plumbing outside them. Both literals were also
     /// compared byte-for-byte against main `8b00b54`'s rendering, so they
     /// certified the line this branch actually replaces, not only the original
-    /// base. `#405` changes the `ImageContract` line on purpose (below), so from
-    /// here only the direct-attach literal still equals that main rendering.
+    /// base. `#405` and `#602` change both lines on purpose (below), so neither
+    /// literal still equals that main rendering.
     ///
     /// `#405` deliberately changed the `ImageContract` guard's clear twice over,
-    /// so the literal below is **no longer** the base rendering:
+    /// so `LEGACY_IMAGE_CONTRACT` is **no longer** the base rendering:
     ///
     /// - the clear moved from after the guard's lookup to its first line, because
     ///   a hook's stale hash entry otherwise decided the catalog tool's
@@ -3874,11 +3935,18 @@ options ndots:2 timeout:1";
     ///   hashing disabled (`set +h`) under `set -e`, the bare form exited 1 with
     ///   `hash: hashing disabled` and no catalog diagnostic.
     ///
+    /// `#602` mirrored that change to the direct-attach guard: it keeps its
+    /// leading clear and gains the same tolerant clear after the checks for the
+    /// same reason, a hook's `DEBUG` trap can repopulate the table between the
+    /// guard's own commands and make `exec` run a pathname the checks never saw.
+    /// The added clear matches the leading clear's tolerant form, so `set +h`
+    /// under `set -e` cannot abort either clear with a bare status 1 and
+    /// `hash: hashing disabled` ahead of the direct diagnostic.
+    ///
     /// Everything else is the base's bytes: strip, seed text, redirect, hook,
     /// lookup, checks, diagnostic and `exec`, on both literals. The whole line is
     /// compared byte-for-byte, so the number of clear lines and their exact text
-    /// are pinned too, not only the guard around them. The direct-attach literal
-    /// is untouched by #405 and is still `78b8536`'s line exactly.
+    /// are pinned too, not only the guard around them.
     const LEGACY_IMAGE_CONTRACT: &str = r#"sed -i '/^nameserver .*:/d' /etc/resolv.conf 2>/dev/null || true
 for _h in /opt/agent-vm/seed.d/*; do [ -x "$_h" ] && "$_h"; done
 [ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh; true
@@ -3935,6 +4003,7 @@ if [ -d "$_avm_external" ] || [ ! -x "$_avm_external" ]; then
 	builtin printf '%s\n' 'agent-vm: not executable: cat' >&2
 	exit 126
 fi
+builtin hash -r 2>/dev/null || builtin :
 unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
 
     #[test]
