@@ -305,7 +305,7 @@ pub(crate) enum RevokeResult {
 /// One allowance as the socket and the listing render it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WireAllowance {
-    pub(crate) destination: String,
+    pub(crate) destination: Allowance,
     pub(crate) granted_ms: i64,
     pub(crate) revision: Option<u64>,
     pub(crate) not_recorded_error: Option<String>,
@@ -358,7 +358,7 @@ impl ActiveEntry {
 
     fn wire(&self) -> WireAllowance {
         WireAllowance {
-            destination: self.allowance.destination().to_string(),
+            destination: self.allowance.destination().clone(),
             granted_ms: self.allowance.granted_ms(),
             revision: self.revision,
             not_recorded_error: self.not_recorded_error.clone(),

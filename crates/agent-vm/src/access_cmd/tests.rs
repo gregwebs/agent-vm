@@ -2025,7 +2025,8 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
     let snap = crate::allowances::SessionAllowancesSnapshot {
         session: Vec::new(),
         project: vec![crate::allowances::WireAllowance {
-            destination: "tcp://[203.0.113.30/32]:443".to_owned(),
+            destination: crate::egress_policy::Allowance::parse("tcp://[203.0.113.30/32]:443")
+                .unwrap(),
             granted_ms: NOW - 30_000,
             revision: Some(2),
             not_recorded_error: Some("the store is not trusted".to_owned()),

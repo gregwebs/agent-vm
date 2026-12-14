@@ -912,8 +912,8 @@ impl ProjectView {
                 .iter()
                 .chain(snapshot.session.iter())
                 .filter(|item| item.revision.is_some())
-                .filter_map(|item| match Allowance::parse(&item.destination).ok()? {
-                    Allowance::Hostname(hostname) => Some(hostname),
+                .filter_map(|item| match &item.destination {
+                    Allowance::Hostname(hostname) => Some(hostname.clone()),
                     Allowance::Address(_) => None,
                 })
                 .collect();
@@ -938,17 +938,14 @@ impl ProjectView {
                 if !confirmed_after_refusal {
                     continue;
                 }
-                let Ok(destination) = Allowance::parse(&item.destination) else {
-                    continue;
-                };
                 let record = ProjectAllowance {
-                    destination: destination.clone(),
+                    destination: item.destination.clone(),
                     recorded_ms: item.granted_ms,
                 };
                 if entry_admitted_by(&record, entry, ports.as_ref()) {
                     return Some(Coverage::Applied {
                         scope,
-                        destination,
+                        destination: item.destination.clone(),
                         recorded_ms: item.granted_ms,
                         revision,
                         not_recorded_error: item.not_recorded_error.clone(),
