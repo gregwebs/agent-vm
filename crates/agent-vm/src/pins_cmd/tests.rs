@@ -524,10 +524,15 @@ fn a_committed_with_warning_receipt_is_printed_and_the_launch_continues() {
     fixture.write_project(&project_with_source(&source));
     let refusal = fixture.refusal();
 
-    // The real transaction, with the post-publish lock-header finalization
-    // failing: the approvals are on disk, so this is a warning, never a failure.
-    let mut store = fixture.pin_store();
-    store.faults.fail_finalize = true;
+    // A real post-commit warning from on-disk state, not a white-box fault: more
+    // names in the store than the commit's bounded sweep scans (256,
+    // `MAX_SWEEP_SCAN_ENTRIES`), so the committed manifest is followed by the
+    // cleanup warning. The approvals are on disk, so this is a warning, never a
+    // failure.
+    for index in 0..300 {
+        fs::write(fixture.store_dir().join(format!("junk-{index:03}")), b"").unwrap();
+    }
+    let store = fixture.pin_store();
     let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
     let mut transcript = Vec::new();
     let decided = review_and_commit(
@@ -542,8 +547,8 @@ fn a_committed_with_warning_receipt_is_printed_and_the_launch_continues() {
     let transcript = String::from_utf8(transcript).unwrap();
     assert!(transcript.contains("==> approved repo "), "{transcript}");
     assert!(
-        transcript.contains("==> warning: the approvals were recorded,"),
-        "the warning says what was recorded: {transcript}"
+        transcript.contains("==> warning: pin store cleanup for "),
+        "the warning names the cleanup it could not finish: {transcript}"
     );
     assert!(
         !transcript.contains("nothing was approved"),
