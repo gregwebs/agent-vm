@@ -5,12 +5,12 @@
 //! older PTY/pipe cases, and this module borrows them rather than duplicating
 //! them.
 
-use crate::report_dispatch_failure;
 use crate::tests::{
     ChildGuard, FakeRuntime, OVER_BOUND_SETTLE, RelayBackend, RelayTeardown, append_receipt,
     open_pty, process_is_gone, receipt_line_of, receipt_lines_of, terminal_is_raw, terminal_state,
     wait_for_file, wait_until,
 };
+use crate::{FailureStatus, report_dispatch_failure};
 
 // -------------------------------------------------------------------------
 // Host signal supervision (issue #401)
@@ -822,7 +822,7 @@ fn signal_case_child() {
         }
         Err(error) => {
             append_receipt(&receipt, &[format!("error={error:#}")]);
-            let _ = report_dispatch_failure(error, true);
+            let _ = report_dispatch_failure(error, FailureStatus::DirectLauncher);
             panic!("report_dispatch_failure returned instead of exiting 125");
         }
     }

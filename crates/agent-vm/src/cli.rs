@@ -352,19 +352,6 @@ impl Dispatch {
     pub(crate) fn is_launch(&self) -> bool {
         matches!(self, Self::Launch { .. })
     }
-
-    /// Whether this dispatch executes a direct command (`run` / top-level `--`,
-    /// issue #398). Main's exit-status policy is the only consumer: a returned
-    /// failure on a direct route is 125, on every other route anyhow's 1.
-    ///
-    /// A closed (fully stated) match, so a new variant must say whether it is
-    /// direct.
-    pub(crate) fn is_direct_launch(&self) -> bool {
-        match self {
-            Self::Launch { target, .. } => target.is_direct(),
-            Self::Builtin { .. } => false,
-        }
-    }
 }
 
 /// Every subcommand name `build_command` registers that is not a tool,

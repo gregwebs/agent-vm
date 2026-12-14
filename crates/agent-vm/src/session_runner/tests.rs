@@ -448,7 +448,11 @@ fn assert_direct_status(error: &anyhow::Error, direct: bool) {
     } else {
         FailureStatus::Ordinary
     };
-    assert_eq!(crate::failure_status(error, direct), expected, "{error:#}");
+    assert_eq!(
+        crate::failure_status(error, expected),
+        expected,
+        "{error:#}"
+    );
     assert_eq!(DIRECT_LAUNCHER_FAILURE_EXIT, 125);
 }
 

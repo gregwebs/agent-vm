@@ -182,7 +182,7 @@ fn main() -> Result<()> {
         // Parse failures already know their status: clap's own formatter and
         // status for a usage error, and 125 for a deferred direct configuration
         // failure (#398).
-        Err(error) => return Err(report_dispatch_failure(error, false)),
+        Err(error) => return Err(report_dispatch_failure(error, FailureStatus::Ordinary)),
     };
 
     // ADR-0087 R13/R20: one preflight immediately after a successful parse —
@@ -198,8 +198,9 @@ fn main() -> Result<()> {
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             Some(
-                boot_plan::for_launch(args, images, project)
-                    .map_err(|error| report_dispatch_failure(error, dispatch.is_direct_launch()))?,
+                boot_plan::for_launch(args, images, project).map_err(|error| {
+                    report_dispatch_failure(error, failure_consequence(&dispatch))
+                })?,
             )
         }
         Dispatch::Builtin {
@@ -220,7 +221,7 @@ fn main() -> Result<()> {
                     declared.as_ref(),
                     project,
                 )
-                .map_err(|error| report_dispatch_failure(error, false))?,
+                .map_err(|error| report_dispatch_failure(error, FailureStatus::Ordinary))?,
             )
         }
         Dispatch::Builtin { .. } => None,
@@ -259,9 +260,9 @@ fn main() -> Result<()> {
         );
     }
 
-    // The status policy of everything below depends on the route, recorded
+    // The status policy of everything below depends on the route, resolved
     // while it is still observable on the dispatch itself.
-    let direct = dispatch.is_direct_launch();
+    let consequence = failure_consequence(&dispatch);
     // A launch that used an already-approved digest marks it active here: after
     // the parse, so a usage error or a non-launch route records nothing, and
     // best effort, so a store that refuses cannot fail a successful launch.
@@ -272,7 +273,7 @@ fn main() -> Result<()> {
         eprintln!("{}", pins_cmd::record_active_warning(&error, &active));
     }
     run_dispatch(dispatch, project, plan, declared)
-        .map_err(|error| report_dispatch_failure(error, direct))
+        .map_err(|error| report_dispatch_failure(error, consequence))
 }
 
 /// The pane agent hint the selected dispatch would label the host's pane with.
@@ -435,10 +436,14 @@ fn c_string(bytes: Vec<u8>, what: &'static str) -> std::io::Result<std::ffi::CSt
 /// status 1, exactly as before. Writing the 125 message is best effort: a broken
 /// stderr must not turn 125 into a panic, and 125 remains the report when
 /// nothing can be written.
-fn report_dispatch_failure(error: anyhow::Error, direct: bool) -> anyhow::Error {
+///
+/// The caller passes the resolved route's consequence, not the route: the exit
+/// policy needs only that decision, and a `bool` at five sites made a reader
+/// learn which polarity meant 125 (#919).
+fn report_dispatch_failure(error: anyhow::Error, consequence: FailureStatus) -> anyhow::Error {
     match error.downcast::<clap::Error>() {
         Ok(usage) => usage.exit(),
-        Err(error) => match failure_status(&error, direct) {
+        Err(error) => match failure_status(&error, consequence) {
             FailureStatus::DirectLauncher => {
                 use std::io::Write as _;
                 let _ = writeln!(std::io::stderr(), "Error: {error:#}");
@@ -451,18 +456,30 @@ fn report_dispatch_failure(error: anyhow::Error, direct: bool) -> anyhow::Error 
 
 /// What status a returned dispatch failure must produce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FailureStatus {
+pub(crate) enum FailureStatus {
     /// anyhow's own `Error: …` report and status 1 (every shell/tool/admin path).
     Ordinary,
     /// A direct launch's ordinary failure: 125 (#398).
     DirectLauncher,
 }
 
+/// The exit consequence a dispatch's route asks for, resolved once while the
+/// dispatch is still observable. A closed match, so a new `Dispatch` variant
+/// must state what its failures mean; the route itself is not carried past
+/// this point.
+fn failure_consequence(dispatch: &Dispatch) -> FailureStatus {
+    match dispatch {
+        Dispatch::Launch { target, .. } if target.is_direct() => FailureStatus::DirectLauncher,
+        Dispatch::Launch { .. } | Dispatch::Builtin { .. } => FailureStatus::Ordinary,
+    }
+}
+
 /// The pure half of the status policy, so the mapping is unit-tested without
-/// exiting a test process. A deferred direct configuration failure carries its
-/// own marker, because the route is no longer observable after a parse failure.
-fn failure_status(error: &anyhow::Error, direct: bool) -> FailureStatus {
-    if direct
+/// exiting a test process. The resolved consequence wins, and a deferred direct
+/// configuration failure carries its own marker because the route is no longer
+/// observable after a parse failure.
+fn failure_status(error: &anyhow::Error, consequence: FailureStatus) -> FailureStatus {
+    if consequence == FailureStatus::DirectLauncher
         || error
             .downcast_ref::<launch_target::DirectLaunchFailure>()
             .is_some()
@@ -1697,7 +1714,7 @@ mod tests {
                 );
                 // The real launcher policy for a direct failure: writes the
                 // report and exits 125.
-                let _ = report_dispatch_failure(error, true);
+                let _ = report_dispatch_failure(error, FailureStatus::DirectLauncher);
                 panic!("report_dispatch_failure returned instead of exiting 125");
             }
         }
@@ -2483,17 +2500,17 @@ mod tests {
     fn only_a_direct_route_or_its_deferred_marker_maps_to_125() {
         let transport = anyhow::anyhow!("transport failed");
         assert_eq!(
-            failure_status(&transport, true),
+            failure_status(&transport, FailureStatus::DirectLauncher),
             FailureStatus::DirectLauncher
         );
         assert_eq!(
-            failure_status(&transport, false),
+            failure_status(&transport, FailureStatus::Ordinary),
             FailureStatus::Ordinary,
             "shell/tool/administrative errors keep status 1"
         );
         let deferred = anyhow::Error::new(DirectLaunchFailure(anyhow::anyhow!("broken catalog")));
         assert_eq!(
-            failure_status(&deferred, false),
+            failure_status(&deferred, FailureStatus::Ordinary),
             FailureStatus::DirectLauncher,
             "a parse-time direct config failure has no dispatch to ask"
         );
