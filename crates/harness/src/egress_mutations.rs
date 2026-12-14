@@ -183,11 +183,26 @@ struct Row {
     /// What the killed control must have said. A non-zero exit alone can be a
     /// usage error, which is not fault detection. More than one shape is listed
     /// where the same fault reaches the caller two ways: an `assert!` panics,
-    /// a returned `Err` reaches `main`'s `harness: FAIL:` line.
+    /// a returned `Err` reaches `main`'s `{label}: FAIL: ` line, which
+    /// [`LABELED_FAILURE_MARKER`] matches.
     markers: &'static [&'static str],
     /// How many times `old` must occur. Two only where the language repeats the
     /// same statement at two sites a single mutation must reach.
     anchors: usize,
+}
+
+/// The shape `harness/src/main.rs` prints for a command's own unexpected error:
+/// `{label}: FAIL: {error}`. The label is the command's own
+/// (`Cli::failure_label`), so a row cannot name it as a literal; a marker equal
+/// to this constant asks for the shape instead. `main` prints the prefixes in
+/// `OWN_VERDICTS` unchanged, so a bare `FAIL: ` line is not this shape.
+const LABELED_FAILURE_MARKER: &str = "{label}: FAIL: ";
+
+/// Whether `text` holds a line in [`LABELED_FAILURE_MARKER`]'s shape: a
+/// non-empty label, then `: FAIL: `.
+fn labeled_failure(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.find(": FAIL: ").is_some_and(|at| at > 0))
 }
 
 /// The anchor ledger. One row per property a control is meant to notice; the
@@ -1265,7 +1280,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1279,7 +1294,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // --- Restored crate rows (#695) -----------------------------------------
@@ -1309,7 +1324,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "generated hook status matrix",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1327,7 +1342,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "generated hook status matrix",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // ADR-0065's per-case allowance lifecycle: each deletion is one way a case runs
@@ -1344,7 +1359,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1360,7 +1375,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1374,7 +1389,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // ADR-0066 (PA2): the same shape for the live-allowance case, whose evidence is
@@ -1393,7 +1408,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1407,7 +1422,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1423,7 +1438,7 @@ fn ledger() -> Vec<Row> {
                 r#"--repo-root"#,
                 r#"."#,
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // #694 dropped fifteen rows whose subjects became Rust behaviour. The eight
@@ -1447,7 +1462,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the plan and the recorder agree",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1463,7 +1478,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the plan and the recorder agree",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1485,7 +1500,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the plan and the recorder agree",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1500,7 +1515,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the plan and the recorder agree",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // The four calibrations: each deletion leaves a case that proves only part of
@@ -1517,7 +1532,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the required calibrations and their links",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1531,7 +1546,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the required calibrations and their links",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1545,7 +1560,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the required calibrations and their links",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1564,7 +1579,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "the required calibrations and their links",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // The nine cleanup/catalog rows. `a timeout separates the launch from its
@@ -1587,7 +1602,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a failed force stop falls back to identities",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1601,7 +1616,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a timeout separates the launch from its cleanup",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1615,7 +1630,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a timeout separates the launch from its cleanup",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // #876: a socket path the runtime already removed is *gone*, not a
@@ -1636,7 +1651,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a cleanup after the runtime removed its run directory succeeds",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // The third fail-closed rule, and the one with no control before it: a file
@@ -1654,7 +1669,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a leftover that is not a socket is refused and kept",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1675,7 +1690,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a leftover that is not a socket is refused and kept",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1695,7 +1710,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a timeout separates the launch from its cleanup",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // An ignored deadline cannot be graded by the *unbounded* cleanup row: the
@@ -1714,7 +1729,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "a wedged admin call cannot outlive the cleanup deadline",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         // #449's two catalog states: an absent table is "not yet initialized" and
@@ -1732,7 +1747,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "an unmigrated catalog is not yet initialized",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -1746,7 +1761,7 @@ fn ledger() -> Vec<Row> {
                 "--only",
                 "an unmigrated catalog is not yet initialized",
             ]),
-            markers: &[r#"panicked at"#, r#"harness: FAIL: "#],
+            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
             anchors: 1,
         },
         Row {
@@ -7504,7 +7519,14 @@ fn judge(
             exit,
         );
     }
-    let mut killed = status != 0 && row.markers.iter().any(|marker| text.contains(marker));
+    let mut killed = status != 0
+        && row.markers.iter().any(|marker| {
+            if *marker == LABELED_FAILURE_MARKER {
+                labeled_failure(text)
+            } else {
+                text.contains(marker)
+            }
+        });
     if matches!(row.run, Run::Proof) {
         // The gate's own rule: the region from cargo's last `Checking agent-vm …`
         // or `Compiling agent-vm …` line to the end of the log.
@@ -8541,6 +8563,30 @@ mod tests {
             run: Run::ReadAt(&[]),
             markers: &[],
             anchors: 1,
+        }
+    }
+
+    /// #889: a control that returns `Err` prints `{label}: FAIL: {error}` with
+    /// its own label, so a fixed `harness:` marker could never match it. The
+    /// direction is both ways: the shape is credited, and nothing looser is.
+    #[test]
+    fn a_label_prefixed_failure_is_a_killed_mutant() {
+        let mut row = row("labeled-failure", "crates/agent-vm/src/main.rs", "a", "b");
+        row.markers = &[LABELED_FAILURE_MARKER];
+        let copy = fixture("labeled-failure");
+        let text = "egress supervisor: FAIL: No such file or directory (os error 2)\n";
+        let (status, reason, _) = judge(&row, 1, false, text, &copy);
+        assert_eq!(status, "PASS", "{reason:?}");
+        assert!(
+            !text.contains("harness: FAIL: "),
+            "the retired literal is exactly what the marker used to require"
+        );
+        for text in ["FAIL: no label\n", "test result: FAILED\n"] {
+            let (status, reason, _) = judge(&row, 1, false, text, &copy);
+            assert_eq!(
+                status, "FAIL",
+                "{text:?} is not a labeled failure: {reason:?}"
+            );
         }
     }
 
