@@ -691,10 +691,11 @@ fn measure_facts(
     }
 }
 
-/// Proof that the host-managed project config passed ADR-0073 [`verify_project`].
+/// Proof that the host-managed project config passed ADR-0073 [`verify_project_at`] (or, for a test tier with no captured root, [`verify_project`]).
 ///
-/// Private fields: only [`verify_project`] constructs one. It carries the
-/// verified file's descriptor identity so `config::load` can refuse a source that
+/// Private fields: only [`verify_project_at`] and [`verify_project`] return one, by way
+/// of [`verify_measured_project`], which builds it. It carries the verified file's
+/// descriptor identity so `config::load` can refuse a source that
 /// is really this file — through `..`, a symlink or a hard link — before
 /// interpreting any of its bytes (ADR-0076 R4.2).
 ///

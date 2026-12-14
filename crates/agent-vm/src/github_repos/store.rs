@@ -709,20 +709,17 @@ impl GithubStoreDir {
                     .map(|facts| dir_facts(&facts))
                     .map_err(|error| ManifestProblem::Unreadable(error_line(&error)))
             };
-            match authority_manifest::classify_opened(opened, dir, self.euid, &POLICY) {
-                Attempt::Retry => Attempt::Retry,
-                Attempt::Done(Ok(Measured::Bytes { bytes, facts })) => {
-                    Attempt::Done(decode_manifest(
+            authority_manifest::classify_opened(opened, dir, self.euid, &POLICY).map(|result| {
+                match result {
+                    Ok(Measured::Bytes { bytes, facts }) => decode_manifest(
                         &bytes,
                         expected_project_hex,
                         raw_mode_u32(facts.mode) & 0o777,
-                    ))
+                    ),
+                    Ok(Measured::OversizedNewer { v }) => Ok(ReadOutcome::Newer { version: v }),
+                    Err(problem) => Err(problem.into()),
                 }
-                Attempt::Done(Ok(Measured::OversizedNewer { v })) => {
-                    Attempt::Done(Ok(ReadOutcome::Newer { version: v }))
-                }
-                Attempt::Done(Err(problem)) => Attempt::Done(Err(problem.into())),
-            }
+            })
         })
         .unwrap_or(Err(Problem::Unsettled))
     }

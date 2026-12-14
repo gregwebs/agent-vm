@@ -261,20 +261,21 @@ impl Store {
                     })
                     .map_err(|error| ManifestProblem::Unreadable(error_line(&error)))
             };
-            match authority_manifest::classify_opened(opened, dir, euid, &POLICY) {
-                Attempt::Retry => Attempt::Retry,
-                Attempt::Done(Ok(Measured::Bytes { bytes, facts })) => {
-                    Attempt::Done(decode(&bytes, raw_mode_u32(facts.mode) & 0o777))
+            authority_manifest::classify_opened(opened, dir, euid, &POLICY).map(|result| {
+                match result {
+                    Ok(Measured::Bytes { bytes, facts }) => {
+                        decode(&bytes, raw_mode_u32(facts.mode) & 0o777)
+                    }
+                    // An oversized file carries no records: its body is not read, so
+                    // any count would be a partial count presented as a count. The
+                    // version is the only fact a bounded probe can establish.
+                    Ok(Measured::OversizedNewer { v }) => Read::Newer {
+                        v,
+                        records: Vec::new(),
+                    },
+                    Err(problem) => Read::NotUsed(problem.into()),
                 }
-                // An oversized file carries no records: its body is not read, so
-                // any count would be a partial count presented as a count. The
-                // version is the only fact a bounded probe can establish.
-                Attempt::Done(Ok(Measured::OversizedNewer { v })) => Attempt::Done(Read::Newer {
-                    v,
-                    records: Vec::new(),
-                }),
-                Attempt::Done(Err(problem)) => Attempt::Done(Read::NotUsed(problem.into())),
-            }
+            })
         })
         .unwrap_or(Read::NotUsed(Problem::Unsettled))
     }
