@@ -1324,7 +1324,7 @@ fn run_allowances(
             let applied = snapshot
                 .project
                 .iter()
-                .find(|item| item.destination == destination);
+                .find(|item| &item.destination == record.destination());
             let status = match applied {
                 Some(item) => live_status(item),
                 None => "not in force until relaunch".to_owned(),
@@ -1341,22 +1341,18 @@ fn run_allowances(
     // A live project entry the store read did not list (a record written by a
     // launcher after this command read the file) is still a live allowance, so
     // it is one row rather than a silently missing one.
-    let known: Vec<String> = records
-        .iter()
-        .map(|record| record.destination().to_string())
-        .collect();
     for (id, snapshot) in &active {
         for item in &snapshot.project {
-            if known
+            if records
                 .iter()
-                .any(|destination| destination == &item.destination)
+                .any(|record| record.destination() == &item.destination)
             {
                 continue;
             }
             let status = live_status(item);
             rows.push([
                 "project".to_owned(),
-                escape(&item.destination),
+                escape(&item.destination.to_string()),
                 seen_at(item.granted_ms),
                 escape(id),
                 status,
@@ -1371,7 +1367,7 @@ fn run_allowances(
             let status = live_status(item);
             rows.push([
                 "session".to_owned(),
-                escape(&item.destination),
+                escape(&item.destination.to_string()),
                 seen_at(item.granted_ms),
                 escape(id),
                 status,
