@@ -19,6 +19,15 @@ Amended in **0.8.22** by [ADR-0087](0087-project-config-dockerfile-pin.md):
 binaries reject v2 as newer/undecodable and fail closed; its route refuses a
 final symlink.
 
+Amended in **0.8.26** by
+[#863](https://github.com/gregwebs/agent-vm/issues/863): Decision 2's store
+reads its manifest through the shared authority-manifest kernel
+(`authority_manifest`) with its own policy. The pin store keeps its 64-byte
+loose window probe (the first `"v"` in the prefix) for an oversized
+`pins.json`; a file within its bound is judged by the pin decoder. An oversized
+manifest that window calls newer is still protected from an ordinary
+`config rm`, which refuses it instead of deleting it as damage.
+
 ## Context
 
 A `trust = false` source is repository-controlled input. Its pathname may be

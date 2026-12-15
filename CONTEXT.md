@@ -681,6 +681,20 @@ The permanent `pins.lock` inode in the project config store that serializes sour
 
 The verified permanent `config.lock` inode that serializes project-config publication; it is not `config.toml` and is never a source-pin lock.
 
+## Authority manifest
+
+A host-managed JSON authority file read through the shared read kernel
+`crates/agent-vm/src/authority_manifest.rs`: `allowances.json`, `pins.json` or
+`github-repos.json`. The kernel owns the shared damage classification and
+refusal clauses; each store keeps its own bound, decoder, damage types, write
+sentences and policy. The source pin store (`pins.json`) keeps its 64-byte
+loose window probe (the first `"v"` in the prefix) for an oversized `pins.json`
+— a file within the bound is judged by the pin decoder — so an ordinary
+`config rm` still refuses an oversized manifest that window calls newer instead
+of deleting it as damage.
+
+_Not the same as_ `config.toml`, snapshots, lock files or the refusal log.
+
 ## Config snapshot
 
 The read-only project-config base: identities only for the route levels that

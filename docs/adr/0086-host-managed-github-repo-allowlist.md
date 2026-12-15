@@ -5,6 +5,12 @@
 Accepted for [#801](https://github.com/gregwebs/agent-vm/issues/801).
 Release: **0.8.17**.
 
+**Amended in 0.8.26 by #863.** Decision 1's store opens through the project
+config store's shared reader walk and creation walk; an approval walk's
+refusal is classified by the typed kind the walk attaches, not by matching its
+sentence, so a path spelling that matches a trigger phrase takes the actual
+failure's classification.
+
 ## Context
 
 `agent-vm` scopes GitHub `gh` / `git` credentials per launch using `allowed_repos`, enforced host-side by `credential_injection` and `intercept_hook`. Previously, `run::detect_github_repos` spawned `git -C <dir> remote -v` and `git config -f <dir>/.gitmodules --get-regexp` and immediately granted token scope to every discovered `github.com/<owner>/<repo>` URL.
