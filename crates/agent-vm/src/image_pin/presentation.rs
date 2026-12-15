@@ -22,8 +22,7 @@ use crate::one_line::Line;
 use crate::project::ProjectDir;
 
 use super::active::{KnowledgeFacts, RoleKnowledge};
-use super::store::Store;
-use super::{ApprovedPin, HostLinuxPlatform, ProjectId};
+use super::{ApprovedPin, HostLinuxPlatform, ImageAuthority, ProjectId};
 
 /// One approval of the projecting project, with the knowledge of its roles in
 /// its own project/platform scope.
@@ -78,14 +77,31 @@ pub(crate) enum ActiveImagesObservation {
 /// Whole-file validation happens before this projection, so damage is an error
 /// with no partial output rather than a shortened listing.
 pub(crate) fn pins_report(project: &ProjectDir) -> Result<String> {
-    let store = Store::host()?;
-    let snapshot = store.project_pins(&ProjectId::of(project))?;
-    Ok(render_pins(&snapshot))
+    ImageAuthority::host()?.pins_report(project)
+}
+
+impl ImageAuthority {
+    pub(crate) fn pins_report(&self, project: &ProjectDir) -> Result<String> {
+        let snapshot = self.store().project_pins(&ProjectId::of(project))?;
+        Ok(render_pins(&snapshot))
+    }
+
+    pub(crate) fn observe_active_images(
+        &self,
+        project: Option<&ProjectDir>,
+    ) -> ActiveImagesObservation {
+        observe_active_images_with(project, || load_active_images_for(self, project))
+    }
 }
 
 /// This project's approval summary for the diagnostic row.
 pub(crate) fn observe_active_images(project: Option<&ProjectDir>) -> ActiveImagesObservation {
-    observe_active_images_with(project, || load_active_images(project))
+    match ImageAuthority::host() {
+        Ok(authority) => authority.observe_active_images(project),
+        Err(error) => {
+            observe_active_images_with(project, || Err(ActiveLoadError::unlocated(error)))
+        }
+    }
 }
 
 /// [`observe_active_images`] with the load supplied, so the ordering claim — an
@@ -139,7 +155,8 @@ impl ActiveLoadError {
     }
 }
 
-fn load_active_images(
+fn load_active_images_for(
+    authority: &ImageAuthority,
     project: Option<&ProjectDir>,
 ) -> std::result::Result<ActiveSnapshot, ActiveLoadError> {
     // Unreachable: `observe_active_images_with` never calls the loader for an
@@ -149,8 +166,8 @@ fn load_active_images(
         message: crate::one_line::text("the invoking project directory is unknown"),
         authority_located: false,
     })?;
-    let store = Store::host().map_err(ActiveLoadError::unlocated)?;
-    let snapshot = store
+    let snapshot = authority
+        .store()
         .project_pins(&ProjectId::of(project))
         .map_err(ActiveLoadError::located)?;
     Ok(summarize_host(&snapshot, &HostLinuxPlatform::host()))

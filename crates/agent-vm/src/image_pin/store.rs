@@ -71,9 +71,6 @@ mod gate {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Stage {
-        /// The result reference is published and the exclusive barrier is
-        /// released, before its read-back (#391).
-        Published,
         /// The candidate is acquired and validated but not yet approved.
         CandidateReady,
         BeforePinLock,
@@ -93,7 +90,6 @@ mod gate {
         #[cfg(debug_assertions)]
         fn wire(self) -> &'static str {
             match self {
-                Self::Published => "published",
                 Self::CandidateReady => "candidate-ready",
                 Self::BeforePinLock => "before-pin-lock",
                 Self::PinLocked => "pin-locked",
@@ -670,12 +666,6 @@ impl PinFile {
     }
 }
 
-/// Report that a result reference is published and the exclusive publication
-/// barrier is released, before its read-back (#391).
-pub(super) fn published_ready() -> Result<()> {
-    gate::checkpoint(gate::Stage::Published)
-}
-
 /// Report that a candidate is acquired and validated but not yet approved.
 pub(super) fn candidate_ready() -> Result<()> {
     gate::checkpoint(gate::Stage::CandidateReady)
@@ -705,7 +695,7 @@ fn full() -> anyhow::Error {
          update was not committed; archive it to reset approvals"
     )
 }
-fn failure() -> anyhow::Error {
+pub(super) fn failure() -> anyhow::Error {
     anyhow!(
         "image pin authority at $HOME/.config/agent-vm/image-pins.json could not be accessed or saved"
     )
@@ -756,13 +746,12 @@ pub(super) struct Store {
     directory: PathBuf,
 }
 impl Store {
-    pub(super) fn host() -> Result<Self> {
-        let home = config::host_home_dir()
-            .map_err(|_| failure())?
-            .ok_or_else(failure)?;
-        Ok(Self {
+    /// The store under one explicit home directory; rooted tests and
+    /// `ImageAuthority` never consult the ambient environment.
+    pub(super) fn at(home: &Path) -> Self {
+        Self {
             directory: home.join(config::USER_CONFIG_DIR_RELATIVE),
-        })
+        }
     }
     fn record(&self) -> PathBuf {
         self.directory.join("image-pins.json")

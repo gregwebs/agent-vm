@@ -84,39 +84,14 @@ struct SelectionFile {
     image: String,
 }
 
-/// The retained record's path inside the user config directory.
-///
-/// `$HOME/.config/agent-vm`, through the shared `$HOME` discipline. Deliberately
-/// ignores `XDG_CONFIG_HOME`, matching the user config and credential inventory.
-pub(super) fn record_path() -> Result<PathBuf> {
-    let home = match config::host_home_dir() {
-        Ok(Some(home)) => home,
-        Ok(None) => {
-            return Err(anyhow!(
-                "$HOME is not set; cannot locate {}",
-                config::quoted_str(config::USER_CONFIG_DIR_RELATIVE)
-            ));
-        }
-        Err(error) => {
-            return Err(anyhow!(
-                "{error}; cannot locate {}",
-                config::quoted_str(config::USER_CONFIG_DIR_RELATIVE)
-            ));
-        }
-    };
-    Ok(home
-        .join(config::USER_CONFIG_DIR_RELATIVE)
-        .join(SELECTION_FILE))
+/// The retained record's path inside one explicit home's config directory.
+pub(super) fn record_path_in(home: &Path) -> PathBuf {
+    home.join(config::USER_CONFIG_DIR_RELATIVE)
+        .join(SELECTION_FILE)
 }
 
-/// The retained default, or `None` when no record exists yet.
-///
-/// Only a *missing* file is `None`. A record that exists but cannot be read,
-/// parsed or validated is an error: auto-resetting it would silently discard
-/// the user's choice (and, on a shared host, could pick a different image than
-/// a concurrent session).
-pub(super) fn load() -> Result<Option<ImmutableImageRef>> {
-    super::load_default()
+pub(super) fn load_in(authority: &super::ImageAuthority) -> Result<Option<ImmutableImageRef>> {
+    authority.load_default()
 }
 
 /// The image this launcher offers when no record exists. Not persisted here:

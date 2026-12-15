@@ -9,8 +9,9 @@
 
 use anyhow::{Result, anyhow, bail};
 
+use super::ImageAuthority;
 use super::default_selection;
-use super::project_default::{self, DefaultSlot};
+use super::project_default::DefaultSlot;
 use crate::boot_image::{
     self, AdoptionOffer, BootImage, BootImageObservation, ConfiguredTiers, DefaultObservation,
     DefaultSlotObservation, EnvOverride, ImageOverride, ImageSource, ImmutableImageRef,
@@ -22,7 +23,17 @@ use crate::project::ProjectDir;
 /// The default slot as one project's selection reads it. The project capture is
 /// a `Result` so a higher explicit source still wins and the capture error
 /// surfaces only when the default tier is actually reached.
+/// The default slot as one project's selection reads it. The authority is
+/// created only when the default tier is actually reached, so an explicit
+/// higher source never requires a usable `$HOME`.
 pub(crate) fn observe_default_slot(
+    project: Result<&ProjectDir, &anyhow::Error>,
+) -> Result<DefaultSlotObservation> {
+    observe_default_slot_in(&ImageAuthority::host()?, project)
+}
+
+fn observe_default_slot_in(
+    authority: &ImageAuthority,
     project: Result<&ProjectDir, &anyhow::Error>,
 ) -> Result<DefaultSlotObservation> {
     let project = project.map_err(|error| {
@@ -31,11 +42,11 @@ pub(crate) fn observe_default_slot(
              be selected: {error:#}"
         )
     })?;
-    match project_default::load_default_slot(project)? {
+    match authority.load_default_slot(project)? {
         DefaultSlot::Project { reference, file } => {
             Ok(DefaultSlotObservation::Project { reference, file })
         }
-        DefaultSlot::Host(host) => host_slot_observation(Ok(host)),
+        DefaultSlot::Host(host) => host_slot_observation(authority, Ok(host)),
     }
 }
 
@@ -43,14 +54,66 @@ pub(crate) fn observe_default_slot(
 /// recommendation when no record exists. A missing record path is an error for
 /// both because the record's location is what the selection was asked to read.
 fn host_slot_observation(
+    authority: &ImageAuthority,
     loaded: Result<Option<ImmutableImageRef>>,
 ) -> Result<DefaultSlotObservation> {
-    let path = default_selection::record_path()?;
+    let path = default_selection::record_path_in(authority.home_dir());
     match loaded? {
         Some(reference) => Ok(DefaultSlotObservation::Retained { reference, path }),
         None => Ok(DefaultSlotObservation::InitialRecommendation {
             recommendation: default_selection::initial_recommendation()?,
         }),
+    }
+}
+
+impl ImageAuthority {
+    #[allow(dead_code)] // rooted selection seam for in-process tests
+    pub(crate) fn select_boot_image(
+        &self,
+        requested: Option<ImageOverride>,
+        tiers: ConfiguredTiers<'_>,
+        project: &ProjectDir,
+    ) -> Result<BootImage> {
+        boot_image::select(requested, tiers, || {
+            observe_default_slot_in(self, Ok(project))
+        })
+    }
+
+    pub(crate) fn ambient_selection(
+        &self,
+        configured: &ConfiguredImages,
+        project: Result<&ProjectDir, &anyhow::Error>,
+    ) -> Result<BootImage> {
+        ambient_selection_in(self, configured, project)
+    }
+
+    #[allow(dead_code)] // rooted inspection seam for in-process tests
+    pub(crate) fn inspect_selection(
+        &self,
+        configured: &ConfiguredImages,
+        project: &Result<ProjectDir>,
+    ) -> Result<String> {
+        inspect_selection_in(self, configured, project)
+    }
+
+    pub(crate) fn observe_default(&self) -> DefaultObservation {
+        observe_default_from(
+            Ok(default_selection::record_path_in(self.home_dir())),
+            default_selection::load_in(self),
+        )
+    }
+
+    pub(crate) fn observe_boot_image(
+        &self,
+        requested: Option<ImageOverride>,
+        tiers: ConfiguredTiers<'_>,
+        project: Option<&ProjectDir>,
+    ) -> BootImageObservation {
+        observe_boot_image_in(self, requested, tiers, project)
+    }
+
+    pub(crate) fn adoption_offer(&self, selected: &BootImage) -> Result<Option<AdoptionOffer>> {
+        adoption_offer_in(self, selected)
     }
 }
 
@@ -72,6 +135,7 @@ pub(crate) fn select_boot_image(
 /// precedence table and environment rule instead of parsing report text.
 /// Read-only, like the selector it wraps; the default slot is still read only
 /// when every higher source is absent.
+/// The selection a launch *here* would make from the ambient environment.
 pub(crate) fn ambient_selection(
     configured: &ConfiguredImages,
     project: Result<&ProjectDir, &anyhow::Error>,
@@ -89,6 +153,24 @@ pub(crate) fn ambient_selection(
     })
 }
 
+fn ambient_selection_in(
+    authority: &ImageAuthority,
+    configured: &ConfiguredImages,
+    project: Result<&ProjectDir, &anyhow::Error>,
+) -> Result<BootImage> {
+    let requested = match boot_image::read_env_override() {
+        EnvOverride::Unset => None,
+        EnvOverride::Present(override_) => Some(override_),
+        EnvOverride::Invalid => bail!(
+            "AGENT_VM_IMAGE_TAG is set but is not usable as an image override; \
+             a Unicode value is required"
+        ),
+    };
+    boot_image::select(requested, ConfiguredTiers::Read(configured), || {
+        observe_default_slot_in(authority, project)
+    })
+}
+
 /// The explicit inspection report for `image show`.
 ///
 /// This is the one interface that deliberately discloses the full selected
@@ -100,6 +182,7 @@ pub(crate) fn ambient_selection(
 /// only on the fallback branch, so a damaged record that a higher source
 /// overrides is never read, reported or repaired. Read-only: no directory,
 /// lock, record, cache or runtime state is created, and nothing is acquired.
+/// The explicit inspection report for `image show`.
 pub(crate) fn inspect_selection(
     configured: &ConfiguredImages,
     project: &Result<ProjectDir>,
@@ -109,15 +192,22 @@ pub(crate) fn inspect_selection(
     boot_image::render_inspection(&selected, &pin)
 }
 
-/// The host record's observation: one read-only snapshot for diagnostics.
-pub(crate) fn observe_default() -> DefaultObservation {
-    observe_default_from(default_selection::load())
+fn inspect_selection_in(
+    authority: &ImageAuthority,
+    configured: &ConfiguredImages,
+    project: &Result<ProjectDir>,
+) -> Result<String> {
+    let selected = ambient_selection_in(authority, configured, project.as_ref())?;
+    let pin = boot_image::tier_pin_observation(configured, &selected)?;
+    boot_image::render_inspection(&selected, &pin)
 }
 
 /// Map one host-record read into the observation, so the host-only path, the
 /// slot path and `doctor` report errors and the recommendation identically.
-fn observe_default_from(loaded: Result<Option<ImmutableImageRef>>) -> DefaultObservation {
-    let path = default_selection::record_path();
+fn observe_default_from(
+    path: Result<std::path::PathBuf>,
+    loaded: Result<Option<ImmutableImageRef>>,
+) -> DefaultObservation {
     match (path, loaded) {
         (Ok(path), Ok(Some(retained))) => DefaultObservation::Retained {
             reference: retained,
@@ -150,10 +240,25 @@ pub(crate) fn observe_boot_image(
     tiers: ConfiguredTiers<'_>,
     project: Option<&ProjectDir>,
 ) -> BootImageObservation {
-    let observed = super::observe_defaults(project);
+    match ImageAuthority::host() {
+        Ok(authority) => authority.observe_boot_image(requested, tiers, project),
+        Err(error) => observe_boot_image_unavailable(requested, tiers, project, error),
+    }
+}
+
+fn observe_boot_image_in(
+    authority: &ImageAuthority,
+    requested: Option<ImageOverride>,
+    tiers: ConfiguredTiers<'_>,
+    project: Option<&ProjectDir>,
+) -> BootImageObservation {
+    let observed = authority.observe_defaults(project);
     let (default, project_default) = match observed {
         Ok(observed) => (
-            observe_default_from(observed.host),
+            observe_default_from(
+                Ok(default_selection::record_path_in(authority.home_dir())),
+                observed.host,
+            ),
             project.map_or(ProjectDefaultObservation::Unknown, |_| {
                 match &observed.project {
                     Ok(Some(reference)) => ProjectDefaultObservation::Established {
@@ -181,6 +286,31 @@ pub(crate) fn observe_boot_image(
             )
         }
     };
+    let selected = boot_image::select(requested, tiers, || {
+        default_slot_from_observations(&project_default, &default)
+    });
+    BootImageObservation {
+        default,
+        project_default,
+        selected,
+    }
+}
+
+fn observe_boot_image_unavailable(
+    requested: Option<ImageOverride>,
+    tiers: ConfiguredTiers<'_>,
+    project: Option<&ProjectDir>,
+    error: anyhow::Error,
+) -> BootImageObservation {
+    let message = format!("{error:#}");
+    let default = DefaultObservation::Unavailable {
+        message: message.clone(),
+    };
+    let project_default = project.map_or(ProjectDefaultObservation::Unknown, |_| {
+        ProjectDefaultObservation::Unavailable {
+            message: message.clone(),
+        }
+    });
     let selected = boot_image::select(requested, tiers, || {
         default_slot_from_observations(&project_default, &default)
     });
@@ -236,7 +366,17 @@ pub(crate) fn adoption_offer(selected: &BootImage) -> Result<Option<AdoptionOffe
     if !matches!(selected.source(), ImageSource::ProjectDefault(_)) {
         return Ok(None);
     }
-    match observe_default() {
+    ImageAuthority::host()?.adoption_offer(selected)
+}
+
+fn adoption_offer_in(
+    authority: &ImageAuthority,
+    selected: &BootImage,
+) -> Result<Option<AdoptionOffer>> {
+    if !matches!(selected.source(), ImageSource::ProjectDefault(_)) {
+        return Ok(None);
+    }
+    match authority.observe_default() {
         DefaultObservation::Retained { reference, path } => Ok(Some(
             AdoptionOffer::retained_default(reference, path, selected.configuration()),
         )),
