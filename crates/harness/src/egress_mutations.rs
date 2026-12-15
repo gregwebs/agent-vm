@@ -1884,10 +1884,10 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"authority-home-from-pi"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_mounts.rs"#,
             old: r#"    let authority_home = config::host_home_dir().context("locating the authority home")?;"#,
             new: r#"    let authority_home = host_home.clone();"#,
-            run: Run::AgentBin(r#"run::tests::raw_authority_home_selected"#),
+            run: Run::AgentBin(r#"launch_mounts::tests::raw_authority_home_selected"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
