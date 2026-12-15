@@ -1668,9 +1668,10 @@ publication from import/build takes the exclusive barrier and rolls back only th
 requested reference; the archive aliases it also publishes can never create or
 replace a HOME pin, and neither verb adopts or moves the fallback (the store's
 journal recovery of an interrupted run is the one write that may, and it adopts
-nothing). The one approval a publication does cause is separate from it: after
-the exclusive barrier is released, `image_pin::approve_published` reads the
-result reference back from the cache and commits exactly that record (#391).
+nothing). The one approval a publication does cause stays inside the
+publication workflow: after the exclusive barrier is released,
+`image_pin::ApprovedPublication::publish_and_approve` reads the result reference
+back from the cache and commits exactly that record (#391).
 Local rootfs/disk launches never enter this module. A **launch build**
 (`--dockerfile`, [ADR-0061](docs/adr/0061-explicit-launch-builds.md)) first runs
 the launch-build probe
@@ -1729,8 +1730,10 @@ scope that amends it, and
   snapshot through the loader or its rollback;
 - the publication's read-back is a **shared** holder taken after the exclusive
   guard is dropped — never an upgrade. A second descriptor in the same process
-  would wait forever behind its own exclusive lock, which is why approval of the
-  published result is a separate call the verb makes after `publish` returns.
+  would wait forever behind its own exclusive lock, so the
+  `publish_and_approve` / `publish_unpinned` workflow methods own the handoff
+  internally: `publish` releases the exclusive guard before it returns, and only
+  the workflow then takes the shared read-back barrier.
 
 Lock order is one hierarchy, never host→cache: publication barrier → reference
 guards sorted by native metadata-key bytes → native per-reference pull lock →
