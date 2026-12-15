@@ -300,6 +300,23 @@ pub const ANTIGRAVITY_SANDBOX_API_HOST: &str = "daily-cloudcode-pa.sandbox.googl
 /// `intercept_hook::oauth_refresh` answers it with placeholders after rotating
 /// the host credential.
 pub const ANTIGRAVITY_OAUTH_HOST: &str = "oauth2.googleapis.com";
+/// Google userinfo host. Not a static provider host: `credential_injection`
+/// appends it per launch only when that launch's declared tool requests include
+/// `www.googleapis.com:443`, because agy asks userinfo for the substituted
+/// bearer while Pi never does.
+pub const ANTIGRAVITY_WEB_HOST: &str = "www.googleapis.com";
+
+/// Guest-visible agy file-storage token, relative to the state root. The
+/// shipped template passes `--gemini_dir=/agent-vm-state/home/.gemini`, which
+/// maps agy's token directory back to this same host path in both modes.
+const AGY_GUEST_TOKEN_PATH: &str = "home/.gemini/antigravity-cli/antigravity-oauth-token";
+const AGY_AUTH_METHOD_PERSONAL: &str = "oauth-personal";
+const AGY_TOKEN_TYPE_BEARER: &str = "Bearer";
+
+/// Pi `auth.json` beneath the opened guest state root (`<state>/pi`).
+const PI_GUEST_AUTH_PATH: &str = "pi/agent/auth.json";
+/// Pi `auth.json` beneath an admitted fork/writable Pi-home root.
+const PI_HOST_AUTH_PATH: &str = "agent/auth.json";
 
 pub const GITHUB_API_HOST: &str = "api.github.com";
 pub const GITHUB_HOST: &str = "github.com";
@@ -374,10 +391,11 @@ pub struct CredsState {
     pub copilot_token_file: Option<PathBuf>,
     /// File holding the host's Antigravity (Google Cloud Code Assist) access
     /// token. The proxy substitutes [`ANTIGRAVITY_ACCESS_PLACEHOLDER`] for this
-    /// on outbound traffic to the cloudcode hosts. `Some` whenever this launch
-    /// captured it (provisioned, not replaced, and the host Pi is signed in to
-    /// Antigravity); absence is not an error — a user with no Google login
-    /// simply has no Antigravity models.
+    /// on the four static Antigravity hosts and, for a launch whose declared
+    /// requests include `www.googleapis.com:443`, also on that host. `Some`
+    /// whenever this launch captured it (provisioned, not replaced, and the
+    /// host Pi is signed in to Antigravity); absence is not an error — a user
+    /// with no Google login simply has no Antigravity models.
     pub antigravity_token_file: Option<PathBuf>,
     pub snapshot: Option<HostCredsSnapshot>,
 }
@@ -740,11 +758,13 @@ pub fn refresh(
 
     // The Pi home this launch's guest reads `auth.json` from: `<state>/pi` as a
     // rule, or the `:fork` data directory when the host's `~/.pi` is mounted.
-    let default_pi_home = state_dir.join("pi");
-    let pi_home = pi_home.unwrap_or(&default_pi_home);
+    let pi_home = match pi_home {
+        Some(path) => PiHome::Host(path.to_path_buf()),
+        None => PiHome::State,
+    };
     let antigravity_token_file = if provisioning.captures(CredentialProvider::Antigravity) {
         with_provider_lock(state_dir, REFRESH_LOCK_ANTIGRAVITY, || {
-            refresh_antigravity(state_dir, pi_home)
+            refresh_antigravity(state_dir, &guest, &pi_home)
         })
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "antigravity credential refresh failed; skipping");
@@ -812,7 +832,7 @@ pub fn refresh(
         antigravity_token_file,
         snapshot,
     };
-    clear_unwired_placeholders(&guest, creds.wired(), pi_home);
+    clear_unwired_placeholders(&guest, creds.wired(), &pi_home);
     Ok(creds)
 }
 
@@ -1395,18 +1415,21 @@ fn clear_stale_openai_placeholder(guest: &GuestStateDir) -> Result<()> {
 /// **Only our own placeholder is removed, never a guest-authored credential.**
 /// Every arm is content-scoped: the Anthropic and OpenAI arms check the value
 /// [`refresh_anthropic`]/[`refresh_openai`] wrote, the Copilot arm checks
-/// `github_token`, and OpenCode's `opencode/auth.json` is deliberately **not**
-/// handled here at all — it is a merged document holding user-authored
-/// provider entries, and [`refresh_opencode_with_paths`] already removes
-/// exactly our own synthetic `openai` row when OpenCode is not wired. (It also
-/// writes that file on every launch even when OpenCode is not provisioned — a
-/// pre-existing behaviour the invariant must know, or the “file absent”
-/// intuition misleads.)
+/// `github_token`, the Antigravity arm clears its Pi row and its agy token file
+/// through two independent content-scoped clearers, and OpenCode's
+/// `opencode/auth.json` is deliberately **not** handled here at all — it is a
+/// merged document holding user-authored provider entries, and
+/// [`refresh_opencode_with_paths`] already removes exactly our own synthetic
+/// `openai` row when OpenCode is not wired. (It also writes that file on every
+/// launch even when OpenCode is not provisioned — a pre-existing behaviour the
+/// invariant must know, or the “file absent” intuition misleads.)
 ///
 /// Best-effort: a removal failure is logged, not fatal — a launch that needs
 /// the provider is about to bail anyway, and a launch that does not must not
-/// be blocked by a stray file.
-fn clear_unwired_placeholders(guest: &GuestStateDir, wired: ProviderSet, pi_home: &Path) {
+/// be blocked by a stray file. Antigravity's two guest documents are cleared
+/// independently: either client's failure is logged with its owner and never
+/// stops the other clearer.
+fn clear_unwired_placeholders(guest: &GuestStateDir, wired: ProviderSet, pi_home: &PiHome) {
     for provider in CredentialProvider::ALL {
         if wired.contains(provider) {
             continue;
@@ -1417,7 +1440,17 @@ fn clear_unwired_placeholders(guest: &GuestStateDir, wired: ProviderSet, pi_home
             // OpenCode's merged `auth.json` is handled by its own capture path.
             CredentialProvider::OpencodeStatic => Ok(()),
             CredentialProvider::Copilot => clear_copilot_guest_token(guest),
-            CredentialProvider::Antigravity => clear_stale_antigravity_placeholder(pi_home),
+            CredentialProvider::Antigravity => {
+                for (owner, error) in clear_antigravity_placeholders(guest, pi_home) {
+                    tracing::warn!(
+                        provider = ?provider,
+                        owner,
+                        error = %error,
+                        "leaving stale guest placeholder"
+                    );
+                }
+                Ok(())
+            }
         };
         if let Err(error) = result {
             tracing::warn!(provider = ?provider, error = %error, "leaving stale guest placeholder");
@@ -1769,38 +1802,108 @@ fn refresh_openai(state_dir: &Path, guest: &GuestStateDir) -> Result<Option<Path
     Ok(Some(token_file))
 }
 
-/// Path of the guest-visible Pi credential document inside `pi_home`.
-fn antigravity_guest_auth_path(pi_home: &Path) -> PathBuf {
-    pi_home.join("agent/auth.json")
+/// The Pi home root a Pi placeholder operation is confined to. `State` uses
+/// the already-opened guest state root (`<state>/pi`); `Host` is an admitted
+/// fork/writable Pi-home root opened no-follow before relative operations.
+#[derive(Clone, Debug)]
+enum PiHome {
+    State,
+    Host(PathBuf),
 }
 
-/// Read a JSON object from `path`, treating absent/unreadable/non-object
-/// content as empty. Mirrors [`read_guest_json_object`] for the one target that
-/// is not necessarily under the state dir (a `:fork` of the host's `~/.pi`).
-fn read_json_object_at(path: &Path) -> serde_json::Map<String, Value> {
-    let Ok(raw) = std::fs::read(path) else {
-        return serde_json::Map::new();
+fn with_pi_home_root<T>(
+    guest: &GuestStateDir,
+    pi_home: &PiHome,
+    op: impl FnOnce(&GuestStateDir, &Path) -> Result<T>,
+) -> Result<T> {
+    match pi_home {
+        PiHome::State => op(guest, Path::new(PI_GUEST_AUTH_PATH)),
+        PiHome::Host(root) => {
+            let opened = GuestStateDir::open(root).with_context(|| {
+                format!("opening the Pi home root {}", crate::one_line::path(root))
+            })?;
+            op(&opened, Path::new(PI_HOST_AUTH_PATH))
+        }
+    }
+}
+
+/// Read Pi's merged auth document from the descriptor-relative root. A missing
+/// file yields an empty map; an unsafe or failed read is an error (never
+/// mistaken for absence), and malformed/non-object content is replaced like
+/// [`read_guest_json_object`].
+fn read_pi_auth_object(
+    root: &GuestStateDir,
+    relative: &Path,
+) -> Result<serde_json::Map<String, Value>> {
+    let Some(raw) = root.read(relative)? else {
+        return Ok(serde_json::Map::new());
     };
     match serde_json::from_slice::<Value>(&raw) {
-        Ok(Value::Object(object)) => object,
-        _ => serde_json::Map::new(),
+        Ok(Value::Object(object)) => Ok(object),
+        _ => {
+            tracing::warn!(
+                path = %relative.display(),
+                "guest Pi auth document is not an object; replacing managed entries"
+            );
+            Ok(serde_json::Map::new())
+        }
     }
 }
 
-fn write_json_object_at(path: &Path, object: &serde_json::Map<String, Value>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", crate::one_line::path(parent)))?;
+/// agy's file-storage token document. The `expiry` field is a Go `time.Time`
+/// RFC3339 string; absent, non-integer, or out-of-range host expiry omits it,
+/// while an in-range past instant is emitted so agy refreshes through the hook.
+fn agy_placeholder_token(expiry_ms: Option<i64>) -> Value {
+    let mut token = serde_json::Map::new();
+    token.insert(
+        "access_token".into(),
+        Value::String(ANTIGRAVITY_ACCESS_PLACEHOLDER.into()),
+    );
+    token.insert(
+        "refresh_token".into(),
+        Value::String(ANTIGRAVITY_REFRESH_PLACEHOLDER.into()),
+    );
+    token.insert(
+        "token_type".into(),
+        Value::String(AGY_TOKEN_TYPE_BEARER.into()),
+    );
+    token.insert(
+        "auth_method".into(),
+        Value::String(AGY_AUTH_METHOD_PERSONAL.into()),
+    );
+    if let Some(expiry) = expiry_ms.and_then(crate::utc::rfc3339_utc_ms) {
+        token.insert("expiry".into(), Value::String(expiry));
     }
-    atomic_write(
-        path,
-        &serde_json::to_vec(&Value::Object(object.clone()))?,
-        0o600,
-    )
+    Value::Object(token)
 }
 
-/// Capture the host's Antigravity (Google Cloud Code Assist) login and give the
-/// guest a placeholder entry in Pi's `auth.json`.
+fn place_pi_antigravity_placeholder(
+    guest: &GuestStateDir,
+    pi_home: &PiHome,
+    placeholder: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    with_pi_home_root(guest, pi_home, |root, relative| {
+        let mut document = read_pi_auth_object(root, relative)?;
+        document.insert("antigravity".into(), Value::Object(placeholder.clone()));
+        let bytes = serde_json::to_vec(&Value::Object(document))?;
+        root.atomic_write(relative, &bytes, 0o600)
+            .context("writing the Antigravity Pi placeholder")
+    })
+}
+
+fn place_agy_antigravity_placeholder(guest: &GuestStateDir, token: &Value) -> Result<()> {
+    guest
+        .atomic_write(
+            Path::new(AGY_GUEST_TOKEN_PATH),
+            &serde_json::to_vec(token)?,
+            0o600,
+        )
+        .context("writing the Antigravity agy placeholder")
+}
+
+/// Capture the host's Antigravity (Google Cloud Code Assist) login and write
+/// independent guest placeholders for Pi (`<pi_home>/agent/auth.json`) and agy
+/// (`<state>/home/.gemini/antigravity-cli/antigravity-oauth-token`).
 ///
 /// The image-owned `pi-antigravity` provider reads
 /// `{type, email, access, refresh, expires, projectId}` from
@@ -1810,12 +1913,39 @@ fn write_json_object_at(path: &Path, object: &serde_json::Map<String, Value>) ->
 /// and `expires` is the host's own expiry so the provider's refresh becomes the
 /// rotation signal (see `intercept_hook::oauth_refresh`).
 ///
-/// `pi_home` is the host directory the guest sees as its Pi home. Merge-on-
-/// existing so a user's other provider entries survive.
+/// The two guest documents have independent placement outcomes: a failed write
+/// for one client never deletes the other's placement or the host token file.
+/// The new host token is staged beside the published path and renamed over it
+/// only when at least one placement succeeds; when both fail, only the staged
+/// copy is discarded, preserving any prior session's published token.
 ///
 /// Absence of a host login is **not** an error: many users have no Google
 /// account configured, and Antigravity carries no `missing_credential_error`.
-fn refresh_antigravity(state_dir: &Path, pi_home: &Path) -> Result<Option<PathBuf>> {
+fn refresh_antigravity(
+    state_dir: &Path,
+    guest: &GuestStateDir,
+    pi_home: &PiHome,
+) -> Result<Option<PathBuf>> {
+    refresh_antigravity_with(
+        state_dir,
+        guest,
+        pi_home,
+        place_pi_antigravity_placeholder,
+        place_agy_antigravity_placeholder,
+    )
+}
+
+fn refresh_antigravity_with<P, A>(
+    state_dir: &Path,
+    guest: &GuestStateDir,
+    pi_home: &PiHome,
+    place_pi: P,
+    place_agy: A,
+) -> Result<Option<PathBuf>>
+where
+    P: FnOnce(&GuestStateDir, &PiHome, &serde_json::Map<String, Value>) -> Result<()>,
+    A: FnOnce(&GuestStateDir, &Value) -> Result<()>,
+{
     let Some(host_path) = CredentialProvider::Antigravity.host_credential_path() else {
         return Ok(None);
     };
@@ -1828,6 +1958,7 @@ fn refresh_antigravity(state_dir: &Path, pi_home: &Path) -> Result<Option<PathBu
     };
     let json: Value = serde_json::from_slice(&raw)
         .with_context(|| format!("parsing {}", crate::one_line::path(&host_path)))?;
+    let expiry_ms = host_credential::antigravity_expiry(&json);
     let Some(entry) = json.get("antigravity").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -1841,7 +1972,7 @@ fn refresh_antigravity(state_dir: &Path, pi_home: &Path) -> Result<Option<PathBu
     };
 
     let token_file = antigravity_token_path(state_dir);
-    atomic_write(&token_file, access.as_bytes(), 0o600)?;
+    let staged_token = stage_antigravity_token(state_dir, access)?;
 
     let mut placeholder = serde_json::Map::new();
     placeholder.insert("type".into(), Value::String("oauth".into()));
@@ -1862,15 +1993,83 @@ fn refresh_antigravity(state_dir: &Path, pi_home: &Path) -> Result<Option<PathBu
         }
     }
 
-    let path = antigravity_guest_auth_path(pi_home);
-    let mut document = read_json_object_at(&path);
-    document.insert("antigravity".into(), Value::Object(placeholder));
-    if let Err(error) = write_json_object_at(&path, &document) {
-        let _ = std::fs::remove_file(&token_file);
-        return Err(error).context("writing the Antigravity guest placeholder");
+    let pi_outcome = place_pi(guest, pi_home, &placeholder);
+    let agy_outcome = place_agy(guest, &agy_placeholder_token(expiry_ms));
+    let placements = match (pi_outcome, agy_outcome) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => {
+            tracing::warn!(
+                owner = "pi",
+                error = %error,
+                "antigravity guest placement failed; the other client remains wired"
+            );
+            Ok(())
+        }
+        (Ok(()), Err(error)) => {
+            tracing::warn!(
+                owner = "agy",
+                error = %error,
+                "antigravity guest placement failed; the other client remains wired"
+            );
+            Ok(())
+        }
+        (Err(pi_error), Err(agy_error)) => Err(anyhow::anyhow!(
+            "pi placement: {pi_error:#}; agy placement: {agy_error:#}"
+        )),
+    };
+    match placements {
+        Ok(()) => match publish_staged_antigravity_token(&staged_token, &token_file) {
+            Ok(()) => Ok(Some(token_file)),
+            Err(error) => {
+                discard_staged_antigravity_token(&staged_token);
+                Err(error)
+            }
+        },
+        Err(error) => {
+            discard_staged_antigravity_token(&staged_token);
+            Err(error).context("both Antigravity guest placements failed")
+        }
     }
+}
 
-    Ok(Some(token_file))
+static ANTIGRAVITY_STAGE_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn stage_antigravity_token(state_dir: &Path, access: &str) -> Result<PathBuf> {
+    let sequence = ANTIGRAVITY_STAGE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let staged = host_secret_dir_path(state_dir).join(format!(
+        ".antigravity.stage.{}.{}.{}",
+        std::process::id(),
+        nanos,
+        sequence
+    ));
+    atomic_write(&staged, access.as_bytes(), 0o600)
+        .context("staging the Antigravity host token")?;
+    Ok(staged)
+}
+
+fn publish_staged_antigravity_token(staged: &Path, token_file: &Path) -> Result<()> {
+    std::fs::rename(staged, token_file).with_context(|| {
+        format!(
+            "publishing the Antigravity host token {}",
+            crate::one_line::path(token_file)
+        )
+    })
+}
+
+fn discard_staged_antigravity_token(staged: &Path) {
+    if let Err(error) = std::fs::remove_file(staged)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            error = %error,
+            "could not discard the staged Antigravity host token"
+        );
+    }
 }
 
 /// Remove the `antigravity` entry from the guest's Pi `auth.json` when (and
@@ -1881,28 +2080,83 @@ fn refresh_antigravity(state_dir: &Path, pi_home: &Path) -> Result<Option<PathBu
 /// guest-authored document) must survive a launch that wires no Antigravity.
 /// The entry is removed rather than the file, because the file is a merged
 /// document owned by Pi.
-fn clear_stale_antigravity_placeholder(pi_home: &Path) -> Result<()> {
-    let path = antigravity_guest_auth_path(pi_home);
-    let mut document = read_json_object_at(&path);
-    let ours = document
-        .get("antigravity")
-        .and_then(|entry| entry.get("access"))
-        .and_then(Value::as_str)
-        == Some(ANTIGRAVITY_ACCESS_PLACEHOLDER);
-    if !ours {
-        return Ok(());
+fn clear_antigravity_placeholders(
+    guest: &GuestStateDir,
+    pi_home: &PiHome,
+) -> Vec<(&'static str, anyhow::Error)> {
+    collect_antigravity_clear_failures(
+        || clear_stale_antigravity_placeholder(guest, pi_home),
+        || clear_stale_agy_placeholder(guest),
+    )
+}
+
+/// Run both content-scoped Antigravity clearers unconditionally so one client's
+/// cleanup failure never leaves the other client's stale placeholder in place.
+fn collect_antigravity_clear_failures(
+    clear_pi: impl FnOnce() -> Result<()>,
+    clear_agy: impl FnOnce() -> Result<()>,
+) -> Vec<(&'static str, anyhow::Error)> {
+    let mut failures = Vec::new();
+    if let Err(error) = clear_pi() {
+        failures.push(("pi", error));
     }
-    document.remove("antigravity");
-    if document.is_empty() {
-        std::fs::remove_file(&path)
-            .or_else(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => Ok(()),
-                _ => Err(error),
-            })
-            .with_context(|| format!("removing {}", crate::one_line::path(&path)))?;
-        return Ok(());
+    if let Err(error) = clear_agy() {
+        failures.push(("agy", error));
     }
-    write_json_object_at(&path, &document)
+    failures
+}
+
+/// Remove the agy token file only when it still holds *our* classified
+/// placeholder bytes and the entry still has the identity that was classified.
+/// A guest-authored real token, malformed document, a file replaced with a
+/// different inode, or a same-inode rewrite with different content survives.
+/// A same-content rewrite and a writer racing after the check are not
+/// detected: cleanup is best-effort against concurrent guest writers.
+fn clear_stale_agy_placeholder(guest: &GuestStateDir) -> Result<()> {
+    clear_stale_agy_placeholder_with(guest, || {})
+}
+
+fn clear_stale_agy_placeholder_with(
+    guest: &GuestStateDir,
+    before_identity_check: impl FnOnce(),
+) -> Result<()> {
+    let relative = Path::new(AGY_GUEST_TOKEN_PATH);
+    let Some((raw, identity)) = guest.read_with_identity(relative)? else {
+        return Ok(());
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
+        return Ok(());
+    };
+    if value.get("access_token").and_then(Value::as_str) == Some(ANTIGRAVITY_ACCESS_PLACEHOLDER) {
+        guest.remove_file_matching_identity_with_checkpoint(
+            relative,
+            identity,
+            &raw,
+            before_identity_check,
+        )?;
+    }
+    Ok(())
+}
+
+fn clear_stale_antigravity_placeholder(guest: &GuestStateDir, pi_home: &PiHome) -> Result<()> {
+    with_pi_home_root(guest, pi_home, |root, relative| {
+        let mut document = read_pi_auth_object(root, relative)?;
+        let ours = document
+            .get("antigravity")
+            .and_then(|entry| entry.get("access"))
+            .and_then(Value::as_str)
+            == Some(ANTIGRAVITY_ACCESS_PLACEHOLDER);
+        if !ours {
+            return Ok(());
+        }
+        document.remove("antigravity");
+        if document.is_empty() {
+            root.remove_file(relative)?;
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&Value::Object(document))?;
+        root.atomic_write(relative, &bytes, 0o600)
+    })
 }
 
 /// Synchronize the launcher-owned Chrome MCP entry without changing user MCPs.
@@ -2730,6 +2984,16 @@ mod tests {
             creds.opencode_openai_access_token_file.is_some(),
             "opencode placeholder vs wired"
         );
+        assert_eq!(
+            guest_json_holds(
+                &guest,
+                Path::new(AGY_GUEST_TOKEN_PATH),
+                "/access_token",
+                ANTIGRAVITY_ACCESS_PLACEHOLDER,
+            ),
+            creds.antigravity_token_file.is_some(),
+            "agy placeholder vs wired"
+        );
     }
 
     /// **S2.** A launch that wires nothing removes every stale guest
@@ -2793,6 +3057,13 @@ mod tests {
                 0o600,
             )
             .unwrap();
+        guest
+            .atomic_write(
+                Path::new(AGY_GUEST_TOKEN_PATH),
+                br#"{"access_token":"msb-antigravity-placeholder-a-v1","refresh_token":"msb-antigravity-placeholder-r-v1","token_type":"Bearer","auth_method":"oauth-personal"}"#,
+                0o600,
+            )
+            .unwrap();
 
         let creds = super::refresh_default_home(
             state.path(),
@@ -2850,6 +3121,10 @@ mod tests {
             serde_json::json!({"type": "api", "key": "user"}),
             "a user-authored Pi provider row must be preserved"
         );
+        assert!(
+            !state.path().join(AGY_GUEST_TOKEN_PATH).exists(),
+            "stale agy placeholder survived"
+        );
         assert_placeholder_invariant(state.path(), &creds);
     }
 
@@ -2876,6 +3151,13 @@ mod tests {
             .atomic_write(
                 Path::new("codex/auth.json"),
                 br#"{"tokens":{"access_token":"real-canary-token"}}"#,
+                0o600,
+            )
+            .unwrap();
+        guest
+            .atomic_write(
+                Path::new(AGY_GUEST_TOKEN_PATH),
+                br#"{"access_token":"real-guest-agy-token","refresh_token":"real-guest-refresh","token_type":"Bearer","auth_method":"oauth-personal"}"#,
                 0o600,
             )
             .unwrap();
@@ -2907,6 +3189,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(openai["tokens"]["access_token"], "real-canary-token");
+        let agy: Value = serde_json::from_slice(
+            &guest
+                .read(Path::new(AGY_GUEST_TOKEN_PATH))
+                .unwrap()
+                .expect("a guest-authored agy token must survive"),
+        )
+        .unwrap();
+        assert_eq!(agy["access_token"], "real-guest-agy-token");
         // The real credential is present (above) *and* no placeholder is: the
         // content-scoped helper now admits this scenario, where it previously
         // had to be skipped because file-presence read as "placeholder".
@@ -3991,5 +4281,464 @@ mod tests {
         // written there.
         assert!(!state.path().join("pi/agent/auth.json").exists());
         assert_placeholder_invariant(state.path(), &creds);
+
+        let agy_path = state.path().join(AGY_GUEST_TOKEN_PATH);
+        let agy_meta = std::fs::metadata(&agy_path).expect("agy placeholder exists");
+        assert_eq!(agy_meta.permissions().mode() & 0o777, 0o600);
+        let agy: Value = serde_json::from_slice(&std::fs::read(&agy_path).unwrap()).unwrap();
+        assert_eq!(agy["access_token"], ANTIGRAVITY_ACCESS_PLACEHOLDER);
+        assert_eq!(agy["refresh_token"], ANTIGRAVITY_REFRESH_PLACEHOLDER);
+        assert_eq!(agy["token_type"], "Bearer");
+        assert_eq!(agy["auth_method"], "oauth-personal");
+        assert_eq!(agy["expiry"], "2100-01-01T00:00:00Z");
+        assert!(agy.get("projectId").is_none(), "{agy}");
+        assert!(agy.get("email").is_none(), "{agy}");
+        assert_eq!(agy.as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn agy_placeholder_token_uses_checked_expiry_rules() {
+        let value = agy_placeholder_token(Some(4_102_444_800_000));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "access_token": ANTIGRAVITY_ACCESS_PLACEHOLDER,
+                "refresh_token": ANTIGRAVITY_REFRESH_PLACEHOLDER,
+                "token_type": "Bearer",
+                "auth_method": "oauth-personal",
+                "expiry": "2100-01-01T00:00:00Z",
+            })
+        );
+        // Past but representable stays emitted so agy refreshes through the hook.
+        assert_eq!(
+            agy_placeholder_token(Some(0))["expiry"],
+            "1970-01-01T00:00:00Z"
+        );
+        // Absent and out-of-range values omit `expiry` instead of failing.
+        for expiry in [None, Some(253_402_300_800_000), Some(i64::MAX)] {
+            let value = agy_placeholder_token(expiry);
+            assert!(value.get("expiry").is_none(), "{value}");
+            assert_eq!(value.as_object().unwrap().len(), 4);
+        }
+    }
+
+    #[test]
+    fn antigravity_capture_omits_non_integer_host_expiry_and_metadata() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.path().join(".pi/agent/auth.json"),
+            br#"{"antigravity":{"type":"oauth","access":"fake","refresh":"fake-refresh","expires":"4102444800000","projectId":"fake-project","email":"user@example.com"}}"#,
+        )
+        .unwrap();
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        let creds = super::refresh_default_home(
+            state.path(),
+            "/workspace/p",
+            &provisioning(ProviderSet::new([CredentialProvider::Antigravity]), false),
+        )
+        .unwrap();
+        assert!(creds.antigravity_token_file.is_some());
+        let agy: Value = serde_json::from_slice(
+            &std::fs::read(state.path().join(AGY_GUEST_TOKEN_PATH)).unwrap(),
+        )
+        .unwrap();
+        assert!(agy.get("expiry").is_none(), "non-integer expiry: {agy}");
+        assert!(agy.get("projectId").is_none(), "{agy}");
+        assert!(agy.get("email").is_none(), "{agy}");
+    }
+
+    #[test]
+    fn agy_placement_failure_leaves_pi_placement_and_token_file() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_dir_path(state.path())).unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let fork = tempfile::tempdir().unwrap();
+
+        let fork_home = PiHome::Host(fork.path().to_path_buf());
+        let result = refresh_antigravity_with(
+            state.path(),
+            &guest,
+            &fork_home,
+            place_pi_antigravity_placeholder,
+            |_, _| Err(anyhow::anyhow!("injected agy placement failure")),
+        );
+        let token_file = result
+            .expect("a single placement failure keeps the provider wired")
+            .expect("token file returned");
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), "fake");
+        let pi: Value =
+            serde_json::from_slice(&std::fs::read(fork.path().join("agent/auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(pi["antigravity"]["access"], ANTIGRAVITY_ACCESS_PLACEHOLDER);
+        assert!(!state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+    }
+
+    #[test]
+    fn pi_placement_failure_preserves_guest_auth_and_writes_agy() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_dir_path(state.path())).unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let fork = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(fork.path().join("agent")).unwrap();
+        let original = br#"{"antigravity":{"type":"oauth","access":"guest-authored-real"}}"#;
+        std::fs::write(fork.path().join("agent/auth.json"), original).unwrap();
+
+        let fork_home = PiHome::Host(fork.path().to_path_buf());
+        let result = refresh_antigravity_with(
+            state.path(),
+            &guest,
+            &fork_home,
+            |_, _, _| Err(anyhow::anyhow!("injected pi placement failure")),
+            place_agy_antigravity_placeholder,
+        );
+        let token_file = result
+            .expect("a single placement failure keeps the provider wired")
+            .expect("token file returned");
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), "fake");
+        assert_eq!(
+            std::fs::read(fork.path().join("agent/auth.json")).unwrap(),
+            original,
+            "a failed Pi placement must leave the guest-authored document intact"
+        );
+        let agy: Value = serde_json::from_slice(
+            &std::fs::read(state.path().join(AGY_GUEST_TOKEN_PATH)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy["access_token"], ANTIGRAVITY_ACCESS_PLACEHOLDER);
+    }
+
+    fn no_staged_antigravity_token_left(state: &Path) {
+        let staged: Vec<String> = std::fs::read_dir(host_secret_dir_path(state))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".antigravity.stage."))
+            .collect();
+        assert!(staged.is_empty(), "staged token files left: {staged:?}");
+    }
+
+    #[test]
+    fn both_antigravity_placements_failing_keeps_a_previous_token_and_discards_staged() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_dir_path(state.path())).unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let fork = tempfile::tempdir().unwrap();
+        let fork_home = PiHome::Host(fork.path().to_path_buf());
+
+        // Fresh state: both fail -> no published token file and no staged leftover.
+        let result = refresh_antigravity_with(
+            state.path(),
+            &guest,
+            &fork_home,
+            |_, _, _| Err(anyhow::anyhow!("injected pi placement failure")),
+            |_, _| Err(anyhow::anyhow!("injected agy placement failure")),
+        );
+        assert!(
+            result.is_err(),
+            "both failed placements must unwire capture"
+        );
+        assert!(!antigravity_token_path(state.path()).exists());
+        assert!(!state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+        assert!(!fork.path().join("agent/auth.json").exists());
+        no_staged_antigravity_token_left(state.path());
+
+        // Seeded previous session token: both fail -> exact prior bytes survive.
+        let token_file = antigravity_token_path(state.path());
+        std::fs::write(&token_file, "previous-session-token").unwrap();
+        let result = refresh_antigravity_with(
+            state.path(),
+            &guest,
+            &fork_home,
+            |_, _, _| Err(anyhow::anyhow!("injected pi placement failure")),
+            |_, _| Err(anyhow::anyhow!("injected agy placement failure")),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&token_file).unwrap(),
+            "previous-session-token",
+            "a failed launch must not delete the published host token"
+        );
+        no_staged_antigravity_token_left(state.path());
+    }
+
+    #[test]
+    fn antigravity_clears_continue_independently_and_report_each_owner() {
+        let state = tempfile::tempdir().unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let pi_home = PiHome::State;
+        guest
+            .atomic_write(
+                Path::new(AGY_GUEST_TOKEN_PATH),
+                agy_placeholder_token(Some(4_102_444_800_000))
+                    .to_string()
+                    .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        guest
+            .atomic_write(
+                Path::new(PI_GUEST_AUTH_PATH),
+                format!(
+                    r#"{{"antigravity":{{"type":"oauth","access":"{ANTIGRAVITY_ACCESS_PLACEHOLDER}"}}}}"#
+                )
+                .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+
+        // Pi cleanup fails: the real agy clearer still removes our file.
+        let failures = collect_antigravity_clear_failures(
+            || Err(anyhow::anyhow!("injected pi clear failure")),
+            || clear_stale_agy_placeholder(&guest),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "pi");
+        assert!(!state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+
+        // Symmetric: agy cleanup fails, the real Pi clearer still removes ours.
+        guest
+            .atomic_write(
+                Path::new(AGY_GUEST_TOKEN_PATH),
+                agy_placeholder_token(None).to_string().as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        let failures = collect_antigravity_clear_failures(
+            || clear_stale_antigravity_placeholder(&guest, &pi_home),
+            || Err(anyhow::anyhow!("injected agy clear failure")),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "agy");
+        let pi = guest.read(Path::new(PI_GUEST_AUTH_PATH)).unwrap();
+        assert!(pi.is_none(), "the Pi placeholder file should be removed");
+
+        // Both clearers failing reports both owner labels independently.
+        let failures = collect_antigravity_clear_failures(
+            || Err(anyhow::anyhow!("pi failure")),
+            || Err(anyhow::anyhow!("agy failure")),
+        );
+        let owners: Vec<&str> = failures.iter().map(|(owner, _)| *owner).collect();
+        assert_eq!(owners, ["pi", "agy"]);
+    }
+
+    #[test]
+    fn agy_clear_preserves_a_login_replaced_between_read_and_clear() {
+        let state = tempfile::tempdir().unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let relative = Path::new(AGY_GUEST_TOKEN_PATH);
+        guest
+            .atomic_write(
+                relative,
+                agy_placeholder_token(Some(4_102_444_800_000))
+                    .to_string()
+                    .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        let replacement = br#"{"access_token":"guest-fresh-login","refresh_token":"fresh-refresh","token_type":"Bearer","auth_method":"oauth-personal"}"#;
+        clear_stale_agy_placeholder_with(&guest, || {
+            guest.remove_file(relative).unwrap();
+            guest.atomic_write(relative, replacement, 0o600).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            guest.read(relative).unwrap().unwrap(),
+            replacement,
+            "a login replaced after classification must survive cleanup"
+        );
+    }
+
+    #[test]
+    fn agy_clear_preserves_an_in_place_rewrite_between_read_and_clear() {
+        let state = tempfile::tempdir().unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let relative = Path::new(AGY_GUEST_TOKEN_PATH);
+        guest
+            .atomic_write(
+                relative,
+                agy_placeholder_token(Some(4_102_444_800_000))
+                    .to_string()
+                    .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        let replacement = br#"{"access_token":"guest-fresh-login","refresh_token":"fresh-refresh","token_type":"Bearer","auth_method":"oauth-personal"}"#;
+        clear_stale_agy_placeholder_with(&guest, || {
+            std::fs::write(state.path().join(AGY_GUEST_TOKEN_PATH), replacement).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            guest.read(relative).unwrap().unwrap(),
+            replacement,
+            "a same-inode login rewrite after classification must survive cleanup"
+        );
+    }
+
+    #[test]
+    fn pi_placeholder_io_refuses_symlinked_and_oversized_auth_and_agy_still_places() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_dir_path(state.path())).unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        let pi_home = PiHome::State;
+
+        // A guest-planted symlink in the state Pi home must fail the Pi read
+        // and write without touching the target; agy still places.
+        let outside = tempfile::tempdir().unwrap();
+        let original = br#"{"deepseek":{"type":"api","key":"keep-me"}}"#;
+        std::fs::write(outside.path().join("auth.json"), original).unwrap();
+        std::fs::create_dir_all(state.path().join("pi")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), state.path().join("pi/agent")).unwrap();
+        let token_file = refresh_antigravity(state.path(), &guest, &pi_home)
+            .expect("agy placement keeps the provider wired")
+            .expect("token file returned");
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), "fake");
+        assert_eq!(
+            std::fs::read(outside.path().join("auth.json")).unwrap(),
+            original,
+            "the Pi placement must not read or rewrite through a symlinked root"
+        );
+        let agy: Value = serde_json::from_slice(
+            &std::fs::read(state.path().join(AGY_GUEST_TOKEN_PATH)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy["access_token"], ANTIGRAVITY_ACCESS_PLACEHOLDER);
+
+        // An oversized Pi auth document is refused by the bounded read; the
+        // existing bytes stay and agy still places.
+        std::fs::remove_file(state.path().join("pi/agent")).unwrap();
+        let oversized = vec![b'x'; 8 * 1024 * 1024 + 1];
+        guest.remove_file(Path::new(AGY_GUEST_TOKEN_PATH)).unwrap();
+        std::fs::create_dir_all(state.path().join("pi/agent")).unwrap();
+        std::fs::write(state.path().join("pi/agent/auth.json"), &oversized).unwrap();
+        let token_file = refresh_antigravity(state.path(), &guest, &pi_home)
+            .expect("agy placement keeps the provider wired")
+            .expect("token file returned");
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), "fake");
+        assert_eq!(
+            std::fs::read(state.path().join("pi/agent/auth.json")).unwrap(),
+            oversized
+        );
+        assert!(state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+    }
+
+    #[test]
+    fn fork_pi_placeholder_io_refuses_symlinked_agent_and_agy_still_places() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_dir_path(state.path())).unwrap();
+        let fork = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let original = br#"{"deepseek":{"type":"api","key":"fork-keep-me"}}"#;
+        std::fs::write(outside.path().join("auth.json"), original).unwrap();
+        std::os::unix::fs::symlink(outside.path(), fork.path().join("agent")).unwrap();
+        let creds = super::refresh(
+            state.path(),
+            "/workspace/p",
+            &provisioning(ProviderSet::new([CredentialProvider::Antigravity]), false),
+            Some(fork.path()),
+        )
+        .unwrap();
+        assert!(creds.antigravity_token_file.is_some());
+        assert_eq!(
+            std::fs::read(outside.path().join("auth.json")).unwrap(),
+            original
+        );
+        assert_eq!(
+            std::fs::read_to_string(antigravity_token_path(state.path())).unwrap(),
+            "fake"
+        );
+        assert_eq!(
+            std::fs::read(state.path().join(AGY_GUEST_TOKEN_PATH))
+                .ok()
+                .map(
+                    |bytes| serde_json::from_slice::<Value>(&bytes).unwrap()["access_token"]
+                        .clone()
+                ),
+            Some(Value::String(ANTIGRAVITY_ACCESS_PLACEHOLDER.into()))
+        );
+    }
+
+    #[test]
+    fn replacing_antigravity_clears_preseeded_pi_and_agy_placeholders() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        seed_host_credentials(home.path());
+        env.set_var("HOME", home.path());
+        let state = tempfile::tempdir().unwrap();
+        let antigravity = ProviderSet::new([CredentialProvider::Antigravity]);
+        let first = super::refresh_default_home(
+            state.path(),
+            "/workspace/p",
+            &provisioning_with_replaced(antigravity, ProviderSet::default(), false),
+        )
+        .unwrap();
+        assert!(first.antigravity_token_file.is_some());
+        assert!(state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+        assert!(state.path().join("pi/agent/auth.json").exists());
+
+        let replaced = super::refresh_default_home(
+            state.path(),
+            "/workspace/p",
+            &provisioning_with_replaced(antigravity, antigravity, false),
+        )
+        .unwrap();
+        assert!(replaced.antigravity_token_file.is_none());
+        assert!(
+            !state.path().join(AGY_GUEST_TOKEN_PATH).exists(),
+            "preseeded agy placeholder must be cleared"
+        );
+        assert!(
+            !state.path().join("pi/agent/auth.json").exists(),
+            "preseeded Pi placeholder must be cleared"
+        );
+    }
+
+    #[test]
+    fn agy_clear_spares_real_and_malformed_tokens_and_creates_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let guest = GuestStateDir::open(state.path()).unwrap();
+        // Missing path: ok and no directory created.
+        clear_stale_agy_placeholder(&guest).unwrap();
+        assert!(!state.path().join(AGY_GUEST_TOKEN_PATH).exists());
+
+        for body in [
+            &br#"{"access_token":"real-guest-token","refresh_token":"r"}"#[..],
+            &br#"not json"#[..],
+            &br#"{"access_token":"msb-antigravity-placeholder-a-v1-extra"}"#[..],
+        ] {
+            guest
+                .atomic_write(Path::new(AGY_GUEST_TOKEN_PATH), body, 0o600)
+                .unwrap();
+            clear_stale_agy_placeholder(&guest).unwrap();
+            assert_eq!(
+                guest
+                    .read(Path::new(AGY_GUEST_TOKEN_PATH))
+                    .unwrap()
+                    .unwrap(),
+                body,
+                "a non-placeholder agy token must survive"
+            );
+        }
     }
 }

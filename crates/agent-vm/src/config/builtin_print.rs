@@ -650,12 +650,27 @@ mod tests {
 
         let agy = pasted[0];
         assert_eq!(agy.herdr_agent().map(PaneAgentHint::as_str), Some("agy"));
-        assert!(agy.credentials().is_empty());
-        assert!(agy.credential_names().is_empty());
+        assert_eq!(
+            agy.credentials(),
+            [crate::credential_provider::CredentialProvider::Antigravity]
+        );
+        assert_eq!(agy.credential_names().len(), 1);
         assert!(agy.declared_tools().is_empty());
         assert!(agy.persist().is_empty());
-        assert!(agy.guest_env().is_empty());
-        assert_eq!(agy.argv(), ["--dangerously-skip-permissions"]);
+        assert_eq!(
+            agy.guest_env()
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")]
+        );
+        assert_eq!(
+            agy.argv(),
+            [
+                "--dangerously-skip-permissions",
+                "--gemini_dir=/agent-vm-state/home/.gemini"
+            ]
+        );
         assert_eq!(
             agy.network_requests()
                 .iter()

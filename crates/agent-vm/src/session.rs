@@ -554,7 +554,7 @@ mod tests {
             .ensure_dirs(&guest_home::links(&[]))
             .expect("ensure_dirs");
         assert!(session.state_dir.is_dir(), "state root must be created");
-        for sub in ["claude", "codex", "opencode", "pi"] {
+        for sub in ["claude", "codex", "opencode", "pi", "home"] {
             assert!(
                 session.state_dir.join(sub).is_dir(),
                 "ensure_dirs must create state_dir/{sub}"
@@ -575,7 +575,7 @@ mod tests {
             crate::config::PersistPath::for_test(".cache/aider"),
         ]);
         session.ensure_dirs(&links).expect("ensure_dirs");
-        for sub in ["claude", "codex", "opencode", "pi"] {
+        for sub in ["claude", "codex", "opencode", "pi", "home"] {
             assert!(session.state_dir.join(sub).is_dir());
         }
         assert!(session.state_dir.join("persist").is_dir());

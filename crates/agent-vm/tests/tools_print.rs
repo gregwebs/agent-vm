@@ -524,15 +524,15 @@ fn the_named_only_template_appends_to_the_starter_and_launches() {
         .lines()
         .filter(|line| {
             line.contains(
-                "agy -> \"agy\"; args=1; credentials=none; provisions=none; persist=0; \
-                 source=",
+                "agy -> \"agy\"; args=2; credentials=antigravity; \
+                 provisions=antigravity; persist=0; source=",
             )
         })
         .collect();
     assert_eq!(rows.len(), 1, "one agy row:\n{stdout}");
     assert!(
         rows[0].ends_with(
-            "; herdr_agent=agy; network_requests=cloudcode-pa.googleapis.com,\
+            "; env=1; herdr_agent=agy; network_requests=cloudcode-pa.googleapis.com,\
              daily-cloudcode-pa.googleapis.com,oauth2.googleapis.com,\
              www.googleapis.com"
         ),

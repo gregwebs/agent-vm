@@ -67,6 +67,9 @@ fn response(reply: PublicReply) -> Result<http::Response> {
             "OK",
             &serde_json::json!({
                 "access_token": secrets::ANTIGRAVITY_ACCESS_PLACEHOLDER,
+                // agy replaces its stored token from this reply, so omitting
+                // the refresh placeholder would drop agy's next refresh grant.
+                "refresh_token": secrets::ANTIGRAVITY_REFRESH_PLACEHOLDER,
                 "expires_in": expires_in.0,
                 "scope": "https://www.googleapis.com/auth/cloud-platform",
                 "token_type": "Bearer",
@@ -1255,6 +1258,40 @@ mod tests {
         assert!(
             text.contains(secrets::ANTIGRAVITY_ACCESS_PLACEHOLDER),
             "{text}"
+        );
+        assert!(
+            text.contains(secrets::ANTIGRAVITY_REFRESH_PLACEHOLDER),
+            "agy must keep its refresh placeholder after a refresh: {text}"
+        );
+
+        // agy sends a JSON refresh grant; the same reply must carry both
+        // placeholders.
+        let json_body = serde_json::json!(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": secrets::ANTIGRAVITY_REFRESH_PLACEHOLDER,
+            }
+        )
+        .to_string();
+        let json_response = handle_with(
+            &request(
+                secrets::ANTIGRAVITY_OAUTH_HOST,
+                secrets::ANTIGRAVITY_OAUTH_TOKEN_PATH,
+                "application/json",
+                &json_body,
+            ),
+            secrets::ANTIGRAVITY_OAUTH_HOST,
+            |_| PublicReply::AntigravitySuccess {
+                expires_in: ExpiresIn::openai_unknown(),
+            },
+        )
+        .unwrap();
+        let json_text = std::str::from_utf8(json_response.as_bytes()).unwrap();
+        assert!(json_text.starts_with("HTTP/1.1 200"), "{json_text}");
+        assert!(
+            json_text.contains(secrets::ANTIGRAVITY_ACCESS_PLACEHOLDER)
+                && json_text.contains(secrets::ANTIGRAVITY_REFRESH_PLACEHOLDER),
+            "{json_text}"
         );
 
         // The OpenAI placeholder on the Google endpoint is refused outright.

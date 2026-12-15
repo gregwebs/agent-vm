@@ -24,9 +24,11 @@
 //!
 //! **Invariant: a placeholder is never provisioned into the guest unless this
 //! launch registers its substitution entry.** For Anthropic/OpenAI/
-//! OpenCode-static this holds by construction — their placeholders live in
-//! files written *by* capture. Copilot is the exception (its placeholder lives
-//! in `copilot/config.json`, a *config* file), which is why the placeholder is
+//! OpenCode-static/Antigravity this holds by construction — their placeholders
+//! live in files written *by* capture (Antigravity's Pi row and agy token file
+//! are placed independently, and the provider is wired only while at least one
+//! placement succeeds). Copilot is the exception (its placeholder lives in
+//! `copilot/config.json`, a *config* file), which is why the placeholder is
 //! written by [`write_copilot_guest_token`] **after** `secrets::refresh_copilot`
 //! and its non-secret `trusted_folders` by [`write_copilot_bypass`], both called
 //! from [`crate::secrets::refresh`] once capture is known — and why
@@ -53,10 +55,11 @@
 //! | proxy secret registered | when token present | when token present | when token present | when token present **and** provisioned | when token present |
 //! | missing-credential hard bail | yes | no | no | yes | no |
 //!
-//! Antigravity is the one provider whose placeholder does **not** live under the
-//! per-project state dir: Pi's `auth.json` is in the Pi home, which a `:fork`
-//! mount of `~/.pi` moves. [`crate::secrets::refresh_with_pi_home`] takes that
-//! root as an argument for exactly this reason.
+//! Antigravity owns two guest placeholder documents: Pi's `auth.json`, whose Pi
+//! home a `:fork` mount of `~/.pi` can move (so `secrets::refresh` takes that
+//! root as an argument), and agy's token file under `<state>/home/.gemini`,
+//! written at its template's `--gemini_dir` path. Placement and clearing are
+//! independent per client.
 //!
 //! The remaining `always` rows (guest home links, eager state dirs) are
 //! **furniture, not capability** — the whole state dir is already bind-mounted
@@ -257,7 +260,11 @@ pub fn guest_home_links() -> Vec<HomeLink> {
 /// does `mkdir -p ~/.pi/agent` on startup, and `mkdir` through a DANGLING
 /// symlink fails with EEXIST rather than creating the target -- `ensure_dirs`
 /// otherwise creates only a link target's *parent*.
-pub const GENERIC_EAGER_STATE_DIRS: &[&str] = &["pi"];
+///
+/// `<state>/home` is the guest HOME state directory. Non-root mode already
+/// creates it through `provision_guest_home`; root mode needs it so agy's
+/// `--gemini_dir=/agent-vm-state/home/.gemini` resolves there too.
+pub const GENERIC_EAGER_STATE_DIRS: &[&str] = &["pi", "home"];
 
 /// Directories created under the per-project state dir before boot.
 pub fn eager_state_dirs() -> Vec<&'static str> {
@@ -722,8 +729,10 @@ const SPECS: [ProviderSpec; 5] = [
         missing_credential_error: Some(COPILOT_MISSING),
         oauth_rotation: None,
     },
-    // Antigravity (Google Cloud Code Assist, through the image-owned
-    // `pi-antigravity` Pi provider extension)
+    // Antigravity (Google Cloud Code Assist): the host source and rotation are
+    // Pi's `antigravity` login; the provider writes placeholders for both Pi and
+    // agy. The static hosts are the four Pi uses; `credential_injection` appends
+    // www.googleapis.com per launch only when declared tool requests include it.
     ProviderSpec {
         config_name: "antigravity",
         // The host CLI that owns the file is Pi itself, so the label names Pi.
@@ -736,7 +745,9 @@ const SPECS: [ProviderSpec; 5] = [
         },
         // The generic `pi` eager dir and the generic `.pi` home link already
         // cover the state-dir Pi home; this provider adds no furniture of its
-        // own. Its placeholder lives in `auth.json`, not in a link target.
+        // own. It owns two guest placeholder documents: Pi's `auth.json` row
+        // and agy's `<gemini_dir>/antigravity-cli/antigravity-oauth-token`.
+        // The host source and rotation remain Pi's.
         eager_state_dirs: &[],
         home_links: &[],
         guest_env: &[],
@@ -871,17 +882,21 @@ mod tests {
                 !provider_eager.contains(generic),
                 "generic eager dir {generic} collides with a provider's"
             );
-            // The eager dir must be backed by exactly one compiled link --
-            // otherwise `ensure_dirs` creates a directory nothing maps to, or
-            // a second link aliases it -- and no *other* link's state entry
-            // may nest under it or contain it. This is the check that fails
-            // for a future `.pi/agent` link.
+            // Except for `<state>/home` (the guest HOME state directory, not a
+            // link target), the eager dir must be backed by exactly one
+            // compiled link -- otherwise `ensure_dirs` creates a directory
+            // nothing maps to, or a second link aliases it -- and no *other*
+            // link's state entry may nest under it or contain it. This is the
+            // check that fails for a future `.pi/agent` link.
             let backing = links
                 .iter()
                 .filter(|link| link.state_relative == *generic)
                 .count();
+            // `<state>/home` is the guest HOME state directory itself (the
+            // non-root HOME bind source), not a link target.
+            let expected_backing = usize::from(*generic != "home");
             assert_eq!(
-                backing, 1,
+                backing, expected_backing,
                 "generic eager dir {generic} must be backed by exactly one link, found {backing}"
             );
             for link in &links {
@@ -901,14 +916,14 @@ mod tests {
         }
     }
 
-    /// V12: the three per-tool state subdirectories plus the generic `pi` dir
-    /// are eagerly created (the state root itself is created separately by
-    /// `ensure_dirs`).
+    /// V12: the three per-tool state subdirectories plus the generic `pi` and
+    /// `home` dirs are eagerly created (the state root itself is created
+    /// separately by `ensure_dirs`).
     #[test]
     fn eager_state_dirs_match_legacy() {
         assert_eq!(
             eager_state_dirs(),
-            vec!["claude", "codex", "opencode", "pi"]
+            vec!["claude", "codex", "opencode", "pi", "home"]
         );
     }
 

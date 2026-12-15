@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use microsandbox::sandbox::Sandbox;
+use vstd::prelude::*;
 
 use crate::boot_image::{BootImage, ImageLabel};
 use crate::config;
@@ -661,6 +662,33 @@ pub(crate) struct BootParts {
     pub(crate) project_path: PathBuf,
 }
 
+verus! {
+
+/// The exact fifth-host decision: a declared request matches iff its measured
+/// host bytes are exactly `www.googleapis.com` and its measured port is 443.
+/// The `&str`/`NonZeroU16` measurements and the declaration provenance stay in
+/// [`tool_egress_declares_antigravity_web`]'s trusted adapter.
+pub(crate) fn antigravity_web_request(host_bytes: &[u8], port: u16) -> (result: bool)
+    ensures result == (host_bytes@ =~= b"www.googleapis.com"@ && port == 443),
+{
+    crate::secrets::exact_bytes_equal(host_bytes, b"www.googleapis.com") && port == 443
+}
+
+} // verus!
+
+/// True iff the launch's declared tool requests include
+/// `www.googleapis.com:443`. Reads only `authorized_tool_egress` so a user
+/// `[network]` grant never widens credential substitution.
+fn tool_egress_declares_antigravity_web(
+    egress: Option<crate::egress_policy::AuthorizedToolEgress<'_>>,
+) -> bool {
+    egress.is_some_and(|egress| {
+        egress.requests.iter().any(|request| {
+            antigravity_web_request(request.name().as_str().as_bytes(), request.port().get())
+        })
+    })
+}
+
 impl LaunchPlan {
     /// Assemble the complete pre-boot plan, stopping immediately before
     /// `Sandbox::create_with_pull_progress*`.
@@ -999,6 +1027,8 @@ impl LaunchPlan {
 
         let executable =
             std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
+        let declares_antigravity_web =
+            tool_egress_declares_antigravity_web(grant.authorized_tool_egress());
         let credential_plan = crate::credential_injection::Plan::new(
             executable,
             crate::credential_injection::Inputs {
@@ -1007,6 +1037,7 @@ impl LaunchPlan {
                 allowed_repos: &allowed_repos,
                 provisioned,
                 launch: &launch_credentials,
+                declares_antigravity_web,
             },
         )?;
 
@@ -1909,6 +1940,9 @@ mod tests {
     /// metadata is accepted (unlike a `/tmp` project on Linux).
     fn linked_worktree_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         use std::process::{Command, Stdio};
+        // Other cases temporarily reset the process environment under guard;
+        // hold it so the git spawns reliably see `PATH`.
+        let _guard = crate::test_env::guard();
         let root = crate::test_fixtures::fixture_root("launch-plan-git-notice");
         let base = root.path().canonicalize().unwrap();
         let home = base.join("git-home");
@@ -3327,5 +3361,48 @@ mod tests {
                 assert!(argv[1].contains("[ -t 0 ] || exec < /dev/null"));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_web_request_kernel_pins_exact_host_and_port() {
+        assert_eq!(crate::secrets::ANTIGRAVITY_WEB_HOST, "www.googleapis.com");
+        assert!(antigravity_web_request(b"www.googleapis.com", 443));
+        assert!(!antigravity_web_request(b"www.googleapis.com", 8443));
+        assert!(!antigravity_web_request(b"www.googleapis.com.", 443));
+        assert!(!antigravity_web_request(b"other.googleapis.com", 443));
+    }
+
+    #[test]
+    fn antigravity_web_flag_reads_declared_requests_only() {
+        use crate::egress_policy::AuthorizedToolEgress;
+        use crate::network_requests::NetworkRequests;
+
+        let check = |raw: &[&str]| {
+            let requests =
+                NetworkRequests::parse(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            tool_egress_declares_antigravity_web(Some(AuthorizedToolEgress {
+                tool_name: "fixture",
+                requests: &requests,
+            }))
+        };
+        // Pi's list: no www.
+        assert!(!check(&[
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "oauth2.googleapis.com",
+            "pi.dev",
+        ]));
+        // agy's list: www on 443.
+        assert!(check(&[
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ]));
+        // www on a non-443 port does not match.
+        assert!(!check(&["tcp://www.googleapis.com:8443"]));
+        assert!(!tool_egress_declares_antigravity_web(None));
     }
 }

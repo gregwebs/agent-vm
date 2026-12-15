@@ -268,8 +268,10 @@ wins the tool's verb** — not a new `[[tools]]` block, and not a replacement:
    ```
 
 A second declaration of the same name in one file is a load error, and replacing
-the block silently drops its `args` and `network_requests` — the shipped `agy`
-template declares both.
+the block silently drops its `args`, `network_requests`, `credentials` and
+`env` — the shipped `agy` template declares `--gemini_dir` and
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` among them. Edit an existing `agy` block in
+place rather than appending a second one.
 
 The refusals stay refused and stay listed in `agent-vm access`, marked
 `ignored (tool agy)`; the eligible ones are simply not announced — no hint, no

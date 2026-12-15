@@ -2210,6 +2210,10 @@ async fn root_launch_refuses_a_guest_planted_home_symlink() {
         plan.session().state_dir.clone()
     };
 
+    // Root mode ensures the eager `<state>/home` as an empty directory. Remove
+    // it so the guest-planted symlink occupies that exact path.
+    std::fs::remove_dir(state.join("home")).unwrap();
+
     // The fake host HOME a previous guest pointed `<state>/home` at.
     let fake_host = tempfile::tempdir_in("/tmp").unwrap();
     let fake_host = fake_host.path().canonicalize().unwrap();

@@ -11763,7 +11763,13 @@ args = 7
         let claude = tools.iter().find(|tool| tool.name() == "claude").unwrap();
         assert_eq!(claude.argv, ["--dangerously-skip-permissions"]);
         let agy = tools.iter().find(|tool| tool.name() == "agy").unwrap();
-        assert_eq!(agy.argv, ["--dangerously-skip-permissions"]);
+        assert_eq!(
+            agy.argv,
+            [
+                "--dangerously-skip-permissions",
+                "--gemini_dir=/agent-vm-state/home/.gemini"
+            ]
+        );
     }
 
     #[test]
@@ -11926,13 +11932,17 @@ args = 7
                 &[Copilot],
                 false,
             ),
-            // agy (#474) postdates the `bb299d1` legacy table; it is credential-free
-            // like dsh and carries claude's flag for the same reason.
+            // agy (#474) postdates the `bb299d1` legacy table; since #852 it shares
+            // Pi's optional Antigravity login and carries claude's flag for the
+            // same reason.
             (
                 "agy",
                 "agy",
-                &["--dangerously-skip-permissions"],
-                &[],
+                &[
+                    "--dangerously-skip-permissions",
+                    "--gemini_dir=/agent-vm-state/home/.gemini",
+                ],
+                &[Antigravity],
                 false,
             ),
             ("shell", "bash", &["-O", "histappend"], &[], true),
@@ -13471,14 +13481,14 @@ args = 7
         }
     }
 
-    /// **V5.** The shipped catalog declares `CODEX_HOME` on exactly `codex`;
-    /// `pi` inherits it through its `tools` closure and `shell` gets it from the
-    /// `default_tools` grant that names `codex`, while neither declares a second
-    /// copy. `opencode`, `claude`, `copilot` and `agy` declare no env.
-    /// This is the single assertion a future edit to `default-tools.toml` must
-    /// consciously update (D2, F1).
+    /// **V5.** The shipped catalog declares `CODEX_HOME` on exactly `codex` and
+    /// agy's forced file-storage env on exactly `agy`; `pi` inherits `CODEX_HOME`
+    /// through its `tools` closure and `shell` gets it from the `default_tools`
+    /// grant that names `codex`. `opencode`, `claude`, `copilot`, `dsh` and
+    /// `shell` declare no env. This is the single assertion a future edit to
+    /// `default-tools.toml` must consciously update (D2, F1).
     #[test]
-    fn shipped_catalog_declares_codex_home_only_for_codex() {
+    fn shipped_catalog_declares_only_the_expected_env() {
         for tool in default_tools().unwrap() {
             let pairs: Vec<(&str, &str)> = tool
                 .guest_env()
@@ -13492,7 +13502,13 @@ args = 7
                     "{}",
                     tool.name()
                 ),
-                "pi" | "opencode" | "claude" | "copilot" | "agy" | "dsh" | "shell" => {
+                "agy" => assert_eq!(
+                    pairs,
+                    [("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")],
+                    "{}",
+                    tool.name()
+                ),
+                "pi" | "opencode" | "claude" | "copilot" | "dsh" | "shell" => {
                     assert!(pairs.is_empty(), "{} must declare no env", tool.name())
                 }
                 other => panic!("unexpected default tool {other}"),

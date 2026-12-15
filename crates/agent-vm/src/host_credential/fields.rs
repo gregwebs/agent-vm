@@ -137,10 +137,15 @@ pub(crate) fn antigravity_with(
         #[cfg(test)]
         &mut tap,
     );
-    let expiry = value
-        .pointer("/antigravity/expires")
-        .and_then(Value::as_i64);
+    let expiry = antigravity_expiry(&value);
     Ok(AntigravityFields { access, expiry })
+}
+
+/// The one expiry rule for the host Pi `antigravity` entry: an integer epoch
+/// in milliseconds. Shared with guest placeholder capture so host and guest
+/// interpretations cannot drift.
+pub(crate) fn antigravity_expiry(value: &Value) -> Option<i64> {
+    value.pointer("/antigravity/expires")?.as_i64()
 }
 
 /// Take a non-empty string out of `slot`, retaining its allocation.

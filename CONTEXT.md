@@ -393,21 +393,30 @@ clearance.
 
 ## Credential provider
 
-A **compiled-in credential subsystem** a launched tool can depend on. The four
-variants are `Anthropic`, `OpenAi`, `OpencodeStatic`, and `Copilot`
-(`crates/agent-vm/src/credential_provider.rs`). A provider owns everything
-needed to be signed in: its host credential location, placeholders, eager state
-dir, guest-HOME links, first-run bypass config, guest env, proxy
-secret/routes, and — for `Anthropic`/`OpenAi` — the OAuth-rotation facts the
-interception hook reads.
+A **compiled-in credential subsystem** a launched tool can depend on. The five
+variants are `Anthropic`, `OpenAi`, `OpencodeStatic`, `Copilot`, and
+`Antigravity` (`crates/agent-vm/src/credential_provider.rs`). A provider owns
+everything needed to be signed in: its host credential location, placeholders,
+eager state dir, guest-HOME links, first-run bypass config, guest env, proxy
+secret/routes, and — for `Anthropic`/`OpenAi`/`Antigravity` — the OAuth-rotation
+facts the interception hook reads.
+
+`Antigravity` serves both Pi and agy from the host Pi `auth.json` `antigravity`
+entry. It writes a placeholder row into Pi's `auth.json` and an agy file-storage
+placeholder to `<state>/home/.gemini/antigravity-cli/antigravity-oauth-token`;
+placement and clearing are independent per client. It has no hard bail, and its
+static proxy hosts are the four Pi uses, with `www.googleapis.com` appended per
+launch only when the launch's declared tool requests include it
+([ADR-0089](docs/adr/0089-agy-shares-the-antigravity-credential.md)).
 
 Which tool needs which provider **is configuration**: a tool names providers
-(`anthropic` / `openai` / `opencode-static` / `copilot`,
+(`anthropic` / `openai` / `opencode-static` / `copilot` / `antigravity`,
 `CredentialProvider::config_name`), and `Tool::credential_providers` turns that
 into the `ProviderSet` the launch treats as the **requirement** set. The only
 guest env a provider owns is `COPILOT_GITHUB_TOKEN` (Copilot, and only when the
 launch provisions Copilot *and* captured its token); `CODEX_HOME` names
-codex-the-tool's config dir and is a tool fact
+codex-the-tool's config dir and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is agy's
+tool env, both tool facts
 ([ADR-0016](docs/adr/0016-tool-declared-guest-env.md)).
 
 Every provider-owned facet is gated on one predicate: the launch's
