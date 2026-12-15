@@ -16,13 +16,14 @@ use std::{
 };
 
 use microsandbox_network::{
-    policy::{NetworkPolicy, Protocol},
+    policy::{Action, DomainName, NetworkPolicy, Protocol, Rule},
     shared::{ResolvedHostnameFamily, SharedState},
 };
 use proptest::prelude::*;
 
 use super::*;
-use crate::refusal::{EntryKey, GuestName};
+use crate::egress_hostname::{HostnameAllowance, InterceptedPorts, domain_rules};
+use crate::refusal::{Destination, EntryKey, GuestName, Kind, RefusalEntry};
 
 // ---------------------------------------------------------------------------
 // Fixtures
