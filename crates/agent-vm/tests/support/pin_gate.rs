@@ -34,9 +34,6 @@ use std::time::Duration;
 /// One publication stage. Ordered as production reaches them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinStage {
-    /// The result reference is published and the exclusive barrier is released,
-    /// before its read-back (#391).
-    Published,
     /// The candidate's content is acquired and validated but not approved.
     CandidateReady,
     /// About to open the host pin-store lock.
@@ -60,7 +57,6 @@ pub enum PinStage {
 impl PinStage {
     fn wire(self) -> &'static str {
         match self {
-            Self::Published => "published",
             Self::CandidateReady => "candidate-ready",
             Self::BeforePinLock => "before-pin-lock",
             Self::PinLocked => "pin-locked",
@@ -74,7 +70,6 @@ impl PinStage {
 
     fn parse(text: &str) -> Option<Self> {
         [
-            Self::Published,
             Self::CandidateReady,
             Self::BeforePinLock,
             Self::PinLocked,

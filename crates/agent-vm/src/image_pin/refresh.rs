@@ -40,10 +40,10 @@ use super::active::{Role, RoleClaim, RoleMask};
 use super::project_default::{self, ProjectDefaultChange};
 use super::store::{self, RefreshScopeSnapshot};
 use super::{
-    Approval, ApprovedPin, CanonicalOciReference, DefaultAction, HostLinuxPlatform, ImageLabel,
-    ManifestDigest, PinKey, ProjectId, Rendering, ValidatedCandidate, acquire_or_render, approval,
-    commit, completion, immutable_integrity_failure, oci_target, revalidate_frozen,
-    same_guest_content,
+    Approval, ApprovedPin, CanonicalOciReference, DefaultAction, HostLinuxPlatform, ImageAuthority,
+    ImageLabel, ManifestDigest, PinKey, ProjectId, Rendering, ValidatedCandidate,
+    acquire_or_render, approval, commit, completion, immutable_integrity_failure, oci_target,
+    revalidate_frozen, same_guest_content,
 };
 use crate::boot_image::{AdoptionOffer, BootImage, HolderRoles};
 use crate::config;
@@ -191,6 +191,34 @@ pub(crate) fn plan_refresh(
     project: &ProjectDir,
     snapshot: RefreshScopeSnapshot,
 ) -> Result<RefreshPlan> {
+    ImageAuthority::host()?.plan_refresh(request, project, snapshot)
+}
+
+impl ImageAuthority {
+    pub(crate) fn plan_refresh(
+        &self,
+        request: RefreshRequest,
+        project: &ProjectDir,
+        snapshot: RefreshScopeSnapshot,
+    ) -> Result<RefreshPlan> {
+        plan_refresh_in(self, request, project, snapshot)
+    }
+
+    pub(crate) async fn refresh_target(
+        &self,
+        target: RefreshTarget,
+        project: &ProjectDir,
+    ) -> Result<RefreshSuccess> {
+        refresh_target_in(self, target, project).await
+    }
+}
+
+fn plan_refresh_in(
+    authority: &ImageAuthority,
+    request: RefreshRequest,
+    project: &ProjectDir,
+    snapshot: RefreshScopeSnapshot,
+) -> Result<RefreshPlan> {
     let project_id = ProjectId::of(project);
     let platform = HostLinuxPlatform::host();
     if !snapshot.covers(&project_id, &platform) {
@@ -202,6 +230,7 @@ pub(crate) fn plan_refresh(
     match request.filter {
         Some(filter) => plan_filtered(&project_id, &platform, request.ambient, filter, snapshot),
         None => plan_unfiltered(
+            authority,
             project_id,
             platform,
             request.ambient,
@@ -263,6 +292,7 @@ fn plan_filtered(
 /// adoption substitution), then the remaining held references in canonical byte
 /// order.
 fn plan_unfiltered(
+    authority: &ImageAuthority,
     project: ProjectId,
     platform: HostLinuxPlatform,
     ambient: AmbientRefresh,
@@ -289,7 +319,7 @@ fn plan_unfiltered(
     // record to be healthy, and it needs that decided before the worklist is
     // frozen: a damaged record is a command-level refusal, not a failed target.
     if !matches!(ambient_action, DefaultAction::None) {
-        store::Store::host()?.default_health()?;
+        authority.store().default_health()?;
     }
     let mut used: Vec<CanonicalOciReference> = Vec::new();
     let mut targets = Vec::new();
@@ -376,6 +406,16 @@ pub(crate) async fn refresh_target(
     target: RefreshTarget,
     project: &ProjectDir,
 ) -> Result<RefreshSuccess> {
+    ImageAuthority::host()?
+        .refresh_target(target, project)
+        .await
+}
+
+async fn refresh_target_in(
+    authority: &ImageAuthority,
+    target: RefreshTarget,
+    project: &ProjectDir,
+) -> Result<RefreshSuccess> {
     let project_id = ProjectId::of(project);
     let RefreshTarget {
         predecessor,
@@ -387,9 +427,26 @@ pub(crate) async fn refresh_target(
         RefreshOperation::Content {
             target,
             default_action,
-        } => refresh_content(&project_id, target, predecessor, default_action, &label).await,
+        } => {
+            refresh_content(
+                authority,
+                &project_id,
+                target,
+                predecessor,
+                default_action,
+                &label,
+            )
+            .await
+        }
         RefreshOperation::Adopt { established, offer } => {
-            project_default::adopt_host_default(&established, &offer, predecessor, project).await
+            project_default::adopt_host_default(
+                authority,
+                &established,
+                &offer,
+                predecessor,
+                project,
+            )
+            .await
         }
     }
 }
@@ -397,6 +454,7 @@ pub(crate) async fn refresh_target(
 /// The content operation, moved here from the single-selection refresh so every
 /// target owns one candidate, one render and one compare-and-swap.
 async fn refresh_content(
+    authority: &ImageAuthority,
     project: &ProjectId,
     target: OciTarget,
     predecessor: Option<ApprovedPin>,
@@ -412,6 +470,7 @@ async fn refresh_content(
         config::escape_str(target.canonical().whole().as_str())
     };
     let prepared = acquire_or_render(
+        authority,
         &target,
         label,
         Rendering::Selection,
@@ -427,7 +486,7 @@ async fn refresh_content(
             let equivalent = if stored {
                 true
             } else {
-                same_guest_content(pin, &candidate, label, Rendering::Selection).await?
+                same_guest_content(authority, pin, &candidate, label, Rendering::Selection).await?
             };
             match candidate_authority(stored, equivalent, candidate.key.is_immutable()) {
                 CandidateAuthority::Stored | CandidateAuthority::EquivalentContent => {
@@ -453,8 +512,14 @@ async fn refresh_content(
     // Revalidate only the frozen candidate: a mutable source that moved after it
     // was resolved must not be resolved a second time.
     drop(prepared);
-    revalidate_frozen(&candidate, label, Rendering::Selection).await?;
-    match commit(&candidate, &approval, default_action, RoleClaim::Keep)? {
+    revalidate_frozen(authority, &candidate, label, Rendering::Selection).await?;
+    match commit(
+        authority,
+        &candidate,
+        &approval,
+        default_action,
+        RoleClaim::Keep,
+    )? {
         store::CommitOutcome::Committed(completion) => {
             completion::finish_preparation(completion.report);
             let committed = completion.value;
@@ -746,14 +811,19 @@ mod tests {
     /// proves the launch-build arm never reached it.
     #[test]
     fn a_launch_build_plans_held_references_without_reading_the_host_default() {
-        let mut env = crate::test_env::guard();
-        env.set_var("HOME", "relative-home");
+        let root = tempfile::tempdir().unwrap();
+        let authority = ImageAuthority::rooted(
+            root.path().join("home"),
+            root.path().join("cache"),
+            std::sync::Arc::new(crate::image_acquire::ProductionAdapter),
+        );
         let project = ProjectId::for_tests('a');
         let platform = HostLinuxPlatform::host();
         let snapshot = held_snapshot(&project, &platform);
         let label =
             crate::boot_image::ImageLabel::for_tests("project config dockerfile /work/Dockerfile");
         let plan = plan_unfiltered(
+            &authority,
             project,
             platform,
             AmbientRefresh::LaunchBuild(label),

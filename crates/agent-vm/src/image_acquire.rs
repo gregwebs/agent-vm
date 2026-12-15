@@ -132,8 +132,12 @@ use microsandbox_image::{
     Reference, Registry,
 };
 use rustix::fs::{FileType, Mode, OFlags};
+use std::future::Future;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 use crate::boot_image::ImageLabel;
@@ -147,6 +151,8 @@ const MANIFESTS_DIRECTORY: &str = "manifests";
 mod barrier;
 mod receipt;
 mod reference;
+#[cfg(test)]
+pub(crate) mod test_adapter;
 
 pub(crate) use barrier::{BarrierError, PublicationBarrier};
 pub(crate) use receipt::{ContentIdentity, SourceBinding, is_printable_variant_byte};
@@ -155,6 +161,272 @@ pub(crate) use reference::{
     CanonicalOciReference, OciTarget, OciTargetError, PinnedReference, ValidatedDigest,
     registry_is_insecure,
 };
+
+/// A future returned by the injectable image adapter. Boxed so the production
+/// and in-memory adapters share one object-safe trait.
+pub(crate) type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The explicit host roots one image authority/acquisition is bound to.
+///
+/// `ImageRoots::host` is the one ambient entry point; every other constructor
+/// takes both directories from its caller, so rooted tests and embedded callers
+/// never read `$HOME` or `$MSB_HOME`.
+#[derive(Clone)]
+enum CacheRoot {
+    Explicit(PathBuf),
+    /// Resolved lazily so pin-store-only and early CLI paths do not freeze the
+    /// SDK's default backend before `main`'s MSB prologue has run.
+    Ambient,
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageRoots {
+    home_dir: PathBuf,
+    cache_root: CacheRoot,
+}
+
+impl ImageRoots {
+    pub(crate) fn rooted(home_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        Self {
+            home_dir,
+            cache_root: CacheRoot::Explicit(cache_dir),
+        }
+    }
+
+    /// Resolve the host's `$HOME`; the cache root stays ambient until a cache
+    /// operation actually asks for it.
+    pub(crate) fn host() -> anyhow::Result<Self> {
+        let home_dir = crate::config::host_home_dir()?.ok_or_else(|| {
+            anyhow!("$HOME is not set; cannot locate the host image configuration")
+        })?;
+        Ok(Self {
+            home_dir,
+            cache_root: CacheRoot::Ambient,
+        })
+    }
+
+    pub(crate) fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    pub(crate) fn cache_dir(&self) -> anyhow::Result<PathBuf> {
+        match &self.cache_root {
+            CacheRoot::Explicit(dir) => Ok(dir.clone()),
+            CacheRoot::Ambient => ambient_cache_dir(),
+        }
+    }
+}
+
+fn ambient_cache_dir() -> anyhow::Result<PathBuf> {
+    let backend = backend::default_backend();
+    Ok(backend
+        .as_local()
+        .ok_or_else(|| {
+            anyhow!(
+                "agent-vm uses the local image cache, but the resolved backend is not local; unset the cloud backend selection"
+            )
+        })?
+        .cache_dir())
+}
+
+/// Where an injected external image tool writes its stdout.
+pub(crate) enum ToolOutput {
+    Inherit,
+    Null,
+    File(std::fs::File),
+}
+
+impl ToolOutput {
+    fn into_stdio(self) -> Stdio {
+        match self {
+            Self::Inherit => Stdio::inherit(),
+            Self::Null => Stdio::null(),
+            Self::File(file) => Stdio::from(file),
+        }
+    }
+}
+
+/// One prepared external tool invocation (`docker buildx build` or
+/// `docker image save`). The command already carries its argv and any `pre_exec`
+/// setup; the adapter only decides how the child is executed.
+pub(crate) struct ToolInvocation {
+    pub(crate) command: tokio::process::Command,
+    pub(crate) stdin: Stdio,
+    pub(crate) stdout: ToolOutput,
+    pub(crate) stderr: Stdio,
+}
+
+/// Input for one native registry pull.
+pub(crate) struct PullRequest<'a> {
+    pub(crate) cache_dir: &'a Path,
+    pub(crate) registry_host: &'a str,
+    pub(crate) reference: &'a Reference,
+    pub(crate) label: &'a ImageLabel,
+}
+
+/// The two external effects the image authority and acquisition perform:
+/// pulling from an OCI registry and running a Docker CLI export/save/probe.
+///
+/// Production uses the ambient registry client and a real child process; the
+/// in-memory test adapter serves archive fixtures and writes them to the
+/// requested output, so in-process tests need neither a network listener nor a
+/// fake Docker binary.
+pub(crate) trait ImageAdapter: Send + Sync {
+    fn pull<'a>(
+        &'a self,
+        request: PullRequest<'a>,
+    ) -> AdapterFuture<'a, Result<PullResult, AcquireError>>;
+
+    fn run_tool<'a>(
+        &'a self,
+        invocation: ToolInvocation,
+    ) -> AdapterFuture<'a, std::io::Result<i32>>;
+}
+
+/// The production adapter: the real SDK registry pull and a real child process.
+pub(crate) struct ProductionAdapter;
+
+impl ImageAdapter for ProductionAdapter {
+    fn pull<'a>(
+        &'a self,
+        request: PullRequest<'a>,
+    ) -> AdapterFuture<'a, Result<PullResult, AcquireError>> {
+        Box::pin(async move { production_pull(request).await })
+    }
+
+    fn run_tool<'a>(
+        &'a self,
+        invocation: ToolInvocation,
+    ) -> AdapterFuture<'a, std::io::Result<i32>> {
+        Box::pin(async move {
+            let ToolInvocation {
+                mut command,
+                stdin,
+                stdout,
+                stderr,
+            } = invocation;
+            let status = command
+                .stdin(stdin)
+                .stdout(stdout.into_stdio())
+                .stderr(stderr)
+                .status()
+                .await?;
+            Ok(crate::msb_cmd::exit_code_from_status(status))
+        })
+    }
+}
+
+/// The production registry pull, with progress rendering and debug dump kept on
+/// this side of the adapter.
+async fn production_pull(request: PullRequest<'_>) -> Result<PullResult, AcquireError> {
+    let PullRequest {
+        cache_dir,
+        registry_host,
+        reference,
+        label,
+    } = request;
+    let backend = backend::default_backend();
+    let local = backend.as_local().ok_or(AcquireError::NonLocalBackend)?;
+    let settings = local
+        .registry_config(
+            registry_host,
+            microsandbox::config::RegistryOptions {
+                insecure: reference::is_plain_http_registry(registry_host),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(AcquireError::RegistrySettings)?;
+    let cache = GlobalCache::new(cache_dir).map_err(|source| AcquireError::Native {
+        stage: AcquireStage::CachePreparation,
+        source,
+    })?;
+    let registry = Registry::builder(Platform::host_linux(), cache)
+        .auth(settings.auth)
+        .extra_ca_certs(settings.ca_certs)
+        .add_insecure_registries(settings.insecure_registries)
+        .build()
+        .map_err(|source| AcquireError::Native {
+            stage: AcquireStage::RegistryConstruction,
+            source,
+        })?;
+    let options = PullOptions {
+        pull_policy: PullPolicy::Always,
+        force: false,
+        ..Default::default()
+    };
+    if let Some(dump) = crate::debug_config::native_acquisition(reference, &options, label)
+        .map_err(AcquireError::DebugConfig)?
+    {
+        // A debug dump is not consent and not a failure signal: a closed
+        // stderr loses the dump rather than the acquisition.
+        let _ = writeln!(std::io::stderr(), "{dump}");
+    }
+    let (progress, task) = registry.pull_with_progress(reference, &options);
+    let reference_label = label.is_redacted().then(|| label.text().to_string());
+    let render = tokio::spawn(crate::pull_progress::render(progress, reference_label));
+    let result = task.await.map_err(AcquireError::Task).and_then(|result| {
+        result.map_err(|source| AcquireError::Native {
+            stage: AcquireStage::Pull,
+            source,
+        })
+    });
+    crate::pull_progress::await_render(render).await;
+    result
+}
+
+/// One root-bound image acquisition. Every registry pull goes through its
+/// adapter; the cache is always the explicit `cache_dir`.
+pub(crate) struct ImageAcquisition {
+    roots: ImageRoots,
+    adapter: Arc<dyn ImageAdapter>,
+}
+
+impl ImageAcquisition {
+    pub(crate) fn rooted(roots: ImageRoots, adapter: Arc<dyn ImageAdapter>) -> Self {
+        Self { roots, adapter }
+    }
+
+    pub(crate) fn host() -> anyhow::Result<Self> {
+        Ok(Self::rooted(
+            ImageRoots::host()?,
+            Arc::new(ProductionAdapter),
+        ))
+    }
+
+    pub(crate) fn roots(&self) -> &ImageRoots {
+        &self.roots
+    }
+
+    pub(crate) fn cache_dir(&self) -> Result<PathBuf, AcquireError> {
+        self.roots
+            .cache_dir()
+            .map_err(|_| AcquireError::NonLocalBackend)
+    }
+
+    pub(crate) fn adapter(&self) -> &Arc<dyn ImageAdapter> {
+        &self.adapter
+    }
+
+    /// Acquire `target` and return an opaque validated token plus the shared
+    /// publication barrier that protected the cache.
+    pub(crate) async fn acquire(
+        &self,
+        target: &OciTarget,
+        label: &ImageLabel,
+        mode: AcquireMode,
+    ) -> Result<PreparedNativeImage, AcquireError> {
+        let acquisition = NativeAcquisition::open(self, target).await?;
+        let barrier = PublicationBarrier::shared(acquisition.cache_dir())
+            .await
+            .map_err(AcquireError::Barrier)?;
+        let image = acquisition.acquire(target, label, mode).await?;
+        Ok(PreparedNativeImage {
+            image,
+            _barrier: barrier,
+        })
+    }
+}
 
 /// What a diagnostic label read found (ADR-0060 R20). Three outcomes, no error
 /// path: a diagnostic observation may not become a failure.
@@ -808,15 +1080,15 @@ pub(crate) struct NativeAcquisition {
     cache: GlobalCache,
     cache_dir: std::path::PathBuf,
     registry_host: String,
+    adapter: Arc<dyn ImageAdapter>,
 }
 
 impl NativeAcquisition {
-    pub(crate) async fn open(target: &OciTarget) -> Result<Self, AcquireError> {
-        let backend = backend::default_backend();
-        let local = backend.as_local().ok_or(AcquireError::NonLocalBackend)?;
-        // The backend's resolved cache dir, including a persisted shared-cache
-        // redirect. Not `effective_cache_dir`, not MSB_HOME, not HOME.
-        let cache_dir = local.cache_dir();
+    pub(crate) async fn open(
+        acquisition: &ImageAcquisition,
+        target: &OciTarget,
+    ) -> Result<Self, AcquireError> {
+        let cache_dir = acquisition.cache_dir()?;
         let cache = GlobalCache::new(&cache_dir).map_err(|source| AcquireError::Native {
             stage: AcquireStage::CachePreparation,
             source,
@@ -826,39 +1098,12 @@ impl NativeAcquisition {
             cache,
             cache_dir,
             registry_host,
+            adapter: Arc::clone(acquisition.adapter()),
         })
     }
 
     fn cache_dir(&self) -> &Path {
         &self.cache_dir
-    }
-
-    /// A `Registry` handle is scoped to one registry host: managed settings,
-    /// keyring/Docker credentials and CA trust stay the backend's, and this
-    /// wrapper never reads credential material or falls back to anonymous
-    /// access.
-    async fn registry(&self) -> Result<Registry, AcquireError> {
-        let backend = backend::default_backend();
-        let local = backend.as_local().ok_or(AcquireError::NonLocalBackend)?;
-        let settings = local
-            .registry_config(
-                &self.registry_host,
-                microsandbox::config::RegistryOptions {
-                    insecure: reference::is_plain_http_registry(&self.registry_host),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(AcquireError::RegistrySettings)?;
-        Registry::builder(Platform::host_linux(), self.cache.clone())
-            .auth(settings.auth)
-            .extra_ca_certs(settings.ca_certs)
-            .add_insecure_registries(settings.insecure_registries)
-            .build()
-            .map_err(|source| AcquireError::Native {
-                stage: AcquireStage::RegistryConstruction,
-                source,
-            })
     }
 
     fn ensure_registry(&self, target: &OciTarget) -> Result<(), AcquireError> {
@@ -880,7 +1125,6 @@ impl NativeAcquisition {
         if let Some(policy) = mode.cache_first_policy()
             && let Some(image) = self.cached(target, policy, mode.preservation()).await?
         {
-            gate::detail(gate::Stage::CacheHit).map_err(AcquireError::TestGate)?;
             return Ok(image);
         }
         // No fall-through for a read-back: `resolve_and_preserve` would pull from
@@ -1195,8 +1439,7 @@ impl NativeAcquisition {
         let guard = ReferenceGuard::acquire(&metadata_path).await?;
         let prior = guard.snapshot(&metadata_path)?;
 
-        let registry = self.registry().await?;
-        let result = self.native_pull(&registry, &reference, label).await?;
+        let result = self.native_pull(&reference, label).await?;
 
         // Publication is now owned by this guarded writer cohort: validate the
         // requested key's complete cached entry against the returned resolved
@@ -1276,7 +1519,6 @@ impl NativeAcquisition {
                 .await?;
         }
         if let Some(receipt) = receipt {
-            gate::detail(gate::Stage::Receipt).map_err(AcquireError::TestGate)?;
             receipt
                 .write(&self.cache_dir)
                 .map_err(AcquireError::Receipt)?;
@@ -1320,7 +1562,6 @@ impl NativeAcquisition {
                 stage: AcquireStage::CanonicalPublication,
                 source,
             })?;
-        gate::detail(gate::Stage::CanonicalReadback).map_err(AcquireError::TestGate)?;
         let matches = self.cached_complete(reference)?.is_some_and(|readback| {
             readback.manifest_digest == metadata.manifest_digest
                 && ContentIdentity::of(&readback) == ContentIdentity::of(metadata)
@@ -1375,38 +1616,21 @@ impl NativeAcquisition {
         Ok(metadata)
     }
 
-    /// The one raw native pull. Private so no caller can obtain an unvalidated
-    /// success; the progress render task is awaited before either outcome is
-    /// returned, preserving terminal cleanup and panic visibility.
+    /// The one raw native pull, delegated to the injected adapter. Private so
+    /// no caller can obtain an unvalidated success.
     async fn native_pull(
         &self,
-        registry: &Registry,
         reference: &Reference,
         label: &ImageLabel,
     ) -> Result<PullResult, AcquireError> {
-        let options = PullOptions {
-            pull_policy: PullPolicy::Always,
-            force: false,
-            ..Default::default()
-        };
-        if let Some(dump) = crate::debug_config::native_acquisition(reference, &options, label)
-            .map_err(AcquireError::DebugConfig)?
-        {
-            // A debug dump is not consent and not a failure signal: a closed
-            // stderr loses the dump rather than the acquisition.
-            let _ = writeln!(std::io::stderr(), "{dump}");
-        }
-        let (progress, task) = registry.pull_with_progress(reference, &options);
-        let reference_label = label.is_redacted().then(|| label.text().to_string());
-        let render = tokio::spawn(crate::pull_progress::render(progress, reference_label));
-        let result = task.await.map_err(AcquireError::Task).and_then(|result| {
-            result.map_err(|source| AcquireError::Native {
-                stage: AcquireStage::Pull,
-                source,
+        self.adapter
+            .pull(PullRequest {
+                cache_dir: self.cache_dir(),
+                registry_host: &self.registry_host,
+                reference,
+                label,
             })
-        });
-        crate::pull_progress::await_render(render).await;
-        result
+            .await
     }
 }
 
@@ -1449,28 +1673,6 @@ impl Drop for PublicationLockFault {
             .truncate(false)
             .open(&self.path);
     }
-}
-
-/// Acquire `target` and return an opaque validated token plus the shared
-/// publication barrier that protected the cache.
-///
-/// This is the **only** success seam: no caller receives a raw `PullResult` or
-/// constructs a [`ValidatedImage`] from strings. The barrier is taken before the
-/// first cache read and held until the returned value is dropped.
-pub(crate) async fn acquire(
-    target: &OciTarget,
-    label: &ImageLabel,
-    mode: AcquireMode,
-) -> Result<PreparedNativeImage, AcquireError> {
-    let acquisition = NativeAcquisition::open(target).await?;
-    let barrier = PublicationBarrier::shared(acquisition.cache_dir())
-        .await
-        .map_err(AcquireError::Barrier)?;
-    let image = acquisition.acquire(target, label, mode).await?;
-    Ok(PreparedNativeImage {
-        image,
-        _barrier: barrier,
-    })
 }
 
 /// The previous bytes of a reference's metadata, read under the guard.
@@ -1718,15 +1920,12 @@ mod gate {
         BeforeLock,
         LockContended,
         Snapshot,
-        CacheHit,
         /// A complete, associated cached entry was validated for this selection
         /// and nothing has been republished for it yet. Emitted on both the
         /// canonical and the pre-canonical lookup paths, so a test can order a
         /// peer's publication inside the window this module must not widen.
         CacheValidated,
         NativeOk,
-        CanonicalReadback,
-        Receipt,
         BeforeRestore,
         AfterRestore,
         /// The launch/setup preparation has validated its image and is about to
@@ -1748,11 +1947,8 @@ mod gate {
                 Self::BeforeLock => "before-lock",
                 Self::LockContended => "lock-contended",
                 Self::Snapshot => "snapshot",
-                Self::CacheHit => "cache-hit",
                 Self::CacheValidated => "cache-validated",
                 Self::NativeOk => "native-ok",
-                Self::CanonicalReadback => "canonical-readback",
-                Self::Receipt => "receipt",
                 Self::BeforeRestore => "before-restore",
                 Self::AfterRestore => "after-restore",
                 Self::BeforeSdkConsume => "before-sdk-consume",
@@ -1820,10 +2016,11 @@ mod gate {
     }
 
     /// A stage-only *observation* checkpoint, enabled independently by
-    /// `AGENT_VM_TEST_ACQUIRE_GATE_DETAIL`. It reports and waits for a reply,
-    /// but only when a test explicitly asked for the fine-grained stages; the
-    /// guard/fault protocol above stays deterministic for tests that only need
-    /// the publication and validation boundaries.
+    /// `AGENT_VM_TEST_ACQUIRE_GATE_DETAIL`. It reports and waits for a reply for
+    /// the one lock-window observation (`cache-validated`) that a cross-process
+    /// shared-barrier test needs; the guard/fault protocol above stays
+    /// deterministic for tests that only need the publication and validation
+    /// boundaries.
     #[cfg(debug_assertions)]
     pub(super) fn detail(stage: Stage) -> Result<(), anyhow::Error> {
         if std::env::var_os("AGENT_VM_TEST_ACQUIRE_GATE_DETAIL").is_none() {
@@ -2275,6 +2472,7 @@ mod tests {
             cache: GlobalCache::new(directory).unwrap(),
             cache_dir: directory.to_path_buf(),
             registry_host: "localhost:5000".to_string(),
+            adapter: Arc::new(ProductionAdapter),
         }
     }
 
@@ -2486,6 +2684,7 @@ mod tests {
             cache: cache.clone(),
             cache_dir: directory.path().to_path_buf(),
             registry_host: "127.0.0.1:9".to_string(),
+            adapter: Arc::new(ProductionAdapter),
         };
         let target = OciTarget::parse(&format!("127.0.0.1:{port}/private:tag")).unwrap();
         assert!(matches!(

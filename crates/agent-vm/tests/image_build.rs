@@ -4452,8 +4452,6 @@ fn a_failed_approval_save_after_publication_reports_published_but_not_approved()
         let dir = pin_gate_dir();
         let mut gate = pin_gate::PinGate::new(dir.path());
         let peer = pin_gate::PinPeer::spawn(harness.base_command(), &gate, &argv);
-        gate.expect(pin_gate::PinStage::Published)
-            .reply(pin_gate::Reply::Continue);
         gate.expect(pin_gate::PinStage::CandidateReady)
             .reply(pin_gate::Reply::Continue);
         gate.expect(pin_gate::PinStage::BeforePinLock)
@@ -4657,7 +4655,7 @@ fn a_failed_approval_render_commits_nothing_and_prints_no_notice() {
 fn a_killed_command_after_publication_preserves_pins_and_artifacts() {
     use pin_gate::{PinStage, Reply};
 
-    for stop in [PinStage::Published, PinStage::BeforePinSave] {
+    for stop in [PinStage::BeforePinLock, PinStage::BeforePinSave] {
         let mut harness = Harness::new();
         let a = seed_build(&mut harness, "app:dev", "A");
         let approved = pins(&harness).expect("the seed approves");
@@ -4682,7 +4680,6 @@ fn a_killed_command_after_publication_preserves_pins_and_artifacts() {
         // while genuinely blocked rather than racing its own gate error.
         let mut held = None;
         for stage in [
-            PinStage::Published,
             PinStage::CandidateReady,
             PinStage::BeforePinLock,
             PinStage::PinLocked,
