@@ -212,8 +212,9 @@ a working Git and the built `harness`). It is in `script/test/ci-contracts.sh`.
 
 Several boot-free integration tests (`config_launch_driven.rs`,
 `mount_fork.rs`, `mount_protected_pi.rs`) deliberately place their project root
-under `CARGO_TARGET_TMPDIR` so `run::resolve_project_guest_path` mirrors the
-host path into the guest instead of falling back to `/workspace`; the mirrored
+under `CARGO_TARGET_TMPDIR` so `LaunchMounts::resolve_project_guest_path` in
+`launch_mounts.rs` mirrors the host path into the guest instead of falling back
+to `/workspace`; the mirrored
 path is what they assert on. `CARGO_TARGET_TMPDIR` is `<CARGO_TARGET_DIR>/tmp`,
 so pointing `CARGO_TARGET_DIR` at `/tmp`, `/run`, `/dev/shm` or `/var/run` — a
 common container and CI pattern — puts that root under a guest tmpfs prefix, and

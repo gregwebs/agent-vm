@@ -19,18 +19,15 @@ use clap::Args as ClapArgs;
 use microsandbox::Sandbox;
 
 use crate::boot_image::ImageArgs;
-use crate::config::{self, Tool};
+use crate::config::Tool;
 use crate::credential_resolver::CredentialPreflight;
 use crate::launch_notice::LaunchNotices;
 use crate::launch_target::LaunchTarget;
-use crate::mount;
 use crate::one_line;
 use crate::project::ProjectDir;
-use crate::protected_host_files::CoreHostSource;
 use crate::session::ProjectSession;
 use crate::session_runner::{HostIo, SessionLaunch};
 use crate::shell::guest_script_word;
-use crate::user;
 
 /// Environment variables agent-vm injects into *every* guest, regardless of
 /// agent or project. Listed in one place so the set is discoverable and
@@ -226,21 +223,6 @@ pub(crate) fn git_identity_notice(identity: Option<&crate::secrets::HostGitIdent
     }
 }
 
-/// Whether the guest can safely mirror a path: a path under one of the guest's
-/// tmpfs mounts would be wiped at boot, so `resolve_project_guest_path` falls
-/// back to `/workspace` there. `pub(crate)` because `git_metadata` asks the same
-/// question about a Git metadata directory (#535) instead of restating the
-/// prefix list.
-pub(crate) fn guest_path_is_safe(project: &Path) -> bool {
-    let s = match project.to_str() {
-        Some(s) => s,
-        None => return false,
-    };
-    !crate::guest_paths::TMPFS_GUEST_PREFIXES
-        .iter()
-        .any(|p| s == *p || s.starts_with(&format!("{p}/")))
-}
-
 /// Whether `s` is safe to place on the guest **kernel command line**.
 ///
 /// libkrun packs the guest workdir (`KRUN_WORKDIR=<path>`) into the kernel
@@ -261,46 +243,6 @@ pub(crate) fn guest_path_is_cmdline_safe(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Whether `s` can be carried into the guest as a mount point at all.
-///
-/// Mount specs travel via the boot-params side channel, framed as
-/// `KEY\tVALUE\n` lines. That transport is byte-transparent for everything
-/// except a control character — a TAB or newline in the path would break
-/// the framing, and other control bytes have no business in a mount point.
-/// Such a path can't be mirrored and falls back to `/workspace`.
-pub(crate) fn guest_path_is_mountable(s: &str) -> bool {
-    !s.chars().any(|c| c.is_control())
-}
-
-/// Decide the in-guest path to mirror the project at, plus a one-line
-/// reason when we had to fall back to `/workspace` (for the launch
-/// notice). The host bind always targets the real `project_dir`
-/// regardless; only the *guest-visible* path changes.
-///
-/// A non-ASCII or whitespace path is mirrored at its **real** location:
-/// the mount spec rides the boot-params side channel (not the cmdline),
-/// the mount-point dir is baked byte-for-byte into the rootfs, and the
-/// agent's cwd is delivered over the byte-safe exec channel. Only two
-/// things still force `/workspace`: a path under a guest tmpfs mount (see
-/// [`guest_path_is_safe`]) would be wiped at boot, and a path with control
-/// characters (see [`guest_path_is_mountable`]) can't be framed for the
-/// side channel.
-pub(crate) fn resolve_project_guest_path(
-    project_dir: &Path,
-    host_path: &str,
-) -> (String, Option<&'static str>) {
-    if !guest_path_is_safe(project_dir) {
-        ("/workspace".to_string(), Some("is under a tmpfs mount"))
-    } else if !guest_path_is_mountable(host_path) {
-        (
-            "/workspace".to_string(),
-            Some("contains control characters that can't be carried into the guest"),
-        )
-    } else {
-        (host_path.to_string(), None)
-    }
-}
-
 /// Absolute directories that must exist inside the guest rootfs before
 /// microsandbox can mount the project at its host path. Returns paths from
 /// shallowest to deepest, e.g. for `/home/boger/work/foo`:
@@ -308,31 +250,6 @@ pub(crate) fn resolve_project_guest_path(
 /// The leaf is included because microsandbox validates `workdir` against the
 /// rootfs at create time, *before* the bind mount is materialized — without
 /// the empty mount point dir it errors with "workdir does not exist in
-/// The host directory the guest reads as its Pi home, when a writable mount
-/// redefines `~/.pi` — in practice a `:fork` of the host's Pi home, whose data
-/// directory replaces the state-dir home the guest would otherwise read.
-///
-/// `None` means "the ordinary `<state>/pi` home": no mount at that guest path,
-/// or a read-only one. A mount that is writable *is* the guest's Pi home, so
-/// the caller writes the credential placeholder there; `protected_host_files`
-/// has already refused any live bind that would expose the host's real
-/// credential files.
-pub(crate) fn pi_home_host_root<'a>(
-    plan: &'a mount::PreparedMountPlan,
-    pi_home_guest: &Path,
-) -> Option<&'a Path> {
-    plan.volumes
-        .iter()
-        .find(|volume| volume.guest == pi_home_guest)
-        .and_then(|volume| match &volume.source {
-            // A fork of the guest Pi home is writable, so it *is* that home (the
-            // copy the guest writes credentials into).
-            mount::PreparedVolumeSource::WritableBind(host)
-            | mount::PreparedVolumeSource::Fork(host) => Some(host.as_path()),
-            mount::PreparedVolumeSource::ReadOnlyBind(_) => None,
-        })
-}
-
 /// guest". The bind mount then overlays this empty dir with the host's
 /// project contents at boot.
 pub(crate) fn mkdir_chain(project: &Path) -> Vec<String> {
@@ -1161,58 +1078,6 @@ pub(crate) fn inner_argv(tool: &Tool, tool_args: Vec<String>) -> Vec<String> {
     inner_args
 }
 
-// Keep home selection in the same constructor exercised by the subprocess test:
-// root mode must not discard raw HOME merely because Pi requires UTF-8.
-#[allow(clippy::too_many_arguments)] // the launch's own inputs, each a distinct context field
-pub(crate) fn launch_mount_context(
-    mount_store: PathBuf,
-    host_home: Option<PathBuf>,
-    core_guest_mounts: Vec<PathBuf>,
-    core_host_sources: Vec<CoreHostSource>,
-    persisted_home: crate::guest_home::PersistedHome,
-    stores: Vec<crate::protected_config_dir::Store>,
-    trusted_sources: Vec<PathBuf>,
-    project: &ProjectDir,
-) -> Result<mount::MountContext> {
-    let authority_home = config::host_home_dir().context("locating the authority home")?;
-    // D5/B4: the current project's pin store is *carried*, not inferred from the
-    // sibling stores the guard enumerates. The captured project plus the same
-    // authority HOME `config` discovery used is the one derivation, so the store
-    // measured first is the store this launch's pins came from.
-    let project_store = authority_home
-        .as_ref()
-        .map(|home| crate::project_config::project_dir(home, project));
-    Ok(mount::MountContext {
-        mount_store,
-        host_home,
-        authority_home,
-        account_home: user::account_home_dir(),
-        core_guest_mounts,
-        core_host_sources,
-        persisted_home,
-        stores,
-        trusted_sources,
-        project_store,
-    })
-}
-
-/// The host-only stores this launch writes besides the authority directory:
-/// this project's `.sessions` directory and the runtime's own `MSB_HOME`
-/// (ADR-0064). Both are measured *before* they exist, so a state root inside
-/// the project or under a writable `--mount` is refused rather than adopted.
-pub(crate) fn launch_stores(
-    session: &ProjectSession,
-) -> Result<Vec<crate::protected_config_dir::Store>> {
-    use crate::protected_config_dir::{Store, StorePurpose};
-    Ok(vec![
-        Store::new(StorePurpose::ProjectSessions, session.sessions_dir()),
-        Store::new(
-            StorePurpose::RuntimeState,
-            crate::msb_install::msb_home_dir()?,
-        ),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,84 +1089,6 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::time::Duration;
-
-    #[test]
-    fn raw_authority_home_selected() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-        let raw = PathBuf::from(OsString::from_vec(b"/agent-vm-m11a-home-\xff".to_vec()));
-        assert!(raw.to_str().is_none());
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("HOME", raw.as_os_str())
-            .env("AGENT_VM_M11A_CHILD", "1")
-            .args([
-                "--exact",
-                "run::tests::authority_home_selection_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // The child emits only a bounded test report, below pipe capacity.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("M11a child timed out");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{:?}", out);
-        assert!(String::from_utf8_lossy(&out.stdout).contains("M11A_RAW_AUTHORITY_HOME_OK"));
-    }
-
-    #[test]
-    fn authority_home_selection_child() {
-        use std::os::unix::ffi::OsStrExt;
-        if std::env::var_os("AGENT_VM_M11A_CHILD").as_deref() != Some(std::ffi::OsStr::new("1")) {
-            return;
-        }
-        assert!(user::resolve_guest_identity(true).unwrap().is_none());
-        let project = ProjectDir::from_path_for_tests(&std::env::current_dir().unwrap()).unwrap();
-        let context = launch_mount_context(
-            PathBuf::from("/agent-vm-m11a-unused-store"),
-            user::host_home_dir(),
-            Vec::new(),
-            Vec::new(),
-            crate::guest_home::PersistedHome::none(),
-            Vec::new(),
-            Vec::new(),
-            &project,
-        )
-        .unwrap();
-        let selected = context.authority_home.as_ref().expect("raw authority HOME");
-        assert!(selected.to_str().is_none());
-        assert_eq!(selected.as_os_str().as_bytes(), b"/agent-vm-m11a-home-\xff");
-        assert_ne!(context.host_home.as_ref(), Some(selected));
-        assert_ne!(context.account_home.as_ref(), Some(selected));
-        println!("M11A_RAW_AUTHORITY_HOME_OK");
-    }
-
-    /// A real, empty `$HOME` shared by every test in this binary: `prepare`
-    /// fails closed on a declared mount when `$HOME` is unset, and this is not
-    /// what these tests exercise. With no `~/.pi` it yields
-    /// `Severity::Advise` and no exposure for a source outside the home.
-    fn test_home() -> PathBuf {
-        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        HOME.get_or_init(|| tempfile::tempdir().unwrap())
-            .path()
-            .to_path_buf()
-    }
 
     /// The tools of the printed starter, for the argv tests below. Parsed via the
     /// same validated path as user input, from `agent-vm tools print`'s own
@@ -3039,7 +2826,7 @@ options ndots:2 timeout:1";
         assert!(!kept.iter().any(|l| deleted_by_sed(l)));
     }
 
-    // ── guest-path predicates / resolve_project_guest_path ───────
+    // ── guest-path predicates ────────────────────────────────────
 
     #[test]
     fn guest_path_is_cmdline_safe_accepts_plain_ascii_only() {
@@ -3057,21 +2844,6 @@ options ndots:2 timeout:1";
         assert!(!guest_path_is_cmdline_safe("/home/My Project"));
         assert!(!guest_path_is_cmdline_safe("/home/x\ty"));
         assert!(!guest_path_is_cmdline_safe("/home/x\u{7f}y"));
-    }
-
-    #[test]
-    fn guest_path_is_mountable_allows_non_ascii_and_space_not_control() {
-        // Mount points travel via the byte-transparent boot-params side
-        // channel, so non-ASCII and spaces are mountable.
-        assert!(guest_path_is_mountable("/home/boger/проект-тест"));
-        assert!(guest_path_is_mountable("/home/boger/😀proj"));
-        assert!(guest_path_is_mountable("/home/My Project"));
-        assert!(guest_path_is_mountable("/home/boger/work"));
-        // Control characters (TAB/newline/DEL) break the KEY\tVALUE\n
-        // framing and are rejected.
-        assert!(!guest_path_is_mountable("/home/x\ty"));
-        assert!(!guest_path_is_mountable("/home/x\ny"));
-        assert!(!guest_path_is_mountable("/home/x\u{7f}y"));
     }
 
     #[test]
@@ -3119,36 +2891,6 @@ options ndots:2 timeout:1";
         }
     }
 
-    #[test]
-    fn resolve_project_guest_path_mirrors_real_path_and_only_remaps_unmountable() {
-        // Plain ASCII path is mirrored 1:1 with no remap notice.
-        let (guest, reason) =
-            resolve_project_guest_path(Path::new("/home/boger/proj"), "/home/boger/proj");
-        assert_eq!(guest, "/home/boger/proj");
-        assert!(reason.is_none());
-
-        // Cyrillic, emoji, and space are now mirrored at their REAL path —
-        // the mount spec rides the side channel and the cwd the exec
-        // channel, so there's no /workspace fallback and no remap notice.
-        for p in ["/home/boger/проект", "/home/boger/😀p", "/home/My Project"] {
-            let (guest, reason) = resolve_project_guest_path(Path::new(p), p);
-            assert_eq!(guest, p, "{p:?} should be mirrored at its real path");
-            assert!(reason.is_none(), "{p:?} should not report a remap reason");
-        }
-
-        // A path under a guest tmpfs mount still remaps (would be wiped at
-        // boot), regardless of being otherwise ASCII-clean.
-        let (guest, reason) = resolve_project_guest_path(Path::new("/tmp/proj"), "/tmp/proj");
-        assert_eq!(guest, "/workspace");
-        assert!(reason.is_some_and(|r| r.contains("tmpfs")));
-
-        // A control character in the path can't be framed for the side
-        // channel → defensive /workspace fallback.
-        let (guest, reason) = resolve_project_guest_path(Path::new("/home/a\tb"), "/home/a\tb");
-        assert_eq!(guest, "/workspace");
-        assert!(reason.is_some_and(|r| r.contains("control characters")));
-    }
-
     // ── mkdir_chain ──────────────────────────────────────────────
 
     #[test]
@@ -3167,89 +2909,6 @@ options ndots:2 timeout:1";
     fn mkdir_chain_single_segment() {
         let chain = mkdir_chain(std::path::Path::new("/workspace"));
         assert_eq!(chain, vec!["/workspace"]);
-    }
-
-    // ── guest_path_is_safe ───────────────────────────────────────
-
-    #[test]
-    fn guest_path_safe_for_normal_paths() {
-        assert!(guest_path_is_safe(std::path::Path::new("/home/u/proj")));
-        assert!(guest_path_is_safe(std::path::Path::new("/workspace")));
-        assert!(guest_path_is_safe(std::path::Path::new("/opt/foo")));
-    }
-
-    #[test]
-    fn guest_path_unsafe_under_tmpfs_prefixes() {
-        // The guest tmpfs-mounts these at boot, wiping any bake-time
-        // mount point — so we can't mirror them.
-        assert!(!guest_path_is_safe(std::path::Path::new("/tmp")));
-        assert!(!guest_path_is_safe(std::path::Path::new("/tmp/anything")));
-        assert!(!guest_path_is_safe(std::path::Path::new("/run")));
-        assert!(!guest_path_is_safe(std::path::Path::new("/run/user/1000")));
-        assert!(!guest_path_is_safe(std::path::Path::new("/dev/shm")));
-        assert!(!guest_path_is_safe(std::path::Path::new("/var/run/foo")));
-    }
-
-    #[test]
-    fn guest_path_safe_for_lookalikes_outside_tmpfs() {
-        // /tmpfoo is NOT under /tmp/ — must remain safe.
-        assert!(guest_path_is_safe(std::path::Path::new("/tmpfoo")));
-        assert!(guest_path_is_safe(std::path::Path::new("/run-extra")));
-    }
-
-    /// #507: the guest's Pi home is a `:fork`'s `data` directory when the host's
-    /// `~/.pi` is forked there, so that — not `<state>/pi` — is where a
-    /// placeholder has to be written. A writable non-fork bind at the same guest
-    /// path is `None`: the caller then uses the state dir, and `prepare` never
-    /// lets a live bind of the Pi home reach here anyway.
-    #[test]
-    fn pi_home_host_root_resolves_the_fork_data_directory() {
-        let source = tempfile::tempdir().unwrap();
-        std::fs::write(source.path().join("settings.json"), "{}").unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let context = mount::MountContext {
-            mount_store: store.path().to_path_buf(),
-            authority_home: Some(test_home()),
-            account_home: None,
-            host_home: Some(test_home()),
-            core_guest_mounts: Vec::new(),
-            core_host_sources: Vec::new(),
-            persisted_home: crate::guest_home::PersistedHome::none(),
-            stores: Vec::new(),
-            trusted_sources: Vec::new(),
-            project_store: None,
-        };
-        let guest = PathBuf::from("/home/guest/.pi");
-
-        let raw = format!("{}:{}:fork", source.path().display(), guest.display());
-        let plan = mount::prepare(mount::parse_extra_mounts(&[raw]).unwrap(), &context).unwrap();
-        let resolved = pi_home_host_root(&plan, &guest).expect("a fork of the Pi home");
-        assert!(resolved.ends_with("data"), "{}", resolved.display());
-        assert!(
-            resolved.join("settings.json").is_file(),
-            "the fork's copied content is what the guest reads"
-        );
-
-        // A mount elsewhere is not the Pi home.
-        let other = format!("{}:/home/guest/other:fork", source.path().display());
-        let elsewhere =
-            mount::prepare(mount::parse_extra_mounts(&[other]).unwrap(), &context).unwrap();
-        assert!(pi_home_host_root(&elsewhere, &guest).is_none());
-
-        // A plain writable directory at the guest Pi home is the guest's Pi
-        // home too, so it is a valid root: whatever the guest reads must hold
-        // the placeholder. Read-only is not: the provider writes refreshed
-        // credentials back.
-        let plain = format!("{}:{}", source.path().display(), guest.display());
-        let directory =
-            mount::prepare(mount::parse_extra_mounts(&[plain]).unwrap(), &context).unwrap();
-        assert_eq!(
-            pi_home_host_root(&directory, &guest),
-            Some(source.path().canonicalize().unwrap().as_path())
-        );
-        let readonly = format!("{}:{}:ro", source.path().display(), guest.display());
-        let ro = mount::prepare(mount::parse_extra_mounts(&[readonly]).unwrap(), &context).unwrap();
-        assert!(pi_home_host_root(&ro, &guest).is_none());
     }
 
     /// The route table, pinned: only a direct **streamed** launch reserves the

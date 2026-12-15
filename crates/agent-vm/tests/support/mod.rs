@@ -51,7 +51,7 @@ pub fn workspace_tmpdir() -> PathBuf {
 /// with an actionable message if that lands under a guest tmpfs prefix.
 ///
 /// The boot-free harnesses deliberately place the project root under
-/// `CARGO_TARGET_TMPDIR` so `run::resolve_project_guest_path` mirrors it into
+/// `CARGO_TARGET_TMPDIR` so `LaunchMounts::resolve_project_guest_path` mirrors it into
 /// the guest at its real path — the shape every real user gets — instead of
 /// falling back to `/workspace`; their assertions pin that mirrored path. When
 /// `CARGO_TARGET_DIR` is itself under `/tmp` (a common container/CI pattern),

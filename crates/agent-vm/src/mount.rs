@@ -1,7 +1,8 @@
 //! `--mount HOST[:GUEST][:MODE][:MODE]...` parsing and the volume-builder
-//! preparation it feeds. [`parse_extra_mounts`] and [`prepare`] are the
-//! entry points `run.rs`'s `launch()` calls; everything else here is a
-//! private implementation detail of the mount contract.
+//! preparation it feeds. [`parse_extra_mounts`] and [`prepare`] are the entry
+//! points; production calls them through `LaunchMounts::prepare` (and the
+//! verified config parse entry points), and everything else here is a private
+//! implementation detail of the mount contract.
 //!
 //! The grammar ([`parse_mount_spec`]) and the claim rule ([`claim`]) are shared
 //! with verified user-config `mounts` (ADR-0046), which is why they are separate
@@ -21,13 +22,13 @@ use microsandbox::sandbox::MountBuilder;
 use rustix::fs::FileType;
 
 use crate::config::{quoted_path, quoted_str};
+use crate::guest_paths::guest_path_is_mountable;
 use crate::host_paths::flock_exclusive;
 #[cfg(test)]
 use crate::protected_host_files::CoreBind;
 use crate::protected_host_files::{
     CoreHostSource, ProtectedFile, ProtectedHostFiles, ResolvedRoot, Severity,
 };
-use crate::run::guest_path_is_mountable;
 use vstd::prelude::*;
 
 /// A recognized `--mount` mode keyword: `ro`, `rw`, `fork`, or `follow-links`
@@ -4403,6 +4404,9 @@ fn skip_notices(warnings: Vec<String>) -> Vec<String> {
     notices
 }
 
+/// `launch_mounts.rs` is the only production constructor/caller of this type;
+/// it stays `pub(crate)` only because `mount::prepare` accepts it across
+/// modules.
 #[derive(Debug)]
 pub(crate) struct MountContext {
     pub(crate) mount_store: PathBuf,
@@ -4444,7 +4448,10 @@ pub(crate) struct MountContext {
 /// than relying on its later builder validation after host state was touched.
 fn normalize_guest(raw: &str) -> Result<PathBuf> {
     use std::path::Component;
-    if raw == "/" || raw.contains([':', ';', ',']) || !crate::run::guest_path_is_mountable(raw) {
+    if raw == "/"
+        || raw.contains([':', ';', ','])
+        || !crate::guest_paths::guest_path_is_mountable(raw)
+    {
         anyhow::bail!("--mount guest path {raw:?} is not mountable");
     }
     let path = Path::new(raw);

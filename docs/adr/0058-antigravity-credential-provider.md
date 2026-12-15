@@ -100,7 +100,8 @@ not needed by the guest, since an `auth.json` entry alone is sufficient.
   stale host token costs one refresh round-trip, not a relaunch.
 - The placeholder's home is now a launch input. A future provider whose
   credential document lives in a host-visible tree needs the same treatment,
-  and `run::pi_home_host_root` is where it is expressed.
+  and `PreparedMounts::pi_home_host_root` (computed by `LaunchMounts::prepare`)
+  is where it is expressed.
 
 ## Alternatives considered
 

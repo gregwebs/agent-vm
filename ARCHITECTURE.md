@@ -57,9 +57,11 @@ crates/agent-vm/src/
 ├── network.rs              # published ports, proxy notice, launch Plan, LivePolicyPlan (ADR-0066)
 ├── network_requests.rs     # tool requests: parse, coverage report (never authority)
 ├── mount.rs                # --mount grammar and volume wiring
+├── guest_paths.rs          # shared guest-path predicates: tmpfs-safe and mountable spellings
 ├── config_mounts.rs        # every tier's `mounts` + `[mount_sets]`: schema, `~/` and `./` hosts, load-time claim
 │   └── sets.rs             #   the set graph: names, references, cycles, indexed bounded closures
 ├── mount_selection.rs      # one launch's declarations: adopted config defaults, then argv (paths or `set:` lookups)
+├── launch_mounts.rs        # pre-session mount preparation: select -> discover -> prepare -> verify
 ├── config_authority.rs     # ADR-0040 verified read: one gate for [network], mounts,
 │                           #   mount_sets and egress_sets (four presence triggers)
 ├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
@@ -207,25 +209,29 @@ A launch is one pass, and the ordering is load-bearing:
    before every side effect: `main` has already captured credentials and set up
    `msb`/the runtime. What it guarantees is that no later stage reads a catalog
    entry at multiple sites, and that a `Direct` target reads none at all.
-4. Still inside `run::launch`, in order: image selection, the network plan,
-   the launch's mount selection (`mount_selection::select`: the adopted
-   config `mounts` defaults unless `--no-config-mounts`, then argv `--mount`,
-   whose `set:` references resolve through the load's `LaunchScope`),
-   `git_metadata::discover` (the automatic Git metadata mounts for a linked
-   worktree at the launch directory; it reads `.git`, `commondir` and two `HEAD`s
-   and writes nothing, so it stays on the near side of the fork boundary —
-   [ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md)) and
-   `mount::prepare` (which owns the side-effect-free topology rejection and the
-   persisted guest-HOME collision, and publishes forks only after both pass),
-   the guest-HOME links and the root-mode decision; `session` derives the project
-   hash, state dir, and sandbox name from the cwd; then `ensure_msb_home` (which
-   opens Microsandbox state), `msb_preflight` refusing a `msb.db` newer than the
-   bundled schema, the socket-path fit check, the legacy Pi-home migration and
-   the banner.
+4. `run::launch` delegates the pre-boot assembly to `LaunchPlan::prepare` and
+   then calls `boot` on the returned plan. `LaunchPlan::prepare` runs, in order:
+   the network plan, guest-HOME links, the guest identity, and
+   `ProjectSession::for_project`; then `LaunchMounts::prepare` (state stores and
+   UTF-8 project path; guest/Pi HOME and core volumes; `mount_selection::select`:
+   the adopted config `mounts` defaults unless `--no-config-mounts`, then argv
+   `--mount`, whose `set:` references resolve through the load's `LaunchScope`;
+   `git_metadata::discover`: the automatic Git metadata mounts for a linked
+   worktree at the launch directory, reads only, so it stays on the near side of
+   the fork boundary — [ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md);
+   `mount::prepare`: side-effect-free topology rejection and the persisted
+   guest-HOME collision, then fork publication; `verify_prepared`; and the
+   Pi-home lookup); then the `github_repos` gate, runtime preflight and
+   launch-build, `LiveSession::start`, the legacy Pi-home migration, banner and
+   boot notice, `ensure_dirs` and guest-HOME provisioning, core host-path
+   canonicalization, and the remap/Git/mount notices.
 5. `main`'s deferred credential preflight resolves the requirements, then
    `secrets` captures the target's requested host credentials into host-only
    files and writes placeholder credentials into the guest state dir. A `Direct`
-   target requests nothing, so nothing is captured or written for it.
+   target requests nothing, so nothing is captured or written for it. After
+   credential refresh and gh/git config, late image acquisition
+   (`image_pin::prepare_unpinned`/`prepare_selected`) prepares the selected or
+   built image before the builder runs.
 6. The sandbox is built and created — image, mounts, guest user, PATH, network
    plan, then the credential-injection overlay.
 7. The agent runs, attached to a PTY or through a streaming exec.
@@ -476,11 +482,15 @@ config.toml ──read──> RawConfig              config.toml ──read─�
                                                                       (~/ expansion, shared grammar,
                                                                        names → refs → cycles → closures,
                                                                        then defaults claim; NO source I/O)
-argv --mount ──> parse_selector              mount_selection::select(user, policy, &args.mount)
-             (path | exact set name)           → MountRequests [defaults…, cli…] with origins
-                 └─ run.rs: persist check      → mount::prepare(requests, ctx{.., persisted_home})
-                    AFTER prepare_forks            claim → protections → … → validate_plan
-                                                   → persisted-HOME check → prepare_forks
+argv --mount ──> parse_selector              LaunchMounts::prepare
+             (path | exact set name)           → mount_selection::select(user, policy, &args.mount)
+                 └─ run.rs: persist check          → MountRequests [defaults…, cli…] with origins
+                    AFTER prepare_forks            → git_metadata::discover(selected)
+                                                   → mount::prepare(requests, ctx{.., persisted_home})
+                                                        claim → protections → … → validate_plan
+                                                        → persisted-HOME check (inside mount::prepare)
+                                                        → prepare_forks
+                                                   → verify_prepared
 ```
 
 **Measurement and enforcement are two things.** `verify` runs on every user read,
@@ -506,11 +516,12 @@ the reading of a refusal does not depend on which source declared the mount
 
 `fork` is an eager, project-scoped copy rather than a live bind. `mount::prepare`
 owns parsing, READY-first policy and topology validation, host-side copying, and
-publication; `run` receives only typed prepared volumes and does not re-stat or
-reinterpret them. That deep single interface matters: a READY fork is selected
-before any source access, every deterministic policy/topology rejection happens
-before the first state mutation, and launch never reclassifies a path after
-policy has been decided.
+publication; `launch_mounts` hands `LaunchPlan::prepare` only `PreparedMounts`'
+typed prepared volumes, and the launcher does not re-stat or reinterpret them.
+That deep single interface matters: a READY fork is selected before any source
+access, every deterministic policy/topology rejection happens before the first
+state mutation, and launch never reclassifies a path after policy has been
+decided.
 
 ```text
 source directory
@@ -551,7 +562,8 @@ retained lifecycle and reset details.
 **Authority directories must not be guest-writable.** `protected_config_dir.rs`
 encapsulates the resolution walk, prospective anchor/name comparison and four
 contracted kernels behind measurement and three checks. `mount::prepare` uses
-it before state creation; run supplies raw authority HOME and the account home.
+it before state creation; `launch_mounts` supplies raw authority HOME and the
+account home.
 Unlike the Pi guard, it is unconditional, protects lookup directories, and
 exempts read-only/fork sources. See [ADR-0038](docs/adr/0038-config-dir-exposure-guard.md).
 
@@ -559,7 +571,7 @@ exempts read-only/fork sources. See [ADR-0038](docs/adr/0038-config-dir-exposure
 and whether a given mount is one of the ways they would, is one deep module:
 `protected_host_files.rs` measures a route set per launch and answers three
 questions — would this root expose one, where would it appear, and is this root
-inside Pi's home. `mount::prepare` is the only caller; `run.rs` never sees a
+inside Pi's home. `mount::prepare` is the only caller; the launcher never sees a
 `dev`/`ino`, a route, or Pi's layout.
 
 Two responses, because the mount families differ in kind. A **live bind** —
