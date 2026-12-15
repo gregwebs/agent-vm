@@ -140,6 +140,17 @@ impl std::fmt::Display for Allowance {
         }
     }
 }
+impl serde::Serialize for Allowance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<'de> serde::Deserialize<'de> for Allowance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
 impl EgressAllowance {
     pub(crate) fn parse(text: &str) -> Result<Self, AllowanceError> {
         if text.is_empty() {
@@ -888,6 +899,42 @@ mod tests {
         }
     }
     // Independent: the expected source and permission are enumerated, not derived by resolve.
+    #[test]
+    fn allowance_serde_uses_the_canonical_display_string() {
+        for text in [
+            "203.0.113.10",
+            "tcp://[203.0.113.10/32]:443",
+            "udp://[2001:db8::/32]:53",
+            "api.example.com",
+            "tcp://api.example.com:8443",
+        ] {
+            let allowance = Allowance::parse(text).unwrap();
+            let value = serde_json::to_value(&allowance).unwrap();
+            assert_eq!(value, serde_json::json!(allowance.to_string()), "{text}");
+            assert_eq!(
+                serde_json::from_value::<Allowance>(value).unwrap(),
+                allowance,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowance_deserialization_rejects_non_strings_and_invalid_destinations() {
+        for invalid in [
+            serde_json::json!("https://api.example.com"),
+            serde_json::json!("10.0.0.0/33"),
+            serde_json::json!(""),
+            serde_json::json!(10),
+            serde_json::json!({"destination": "api.example.com"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Allowance>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_grant_matches_the_nine_row_table() {
         use GrantSource::*;

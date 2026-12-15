@@ -10,6 +10,28 @@ the non-interactive approval) and
 revision fence). Part A of #739 shipped `config show` and `config rm` in 0.8.9;
 part C shipped `config edit` in 0.8.19 (Decision 6).
 
+**Amended in 0.8.26 by #863.** Decision 3's fence re-reads the reviewed
+revision through the store descriptor its locks were taken in
+(`ProjectConfigStore::commit_fenced_pins`), not by pathname. A store renamed
+aside and replaced by a same-bytes copy after the first revision check and
+before the final store-name check now refuses as a displaced pin store
+(`Displaced`) rather than as a replaced config (`ConfigReplaced`), provided
+the commit reaches that final check; an unchanged batch can return success
+earlier (for example when another commit already recorded the reviewed digest)
+without writing `pins.json`. An earlier swap can return `IncarnationChanged`,
+and a later swap is not covered. A refusal records no approval (`pins.json` is
+not written), though the commit may already have taken `config.lock` and
+staged snapshots in the held store. Decision 5 is not enforced by type across
+the whole decision: `ProjectConfigStore::refuse_live_removal` returns a
+point-in-time `NoLiveRemoval` witness that carries no lock and checks tier
+association only in debug builds. `config diff` and `config approve` require
+it for pinned-source inspection; `config edit` requires it for its initial
+base snapshot, for the post-save advisory snapshot and the validation that
+consumes that same witness, and for the reload validation after an approval,
+but its retries take a plain snapshot; `config show` loads without it. The
+type does not require a fresh check for each gated read, and does not exclude
+a concurrent `config rm`.
+
 ## Context
 
 ADR-0077 made approval a bounded foreground review reached only from a launch.

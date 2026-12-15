@@ -181,7 +181,8 @@ The in-guest `$HOME` for the current mode. **Non-root (default):** the
 mirrored host `$HOME` path — a real bind mount of `<state_dir>/home`,
 provisioned host-side by `ProjectSession::provision_guest_home`; mirroring the
 literal host path keeps `$HOME`-relative paths interpretable on the host.
-**Root:** `/root`, with dotfile symlinks baked by `run.rs`'s `.patch()` block.
+**Root:** `/root`, with dotfile symlinks lowered into rootfs patches by
+`PreparedMounts::finalize_for_session` in `launch_mounts.rs`.
 Both modes consume the single `credential_provider::guest_home_links()` mapping
 so they cannot drift. See
 [ADR-0002](docs/adr/0002-mirror-host-home-and-username.md).
@@ -680,6 +681,20 @@ The permanent `pins.lock` inode in the project config store that serializes sour
 ## Config coordination lock
 
 The verified permanent `config.lock` inode that serializes project-config publication; it is not `config.toml` and is never a source-pin lock.
+
+## Authority manifest
+
+A host-managed JSON authority file read through the shared read kernel
+`crates/agent-vm/src/authority_manifest.rs`: `allowances.json`, `pins.json` or
+`github-repos.json`. The kernel owns the shared damage classification and
+refusal clauses; each store keeps its own bound, decoder, damage types, write
+sentences and policy. The source pin store (`pins.json`) keeps its 64-byte
+loose window probe (the first `"v"` in the prefix) for an oversized `pins.json`
+— a file within the bound is judged by the pin decoder — so an ordinary
+`config rm` still refuses an oversized manifest that window calls newer instead
+of deleting it as damage.
+
+_Not the same as_ `config.toml`, snapshots, lock files or the refusal log.
 
 ## Config snapshot
 

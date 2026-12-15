@@ -238,8 +238,9 @@ pub const GENERIC_HOME_LINKS: &[HomeLink] = &[
 ///
 /// Shared source-of-truth for both guest-user modes, so they cannot drift:
 /// root mode bakes these as `/root/<home_relative> ->
-/// /agent-vm-state/<state_relative>` rootfs symlinks via `run.rs`'s
-/// `.patch()` block, and non-root mode wires the *same* mapping up host-side
+/// /agent-vm-state/<state_relative>` rootfs symlinks via the patches lowered by
+/// `PreparedMounts::finalize_for_session` in `launch_mounts.rs`, and non-root
+/// mode wires the *same* mapping up host-side
 /// in [`crate::session::ProjectSession::provision_guest_home`] (its HOME
 /// lives under the `/agent-vm-state` runtime bind mount, which shadows
 /// anything `.patch()` bakes at that path). See ADR-0002.

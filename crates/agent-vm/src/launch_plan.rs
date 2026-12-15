@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -26,17 +26,18 @@ use crate::credential_resolver::{
 };
 use crate::direct_terminal::DirectIo;
 use crate::image_contract;
+use crate::launch_mounts::{
+    BuilderParts, CoreBind, ExtraBind, ExtraBindAccess, LaunchMountDeclarations, LaunchMountInputs,
+    LaunchMounts, LaunchProject, RootfsPatch, RootfsPatches,
+};
 use crate::launch_notice::LaunchNotices;
 use crate::launch_target::{LaunchTarget, ProgramGuard};
-use crate::mount::{self, MountRequests};
 use crate::one_line;
 use crate::project::ProjectDir;
-use crate::protected_host_files::CoreHostSource;
 use crate::run::{
     Args, GUEST_ALWAYS_ENV, boot_notice, creds_notice, git_identity_notice,
-    guest_path_is_cmdline_safe, image_config_env, launch_banner, launch_mount_context,
-    launch_stores, mkdir_chain, pi_home_host_root, reap_stale_project_sandboxes, repo_scope_notice,
-    resolve_project_guest_path,
+    guest_path_is_cmdline_safe, image_config_env, launch_banner, reap_stale_project_sandboxes,
+    repo_scope_notice,
 };
 use crate::session::ProjectSession;
 use crate::session_control::LiveSession;
@@ -327,6 +328,19 @@ impl AgentShellLine<'_> {
     /// Direct-launch guard: a real `PATH` search after the hook, keeping the
     /// looked-up pathname bytes intact, then 127 (not found) versus 126 (found
     /// but not executable).
+    ///
+    /// Clearing the hash before the lookup stops a hook's stale hash entry from
+    /// deciding resolution (`type -P` answers from the hash table). Nothing the
+    /// guard runs itself repopulates the table — the lookup is a command
+    /// substitution and only builtins follow — but a hook's `DEBUG` trap runs
+    /// between the guard's own commands: one that fires after the lookup can
+    /// `hash -p` the looked-up name and make `exec` run a pathname the checks
+    /// never saw, so the clear is repeated after the checks. A trap can fire
+    /// between that last clear and `exec` too, where code the hook can run
+    /// substitutes a program regardless. `|| builtin :` discards `hash -r`'s one
+    /// failure mode — a hook's `set +h`, where the table is ignored anyway —
+    /// because a hook's `set -e` would otherwise abort with a bare status 1 and
+    /// no direct diagnostic.
     fn direct_guard(&self) -> String {
         let command = guest_script_word(self.command);
         let not_found = guest_script_word(&format!(
@@ -363,6 +377,7 @@ impl AgentShellLine<'_> {
              \tbuiltin printf '%s\\n' {not_executable} >&2\n\
              \texit {unrunnable}\n\
              fi\n\
+             builtin hash -r 2>/dev/null || builtin :\n\
              unset _avm_command _avm_external _avm_lookup_status",
             missing = crate::launch_target::DIRECT_NOT_FOUND_EXIT,
             unrunnable = crate::launch_target::DIRECT_NOT_EXECUTABLE_EXIT,
@@ -593,6 +608,15 @@ pub(crate) struct LaunchInputs<'a> {
     pub(crate) stdin_is_terminal: bool,
 }
 
+/// Whether the GitHub repo gate may use the process foreground terminal.
+/// Production always detects; the test-only `AbsentTerminal` variant exercises
+/// the deterministic noninteractive refusal through `resolve_for_launch_with`.
+enum RepoApproval {
+    Detect,
+    #[cfg(test)]
+    AbsentTerminal,
+}
+
 /// Assembled pre-boot specification for a single launch.
 pub(crate) struct LaunchPlan {
     config: microsandbox::sandbox::SandboxConfig,
@@ -644,6 +668,14 @@ impl LaunchPlan {
         inputs: LaunchInputs<'_>,
         notices: &mut LaunchNotices<W>,
     ) -> Result<Self> {
+        Self::prepare_with_repo_approval(inputs, notices, RepoApproval::Detect).await
+    }
+
+    async fn prepare_with_repo_approval<W: std::io::Write>(
+        inputs: LaunchInputs<'_>,
+        notices: &mut LaunchNotices<W>,
+        repo_approval: RepoApproval,
+    ) -> Result<Self> {
         #[cfg(test)]
         let mut notices = notices.record();
 
@@ -674,92 +706,46 @@ impl LaunchPlan {
         let root_mode =
             user::should_run_root(inputs.args.root, env::var("AGENT_VM_ROOT").ok().as_deref());
         let guest_identity = user::resolve_guest_identity(root_mode)?;
-        let guest_home_path = guest_identity
-            .as_ref()
-            .map(|identity| PathBuf::from(identity.host_home()))
-            .unwrap_or_else(|| PathBuf::from("/root"));
-        let pi_home_guest = guest_home_path.join(".pi");
-        let mount_home = user::host_home_dir();
 
         let session = ProjectSession::for_project(inputs.project)?;
-        let host_path = session
-            .project_dir
-            .to_str()
-            .context("project path contains non-UTF-8 bytes; not supported")?;
-        let (project_guest_path, remap_reason) =
-            resolve_project_guest_path(&session.project_dir, host_path);
-        let mut core_volumes = user::core_dir_volumes(
-            guest_identity
-                .as_ref()
-                .map(|gi| (gi.host_home(), session.guest_home_dir())),
-            &project_guest_path,
-            &session.project_dir,
-            &session.state_dir,
-        );
-        let core_guest_mounts: Vec<PathBuf> = core_volumes
-            .iter()
-            .map(|volume| PathBuf::from(&volume.guest_path))
-            .collect();
-        let core_host_sources: Vec<PathBuf> = core_volumes
-            .iter()
-            .filter(|volume| volume.bind != crate::protected_host_files::CoreBind::ProjectDir)
-            .map(|volume| crate::git_metadata::canonical_host_source(&volume.host_path))
-            .collect();
-        let mount_context = launch_mount_context(
-            session.mount_store_dir(),
-            mount_home,
-            core_guest_mounts.clone(),
-            core_volumes
-                .iter()
-                .map(|volume| CoreHostSource::new(volume.bind, volume.host_path.clone()))
-                .collect(),
-            crate::guest_home::PersistedHome::new(guest_home_path, &home_links),
-            launch_stores(&session)?,
-            inputs.trusted_sources,
-            inputs.project,
-        )?;
-        let mut selection = crate::mount_selection::select(
-            crate::mount_selection::AutomaticMounts {
+        let mounts = LaunchMounts::prepare(LaunchMountInputs {
+            project: LaunchProject::new(inputs.project, &session)?,
+            guest_identity: guest_identity.as_ref(),
+            home_links: &home_links,
+            declarations: LaunchMountDeclarations {
                 user: inputs.user_mounts,
                 tool: grant.mounts(),
                 sets: Some(&inputs.set_scopes.mounts),
+                config_policy: config_mount_policy,
+                git_mode: git_mount_mode,
+                cli: &inputs.args.mount,
             },
-            config_mount_policy,
-            &inputs.args.mount,
-        )?;
-        let git_metadata = crate::git_metadata::discover(
-            git_mount_mode,
-            crate::git_metadata::LaunchTopology {
-                project_dir: &session.project_dir,
-                project_guest: Path::new(&project_guest_path),
-                core_guest_mounts: &core_guest_mounts,
-                core_host_sources: &core_host_sources,
-                selected: selection.requests(),
-            },
-        )?;
-        let preparation_context = selection.preparation_context();
-        let (git_requests, git_report) = git_metadata.into_parts();
-        let mut mount_requests = selection.take_requests().into_inner();
-        mount_requests.extend(git_requests);
-        let mount_plan = mount::prepare(MountRequests::new(mount_requests), &mount_context)
-            .map_err(|error| {
-                let error = if error.is::<crate::guest_home::PersistCollision>() {
-                    error
-                } else {
-                    error.context(preparation_context)
-                };
-                git_report.annotate(error)
-            })?;
-        git_report.verify_prepared(&mount_plan)?;
+            trusted_sources: inputs.trusted_sources,
+        })?;
+        let project_guest_path = mounts.project_guest_path().to_owned();
+        let project_host_path = mounts.project_host_path().to_owned();
+        let remap_reason = mounts.remap_reason();
         let authority_home = crate::config::host_home_dir()?;
-        let resolved_repos =
-            crate::github_repos::resolve_for_launch(crate::github_repos::LaunchRepoInputs {
-                no_git: inputs.args.no_git,
-                cli_repos: &inputs.args.repo,
-                project: inputs.project,
-                home: authority_home.as_deref(),
-                repo_scan_roots: &mount_plan.repo_scan_roots,
-            })?;
+        let repo_inputs = crate::github_repos::LaunchRepoInputs {
+            no_git: inputs.args.no_git,
+            cli_repos: &inputs.args.repo,
+            project: inputs.project,
+            home: authority_home.as_deref(),
+            repo_scan_roots: mounts.repo_scan_roots(),
+        };
+        let resolved_repos = match repo_approval {
+            RepoApproval::Detect => crate::github_repos::resolve_for_launch(repo_inputs)?,
+            #[cfg(test)]
+            RepoApproval::AbsentTerminal => {
+                let mut render = std::io::sink();
+                crate::github_repos::resolve_for_launch_with(
+                    repo_inputs,
+                    None,
+                    &mut render,
+                    crate::github_repos::current_unix_ms(),
+                )?
+            }
+        };
 
         let image_source = match inputs.image {
             ImageAcquisition::Production(boot_plan) => {
@@ -807,15 +793,7 @@ impl LaunchPlan {
                 .provision_guest_home(&home_links)
                 .context("provisioning non-root guest HOME")?;
         }
-        for volume in &mut core_volumes {
-            volume.host_path = volume.host_path.canonicalize().with_context(|| {
-                format!(
-                    "canonicalizing core bind source {} for {}",
-                    one_line::path(&volume.host_path),
-                    one_line::path(Path::new(&volume.guest_path))
-                )
-            })?;
-        }
+        let finalized = mounts.finalize_for_session()?;
         if image_source.should_reap_stale_sandboxes() {
             reap_stale_project_sandboxes(&session.project_hash).await;
         }
@@ -829,18 +807,12 @@ impl LaunchPlan {
         if let Some(reason) = remap_reason {
             notices.emit(format!(
                 "==> Project path {} {reason}; mounting at /workspace instead",
-                one_line::text(host_path)
+                one_line::text(project_host_path.as_str())
             ))?;
         }
-        let mut patch_builder_steps = mkdir_chain(Path::new(&project_guest_path));
 
-        if let Some(notice) = git_report.notice() {
-            notices.emit(notice)?;
-        }
-        for line in
-            crate::mount_section::lines(selection.sources(), &mount_plan, &session.sandbox_name)
-        {
-            notices.emit(line)?;
+        for line in finalized.notices() {
+            notices.emit(line.as_str())?;
         }
 
         for warning in resolved_repos.warnings {
@@ -865,7 +837,7 @@ impl LaunchPlan {
                 replaced: launch_credentials.replaced(),
                 github_egress: use_github,
             },
-            pi_home_host_root(&mount_plan, &pi_home_guest),
+            finalized.pi_home_host_root(),
         )
         .context("snapshotting host credentials")?;
 
@@ -926,8 +898,13 @@ impl LaunchPlan {
             .pull_policy(prepared.pull_policy())
             .workdir(krun_workdir);
         builder = inputs.resources.apply_to(builder);
-        for volume in core_volumes {
-            builder = builder.volume(volume.guest_path, |m| m.bind(volume.host_path));
+        let BuilderParts {
+            core_binds,
+            extra_binds,
+            rootfs_patches,
+        } = finalized.into_builder_parts();
+        for CoreBind { guest, host } in core_binds {
+            builder = builder.volume(guest, |m| m.bind(host));
         }
 
         let exec_user = guest_identity
@@ -936,70 +913,48 @@ impl LaunchPlan {
             .to_owned();
         builder = builder.user(exec_user.clone());
 
-        let mut extra_mount_mkdirs: Vec<String> = Vec::new();
-        for volume in &mount_plan.volumes {
-            let guest = volume.guest.clone();
-            let guest_str = guest
+        for ExtraBind {
+            guest,
+            host,
+            access,
+        } in extra_binds
+        {
+            let guest = guest
                 .to_str()
                 .context("--mount guest path must be UTF-8")?
                 .to_owned();
-            match &volume.source {
-                mount::PreparedVolumeSource::WritableBind(host)
-                | mount::PreparedVolumeSource::Fork(host) => {
-                    let host = host.clone();
-                    builder =
-                        builder.volume(guest_str, move |m| m.bind(host).follow_root_symlinks(true));
+            builder = match access {
+                ExtraBindAccess::Writable => {
+                    builder.volume(guest, move |m| m.bind(host).follow_root_symlinks(true))
                 }
-                mount::PreparedVolumeSource::ReadOnlyBind(host) => {
-                    let host = host.clone();
-                    builder = builder.volume(guest_str, move |m| {
-                        m.bind(host).follow_root_symlinks(true).readonly()
-                    });
-                }
-            }
-            match volume.node_kind {
-                mount::PreparedNodeKind::Directory => {
-                    extra_mount_mkdirs.extend(mkdir_chain(&guest));
-                }
-                mount::PreparedNodeKind::File => {
-                    if let Some(parent) = guest.parent() {
-                        extra_mount_mkdirs.extend(mkdir_chain(parent));
-                    }
-                }
-            }
+                ExtraBindAccess::ReadOnly => builder.volume(guest, move |m| {
+                    m.bind(host).follow_root_symlinks(true).readonly()
+                }),
+            };
         }
+        let RootfsPatches {
+            mount_mkdirs,
+            session: session_patches,
+        } = rootfs_patches;
         builder = builder.patch(|mut patch| {
-            for parent in extra_mount_mkdirs.drain(..) {
-                patch = patch.mkdir(parent, None);
+            for path in mount_mkdirs {
+                patch = patch.mkdir(path, None);
             }
             patch
         });
-        let mut builder = builder.patch(|mut p| {
-            for parent in patch_builder_steps.drain(..) {
-                p = p.mkdir(parent, None);
+        let mut builder = builder.patch(|mut patch| {
+            for op in session_patches {
+                patch = match op {
+                    RootfsPatch::Mkdir(path) => patch.mkdir(path, None),
+                    RootfsPatch::Symlink {
+                        target,
+                        link,
+                        replace,
+                    } => patch.symlink(target, link, replace),
+                    RootfsPatch::Append { path, content } => patch.append(path, content),
+                };
             }
-            if root_mode {
-                for dir in crate::guest_home::link_parent_dirs(&home_links) {
-                    p = p.mkdir(format!("/root/{}", dir.display()), None);
-                }
-                for link in &home_links {
-                    p = p.symlink(
-                        link.guest_target(),
-                        format!("/root/{}", link.home_relative.display()),
-                        true,
-                    );
-                }
-                p
-            } else {
-                let gi = guest_identity
-                    .as_ref()
-                    .expect("non-root mode always resolves a guest identity");
-                p = p.append("/etc/passwd", user::passwd_append_line(gi));
-                if let Some(line) = user::group_append_line(gi.gid) {
-                    p = p.append("/etc/group", line);
-                }
-                p
-            }
+            patch
         });
 
         for note in launch_credentials.notes() {
@@ -1243,6 +1198,7 @@ impl LaunchPlan {
 mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use clap::Parser as _;
@@ -1256,6 +1212,7 @@ mod tests {
     use crate::direct_terminal::DirectIo;
     use crate::launch_target::{CatalogGrant, DirectCommand};
     use crate::secret_store::{Resolved, ServiceName};
+    use crate::test_fixtures::{assert_absent, chain};
 
     mod ignore_acceptance;
     use crate::config_sets::scope::SetScopes;
@@ -1268,35 +1225,47 @@ mod tests {
     }
 
     impl TestEnv {
+        /// Isolates state writes and the session/mount/runtime stores under the
+        /// fixture root; production protection still measures the real account
+        /// home and host reads by design.
         fn new() -> Self {
+            let root = Self::scratch_root();
+            let project_dir = root.path().join("project");
+            Self::from_scratch_root(root, project_dir)
+        }
+
+        fn new_with_project_path(project_dir: PathBuf) -> Self {
+            let root = Self::scratch_root();
+            Self::from_scratch_root(root, project_dir)
+        }
+
+        fn scratch_root() -> tempfile::TempDir {
             // A launch derives the runtime's control socket under this root, and
             // `sun_path` is 103 bytes on macOS, so the fixture's own root has to
             // be short. Inheriting a per-user `$TMPDIR` (`/var/folders/…`) made
             // prepare refuse before boot (#897).
-            let root = tempfile::Builder::new()
+            tempfile::Builder::new()
                 .prefix("avm-lp-")
                 .tempdir_in("/tmp")
-                .expect("a short fixture root under /tmp");
+                .expect("a short fixture root under /tmp")
+        }
+
+        fn from_scratch_root(root: tempfile::TempDir, project_dir: PathBuf) -> Self {
             let home = root.path().join("home");
             let state = root.path().join("state");
+            let state_root = state.join("agent-vm");
             let config = root.path().join("config");
             let msb_home = root.path().join("msb");
-            let project_dir = root.path().join("project");
-            for dir in [
-                &home,
-                &state,
-                &state.join("agent-vm"),
-                &config,
-                &msb_home,
-                &project_dir,
-            ] {
+            for dir in [&home, &state, &state_root, &config, &msb_home] {
                 std::fs::create_dir_all(dir).unwrap();
             }
+            std::fs::create_dir_all(&project_dir).unwrap();
             let mut guard = crate::test_env::guard();
             guard.set_var("HOME", &home);
             guard.set_var("XDG_STATE_HOME", &state);
             guard.set_var("XDG_CONFIG_HOME", &config);
             guard.set_var("MSB_HOME", &msb_home);
+            guard.set_var("AGENT_VM_STATE_DIR", &state_root);
             guard.remove_var("AGENT_VM_ROOT");
             guard.remove_var(crate::access_prompt::SETTING);
             guard.remove_var(crate::notify::NO_NOTIFICATIONS_SETTING);
@@ -1310,6 +1279,15 @@ mod tests {
                 home,
                 project,
             };
+            let session = ProjectSession::for_project(&env.project).unwrap();
+            assert!(session.state_dir.starts_with(env._root.path()));
+            assert!(session.mount_store_dir().starts_with(env._root.path()));
+            assert!(session.sessions_dir().starts_with(env._root.path()));
+            assert!(
+                crate::msb_install::msb_home_dir()
+                    .unwrap()
+                    .starts_with(env._root.path())
+            );
             // The production preflight names the byte budget; asserting it here
             // makes an over-long fixture fail as itself instead of as an opaque
             // prepare error deep in the launch (#897).
@@ -1421,6 +1399,47 @@ mod tests {
         preflight: CredentialPreflight,
         stdin_is_terminal: bool,
     ) -> (Result<LaunchPlan>, Vec<u8>) {
+        prepare_with_sink_for_repo_approval(
+            env,
+            target,
+            stub,
+            args,
+            preflight,
+            stdin_is_terminal,
+            RepoApproval::Detect,
+        )
+        .await
+    }
+
+    async fn prepare_with_sink_without_repo_terminal(
+        env: &TestEnv,
+        target: LaunchTarget,
+        stub: TestImageStub,
+        args: Args,
+        preflight: CredentialPreflight,
+        stdin_is_terminal: bool,
+    ) -> (Result<LaunchPlan>, Vec<u8>) {
+        prepare_with_sink_for_repo_approval(
+            env,
+            target,
+            stub,
+            args,
+            preflight,
+            stdin_is_terminal,
+            RepoApproval::AbsentTerminal,
+        )
+        .await
+    }
+
+    async fn prepare_with_sink_for_repo_approval(
+        env: &TestEnv,
+        target: LaunchTarget,
+        stub: TestImageStub,
+        args: Args,
+        preflight: CredentialPreflight,
+        stdin_is_terminal: bool,
+        repo_approval: RepoApproval,
+    ) -> (Result<LaunchPlan>, Vec<u8>) {
         let mut sink = Vec::new();
         let result = {
             let mut notices = LaunchNotices::new(&mut sink);
@@ -1429,7 +1448,7 @@ mod tests {
                 Err(err) => return (Err(err), sink),
             };
             let set_scopes = SetScopes::empty();
-            LaunchPlan::prepare(
+            LaunchPlan::prepare_with_repo_approval(
                 LaunchInputs {
                     target,
                     image: ImageAcquisition::TestStub(Box::new(stub)),
@@ -1444,6 +1463,7 @@ mod tests {
                     stdin_is_terminal,
                 },
                 &mut notices,
+                repo_approval,
             )
             .await
         };
@@ -1461,6 +1481,91 @@ mod tests {
         let (result, sink) =
             prepare_with_sink(env, target, stub, args, preflight, stdin_is_terminal).await;
         Ok((result?, sink))
+    }
+
+    fn plant_provisioning_refusal(env: &TestEnv) {
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        let guest_home = session.guest_home_dir();
+        std::fs::create_dir_all(&guest_home).unwrap();
+        let outside = env._root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, guest_home.join(".config")).unwrap();
+    }
+
+    fn assert_no_post_provision_notices(streamed: &str) {
+        for prefix in [
+            "==> Project path ",
+            "==> Git metadata:",
+            "==> Mounts:",
+            "==> Mounting ",
+        ] {
+            assert!(
+                !streamed.lines().any(|line| line.starts_with(prefix)),
+                "post-provision notice {prefix:?} emitted before provisioning failed: {streamed}"
+            );
+        }
+    }
+
+    /// A real linked worktree under an off-tmpfs fixture root, so automatic Git
+    /// metadata is accepted (unlike a `/tmp` project on Linux).
+    fn linked_worktree_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::process::{Command, Stdio};
+        let root = crate::test_fixtures::fixture_root("launch-plan-git-notice");
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("git-home");
+        let main = base.join("main");
+        let worktree = base.join("wt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .args([
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "fixture git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["config", "user.name", "gm"]);
+        git(&main, &["config", "user.email", "gm@example.invalid"]);
+        std::fs::write(main.join("tracked.txt"), "seed\n").unwrap();
+        git(&main, &["add", "tracked.txt"]);
+        git(&main, &["commit", "-q", "-m", "seed"]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                worktree.to_str().unwrap(),
+                "-b",
+                "wt",
+            ],
+        );
+        (
+            root,
+            worktree.canonicalize().unwrap(),
+            main.join(".git").canonicalize().unwrap(),
+        )
     }
 
     /// A catalog from one throwaway user config, resolved without touching the
@@ -1742,7 +1847,8 @@ mod tests {
         let env = TestEnv::new();
         let store = crate::allowances::host_store_handle();
         let entry = crate::egress_policy::Allowance::parse("api.recorded.example").unwrap();
-        crate::allowances::record(store, &env.project, &entry, 1_000)
+        crate::allowances::ProjectRecord::new(store, &env.project)
+            .record(&entry, 1_000)
             .await
             .unwrap();
 
@@ -2022,6 +2128,490 @@ mod tests {
                 expected_session.sessions_dir().display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_orders_network_mount_and_unapproved_repo_refusals() {
+        let env = TestEnv::new();
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        let assert_clean = |sink: &[u8]| {
+            assert_absent(&session.state_dir);
+            assert_absent(&session.sessions_dir());
+            assert_absent(&session.mount_store_dir());
+            assert!(
+                sink.is_empty(),
+                "no notices before these barriers: {}",
+                String::from_utf8_lossy(sink)
+            );
+        };
+
+        let network_args = ["--no-git", "--allow-egress", "not a valid host!!!"];
+        let (result, sink) = prepare_with_sink_without_repo_terminal(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&network_args),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let network_chain = chain(&result.err().expect("network refusal"));
+        assert_clean(&sink);
+
+        let both_args = [
+            "--no-git",
+            "--allow-egress",
+            "not a valid host!!!",
+            "--mount",
+            "relative/host:/guest",
+        ];
+        let (result, sink) = prepare_with_sink_without_repo_terminal(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&both_args),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let both_chain = chain(&result.err().expect("network and mount refusal"));
+        assert_eq!(both_chain, network_chain, "network error must win");
+        assert!(
+            both_chain
+                .iter()
+                .all(|frame| !frame.contains("--mount host path")
+                    && !frame.contains("must be absolute")),
+            "{both_chain:?}"
+        );
+        assert_clean(&sink);
+
+        let mount_args = ["--no-git", "--mount", "relative/host:/guest"];
+        let (result, sink) = prepare_with_sink_without_repo_terminal(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&mount_args),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let mount_chain = chain(&result.err().expect("mount refusal"));
+        assert_eq!(
+            mount_chain.first().map(String::as_str),
+            Some("parsing --mount")
+        );
+        assert_clean(&sink);
+
+        let git_dir = env.project.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/org/private-repo.git\n",
+        )
+        .unwrap();
+        let repo_store = crate::project_config::project_dir(&env.home, &env.project)
+            .join(crate::github_repos::GITHUB_REPOS_FILE);
+        let (result, sink) = prepare_with_sink_without_repo_terminal(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&[]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let error = result.err().expect("unapproved repo refusal");
+        let expected_repo_refusal = format!(
+            "unapproved GitHub repositories detected for {} (non-interactive launch refused before \
+             VM creation):\n  new (unapproved, 1):\n    + org/private-repo (remote \"origin\" in \
+             .git/config)\nRun `agent-vm config repos approve --expect org/private-repo` to approve, \
+             or pass `--no-git` (optionally with `--repo OWNER/REPO`).",
+            crate::one_line::quoted_path(env.project.path())
+        );
+        assert_eq!(chain(&error), vec![expected_repo_refusal]);
+        assert_absent(&repo_store);
+        assert_clean(&sink);
+
+        let (result, sink) = prepare_with_sink_without_repo_terminal(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&["--mount", "relative/host:/guest"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let mixed_chain = chain(&result.err().expect("mount and repo refusal"));
+        assert_eq!(mixed_chain, mount_chain, "mount refusal must win");
+        assert!(
+            mixed_chain
+                .iter()
+                .all(|frame| !frame.contains("org/private-repo")
+                    && !frame.contains("agent-vm config repos approve")),
+            "{mixed_chain:?}"
+        );
+        assert_absent(&repo_store);
+        assert_clean(&sink);
+    }
+
+    #[tokio::test]
+    async fn prepare_emits_mount_notices_after_boot_notice() {
+        {
+            let env = TestEnv::new();
+            let extra = env._root.path().join("extra");
+            std::fs::create_dir_all(&extra).unwrap();
+            let mount_spec = format!("{}:/extra-data:ro", extra.display());
+            let args = env.args(&["--no-git", "--mount", &mount_spec]);
+            let (_plan, sink) = prepare_with(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                args,
+                CredentialPreflight::none(),
+                false,
+            )
+            .await
+            .expect("prepare succeeds");
+            let streamed = String::from_utf8_lossy(&sink);
+            let lines: Vec<&str> = streamed.lines().collect();
+            let boot = lines
+                .iter()
+                .position(|line| line.starts_with("==> Boot image:"))
+                .expect("boot notice");
+            let mounts = lines
+                .iter()
+                .position(|line| *line == "==> Mounts: 1 (--mount)")
+                .expect("mounts header");
+            let expected_bind = format!(
+                "==> Mounting {} -> /extra-data (read-only)",
+                extra.canonicalize().unwrap().display()
+            );
+            let bind = lines
+                .iter()
+                .position(|line| *line == expected_bind)
+                .unwrap_or_else(|| panic!("missing bind line {expected_bind:?}: {streamed}"));
+            let scope = lines
+                .iter()
+                .position(|line| line.starts_with("==> GitHub repo scope: <none>"))
+                .expect("repo scope notice");
+            assert!(
+                boot < mounts && mounts < bind && bind < scope,
+                "notice order: boot={boot} mounts={mounts} bind={bind} scope={scope}: {streamed}"
+            );
+        }
+
+        // Controlled provisioning refusal: the boot notice is emitted, but the
+        // remap/Git/mount notices (which belong after provisioning) are not.
+        {
+            let env = TestEnv::new();
+            plant_provisioning_refusal(&env);
+            let extra = env._root.path().join("extra");
+            std::fs::create_dir_all(&extra).unwrap();
+            let mount_spec = format!("{}:/extra-data:ro", extra.display());
+            let args = env.args(&["--no-git", "--mount", &mount_spec]);
+            let (result, sink) = prepare_with_sink(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                args,
+                CredentialPreflight::none(),
+                false,
+            )
+            .await;
+            let error = result.err().expect("provisioning refusal");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("provisioning non-root guest HOME"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("symlink"), "{rendered}");
+            let streamed = String::from_utf8_lossy(&sink);
+            assert!(
+                streamed
+                    .lines()
+                    .any(|line| line.starts_with("==> Boot image:")),
+                "boot notice must precede the provisioning refusal: {streamed}"
+            );
+            assert_no_post_provision_notices(&streamed);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_remap_notice_timing_is_after_provisioning() {
+        // A control character forces the remap notice on every platform,
+        // including macOS where `/tmp` canonicalizes to `/private/tmp`.
+        let remap_root = crate::test_fixtures::fixture_root("launch-plan-remap-notice");
+        let project_dir = remap_root.path().join("project\tremap");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        {
+            let env = TestEnv::new_with_project_path(project_dir.clone());
+            let (plan, sink) = prepare_with(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                false,
+            )
+            .await
+            .expect("remap prepare succeeds");
+            drop(plan);
+            let streamed = String::from_utf8_lossy(&sink);
+            let lines: Vec<&str> = streamed.lines().collect();
+            let boot = lines
+                .iter()
+                .position(|line| line.starts_with("==> Boot image:"))
+                .expect("boot notice");
+            let remap = lines
+                .iter()
+                .position(|line| {
+                    line.starts_with("==> Project path ")
+                        && line.contains("contains control characters")
+                        && line.ends_with("; mounting at /workspace instead")
+                })
+                .unwrap_or_else(|| panic!("missing remap notice: {streamed}"));
+            assert!(
+                boot < remap,
+                "remap notice order: boot={boot} remap={remap}: {streamed}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("==> Git metadata:")
+                        || line.starts_with("==> Mounts:")
+                        || line.starts_with("==> Mounting ")),
+                "unexpected mount/Git notice in remap scenario: {streamed}"
+            );
+        }
+
+        {
+            let env = TestEnv::new_with_project_path(project_dir);
+            plant_provisioning_refusal(&env);
+            let (result, sink) = prepare_with_sink(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                false,
+            )
+            .await;
+            let error = result.err().expect("provisioning refusal");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("provisioning non-root guest HOME"),
+                "{rendered}"
+            );
+            let streamed = String::from_utf8_lossy(&sink);
+            assert!(
+                streamed
+                    .lines()
+                    .any(|line| line.starts_with("==> Boot image:")),
+                "boot notice must precede the provisioning refusal: {streamed}"
+            );
+            assert_no_post_provision_notices(&streamed);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_git_metadata_notice_timing_is_after_provisioning() {
+        let (_notice_root, worktree, common) = linked_worktree_fixture();
+        let expected_git_notice =
+            "==> Git metadata: linked worktree, read-only (--git-mount=rw|off to change)";
+        let expected_bind = format!(
+            "==> Mounting {} (read-only)",
+            crate::one_line::path(&common)
+        );
+
+        {
+            let env = TestEnv::new_with_project_path(worktree.clone());
+            let (plan, sink) = prepare_with(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                false,
+            )
+            .await
+            .expect("linked worktree prepare succeeds");
+            drop(plan);
+            let streamed = String::from_utf8_lossy(&sink);
+            let lines: Vec<&str> = streamed.lines().collect();
+            let boot = lines
+                .iter()
+                .position(|line| line.starts_with("==> Boot image:"))
+                .expect("boot notice");
+            let git = lines
+                .iter()
+                .position(|line| *line == expected_git_notice)
+                .unwrap_or_else(|| panic!("missing Git metadata notice: {streamed}"));
+            let mounts = lines
+                .iter()
+                .position(|line| *line == "==> Mounts: 1")
+                .unwrap_or_else(|| panic!("missing mounts header: {streamed}"));
+            let bind = lines
+                .iter()
+                .position(|line| *line == expected_bind)
+                .unwrap_or_else(|| panic!("missing bind line {expected_bind:?}: {streamed}"));
+            assert!(
+                boot < git && git < mounts && mounts < bind,
+                "notice order: boot={boot} git={git} mounts={mounts} bind={bind}: {streamed}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("==> Project path ")),
+                "unexpected remap notice: {streamed}"
+            );
+        }
+
+        {
+            let env = TestEnv::new_with_project_path(worktree);
+            plant_provisioning_refusal(&env);
+            let (result, sink) = prepare_with_sink(
+                &env,
+                direct_target(DirectIo::Stream),
+                stub_image(),
+                env.args(&["--no-git"]),
+                CredentialPreflight::none(),
+                false,
+            )
+            .await;
+            let error = result.err().expect("provisioning refusal");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("provisioning non-root guest HOME"),
+                "{rendered}"
+            );
+            let streamed = String::from_utf8_lossy(&sink);
+            assert!(
+                streamed
+                    .lines()
+                    .any(|line| line.starts_with("==> Boot image:")),
+                "boot notice must precede the provisioning refusal: {streamed}"
+            );
+            assert_no_post_provision_notices(&streamed);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_ordered_core_extra_binds_and_both_patch_batches() {
+        let fixture_root = crate::test_fixtures::fixture_root("launch-plan-patches");
+        let base = fixture_root.path().canonicalize().unwrap();
+        let project_dir = base.join("project\tremap");
+        let extra_dir = base.join("extra-dir");
+        let extra_file = base.join("extra-file");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(&extra_file, "leaf\n").unwrap();
+
+        let env = TestEnv::new_with_project_path(project_dir);
+        let dir_spec = format!("{}:/gmnt-dir", extra_dir.display());
+        let file_spec = format!("{}:/gmnt-file/deep/leaf.txt:ro", extra_file.display());
+        let args = env.args(&[
+            "--root", "--no-git", "--mount", &dir_spec, "--mount", &file_spec,
+        ]);
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            args,
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .expect("patch plan prepares");
+
+        let patches = serde_json::to_value(&plan.config().spec.patches).unwrap();
+        let mkdir = |path: &str| serde_json::json!({"Mkdir": {"path": path, "mode": null}});
+        let symlink = |target: &str, link: &str| serde_json::json!({"Symlink": {"target": target, "link": link, "replace": true}});
+        let expected = serde_json::json!([
+            mkdir("/gmnt-dir"),
+            mkdir("/gmnt-file"),
+            mkdir("/gmnt-file/deep"),
+            mkdir("/workspace"),
+            mkdir("/root/.local"),
+            mkdir("/root/.local/share"),
+            mkdir("/root/.config"),
+            symlink("/agent-vm-state/claude", "/root/.claude"),
+            symlink("/agent-vm-state/claude.json", "/root/.claude.json"),
+            symlink("/agent-vm-state/opencode", "/root/.local/share/opencode"),
+            symlink("/agent-vm-state/opencode-config", "/root/.config/opencode"),
+            symlink("/agent-vm-state/copilot", "/root/.copilot"),
+            symlink("/agent-vm-state/gitconfig", "/root/.gitconfig"),
+            symlink("/agent-vm-state/gh-config", "/root/.config/gh"),
+            symlink("/agent-vm-state/bash_history", "/root/.bash_history"),
+            symlink("/agent-vm-state/pi", "/root/.pi"),
+        ]);
+        assert_eq!(patches, expected);
+
+        use microsandbox::sandbox::VolumeMount;
+        let mut binds: Vec<(String, String, bool, bool)> = plan
+            .config()
+            .spec
+            .mounts
+            .iter()
+            .filter_map(|mount| match mount {
+                VolumeMount::Bind {
+                    host,
+                    guest,
+                    options,
+                    follow_root_symlinks,
+                    ..
+                } => Some((
+                    host.to_string_lossy().into_owned(),
+                    guest.clone(),
+                    options.readonly,
+                    *follow_root_symlinks,
+                )),
+                _ => None,
+            })
+            .collect();
+        binds.sort();
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        let mut expected_binds = vec![
+            (
+                env.project.path().to_string_lossy().into_owned(),
+                "/workspace".to_string(),
+                false,
+                false,
+            ),
+            (
+                session
+                    .state_dir
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/agent-vm-state".to_string(),
+                false,
+                false,
+            ),
+            (
+                extra_dir
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/gmnt-dir".to_string(),
+                false,
+                true,
+            ),
+            (
+                extra_file
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/gmnt-file/deep/leaf.txt".to_string(),
+                true,
+                true,
+            ),
+        ];
+        expected_binds.sort();
+        assert_eq!(binds, expected_binds);
     }
 
     #[tokio::test]

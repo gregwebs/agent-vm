@@ -1605,6 +1605,56 @@ fn live_refusals() -> Arc<LiveRefusals> {
     ))
 }
 
+/// The shared write handle: recording is idempotent, forgetting reports whether
+/// a record was removed, and both verbs refuse an untrusted store with the same
+/// `WriteError` line the CLI prints.
+#[tokio::test]
+async fn project_record_records_forgets_and_reports_write_error_lines() {
+    let project = live_project("project-record");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent-vm");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = ProjectRecord::new(StoreHandle::at_for_tests(&dir), &project);
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.20/32]:443").unwrap();
+
+    let first = record.record(&destination, 1_000).await.unwrap();
+    assert_eq!(first.destination(), &destination);
+    assert_eq!(first.recorded_ms(), 1_000);
+    // Idempotent by bytes: the existing record's time stands.
+    let second = record.record(&destination, 9_999).await.unwrap();
+    assert_eq!(second.recorded_ms(), 1_000);
+    assert_eq!(
+        ProjectView::at_dir_for_tests(&dir, &ProjectId::of(&project))
+            .allowances()
+            .len(),
+        1
+    );
+
+    assert!(record.forget(&destination).await.unwrap(), "removed");
+    assert!(
+        !record.forget(&destination).await.unwrap(),
+        "already absent"
+    );
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let expected =
+        "the project allowance store is not trusted: is in a group- or other-writable directory";
+    assert_eq!(
+        record
+            .record(&destination, 2_000)
+            .await
+            .unwrap_err()
+            .to_string(),
+        expected
+    );
+    assert_eq!(
+        record.forget(&destination).await.unwrap_err().to_string(),
+        expected
+    );
+}
+
 /// The policy a fresh launch resolved with exactly these entries would produce.
 fn fresh_policy(allow_egress: &[&str], combined: &[&str]) -> NetworkPolicy {
     let mut authority = crate::egress_policy::EgressAuthority::resolve(
@@ -2001,7 +2051,7 @@ fn applied_coverage_requires_confirmed_revision_after_last_refusal() {
 
     let snapshot = |revision: Option<u64>| SessionAllowancesSnapshot {
         session: vec![WireAllowance {
-            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            destination: Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap(),
             granted_ms: 5,
             revision,
             not_recorded_error: None,
@@ -2038,13 +2088,13 @@ fn applied_coverage_requires_confirmed_revision_after_last_refusal() {
     host.last_revision = 1;
     let cross = SessionAllowancesSnapshot {
         project: vec![WireAllowance {
-            destination: "tcp://api.example.com:8443".to_owned(),
+            destination: Allowance::parse("tcp://api.example.com:8443").unwrap(),
             granted_ms: 3,
             revision: Some(3),
             not_recorded_error: None,
         }],
         session: vec![WireAllowance {
-            destination: "api.example.com".to_owned(),
+            destination: Allowance::parse("api.example.com").unwrap(),
             granted_ms: 4,
             revision: Some(2),
             not_recorded_error: None,
@@ -2059,6 +2109,45 @@ fn applied_coverage_requires_confirmed_revision_after_last_refusal() {
         })
     ));
     let _ = project;
+}
+
+/// The wire carries the parsed allowance as its canonical string. A reply
+/// destination that does not parse is refused at decode instead of vanishing
+/// from coverage through a silent skip.
+#[test]
+fn wire_allowance_round_trips_and_refuses_an_unparseable_destination() {
+    let snapshot = SessionAllowancesSnapshot {
+        session: vec![WireAllowance {
+            destination: Allowance::parse("tcp://api.example.com:8443").unwrap(),
+            granted_ms: 5,
+            revision: Some(2),
+            not_recorded_error: None,
+        }],
+        project: Vec::new(),
+    };
+    let value = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(
+        value["session"][0]["destination"],
+        serde_json::json!("tcp://api.example.com:8443")
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionAllowancesSnapshot>(value).unwrap(),
+        snapshot
+    );
+
+    let invalid = serde_json::json!({
+        "session": [{
+            "destination": "https://api.example.com",
+            "granted_ms": 5,
+            "revision": 2,
+            "not_recorded_error": null
+        }],
+        "project": []
+    });
+    assert!(
+        serde_json::from_value::<SessionAllowancesSnapshot>(invalid).is_err(),
+        "an unparseable destination must fail the reply, not vanish from coverage"
+    );
 }
 
 /// L6: a boot hostname skipped under a host proxy is not in the live tables, so
@@ -2079,7 +2168,7 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
         snapshot
             .project
             .iter()
-            .all(|item| item.destination != "api.example.com"),
+            .all(|item| item.destination != Allowance::parse("api.example.com").unwrap()),
         "the proxy-skipped hostname is absent: {snapshot:?}"
     );
 
@@ -2530,14 +2619,17 @@ async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
             2_000,
         )
         .await;
-    assert!(
-        matches!(failed, GrantResult::AppliedNotRecorded { .. }),
-        "{failed:?}"
-    );
+    let expected =
+        "the project allowance store is not trusted: is in a group- or other-writable directory";
+    match &failed {
+        GrantResult::AppliedNotRecorded { message, .. } => assert_eq!(message, expected),
+        other => panic!("a store it could not write was not demoted: {other:?}"),
+    }
     let snapshot = controller.snapshot();
     assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
-    assert!(
-        snapshot.session[0].not_recorded_error.is_some(),
+    assert_eq!(
+        snapshot.session[0].not_recorded_error.as_deref(),
+        Some(expected),
         "the demotion must survive the reply: {snapshot:?}"
     );
     assert!(snapshot.project.is_empty(), "{snapshot:?}");

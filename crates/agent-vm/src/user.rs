@@ -356,6 +356,18 @@ impl GuestIdentity {
     }
 }
 
+/// Test-only validated identity constructor for synthetic uid/gid branches.
+#[cfg(test)]
+pub(crate) fn test_identity(username: &str, uid: u32, gid: u32, home: &str) -> GuestIdentity {
+    GuestIdentity {
+        uid,
+        gid,
+        user_spec: format!("{uid}:{gid}"),
+        username: PasswdName::new(username.to_string()).expect("valid test username"),
+        host_home: GuestHome::new(home.to_string()).expect("valid test home"),
+    }
+}
+
 /// Resolve the guest's full identity for the given root-mode gate —
 /// `None` in root mode, `Some` in non-root mode. The single entry point
 /// `launch()` calls; wraps [`resolve_guest_username`] and

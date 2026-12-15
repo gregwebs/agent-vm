@@ -337,52 +337,18 @@ struct Fixture {
     common: PathBuf,
 }
 
-/// A fixture root that `discover` can accept.
-///
-/// The runtime tmpfs-mounts `/tmp`, `/run`, `/dev/shm` and `/var/run`, so a
-/// metadata directory under one of those prefixes is refused by design. On Linux
-/// `tempfile::tempdir()` lands in `/tmp`, which would make an accepted-worktree
-/// fixture fail as if the product were broken; the workspace `target/` is off
-/// those prefixes, and macOS canonicalizes `/tmp` to `/private/tmp` anyway.
+/// A fixture root that `discover` can accept (off the guest tmpfs prefixes via
+/// the shared fixture helper).
 fn fixture_root() -> tempfile::TempDir {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("CARGO_MANIFEST_DIR has two parents")
-        .join("target")
-        .join("git-metadata-fixtures");
-    std::fs::create_dir_all(&base).expect("create fixture root");
-    let dir = tempfile::tempdir_in(&base).expect("create fixture temp dir");
-    assert_off_guest_tmpfs(dir.path());
-    dir
-}
-
-/// Panic with an actionable message instead of a product-looking failure.
-fn assert_off_guest_tmpfs(path: &std::path::Path) {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let Some(s) = path.to_str() else {
-        return;
-    };
-    if let Some(prefix) = crate::guest_paths::TMPFS_GUEST_PREFIXES
-        .iter()
-        .copied()
-        .find(|p| s == *p || s.starts_with(&format!("{p}/")))
-    {
-        panic!(
-            "test fixture root {} is under the guest tmpfs prefix `{prefix}`: the runtime \
-             mounts a tmpfs there, and automatic Git metadata under it is refused by design. \
-             Build with an off-tmpfs target dir, e.g. `CARGO_TARGET_DIR=/build/target cargo \
-             test -p agent-vm`. See CONTRIBUTING.md, \"`CARGO_TARGET_DIR` must not be on a \
-             tmpfs prefix\".",
-            crate::one_line::quoted_path(&path)
-        );
-    }
+    crate::test_fixtures::fixture_root("git-metadata-fixtures")
 }
 
 #[test]
 #[should_panic(expected = "CARGO_TARGET_DIR")]
 fn a_tmpfs_fixture_root_is_refused() {
-    assert_off_guest_tmpfs(std::path::Path::new("/tmp/git-metadata-fixtures/x"));
+    crate::test_fixtures::assert_off_guest_tmpfs(std::path::Path::new(
+        "/tmp/git-metadata-fixtures/x",
+    ));
 }
 
 fn fixture_worktree() -> Fixture {

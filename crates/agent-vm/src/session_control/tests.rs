@@ -1414,7 +1414,7 @@ async fn protocol_v1_and_v2_coexist_and_reject_unknown_versions() {
             assert_eq!(allowances.session.len(), 1);
             assert_eq!(
                 allowances.session[0].destination,
-                "tcp://[203.0.113.10/32]:443"
+                crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap()
             );
         }
         other => panic!("{other:?}"),

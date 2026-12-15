@@ -574,6 +574,83 @@ fn resolve_dedupes_and_attributes() {
     assert_eq!(origin.via[0].to_string(), "set:corp");
 }
 
+/// #521: the allowance index matches the entries it was built from and never
+/// changes first-occurrence order.
+fn assert_entry_index_matches_entries(resolved: &ResolvedAllowances) {
+    assert_eq!(resolved.entry_index.len(), resolved.entries.len());
+    for (slot, entry) in resolved.entries.iter().enumerate() {
+        assert_eq!(
+            resolved.entry_index.get(&entry.allowance),
+            Some(&slot),
+            "entry {slot} ({}) is missing or points elsewhere",
+            entry.allowance
+        );
+    }
+}
+
+/// #521: duplicates through a reference and a literal still collapse into one
+/// entry in first-occurrence order, and the index points at each surviving row.
+#[test]
+fn allowance_index_preserves_first_occurrence_order() {
+    let tools = test_support::user_namespace(
+        Path::new(USER_FILE),
+        &[],
+        Some(
+            "a = [\"10.0.0.1\", \"10.0.0.2\"]\n\
+             b = [\"10.0.0.2\", \"10.0.0.3\"]\n",
+        ),
+    );
+    let resolved = resolve_ok(
+        &["set:a", "10.0.0.9", "set:b", "set:a", "10.0.0.1"],
+        Some(&tools),
+    );
+    assert_eq!(
+        resolved
+            .allowances()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.0.0.1/32", "10.0.0.2/32", "10.0.0.9/32", "10.0.0.3/32"]
+    );
+    assert_entry_index_matches_entries(&resolved);
+}
+
+/// #521: `extend_from` merges through the same allowance index, remaps each
+/// incoming reference to its merged row, and keeps first-occurrence order.
+#[test]
+fn extend_from_merges_allowances_and_remaps_via() {
+    let home = test_support::user_namespace(
+        Path::new(USER_FILE),
+        &[],
+        Some("corp = [\"10.0.0.1\", \"10.0.0.2\"]\n"),
+    );
+    let repo = test_support::user_namespace(
+        Path::new("/home/u/repo/config.toml"),
+        &[],
+        Some("corp = [\"10.0.0.2\"]\n"),
+    );
+    let mut merged = resolve_ok(&["set:corp", "10.0.0.9"], Some(&home));
+    merged.extend_from(&resolve_ok(&["1.1.1.1", "set:corp"], Some(&repo)));
+    assert_eq!(
+        merged
+            .allowances()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["10.0.0.1/32", "10.0.0.2/32", "10.0.0.9/32", "1.1.1.1/32"]
+    );
+    assert_entry_index_matches_entries(&merged);
+
+    let shared = Allowance::parse("10.0.0.2").unwrap();
+    let origin = merged.entry_origin(&shared);
+    assert!(!origin.direct, "neither set granted it as a literal");
+    assert_eq!(origin.via.len(), 2, "one row per file's set:corp");
+    assert_ne!(origin.via[0].identity(), origin.via[1].identity());
+
+    let added = Allowance::parse("1.1.1.1").unwrap();
+    let origin = merged.entry_origin(&added);
+    assert!(origin.direct);
+    assert!(origin.via.is_empty());
+}
+
 /// G10: identity is `(resolved file, exact name)`, so two spellings that reach
 /// one file are one row — while the same name in another file is a second.
 ///
