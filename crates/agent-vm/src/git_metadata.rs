@@ -166,7 +166,8 @@ impl GitMetadataReport {
     /// The launch notice, or `None` when this launch has no automatic binds and
     /// nothing to report.
     ///
-    /// Printed after `selection.notice()`, so a rejected topology emits nothing
+    /// Rendered by the unchanged post-provision emission point, after the remap
+    /// notice and before the mount section, so a rejected topology emits nothing
     /// at all: the notice describes a plan that reached the builder.
     pub(crate) fn notice(&self) -> Option<String> {
         match &self.state {
@@ -328,7 +329,7 @@ pub(crate) fn discover(
         let contained = containing_checkout(&dir.host, topology.project_dir);
         let placement = metadata_placement(PlacementFacts {
             remapped: topology.project_guest != topology.project_dir,
-            guest_safe: crate::run::guest_path_is_safe(&dir.guest),
+            guest_safe: crate::guest_paths::guest_path_is_safe(&dir.guest),
             // Both halves of one fact: the guest spelling decides what the plan
             // says, the canonical host source decides what it really reaches. An
             // equal guest path is `claim`'s collision to refuse; a core *host*

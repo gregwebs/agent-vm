@@ -39,6 +39,16 @@ walk, permanent `config.lock`, and compare-and-publish. ADR-0078 records the
 write-specific route, snapshot and atomicity policy; this record's user-tier
 read remains unchanged.
 
+**Amended in 0.8.26 by
+[#863](https://github.com/gregwebs/agent-vm/issues/863):** this ADR's
+verified-read authority rules (`AuthorityRefusal` and the `verus!` kernels
+`authority_dir_refusal` and `authority_refusal` in `config_authority`) are
+shared by the three JSON authority stores through `authority_manifest` as well
+as by the project store. `AuthorityRefusal` stays in its `verus!` block
+(ADR-0018), and `authority_manifest` re-exports it rather than moving it. The
+wording helper `refusal_clause`, which began in allowances and is not this
+ADR's authority rule, also lives in `authority_manifest` and is shared there.
+
 ## Context
 
 A guest in project P1 can plant a user-owned `0644` file for project P2. Owner

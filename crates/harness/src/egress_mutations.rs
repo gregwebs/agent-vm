@@ -1884,10 +1884,10 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"authority-home-from-pi"#,
-            path: r#"crates/agent-vm/src/run.rs"#,
+            path: r#"crates/agent-vm/src/launch_mounts.rs"#,
             old: r#"    let authority_home = config::host_home_dir().context("locating the authority home")?;"#,
             new: r#"    let authority_home = host_home.clone();"#,
-            run: Run::AgentBin(r#"run::tests::raw_authority_home_selected"#),
+            run: Run::AgentBin(r#"launch_mounts::tests::raw_authority_home_selected"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
@@ -2209,18 +2209,15 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        // The launch row kills through the config route: the declaration that
-        // causes the collision *and* the fork are both in the user file, so this is
-        // the path a user actually hits (the two CLI-only rows above stay as the
-        // declaration-source-independent red tests they were written as).
+        // The direct LaunchMounts control: a config fork shadowing a declared
+        // persist path is refused before any fork is published (#869).
         Row {
             name: r#"config-mounts-persist-check-skipped-launch"#,
             path: r#"crates/agent-vm/src/mount.rs"#,
             old: r#"    context.persisted_home.refuse_conflicts(&destinations)?;"#,
             new: r#"    let _ = &destinations;"#,
-            run: Run::AgentTest(
-                r#"config_mounts"#,
-                r#"a_config_fork_shadowing_a_persist_path_is_refused_before_any_fork"#,
+            run: Run::AgentBin(
+                r#"launch_mounts::tests::prepare_config_fork_shadowing_persist_refuses_without_git_requests"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3185,16 +3182,15 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"verification results::"#],
             anchors: 1,
         },
-        // The launch twin: a worktree whose common directory lives inside the project
-        // bind, where the mutant binds it read-only inside a writable route.
+        // The direct control: a worktree whose common directory lives inside the
+        // project bind, where the mutant binds it read-only inside a writable route.
         Row {
             name: r#"git-covered-by-project-binds-launch"#,
             path: r#"crates/agent-vm/src/git_metadata.rs"#,
             old: r#"    if f.inside_project {"#,
             new: r#"    if false && f.inside_project {"#,
-            run: Run::AgentTest(
-                r#"git_metadata_mounts"#,
-                r#"metadata_inside_the_project_bind_is_reported_as_reachable"#,
+            run: Run::AgentBin(
+                r#"launch_mounts::tests::prepare_skips_in_project_metadata_and_announces_writable_project"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3225,9 +3221,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/git_metadata.rs"#,
             old: r#"    if f.contains_checkout {"#,
             new: r#"    if false && f.contains_checkout {"#,
-            run: Run::AgentTest(
-                r#"git_metadata_mounts"#,
-                r#"a_common_directory_containing_another_checkout_is_refused"#,
+            run: Run::AgentBin(
+                r#"launch_mounts::tests::prepare_refuses_common_directory_containing_another_checkout"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3408,9 +3403,8 @@ fn ledger() -> Vec<Row> {
             new: r#"    } else {
         Enclosure::Reachable
     }"#,
-            run: Run::AgentTest(
-                r#"git_metadata_mounts"#,
-                r#"an_enclosing_declaration_is_never_shadowed"#,
+            run: Run::AgentBin(
+                r#"launch_mounts::tests::prepare_refuses_shadowed_enclosing_declaration"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,

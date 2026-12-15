@@ -80,6 +80,9 @@ impl ConfigMountPolicy {
 
 /// The launch's complete declaration list plus what the mount section's header
 /// and the error context need to say about the config half.
+///
+/// `launch_mounts.rs` is the only production caller/constructor; it consumes
+/// the selection before preparation and hands only `MountSources` onward.
 #[derive(Debug)]
 pub(crate) struct Selection {
     requests: MountRequests,
@@ -420,8 +423,15 @@ impl Selection {
     ///
     /// Distinct from the count in [`Selection::preparation_context`]: this names
     /// sources, while the prepared plan supplies the number of binds they became.
+    #[cfg(test)]
     pub(crate) fn sources(&self) -> &crate::mount_section::MountSources {
         &self.sources
+    }
+
+    /// The provenance the mount section renders, handed to `launch_mounts` so the
+    /// selection itself can be dropped before preparation.
+    pub(crate) fn into_sources(self) -> crate::mount_section::MountSources {
+        self.sources
     }
 
     /// The `mount::prepare` error context.

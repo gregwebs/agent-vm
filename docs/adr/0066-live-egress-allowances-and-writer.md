@@ -49,7 +49,7 @@ four questions that cannot be answered one at a time:
 
 ### 1. One writer, one lock, and a refusal instead of a repair
 
-`allowances::record` and `allowances::forget` are **one whole-file
+`ProjectRecord::record` and `ProjectRecord::forget` are **one whole-file
 read-modify-write** under a stable, never-unlinked
 `~/.config/agent-vm/allowances.lock` (`flock`, bounded wait `store::LOCK_WAIT`,
 `on_contention` observable), replacing `allowances.json` atomically at mode

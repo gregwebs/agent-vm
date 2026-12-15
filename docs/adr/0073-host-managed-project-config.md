@@ -17,6 +17,49 @@ Amended by [ADR-0078](0078-project-config-writer.md) (#737): the project config
 can now be written through its verified host-managed route. ADR-0078 owns the
 permanent `config.lock`, stale-save refusal and narrow root-`image` edit.
 
+Amended in **0.8.26** by
+[#863](https://github.com/gregwebs/agent-vm/issues/863): Decision 1's one seam
+is now one module holding two co-located descriptor walks to
+`projects/<project-id>/`: the writer's `Open`/`Create` walk, unchanged except
+that its refusals carry a typed kind, and one reader walk
+(`project_config_writer::route::inspect`) that the `config.toml` load, the
+source pin store and the GitHub approval store share in place of their three
+copies; a hand-built test tier keeps its pathname read. Readers still apply
+Decision 3's alias rule on pathnames: `check_store_alias` canonicalizes the
+store path, and the surfaces keep their diagnostic precedence even where
+syscall order differs: the load opens the store before the alias check but
+reports an alias over a non-symlink store-open error, while the pin store and
+GitHub check the store's authority before the alias verdict. Readers keep this
+ADR's trust boundary: `$HOME`, `.config` and `agent-vm` are trusted by their
+spelling, while `projects/` and the store are judged on the descriptors the
+walk holds (ADR-0040's accepted ancestor gap). The readers' fence
+(`StoreDir::verify_store_anchored`) re-measures those two descriptors,
+re-states the store's `<project-id>` name from `projects_fd` and a held lock's
+name from `store_fd` (only when a lock is given), and does not re-state the
+live name of `projects/` or anything above it; plain pin observation and the
+GitHub read do not call it, so it tests the held descriptors rather than
+detecting every rename. Because the walk opens `$HOME`, `.config`, `agent-vm`
+and (for the load) the store for reading, a route directory its owner can
+search but not read is refused with that surface's existing sentence for an
+unopenable route level; this precedes checks and absences below that level.
+The `config.toml` load still reports an aliased or unresolvable store as the
+alias refusal before a search-only store's open error.
+Two race limits remain. In `route::inspect`, `open_no_follow_dir` consults the
+no-follow `statat` file type only on the open error path, so an observed
+symlink replaced by a directory before the `openat` succeeds where the
+baseline `config.toml` load refused the observed symlink. And
+`verify_store_anchored` re-measures the held `projects/` and store descriptors
+and the child name, not the live name of `projects/`, so a GitHub revocation
+can still mutate the held store after `projects/` is replaced, where the
+baseline also checked the live pathname's `projects/` authority. A peer that
+renames or replaces a route directory between two steps of one command may
+otherwise meet a different existing outcome than before, including absence
+where the baseline refused and vice versa. A single walker for readers and writers and a shared write-failure
+classification are not part of this change: readers share the read
+classification and writes are unchanged (follow-up issue
+[#928](https://github.com/gregwebs/agent-vm/issues/928)). ADR-0018's proved
+kernels (`authority_dir_refusal`, `authority_refusal`) are unchanged.
+
 ## Context
 
 agent-vm merges two TOML **tiers** into one launch catalog. The user tier is

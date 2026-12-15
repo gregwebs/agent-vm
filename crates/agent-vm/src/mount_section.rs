@@ -16,6 +16,11 @@
 //! host tree rather than by agent-vm. A **fork** is the exception either way: its
 //! stored copy is not derivable from the declaration, so its lifecycle line
 //! always prints.
+//!
+//! `PreparedMounts::finalize_for_session` in `launch_mounts.rs` is the only
+//! production caller of [`lines`] and renders the section before the launcher
+//! emits it after the remap notice. It stays `pub(crate)` because sibling
+//! modules cannot narrow privacy further.
 
 use crate::{
     mount::{PreparedMountPlan, PreparedVolume, PreparedVolumeSource, VolumeRole},
@@ -117,7 +122,8 @@ impl MountSources {
 }
 
 /// This launch's whole mount section: header, the binds, then preparation's
-/// notices.
+/// notices. Called in production only by
+/// `PreparedMounts::finalize_for_session` in `launch_mounts.rs`.
 pub(crate) fn lines(
     sources: &MountSources,
     plan: &PreparedMountPlan,

@@ -43,8 +43,9 @@
 //! value is quoted and every non-ASCII byte must be spelled out so two config
 //! files cannot look identical. A notice is the opposite case — it is unquoted prose
 //! telling you where something is, and this repository explicitly supports
-//! non-ASCII project paths (`run::resolve_project_guest_path`). Escaping
-//! `/home/boger/проект` into `\xd0\xbf…` would make the notice unreadable and
+//! non-ASCII project paths (`LaunchMounts::resolve_project_guest_path` in
+//! `launch_mounts.rs`). Escaping `/home/boger/проект` into `\xd0\xbf…` would
+//! make the notice unreadable and
 //! uncopyable, and would be a regression for a user who has done nothing wrong.
 //! Only *control characters* are escaped — the class a terminal acts on instead
 //! of printing, which is what can turn one line into two (newline), move the
@@ -767,9 +768,14 @@ mod tests {
         ("image_publish.rs", 2, "#419 recorded; conversion unowned"),
         ("intercept_hook.rs", 1, "#419 recorded; conversion unowned"),
         (
+            "launch_mounts.rs",
+            2,
+            "#869 moved the two root home_links `.display()` sites from launch_plan.rs",
+        ),
+        (
             "launch_plan.rs",
-            3,
-            "#859 moved from run.rs (guest home_links paths + GuestInvocation::display)",
+            1,
+            "#859 moved from run.rs; #869 moved the two home_links sites to launch_mounts.rs",
         ),
         ("mount.rs", 8, "#419 recorded; conversion unowned"),
         ("msb_cmd.rs", 1, "#419 recorded; conversion unowned"),

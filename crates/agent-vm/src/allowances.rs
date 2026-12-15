@@ -55,6 +55,8 @@ pub(crate) use store::MAX_RECORDS;
 /// The writer's handle, opaque outside this facade: no caller can name a path
 /// into the host configuration directory or inspect a [`store::Store`].
 pub(crate) use store::StoreHandle;
+/// The writer's refusal, displayed as the same one-line text on every write path.
+pub(crate) use store::WriteError;
 
 use std::path::{Path, PathBuf};
 
@@ -369,6 +371,65 @@ pub(crate) fn host_store_handle() -> StoreHandle {
     StoreHandle::host()
 }
 
+/// The project's write handle: identity, path and store in one value.
+///
+/// The launcher and the CLI share this so both write through the same resolved
+/// store and report failures with the same [`WriteError`] line.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectRecord {
+    store: StoreHandle,
+    id: ProjectId,
+    path: PathBuf,
+}
+
+impl ProjectRecord {
+    pub(crate) fn new(store: StoreHandle, project: &ProjectDir) -> Self {
+        Self {
+            store,
+            id: ProjectId::of(project),
+            path: project.path().to_owned(),
+        }
+    }
+
+    /// Store one project allowance, off the runtime's worker threads.
+    ///
+    /// The path, not its text, goes to the writer: the UTF-8 gate (R8) lives in
+    /// `record_path` so a non-UTF-8 project is refused before anything is locked.
+    /// The blocking write waits on a filesystem lock, so it must not hold a
+    /// runtime worker (Ruling 4, M3).
+    pub(crate) async fn record(
+        &self,
+        destination: &Allowance,
+        recorded_ms: i64,
+    ) -> Result<ProjectAllowance, WriteError> {
+        let store = self.store.clone();
+        let id = self.id.as_str().to_owned();
+        let path = self.path.clone();
+        let written = destination.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store.record_path(&id, &path, &written, recorded_ms)
+        })
+        .await
+        .map_err(|error| WriteError::Stopped(error.to_string()))??;
+        Ok(ProjectAllowance {
+            destination: destination.clone(),
+            recorded_ms: outcome.recorded_ms(),
+        })
+    }
+
+    /// Delete one project allowance, off the runtime's worker threads.
+    /// `Ok(true)` means a record was removed.
+    pub(crate) async fn forget(&self, destination: &Allowance) -> Result<bool, WriteError> {
+        let store = self.store.clone();
+        let id = self.id.as_str().to_owned();
+        let destination = destination.clone();
+        let outcome = tokio::task::spawn_blocking(move || store.forget(&id, &destination))
+            .await
+            .map_err(|error| WriteError::Stopped(error.to_string()))??;
+        Ok(matches!(outcome, store::ForgetOutcome::Removed))
+    }
+}
+
 impl ProjectView {
     pub(crate) fn store_handle(&self) -> StoreHandle {
         self.store.clone()
@@ -418,30 +479,6 @@ impl ProjectView {
         }
     }
 
-    /// Write a `--project` grant on `tokio::task::spawn_blocking` (Ruling 4, M3).
-    ///
-    /// The caller is a launcher or a CLI branch on a Tokio worker, and the store
-    /// write waits on a filesystem lock: holding a worker for that would stall
-    /// every other task on the same runtime.
-    pub(crate) async fn record_async(
-        &self,
-        project: &ProjectDir,
-        destination: &Allowance,
-        recorded_ms: i64,
-    ) -> anyhow::Result<ProjectAllowance> {
-        record(self.store.clone(), project, destination, recorded_ms).await
-    }
-
-    /// Delete a project record on `tokio::task::spawn_blocking`. `Ok(true)` means
-    /// a record was removed.
-    pub(crate) async fn forget_async(
-        &self,
-        project: &ProjectId,
-        destination: &Allowance,
-    ) -> anyhow::Result<bool> {
-        forget(self.store.clone(), project, destination).await
-    }
-
     /// A view at a temporary directory, with a handle that writes to the same
     /// place it read: the seam every writer test uses.
     #[cfg(test)]
@@ -451,45 +488,6 @@ impl ProjectView {
         view.store = StoreHandle::at_for_tests(dir);
         view
     }
-}
-
-/// Store one project allowance, off the runtime's worker threads.
-pub(crate) async fn record(
-    store: StoreHandle,
-    project: &ProjectDir,
-    destination: &Allowance,
-    recorded_ms: i64,
-) -> anyhow::Result<ProjectAllowance> {
-    let id = ProjectId::of(project).as_str().to_owned();
-    // The path, not its text: the writer owns the UTF-8 gate (R8), so a
-    // non-UTF-8 project is refused inside `record_path` before anything is locked.
-    let path = project.path().to_owned();
-    let written = destination.clone();
-    let requested = destination.clone();
-    let outcome =
-        tokio::task::spawn_blocking(move || store.record_path(&id, &path, &written, recorded_ms))
-            .await
-            .map_err(|error| anyhow!("the project allowance write stopped: {error}"))?
-            .map_err(|error| anyhow!("{}", error.line()))?;
-    Ok(ProjectAllowance {
-        destination: requested,
-        recorded_ms: outcome.recorded_ms(),
-    })
-}
-
-/// Delete one project allowance, off the runtime's worker threads.
-pub(crate) async fn forget(
-    store: StoreHandle,
-    project: &ProjectId,
-    destination: &Allowance,
-) -> anyhow::Result<bool> {
-    let id = project.as_str().to_owned();
-    let destination = destination.clone();
-    let outcome = tokio::task::spawn_blocking(move || store.forget(&id, &destination))
-        .await
-        .map_err(|error| anyhow!("the project allowance write stopped: {error}"))?
-        .map_err(|error| anyhow!("{}", error.line()))?;
-    Ok(matches!(outcome, store::ForgetOutcome::Removed))
 }
 
 /// The launch's view: this project's recorded allowances, or why there are none.
@@ -960,8 +958,8 @@ impl ProjectView {
                 .iter()
                 .chain(snapshot.session.iter())
                 .filter(|item| item.revision.is_some())
-                .filter_map(|item| match Allowance::parse(&item.destination).ok()? {
-                    Allowance::Hostname(hostname) => Some(hostname),
+                .filter_map(|item| match &item.destination {
+                    Allowance::Hostname(hostname) => Some(hostname.clone()),
                     Allowance::Address(_) => None,
                 })
                 .collect();
@@ -986,17 +984,14 @@ impl ProjectView {
                 if !confirmed_after_refusal {
                     continue;
                 }
-                let Ok(destination) = Allowance::parse(&item.destination) else {
-                    continue;
-                };
                 let record = ProjectAllowance {
-                    destination: destination.clone(),
+                    destination: item.destination.clone(),
                     recorded_ms: item.granted_ms,
                 };
                 if entry_admitted_by(&record, entry, ports.as_ref()) {
                     return Some(Coverage::Applied {
                         scope,
-                        destination,
+                        destination: item.destination.clone(),
                         recorded_ms: item.granted_ms,
                         revision,
                         not_recorded_error: item.not_recorded_error.clone(),

@@ -57,15 +57,20 @@ crates/agent-vm/src/
 ├── network.rs              # published ports, proxy notice, launch Plan, LivePolicyPlan (ADR-0066)
 ├── network_requests.rs     # tool requests: parse, coverage report (never authority)
 ├── mount.rs                # --mount grammar and volume wiring
+├── guest_paths.rs          # shared guest-path predicates: tmpfs-safe and mountable spellings
 ├── config_mounts.rs        # every tier's `mounts` + `[mount_sets]`: schema, `~/` and `./` hosts, load-time claim
 │   └── sets.rs             #   the set graph: names, references, cycles, indexed bounded closures
 ├── mount_selection.rs      # one launch's declarations: adopted config defaults, then argv (paths or `set:` lookups)
+├── launch_mounts.rs        # pre-session preparation + finalization: select -> discover -> prepare -> verify -> finalize
 ├── config_authority.rs     # ADR-0040 verified read: one gate for [network], mounts,
 │                           #   mount_sets and egress_sets (four presence triggers)
+├── authority_manifest.rs   # one bounded read for allowances.json, pins.json, github-repos.json:
+│                           #   retry, version probes, damage (#863)
 ├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
 │   ├── default_selection.rs#   journal-aware host starting choice (bounded shared lock)
 │   └── upgrade.rs          #   set-default order, typed target and notice
-├── project_config_writer.rs# verified project-config route, snapshot, splice and publish (ADR-0078)
+├── project_config_writer.rs# the project config store: walks, snapshot, splice, publish, config.lock, rm (ADR-0078, #863)
+│   └── route.rs            #   the readers' one descriptor walk to the store and their fence (#863)
 ├── project.rs              # the one project capture (canonical cwd → session + approval scope)
 ├── image_pin.rs            # project-scoped OCI approval: prepare before create, explicit pull
 │   ├── project_default.rs  #   a project's own default and the host starting choice
@@ -92,7 +97,7 @@ crates/agent-vm/src/
 │   ├── edit.rs             #   the operator's editor on a private copy, then save + review
 │   ├── editor.rs           #   $VISUAL/$EDITOR/vi as an argv: no shell, no expansion
 │   ├── repos.rs            #   host-managed GitHub repo approval inspection, approval, revocation
-│   └── rm.rs               #   compare-and-unlink the config, then clear its source pins
+│   └── rm.rs               #   renders every ProjectConfigStore::remove_config_and_pins outcome
 ├── github_repos.rs         # host-managed GitHub repo allow-list authority + Verus boundary kernels (ADR-0086)
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
@@ -172,11 +177,18 @@ A launch is one pass, and the ordering is load-bearing:
    approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
    the one commit `config approve` (interactive or `--expect`) and `config edit`
    also use. Every
-   entry point inserts exactly the `(key, digest)` set the prompt returned, then
-   re-verifies the project-config revision it reviewed while holding
-   `config.lock` and `pins.lock` from that check through the `pins.json` rename,
-   so no replacement config can receive the approval. Every other route keeps
-   the refusal and writes nothing.
+   entry point hands `commit_fenced_pins` the `(key, digest)` set the review
+   produced (`--expect` supplies a checked digest set without a prompt). A
+   review with no project revision takes `pins.lock` alone; with a revision
+   `config.lock` precedes `pins.lock`, and the commit re-reads the reviewed
+   revision through the store directory both locks were taken in
+   (`ProjectConfigStore::commit_fenced_pins`) before preparing the next manifest
+   in memory and again before writing `pins.json`, with the final store and lock
+   route checks also before the write; both locks are held through the
+   `pins.json` rename. An unchanged batch can return before the final check and
+   write nothing. This excludes cooperating writers, not a same-user replacement
+   that takes no lock after the final check, and a later config can inherit the
+   approval (ADR-0085). Every other route keeps the refusal and writes nothing.
 
    A dispatched `config` verb may reach that commit without a launch, which a
    launch route may not. `config approve` reviews the file as it is now.
@@ -191,8 +203,18 @@ A launch is one pass, and the ordering is load-bearing:
    of those two the only one that holds `config.lock` and `pins.lock` together; it
    re-reads the project config under both before it records anything, so the
    approval belongs to the revision this run published or found. Neither verb
-   grants a launch anything else, and neither can run while a `config rm` removal
-   marker is live.
+   grants a launch anything else. The check stops a verb only when
+   `ProjectConfigStore::refuse_live_removal` reports `InterruptedRotation`: the
+   pin store reads `pins.json` before classifying a `Rotating` header, so a
+   manifest read error masks an already-staged marker, and the check treats
+   every other error as no refusal. It returns a point-in-time witness with no
+   lock (tier association is a `debug_assert!`), not exclusion of a later
+   removal. `config diff` and `config approve` require it for pinned-source
+   inspection; `config edit` for its initial base snapshot, for the post-save
+   advisory snapshot and the validation that consumes the same witness, and for
+   the reload validation after an approval, though its retries take a plain
+   snapshot; `config show` loads without it. A marker staged after a check is
+   not detected by it.
    `config edit`'s question is asked by the same `config_pins::prompt::ask`, so
    the foreground checks and the input flush are the sequence, not the caller's;
    `config diff` stays read-only.
@@ -207,25 +229,33 @@ A launch is one pass, and the ordering is load-bearing:
    before every side effect: `main` has already captured credentials and set up
    `msb`/the runtime. What it guarantees is that no later stage reads a catalog
    entry at multiple sites, and that a `Direct` target reads none at all.
-4. Still inside `run::launch`, in order: image selection, the network plan,
-   the launch's mount selection (`mount_selection::select`: the adopted
-   config `mounts` defaults unless `--no-config-mounts`, then argv `--mount`,
-   whose `set:` references resolve through the load's `LaunchScope`),
-   `git_metadata::discover` (the automatic Git metadata mounts for a linked
-   worktree at the launch directory; it reads `.git`, `commondir` and two `HEAD`s
-   and writes nothing, so it stays on the near side of the fork boundary —
-   [ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md)) and
-   `mount::prepare` (which owns the side-effect-free topology rejection and the
-   persisted guest-HOME collision, and publishes forks only after both pass),
-   the guest-HOME links and the root-mode decision; `session` derives the project
-   hash, state dir, and sandbox name from the cwd; then `ensure_msb_home` (which
-   opens Microsandbox state), `msb_preflight` refusing a `msb.db` newer than the
-   bundled schema, the socket-path fit check, the legacy Pi-home migration and
-   the banner.
+4. `run::launch` delegates the pre-boot assembly to `LaunchPlan::prepare` and
+   then calls `boot` on the returned plan. `LaunchPlan::prepare` runs, in order:
+   the network plan, guest-HOME links, the guest identity, and
+   `ProjectSession::for_project`; then `LaunchMounts::prepare` (state stores and
+   UTF-8 project path; guest/Pi HOME and core volumes; `mount_selection::select`:
+   the adopted config `mounts` defaults unless `--no-config-mounts`, then argv
+   `--mount`, whose `set:` references resolve through the load's `LaunchScope`;
+   `git_metadata::discover`: the automatic Git metadata mounts for a linked
+   worktree at the launch directory, reads only, so it stays on the near side of
+   the fork boundary — [ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md);
+   `mount::prepare`: side-effect-free topology rejection and the persisted
+   guest-HOME collision, then fork publication; `verify_prepared`; and the
+   Pi-home lookup); then the `github_repos` gate, runtime preflight and
+   launch-build, `LiveSession::start`, the legacy Pi-home migration, banner and
+   boot notice, `ensure_dirs` and guest-HOME provisioning, and
+   `PreparedMounts::finalize_for_session` (core host-path canonicalization,
+   ordered Git + mount notice rendering, and rootfs patch lowering). The remap
+   notice then the rendered Git/mount notices are emitted after the remap point,
+   before repo warnings/scope and credential refresh; late image acquisition
+   stays later.
 5. `main`'s deferred credential preflight resolves the requirements, then
    `secrets` captures the target's requested host credentials into host-only
    files and writes placeholder credentials into the guest state dir. A `Direct`
-   target requests nothing, so nothing is captured or written for it.
+   target requests nothing, so nothing is captured or written for it. After
+   credential refresh and gh/git config, late image acquisition
+   (`image_pin::prepare_unpinned`/`prepare_selected`) prepares the selected or
+   built image before the builder runs.
 6. The sandbox is built and created — image, mounts, guest user, PATH, network
    plan, then the credential-injection overlay.
 7. The agent runs, attached to a PTY or through a streaming exec.
@@ -476,11 +506,15 @@ config.toml ──read──> RawConfig              config.toml ──read─�
                                                                       (~/ expansion, shared grammar,
                                                                        names → refs → cycles → closures,
                                                                        then defaults claim; NO source I/O)
-argv --mount ──> parse_selector              mount_selection::select(user, policy, &args.mount)
-             (path | exact set name)           → MountRequests [defaults…, cli…] with origins
-                 └─ run.rs: persist check      → mount::prepare(requests, ctx{.., persisted_home})
-                    AFTER prepare_forks            claim → protections → … → validate_plan
-                                                   → persisted-HOME check → prepare_forks
+argv --mount ──> parse_selector              LaunchMounts::prepare
+             (path | exact set name)           → mount_selection::select(user, policy, &args.mount)
+                 └─ run.rs: persist check          → MountRequests [defaults…, cli…] with origins
+                    AFTER prepare_forks            → git_metadata::discover(selected)
+                                                   → mount::prepare(requests, ctx{.., persisted_home})
+                                                        claim → protections → … → validate_plan
+                                                        → persisted-HOME check (inside mount::prepare)
+                                                        → prepare_forks
+                                                   → verify_prepared
 ```
 
 **Measurement and enforcement are two things.** `verify` runs on every user read,
@@ -506,11 +540,14 @@ the reading of a refusal does not depend on which source declared the mount
 
 `fork` is an eager, project-scoped copy rather than a live bind. `mount::prepare`
 owns parsing, READY-first policy and topology validation, host-side copying, and
-publication; `run` receives only typed prepared volumes and does not re-stat or
-reinterpret them. That deep single interface matters: a READY fork is selected
-before any source access, every deterministic policy/topology rejection happens
-before the first state mutation, and launch never reclassifies a path after
-policy has been decided.
+publication; `launch_mounts` hands the launcher `PreparedMounts`, which
+finalization turns into `FinalizedMounts` and then one owned `BuilderParts`
+(builder binds and rootfs patches). The launcher does not re-stat or reinterpret
+paths, and `mount_section::lines` is called only from `launch_mounts`.
+That deep single interface matters: a READY fork is selected before any source
+access, every deterministic policy/topology rejection happens before the first
+state mutation, and launch never reclassifies a path after policy has been
+decided.
 
 ```text
 source directory
@@ -551,7 +588,8 @@ retained lifecycle and reset details.
 **Authority directories must not be guest-writable.** `protected_config_dir.rs`
 encapsulates the resolution walk, prospective anchor/name comparison and four
 contracted kernels behind measurement and three checks. `mount::prepare` uses
-it before state creation; run supplies raw authority HOME and the account home.
+it before state creation; `launch_mounts` supplies raw authority HOME and the
+account home.
 Unlike the Pi guard, it is unconditional, protects lookup directories, and
 exempts read-only/fork sources. See [ADR-0038](docs/adr/0038-config-dir-exposure-guard.md).
 
@@ -559,7 +597,7 @@ exempts read-only/fork sources. See [ADR-0038](docs/adr/0038-config-dir-exposure
 and whether a given mount is one of the ways they would, is one deep module:
 `protected_host_files.rs` measures a route set per launch and answers three
 questions — would this root expose one, where would it appear, and is this root
-inside Pi's home. `mount::prepare` is the only caller; `run.rs` never sees a
+inside Pi's home. `mount::prepare` is the only caller; the launcher never sees a
 `dev`/`ino`, a route, or Pi's layout.
 
 Two responses, because the mount families differ in kind. A **live bind** —
