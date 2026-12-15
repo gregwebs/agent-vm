@@ -1675,7 +1675,7 @@ fn concurrent_reader_and_writer_observe_only_current_or_unsettled() {
 /// W10: a project path that is not valid UTF-8 is refused by the writer itself,
 /// before anything is created (R8).
 ///
-/// This goes through `Store::record_path`, the entry point both write paths use,
+/// This goes through `Store::record_path`, the entry point the writer uses,
 /// rather than through the gate alone: a test of the gate would stay green if no
 /// caller used it, and the gate cannot be dropped from `record_path` without
 /// changing the type it takes. (`std::fs::canonicalize` refuses a non-UTF-8

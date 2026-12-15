@@ -141,7 +141,7 @@ pub(super) enum Problem {
 }
 
 #[derive(Debug)]
-pub(super) enum Damage {
+pub(crate) enum Damage {
     NotAFile(FileType),
     TooLarge,
     Undecodable,
@@ -367,10 +367,11 @@ pub(super) enum ForgetOutcome {
     Unchanged,
 }
 
-/// Why a write did not happen. Every variant but `Full` leaves the file exactly
-/// as it was; `Full` decides before touching it.
+/// Why a write did not happen. Every store refusal but `Full` leaves the file
+/// exactly as it was; `Full` decides before touching it. `Stopped` is the one
+/// outcome that did not come from the store, so the file's state is unobserved.
 #[derive(Debug)]
-pub(super) enum WriteError {
+pub(crate) enum WriteError {
     /// `$HOME` unset or unusable: there is no store to write.
     NoHome(String),
     /// This command has no store at all (a view built without a filesystem).
@@ -396,6 +397,8 @@ pub(super) enum WriteError {
     LockUnopenable(String),
     /// The result would exceed `MAX_RECORDS` or `MAX_BYTES`.
     Full,
+    /// The blocking write task did not complete (it panicked or was cancelled).
+    Stopped(String),
 }
 
 impl WriteError {
@@ -434,8 +437,15 @@ impl WriteError {
             Self::Full => format!(
                 "the project allowance store is full (limit {MAX_RECORDS} records or {MAX_BYTES} bytes); nothing was written"
             ),
+            Self::Stopped(error) => format!("the project allowance write stopped: {error}"),
         };
         crate::one_line::text(&text).to_string()
+    }
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.line())
     }
 }
 
@@ -551,9 +561,9 @@ impl Store {
     /// Record one destination for a project **path**, refusing a path that cannot
     /// be the record's `path` column before anything is created or locked (R8).
     ///
-    /// Both write paths in the tree go through this, not through
-    /// [`Self::record`]: the gate belongs to the writer's entry point, so no
-    /// caller can be missing it and no test can pass while it is missing.
+    /// The writer goes through this, not through [`Self::record`]: the gate
+    /// belongs to the writer's entry point, so no caller can be missing it and no
+    /// test can pass while it is missing.
     pub(super) fn record_path(
         &self,
         project: &str,

@@ -1154,7 +1154,8 @@ async fn run_allow(
         // takes no socket call, so an ended row's command cannot mutate a live
         // session.
         (AllowOffer::ProjectOnly, crate::allowances::GrantScope::Project) => {
-            match allowances.record_async(project, &destination, now_ms).await {
+            let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
+            match record.record(&destination, now_ms).await {
                 Ok(record) => {
                     writeln!(
                         out,
@@ -1442,10 +1443,8 @@ async fn run_revoke(
     // `LiveAllowances::op_lock` does not cover this store write.
     let mut removed = false;
     if matches!(scope, RevokeScope::Project | RevokeScope::All) {
-        match allowances
-            .forget_async(&crate::image_pin::ProjectId::of(project), &destination)
-            .await
-        {
+        let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
+        match record.forget(&destination).await {
             Ok(was_removed) => removed = was_removed,
             Err(error) => {
                 writeln!(
