@@ -631,8 +631,9 @@ of the paste, not a catalog the launcher carries. The one exception is the
 **`codex` and `opencode` have empty `args` on purpose** — their non-interactive
 configuration is persisted as files, not a flag; do not add one.
 
-`codex` is the only shipped tool that declares `env`: it sets
-`CODEX_HOME=/agent-vm-state/codex`. Codex is the one agent with no
+`codex` sets `CODEX_HOME=/agent-vm-state/codex` and `agy` sets
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (with `--gemini_dir=/agent-vm-state/home/.gemini`
+in `args`); no other shipped tool declares `env`. Codex is the one agent with no
 `~/<dotfile>` symlink into the project state dir (its install prefix holds
 `packages/`, so a `~/.codex` symlink would shadow the binary itself). The
 starter's `default_tools` names `codex`, so a shell launch folds the pair onto
@@ -752,8 +753,8 @@ Three things to know:
 
 - **It is a distinct provider, not Pi's own `openai-codex`.** An in-guest
   `/login openai-codex` therefore writes a different entry and is never
-  shadowed — but see *Credential-free agents* below for why that login cannot
-  complete once the host has a Codex login.
+  shadowed — but see *Credential-free agents* in the credentials guide for why
+  that login cannot complete once the host has a Codex login.
 - **SSE only.** The extension forces Pi's SSE transport for this provider, so
   the WebSocket session reuse Pi otherwise negotiates under `transport: auto` is
   not used here.
@@ -862,7 +863,9 @@ no-argument output's own header line is already in that position, which is why
 
 Use one, not both: `>` writes the whole file, `>>` appends to one already there.
 The exception is a named-only template such as `agy`: after `>` writes the
-starter, append it with `>>`.
+starter, append it with `>>`. If your config already has an `agy` block (from a
+pre-#852 install), edit that block in place to add its current `args`,
+`credentials` and `env`; appending a second block is a load error.
 What an existing `tools` declaration needs first depends on its TOML form. An
 empty top-level **assignment** (`tools = []`) makes `tools` a value, which
 `[[tools]]` blocks cannot extend: TOML rejects the whole document, so delete

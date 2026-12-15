@@ -3,7 +3,10 @@
 ## Status
 
 Accepted. Implementation decision for [agent-vm
-#507](https://github.com/gregwebs/agent-vm/issues/507). Companion to the
+#507](https://github.com/gregwebs/agent-vm/issues/507). Amended by
+[ADR-0089](0089-agy-shares-the-antigravity-credential.md), which adds a second
+guest placeholder document for the Antigravity CLI while keeping this host
+source and rotation. Companion to the
 image's own [ADR-0016](https://github.com/gregwebs/agent-vm-images) (the
 `pi-antigravity` provider extension is image-owned), [ADR-0017](0017-provider-acceptance.md)
 (the provider seam this joins), [ADR-0010](0010-wire-file-backed-credential-injection.md)
@@ -54,6 +57,9 @@ already names:
   OpenAI.
 - **proxy secret and route** — the placeholder is substituted on the three
   cloudcode hosts and answered on `oauth2.googleapis.com` (`/token`).
+  [ADR-0089](0089-agy-shares-the-antigravity-credential.md) adds
+  `www.googleapis.com` per launch when declared tool requests include it, and a
+  second guest placeholder document for agy.
 - **rotation** — `RotatableProvider::Antigravity` in
   `intercept_hook/oauth_refresh.rs`. There is no Antigravity CLI, so the
   host-side one-shot is a host Pi prompt against a cheap Antigravity model

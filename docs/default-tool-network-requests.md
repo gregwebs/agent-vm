@@ -36,13 +36,17 @@ config declaration ──► exact hostname allowances (authority)
 The baseline includes provider inference, post-login account validation/refresh,
 the shipped Claude relay and provider-catalog refresh. Claude/Pi here use a
 launcher-provisioned API key or already-acquired first-party OAuth credential;
-`agy` uses only its own in-guest Google sign-in, and the launcher provisions
-nothing for it (#852). Interactive guest enrollment/login, remote sessions and
-artifact live subscriptions are outside this baseline. For `agy` the baseline is
-its signed-in state: its in-guest sign-in exchanges the pasted code at
-`oauth2.googleapis.com`, a name the baseline already declares for refresh, but
-sign-in itself stays outside what this baseline claims. The list is not a set of
-startup prerequisites or a claim that each session contacts every name.
+`agy` uses the host-injected Antigravity credential when its template requests
+it, and falls back to in-guest Google sign-in with no host login. Interactive
+guest enrollment/login, remote sessions and artifact live subscriptions are
+outside this baseline. For `agy` the signed-in state exchanges a pasted code at
+`oauth2.googleapis.com` (already declared for refresh), while host injection
+adds `www.googleapis.com` to the Antigravity credential's substitution hosts
+per launch only when the launch's declared requests include it. Whether Google
+accepts the Pi-issued bearer for agy and whether agy's refresh passes the real
+hook are acceptance gates (AC1/AC2) that require live evidence; a blocked run is
+unverified, not passed. The list is not a set of startup prerequisites or a
+claim that each session contacts every name.
 
 Excluded: host-browser sign-in, installers/updaters, arbitrary WebFetch/Git/MCP
 servers, optional plugins/telemetry and user-configured providers/proxies.
@@ -485,9 +489,27 @@ the image repository is recorded there, not here.
 also reaches other APIs served there — the Drive literals above are the obvious
 example. The declaration is the four names, not a path allowlist.
 
+**Measured file token storage (agy 1.5.25, `--network none`).** With no
+keyring/D-Bus session, agy logs that it uses file-based token storage and reads
+`<gemini_dir>/antigravity-cli/antigravity-oauth-token`. Feeding garbage logs
+`failed to unmarshal token`; the token parser requires `access_token`,
+`auth_method: "oauth-personal"`, `refresh_token` and `token_type: "Bearer"`,
+while an RFC3339 `expiry` is optional and is omitted when the host `expires`
+integer is absent, non-integer or outside the four-digit-year range. In the
+1.5.25 format probe, future, expired and omitted `expiry` were all opened
+without a parse or auth-method rejection, and all three timed out offline; the
+format receipt is retained outside the repository as `review-strong-container.log`
+(not an in-repo link).
+`--gemini_dir=<abs>` moves both config and token path;
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` forces file storage even when a keyring is
+available. The shipped template sets `--gemini_dir=/agent-vm-state/home/.gemini`
+and that env so the launcher writes
+`<state>/home/.gemini/antigravity-cli/antigravity-oauth-token` in both modes.
+The container probe is a format control only, not authentication evidence.
+
 **Interactive sign-in (L5) is `BLOCKED:`** — it needs the operator at the
-keyboard in the host browser. The plan records it and no token-fallback file
-name is claimed; see the credentials page.
+keyboard in the host browser. Host-backed authenticated acceptance requires the
+live AC1/AC2 protocol with redacted evidence.
 
 ## Maintenance and acceptance
 
@@ -497,6 +519,11 @@ audit; the release PR reviewer signs off before release approval. The named
 requires rechecking versions, included roles and excluded candidates. Recheck
 endpoint bug reports too. Update evidence, catalog declarations and independent
 expectation tests together. No online CI equality/probe is added.
+
+This change is enforcement-touching (it moves credential substitution hosts and
+wires Antigravity interception for new launches), so it owes the unfiltered
+native `script/test/egress-default-deny.sh --smoke` on the candidate under the
+acceptance rule below.
 
 Requests stay independent of `ProxySecret::hosts`: those hosts authorize credential
 substitution, not a traffic inventory. Claude's current overlap is independently

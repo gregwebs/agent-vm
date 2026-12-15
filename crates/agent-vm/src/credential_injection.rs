@@ -30,6 +30,11 @@ pub(crate) struct Inputs<'a> {
     /// The credentials this launch resolved (#161). Registered *after* every
     /// legacy wire slot so the existing order stays byte-identical.
     pub launch: &'a LaunchCredentials,
+    /// True iff this launch's declared tool requests include
+    /// `www.googleapis.com:443`. Appends `www.googleapis.com` to the Antigravity
+    /// substitution hosts only for clients that declare that userinfo request
+    /// (agy), never from a user `[network]` grant or CLI egress allowance.
+    pub declares_antigravity_web: bool,
 }
 
 /// Registration order for the substituting proxy's secrets. Explicit because
@@ -115,11 +120,17 @@ impl Plan {
                     ) else {
                         continue;
                     };
+                    let mut hosts = spec.hosts.to_vec();
+                    if provider == CredentialProvider::Antigravity
+                        && inputs.declares_antigravity_web
+                    {
+                        hosts.push(secrets::ANTIGRAVITY_WEB_HOST);
+                    }
                     secrets.push(FileSecret {
                         env_var: spec.env_var.into(),
                         placeholder: spec.placeholder.into(),
                         path: path.to_path_buf(),
-                        hosts: spec.hosts.to_vec(),
+                        hosts,
                     });
                     if let Some((host, path)) = spec.oauth_token_route {
                         routes.push(Route {
@@ -400,6 +411,14 @@ mod tests {
         PathBuf::from(format!("/host/{name}"))
     }
     fn inputs(creds: &CredsState, provisioned: ProviderSet) -> Inputs<'_> {
+        inputs_with_web(creds, provisioned, false)
+    }
+
+    fn inputs_with_web(
+        creds: &CredsState,
+        provisioned: ProviderSet,
+        declares_antigravity_web: bool,
+    ) -> Inputs<'_> {
         // No YAML-authorized credentials: every legacy ordering assertion must
         // be byte-identical whether or not #161's list is empty.
         static NONE: std::sync::LazyLock<LaunchCredentials> =
@@ -410,6 +429,7 @@ mod tests {
             allowed_repos: &[],
             provisioned,
             launch: &NONE,
+            declares_antigravity_web,
         }
     }
 
@@ -650,6 +670,7 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::new([CredentialProvider::Anthropic]),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -735,6 +756,7 @@ mod tests {
                 allowed_repos: &allowed_repos,
                 provisioned: all(),
                 launch: &LaunchCredentials::default(),
+                declares_antigravity_web: false,
             },
         )
         .unwrap();
@@ -752,6 +774,7 @@ mod tests {
                 allowed_repos: &allowed_repos,
                 provisioned: all(),
                 launch: &LaunchCredentials::default(),
+                declares_antigravity_web: false,
             },
         )
         .unwrap();
@@ -796,6 +819,7 @@ mod tests {
                     allowed_repos: &allowed_repos,
                     provisioned: all(),
                     launch: &LaunchCredentials::default(),
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -1430,6 +1454,7 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::default(),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -1479,6 +1504,7 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::default(),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -1551,6 +1577,7 @@ mod tests {
                 allowed_repos: &[],
                 provisioned: ProviderSet::default(),
                 launch: &launch,
+                declares_antigravity_web: false,
             },
         )
         .unwrap();
@@ -1603,6 +1630,7 @@ mod tests {
                 allowed_repos: &[],
                 provisioned: ProviderSet::default(),
                 launch: &launch,
+                declares_antigravity_web: false,
             },
         )
         .unwrap();
@@ -1723,6 +1751,7 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::default(),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -1761,6 +1790,7 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::default(),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
@@ -1797,11 +1827,167 @@ mod tests {
                     allowed_repos: &[],
                     provisioned: ProviderSet::default(),
                     launch: &launch,
+                    declares_antigravity_web: false,
                 },
             )
             .unwrap(),
         );
         assert!(config.secrets.header_credentials.is_empty());
         assert!(config.secrets.secrets.is_empty());
+    }
+
+    fn antigravity_secret_hosts(declares_antigravity_web: bool) -> Vec<String> {
+        let creds = CredsState {
+            antigravity_token_file: Some(path("antigravity")),
+            ..CredsState::default()
+        };
+        let config = network(
+            Plan::new(
+                path("agent-vm"),
+                inputs_with_web(
+                    &creds,
+                    ProviderSet::new([CredentialProvider::Antigravity]),
+                    declares_antigravity_web,
+                ),
+            )
+            .unwrap(),
+        );
+        let entry = config
+            .secrets
+            .secrets
+            .iter()
+            .find(|entry| entry.placeholder == secrets::ANTIGRAVITY_ACCESS_PLACEHOLDER)
+            .expect("the Antigravity secret is registered");
+        entry
+            .allowed_hosts
+            .iter()
+            .map(|host| match host {
+                HostPattern::Exact(host) => host.clone(),
+                _ => panic!("wildcard host"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn antigravity_web_host_is_added_only_when_the_launch_declares_it() {
+        let pi_hosts = vec![
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "oauth2.googleapis.com",
+        ];
+        assert_eq!(
+            antigravity_secret_hosts(false),
+            pi_hosts,
+            "Pi-like launches keep the static four hosts"
+        );
+        let mut agy_hosts = pi_hosts.clone();
+        agy_hosts.push(secrets::ANTIGRAVITY_WEB_HOST);
+        assert_eq!(
+            antigravity_secret_hosts(true),
+            agy_hosts,
+            "a launch whose declared requests include www gets the fifth host"
+        );
+    }
+
+    #[test]
+    fn antigravity_web_host_is_the_only_difference_when_all_providers_are_wired() {
+        let creds = CredsState {
+            anthropic_token_file: Some(path("anthropic")),
+            openai_token_file: Some(path("openai")),
+            opencode_openai_access_token_file: Some(path("openai")),
+            opencode_api_token_files: secrets::OPENCODE_API_PROVIDERS
+                .iter()
+                .map(|provider| (*provider, path(&format!("opencode-{}", provider.id))))
+                .collect(),
+            gh_token_file: Some(path("gh")),
+            copilot_token_file: Some(path("copilot")),
+            antigravity_token_file: Some(path("antigravity")),
+            ..CredsState::default()
+        };
+        let build = |web: bool| {
+            network(Plan::new(path("agent-vm"), inputs_with_web(&creds, all(), web)).unwrap())
+        };
+        let plain = build(false);
+        let widened = build(true);
+        assert_eq!(plain.secrets.secrets.len(), widened.secrets.secrets.len());
+        let hosts =
+            |config: &microsandbox_network::config::NetworkConfig, env_var: &str| -> Vec<String> {
+                config
+                    .secrets
+                    .secrets
+                    .iter()
+                    .find(|entry| entry.env_var == env_var)
+                    .unwrap_or_else(|| panic!("missing secret {env_var}"))
+                    .allowed_hosts
+                    .iter()
+                    .map(|host| match host {
+                        HostPattern::Exact(host) => host.clone(),
+                        _ => panic!("wildcard host"),
+                    })
+                    .collect()
+            };
+        for entry in &plain.secrets.secrets {
+            let before = hosts(&plain, &entry.env_var);
+            let after = hosts(&widened, &entry.env_var);
+            if entry.env_var == "MSB_AGENT_VM_ANTIGRAVITY_UNUSED" {
+                let mut expected = before.clone();
+                expected.push(secrets::ANTIGRAVITY_WEB_HOST.to_string());
+                assert_eq!(after, expected);
+            } else {
+                assert_eq!(after, before, "{} host list changed", entry.env_var);
+            }
+        }
+        let routes = |config: &microsandbox_network::config::NetworkConfig| {
+            config
+                .intercept
+                .rules
+                .iter()
+                .map(|route| {
+                    (
+                        route.host.clone(),
+                        route.method.clone(),
+                        route.path_prefix.clone(),
+                        route.dispatch_on_headers,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(routes(&plain), routes(&widened));
+        assert_eq!(plain.intercept.hook, widened.intercept.hook);
+        assert_eq!(
+            plain.intercept.max_request_bytes,
+            widened.intercept.max_request_bytes
+        );
+    }
+
+    #[test]
+    fn antigravity_oauth_route_is_registered_once_when_wired() {
+        let creds = CredsState {
+            antigravity_token_file: Some(path("antigravity")),
+            ..CredsState::default()
+        };
+        let config = network(
+            Plan::new(
+                path("agent-vm"),
+                inputs_with_web(
+                    &creds,
+                    ProviderSet::new([CredentialProvider::Antigravity]),
+                    true,
+                ),
+            )
+            .unwrap(),
+        );
+        let antigravity_routes: Vec<_> = config
+            .intercept
+            .rules
+            .iter()
+            .filter(|route| {
+                route.host == secrets::ANTIGRAVITY_OAUTH_HOST
+                    && route.path_prefix == secrets::ANTIGRAVITY_OAUTH_TOKEN_PATH
+            })
+            .collect();
+        assert_eq!(antigravity_routes.len(), 1);
+        assert_eq!(antigravity_routes[0].method, "POST");
     }
 }

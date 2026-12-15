@@ -1344,6 +1344,36 @@ impl GuestStateDir {
         self.read_with_checkpoints(relative, || {}, || {})
     }
 
+    /// Like [`Self::read`], but returns the descriptor identity alongside the
+    /// bytes, so a later content-scoped removal can tell the classified file
+    /// from a replacement written after the read.
+    pub(crate) fn read_with_identity(
+        &self,
+        relative: &Path,
+    ) -> Result<Option<(Vec<u8>, FileIdentity)>> {
+        let parts = validated_components(relative)?;
+        let Some((parent, name)) = self.parent_for(&parts, false)? else {
+            return Ok(None);
+        };
+        let fd = match rfs::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => {
+                return Err(anyhow!(error))
+                    .with_context(|| self.operation_path("opening", relative));
+            }
+        };
+        let display = self.root_path(relative);
+        let facts = fd_facts(&fd, &one_line::path(&display))?;
+        let bytes = read_regular_fd_checkpointed(fd, MAX_GUEST_STATE_FILE_BYTES, &display, || {})?;
+        Ok(Some((bytes, facts.identity())))
+    }
+
     /// `after_parent_open` fires once the parent directory descriptor is
     /// held (before the final component is opened); `after_final_open`
     /// fires once the final entry has been opened, `fstat`-validated as
@@ -1443,6 +1473,61 @@ impl GuestStateDir {
         let Some((parent, name)) = self.parent_for(&parts, false)? else {
             return Ok(false);
         };
+        match rfs::unlinkat(&parent, name, AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => {
+                Err(anyhow!(error)).with_context(|| self.operation_path("removing", relative))
+            }
+        }
+    }
+
+    /// Remove `relative` only when its current entry is still a regular file
+    /// with `expected` identity and `expected_bytes`. A recreated path that
+    /// reuses the inode or an in-place rewrite (`O_TRUNC`) with different
+    /// content is refused; an in-place same-content rewrite still matches, and
+    /// a writer racing after the check and before `unlinkat` is also outside
+    /// the guarantee. Callers therefore treat removal as best-effort against
+    /// concurrent guest writers.
+    ///
+    /// `after_parent_pinned` fires after the parent descriptor is pinned and
+    /// before the identity and content re-check, so a test can deterministically
+    /// swap the file between the caller's read and this removal.
+    pub(crate) fn remove_file_matching_identity_with_checkpoint(
+        &self,
+        relative: &Path,
+        expected: FileIdentity,
+        expected_bytes: &[u8],
+        after_parent_pinned: impl FnOnce(),
+    ) -> Result<bool> {
+        let parts = validated_components(relative)?;
+        let Some((parent, name)) = self.parent_for(&parts, false)? else {
+            return Ok(false);
+        };
+        after_parent_pinned();
+        let fd = match rfs::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(error) => {
+                return Err(anyhow!(error))
+                    .with_context(|| self.operation_path("opening", relative));
+            }
+        };
+        let display = self.root_path(relative);
+        let facts = fd_facts(&fd, &one_line::path(&display))?;
+        if facts.identity() != expected {
+            return Ok(false);
+        }
+        let current =
+            read_regular_fd_checkpointed(fd, MAX_GUEST_STATE_FILE_BYTES, &display, || {})?;
+        if current != expected_bytes {
+            return Ok(false);
+        }
         match rfs::unlinkat(&parent, name, AtFlags::empty()) {
             Ok(()) => Ok(true),
             Err(Errno::NOENT) => Ok(false),

@@ -1971,6 +1971,7 @@ credentials:
                 allowed_repos: &[],
                 provisioned: crate::credential_provider::ProviderSet::default(),
                 launch,
+                declares_antigravity_web: false,
             },
         )
         .expect("a proxy plan");

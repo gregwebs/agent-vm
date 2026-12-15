@@ -1337,18 +1337,22 @@ async fn symlinked_user_config_directory_is_followed() {
     use std::os::unix::fs::PermissionsExt as _;
     let mut env = TestEnv::new();
     env.clear_proxies();
-    let real = env.home.join("realcfg");
-    std::fs::create_dir_all(&real).unwrap();
-    std::fs::write(real.join("config.toml"), "[network]\nallow_host = true\n").unwrap();
+    let real_dir = env.home.join("realcfg");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(
+        real_dir.join("config.toml"),
+        "[network]\nallow_host = true\n",
+    )
+    .unwrap();
     std::fs::set_permissions(
-        real.join("config.toml"),
+        real_dir.join("config.toml"),
         std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let link = env.user_config().parent().unwrap().to_path_buf();
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link).unwrap();
     let (result, _sink) = launch(&mut env, "shell", &[], &[]).await;
     let plan = expect_plan(result, "a symlinked config directory");
     assert!(
@@ -1617,8 +1621,8 @@ async fn no_config_launches_grant_no_destination() {
 }
 
 /// `R7`: a named-only template a user appended is a complete launch — agy's
-/// argv, exactly its four hosts, and no provider-owned facet, although the host
-/// Google login is present and a `pi` control captures it.
+/// argv, exactly its four declared hosts, and no registered credential when no
+/// host login exists. The capture half is `driven::agy`.
 #[tokio::test]
 async fn the_agy_template_launches_with_its_argv_and_requests() {
     const AGY_REQUESTS: [&str; 4] = [
@@ -1627,81 +1631,17 @@ async fn the_agy_template_launches_with_its_argv_and_requests() {
         "oauth2.googleapis.com",
         "www.googleapis.com",
     ];
-    // An unexpired synthetic Google login. The raw access token is a canary: it
-    // must reach the host-only secret dir on a capture and never the guest.
-    const HOST_ACCESS: &str = "host-antigravity-access-agy-control";
-    const HOST_AUTH: &str = r#"{"antigravity":{"type":"oauth","access":"host-antigravity-access-agy-control","refresh":"fake-refresh","expires":4102444800000,"projectId":"fake-project"}}"#;
 
-    // The control: the seed really is capturable, so the absences below mean
-    // something. `pi` *selects* the `antigravity` provider.
-    {
-        let mut control = TestEnv::new();
-        control.clear_proxies();
-        control.seed_fake_logins();
-        starter_user_config(&control);
-        let auth = control.home.join(".pi/agent/auth.json");
-        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-        std::fs::write(&auth, HOST_AUTH).unwrap();
-        let (result, _sink) = launch(&mut control, "pi", &[], &[]).await;
-        let pi = expect_plan(result, "the pi control");
-        let pi_config = sandbox_config(&pi);
-        let registered = declared_env_names(&pi_config);
-        assert!(
-            registered
-                .iter()
-                .any(|name| name == &"MSB_AGENT_VM_ANTIGRAVITY_UNUSED"),
-            "the control must register the Antigravity proxy secret"
-        );
-        let pi_state = pi.session().state_dir.clone();
-        let pi_secrets = crate::secrets::host_secret_dir_path(&pi_state);
-        let token = std::fs::read(pi_secrets.join("antigravity")).unwrap_or_else(|error| {
-            panic!(
-                "the control writes the host-only token file {}: {error}",
-                pi_secrets.join("antigravity").to_string_lossy()
-            )
-        });
-        assert_eq!(
-            String::from_utf8_lossy(&token),
-            HOST_ACCESS,
-            "the real token reaches the host-only secret dir"
-        );
-        let guest_auth = pi_state.join("pi/agent/auth.json");
-        let bytes = std::fs::read(&guest_auth).unwrap_or_else(|error| {
-            panic!(
-                "the control writes the guest placeholder {}: {error}",
-                guest_auth.to_string_lossy()
-            )
-        });
-        let guest_auth: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("the guest auth document is JSON");
-        let guest_access = guest_auth["antigravity"]["access"]
-            .as_str()
-            .unwrap_or_else(|| {
-                panic!("the guest auth document carries an antigravity row: {guest_auth}")
-            });
-        assert_ne!(
-            guest_access, HOST_ACCESS,
-            "the guest never receives the host's access token"
-        );
-        assert!(
-            guest_access.starts_with("msb-antigravity-placeholder"),
-            "the guest row is the launcher's placeholder: {guest_auth}"
-        );
-    }
-
-    // The launch under test, whose state dir no launch has written yet.
     let mut env = TestEnv::new();
     env.clear_proxies();
-    env.seed_fake_logins();
     starter_with_tools(&env, &["agy"]);
-    let auth = env.home.join(".pi/agent/auth.json");
-    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-    std::fs::write(&auth, HOST_AUTH).unwrap();
 
     let (result, _sink) = launch(&mut env, "agy", &[], &[]).await;
     let plan = expect_plan(result, "agy");
     assert!(
-        rendered(&plan).ends_with("; exec -- 'agy' '--dangerously-skip-permissions'"),
+        rendered(&plan).ends_with(
+            "; exec -- 'agy' '--dangerously-skip-permissions' '--gemini_dir=/agent-vm-state/home/.gemini'"
+        ),
         "{}",
         rendered(&plan)
     );
@@ -1715,40 +1655,20 @@ async fn the_agy_template_launches_with_its_argv_and_requests() {
     assert_eq!(config["network"]["policy"]["default_egress"], "deny");
     assert!(
         declared_env_names(&config).is_empty(),
-        "agy declares no credential, so nothing is registered — although the host \
-         login is there and the `pi` control captured it"
+        "no host login means no registered Antigravity secret"
     );
 
     let state = plan.session().state_dir.clone();
     let secrets = crate::secrets::host_secret_dir_path(&state);
-    for name in ["anthropic", "openai", "copilot", "antigravity"] {
-        let path = secrets.join(name);
-        assert_eq!(
-            std::fs::symlink_metadata(&path)
-                .map_err(|error| error.kind())
-                .err(),
-            Some(std::io::ErrorKind::NotFound),
-            "no host token file for {name}: {}",
-            path.to_string_lossy()
-        );
-    }
-    let pi_auth = state.join("pi/agent/auth.json");
-    assert_eq!(
-        std::fs::symlink_metadata(&pi_auth)
-            .map_err(|error| error.kind())
-            .err(),
-        Some(std::io::ErrorKind::NotFound),
-        "no Pi auth.json: {}",
-        pi_auth.to_string_lossy()
+    assert!(
+        !secrets.join("antigravity").exists(),
+        "no host token file without a login"
     );
-    let gemini = state.join("home/.gemini");
-    assert_eq!(
-        std::fs::symlink_metadata(&gemini)
-            .map_err(|error| error.kind())
-            .err(),
-        Some(std::io::ErrorKind::NotFound),
-        "no ~/.gemini link in the guest home: {}",
-        gemini.to_string_lossy()
+    assert!(
+        !state
+            .join("home/.gemini/antigravity-cli/antigravity-oauth-token")
+            .exists(),
+        "no agy placeholder without a login"
     );
     let normalized = normalized_config(&env, &plan);
     assert!(

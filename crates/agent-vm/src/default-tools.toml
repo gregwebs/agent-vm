@@ -214,28 +214,43 @@ persist = []
 # Its `args` is claude's flag for claude's reason (header): the microVM is the
 # boundary, so agy's tool-permission prompts add no protection.
 #
-# It declares no `persist`, although everything it keeps — settings, cache,
-# conversations, its MCP/skills config and its file-fallback sign-in token —
-# lives under `~/.gemini`. In the default non-root mode the guest HOME is the
-# per-project `<state>/home` bind, so that tree already persists per project. In
-# `--root` mode `/root` is rebaked each boot, so agy signs in again on every
-# launch there. Declaring `persist = [".gemini"]` would fix that only by way of a
-# directory-valued persist target, which needs a host-side `mkdir -p` first
-# (USAGE.md, `persist`): a known launcher gap, tracked separately.
-# ANTIGRAVITY_APP_DATA_DIR is deliberately unset.
+# `--gemini_dir=/agent-vm-state/home/.gemini` puts agy's config and token tree at
+# the guest HOME state directory in both modes: in non-root mode that is the
+# same host directory as `~/.gemini`, and in `--root` mode `/agent-vm-state` is
+# mounted, so the placeholder and guest sign-in persist there too.
+# `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` forces agy 1.5.25's file token storage
+# over a keyring, so agy reads the placeholder token file at
+# `<gemini_dir>/antigravity-cli/antigravity-oauth-token` (measured shape in
+# docs/default-tool-network-requests.md).
 #
-# Like `dsh`, agy declares no `credentials`: sign-in (or a guest-side API key or
-# ADC) happens inside the guest, so it can never fail a launch for a missing host
-# login. It must not name `antigravity`, the provider `pi` declares: that is
-# Pi's host-login injection, with its own placeholders and refresh intercept.
-# Host-side injection for agy is #852.
+# `credentials = ["antigravity"]` is optional host injection: the host source is
+# Pi's `~/.pi/agent/auth.json` `antigravity` entry, the same credential `pi`
+# uses. With a host login the launcher writes a placeholder token file for agy
+# and registers the proxy secret/OAuth route; with no host login the launch
+# still succeeds and agy signs in inside the guest as before. Removing
+# `credentials` (or replacing `antigravity` via `credentials.yaml`) opts out:
+# no Antigravity secret or hook is registered, so guest sign-in's `/token`
+# exchange is not intercepted. Removing only this field opts out only when the
+# whole launch closure omits Antigravity (a `tools` edge or shell default that
+# still provisions `pi` keeps it provisioned); a launch-wide `credentials.yaml`
+# replacement always opts out. Existing #474 blocks must be edited in place to
+# add these fields; appending a duplicate `agy` name is a load error.
+#
+# It declares no `persist`, although everything it keeps lives under
+# `<gemini_dir>`. In non-root mode the guest HOME is the per-project
+# `<state>/home` bind, and root mode now points here through `--gemini_dir`, so
+# the tree persists per project in both modes. Declaring `persist = [".gemini"]`
+# would need a directory-valued persist target, which remains a separate gap.
+# ANTIGRAVITY_APP_DATA_DIR is deliberately unset.
 #
 # Requests are the image's own declaration for agy (its
 # `org.agent-vm.network-requests.agent.agy` label) — the two `cloudcode-pa`
 # hosts, `oauth2.googleapis.com` and `www.googleapis.com` (the userinfo service
-# its sign-in scopes name). Sign-in opens `accounts.google.com` and the
-# `antigravity.google` callback in the *host* browser, so the guest never dials
-# them. Evidence: docs/default-tool-network-requests.md (I).
+# its sign-in scopes name). The provider's static substitution hosts are the
+# four Pi hosts; `www.googleapis.com` is added per launch only when the
+# launch's declared requests include it. Sign-in opens `accounts.google.com` and
+# the `antigravity.google` callback in the *host* browser, so the guest never
+# dials them. Evidence: docs/default-tool-network-requests.md (I).
 #
 # `herdr_agent` is herdr's canonical label for Antigravity (`agy`; herdr also
 # accepts `antigravity` and `antigravity-cli`).
@@ -244,7 +259,9 @@ name = "agy"
 herdr_agent = "agy"
 network_requests = ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com"]
 command = "agy"
-args = ["--dangerously-skip-permissions"]
+args = ["--dangerously-skip-permissions", "--gemini_dir=/agent-vm-state/home/.gemini"]
+credentials = ["antigravity"]
+env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1" }
 persist = []
 
 # `shell` is bash, not an agent, and declares no `credentials`.

@@ -18,6 +18,7 @@
 //! name their `config_launch_driven` case had, so a mutation witness, a review
 //! note and a failure line all still name the one behavior.
 
+mod agy;
 mod allowances;
 mod authority;
 mod catalog;

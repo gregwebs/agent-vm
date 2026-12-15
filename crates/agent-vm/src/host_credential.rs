@@ -101,7 +101,7 @@ use crate::host_paths::read_bounded_regular_file;
 
 #[cfg(test)]
 pub(crate) use fields::AdoptionTap;
-pub(crate) use fields::{anthropic, antigravity, openai};
+pub(crate) use fields::{anthropic, antigravity, antigravity_expiry, openai};
 
 use crate::secret_bytes::SecretBytes;
 

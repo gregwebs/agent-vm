@@ -638,7 +638,8 @@ agent-vm tools print pi >> ~/.config/agent-vm/config.toml  # add blocks
 
 `agy` is printed only by name:
 `agent-vm tools print agy >> ~/.config/agent-vm/config.toml` (it needs an image
-that ships it, e.g. `agent-vm-standard:local`).
+that ships it, e.g. `agent-vm-standard:local`). If your config already has an
+`agy` block, edit it in place; appending a second block is a load error.
 
 Appending carries `[[tools]]` blocks only; a `default_tools` line belongs above
 every header, so edit it yourself. The complete mount-aware starter is in
@@ -993,13 +994,22 @@ transitively, and — for the bare `shell` route — the effective `default_tool
 closure. `agent-vm codex` never captures your Anthropic token. A direct command
 provisions nothing (except the authored `default_tools` grant).
 
-### Credential-free agents (`pi`, `dsh`, `agy`)
+### Credential-free agents (`pi`, `dsh`) and optional injection (`agy`)
 
 `pi` and `dsh` declare no `credentials` on purpose: both are multi-provider
 agents that enroll or configure providers inside the guest, so neither inherits
 a provider's pre-boot bail. Sign in (or paste an API key) in the guest; it
-persists per project. `agy` declares no `credentials`; sign in inside the guest
-(see [credentials](docs/operations/credentials.md)).
+persists per project.
+
+`agy` declares `credentials = ["antigravity"]` in its shipped template. With a
+host Pi Google login the template writes the placeholder for agy
+(`--gemini_dir` points at the persistent state home in both modes, with file
+token storage forced); whether Google accepts the Pi-issued bearer for agy is
+the open live acceptance gate AC1/AC2 until receipted. With no host login it
+still launches and guest sign-in works. An unsupported guest layout opts out
+launch-wide by replacing `antigravity` in `credentials.yaml`, or by removing
+agy's `credentials` when no other tool in the launch closure still provisions
+Antigravity (see [credentials](docs/operations/credentials.md)).
 
 ### Storing your own secret values
 
@@ -1182,8 +1192,11 @@ grant on a launch of that tool, folded through the same `tools` closure;
 launch and `doctor` print them. Nothing compiled in grants egress on its own.
 Copilot is deliberately incomplete pending
 [#340](https://github.com/gregwebs/agent-vm/issues/340); `dsh` and `shell`
-declare no provider destination. `agy` declares the hosts of its own in-guest
-sign-in and backend (four names); the launcher provisions no credential for it.
+declare no provider destination. `agy` declares the hosts of its in-guest
+sign-in and backend (four names); when provisioned it uses optional host
+Antigravity injection, with `www.googleapis.com` added to the credential's
+substitution hosts per launch only when the launch's declared requests include
+it.
 
 Details and the notice examples:
 [Egress](docs/operations/egress.md#tool-network-requests).

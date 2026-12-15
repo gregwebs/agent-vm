@@ -8250,7 +8250,7 @@ fn the_agy_template_launches_with_its_argv_and_requests_output() {
     assert!(stderr.contains(CONFIG_MARKER), "{stderr}");
     assert_eq!(
         debug_guest_command(&stderr),
-        "agy --dangerously-skip-permissions",
+        "agy --dangerously-skip-permissions --gemini_dir=/agent-vm-state/home/.gemini",
         "the printed template's argv is the launched argv"
     );
 }

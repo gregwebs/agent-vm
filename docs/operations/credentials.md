@@ -26,6 +26,7 @@ Reads from the host:
   [ADR-0056](../adr/0056-macos-keychain-as-a-host-credential-location.md))
 - `~/.codex/auth.json` (Codex, OpenCode OAuth)
 - `~/.local/share/opencode/auth.json` (OpenCode static API providers)
+- `~/.pi/agent/auth.json` `antigravity` (Pi and, when provisioned, agy)
 - `gh auth token` (git/gh)
 
 The guest gets placeholder strings; the proxy substitutes on the wire.
@@ -60,9 +61,11 @@ and substitutes only on its exact provider host; static keys refresh on
 relaunch, not during a running session.
 
 The proxy re-reads each configured host-only token file on every eligible
-connection. For Claude/Codex, an expired bearer triggers an OAuth hook that
-validates the exact request, runs `claude -p`/`codex exec` on the host, and
-returns placeholders only; an unavailable or failed refresh returns a
+connection. For Claude/Codex/Antigravity, an expired bearer triggers an OAuth
+hook that validates the exact request, runs `claude -p`/`codex exec`/a host Pi
+one-shot on the host, and returns placeholders only (Antigravity answers with
+both placeholders so a client that replaces its token keeps its refresh grant);
+an unavailable or failed refresh returns a
 credential-free temporary-unavailable response rather than exposing a token. GitHub
 credentials are sent only to the per-launch repository allow-list, so off-list
 API calls receive a proxy denial or anonymous smart-HTTP request without the
@@ -71,7 +74,7 @@ repository-scoped authorization design; use an allow-listed REST route where
 available. Copilot has no in-session refresh path: relaunch to recapture an
 expired Copilot token.
 
-## Credential-free agents (`pi`, `dsh`, `agy`)
+## Credential-free agents (`pi`, `dsh`) and optional injection (`agy`)
 
 `pi` and `dsh` declare no `credentials` on purpose: both are multi-provider
 agents that enroll or configure providers **inside** the guest, so neither
@@ -95,13 +98,43 @@ guest instead, and it persists per project:
   not baked into the image; add one in the guest with
   `dsh plugin --profile web add <package>` (pnpm is installed).
 
-`agy` (Google's Antigravity CLI) also declares no `credentials`:
+`agy` (Google's Antigravity CLI) declares `credentials = ["antigravity"]` in
+its shipped template. The requirement is optional: no host Google login still
+boots the guest signed out so you can sign in interactively.
 
-- Its state is under `~/.gemini`, which persists per project through the guest
-  `$HOME` bind in the default non-root mode. Under `--root` it signs in again on
-  each launch.
-- Sign-in prints a URL in the guest; open it in the **host** browser, sign in,
-  and paste the code into the guest terminal.
+- **Host source:** the host Pi login in `~/.pi/agent/auth.json` `antigravity`
+  (never a host agy file). Capture writes the real access token only to the
+  host-only `<state>.secrets/antigravity` and puts placeholders in both guest
+  documents: Pi's `auth.json` row and agy's
+  `<state>/home/.gemini/antigravity-cli/antigravity-oauth-token`.
+- **Supported layout:** the template passes
+  `--gemini_dir=/agent-vm-state/home/.gemini` and
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, so agy 1.5.25 reads that placeholder
+  file instead of a keyring in both non-root and `--root` modes. The `.gemini`
+  state lives under the project's `<state>/home` and persists.
+- **Proxy hosts:** the provider's four static substitution hosts are the four
+  Pi hosts. agy's four declared requests already include `www.googleapis.com`
+  (its userinfo call), and the proxy appends that host to the Antigravity
+  substitution list per launch only when the launch's declared tool requests
+  include it. The proxy substitutes the placeholder bearer; the host-side Pi
+  one-shot rotates an expiring login, and guest refresh grants receive both
+  placeholders.
+- **No host login:** no secret, route or placeholder is created; guest sign-in
+  works as before. Sign-in prints a URL in the guest; open it in the **host**
+  browser, sign in, and paste the code into the guest terminal.
+- **Guest login is overwritten when the host login exists.** A Pi-only launch
+  with a host login also writes agy's placeholder, following the Codex
+  overwrite precedent.
+- **Unsupported guest layout opt-out:** if you copied a pre-#852 `agy` block,
+  use a custom `--gemini_dir`, or run a keyring-only build, opt out launch-wide
+  by replacing `antigravity` with a same-named `credentials.yaml`
+  authorization, or by removing `credentials` from the agy block **and** making
+  sure no other provisioned tool in the launch closure still names Antigravity
+  (a `tools` edge or shell default that reaches `pi` keeps it provisioned). The
+  opt-out suppresses capture, the proxy secret and the `/token` route, so
+  interactive sign-in is not intercepted. Edit an existing `[[tools]]` block
+  in place; appending a second `agy` block is a load error. If you replace the
+  block from `agent-vm tools print agy`, remove the old block first.
 - `GEMINI_API_KEY` with `"modelProvider": "gemini"`, or ADC through
   `GOOGLE_APPLICATION_CREDENTIALS`/`AGY_ADC_AUTH`, are guest-side configuration.
   Neither mode was verified in this release. The evidence document lists the
@@ -110,10 +143,6 @@ guest instead, and it persists per project:
   unverified candidates **outside** the four declared names, so under the
   default-deny policy they may be refused until you authorize that egress
   yourself.
-- Host-side injection is #852.
-
-With no keyring in the guest, agy's sign-in falls back to a file under
-`~/.gemini`.
 
 "Declares no `credentials`" is not the whole story for `pi`, though: it also
 declares `tools = ["claude", "codex"]`, so a `pi` launch **provisions** the
@@ -484,7 +513,7 @@ What to expect:
   fails the launch closed rather than risking a value that should have been
   unset.
 - **A same-named built-in is replaced, completely.** An entry named `anthropic`,
-  `openai`, `opencode-static` or `copilot` is a precedence-setting
+  `openai`, `opencode-static`, `copilot` or `antigravity` is a precedence-setting
   authorization: for a launch that *requests* that name, it takes over the
   built-in provider's **credential handling**, and there is **no fallback** to
   the built-in if the authorized value is unavailable — falling back would
@@ -498,6 +527,7 @@ What to expect:
 | `openai` | host `~/.codex/auth.json` capture, the guest `codex/auth.json` placeholder, the proxy secret and its OAuth refresh route, OpenCode's synthetic `openai` row | `codex/config.toml`, the `.codex`/`CODEX_HOME` wiring |
 | `opencode-static` | every BYO API-provider row read from the host `~/.local/share/opencode/auth.json` and its host token file, OpenCode's synthetic guest rows, agent-vm's `model` pin | `opencode-config/opencode.json` (`$schema`, `autoupdate`), user-authored guest `auth.json` rows |
 | `copilot` | host device-flow capture, the `copilot/config.json` `github_token` placeholder, `COPILOT_GITHUB_TOKEN`, the proxy secret | `copilot/config.json` `trusted_folders` (so a fresh state dir does not prompt "do you trust this folder?") |
+| `antigravity` | host Pi `auth.json` `antigravity` capture, Pi's guest placeholder row and agy's `antigravity-oauth-token` file, the proxy secret (with per-launch `www.googleapis.com`) and its OAuth refresh route | no provider-owned config or persistence (no home links, eager dirs or bypass) |
 
   Two consequences deserve spelling out:
   - replacing `openai` also drops OpenCode's synthetic `openai` row, because

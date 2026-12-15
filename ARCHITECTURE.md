@@ -2392,6 +2392,7 @@ directories the user never asked for. The state-root precedence is in
 | macOS keychain item as a second Anthropic host credential location (#492) | [ADR-0056](docs/adr/0056-macos-keychain-as-a-host-credential-location.md) |
 | Live approvals use two generic runtime extension points | [ADR-0057](docs/adr/0057-live-approvals-use-two-generic-runtime-extension-points.md) |
 | Antigravity as a fifth credential provider (#507) | [ADR-0058](docs/adr/0058-antigravity-credential-provider.md) |
+| agy shares the Antigravity credential (#852) | [ADR-0089](docs/adr/0089-agy-shares-the-antigravity-credential.md) |
 | User tool requests as egress authority (partly reverses ADR-0039) | [ADR-0059](docs/adr/0059-user-tool-requests-as-egress-authority.md) |
 | Image network requests reported once per reference, then as changes | [ADR-0060](docs/adr/0060-image-network-requests-reported-once-then-as-changes.md) |
 | Explicit launch builds with `--dockerfile` (amends ADR-0035's "no launch builds an image") | [ADR-0061](docs/adr/0061-explicit-launch-builds.md) |
