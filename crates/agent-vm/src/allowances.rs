@@ -43,8 +43,8 @@ mod store;
 pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};
 /// The live allowance controller: one policy computation, one confirmed swap.
 pub(crate) use apply::{
-    GrantResult, GrantScope, LiveAllowances, Offer, PolicyUpdater, PromptGrant, ReportStream,
-    RevokeResult, RevokeScope, SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
+    GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant, ReportStream, RevokeResult,
+    SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
 };
 #[cfg(test)]
 use coverage::wire_protocol;
@@ -67,13 +67,12 @@ pub(crate) use store::WriteError;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::anyhow;
-
 use crate::authority_manifest::refusal_clause;
 use crate::egress_grammar::AllowanceError;
 use crate::egress_policy::Allowance;
 use crate::image_pin::ProjectId;
 use crate::project::ProjectDir;
+use anyhow::anyhow;
 
 /// How many unusable destinations the one warning names before it counts the
 /// rest. Three is enough to identify a typo or a stale spelling; the rest are a

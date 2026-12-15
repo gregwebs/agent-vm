@@ -36,7 +36,8 @@ use crate::refusal::feed::LiveRefusals;
 
 use super::store::StoreHandle;
 use super::{
-    ProjectAllowance, ProjectRecord, ProjectView, SessionAllowance, grantable_destination,
+    AllowanceScope, ProjectAllowance, ProjectRecord, ProjectView, SessionAllowance,
+    grantable_destination,
 };
 
 /// The runtime's policy-replacement call, as the launcher holds it.
@@ -59,44 +60,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Cheap defence in depth with the store's own precedent (CODING_STANDARDS,
 /// Configuration and Constants): a grant past this is refused, never dropped.
 const MAX_LIVE_ALLOWANCES: usize = 256;
-
-/// Which table a grant or revoke applies to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum GrantScope {
-    Session,
-    Project,
-}
-
-impl GrantScope {
-    /// The scope a destination's *entry* lives in, for a reply that must not
-    /// claim the scope the caller asked for (m06). Project wins when both tables
-    /// name it: that is the entry that survives this launch.
-    fn of_tables(in_project: bool) -> Self {
-        if in_project {
-            Self::Project
-        } else {
-            Self::Session
-        }
-    }
-}
-
-/// What a revoke removes. `All` removes the destination from both tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum RevokeScope {
-    Session,
-    Project,
-    All,
-}
-
-impl RevokeScope {
-    fn removes_session(self) -> bool {
-        matches!(self, Self::Session | Self::All)
-    }
-
-    fn removes_project(self) -> bool {
-        matches!(self, Self::Project | Self::All)
-    }
-}
 
 /// Why a grant became a next-launch record instead of a live swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +108,6 @@ pub(crate) enum GrantRefusalReason {
 pub(crate) enum GrantResult {
     Applied {
         destination: String,
-        scope: GrantScope,
         revision: u64,
         recorded_ms: i64,
     },
@@ -166,7 +128,7 @@ pub(crate) enum GrantResult {
     /// Accepted before the runtime was attached; `flush_queued` decides.
     QueuedForBoot {
         destination: String,
-        scope: GrantScope,
+        scope: AllowanceScope,
         recorded_ms: i64,
     },
     Refused {
@@ -241,7 +203,7 @@ impl UnconfirmedReason {
 pub(crate) enum RevokeResult {
     Revoked {
         destination: String,
-        scope: RevokeScope,
+        scope: AllowanceScope,
         /// The revision the runtime confirmed, or `None` when nothing was sent
         /// (a queued entry that was never in force). A claim of a revision nobody
         /// observed is exactly what A-m01 forbids.
@@ -256,7 +218,7 @@ pub(crate) enum RevokeResult {
     NotInSession {
         destination: String,
         /// The scope that was asked for, so the sentence can name it.
-        scope: RevokeScope,
+        scope: AllowanceScope,
         /// The last confirmed revision, if this session ever had one.
         revision: Option<u64>,
         still_effective: bool,
@@ -264,7 +226,7 @@ pub(crate) enum RevokeResult {
     /// Nothing in memory changed; the caller must say so and exit non-zero.
     Unconfirmed {
         destination: String,
-        scope: RevokeScope,
+        scope: AllowanceScope,
         reason: UnconfirmedReason,
     },
 }
@@ -624,7 +586,7 @@ impl LiveAllowances {
         live_refusals: &LiveRefusals,
         id: Option<&str>,
         destination: Option<&str>,
-        scope: GrantScope,
+        scope: AllowanceScope,
         now_ms: i64,
     ) -> GrantResult {
         let _op = self.op_lock.lock().await;
@@ -677,7 +639,7 @@ impl LiveAllowances {
         &self,
         live_refusals: &LiveRefusals,
         id: &str,
-        scope: GrantScope,
+        scope: AllowanceScope,
         now_ms: i64,
     ) -> PromptGrant {
         let _op = self.op_lock.lock().await;
@@ -740,9 +702,16 @@ impl LiveAllowances {
     async fn grant_locked(
         &self,
         destination: &Allowance,
-        scope: GrantScope,
+        scope: AllowanceScope,
         now_ms: i64,
     ) -> GrantResult {
+        if scope == AllowanceScope::All {
+            return GrantResult::Refused {
+                reason: GrantRefusalReason::NotAllowable {
+                    message: "`all` is not a grant scope; use session or project".to_owned(),
+                },
+            };
+        }
         let result = self.grant_resolved(destination, scope, now_ms).await;
         self.announce(&result);
         result
@@ -774,7 +743,7 @@ impl LiveAllowances {
     async fn grant_resolved(
         &self,
         destination: &Allowance,
-        scope: GrantScope,
+        scope: AllowanceScope,
         now_ms: i64,
     ) -> GrantResult {
         let destination = destination.clone();
@@ -854,19 +823,19 @@ impl LiveAllowances {
             // Pre-`follow` (or with the boot queue still pending): record first if
             // the grant is a project one, then queue it. `flush_queued` either
             // promotes it or drops it with a notice.
-            if scope == GrantScope::Project {
+            if scope == AllowanceScope::Project {
                 match record.record(&destination, now_ms).await {
                     Ok(outcome) => {
                         self.queue_grant(
                             destination.clone(),
-                            GrantScope::Project,
+                            AllowanceScope::Project,
                             outcome.recorded_ms(),
                             next_plan,
                             policy,
                         );
                         return GrantResult::QueuedForBoot {
                             destination: destination.to_string(),
-                            scope: GrantScope::Project,
+                            scope: AllowanceScope::Project,
                             recorded_ms: outcome.recorded_ms(),
                         };
                     }
@@ -881,28 +850,28 @@ impl LiveAllowances {
             }
             self.queue_grant(
                 destination.clone(),
-                GrantScope::Session,
+                AllowanceScope::Session,
                 now_ms,
                 next_plan,
                 policy,
             );
             return GrantResult::QueuedForBoot {
                 destination: destination.to_string(),
-                scope: GrantScope::Session,
+                scope: AllowanceScope::Session,
                 recorded_ms: now_ms,
             };
         };
 
         match updater(policy.clone()).await {
             Ok(revision) => {
-                if scope == GrantScope::Project {
+                if scope == AllowanceScope::Project {
                     // In force before the record: the runtime has confirmed the
                     // entry, so `access egress` must answer with it while the
                     // lock-protected write runs. It stays in the session table
                     // until a record exists, which is the honest scope R9/AC13
                     // allows.
                     self.commit_grant(
-                        GrantScope::Session,
+                        AllowanceScope::Session,
                         ActiveEntry::confirmed(
                             SessionAllowance::new(destination.clone(), now_ms),
                             revision,
@@ -916,7 +885,6 @@ impl LiveAllowances {
                             self.promote_to_project(&destination, outcome.recorded_ms(), revision);
                             GrantResult::Applied {
                                 destination: destination.to_string(),
-                                scope: GrantScope::Project,
                                 revision,
                                 recorded_ms: outcome.recorded_ms(),
                             }
@@ -936,7 +904,7 @@ impl LiveAllowances {
                     }
                 } else {
                     self.commit_grant(
-                        GrantScope::Session,
+                        AllowanceScope::Session,
                         ActiveEntry::confirmed(
                             SessionAllowance::new(destination.clone(), now_ms),
                             revision,
@@ -947,7 +915,6 @@ impl LiveAllowances {
                     );
                     GrantResult::Applied {
                         destination: destination.to_string(),
-                        scope: GrantScope::Session,
                         revision,
                         recorded_ms: now_ms,
                     }
@@ -977,7 +944,7 @@ impl LiveAllowances {
                 // `project_grant_writes_no_record_when_live_session_cannot_confirm`.
                 // Deleting the branch would delete the check.
                 let record_on_runtime_failure = false;
-                if record_on_runtime_failure && scope == GrantScope::Project {
+                if record_on_runtime_failure && scope == AllowanceScope::Project {
                     let _ = record.record(&destination, now_ms).await;
                 }
                 GrantResult::Refused {
@@ -990,7 +957,11 @@ impl LiveAllowances {
     }
 
     /// Revoke one destination from this session, the project, or both.
-    pub(crate) async fn revoke(&self, destination: &Allowance, scope: RevokeScope) -> RevokeResult {
+    pub(crate) async fn revoke(
+        &self,
+        destination: &Allowance,
+        scope: AllowanceScope,
+    ) -> RevokeResult {
         let _op = self.op_lock.lock().await;
         let snapshot = {
             let state = lock(&self.state);
@@ -1163,7 +1134,7 @@ impl LiveAllowances {
         &self,
         narrowing: crate::effective_egress::EgressNarrowing,
     ) -> crate::effective_egress::EffectiveEgress {
-        use crate::effective_egress::{EffectiveEgress, LiveEntry, LiveScope, RowStatus};
+        use crate::effective_egress::{EffectiveEgress, LiveEntry, RowStatus};
         let state = lock(&self.state);
         let attached = state.policy_revision.is_some();
         // `Some(1)` is the boot-adopted project record, in force since boot; a
@@ -1176,12 +1147,12 @@ impl LiveAllowances {
         let live: Vec<LiveEntry> = state
             .session
             .iter()
-            .map(|entry| (LiveScope::Session, entry))
+            .map(|entry| (AllowanceScope::Session, entry))
             .chain(
                 state
                     .project
                     .iter()
-                    .map(|entry| (LiveScope::Project, entry)),
+                    .map(|entry| (AllowanceScope::Project, entry)),
             )
             .map(|(scope, entry)| LiveEntry {
                 allowance: entry.destination().clone(),
@@ -1221,14 +1192,14 @@ impl LiveAllowances {
     /// answered as queued — but a `--project` request must still leave a record
     /// behind, or say why it did not (B02): the reply the CLI renders claims
     /// "recorded project allowance", and a claim without a record is the one thing
-    /// R9/AC13 forbid. And the scope echoed back is the scope the entry *lives in*,
-    /// not the one the caller asked for (m06), so a later `revoke --session-only`
-    /// does not contradict what the grant said.
+    /// R9/AC13 forbid. A queued reply names the table the entry lives in, not the
+    /// scope the caller asked for (m06), so a later `revoke --session-only` does
+    /// not contradict what the grant said.
     async fn settle_existing(
         &self,
         entry: ActiveEntry,
         destination: &Allowance,
-        scope: GrantScope,
+        scope: AllowanceScope,
         record: &ProjectRecord,
     ) -> GrantResult {
         let in_project = {
@@ -1240,13 +1211,13 @@ impl LiveAllowances {
         };
         if entry.revision.is_none() {
             return match (scope, in_project) {
-                (GrantScope::Project, false) => {
+                (AllowanceScope::Project, false) => {
                     self.record_queued_as_project(entry, destination, record)
                         .await
                 }
                 _ => GrantResult::QueuedForBoot {
                     destination: destination.to_string(),
-                    scope: GrantScope::of_tables(in_project),
+                    scope: AllowanceScope::of_tables(in_project),
                     recorded_ms: entry.allowance.granted_ms(),
                 },
             };
@@ -1254,24 +1225,22 @@ impl LiveAllowances {
         let revision = entry.revision.unwrap_or(1);
         match scope {
             // Already in force in this session: report it without another swap.
-            GrantScope::Session => GrantResult::Applied {
+            AllowanceScope::Session | AllowanceScope::All => GrantResult::Applied {
                 destination: destination.to_string(),
-                scope: GrantScope::of_tables(in_project),
                 revision,
                 recorded_ms: entry.allowance.granted_ms(),
             },
             // A project grant already recorded and confirmed: nothing to do.
-            GrantScope::Project if in_project && entry.not_recorded_error.is_none() => {
+            AllowanceScope::Project if in_project && entry.not_recorded_error.is_none() => {
                 GrantResult::Applied {
                     destination: destination.to_string(),
-                    scope: GrantScope::Project,
                     revision,
                     recorded_ms: entry.allowance.granted_ms(),
                 }
             }
             // A demoted session grant (or a session-only one) asked for as a
             // project grant: try the store, keeping the session entry.
-            GrantScope::Project => self.retry_project_record(entry, destination, record).await,
+            AllowanceScope::Project => self.retry_project_record(entry, destination, record).await,
         }
     }
 
@@ -1311,7 +1280,7 @@ impl LiveAllowances {
                 state.queued_for_boot = state.any_queued();
                 GrantResult::QueuedForBoot {
                     destination: destination.to_string(),
-                    scope: GrantScope::Project,
+                    scope: AllowanceScope::Project,
                     recorded_ms: outcome.recorded_ms(),
                 }
             }
@@ -1352,7 +1321,6 @@ impl LiveAllowances {
                 state.queued_for_boot = state.any_queued();
                 GrantResult::Applied {
                     destination: destination.to_string(),
-                    scope: GrantScope::Project,
                     revision,
                     recorded_ms: outcome.recorded_ms(),
                 }
@@ -1376,12 +1344,12 @@ impl LiveAllowances {
     async fn defer_or_refuse(
         &self,
         destination: &Allowance,
-        scope: GrantScope,
+        scope: AllowanceScope,
         reason: NextLaunchReason,
         now_ms: i64,
         record: &ProjectRecord,
     ) -> GrantResult {
-        if scope == GrantScope::Session {
+        if scope == AllowanceScope::Session {
             return GrantResult::Refused {
                 reason: GrantRefusalReason::InterceptedPortsFixedAtLaunch,
             };
@@ -1406,7 +1374,7 @@ impl LiveAllowances {
     /// restores what the runtime actually holds rather than the boot plan (B03).
     fn commit_grant(
         &self,
-        scope: GrantScope,
+        scope: AllowanceScope,
         entry: ActiveEntry,
         next_plan: LivePolicyPlan,
         policy: microsandbox::NetworkPolicy,
@@ -1414,8 +1382,8 @@ impl LiveAllowances {
         let revision = entry.revision;
         let mut state = lock(&self.state);
         match scope {
-            GrantScope::Session => state.session.push(entry),
-            GrantScope::Project => state.project.push(entry),
+            AllowanceScope::Session | AllowanceScope::All => state.session.push(entry),
+            AllowanceScope::Project => state.project.push(entry),
         }
         state.plan = next_plan.clone();
         state.policy = policy.clone();
@@ -1465,7 +1433,7 @@ impl LiveAllowances {
     fn queue_grant(
         &self,
         destination: Allowance,
-        scope: GrantScope,
+        scope: AllowanceScope,
         recorded_ms: i64,
         next_plan: LivePolicyPlan,
         policy: microsandbox::NetworkPolicy,
@@ -1473,8 +1441,8 @@ impl LiveAllowances {
         let mut state = lock(&self.state);
         let entry = ActiveEntry::queued(SessionAllowance::new(destination, recorded_ms));
         match scope {
-            GrantScope::Session => state.session.push(entry),
-            GrantScope::Project => state.project.push(entry),
+            AllowanceScope::Session | AllowanceScope::All => state.session.push(entry),
+            AllowanceScope::Project => state.project.push(entry),
         }
         state.plan = next_plan;
         state.policy = policy;
@@ -1569,7 +1537,7 @@ impl GrantResult {
     /// surfaces cannot describe one result differently (#501 slice 3 §7.4).
     ///
     /// `target` is the already-rendered session ("session 0a1b2c3d (running)").
-    pub(crate) fn report(&self, target: &str, scope: GrantScope) -> GrantReport {
+    pub(crate) fn report(&self, target: &str, scope: AllowanceScope) -> GrantReport {
         let last_seen = |ms: i64| crate::allowances::recorded_at(ms);
         let escaped = |text: &str| crate::config::escape_str(text);
         match self {
@@ -1577,14 +1545,13 @@ impl GrantResult {
                 destination,
                 revision,
                 recorded_ms,
-                ..
             } => {
                 let destination = escaped(destination);
                 let text = match scope {
-                    GrantScope::Session => {
+                    AllowanceScope::Session | AllowanceScope::All => {
                         format!("allowed {destination} for {target} (policy revision {revision})")
                     }
-                    GrantScope::Project => format!(
+                    AllowanceScope::Project => format!(
                         "allowed {destination} for {target} (policy revision {revision}) and recorded for this project ({})",
                         last_seen(*recorded_ms)
                     ),
@@ -1635,10 +1602,10 @@ impl GrantResult {
                 // session says so (Ruling 3, N3).
                 let destination = escaped(destination);
                 let text = match scope {
-                    GrantScope::Session => format!(
+                    AllowanceScope::Session | AllowanceScope::All => format!(
                         "accepted {destination} for this session; applied when the session finishes starting — confirm with `agent-vm access allowances`"
                     ),
-                    GrantScope::Project => format!(
+                    AllowanceScope::Project => format!(
                         "recorded project allowance {destination} and accepted it for this session; applied when the session finishes starting — confirm with `agent-vm access allowances`"
                     ),
                 };

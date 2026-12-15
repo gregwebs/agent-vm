@@ -26,7 +26,7 @@ pub(crate) fn guard_held() -> bool {
 
 pub(crate) struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
-    previous: Vec<(&'static str, Option<OsString>)>,
+    previous: Vec<(OsString, Option<OsString>)>,
 }
 
 pub(crate) fn guard() -> EnvGuard {
@@ -43,20 +43,41 @@ pub(crate) fn guard() -> EnvGuard {
 
 impl EnvGuard {
     pub(crate) fn set_var(&mut self, name: &'static str, value: impl AsRef<OsStr>) {
-        self.record(name);
+        self.record(OsString::from(name));
         // Tests cooperate through the process-wide guard, including child spawns.
         unsafe { std::env::set_var(name, value) };
     }
 
     pub(crate) fn remove_var(&mut self, name: &'static str) {
-        self.record(name);
+        self.record(OsString::from(name));
         // Tests cooperate through the process-wide guard, including child spawns.
         unsafe { std::env::remove_var(name) };
     }
 
-    fn record(&mut self, name: &'static str) {
+    /// Remove **every** variable the predicate accepts.
+    ///
+    /// A literal list cannot be complete: the launcher's own reads include a
+    /// configured prefix (`AGENT_VM_*`, `XDG_*`) and the names a credential file
+    /// happens to select at run time. Removing by predicate is the only reset
+    /// that stays complete when a case is added, and `Drop` restores every
+    /// removed name in reverse order, exactly as [`Self::remove_var`] does.
+    pub(crate) fn remove_matching(&mut self, predicate: impl Fn(&str) -> bool) {
+        let names: Vec<OsString> = std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| name.to_str().is_some_and(&predicate))
+            .collect();
+        for name in names {
+            self.record(name.clone());
+            // SAFETY: as `remove_var` — the guard serialises every test that
+            // touches the process environment.
+            unsafe { std::env::remove_var(&name) };
+        }
+    }
+
+    fn record(&mut self, name: OsString) {
         if !self.previous.iter().any(|(recorded, _)| *recorded == name) {
-            self.previous.push((name, std::env::var_os(name)));
+            let previous = std::env::var_os(&name);
+            self.previous.push((name, previous));
         }
     }
 }

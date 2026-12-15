@@ -238,7 +238,7 @@ async fn an_answered_destination_is_never_a_candidate() {
         .grant_unless_answered(
             &feed.refusals,
             &entry.id,
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;
@@ -309,7 +309,7 @@ async fn a_lagged_answers_channel_closes_only_what_was_actually_answered() {
             &refusals,
             None,
             Some(&destination.to_string()),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;
@@ -647,7 +647,7 @@ async fn an_ungrantable_refusal_is_declined_and_an_answered_one_is_answered() {
             &refusals,
             None,
             Some(&destination.to_string()),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;

@@ -1,5 +1,7 @@
 //! Refusal-to-allowance grammar and the recorded/applied coverage query.
 
+use serde::{Deserialize, Serialize};
+
 use microsandbox_network::policy::{
     Action, Destination as RuleDestination, Direction, DomainName, NetworkPolicy, Protocol, Rule,
 };
@@ -90,11 +92,58 @@ pub(crate) enum Coverage<'a> {
     },
 }
 
-/// Which table an applied allowance lives in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which allowance table a grant, revoke or coverage query names.
+///
+/// `All` is the revoke-only selection of both tables; grant and coverage carry
+/// only `Session` or `Project`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AllowanceScope {
     Session,
     Project,
+    All,
+}
+
+impl AllowanceScope {
+    /// The scope a destination's entry lives in. Project wins when both tables
+    /// name it: that is the entry that survives this launch.
+    pub(crate) fn of_tables(in_project: bool) -> Self {
+        if in_project {
+            Self::Project
+        } else {
+            Self::Session
+        }
+    }
+
+    pub(crate) fn removes_session(self) -> bool {
+        matches!(self, Self::Session | Self::All)
+    }
+
+    pub(crate) fn removes_project(self) -> bool {
+        matches!(self, Self::Project | Self::All)
+    }
+}
+
+impl std::fmt::Display for AllowanceScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Session => "session",
+            Self::Project => "project",
+            Self::All => "all",
+        })
+    }
+}
+
+impl std::str::FromStr for AllowanceScope {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "session" => Ok(Self::Session),
+            "project" => Ok(Self::Project),
+            "all" => Ok(Self::All),
+            _ => Err("unknown allowance scope"),
+        }
+    }
 }
 
 /// Why a refusal entry cannot become an allowance.

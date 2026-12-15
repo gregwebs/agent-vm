@@ -76,9 +76,14 @@ pub(super) async fn handle_request(
     match request.op.as_str() {
         "grant" => {
             let scope = match request.scope.as_deref() {
-                None | Some("session") => crate::allowances::GrantScope::Session,
-                Some("project") => crate::allowances::GrantScope::Project,
-                Some(_) => return error("bad-request"),
+                None => crate::allowances::AllowanceScope::Session,
+                Some(text) => match text.parse::<crate::allowances::AllowanceScope>() {
+                    Ok(
+                        scope @ (crate::allowances::AllowanceScope::Session
+                        | crate::allowances::AllowanceScope::Project),
+                    ) => scope,
+                    _ => return error("bad-request"),
+                },
             };
             let result = allowances
                 .grant(
@@ -93,10 +98,11 @@ pub(super) async fn handle_request(
         }
         "revoke" => {
             let scope = match request.scope.as_deref() {
-                None | Some("all") => crate::allowances::RevokeScope::All,
-                Some("session") => crate::allowances::RevokeScope::Session,
-                Some("project") => crate::allowances::RevokeScope::Project,
-                Some(_) => return error("bad-request"),
+                None => crate::allowances::AllowanceScope::All,
+                Some(text) => match text.parse::<crate::allowances::AllowanceScope>() {
+                    Ok(scope) => scope,
+                    Err(_) => return error("bad-request"),
+                },
             };
             let Some(destination) = request
                 .destination
@@ -120,16 +126,13 @@ pub(super) async fn handle_request(
 pub(crate) async fn grant(
     path: &Path,
     destination: Option<&str>,
-    scope: crate::allowances::GrantScope,
+    scope: crate::allowances::AllowanceScope,
 ) -> Result<crate::allowances::GrantResult> {
     let request = serde_json::json!({
         "v": PROTOCOL_VERSION,
         "op": "grant",
         "destination": destination,
-        "scope": match scope {
-            crate::allowances::GrantScope::Session => "session",
-            crate::allowances::GrantScope::Project => "project",
-        },
+        "scope": scope.to_string(),
     });
     match exchange(path, request, MUTATION_TIMEOUT).await? {
         Reply::Grant { result, .. } => Ok(result),
@@ -145,17 +148,13 @@ pub(crate) async fn grant(
 pub(crate) async fn revoke(
     path: &Path,
     destination: &str,
-    scope: crate::allowances::RevokeScope,
+    scope: crate::allowances::AllowanceScope,
 ) -> Result<crate::allowances::RevokeResult> {
     let request = serde_json::json!({
         "v": PROTOCOL_VERSION,
         "op": "revoke",
         "destination": destination,
-        "scope": match scope {
-            crate::allowances::RevokeScope::All => "all",
-            crate::allowances::RevokeScope::Session => "session",
-            crate::allowances::RevokeScope::Project => "project",
-        },
+        "scope": scope.to_string(),
     });
     match exchange(path, request, MUTATION_TIMEOUT).await? {
         Reply::Revoke { result, .. } => Ok(result),

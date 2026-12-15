@@ -54,6 +54,57 @@ mod tests;
 
 pub(crate) use failure::SecretspecFailure;
 
+#[cfg(test)]
+std::thread_local! {
+    /// One installable launch scenario, current thread only: the fake endpoint
+    /// is per-thread, so a parallel libtest cannot leak it into a sibling case.
+    static LAUNCH_SCENARIO:
+        std::cell::RefCell<Option<(pool::TestStarter, std::rc::Rc<std::cell::Cell<bool>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// §6's test transport: install the fake endpoint's starter for exactly one
+/// `SecretspecSource::select` on this thread.
+///
+/// Nested installs are refused, and dropping the guard removes whatever is left
+/// even after a panic, so a forgotten scenario cannot serve the next case.
+#[cfg(test)]
+pub(crate) fn with_launch_scenario_for_test(scenario: serde_json::Value) -> ScenarioGuard {
+    let consumed = std::rc::Rc::new(std::cell::Cell::new(false));
+    LAUNCH_SCENARIO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "a launch scenario is already installed on this thread"
+        );
+        *slot = Some((tests::launch_scenario_starter(scenario), consumed.clone()));
+    });
+    ScenarioGuard { consumed }
+}
+
+/// Whether the installed scenario was consumed by a `select`, and a reset on
+/// drop.
+#[cfg(test)]
+pub(crate) struct ScenarioGuard {
+    consumed: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(test)]
+impl ScenarioGuard {
+    pub(crate) fn consumed(&self) -> bool {
+        self.consumed.get()
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScenarioGuard {
+    fn drop(&mut self) {
+        LAUNCH_SCENARIO.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
 use vstd::prelude::*;
 
 verus! {
@@ -120,6 +171,20 @@ impl SecretspecSource {
         requested: impl IntoIterator<Item = &'a ServiceName>,
         authorizations: &AuthorizationSet,
     ) -> Option<Self> {
+        // §6's test transport: one launch scenario installed by
+        // [`with_launch_scenario_for_test`] is taken here, once, and served by
+        // the in-process fake endpoint instead of a child. Production has no
+        // thread-local and never reaches this branch.
+        #[cfg(test)]
+        if let Some((starter, consumed)) = LAUNCH_SCENARIO.with(|slot| slot.borrow_mut().take()) {
+            consumed.set(true);
+            return Self::select_with_starter(
+                requested,
+                authorizations,
+                session::Bounds::test_full(),
+                starter,
+            );
+        }
         Self::build(requested, authorizations, SessionPool::production())
     }
 

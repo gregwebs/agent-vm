@@ -39,7 +39,7 @@ pub(crate) const STDERR_GRACE: Duration = Duration::from_millis(100);
 /// Everything a host CLI child may inherit. Cleared first: a vendor CLI does
 /// not need agent-vm's own environment, and a credential must never reach it
 /// by accident.
-const ENV_ALLOW_LIST: [&str; 17] = [
+pub(crate) const ENV_ALLOW_LIST: [&str; 17] = [
     "HOME",
     "PATH",
     "USER",
