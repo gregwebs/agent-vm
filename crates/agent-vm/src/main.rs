@@ -164,27 +164,19 @@ fn main() -> Result<()> {
     // parsed tiers already spell can dispatch after the reload.
     let route = cli::preflight_unapproved_route(&argv, pins_cmd::verb_candidates(&config));
     let config = pins_cmd::gate(config, route, paths.as_ref().ok());
-    // Captured before `parse_from` consumes the report; recorded only for a
-    // launch, and only once the parse has succeeded.
-    let active = config.as_ref().ok().and_then(pins_cmd::ActiveUpdates::of);
-    // The load's `dockerfile` classification survives a failed load: `setup` and
-    // bare `image pull` must not fall back while the project declares one. It is
-    // `None` for a successful load (the report carries the declaration) and for
-    // a document that never parsed (whose existing recovery applies, A9).
-    let declared = config
-        .as_ref()
-        .err()
-        .and_then(|failure| failure.slot().copied());
-    let config = match config {
-        Ok(report) => Ok(report),
-        Err(failure) => Err(failure.into_error()),
-    };
     let dispatch = match cli::parse_from(argv, config) {
         Ok(dispatch) => dispatch,
         // Parse failures already know their status: clap's own formatter and
         // status for a usage error, and 125 for a deferred direct configuration
         // failure (#398).
         Err(error) => return Err(report_dispatch_failure(error, FailureStatus::Ordinary)),
+    };
+
+    // Derived after parse from the launch report, whose `pins_observed()` and
+    // `sources()` are unchanged by selection; recorded only for a launch.
+    let active = match &dispatch {
+        Dispatch::Launch { report, .. } => pins_cmd::ActiveUpdates::of(report),
+        Dispatch::Builtin { .. } => None,
     };
 
     // ADR-0087 R13/R20: one preflight immediately after a successful parse —
@@ -195,35 +187,26 @@ fn main() -> Result<()> {
     // way, without ever prompting. Every refusal therefore happens before any
     // side effect, and always crosses the dispatch-status adapter.
     let plan = match &dispatch {
-        Dispatch::Launch { images, args, .. } => {
+        Dispatch::Launch { report, args, .. } => {
             let project = project
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             Some(
-                boot_plan::for_launch(args, images, project).map_err(|error| {
+                boot_plan::for_launch(args, report.images(), project).map_err(|error| {
                     report_dispatch_failure(error, failure_consequence(&dispatch))
                 })?,
             )
         }
         Dispatch::Builtin {
             cmd: Cmd::Setup(args),
-            catalog,
-            images,
-            images_read,
+            config,
         } => {
             let project = project
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             Some(
-                boot_plan::for_setup(
-                    args,
-                    catalog,
-                    images,
-                    *images_read,
-                    declared.as_ref(),
-                    project,
-                )
-                .map_err(|error| report_dispatch_failure(error, FailureStatus::Ordinary))?,
+                boot_plan::for_setup(args, config, project)
+                    .map_err(|error| report_dispatch_failure(error, FailureStatus::Ordinary))?,
             )
         }
         Dispatch::Builtin { .. } => None,
@@ -274,7 +257,7 @@ fn main() -> Result<()> {
     {
         eprintln!("{}", pins_cmd::record_active_warning(&error, &active));
     }
-    run_dispatch(dispatch, project, plan, declared)
+    run_dispatch(dispatch, project, plan)
         .map_err(|error| report_dispatch_failure(error, consequence))
 }
 
@@ -498,7 +481,6 @@ fn run_dispatch(
     dispatch: Dispatch,
     project: Result<project::ProjectDir>,
     plan: Option<boot_plan::BootPlan>,
-    declared: Option<config::DeclaredSlot>,
 ) -> Result<()> {
     // `doctor` is a **diagnostic** and must not depend on a healthy runtime to
     // inspect state (issue #93): dispatching it here, before `point_at_msb` /
@@ -507,13 +489,14 @@ fn run_dispatch(
     // `msb_home_dir()` path calculation, so it works on a missing or
     // unpatched msb. Doctor avoids runtime/VM initialization; its optional
     // credential-store check may perform bounded native keychain or Secret
-    // Service I/O.
+    // Service I/O. It reloads the config itself: #878 preserves that diagnostic
+    // reload and #879 owns reusing the carried state instead.
     if let Dispatch::Builtin {
         cmd: Cmd::Doctor(args),
         ..
     } = dispatch
     {
-        doctor::run(args, project, declared)?;
+        doctor::run(args, project)?;
         return Ok(());
     }
 
@@ -611,16 +594,14 @@ fn run_dispatch(
     // would make. `doctor` remains the verb that diagnoses a broken config.
     if let Dispatch::Builtin {
         cmd: Cmd::Image(args),
-        catalog,
-        images,
-        images_read: _,
+        config,
     } = &dispatch
         && args.is_show()
     {
-        if let config::Catalog::Broken(error) = catalog {
+        if let Err(error) = config.catalog() {
             anyhow::bail!("{error:#}");
         }
-        return image_cmd::show(images, &project);
+        return image_cmd::show(config.images(), &project);
     }
 
     // Input typos must fail before the MSB prologue creates state (#359), and
@@ -629,11 +610,10 @@ fn run_dispatch(
     // directories absent and makes no registry request.
     if let Dispatch::Builtin {
         cmd: Cmd::Image(args),
-        catalog,
-        ..
+        config,
     } = &dispatch
     {
-        image_cmd::preflight(args, &project, declared, catalog)?;
+        image_cmd::preflight(args, &project, config)?;
     }
     // Capture while no child has inherited selected values and removal cannot
     // race a Tokio worker's environment read (#163).
@@ -716,12 +696,8 @@ fn run_dispatch(
         match dispatch {
             Dispatch::Launch {
                 target,
-                images: _,
-                user_network,
-                user_mounts,
-                set_scopes,
+                report,
                 resources,
-                trusted_sources,
                 args,
             } => {
                 let project = project?;
@@ -732,12 +708,12 @@ fn run_dispatch(
                     run::launch(
                         target,
                         plan,
-                        user_network.as_deref(),
-                        user_mounts.as_ref(),
-                        &set_scopes,
+                        report.user_network(),
+                        report.user_mounts(),
+                        report.set_scopes(),
                         credential_preflight,
                         resources,
-                        trusted_sources.to_vec(),
+                        report.trusted_source_files(),
                         *args,
                         &project,
                     )
@@ -746,27 +722,23 @@ fn run_dispatch(
             }
             Dispatch::Builtin {
                 cmd: Cmd::Setup(args),
-                catalog,
-                images: _,
-                images_read,
+                config,
             } => {
                 let project = project?;
                 let plan = setup_runtime.ok_or_else(|| {
                     anyhow::anyhow!("internal: a setup dispatch carries no runtime plan")
                 })?;
-                setup::run(args, catalog, images_read, plan, &project).await
+                setup::run(args, config, plan, &project).await
             }
             // The image group: `pull` acquires natively and `set-default`
-            // retains explicitly (both carry the original catalog/images, so
-            // their documented broken-config recovery is preserved), while
+            // retains explicitly (both carry the original state, so their
+            // documented broken-config recovery is preserved), while
             // `build`/`import` are the explicit user-owned publication verbs
             // (#260, #359). `show` returned above, before the runtime.
             Dispatch::Builtin {
                 cmd: Cmd::Image(args),
-                catalog,
-                images,
-                images_read: _,
-            } => exit_with(image_cmd::run(args, catalog, *images, declared, project).await?),
+                config,
+            } => exit_with(image_cmd::run(args, &config, project).await?),
             Dispatch::Builtin {
                 cmd: Cmd::Clipboard(args),
                 ..
@@ -2532,8 +2504,8 @@ mod tests {
 
         // The validated hint comes from the starter's own accessors, not
         // from `default_tools()` or a second `parse`.
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         assert_eq!(hint.as_str(), "pi");
 
@@ -2586,7 +2558,7 @@ mod tests {
 
         // A reload per argv: the catalog a verb dispatches from is the load's.
         let dispatch_of = |paths: &config::ConfigPaths, argv: &[&str]| -> Dispatch {
-            let config = config::load(paths);
+            let config = config::load_for_dispatch(paths);
             let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
             cli::parse_from(argv, config).expect("the argv dispatches")
         };
@@ -2845,15 +2817,18 @@ mod tests {
             .pin()
             .expect("the approval committed a pin");
         assert!(pin.active(), "the approval is the active baseline");
-        // Derived before the parse consumes the report, exactly as `main` does.
+        let dispatch = cli::parse_from(argv.clone(), Ok(report)).expect("`pi` dispatches");
+        // Derived after parse from the launch report, exactly as `main` does.
         // The commit made the digest active, so this pass has nothing left to
         // record: pass two's `None` below rests on that, not on luck.
-        let active = pins_cmd::ActiveUpdates::of(&report);
+        let active = match &dispatch {
+            Dispatch::Launch { report, .. } => pins_cmd::ActiveUpdates::of(report),
+            _ => panic!("`pi` is a launch"),
+        };
         assert!(
             active.is_none(),
             "the approval is already the active baseline"
         );
-        let dispatch = cli::parse_from(argv.clone(), Ok(report)).expect("`pi` dispatches");
         assert_eq!(
             reexec_hint(
                 selected_pane_hint(&dispatch),
@@ -2932,8 +2907,8 @@ mod tests {
                              re-exec with HERDR_AGENT failed: ";
         const SENTINEL: &str = "AVM_ARGV_SENTINEL_762";
 
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
 
         let dir = tempfile::tempdir().unwrap();
@@ -3027,8 +3002,8 @@ mod tests {
         let Ok(missing) = std::env::var(PANE_HINT_CLOSED_STDERR) else {
             return;
         };
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         exec_with_pane_hint(
             hint,

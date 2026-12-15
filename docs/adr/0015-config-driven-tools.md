@@ -51,12 +51,27 @@ configuration.
 
 ## Consequences
 
-- **Config is read on every invocation**, before parsing: `--help` depends on the resolved catalog, so two users with the same version can see different verb lists. `--help` and `agent-vm doctor` render the same catalog, so they cannot disagree.
+- **Config is read on every invocation**, before parsing: `--help` depends on the resolved catalog, so two users with the same version can see different verb lists. `--help` and `agent-vm doctor` render the same catalog within an invocation, so they cannot disagree; separately invoked commands can see changed files (see the #878 amendment).
 - **A config error cannot be reported by clap directly.** That is why the failure is deferred and `allow_external_subcommands` is enabled on the broken path: every unknown verb reaches the deferred config error, with a did-you-mean hint appended when the verb is a near-miss on a built-in. clap's `help <verb>` validates its positional before dispatch, so that path intercepts `ErrorKind::InvalidSubcommand` and applies the same rule — nothing degrades into "unrecognized subcommand".
 - **Shell completions generated from a static `Cli` would be wrong.** None exist in-tree; generating correct ones needs the user's config and is not implemented.
 - **The verb list is the merge result, in chain order**, matching what `doctor` numbers. The fallback `shell` row is labelled so the user knows it was not declared.
 - **`ToolName` is validated** (no whitespace/control characters, no leading `-`, no `/`, not reserved), so it is safe to interpolate into help. A tool's `command` is **not** equally validated and is therefore never rendered in help.
 - **A tool also carries its own guest `env`** (for example `CODEX_HOME`); the generic `GENERIC_GUEST_ENV` slot and `GuestEnvSlot` no longer exist. The precedence rule that makes a user-declarable `env` safe is [ADR-0016](0016-tool-declared-guest-env.md).
+
+## Amendment: #878 retains the launch catalog on `ConfigReport`
+
+`ConfigReport` computes and retains `catalog: Result<LaunchCatalog>` during
+`config::load`. `ConfigReport::into_launch_catalog(self)` is replaced by
+`ConfigReport::catalog(&self)` (with `ConfigState` carrying a loaded report or
+its `LoadFailure` through dispatch). Deferred catalog errors remain as described
+above; tool launch selection still moves the chosen entry out of the launch
+report (`take_entry`), so a tool launch report's catalog is post-selection while
+a direct launch (`run`/`--`) and a built-in keep the intact catalog. `doctor`
+and `config show` keep their own diagnostic loads in #878; #879 replaces those
+double loads with the carried state. So within one launch invocation, CLI
+parsing (including `--help`) and `run::launch` share one carried catalog.
+Separately invoked help or doctor can observe a different config state: `--help`
+exits during parsing, and `doctor` performs its own reload.
 
 ## Amendment: #83 consumes `persist`, and `setup` verifies configured tools
 

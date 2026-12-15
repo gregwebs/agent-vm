@@ -165,15 +165,10 @@ enum ResetOutcome {
     NothingToMove { checked: PathBuf },
 }
 
-pub fn run(
-    args: Args,
-    project: Result<ProjectDir>,
-    declared: Option<crate::config::DeclaredSlot>,
-) -> Result<()> {
+pub fn run(args: Args, project: Result<ProjectDir>) -> Result<()> {
     run_to(
         args,
         project,
-        declared,
         &mut std::io::stdout(),
         gather_credential_store,
     )
@@ -224,7 +219,6 @@ fn describe_credential_store(report: &Result<Availability>) -> (String, Option<a
 fn run_to(
     args: Args,
     project: Result<ProjectDir>,
-    declared: Option<crate::config::DeclaredSlot>,
     out: &mut impl std::io::Write,
     gather_store: impl FnOnce() -> Result<Availability>,
 ) -> Result<()> {
@@ -234,59 +228,47 @@ fn run_to(
     let msb_home = crate::msb_install::msb_home_dir()?;
 
     if !args.reset_msb_db {
-        // Discover and load the read-only tool configuration, but hold the
-        // result as data instead of `?`-propagating it: a repo-supplied config
-        // must not blank out the state/credential sections `doctor` exists to
-        // show. A load failure is rendered as the `==> tool configuration`
-        // section's own body, and the trailing `return Err(...)` still exits
-        // nonzero. The reset branch deliberately never reads config: a broken
-        // TOML must not block recovering a forward-migrated db.
+        // Discover and load the read-only tool configuration with its Dockerfile
+        // classification attached, but hold the result as data instead of
+        // `?`-propagating it: a repo-supplied config must not blank out the
+        // state/credential sections `doctor` exists to show. A failure is
+        // rendered as the `==> tool configuration` section's own body, and the
+        // trailing `return Err(...)` still exits nonzero. The reset branch
+        // deliberately never reads config: a broken TOML must not block
+        // recovering a forward-migrated db.
+        // #878 preserves doctor's own diagnostic load instead of reusing the
+        // state `main` loaded to parse verbs (a second load #879 owns removing).
         let config = project
             .as_ref()
             .map_err(|error| anyhow!("{error:#}"))
             .and_then(crate::config::ConfigPaths::discover)
-            .and_then(|paths| crate::config::load(&paths));
-        // A load failure *and* a catalog-build failure (the embedded defaults
-        // failing to resolve `shell`) both fail the run; either is rendered in
-        // the section. `describe_config` returns the latter so `doctor` cannot
-        // print an error and still exit 0.
-        let load_failure = config.as_ref().err().map(|error| anyhow!("{error:#}"));
-
-        // Build the resolved catalog once, before printing anything: the
-        // credential report and the launch view are both launch-aware (#178),
-        // so they read the same catalog the tool-configuration section
-        // renders, and a launch-verb list cannot diverge from `--help`.
-        let (config_section, catalog_failure, catalog, images, listed) = match config {
-            Ok(report) => {
-                // Capture the readable image tiers before `describe_config`
-                // consumes the report (a catalog-build failure must not erase
-                // a readable image choice).
-                let images = report.images().clone();
-                // Only **explicitly listed** sources may suppress the legacy
-                // notice (ADR-0074 D9); a failed load has no sources at all.
-                let listed: Vec<PathBuf> = report
-                    .sources()
-                    .listed_files()
-                    .into_iter()
-                    .map(Path::to_path_buf)
-                    .collect();
-                let (section, failure, catalog) =
-                    describe_config(report, |variable| std::env::var(variable).ok());
-                (section, failure, catalog, Some(images), Some(listed))
-            }
+            .map_err(crate::config::LoadFailure::from)
+            .and_then(|paths| crate::config::load_for_dispatch(&paths));
+        let config_failed = match &config {
+            Ok(report) => report.catalog().is_err(),
+            Err(_) => true,
+        };
+        let (config_section, listed) = match &config {
+            Ok(report) => (
+                describe_config(report, |variable| std::env::var(variable).ok()),
+                report.sources().listed_files(),
+            ),
             // M8: the load's own classification, not a second unclassified read.
             // A project whose verified document declares `dockerfile` has no
             // fallback image, so the diagnosis says so beside the failure; every
             // other failure keeps the existing broken-config recovery.
-            Err(error) => {
-                let mut section = format!("==> tool configuration\nerror: {error:#}\n");
-                if declared.is_some_and(|declared| declared.declares_dockerfile()) {
+            Err(failure) => {
+                let mut section = format!("==> tool configuration\nerror: {:#}\n", failure.error());
+                if failure
+                    .slot()
+                    .is_some_and(crate::config::DeclaredSlot::declares_dockerfile)
+                {
                     section.push_str(
                         "note: the project config declares dockerfile, so no other image can be \
                          selected for this project until it loads; nothing was built or proved\n",
                     );
                 }
-                (section, load_failure, None, None, None)
+                (section, Vec::new())
             }
         };
         // ADR-0073: an in-repo `.agent-vm/config.toml` is never read, so its
@@ -294,12 +276,12 @@ fn run_to(
         // config sources it, in which case it *is* read (ADR-0074). Appended after
         // the section is built so it reads the same whether the configuration
         // loaded or failed.
-        let listed: Vec<&Path> = listed.iter().flatten().map(PathBuf::as_path).collect();
         let legacy = project
             .as_ref()
             .ok()
             .map(|project| crate::project_config::legacy(project, &listed));
         let config_section = with_legacy_notice(config_section, legacy.as_ref());
+        drop(listed); // end the report borrow before the terminal consume
         // Which variable supplied each root, so a withheld row names that one
         // rather than its sibling root's (#353).
         let roots = ActiveRoots::from_env()?;
@@ -310,7 +292,11 @@ fn run_to(
         // it also reports as unusable may hold the value of.
         let authorizations = credential_resolver::load_authorizations();
         let path_rows = PathRows::from_authorizations(&authorizations, roots);
-        let launch = gather_launch_view(&authorizations, catalog.as_ref());
+        let (images, catalog) = match &config {
+            Ok(report) => (Some(report.images()), report.catalog().ok()),
+            Err(_) => (None, None),
+        };
+        let launch = gather_launch_view(&authorizations, catalog);
         // `doctor` has no `--image`; it reads the env through the same
         // empty-is-unset rule the launch uses, so the two cannot disagree, while
         // still telling an unset variable apart from one that is present but not
@@ -368,12 +354,8 @@ fn run_to(
             write_line(out, "")?;
             write_line(out, &describe_launch_view(&launch))?;
         }
-        let (boot_image_section, boot_image_failure, selection) = describe_boot_image(
-            images.as_ref(),
-            catalog.is_some(),
-            &env_slot,
-            project.as_ref().ok(),
-        );
+        let (boot_image_section, boot_image_failure, selection) =
+            describe_boot_image(images, catalog.is_some(), &env_slot, project.as_ref().ok());
         write_line(out, "")?;
         write_line(out, &boot_image_section)?;
         // ADR-0060's section: the current picture from the cache, without
@@ -411,8 +393,15 @@ fn run_to(
             "                       agent-vm shell/run recreates it at the bundled schema",
         )?;
         out.flush().context("writing doctor output")?;
-        if let Some(error) = catalog_failure {
-            return Err(error);
+        if config_failed {
+            // Return the original owned error: a load failure keeps its causes
+            // and a retained catalog-fold error is moved out, not re-rendered.
+            return Err(match config {
+                Ok(report) => report
+                    .into_catalog_error()
+                    .expect("a reported catalog failure is owned by the report"),
+                Err(failure) => failure.into_error(),
+            });
         }
         // A leftover of the rendered section is still a failure: `doctor` found
         // damaged state, so it must exit nonzero *after* printing every section
@@ -1276,15 +1265,11 @@ fn describe_launch_view(view: &LaunchView) -> String {
     out
 }
 
-/// Render the tool-configuration section. Consumes its input so it can build
-/// the owned [`crate::config::LaunchCatalog`] (the merge result plus the
-/// built-in `shell` fallback) that `--help` also renders — the two therefore
-/// cannot disagree about the verb list. Returns the section text plus the
-/// catalog-build failure, if any, so the caller can fail the exit code rather
-/// than print an error and still report success, and the resolved catalog
-/// (when it built) so the launch-aware credential view reads the same verbs.
-/// Pure over its input so the wording is unit-tested without a real
-/// filesystem, mirroring [`describe_home`]/[`describe_credentials`].
+/// Render the tool-configuration section from the retained report. The caller
+/// reads the same report for catalog/images/listed and owns the terminal error,
+/// so the rendering and the exit status cannot disagree about the catalog.
+/// Pure over its input so the wording is unit-tested without a real filesystem,
+/// mirroring [`describe_home`]/[`describe_credentials`].
 ///
 /// The verb list is authoritative; it shows argument *counts* rather than
 /// values (a user may have mistakenly put a secret in `args`) and never
@@ -1295,12 +1280,7 @@ fn describe_launch_view(view: &LaunchView) -> String {
 /// be moot. It is a parameter rather than a direct
 /// [`std::env::var`] so the wording is testable without mutating the test
 /// process's environment, exactly like [`crate::network::Plan::from_args`]'s.
-fn describe_config(
-    report: ConfigReport,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> (String, Option<anyhow::Error>, Option<LaunchCatalog>) {
-    // Everything that needs a borrow is rendered before `report` is consumed
-    // by `into_launch_catalog`.
+fn describe_config(report: &ConfigReport, lookup: impl Fn(&str) -> Option<String>) -> String {
     let tiers = format!(
         "user:    {}\nproject: {}\n",
         describe_tier(report.user(), "user"),
@@ -1315,8 +1295,7 @@ fn describe_config(
     };
     let conflicts = render_conflicts(report.conflicts());
     // The persisted egress references are user-authored authority, so `doctor`
-    // shows what each one grants. Rendered before the report is consumed by
-    // `into_launch_catalog`, like every other borrow here.
+    // shows what each one grants.
     let egress_references = report
         .user_network()
         .map(describe_egress_references)
@@ -1329,7 +1308,8 @@ fn describe_config(
     // Asked once, before the rows: every row's moot decision reads this boolean,
     // and a launch asks the same question before it refuses a hostname grant.
     let hostname_grants_blocked = crate::network::host_proxy_blocks_hostname_grants(lookup);
-    let (failure, catalog) = match report.into_launch_catalog() {
+    let catalog = report.catalog();
+    match catalog {
         Ok(catalog) => {
             for (index, entry) in catalog.as_slice().iter().enumerate() {
                 out.push_str(&format!(
@@ -1356,27 +1336,23 @@ fn describe_config(
                 out.push_str(&crate::config::starter_guidance(&[]));
                 out.push('\n');
             }
-            out.push_str(&describe_default_tools(&catalog));
-            (None, Some(catalog))
+            out.push_str(&describe_default_tools(catalog));
         }
         // A dangling `tools` reference lands here, as does an internally broken
         // embedded default. Both are reported in-band so the rest of `doctor`
         // still renders.
-        Err(error) => {
-            out.push_str(&format!("error: {error:#}\n"));
-            (Some(error), None)
-        }
-    };
+        Err(error) => out.push_str(&format!("error: {error:#}\n")),
+    }
     // After the numbered list: these blocks are about the verbs themselves, so
     // they must not split the `resolved:` header from the list it introduces.
-    if let Some(catalog) = catalog.as_ref() {
+    if let Ok(catalog) = catalog {
         out.push_str(&render_name_conflicts(catalog.name_conflicts()));
     }
     out.push_str(&conflicts);
     out.push_str(&egress_references);
     // Drop the final newline: the caller adds one via `writeln!`.
     out.truncate(out.trim_end_matches('\n').len());
-    (out, failure, catalog)
+    out
 }
 
 /// What `default_tools` grants, in the printer's words (#749): the same key `tools
@@ -2606,7 +2582,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        run_to(ordinary(), Ok(captured), None, &mut out, || {
+        run_to(ordinary(), Ok(captured), &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -2626,7 +2602,7 @@ mod tests {
         let mut out = RecordingWriter::default();
         let flushed = out.flushed.clone();
         let submissions = out.submissions.clone();
-        run_to(ordinary(), captured(), None, &mut out, || {
+        run_to(ordinary(), captured(), &mut out, || {
             assert_eq!(flushed.get(), 1);
             let submissions = submissions.borrow();
             let prefix = std::str::from_utf8(&submissions[0]).unwrap();
@@ -2643,11 +2619,49 @@ mod tests {
         assert_tail(std::str::from_utf8(&out.bytes).unwrap());
     }
 
+    /// A catalog failure is reported in-band and still exits nonzero, while the
+    /// readable image tier stays available to the boot-image section.
+    #[test]
+    fn run_to_reports_a_catalog_failure_and_retains_the_readable_image() {
+        let fixture = RunFixture::new();
+        let project = std::env::current_dir().unwrap();
+        let captured = ProjectDir::from_path_for_tests(&project).unwrap();
+        let id = captured.digest_hex();
+        let config = fixture
+            .root
+            .path()
+            .join("home/.config/agent-vm/projects")
+            .join(id)
+            .join("config.toml");
+        write_config(
+            &config,
+            "image = \"localhost:1/p:latest\"\n\
+             [[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"missing\"]\n",
+        );
+        let mut out = Vec::new();
+        let error = run_to(ordinary(), Ok(captured), &mut out, || {
+            Ok(Availability::NotProbed)
+        })
+        .expect_err("a catalog failure makes doctor exit nonzero");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("names no tool in this configuration file"),
+            "{rendered}"
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("==> tool configuration\n"), "{text}");
+        assert!(text.contains("\nerror: config:"), "{text}");
+        assert!(
+            text.contains("localhost:1/p:latest"),
+            "the readable image is retained in the boot-image section: {text}"
+        );
+    }
+
     #[test]
     fn run_to_keeps_tail_on_unavailable() {
         let _fixture = RunFixture::new();
         let mut successful = Vec::new();
-        run_to(ordinary(), captured(), None, &mut successful, || {
+        run_to(ordinary(), captured(), &mut successful, || {
             Ok(Availability::Reachable)
         })
         .unwrap();
@@ -2658,7 +2672,7 @@ mod tests {
             crate::secret_store::KeychainFailure::Unresponsive,
         ] {
             let mut out = RecordingWriter::default();
-            let error = run_to(ordinary(), captured(), None, &mut out, || {
+            let error = run_to(ordinary(), captured(), &mut out, || {
                 Ok(Availability::Unavailable(failure))
             })
             .unwrap_err();
@@ -2684,7 +2698,7 @@ mod tests {
                 fail_flush_at: Some(flush),
                 ..Default::default()
             };
-            let error = run_to(ordinary(), captured(), None, &mut out, || {
+            let error = run_to(ordinary(), captured(), &mut out, || {
                 Ok(Availability::Unavailable(
                     crate::secret_store::KeychainFailure::AccessDenied,
                 ))
@@ -2703,7 +2717,7 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let error = run_to(ordinary(), captured(), None, &mut out, || {
+        let error = run_to(ordinary(), captured(), &mut out, || {
             panic!("gather after failed output")
         })
         .unwrap_err();
@@ -2725,13 +2739,9 @@ mod tests {
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = RecordingWriter::default();
-            run_to(
-                Args { reset_msb_db: true },
-                captured(),
-                None,
-                &mut out,
-                || panic!("reset discovered inventory"),
-            )
+            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
+                panic!("reset discovered inventory")
+            })
             .unwrap();
             assert_eq!(out.flushed.get(), 1);
             assert!(
@@ -2746,7 +2756,7 @@ mod tests {
     fn run_to_pins_ordinary_and_reset_bytes() {
         let fixture = RunFixture::new();
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), None, &mut out, || {
+        run_to(ordinary(), captured(), &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -2856,13 +2866,9 @@ not cached; doctor does not acquire images
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = Vec::new();
-            run_to(
-                Args { reset_msb_db: true },
-                captured(),
-                None,
-                &mut out,
-                || panic!("reset gather"),
-            )
+            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
+                panic!("reset gather")
+            })
             .unwrap();
             let mut text = fixture.normalize(std::str::from_utf8(&out).unwrap());
             if has_db {
@@ -2930,7 +2936,7 @@ credentials:
 
     fn run_ordinary() -> String {
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), None, &mut out, || {
+        run_to(ordinary(), captured(), &mut out, || {
             Ok(Availability::NotProbed)
         })
         .unwrap();
@@ -3719,7 +3725,8 @@ credentials:
              [[tools]]\nname = \"u\"\ncommand = \"u\"\n",
         );
 
-        let (text, _, _) = describe_config(config_report(Some(&user), &project_file));
+        let report = config_report(Some(&user), &project_file);
+        let text = describe_config(&report);
 
         for (site, needle) in [
             ("the user tier line", format!("{} (found", user.display())),
@@ -4622,9 +4629,7 @@ substituted."#;
     /// this one; only the moot row
     /// (`doctor_row_reports_ignore_egress_and_moot_only_from_the_tools_own_requests`)
     /// injects a proxy, and it calls [`super::describe_config`] directly.
-    fn describe_config(
-        report: ConfigReport,
-    ) -> (String, Option<anyhow::Error>, Option<LaunchCatalog>) {
+    fn describe_config(report: &ConfigReport) -> String {
         super::describe_config(report, no_proxy)
     }
 
@@ -4652,8 +4657,8 @@ substituted."#;
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.ends_with(&format!(
                 "persisted egress references in \"{}\" [network]:\n  set:codex -> tcp://api.openai.com:443, tcp://auth.openai.com:443, tcp://chatgpt.com:443",
@@ -4670,8 +4675,8 @@ substituted."#;
         );
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
         let report = config_report(Some(&other), &dir.path().join("absent.toml"));
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(!text.contains("egress references"), "{text}");
     }
 
@@ -4695,8 +4700,8 @@ substituted."#;
         let project = dir.path().join("project.toml");
         write_config(&project, "[network]\nallow_egress = [\"set:home:corp\"]\n");
         let report = config_report(Some(&user), &project);
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.ends_with(&format!(
                 "persisted egress references in \"{}\" [network]:\n  set:home:corp (user config \"{}\") -> tcp://git.home.example:443",
@@ -4758,8 +4763,8 @@ substituted."#;
             &project,
         ))
         .expect("the three-file fixture loads");
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.ends_with(&format!(
                 "persisted egress references in \"{}\" [network]:\n  set:corp -> tcp://git.team.example:443\n\
@@ -4794,8 +4799,8 @@ substituted."#;
         );
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.ends_with(&format!(
                 "persisted egress references in \"{}\" [network]:\n  set:agents -> tcp://api.openai.com:443, git.corp.example, tcp://registry.corp.example:8443, 10.0.0.5/32",
@@ -4828,8 +4833,8 @@ substituted."#;
         );
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         let line = text
             .lines()
             .find(|line| line.trim_start().starts_with("set:big -> "))
@@ -4856,8 +4861,8 @@ substituted."#;
         let dir = tempfile::tempdir().unwrap();
         let report = config_report(None, &dir.path().join("absent.toml"));
 
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
 
         assert!(text.starts_with("==> tool configuration\n"), "{text}");
         assert!(!text.contains("diagnostic only"), "{text}");
@@ -4905,11 +4910,9 @@ substituted."#;
         let dir = tempfile::tempdir().unwrap();
         let user = dir.path().join("config.toml");
         write_config(&user, crate::config::builtin_tools_toml(&[]).unwrap());
-        let (text, failure, _) = describe_config(config_report(
-            Some(&user),
-            &dir.path().join("absent-project.toml"),
-        ));
-        assert!(failure.is_none(), "{text}");
+        let report = config_report(Some(&user), &dir.path().join("absent-project.toml"));
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.contains("resolved: declared tools; launch-verb order"),
             "{text}"
@@ -4966,7 +4969,7 @@ substituted."#;
         );
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(
             text.contains(
                 "vault -> \"vault\"; args=0; credentials=none; provisions=none; persist=0; source=user:"
@@ -4998,9 +5001,9 @@ substituted."#;
         std::os::unix::fs::symlink(&target, &user).unwrap();
 
         let report = config_report(Some(&user), &project);
-        let (text, failure, catalog) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
-        let catalog = catalog.expect("the catalog builds");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
+        let catalog = report.catalog().expect("the catalog builds");
         for label in ["helper", "shell"] {
             let entry = catalog
                 .as_slice()
@@ -5027,11 +5030,13 @@ substituted."#;
         let regular = dir.path().join("regular.toml");
         write_config(&regular, body);
         std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let (text, failure, catalog) = describe_config(config_report(Some(&regular), &project));
-        assert!(failure.is_none(), "{text}");
+        let report = config_report(Some(&regular), &project);
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(!text.contains("unavailable:"), "{text}");
         assert!(
-            catalog
+            report
+                .catalog()
                 .expect("the catalog builds")
                 .as_slice()
                 .iter()
@@ -5046,7 +5051,7 @@ substituted."#;
         write_config(&user, "");
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(text.contains("(found, 0 tools)"), "{text}");
         assert!(text.contains("(absent)"), "{text}");
         // The default catalog declares `shell`, so the fallback does not fire.
@@ -5062,7 +5067,7 @@ substituted."#;
         write_config(&user, "[[tools]]\nname = \"solo\"\ncommand = \"solo\"\n");
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(text.contains("1. solo"), "{text}");
         assert!(text.contains("2. shell"), "{text}");
         assert!(
@@ -5086,7 +5091,7 @@ substituted."#;
         );
         let report = config_report(Some(&user), &project);
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(text.contains("shadows"), "{text}");
         assert!(text.contains("tool \"t\" in"), "{text}");
         assert!(text.contains("differing fields: args"), "{text}");
@@ -5102,7 +5107,7 @@ substituted."#;
         write_config(&user, "");
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(!text.contains('\x1b'), "raw ESC leaked: {text:?}");
         assert!(text.contains("\\x1b"), "ESC should be escaped: {text:?}");
         assert!(
@@ -5125,7 +5130,7 @@ substituted."#;
         );
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
 
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(!text.contains('\x1b'), "raw ESC leaked: {text:?}");
         assert!(
             !text.contains("red\n"),
@@ -5154,8 +5159,8 @@ substituted."#;
 
     /// The printed starter (all seven verbs plus the bare `shell` fallback), so
     /// a launch-selection test does not depend on a real project directory.
-    fn default_catalog() -> LaunchCatalog {
-        crate::config::starter_launch_catalog().expect("the printed starter resolves")
+    fn default_report() -> ConfigReport {
+        crate::config::starter_report().expect("the printed starter resolves")
     }
 
     /// A same-named authorization for the built-in `anthropic`, which the
@@ -5174,7 +5179,8 @@ credentials:
     fn launch_selection_names_the_verbs_that_replace_a_built_in() {
         let (_home, set) = authorizations(ANTHROPIC);
 
-        let selection = launch_selection(&default_catalog(), &set);
+        let report = default_report();
+        let selection = launch_selection(report.catalog().expect("the starter resolves"), &set);
 
         // `anthropic` becomes doctor's `claude` row. `pi` (via `tools =
         // ["claude"]`), `claude` (its own `credentials`) and `shell` (via its
@@ -5202,12 +5208,11 @@ credentials:
         let dir = tempfile::tempdir().unwrap();
         let user = dir.path().join("user.toml");
         write_config(&user, "[[tools]]\nname = \"solo\"\ncommand = \"solo\"\n");
-        let catalog = config_report(Some(&user), &dir.path().join("absent.toml"))
-            .into_launch_catalog()
-            .expect("the one-tool catalog builds");
+        let report = config_report(Some(&user), &dir.path().join("absent.toml"));
+        let catalog = report.catalog().expect("the one-tool catalog builds");
         let (_home, set) = authorizations(ANTHROPIC);
 
-        let selection = launch_selection(&catalog, &set);
+        let selection = launch_selection(catalog, &set);
 
         assert!(selection.replaced.is_empty(), "{selection:?}");
         assert!(selection.requested.is_empty(), "{selection:?}");
@@ -5230,9 +5235,8 @@ credentials:
             "[[tools]]\nname = \"t\"\ncommand = \"t\"\n\
              credentials = [\"alpha\", \"anthropic\", \"gamma\"]\n",
         );
-        let catalog = config_report(Some(&user), &dir.path().join("absent.toml"))
-            .into_launch_catalog()
-            .expect("the one-tool catalog builds");
+        let report = config_report(Some(&user), &dir.path().join("absent.toml"));
+        let catalog = report.catalog().expect("the one-tool catalog builds");
         // `alpha` and `anthropic` are authorized; `gamma` is only requested.
         let (_home, set) = authorizations(
             "credentials:\n  - service: alpha\n    apiKey:\n      name: A\n      \
@@ -5241,7 +5245,7 @@ credentials:
              inject: [{domain: b.example, header: x-b, format: \"%s\"}]\n",
         );
 
-        let selection = launch_selection(&catalog, &set);
+        let selection = launch_selection(catalog, &set);
 
         assert_eq!(
             selection
@@ -5488,11 +5492,9 @@ credentials:
         let dir = tempfile::tempdir().unwrap();
         let user = dir.path().join("config.toml");
         write_config(&user, crate::config::builtin_tools_toml(&[]).unwrap());
-        let (text, failure, _) = describe_config(config_report(
-            Some(&user),
-            &dir.path().join("absent-project.toml"),
-        ));
-        assert!(failure.is_none(), "{text}");
+        let report = config_report(Some(&user), &dir.path().join("absent-project.toml"));
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
 
         let row_of = |verb: &str| {
             text.lines()
@@ -5554,10 +5556,9 @@ credentials:
         // The rendered row is the catalog's: `describe_tool` takes the resolved
         // entry, so every assertion here reads the launch verb the user sees.
         let describe = |user: &std::path::Path, project: &std::path::Path| {
-            let mut catalog = config_report(Some(user), project)
-                .into_launch_catalog()
-                .expect("one launch winner");
-            describe_tool(&catalog.take_entry("t").expect("`t` is a verb"), false)
+            let mut report = config_report(Some(user), project);
+            assert!(report.catalog().is_ok(), "one launch winner");
+            describe_tool(&report.take_entry("t").expect("`t` is a verb"), false)
         };
         assert!(
             describe(&user, &project)
@@ -5575,11 +5576,8 @@ credentials:
             &project,
             format!("{base}network_requests = [\"b.example:8443\",\"a.example\"]\n"),
         );
-        assert!(
-            describe_config(config_report(Some(&user), &project))
-                .0
-                .contains("differing fields: network_requests")
-        );
+        let report = config_report(Some(&user), &project);
+        assert!(describe_config(&report).contains("differing fields: network_requests"));
         // The project's definition is the winner, so the sentinel goes there.
         write_config(
             &project,
@@ -5627,8 +5625,9 @@ credentials:
         // The exact rows, through an injected empty lookup: no proxy, so the
         // parent's own request makes `x.example` moot and `y.example`, which
         // nothing requests, is not.
-        let (text, failure, _) = describe_config(fixture(&parent_body("\"x.example\"")));
-        assert!(failure.is_none(), "{text}");
+        let report = fixture(&parent_body("\"x.example\""));
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             row_of(&text, "parent").ends_with(
                 "; network_requests=x.example; ignore_egress=x.example (moot: requested on \
@@ -5645,14 +5644,15 @@ credentials:
 
         // The port comes from the request, not from a default: a name granted on
         // 8443 alone says so, because a name grant is not every port.
-        let (text, _, _) = describe_config(fixture(&parent_body("\"tcp://x.example:8443\"")));
+        let report = fixture(&parent_body("\"tcp://x.example:8443\""));
+        let text = describe_config(&report);
         assert!(
             row_of(&text, "parent").contains("x.example (moot: requested on port 8443)"),
             "{}",
             row_of(&text, "parent")
         );
-        let (text, _, _) =
-            describe_config(fixture(&parent_body("\"x.example\", \"x.example:8443\"")));
+        let report = fixture(&parent_body("\"x.example\", \"x.example:8443\""));
+        let text = describe_config(&report);
         assert!(
             row_of(&text, "parent").contains("x.example (moot: requested on ports 443/8443)"),
             "{}",
@@ -5666,8 +5666,9 @@ credentials:
             "[network]\nallow_egress = [\"y.example\"]\n\n{}",
             parent_body("\"x.example\"")
         );
-        let (text, failure, _) = describe_config(fixture(&persisted));
-        assert!(failure.is_none(), "{text}");
+        let report = fixture(&persisted);
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         let parent = row_of(&text, "parent");
         assert!(
             parent.ends_with(
@@ -5685,8 +5686,9 @@ credentials:
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_file(&user).unwrap();
         std::os::unix::fs::symlink(&target, &user).unwrap();
-        let (text, failure, _) = describe_config(config_report(Some(&user), &project));
-        assert!(failure.is_none(), "{text}");
+        let report = config_report(Some(&user), &project);
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         let parent = row_of(&text, "parent");
         assert!(parent.contains("unavailable:"), "{parent}");
         assert!(
@@ -5708,8 +5710,8 @@ credentials:
                 _ => None,
             }
         };
-        let (text, failure, _) = super::describe_config(report, proxied);
-        assert!(failure.is_none(), "{text}");
+        let text = super::describe_config(&report, proxied);
+        assert!(report.catalog().is_ok(), "{text}");
         let parent = row_of(&text, "parent");
         assert!(
             parent.contains("; network_requests=x.example; ignore_egress=x.example,y.example"),
@@ -5729,7 +5731,8 @@ credentials:
         let base = "[[tools]]\nname = \"t\"\ncommand = \"t\"\n";
         write_config(&user, format!("{base}herdr_agent = \"agent-a\"\n"));
         write_config(&project, format!("{base}herdr_agent = \"agent-b\"\n"));
-        let text = describe_config(config_report(Some(&user), &project)).0;
+        let report = config_report(Some(&user), &project);
+        let text = describe_config(&report);
         assert_eq!(
             text.matches("warning: tool").count(),
             1,
@@ -5744,7 +5747,8 @@ credentials:
             &project,
             format!("{base}network_requests = [\"a.example\"]\nherdr_agent = \"agent-b\"\n"),
         );
-        let text = describe_config(config_report(Some(&user), &project)).0;
+        let report = config_report(Some(&user), &project);
+        let text = describe_config(&report);
         assert!(
             text.ends_with("differing fields: network_requests, herdr_agent"),
             "{text}"
@@ -5844,9 +5848,8 @@ credentials:
         // The fixture approves the source's pin before loading, so the one source
         // block carries the pin clause (D4) and the trusted row does not.
         let approved = crate::config_pins::ContentHash::of(&std::fs::read(&repo).unwrap());
-        let (text, failure, catalog) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
-        assert!(catalog.is_some());
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.contains(&format!(
                 "sources:\n  home {} (found, 1 tool) [trust=true, allow=false]\n  repo {} (found, 1 tool) [trust=false, allow=false, pin=approved {approved}]\n",
@@ -5867,7 +5870,7 @@ credentials:
             "[[tools]]\nname = \"home-tool\"\ncommand = \"home-tool\"\n",
             "",
         );
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(text.contains("sources: none\n"), "{text}");
         assert!(
             text.contains(&format!(
@@ -5895,8 +5898,8 @@ credentials:
         let user = f.user_config();
         let repo = f.repo(".agent-vm/config.toml");
         let approved = crate::config_pins::ContentHash::of(&std::fs::read(&repo).unwrap());
-        let (text, failure, _) = describe_config(report);
-        assert!(failure.is_none(), "{text}");
+        let text = describe_config(&report);
+        assert!(report.catalog().is_ok(), "{text}");
         assert!(
             text.contains(&format!(
                 "sources:\n  home {} (found, 1 tool) [trust=true, allow=false]\n",
@@ -5921,7 +5924,7 @@ credentials:
         let user = dir.path().join("config.toml");
         write_config(&user, "image = \"localhost:1/u:latest\"\n");
         let report = config_report(Some(&user), &dir.path().join("absent.toml"));
-        let (text, _, _) = describe_config(report);
+        let text = describe_config(&report);
         assert!(!text.contains("sources:"), "{text}");
         assert!(!text.contains("not sourced"), "{text}");
 

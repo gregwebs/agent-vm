@@ -148,35 +148,51 @@ A launch is one pass, and the ordering is load-bearing:
 0. `main` discovers and loads the tool config, passes a pending content pin
    through the pin gate, and then parses against the resolved catalog. The
    catalog determines which subcommands exist; the pin-gate policy is
-   [ADR-0077](docs/adr/0077-pinned-config-sources.md). `config::load` retains
-   **every** definition from both tiers, records each definition's launch
-   spellings (the bare winner or its qualified `<alias>:<name>`; a project
-   entry wins the bare name) together with the
-   cross-tier conflicts, and checks `persist` ownership over all of those
-   winners — but it binds no reference and folds no closure, so a `tools`
-   reference error is not a load error. (An **egress** reference is a
-   different thing: a persisted `set:NAME` in
+   [ADR-0077](docs/adr/0077-pinned-config-sources.md). `config::load` reads and
+   verifies every tier, merges whole definitions (**one definition per
+   declaration**: a project entry wins the bare spelling and a same-named user
+   or source declaration keeps its qualified `<alias>:<name>` route, so nothing
+   is discarded as hidden), and records the cross-tier conflicts. Tier
+   validation checks each tool's own `persist` paths and the compiled-in guest
+   links; a failure there is a hard load error. It then builds the launch
+   catalog **once** over the same leaf-visit budget: it validates every
+   definition's `tools` references, folds each launch entry's closure —
+   providers, requested names and `persist` paths over one visited mask — and
+   appends the isolated `shell` fallback when no project or built-in declaration
+   claims that name. Cross-tool `persist` ownership is checked per launch
+   closure inside that fold (`resolve_provisioning`, also reached by
+   `fold_defaults`), so a conflict between definitions selected together is a
+   deferred catalog error, not a load error; the later launch-time guest-link
+   guard compares declared links with guest mount points because those are not
+   config facts. The catalog is retained as `catalog: Result<LaunchCatalog>` on
+   `ConfigReport`. A hard read/parse/merge failure is `LoadFailure` (with the
+   verified document's `dockerfile` classification); a fold failure stays inside
+   an `Ok(ConfigReport)` as a deferred catalog error (ADR-0015). (An **egress**
+   reference is a different thing: a persisted `set:NAME` in
    `[network] allow_egress` is resolved during that same load and *is* a load
    error when it cannot be resolved — as is every declared `[egress_sets]`
    definition, referenced or not — while a CLI one is decided in
    `network::Plan::from_args`.)
-   `ConfigReport::into_launch_catalog`,
-   reached from `cli::parse_from` and from `doctor`, is what validates every
-   retained definition's `tools` references, checks and folds each launch
-   winner's closure — providers, requested names and `persist` paths over one
-   visited mask — and only then discards the definitions hidden from the verb
-   list, materializes one entry per winner and appends the isolated `shell`
-   fallback. So a definition hidden from the verb list still supplies its own
-   file's references, and selecting a verb stays lossy while recording the
-   winners does not. `cli::parse_from` then **selects** the launch target: a
-   catalog `Tool { entry, tool_args }` from that
-   catalog, or a `Direct` command (`agent-vm … run PROGRAM`, or the equivalent
-   top-level `--`). Selection is parse time: argv and catalog reads only, no side
-   effect. A typed pending-pin refusal then passes through `pins_cmd::gate`
-   before `cli::parse_from`: only a real foreground launch route can review and
-   approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
-   the one commit `config approve` (interactive or `--expect`) and `config edit`
-   also use. Every
+   `ConfigReport::catalog()` borrows the retained catalog as `CatalogRef`
+   through `&self`: `cli::parse_from` reads the carried report that way, and
+   `config edit` validates its reload's report the same way. #878 deliberately
+   leaves `doctor` (`doctor.rs`) and `config show` (`config_cmd/show.rs`)
+   performing their own diagnostic reload rather than reusing the carried
+   state; #879 owns removing those double loads. `ConfigState` carries a loaded
+   report or the original `LoadFailure` through dispatch, and its `catalog()`
+   yields the fold error for a loaded report or the load failure for a failed
+   one. `cli::parse_from` then **selects** the launch target: a catalog `Tool {
+   entry, tool_args }` from that catalog, or a `Direct` command (`agent-vm …
+   run PROGRAM`, or the equivalent top-level `--`). Selection removes the chosen
+   entry only on a tool route through `take_entry`; a direct launch removes no
+   entry. So a finished tool `Dispatch::Launch` carries a **post-selection**
+   catalog while a direct launch and a built-in keep the intact report.
+   Selection is parse time: argv and catalog reads only, no side effect.
+   Separately, before `cli::parse_from`, a typed pending-pin refusal passes
+   through `pins_cmd::gate`: only a real foreground launch route can review and
+   approve it, and that gate is the launch half of
+   `pins_cmd::commit_reviewed`, the one commit `config approve`
+   (interactive or `--expect`) and `config edit` also use. Every
    entry point hands `commit_fenced_pins` the `(key, digest)` set the review
    produced (`--expect` supplies a checked digest set without a prompt). A
    review with no project revision takes `pins.lock` alone; with a revision
@@ -300,12 +316,13 @@ CLI builds its launch verbs from (#82), and `run::launch` reads back each
 entry's provisioning set — the credential providers *and*, since #83, the
 `persist` paths that become guest-HOME links (`guest_home.rs`) — so the verb
 list and the guest state it provisions share one source of truth.
-`agent-vm doctor` renders the same catalog read-only:
+`agent-vm doctor` renders the same catalog read-only from its own diagnostic
+load (a second load #879 will replace with the carried state):
 
 ```
 user file --------> parse + validate --+--> retained definitions ---> launch
 project file -----> parse + validate --+    (every definition,         verbs
-sourced files ----> verified read -----+     hidden losers too)          ^
+sourced files ----> verified read -----+     qualified losers too)       ^
 no project shell? -> shell fallback ---+                                 |
                      |                                                   |
                      v                                                   |
@@ -320,11 +337,15 @@ no project shell? -> shell fallback ---+                                 |
               doctor preview (read-only)
 ```
 
-Persist ownership is checked twice on purpose: `load` keeps the historical
-winner-wide check, and catalog construction adds one check per launch winner's
-own closure. The second is what catches a conflict between two definitions
-hidden from verb selection without rejecting two tiers' mutually exclusive
-closures, which never link together in one launch. See
+Persist ownership is checked in two scopes on purpose. Within-tool and
+compiled-in-link checks run during tier validation and are hard load errors;
+cross-tool ownership runs per launch closure inside the catalog fold, which is
+what catches a conflict between two definitions selected together, including
+one reachable only through its qualified `<alias>:<name>` route, without
+rejecting two tiers' mutually exclusive closures that never link together in
+one launch. Such a fold failure is a deferred catalog error. The
+later guest-link guard at mount preparation compares declared links against the
+launch's guest mount points. See
 [ADR-0017](docs/adr/0017-tool-declared-provisioning.md) and
 [ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md).
 

@@ -19,7 +19,7 @@
 use anyhow::{Context as _, Result, bail};
 use clap::{Args as ClapArgs, Subcommand};
 
-use crate::config::{Catalog, ConfiguredImages};
+use crate::config::{ConfigState, ConfiguredImages};
 
 #[derive(ClapArgs)]
 pub(crate) struct Args {
@@ -103,13 +103,12 @@ pub(crate) enum ImageCmd {
 pub(crate) fn preflight(
     args: &Args,
     project: &Result<crate::project::ProjectDir>,
-    declared: Option<crate::config::DeclaredSlot>,
-    catalog: &Catalog,
+    config: &ConfigState,
 ) -> Result<()> {
     match &args.cmd {
         ImageCmd::Show | ImageCmd::Pins | ImageCmd::Build(_) => Ok(()),
         ImageCmd::SetDefault(args) => crate::boot_image::upgrade::preflight(args, project),
-        ImageCmd::Pull(args) => crate::pull::preflight(args, declared, catalog),
+        ImageCmd::Pull(args) => crate::pull::preflight(args, config),
         ImageCmd::Import(args) => crate::image_import::preflight(args),
     }
 }
@@ -161,9 +160,7 @@ pub(crate) fn pins(project: &Result<crate::project::ProjectDir>) -> Result<()> {
 
 pub(crate) async fn run(
     args: Args,
-    catalog: Catalog,
-    images: ConfiguredImages,
-    declared: Option<crate::config::DeclaredSlot>,
+    config: &ConfigState,
     project: Result<crate::project::ProjectDir>,
 ) -> Result<i32> {
     match args.cmd {
@@ -178,7 +175,7 @@ pub(crate) async fn run(
             // load classification so its own broken-config rules apply: a
             // proven in-use target can recover, but a project that failed to
             // load while declaring `dockerfile` cannot fall back (R21).
-            crate::pull::run(args, catalog, images, declared, project).await
+            crate::pull::run(args, config, project).await
         }
         ImageCmd::SetDefault(args) => {
             crate::boot_image::upgrade::run(args, project).await?;
@@ -186,15 +183,12 @@ pub(crate) async fn run(
         }
         ImageCmd::Build(args) => crate::image_build::run(args, project).await,
         ImageCmd::Import(args) => {
-            // Only import observes the selection after publishing, and it must
-            // keep its existing behaviour for each catalog state: a ready
-            // catalog exposes its tiers, a broken one is reported to import as
-            // a failure it tolerates after a successful publication. Pull and
-            // set-default above never see this derived value, so neither
-            // silently changes how it reads a broken configuration.
-            let configured = match &catalog {
-                Catalog::Ready(_) => Ok(&images),
-                Catalog::Broken(error) => Err(anyhow::anyhow!("{error:#}")),
+            // Only import observes the selection after publishing; a broken
+            // catalog remains an observation error it tolerates after a
+            // successful publication.
+            let configured = match config.catalog() {
+                Ok(_) => Ok(config.images()),
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };
             let project = project?;
             crate::image_import::run(args, configured, &project).await

@@ -2745,8 +2745,9 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"tool-mounts-budget-reset-handoff"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"let mut work = mount_work;"#,
-            new: r#"let mut work = ExpansionWork::<MountPolicy>::fresh();"#,
+            old: r#"let catalog = catalog_from_tools(resolved, &mut work);"#,
+            new: r#"let mut fresh_work = ExpansionWork::<MountPolicy>::fresh();
+    let catalog = catalog_from_tools(resolved, &mut fresh_work);"#,
             run: Run::AgentBin(r#"mount_budget_continues_from_combined_tiers_into_the_catalog"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6343,8 +6344,8 @@ fn ledger() -> Vec<Row> {
             // and exits 0.
             name: r#"edit-accepts-an-unloadable-catalog"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    match report.into_launch_catalog() {"#,
-            new: r#"    match Ok::<(), anyhow::Error>(()) {"#,
+            old: r#"    if report.catalog().is_ok() {"#,
+            new: r#"    if true {"#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"a_dangling_tool_reference_is_reported_and_the_catalog_is_built"#,

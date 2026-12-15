@@ -945,7 +945,7 @@ fn advisory(
 
 /// What one validation pass observed.
 enum Validation {
-    /// The published bytes load and their catalog builds.
+    /// The published bytes load and the catalog retained by that load built.
     Loads,
     /// The typed pin refusal, carrying the revision it read.
     Pending(Box<UnapprovedSources>),
@@ -957,12 +957,13 @@ enum Validation {
     Catalog(anyhow::Error),
 }
 
-/// Load with `published` as the expected revision, then build the catalog — one
-/// helper for both passes, so the reload cannot skip the second half. It spends the
-/// witness the reload's own marker check returned; a marker staged after that check is
-/// not excluded from either pass. The tier `debug_assert!` guards a witness taken for
-/// another tier in test and debug builds only — a programming error, not enforcement — so
-/// a release build skips it ([`NoLiveRemoval`]).
+/// Load with `published` as the expected revision; the load also builds and
+/// retains the catalog, and this checks it — one helper for both passes, so the
+/// reload cannot skip the second half. It spends the witness the reload's own
+/// marker check returned; a marker staged after that check is not excluded from
+/// either pass. The tier `debug_assert!` guards a witness taken for another tier
+/// in test and debug builds only — a programming error, not enforcement — so a
+/// release build skips it ([`NoLiveRemoval`]).
 fn validate(paths: &ConfigPaths, published: &ProjectRevision, fence: NoLiveRemoval) -> Validation {
     if let Some(tier) = &paths.project {
         debug_assert!(
@@ -992,9 +993,14 @@ fn validate(paths: &ConfigPaths, published: &ProjectRevision, fence: NoLiveRemov
     if report.revision() != Some(published) {
         return Validation::Conflict;
     }
-    match report.into_launch_catalog() {
-        Ok(_) => Validation::Loads,
-        Err(error) => Validation::Catalog(error),
+    if report.catalog().is_ok() {
+        Validation::Loads
+    } else {
+        Validation::Catalog(
+            report
+                .into_catalog_error()
+                .expect("a failed catalog borrow owns its error"),
+        )
     }
 }
 

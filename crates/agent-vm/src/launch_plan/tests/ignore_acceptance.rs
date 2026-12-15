@@ -100,15 +100,14 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
     )
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user),
         dir.path().join("absent-project.toml"),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("agy").expect("`agy` is a verb")),
+        entry: Box::new(report.take_entry("agy").expect("`agy` is a verb")),
         tool_args: Vec::new(),
     };
     let (plan, sink) = prepare_with(
@@ -294,10 +293,10 @@ async fn assemble(
     let body = format!(
         "[[tools]]\nname = \"g\"\ncommand = \"g\"\nnetwork_requests = [\"api.example.com\"]\n{ignores}"
     );
-    let mut catalog = catalog_from_user(&body);
+    let mut report = report_from_user(&body);
     let (plan, sink) = prepare_with_user_network(
         env,
-        target_of(&mut catalog, "g"),
+        target_of(&mut report, "g"),
         env.args(&["--allow-egress", "cdn.example.net"]),
         user_network,
     )
@@ -457,15 +456,14 @@ async fn prepared_launch_lists_folded_ignores_before_ingest() {
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
     let project_config = dir.path().join("absent-project.toml");
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user.clone()),
         project_config.clone(),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        entry: Box::new(report.take_entry("shell").expect("the shell affordance")),
         tool_args: Vec::new(),
     };
     let (plan, _sink) = prepare_with(
@@ -549,15 +547,14 @@ async fn prepared_launch_lists_one_row_for_a_name_two_tools_declare() {
     )
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user),
         dir.path().join("absent-project.toml"),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        entry: Box::new(report.take_entry("shell").expect("the shell affordance")),
         tool_args: Vec::new(),
     };
     let (plan, _sink) = prepare_with(

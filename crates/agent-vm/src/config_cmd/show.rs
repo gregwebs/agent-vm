@@ -1,4 +1,6 @@
-//! `agent-vm config show`: the effective configuration, rendered from one load.
+//! `agent-vm config show`: the effective configuration, rendered from one
+//! diagnostic load of its own (#879 owns replacing that reload with the carried
+//! state).
 //!
 //! Read-only. `show` never prints a CLI or environment override; it describes the
 //! project's config files only. The renderers are `doctor`'s, so the two surfaces
@@ -39,6 +41,8 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
     out.write_all(header.as_bytes())
         .context("writing the project config header")?;
 
+    // #878 keeps this diagnostic load instead of reading the state `main`
+    // loaded to parse verbs; #879 owns removing that second load.
     let report = match crate::config::load(&paths) {
         Ok(report) => report,
         Err(error) => {
@@ -48,17 +52,18 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
         }
     };
 
-    render(report, &mut out, &mut err)
+    render(&report, &mut out, &mut err)
 }
 
 fn render(
-    report: ConfigReport,
+    report: &ConfigReport,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
     use crate::doctor::{describe_image_tiers, describe_sources, describe_tier};
 
-    // Every borrow is rendered before `into_launch_catalog` consumes the report.
+    // `show` borrows one loaded report throughout; its catalog failure exits 1
+    // after the image rows.
     let sources = describe_sources(report.sources());
     let sources = if sources.is_empty() {
         format!(
@@ -74,8 +79,8 @@ fn render(
         report.images(),
         &crate::boot_image::TierPinObservation::NoUsableSelection,
     );
-    let choices = report.project_choices().clone();
-    let mounts = render_mounts(&report);
+    let choices = report.project_choices();
+    let mounts = render_mounts(report);
     let network = report
         .user_network()
         .map(render_network)
@@ -93,7 +98,7 @@ fn render(
         writeln!(out, "  {line}").context("writing `config show` image")?;
     }
 
-    let catalog = match report.into_launch_catalog() {
+    let catalog = match report.catalog() {
         Ok(catalog) => catalog,
         Err(error) => {
             out.flush().context("writing `config show` output")?;
@@ -104,7 +109,7 @@ fn render(
     let default_tools = if catalog.direct_defaults().is_empty() {
         "default_tools: none\n".to_owned()
     } else {
-        crate::doctor::describe_default_tools(&catalog)
+        crate::doctor::describe_default_tools(catalog)
     };
     out.write_all(default_tools.as_bytes())
         .context("writing `config show` default_tools")?;
