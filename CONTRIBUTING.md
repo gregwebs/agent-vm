@@ -1377,9 +1377,9 @@ fails closed rather than silently truncating; pick a shorter override, e.g. `~/.
 
 ## Release / version bump
 
-Every PR that changes shipped behavior bumps the workspace version. Internal
-work — test tooling, CI, docs — does not: a version bump in a PR that never
-touches the binary only buys a merge conflict in `Cargo.toml`.
+Do **not** bump the workspace version in a pull request. Every concurrent PR
+would edit the same line of `Cargo.toml`, so the bump is a guaranteed merge
+conflict. The version is bumped at release time instead.
 
 Provider/integration or image-source upgrade checklist:
 - **Default-tool endpoint evidence:** the upgrade author audits exact names,
@@ -1394,10 +1394,8 @@ Provider/integration or image-source upgrade checklist:
   rule](docs/default-tool-network-requests.md#maintenance-and-acceptance): merged
   evidence alone is insufficient.
 
-Bump `workspace.package.version` in the root `Cargo.toml` **in the
-feature branch itself**, so the PR that lands the change also lands its
-version. Skipping this leaves the next release boundary ambiguous and
-means downstream `agent-vm --version` lies about what's in the binary.
+Bump `workspace.package.version` in the root `Cargo.toml` on `main` at release
+time, in a commit of its own (not in a feature PR).
 
 ```
 $EDITOR Cargo.toml                     # version = "0.1.N+1"
