@@ -210,7 +210,7 @@ a working Git and the built `harness`). It is in `script/test/ci-contracts.sh`.
 
 ### `CARGO_TARGET_DIR` must not be on a tmpfs prefix
 
-Several boot-free integration tests (`config_launch_driven.rs`,
+Several boot-free integration tests (`launch_boundaries.rs`,
 `mount_fork.rs`, `mount_protected_pi.rs`) deliberately place their project root
 under `CARGO_TARGET_TMPDIR` so `LaunchMounts::resolve_project_guest_path` in
 `launch_mounts.rs` mirrors the host path into the guest instead of falling back
@@ -1083,7 +1083,7 @@ start a real multi-GB pull), `AGENT_VM_TEST_SECRETSPEC_FAKE` (a fake
 a scenario **and** argv is exactly `serve --read-only`, it speaks real
 `secretspec.resolver/1` frames over stdin/stdout, and it
 serves only values from a test-supplied scenario file, never a real store — so a
-boot-free `config_launch_driven` test can drive the whole credential path), and
+boot-free `launch_boundaries` test can drive the whole credential path), and
 the two coordination gates below
 (`AGENT_VM_TEST_ACQUIRE_GATE`, `AGENT_VM_TEST_PIN_GATE`). None is read by a
 release build; tests pin each release exclusion.
@@ -1227,7 +1227,7 @@ while ordinary `setup` intentionally creates a verification guest.
 | `cargo test … -- --ignored` | **no** | keychain round-trip; operator opt-in, never ordinary CI |
 | `script/test/ci-legs.sh <leg>` | yes (`build-script`, `macos` jobs) | the one definition of the legs: pins the environment (`env -i`, a pinned `/bin/bash`, fixed `PATH`/`TMPDIR`/locale), asserts the host contract each leg needs, and ends with a `ci-leg …` receipt line; `--compare FILE` diffs that line against a saved receipt or a downloaded CI log, so local and CI agreeing is checked rather than assumed |
 | `script/test/keychain-contract.sh` | yes (via `ci-legs.sh keychain-contract`) | the opt-in `#[ignore]`d test against the real `/usr/bin/security`, isolated to a disposable keychain in a temp dir; canaries only |
-| `AGENT_VM_E2E_SECRETSPEC=/opt/homebrew/bin/secretspec cargo test -p agent-vm --test config_launch_driven a_real_secretspec_serve_round_trip -- --ignored --exact` | **no** | the real `secretspec` binary as-is (no chmod/chown/copy/reinstall); isolated `HOME`, a manifest inside the test harness's own `TempDir`, and — for every command the test runs itself — a cleared environment repopulated with only `HOME`, `PATH=/usr/bin:/bin` and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` under that `HOME`, so a developer's `SECRETSPEC_*`, `XDG_*` and real audit store are never consulted; absent the variable the test refuses to run rather than auto-detecting an install |
+| `AGENT_VM_E2E_SECRETSPEC=/opt/homebrew/bin/secretspec cargo test -p agent-vm --test launch_boundaries a_real_secretspec_serve_round_trip -- --ignored --exact` | **no** | the real `secretspec` binary as-is (no chmod/chown/copy/reinstall); isolated `HOME`, a manifest inside the test harness's own `TempDir`, and — for every command the test runs itself — a cleared environment repopulated with only `HOME`, `PATH=/usr/bin:/bin` and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` under that `HOME`, so a developer's `SECRETSPEC_*`, `XDG_*` and real audit store are never consulted; absent the variable the test refuses to run rather than auto-detecting an install |
 | `script/test/single-binary-contract.sh` | yes (`ci.yml`) | fake payload; lone copy, reuse, concurrency, tamper, unwritable, rejected-launch state, and `image show` unpacking nothing (C12); the only `embedded-runtime` clippy pass, which is what lints the payload build module |
 | `cargo test --test image_show` | yes (`cargo test -p agent-vm`) | boot-free black-box `image show` matrix: precedence, provenance, damaged/unused fallback, escaping, help/argument surface, and no runtime/cache/state/network observation. No VM evidence |
 | `script/test/non-utf8-home-rows.sh` | yes (`ci.yml`, shard 0) | runs the two absolute non-UTF-8 `HOME` rows uncaptured, where libtest's capture would otherwise hide a `SKIPPED` line behind `ok`, and fails if either stops running; they fail rather than skip on Linux, which is the only host whose filesystems accept those names |

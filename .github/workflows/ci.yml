@@ -113,9 +113,12 @@ jobs:
           "$RUNNER_TEMP/actionlint"
 
   # One job per shard. `cargo test` runs a package's test binaries one at a
-  # time, so the suite cost the sum of their wall clocks — 609s, 243s of it in
-  # tests/config_launch_driven.rs alone. `script/test/ci-test-shard.sh` deals
-  # the test targets to the shards; the shard count is this matrix's length.
+  # time, so the suite costs the sum of their wall clocks. Before #860 that was
+  # 609s, 243s of it in tests/config_launch_driven.rs alone; #860 moved the
+  # launch cases in-process and trimmed that target to ~3s, leaving
+  # tests/launch_boundaries.rs (~113s) and the unit tests in the binary as the
+  # heavy legs. `script/test/ci-test-shard.sh` deals the test targets to the
+  # shards; the shard count is this matrix's length.
   test:
     strategy:
       fail-fast: false
