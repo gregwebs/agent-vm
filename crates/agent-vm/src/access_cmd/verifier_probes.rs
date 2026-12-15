@@ -544,12 +544,11 @@ async fn verifier_allowances_session_filter_never_names_another_session() {
     )
     .await;
     // A record this session has not adopted: the row must say "not in force".
-    crate::allowances::record(
+    crate::allowances::ProjectRecord::new(
         StoreHandle::at_for_tests(&store_dir(root.path())),
         &project_dir(root.path()),
-        &allowance("tcp://[198.51.100.9/32]:8443"),
-        1_000,
     )
+    .record(&allowance("tcp://[198.51.100.9/32]:8443"), 1_000)
     .await
     .expect("a record");
 
@@ -924,12 +923,11 @@ async fn verifier_ac4_a_queued_grant_does_not_promise_an_outcome() {
 #[tokio::test]
 async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
     let root = tempfile::tempdir().unwrap();
-    crate::allowances::record(
+    crate::allowances::ProjectRecord::new(
         StoreHandle::at_for_tests(&store_dir(root.path())),
         &project_dir(root.path()),
-        &allowance(DESTINATION),
-        1_000,
     )
+    .record(&allowance(DESTINATION), 1_000)
     .await
     .expect("a record");
     let (status, out, err) = run(

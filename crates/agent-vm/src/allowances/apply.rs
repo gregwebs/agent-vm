@@ -22,7 +22,6 @@
 //! * `revision: Some(1)` — adopted from the project record at boot.
 //! * `revision: Some(rev >= 2)` — confirmed by a live swap.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -30,14 +29,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::egress_policy::Allowance;
-use crate::image_pin::ProjectId;
 use crate::network::{LivePolicyPlan, LivePolicyPrecondition};
 use crate::project::ProjectDir;
 use crate::refusal::RefusalEntry;
 use crate::refusal::feed::LiveRefusals;
 
-use super::store::{RecordOutcome, StoreHandle};
-use super::{ProjectAllowance, ProjectView, SessionAllowance, grantable_destination};
+use super::store::StoreHandle;
+use super::{
+    ProjectAllowance, ProjectRecord, ProjectView, SessionAllowance, grantable_destination,
+};
 
 /// The runtime's policy-replacement call, as the launcher holds it.
 pub(crate) type PolicyUpdater = Arc<
@@ -77,39 +77,6 @@ impl GrantScope {
         } else {
             Self::Session
         }
-    }
-}
-
-/// The three things every store write in the launcher needs, in one value.
-///
-/// They travelled as a positional `(store, project_id, project_path)` triple
-/// through five functions, which is the confusion a named bundle removes: two of
-/// the three are string-ish identifiers of different things
-/// (CODING_STANDARDS, Types).
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectRecord {
-    store: super::StoreHandle,
-    id: ProjectId,
-    path: PathBuf,
-}
-
-impl ProjectRecord {
-    /// Record one destination, mapping the writer's line to the reply's.
-    async fn record(
-        &self,
-        destination: &Allowance,
-        recorded_ms: i64,
-    ) -> Result<RecordOutcome, String> {
-        let store = self.store.clone();
-        let id = self.id.as_str().to_owned();
-        let path = self.path.clone();
-        let destination = destination.clone();
-        tokio::task::spawn_blocking(move || {
-            store.record_path(&id, &path, &destination, recorded_ms)
-        })
-        .await
-        .map_err(|error| format!("the project allowance write stopped: {error}"))?
-        .map_err(|error| error.line())
     }
 }
 
@@ -465,11 +432,7 @@ impl LiveAllowances {
             ending: std::sync::atomic::AtomicBool::new(false),
             answers,
             state: Mutex::new(State {
-                record: ProjectRecord {
-                    store,
-                    id: ProjectId::of(project),
-                    path: project.path().to_owned(),
-                },
+                record: ProjectRecord::new(store, project),
                 base_policy: base_policy.clone(),
                 base_plan: plan.clone(),
                 plan: plan.clone(),
@@ -907,9 +870,11 @@ impl LiveAllowances {
                             recorded_ms: outcome.recorded_ms(),
                         };
                     }
-                    Err(message) => {
+                    Err(error) => {
                         return GrantResult::Refused {
-                            reason: GrantRefusalReason::Store { message },
+                            reason: GrantRefusalReason::Store {
+                                message: error.to_string(),
+                            },
                         };
                     }
                 }
@@ -956,9 +921,10 @@ impl LiveAllowances {
                                 recorded_ms: outcome.recorded_ms(),
                             }
                         }
-                        Err(message) => {
+                        Err(error) => {
                             // Demote in place: the sandbox has it, the project
                             // does not, and every later render must say so.
+                            let message = error.to_string();
                             self.mark_not_recorded(&destination, &message);
                             GrantResult::AppliedNotRecorded {
                                 destination: destination.to_string(),
@@ -994,8 +960,10 @@ impl LiveAllowances {
                         recorded_ms: outcome.recorded_ms(),
                         reason: NextLaunchReason::RuntimeUnsupported,
                     },
-                    Err(message) => GrantResult::Refused {
-                        reason: GrantRefusalReason::Store { message },
+                    Err(error) => GrantResult::Refused {
+                        reason: GrantRefusalReason::Store {
+                            message: error.to_string(),
+                        },
                     },
                 }
             }
@@ -1349,8 +1317,10 @@ impl LiveAllowances {
             }
             // Never claim `recorded` without a record: the caller gets the store's
             // own refusal, and nothing moved between the tables.
-            Err(message) => GrantResult::Refused {
-                reason: GrantRefusalReason::Store { message },
+            Err(error) => GrantResult::Refused {
+                reason: GrantRefusalReason::Store {
+                    message: error.to_string(),
+                },
             },
         }
     }
@@ -1387,10 +1357,11 @@ impl LiveAllowances {
                     recorded_ms: outcome.recorded_ms(),
                 }
             }
-            Err(message) => {
+            Err(error) => {
                 // The demotion must outlive the reply: R9/AC13 require *every*
                 // later `access` / `access allowances` render to keep saying the
                 // session holds it and no record does (A-M02).
+                let message = error.to_string();
                 self.mark_not_recorded(destination, &message);
                 GrantResult::AppliedNotRecorded {
                     destination: destination.to_string(),
@@ -1421,8 +1392,10 @@ impl LiveAllowances {
                 recorded_ms: outcome.recorded_ms(),
                 reason,
             },
-            Err(message) => GrantResult::Refused {
-                reason: GrantRefusalReason::Store { message },
+            Err(error) => GrantResult::Refused {
+                reason: GrantRefusalReason::Store {
+                    message: error.to_string(),
+                },
             },
         }
     }

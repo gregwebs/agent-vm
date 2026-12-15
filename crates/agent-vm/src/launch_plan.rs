@@ -1742,7 +1742,8 @@ mod tests {
         let env = TestEnv::new();
         let store = crate::allowances::host_store_handle();
         let entry = crate::egress_policy::Allowance::parse("api.recorded.example").unwrap();
-        crate::allowances::record(store, &env.project, &entry, 1_000)
+        crate::allowances::ProjectRecord::new(store, &env.project)
+            .record(&entry, 1_000)
             .await
             .unwrap();
 

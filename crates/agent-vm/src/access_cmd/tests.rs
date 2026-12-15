@@ -2215,6 +2215,56 @@ async fn allowances_session_filter_lists_only_the_named_session() {
     target.finish().await;
 }
 
+/// The CLI's store failures are the writer's own `WriteError` line: both the
+/// offline record and the project delete name the same refused directory.
+#[tokio::test]
+async fn cli_record_and_forget_failures_use_the_writer_line() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut ended = snapshot(
+        "00000001",
+        NOW - 10_000,
+        vec![entry("aaaaaaa1", address("203.0.113.10", 443), NOW - 5_000)],
+    );
+    ended.info.socket = false;
+    ended.ended_ms = Some(NOW - 4_000);
+    dir.write(&ended, NOW).unwrap();
+
+    let store_dir = root.path().join("allowances-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let view = live_view(root.path());
+
+    let expected =
+        "the project allowance store is not trusted: is in a group- or other-writable directory";
+    let (status, out, err) = run_command(root.path(), allow("aaaaaaa1", true), &view).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert_eq!(
+        err.trim_end(),
+        format!("could not record the project allowance: {expected}"),
+        "{out}{err}"
+    );
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert_eq!(
+        err.trim_end(),
+        format!("could not delete the project record: {expected}"),
+        "{out}{err}"
+    );
+}
+
 /// AC2 (offline half): an ended session records a `--project` grant for the next
 /// launch and refuses a session-only one.
 #[tokio::test]
