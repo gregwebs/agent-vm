@@ -3489,7 +3489,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"applied-coverage-at-or-before-refusal"#,
-            path: r#"crates/agent-vm/src/allowances.rs"#,
+            path: r#"crates/agent-vm/src/allowances/coverage.rs"#,
             old: r#"                let Some(revision) = item.revision else {
                     continue;
                 };

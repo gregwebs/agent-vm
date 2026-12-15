@@ -34,11 +34,9 @@ use crate::refusal::log::{ObservedLog, SessionsDir};
 use crate::refusal::{SessionId, SessionInfo, SessionRefusals, SessionSnapshot, Update};
 use crate::session::ProjectSession;
 
-/// The version this build's mutations and `allowances` ask for, and the `v` on
-/// every error reply. Deliberately **not** bumped by `egress` (#631): a CLI
-/// upgraded while a launcher of the previous build runs must still be able to
-/// allow and revoke, and that session outlives the upgrade.
-pub(crate) const PROTOCOL_VERSION: u32 = 2;
+mod mutations;
+pub(crate) use mutations::{MUTATION_TIMEOUT, PROTOCOL_VERSION, allowances, grant, revoke};
+
 /// The version this build's **read** calls ask for: `list` and `subscribe` only,
 /// with `v: 1` replies, so an older server sees byte-identical requests (AC10).
 ///
@@ -79,10 +77,6 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// out the command a user just ran.
 const MAX_CONNECTIONS: usize = 16;
 const MAX_SUBSCRIBERS: usize = 16 - 4;
-/// The client's deadline for a mutation. `40 s > 30 s runtime deadline
-/// (handshake.rs:27) + 1 s LOCK_WAIT + write slack`: a client timeout shorter
-/// than the runtime's would race a swap that is still going to commit (Ruling 4).
-pub(crate) const MUTATION_TIMEOUT: Duration = Duration::from_secs(40);
 /// How long `finish` waits for open connections after telling them the session
 /// ended, before aborting them.
 const CONNECTION_GRACE: Duration = Duration::from_millis(500);
@@ -437,34 +431,11 @@ impl LiveSession {
         *lock(&self.notifier) = handle;
     }
 
-    /// Adopt the project allowances the launch actually applied (ADR-0065).
-    ///
-    /// Called once, after `allowances::for_launch` read the store and before
-    /// `follow` attaches the runtime, so a grant that arrived in between is
-    /// re-derived over the post-adoption plan.
-    /// Returns the launch notices the adoption owes: it drops a queued entry only
-    /// in the unreachable case that the post-adoption policy cannot express it.
-    pub(crate) fn adopt_boot_allowances(
-        &self,
-        recorded: &crate::allowances::ProjectView,
-        adopted: &[crate::allowances::ProjectAllowance],
-        plan: crate::network::LivePolicyPlan,
-    ) -> Vec<String> {
-        self.allowances
-            .adopt_boot_allowances(recorded, adopted, plan)
-    }
-
     /// Record what narrows this session's egress, once its credential plan
     /// exists (#631). Set once: the credential plan is built once per launch.
     pub(crate) fn record_narrowing(&self, narrowing: crate::effective_egress::EgressNarrowing) {
         let first = self.narrowing.set(narrowing).is_ok();
         debug_assert!(first, "a launch records its narrowing once");
-    }
-
-    /// This session's live allowance controller (the tests' view of it).
-    #[cfg(test)]
-    pub(crate) fn allowances(&self) -> &Arc<crate::allowances::LiveAllowances> {
-        &self.allowances
     }
 
     /// This session's live refusal feed, so a test can ingest one refusal and see
@@ -483,19 +454,7 @@ impl LiveSession {
         // The runtime is attached before the early return below: a session whose
         // refusal feed is degraded still launched a sandbox, and `access allow`
         // must still be able to swap its policy.
-        let owner = sandbox.clone();
-        let updater: crate::allowances::PolicyUpdater = Arc::new(move |policy| {
-            let sandbox = owner.clone();
-            Box::pin(async move { sandbox.update_network_policy(policy).await })
-        });
-        if self.allowances.attach_updater(updater) {
-            let allowances = Arc::clone(&self.allowances);
-            tokio::spawn(async move {
-                for warning in allowances.flush_queued().await {
-                    notice(format!("==> {warning}"));
-                }
-            });
-        }
+        self.attach_allowance_updater(sandbox);
         let (Some(live), Some(persister)) = (self.live.as_ref().cloned(), self.persister.as_ref())
         else {
             return;
@@ -1057,58 +1016,8 @@ async fn handle_connection(
         (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") | (3, "ignores") => {
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
-        (2..=4, "grant") => {
-            let scope = match request.scope.as_deref() {
-                None => crate::allowances::AllowanceScope::Session,
-                Some(text) => match text.parse::<crate::allowances::AllowanceScope>() {
-                    Ok(
-                        scope @ (crate::allowances::AllowanceScope::Session
-                        | crate::allowances::AllowanceScope::Project),
-                    ) => scope,
-                    _ => {
-                        let _ = write_reply(&mut writer, &error("bad-request")).await;
-                        return;
-                    }
-                },
-            };
-            let result = allowances
-                .grant(
-                    &live,
-                    request.id.as_deref(),
-                    request.destination.as_deref(),
-                    scope,
-                    feed::now_ms(),
-                )
-                .await;
-            let _ = write_reply(&mut writer, &Reply::Grant { v: version, result }).await;
-        }
-        (2..=4, "revoke") => {
-            let scope = match request.scope.as_deref() {
-                None => crate::allowances::AllowanceScope::All,
-                Some(text) => match text.parse::<crate::allowances::AllowanceScope>() {
-                    Ok(scope) => scope,
-                    Err(_) => {
-                        let _ = write_reply(&mut writer, &error("bad-request")).await;
-                        return;
-                    }
-                },
-            };
-            let Some(destination) = request
-                .destination
-                .as_deref()
-                .and_then(|text| crate::egress_policy::Allowance::parse(text).ok())
-            else {
-                let _ = write_reply(&mut writer, &error("bad-request")).await;
-                return;
-            };
-            let result = allowances.revoke(&destination, scope).await;
-            let _ = write_reply(&mut writer, &Reply::Revoke { v: version, result }).await;
-        }
-        (2..=4, "allowances") => {
-            let reply = Reply::Allowances {
-                v: version,
-                allowances: allowances.snapshot(),
-            };
+        (2..=4, "grant" | "revoke" | "allowances") => {
+            let reply = mutations::handle_request(version, &request, &live, &allowances).await;
             let _ = write_reply(&mut writer, &reply).await;
         }
         (3..=4, "egress") => {
@@ -1449,65 +1358,6 @@ async fn exchange(path: &Path, request: serde_json::Value, timeout: Duration) ->
         .context("sending the request")?;
     let answer = read_answer(path, &mut reader, timeout).await?;
     parse_reply(path, &answer)
-}
-
-/// Ask one session to apply a live grant.
-pub(crate) async fn grant(
-    path: &Path,
-    destination: Option<&str>,
-    scope: crate::allowances::AllowanceScope,
-) -> Result<crate::allowances::GrantResult> {
-    let request = serde_json::json!({
-        "v": PROTOCOL_VERSION,
-        "op": "grant",
-        "destination": destination,
-        "scope": scope.to_string(),
-    });
-    match exchange(path, request, MUTATION_TIMEOUT).await? {
-        Reply::Grant { result, .. } => Ok(result),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of a grant",
-            crate::one_line::path(path),
-            other.kind()
-        )),
-    }
-}
-
-/// Ask one session to revoke a destination.
-pub(crate) async fn revoke(
-    path: &Path,
-    destination: &str,
-    scope: crate::allowances::AllowanceScope,
-) -> Result<crate::allowances::RevokeResult> {
-    let request = serde_json::json!({
-        "v": PROTOCOL_VERSION,
-        "op": "revoke",
-        "destination": destination,
-        "scope": scope.to_string(),
-    });
-    match exchange(path, request, MUTATION_TIMEOUT).await? {
-        Reply::Revoke { result, .. } => Ok(result),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of a revoke",
-            crate::one_line::path(path),
-            other.kind()
-        )),
-    }
-}
-
-/// Ask one session for its active allowances.
-pub(crate) async fn allowances(
-    path: &Path,
-) -> Result<crate::allowances::SessionAllowancesSnapshot> {
-    let request = serde_json::json!({"v": PROTOCOL_VERSION, "op": "allowances"});
-    match exchange(path, request, EXCHANGE_TIMEOUT).await? {
-        Reply::Allowances { allowances, .. } => Ok(allowances),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of its allowances",
-            crate::one_line::path(path),
-            other.kind()
-        )),
-    }
 }
 
 /// What a session answered to `egress`.
