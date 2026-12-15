@@ -1,5 +1,6 @@
-//! Pre-session mount preparation: the one place that orchestrates a launch's
-//! mount declarations, automatic Git metadata, preparation, and verification.
+//! Pre-session mount preparation and session finalization: the one place that
+//! orchestrates a launch's mount declarations, automatic Git metadata,
+//! preparation, verification, and the post-provision mount lowering.
 //!
 //! `LaunchMounts::prepare` is the single production caller of
 //! [`crate::mount_selection::select`], [`crate::git_metadata::discover`],
@@ -24,8 +25,23 @@
 //! never stored by the caller: `launch_mounts.rs` is their only production
 //! caller/constructor, though both remain `pub(crate)` because their backing
 //! modules exchange them across module boundaries. `GitMetadataReport` and
-//! `PreparedMountPlan` stay private to the returned `PreparedMounts` until #869
-//! owns notice lowering and ordering.
+//! `PreparedMountPlan` stay private to `PreparedMounts` until
+//! [`PreparedMounts::finalize_for_session`] lowers them.
+//!
+//! # Two-stage launch interface
+//!
+//! [`LaunchMounts::prepare`] stops before session provisioning and creates no
+//! session state; it returns `PreparedMounts` for the launcher's pre-provision
+//! checks (repository resolution, runtime preflight/build). After
+//! `ensure_dirs` and `provision_guest_home`, the launcher consumes it through
+//! [`PreparedMounts::finalize_for_session`], which canonicalizes the core host
+//! paths in `core_dir_volumes` order, renders the ordered Git + mount notices,
+//! and lowers the rootfs patch operations into [`FinalizedMounts`]. The launcher
+//! emits the rendered notices after the remap notice, reads the Pi-home root for
+//! credential refresh, and consumes the builder handoff once via
+//! [`FinalizedMounts::into_builder_parts`].
+//!
+//! The mount-section formatter has one production caller: the finalizer here.
 //!
 //! # Refusal and side-effect guarantees
 //!
@@ -39,6 +55,17 @@
 //! runtime preflight/build) creates no new session state, but a READY fork
 //! published during preparation may remain. No fork rollback is promised:
 //! ADR-0061 §8 and #801 protect session state and ordering, not fork rollback.
+//!
+//! [`PreparedMounts::finalize_for_session`] itself creates no state and makes no
+//! host writes (its only read is `canonicalize`); in production it runs after
+//! `ensure_dirs`/provisioning, so session state already exists and any READY
+//! forks published by `prepare` remain. It aborts before rendering or returning
+//! `FinalizedMounts` if core canonicalization fails, without removing the
+//! already-provisioned session state or rolling back forks. Rendering happens
+//! purely in finalization before reap/remap; notice emission stays in the
+//! launcher after the remap notice. Later failures (credential refresh, image
+//! acquisition/build) leave provisioning state and READY forks, matching the
+//! pre-existing boundary.
 //!
 //! # Error decoration
 //!
@@ -54,17 +81,6 @@
 //! captured project's path. The UTF-8 host path used by the remap decision and
 //! notice is measured from the session's path, so a caller cannot supply a
 //! mismatched project/session/project-host triple.
-//!
-//! # Temporary #869 seams
-//!
-//! `PreparedMounts::mount_notice_lines` renders the Git metadata notice and
-//! mount section only when called at the unchanged post-provision emission
-//! point. The first render is cached; `take_extra_binds` renders before
-//! emptying the binds as a take-first fallback, so either call order yields the
-//! same notice lines. `core_host_paths_mut`, `take_core_binds`, and
-//! `take_extra_binds` are narrow handoffs for the caller's existing
-//! canonicalization and builder loops; notice ordering/canonicalization/
-//! `.patch()` lowering move to #869.
 
 use std::path::{Path, PathBuf};
 
@@ -134,8 +150,11 @@ pub(crate) struct LaunchMountInputs<'a> {
     pub(crate) trusted_sources: Vec<PathBuf>,
 }
 
-/// Only the outputs downstream stages need today. `mount::PreparedMountPlan`
-/// and the notice render data are private until #869 owns lowering/ordering.
+struct IdentityPatch {
+    passwd: String,
+    group: Option<String>,
+}
+
 pub(crate) struct PreparedMounts {
     project_guest_path: String,
     project_host_path: String,
@@ -143,17 +162,71 @@ pub(crate) struct PreparedMounts {
     pi_home_host_root: Option<PathBuf>,
     core_volumes: Vec<crate::user::DirVolume>,
     plan: crate::mount::PreparedMountPlan,
-    notices: PendingNotices,
-}
-
-/// Private until #869: what the unchanged post-provision emission point renders.
-struct PendingNotices {
     git_report: crate::git_metadata::GitMetadataReport,
     sources: crate::mount_section::MountSources,
     sandbox_name: String,
-    /// First render is cached so taking the extra binds first cannot silently
-    /// erase the mount section.
-    rendered: std::sync::OnceLock<Vec<String>>,
+    home_links: Vec<crate::guest_home::GuestHomeLink>,
+    identity_patch: Option<IdentityPatch>,
+}
+
+/// Post-provision mount output: rendered notices and Pi-home lookup are borrowed
+/// until the builder site consumes one owned handoff.
+pub(crate) struct FinalizedMounts {
+    pi_home_host_root: Option<PathBuf>,
+    notices: Vec<String>,
+    builder: BuilderParts,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BuilderParts {
+    /// Ordered core binds, applied before `builder.user(...)`.
+    pub(crate) core_binds: Vec<CoreBind>,
+    /// Ordered extra binds, applied after `builder.user(...)`.
+    pub(crate) extra_binds: Vec<ExtraBind>,
+    pub(crate) rootfs_patches: RootfsPatches,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoreBind {
+    pub(crate) guest: String,
+    pub(crate) host: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtraBind {
+    pub(crate) guest: PathBuf, // keeps the existing fallible UTF-8 conversion in launch_plan
+    pub(crate) host: PathBuf,
+    pub(crate) access: ExtraBindAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtraBindAccess {
+    Writable, // WritableBind or Fork; follow_root_symlinks(true)
+    ReadOnly, // ReadOnlyBind; follow_root_symlinks(true).readonly()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RootfsPatches {
+    /// Extra-mount guest-path directories; applied in the first `.patch()` block.
+    pub(crate) mount_mkdirs: Vec<String>,
+    /// Project-path mkdirs, then root-mode link-parent mkdirs and home symlinks
+    /// or non-root identity appends; applied in the second `.patch()` block,
+    /// after `mount_mkdirs`.
+    pub(crate) session: Vec<RootfsPatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootfsPatch {
+    Mkdir(String),
+    Symlink {
+        target: String,
+        link: String,
+        replace: bool,
+    },
+    Append {
+        path: String,
+        content: String,
+    },
 }
 
 impl PreparedMounts {
@@ -167,67 +240,161 @@ impl PreparedMounts {
     pub(crate) fn remap_reason(&self) -> Option<&'static str> {
         self.remap_reason
     }
-    pub(crate) fn pi_home_host_root(&self) -> Option<&Path> {
-        self.pi_home_host_root.as_deref()
-    }
     pub(crate) fn repo_scan_roots(&self) -> &[crate::mount::RepoScanRoot] {
         &self.plan.repo_scan_roots
     }
 
-    /// Temporary until #869 owns notice ordering/rendering: render the Git
-    /// metadata notice and then the mount section *when called*, at the
-    /// unchanged post-provision emission point. The first render is cached, and
-    /// `take_extra_binds` renders before emptying the plan, so either call order
-    /// produces the same lines.
-    pub(crate) fn mount_notice_lines(&self) -> Vec<String> {
-        self.notices
-            .rendered
-            .get_or_init(|| self.render_mount_notice_lines())
-            .clone()
-    }
-
-    fn render_mount_notice_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(notice) = self.notices.git_report.notice() {
-            lines.push(notice);
+    /// The post-provision stage: canonicalize core binds in `core_dir_volumes`
+    /// order, render the Git metadata notice then the mount section, and lower
+    /// the rootfs patches from the prepared plan and guest HOME links.
+    pub(crate) fn finalize_for_session(self) -> Result<FinalizedMounts> {
+        let PreparedMounts {
+            project_guest_path,
+            project_host_path: _,
+            remap_reason: _,
+            pi_home_host_root,
+            mut core_volumes,
+            plan,
+            git_report,
+            sources,
+            sandbox_name,
+            home_links,
+            identity_patch,
+        } = self;
+        for volume in &mut core_volumes {
+            let source = volume.host_path.clone();
+            let canonical = source.canonicalize().with_context(|| {
+                format!(
+                    "canonicalizing core bind source {} for {}",
+                    crate::one_line::path(&source),
+                    crate::one_line::path(Path::new(&volume.guest_path))
+                )
+            })?;
+            volume.host_path = canonical;
         }
-        lines.extend(crate::mount_section::lines(
-            &self.notices.sources,
-            &self.plan,
-            &self.notices.sandbox_name,
-        ));
-        lines
-    }
+        let mut notices = Vec::new();
+        if let Some(notice) = git_report.notice() {
+            notices.push(notice);
+        }
+        notices.extend(crate::mount_section::lines(&sources, &plan, &sandbox_name));
 
-    fn ensure_mount_notice_lines(&self) {
-        self.notices
-            .rendered
-            .get_or_init(|| self.render_mount_notice_lines());
-    }
+        let mut mount_mkdirs = Vec::new();
+        for volume in &plan.volumes {
+            match volume.node_kind {
+                crate::mount::PreparedNodeKind::Directory => {
+                    mount_mkdirs.extend(mkdir_chain(&volume.guest));
+                }
+                crate::mount::PreparedNodeKind::File => {
+                    if let Some(parent) = volume.guest.parent() {
+                        mount_mkdirs.extend(mkdir_chain(parent));
+                    }
+                }
+            }
+        }
 
-    /// Temporary until #869 owns canonicalization: the only core mutation the
-    /// post-provision caller loop needs, each host path with its guest path for
-    /// the existing error context.
-    pub(crate) fn core_host_paths_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (&str, &mut PathBuf)> + '_ {
-        self.core_volumes
-            .iter_mut()
-            .map(|volume| (volume.guest_path.as_str(), &mut volume.host_path))
-    }
+        let mut session: Vec<RootfsPatch> = mkdir_chain(Path::new(&project_guest_path))
+            .into_iter()
+            .map(RootfsPatch::Mkdir)
+            .collect();
+        match identity_patch {
+            None => {
+                for dir in crate::guest_home::link_parent_dirs(&home_links) {
+                    session.push(RootfsPatch::Mkdir(format!("/root/{}", dir.display())));
+                }
+                for link in &home_links {
+                    session.push(RootfsPatch::Symlink {
+                        target: link.guest_target(),
+                        link: format!("/root/{}", link.home_relative.display()),
+                        replace: true,
+                    });
+                }
+            }
+            Some(identity) => {
+                session.push(RootfsPatch::Append {
+                    path: "/etc/passwd".to_string(),
+                    content: identity.passwd,
+                });
+                if let Some(content) = identity.group {
+                    session.push(RootfsPatch::Append {
+                        path: "/etc/group".to_string(),
+                        content,
+                    });
+                }
+            }
+        }
 
-    /// Owned handoff for the builder's core-bind loop.
-    pub(crate) fn take_core_binds(&mut self) -> Vec<crate::user::DirVolume> {
-        std::mem::take(&mut self.core_volumes)
+        let core_binds = core_volumes
+            .into_iter()
+            .map(|volume| CoreBind {
+                guest: volume.guest_path,
+                host: volume.host_path,
+            })
+            .collect();
+        let extra_binds = plan
+            .volumes
+            .into_iter()
+            .map(|volume| {
+                let (host, access) = match volume.source {
+                    crate::mount::PreparedVolumeSource::WritableBind(host)
+                    | crate::mount::PreparedVolumeSource::Fork(host) => {
+                        (host, ExtraBindAccess::Writable)
+                    }
+                    crate::mount::PreparedVolumeSource::ReadOnlyBind(host) => {
+                        (host, ExtraBindAccess::ReadOnly)
+                    }
+                };
+                ExtraBind {
+                    guest: volume.guest,
+                    host,
+                    access,
+                }
+            })
+            .collect();
+        let builder = BuilderParts {
+            core_binds,
+            extra_binds,
+            rootfs_patches: RootfsPatches {
+                mount_mkdirs,
+                session,
+            },
+        };
+        Ok(FinalizedMounts {
+            pi_home_host_root,
+            notices,
+            builder,
+        })
     }
+}
 
-    /// Owned handoff for the builder's extra-bind loop. Renders the notice
-    /// lines first when they were not rendered yet, so taking the binds cannot
-    /// erase the mount section a later `mount_notice_lines` call would read.
-    pub(crate) fn take_extra_binds(&mut self) -> Vec<crate::mount::PreparedVolume> {
-        self.ensure_mount_notice_lines();
-        std::mem::take(&mut self.plan.volumes)
+impl FinalizedMounts {
+    pub(crate) fn notices(&self) -> &[String] {
+        &self.notices
     }
+    pub(crate) fn pi_home_host_root(&self) -> Option<&Path> {
+        self.pi_home_host_root.as_deref()
+    }
+    pub(crate) fn into_builder_parts(self) -> BuilderParts {
+        self.builder
+    }
+}
+
+/// Absolute directories that must exist inside the guest rootfs before
+/// microsandbox can mount a bind at that path. Returns paths from shallowest to
+/// deepest, e.g. for `/home/boger/work/foo`: `["/home", "/home/boger",
+/// "/home/boger/work", "/home/boger/work/foo"]`. The leaf is included because
+/// microsandbox validates the workdir/rootfs mount point before the bind is
+/// materialized.
+fn mkdir_chain(project: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut acc = PathBuf::new();
+    for c in project.components() {
+        acc.push(c.as_os_str());
+        let s = acc.to_string_lossy().to_string();
+        if s != "/" && !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out
 }
 
 pub(crate) struct LaunchMounts;
@@ -335,6 +502,10 @@ impl LaunchMounts {
         git_report.verify_prepared(&mount_plan)?;
         let pi_home_host_root =
             Self::pi_home_host_root(&mount_plan, &pi_home_guest).map(Path::to_path_buf);
+        let identity_patch = guest_identity.map(|gi| IdentityPatch {
+            passwd: user::passwd_append_line(gi),
+            group: user::group_append_line(gi.gid),
+        });
         Ok(PreparedMounts {
             project_host_path: project_host.to_owned(),
             project_guest_path,
@@ -342,12 +513,11 @@ impl LaunchMounts {
             pi_home_host_root,
             core_volumes,
             plan: mount_plan,
-            notices: PendingNotices {
-                git_report,
-                sources,
-                sandbox_name: session.sandbox_name.clone(),
-                rendered: std::sync::OnceLock::new(),
-            },
+            git_report,
+            sources,
+            sandbox_name: session.sandbox_name.clone(),
+            home_links: home_links.to_vec(),
+            identity_patch,
         })
     }
 

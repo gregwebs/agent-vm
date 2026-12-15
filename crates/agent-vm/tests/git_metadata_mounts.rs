@@ -52,12 +52,6 @@ const BOOT_BANNER: &str = "==> Boot image: ";
 const NOTICE_RO: &str =
     "==> Git metadata: linked worktree, read-only (--git-mount=rw|off to change)";
 const NOTICE_RW: &str = "==> Git metadata: linked worktree, writable:";
-/// The two notices a launch prints when the guest already reaches the metadata
-/// and no automatic mount was added. Neither may say "read-only": the metadata is
-/// writable through the route that carries it.
-const NOTICE_IN_PROJECT: &str = "==> Git metadata: linked worktree, inside the project bind \
-                                (writable); no automatic mount was added";
-const NOTICE_ENCLOSING: &str = "==> Git metadata: linked worktree, reachable through ";
 
 fn agent_vm_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agent-vm"))
@@ -322,26 +316,6 @@ impl Harness {
 
     fn launch(&self, options: &[&str], verb: &str, args: &[&str]) -> Output {
         self.launch_in(&self.project_root, options, verb, args)
-    }
-
-    /// [`Self::launch_in`] with the state root overridden, for a row whose point is
-    /// that agent-vm's own state lives inside the metadata directory.
-    fn launch_in_with_state(
-        &self,
-        dir: &Path,
-        state: &Path,
-        options: &[&str],
-        verb: &str,
-        args: &[&str],
-    ) -> Output {
-        let mut cmd = self.base_command();
-        cmd.env("AGENT_VM_STATE_DIR", state);
-        cmd.current_dir(dir);
-        cmd.arg("--image").arg(&self.image);
-        cmd.args(options);
-        cmd.arg(verb);
-        cmd.args(args);
-        run_with_timeout(cmd, Duration::from_secs(90))
     }
 
     fn launch_in(&self, dir: &Path, options: &[&str], verb: &str, args: &[&str]) -> Output {
@@ -995,88 +969,31 @@ fn registration_of(common: &Path, checkout: &Path) -> PathBuf {
     panic!("no registration names {}", wanted.display());
 }
 
-/// T2b. A bare common directory is all metadata, so it is bound whole — which is
-/// only safe while no other checkout lives inside it. Two Git-produced layouts
-/// put one there, and both must be refused in `ro` *and* `rw` rather than handed
-/// over:
-///
-/// - a worktree created inside the bare directory;
-/// - the same, reached through a symlinked alias of the bare directory, where the
-///   guest spelling hides both the containment and the project.
-///
-/// The positive control is the same bare layout with every worktree outside it:
-/// that bind is the feature working, not an oversight.
+/// T2b CLI smoke. The direct `LaunchMounts` test covers the refusal when a bare
+/// common directory contains another checkout; `off` still launches that layout,
+/// and a bare common directory whose every worktree is outside it binds in both
+/// modes.
 #[test]
-fn a_common_directory_containing_another_checkout_is_refused() {
-    for options in [&[][..], &["--git-mount=rw"][..]] {
-        // (a) A registered worktree inside the bare directory.
-        let h = Harness::new();
-        let bare = h.home_root.join("repos/bare");
-        let inner = build_bare_with_inner_worktree(&h, &bare);
-        let before = h.before();
-        let out = h.launch(options, "shell", &[]);
-        let stderr = stderr_of(&out);
-        h.assert_refused_before_launch_state(&out, &before, "contains the checkout");
-        assert!(
-            stderr.contains(&format!("{}", inner.canonicalize().unwrap().display())),
-            "(a) {options:?}: the refusal names the checkout it found: {stderr}"
-        );
-        assert!(
-            stderr.contains("--git-mount=off"),
-            "(a) {options:?}: the refusal names the opt-out: {stderr}"
-        );
-        assert!(
-            !stderr.contains("git worktree repair"),
-            "(a) {options:?}: a layout refusal, not a relationship one: {stderr}"
-        );
-        // No other checkout's source text reaches the plan.
-        assert!(
-            !stderr.contains("SECRET-OTHER"),
-            "(a) {options:?}: {stderr}"
-        );
+fn a_bare_common_directory_with_external_worktrees_binds_or_skips_metadata() {
+    let h = Harness::new();
+    let bare = h.home_root.join("repos/bare");
+    let inner = build_bare_with_inner_worktree(&h, &bare);
+    let bare_path = bare.canonicalize().unwrap().display().to_string();
+    let off = h.launch_in(&inner, &["--git-mount=off"], "shell", &[]);
+    let (config, off_stderr) = reached_builder(&off);
+    assert!(
+        !bind_mounts(&config)
+            .iter()
+            .any(|(host, guest, _)| host == &bare_path || guest == &bare_path),
+        "`off` binds no metadata: {off_stderr}"
+    );
+    assert!(
+        !off_stderr.contains("==> Git metadata:"),
+        "`off` prints no Git metadata notice: {off_stderr}"
+    );
 
-        // (b) The same layout, spelled through a symlink to the bare directory:
-        //     the guest path looks like an unrelated alias, so neither the
-        //     nested checkout nor the project's own position is visible lexically.
-        let h = Harness::new();
-        let bare = h.home_root.join("repos/bare");
-        let inner = build_bare_with_inner_worktree(&h, &bare);
-        let alias = h.home_root.join("alias");
-        std::os::unix::fs::symlink(bare.canonicalize().unwrap(), &alias).unwrap();
-        let id = registration_of(&bare, &inner);
-        let id = id.file_name().unwrap().to_os_string();
-        let mut spelled = alias.join("worktrees");
-        spelled.push(&id);
-        std::fs::write(
-            inner.join(".git"),
-            format!("gitdir: {}\n", spelled.display()),
-        )
-        .unwrap();
-        let before = h.before();
-        let out = h.launch_in(&inner, options, "shell", &[]);
-        h.assert_refused_before_launch_state(&out, &before, "contains the checkout");
-
-        // (c) `off` still launches both, which is what makes the refusal a mount
-        //     decision rather than a broken repository. The project bind here is
-        //     the inner checkout, not the harness root, so the observable is "the
-        //     bare directory is not bound under any spelling".
-        let bare_path = bare.canonicalize().unwrap().display().to_string();
-        let off = h.launch_in(&inner, &["--git-mount=off"], "shell", &[]);
-        let (config, off_stderr) = reached_builder(&off);
-        assert!(
-            !bind_mounts(&config)
-                .iter()
-                .any(|(host, guest, _)| host == &bare_path || guest == &bare_path),
-            "(c) {options:?}: `off` binds no metadata: {off_stderr}"
-        );
-        assert!(
-            !off_stderr.contains("==> Git metadata:"),
-            "(c) {options:?}: `off` prints no Git metadata notice: {off_stderr}"
-        );
-    }
-
-    // (d) The positive control: a bare common directory whose every worktree is
-    //     outside it is the accepted layout, in both modes.
+    // Positive control: a bare common directory whose every worktree is outside
+    // it is the accepted layout, in both modes.
     for (options, readonly) in [(Vec::new(), true), (vec!["--git-mount=rw"], false)] {
         let h = Harness::new();
         let bare = h.home_root.join("repos/bare");
@@ -1088,8 +1005,7 @@ fn a_common_directory_containing_another_checkout_is_refused() {
         assert_eq!(
             automatic_binds(&h, &config),
             vec![(host.clone(), host, readonly)],
-            "(d) {options:?}: a bare repository with no checkout inside it is all metadata: \
-             {stderr}"
+            "{options:?}: a bare repository with no checkout inside it is all metadata: {stderr}"
         );
     }
 }
@@ -1098,66 +1014,38 @@ fn a_common_directory_containing_another_checkout_is_refused() {
 // T2c — the common directory must not contain agent-vm's own host sources
 // ---------------------------------------------------------------------------
 
-/// T2c. The containment also has to hold for agent-vm's **own** binds, measured on
-/// their canonical host paths: a guest spelling can make a metadata directory look
-/// unrelated to the directory it really exposes. Here the pointer goes through a
-/// symlinked alias of a bare directory whose only worktree is outside it, and the
-/// launcher's state lives *inside* that bare directory, so `covers_core` is true
-/// only on the host half — and under `rw` the whole extra route, state included,
-/// would be writable.
+/// T2c CLI smoke. The direct `LaunchMounts` test covers the refusal when
+/// agent-vm's state lives inside the bare common directory; `off` still launches
+/// the registration without binding metadata.
 #[test]
-fn a_common_directory_containing_the_state_source_is_refused() {
-    for options in [&[][..], &["--git-mount=rw"][..]] {
-        let h = Harness::new();
-        let bare = h.home_root.join("b");
-        build_bare_worktree(&h, &bare);
-        let bare_host = bare.canonicalize().unwrap();
-        // The guest spelling names neither the bare directory nor the project.
-        let alias = h.home_root.join("core-alias");
-        std::os::unix::fs::symlink(&bare_host, &alias).unwrap();
-        let id = registration_of(&bare, &h.project_root);
-        let id = id.file_name().unwrap().to_os_string();
-        let mut spelled = alias.join("worktrees");
-        spelled.push(&id);
-        std::fs::write(
-            h.project_root.join(".git"),
-            format!("gitdir: {}\n", spelled.display()),
-        )
-        .unwrap();
-        // The state source the guest would get at `/agent-vm-state`.
-        let state = h.home_root.join("b/s");
-
-        let before = h.before();
-        let out = h.launch_in_with_state(&h.project_root, &state, options, "shell", &[]);
-        let stderr = stderr_of(&out);
-        h.assert_refused_before_launch_state(
-            &out,
-            &before,
-            "contains one of agent-vm's own mounts",
-        );
-        assert!(
-            stderr.contains(&bare_host.display().to_string()),
-            "{options:?}: the refusal names the directory: {stderr}"
-        );
-        assert!(
-            stderr.contains("--git-mount=off") && !stderr.contains("git worktree repair"),
-            "{options:?}: a layout refusal with its own remedy: {stderr}"
-        );
-
-        // `off` still launches it: the registration is intact, and what refused the
-        // plan was where the bind would have reached. This row uses the harness's
-        // own state root — the point is the layout, and a nested state path under
-        // `$TMPDIR` would exceed the platform's control-socket budget first.
-        let off = h.launch_in(&h.project_root, &["--git-mount=off"], "shell", &[]);
-        let (config, off_stderr) = reached_builder(&off);
-        assert!(
-            !bind_mounts(&config).iter().any(|(host, guest, _)| {
-                host == &bare_host.display().to_string()
-                    || guest == &bare_host.display().to_string()
-            }),
-            "{options:?}: `off` binds no metadata: {off_stderr}"
-        );
-    }
+fn a_bare_common_directory_containing_state_off_launches_without_metadata() {
+    let h = Harness::new();
+    let bare = h.home_root.join("b");
+    build_bare_worktree(&h, &bare);
+    let bare_host = bare.canonicalize().unwrap();
+    let alias = h.home_root.join("core-alias");
+    std::os::unix::fs::symlink(&bare_host, &alias).unwrap();
+    let id = registration_of(&bare, &h.project_root);
+    let id = id.file_name().unwrap().to_os_string();
+    let mut spelled = alias.join("worktrees");
+    spelled.push(&id);
+    std::fs::write(
+        h.project_root.join(".git"),
+        format!("gitdir: {}\n", spelled.display()),
+    )
+    .unwrap();
+    let off = h.launch_in(&h.project_root, &["--git-mount=off"], "shell", &[]);
+    let (config, off_stderr) = reached_builder(&off);
+    assert!(
+        !bind_mounts(&config).iter().any(|(host, guest, _)| {
+            host == &bare_host.display().to_string() || guest == &bare_host.display().to_string()
+        }),
+        "`off` binds no metadata: {off_stderr}"
+    );
+    assert!(
+        !off_stderr.contains("==> Git metadata:"),
+        "`off` prints no Git metadata notice: {off_stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,12 +1525,10 @@ fn a_symlink_dependent_layout_is_refused() {
 // T12b — a worktree created inside the common directory
 // ---------------------------------------------------------------------------
 
-/// T12b. `git worktree add` accepts a target inside the common directory, and the
-/// host Git opens it, so this is a *layout* the feature must refuse rather than a
-/// broken relationship: the common bind would contain the project's own core
-/// mount. `off` still launches it.
+/// T12b CLI smoke. The direct `LaunchMounts` test covers the placement refusal;
+/// `off` still launches the real worktree without binding metadata.
 #[test]
-fn a_worktree_inside_the_common_directory_is_refused() {
+fn a_worktree_inside_non_bare_common_off_launches_without_metadata() {
     let h = Harness::new();
     let repo = build_worktree(&h);
     let inside = repo.common.join("wt");
@@ -1658,15 +1544,6 @@ fn a_worktree_inside_the_common_directory_is_refused() {
             "inside",
         ],
     );
-
-    let before = h.before();
-    let out = h.launch_in(&inside, &[], "shell", &[]);
-    let stderr = stderr_of(&out);
-    h.assert_refused_before_launch_state(&out, &before, "contains one of agent-vm's own mounts");
-    assert!(stderr.contains("--git-mount=off"), "{stderr}");
-
-    // `off` still launches, so the fixture is a real worktree and not a broken
-    // one: what refused it was the placement.
     let bare_path = repo.common.canonicalize().unwrap().display().to_string();
     let off = h.launch_in(&inside, &["--git-mount=off"], "shell", &[]);
     let (config, off_stderr) = reached_builder(&off);
@@ -1676,71 +1553,9 @@ fn a_worktree_inside_the_common_directory_is_refused() {
             .any(|(host, guest, _)| host == &bare_path || guest == &bare_path),
         "`off` binds no metadata: {off_stderr}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// T12c — metadata the guest already reaches through the project bind
-// ---------------------------------------------------------------------------
-
-/// Move the main checkout inside the worktree, so the common directory lives
-/// inside the project bind, and let `git worktree repair` rewrite the pointer the
-/// way it would for a moved checkout. The worktree is then valid and its metadata
-/// is reachable through the writable project bind.
-fn build_worktree_containing_its_metadata(h: &Harness) {
-    let repo = build_worktree(h);
-    let moved = h.project_root.join("main");
-    std::fs::create_dir(&moved).unwrap();
-    for entry in std::fs::read_dir(&repo.main).unwrap() {
-        let entry = entry.unwrap();
-        std::fs::rename(entry.path(), moved.join(entry.file_name())).unwrap();
-    }
-    std::fs::remove_dir(&repo.main).unwrap();
-    git_ok(
-        &moved,
-        &h.home_root,
-        &["worktree", "repair", h.project_root.to_str().unwrap()],
-    );
-}
-
-/// T12c. Metadata inside the project bind is *skipped*, not bound: an `ro` bind
-/// there would carve a read-only hole in the writable project. The notice has to
-/// say that, and it must not call the metadata read-only — through the project
-/// bind the guest can write it (story 20).
-#[test]
-fn metadata_inside_the_project_bind_is_reported_as_reachable() {
-    let h = Harness::new();
-    build_worktree_containing_its_metadata(&h);
-    let inside = h.project_root.join("main/.git");
-    let inside_path = inside.canonicalize().unwrap().display().to_string();
-
-    for options in [&[][..], &["--git-mount=rw"][..]] {
-        let out = h.launch(options, "shell", &[]);
-        let (config, stderr) = reached_builder(&out);
-        assert!(
-            !bind_mounts(&config)
-                .iter()
-                .any(|(host, guest, _)| host == &inside_path || guest == &inside_path),
-            "{options:?}: no automatic bind inside the project: {stderr}"
-        );
-        assert!(
-            stderr.contains(NOTICE_IN_PROJECT),
-            "{options:?}: the notice says where the metadata is: {stderr}"
-        );
-        assert!(
-            !stderr.contains("read-only"),
-            "{options:?}: nothing about this launch is read-only: {stderr}"
-        );
-    }
-
-    // The other half of the same invariant: a `prepare` failure on a launch with
-    // no automatic requests must not be framed with `--git-mount=off`.
-    let before = h.before();
-    let out = h.launch(&["--mount", "/a", "--mount", "/a:ro"], "shell", &[]);
-    let stderr = stderr_of(&out);
-    h.assert_refused_before_launch_state(&out, &before, "claimed by different declarations");
     assert!(
-        !stderr.contains("--git-mount=off"),
-        "an unrelated failure carries no Git metadata frame: {stderr}"
+        !off_stderr.contains("==> Git metadata:"),
+        "`off` prints no Git metadata notice: {off_stderr}"
     );
 }
 
@@ -2089,227 +1904,6 @@ fn a_writable_workaround_declaration_merges_under_rw() {
 }
 
 // ---------------------------------------------------------------------------
-// T14b — an enclosing declaration is never shadowed
-// ---------------------------------------------------------------------------
-
-/// T14b. The automatic requests are appended *after* the argv and config ones,
-/// and the runtime mounts a parent before its child, so an automatic bind inside
-/// a route the user declared would silently outrank the access they asked for.
-/// Each row is the same metadata, reached through one enclosing declaration:
-///
-/// - a plain live bind of the same host directory merges (no automatic request at
-///   all, in either mode) and the declaration keeps its own access;
-/// - anything else — a different host directory, `:fork` — is refused before boot
-///   naming both origins.
-#[test]
-fn an_enclosing_declaration_is_never_shadowed() {
-    let h = Harness::new();
-    let repos = h.home_root.join("repos");
-
-    // (a) An `rw` parent via argv: no automatic bind, and the parent stays
-    //     writable, so a guest commit through it still works. The metadata guest
-    //     path is the observable, not `automatic_binds`: the enclosing declaration
-    //     is itself a `$HOME`-shaped bind.
-    let repo = build_worktree(&h);
-    let common = repo.common.canonicalize().unwrap().display().to_string();
-    let no_metadata_bind = |config: &serde_json::Value| {
-        !bind_mounts(config)
-            .iter()
-            .any(|(_, guest, _)| guest == &common)
-    };
-    let out = h.launch(
-        &["--mount", &format!("{}:rw", repos.display())],
-        "shell",
-        &[],
-    );
-    let (config, stderr) = reached_builder(&out);
-    assert!(
-        no_metadata_bind(&config),
-        "(a) no automatic bind below a declared ancestor: {stderr}"
-    );
-    assert!(
-        !stderr.contains(NOTICE_RO),
-        "(a) the read-only notice must not print when nothing was bound: {stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("{NOTICE_ENCLOSING}--mount;")),
-        "(a) the notice names the declaration that carries the metadata: {stderr}"
-    );
-    assert!(
-        sorted_binds(&config).contains(&(
-            repos.display().to_string(),
-            repos.display().to_string(),
-            false
-        )),
-        "(a) the declaration keeps its own writable access: {stderr}"
-    );
-
-    // (b) The same declaration through the verified user config.
-    h.write_user(&format!("mounts = [\"{}:rw\"]\n", repos.display()));
-    let out = h.launch(&[], "shell", &[]);
-    let (config, stderr) = reached_builder(&out);
-    assert!(no_metadata_bind(&config), "(b) {stderr}");
-    assert!(
-        stderr.contains("==> Mounts: 1 (config \""),
-        "(b) the config origin is still reported: {stderr}"
-    );
-    assert!(
-        stderr.contains(NOTICE_ENCLOSING),
-        "(b) the notice says where the metadata is reachable: {stderr}"
-    );
-    std::fs::remove_file(h.user_config()).unwrap();
-
-    // (c) `--git-mount=rw` below a declared `:ro` parent must not add a writable
-    //     child: the declaration's access governs.
-    let out = h.launch(
-        &[
-            "--git-mount=rw",
-            "--mount",
-            &format!("{}:ro", repos.display()),
-        ],
-        "shell",
-        &[],
-    );
-    let (config, stderr) = reached_builder(&out);
-    assert!(
-        no_metadata_bind(&config),
-        "(c) no writable child under a read-only declaration: {stderr}"
-    );
-    assert!(
-        sorted_binds(&config).contains(&(
-            repos.display().to_string(),
-            repos.display().to_string(),
-            true
-        )),
-        "(c) the declaration stays read-only: {stderr}"
-    );
-
-    // (d) An enclosing declaration of a *different* host directory: the automatic
-    //     bind would map part of that route somewhere else, so the launch is
-    //     refused pre-boot, naming both origins.
-    let elsewhere = h.home_root.join("elsewhere");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let before = h.before();
-    let out = h.launch(
-        &[
-            "--mount",
-            &format!("{}:{}:ro", elsewhere.display(), repos.display()),
-        ],
-        "shell",
-        &[],
-    );
-    let stderr = stderr_of(&out);
-    h.assert_refused_before_launch_state(&out, &before, "would shadow --mount");
-    assert!(
-        stderr.contains("automatic Git metadata mount (common directory)"),
-        "(d) the automatic origin is named: {stderr}"
-    );
-    assert!(
-        stderr.contains("--git-mount=off") && !stderr.contains("git worktree repair"),
-        "(d) a layout refusal with its own remedy: {stderr}"
-    );
-
-    // (e) An enclosing `:fork` hands the guest a copy, so a same-host match proves
-    //     nothing: refused rather than merged.
-    let before = h.before();
-    let out = h.launch(
-        &[
-            "--mount",
-            &format!("{}:{}:fork", repos.display(), repos.display()),
-        ],
-        "shell",
-        &[],
-    );
-    let stderr = stderr_of(&out);
-    h.assert_refused_before_launch_state(&out, &before, "would shadow --mount");
-    assert!(
-        stderr.contains("automatic Git metadata mount (common directory)"),
-        "(e) named: {stderr}"
-    );
-
-    // (f) Mixed placements: with two metadata directories (the two-bind layout of
-    //     T6(c)), the declaration carries the common one and the per-worktree one
-    //     still needs a bind. The notice describes what was *added*, and only the
-    //     directory that needed it is bound.
-    let repo = build_worktree(&h);
-    let wts = h.home_root.join("wts");
-    std::os::unix::fs::symlink(repo.common.join("worktrees"), &wts).unwrap();
-    let id = repo.per_worktree.file_name().unwrap().to_os_string();
-    let mut spelled = wts.clone();
-    spelled.push(&id);
-    repo.write_pointer(&format!("gitdir: {}\n", spelled.display()));
-    repo.write_commondir(&format!(
-        "{}\n",
-        repo.common.canonicalize().unwrap().display()
-    ));
-    let out = h.launch(
-        &["--mount", &format!("{}:rw", repos.display())],
-        "shell",
-        &[],
-    );
-    let (config, stderr) = reached_builder(&out);
-    let binds = automatic_binds(&h, &config);
-    assert!(
-        binds.contains(&(
-            repo.per_worktree
-                .canonicalize()
-                .unwrap()
-                .display()
-                .to_string(),
-            spelled.display().to_string(),
-            true
-        )),
-        "(f) the per-worktree directory is still bound: {stderr}"
-    );
-    assert!(
-        !binds.iter().any(|(_, guest, _)| guest == &common),
-        "(f) the common directory is carried by the declaration: {stderr}"
-    );
-    assert!(
-        stderr.contains(NOTICE_RO),
-        "(f) the notice describes the bind that was added: {stderr}"
-    );
-
-    // (g) An enclosing declaration whose source is missing is skipped, so the
-    //     launch reports the problem that is actually there — `prepare` refusing to
-    //     canonicalize `--mount` — instead of a shadow refusal pointing at the
-    //     wrong declaration. Both modes, because the decision does not depend on
-    //     the mode.
-    for options in [&["--git-mount=ro"][..], &["--git-mount=rw"][..]] {
-        let missing = h.home_root.join("missing-source");
-        let before = h.before();
-        let out = h.launch(
-            &[
-                options[0],
-                "--mount",
-                &format!("{}:{}:ro", missing.display(), repos.display()),
-            ],
-            "shell",
-            &[],
-        );
-        let stderr = stderr_of(&out);
-        assert!(!out.status.success(), "(g) {options:?}: {stderr}");
-        assert!(
-            stderr.contains("canonicalizing --mount host"),
-            "(g) {options:?}: the pre-existing error is the one reported: {stderr}"
-        );
-        assert!(
-            !stderr.contains("would shadow"),
-            "(g) {options:?}: no shadow refusal for a declaration that cannot mount: {stderr}"
-        );
-        assert!(
-            !stderr.contains(CONFIG_MARKER) && !stderr.contains(BOOT_BANNER),
-            "(g) {options:?}: before builder wiring: {stderr}"
-        );
-        assert_eq!(
-            h.snapshot(),
-            before.entries,
-            "(g) {options:?}: no launch state: {stderr}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // T16 — independent of `--no-git` and `--no-config-mounts`
 // ---------------------------------------------------------------------------
 
@@ -2449,22 +2043,6 @@ fn protections_refuse_automatic_binds_exactly_as_mount() {
     assert!(
         stderr.contains("pass --git-mount=off to launch without automatic Git metadata mounts"),
         "the automatic origin names its own remedy: {stderr}"
-    );
-
-    // (d) A bare repository at `$HOME/code` shadows a declared `persist` link.
-    //     The project config is written last: the fixture builder owns the
-    //     project root and clears it.
-    build_bare_worktree(&h, &h.home_root.join("code"));
-    h.write_project(
-        "[[tools]]\nname = \"aider\"\ncommand = \"/bin/echo\"\ncredentials = []\npersist = [\"code\"]\n",
-    );
-    let before = h.before();
-    let out = h.launch(&[], "aider", &[]);
-    let stderr = stderr_of(&out);
-    h.assert_refused_before_launch_state(&out, &before, "would collide with the guest mount point");
-    assert!(
-        stderr.contains("automatic Git metadata mounts"),
-        "the launch names the automatic requests too: {stderr}"
     );
 }
 

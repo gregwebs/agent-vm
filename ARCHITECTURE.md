@@ -61,7 +61,7 @@ crates/agent-vm/src/
 ├── config_mounts.rs        # every tier's `mounts` + `[mount_sets]`: schema, `~/` and `./` hosts, load-time claim
 │   └── sets.rs             #   the set graph: names, references, cycles, indexed bounded closures
 ├── mount_selection.rs      # one launch's declarations: adopted config defaults, then argv (paths or `set:` lookups)
-├── launch_mounts.rs        # pre-session mount preparation: select -> discover -> prepare -> verify
+├── launch_mounts.rs        # pre-session preparation + finalization: select -> discover -> prepare -> verify -> finalize
 ├── config_authority.rs     # ADR-0040 verified read: one gate for [network], mounts,
 │                           #   mount_sets and egress_sets (four presence triggers)
 ├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
@@ -223,8 +223,12 @@ A launch is one pass, and the ordering is load-bearing:
    guest-HOME collision, then fork publication; `verify_prepared`; and the
    Pi-home lookup); then the `github_repos` gate, runtime preflight and
    launch-build, `LiveSession::start`, the legacy Pi-home migration, banner and
-   boot notice, `ensure_dirs` and guest-HOME provisioning, core host-path
-   canonicalization, and the remap/Git/mount notices.
+   boot notice, `ensure_dirs` and guest-HOME provisioning, and
+   `PreparedMounts::finalize_for_session` (core host-path canonicalization,
+   ordered Git + mount notice rendering, and rootfs patch lowering). The remap
+   notice then the rendered Git/mount notices are emitted after the remap point,
+   before repo warnings/scope and credential refresh; late image acquisition
+   stays later.
 5. `main`'s deferred credential preflight resolves the requirements, then
    `secrets` captures the target's requested host credentials into host-only
    files and writes placeholder credentials into the guest state dir. A `Direct`
@@ -516,8 +520,10 @@ the reading of a refusal does not depend on which source declared the mount
 
 `fork` is an eager, project-scoped copy rather than a live bind. `mount::prepare`
 owns parsing, READY-first policy and topology validation, host-side copying, and
-publication; `launch_mounts` hands `LaunchPlan::prepare` only `PreparedMounts`'
-typed prepared volumes, and the launcher does not re-stat or reinterpret them.
+publication; `launch_mounts` hands the launcher `PreparedMounts`, which
+finalization turns into `FinalizedMounts` and then one owned `BuilderParts`
+(builder binds and rootfs patches). The launcher does not re-stat or reinterpret
+paths, and `mount_section::lines` is called only from `launch_mounts`.
 That deep single interface matters: a READY fork is selected before any source
 access, every deterministic policy/topology rejection happens before the first
 state mutation, and launch never reclassifies a path after policy has been

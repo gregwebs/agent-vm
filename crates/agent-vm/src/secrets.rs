@@ -1963,7 +1963,8 @@ fn sync_chrome_mcp_value(root: &mut serde_json::Map<String, Value>, enabled: boo
 /// root user (different UID).
 ///
 /// Files land under `state_dir` so they're available inside the guest
-/// via the existing bind mount + symlinks (see run.rs patch builder).
+/// via the existing bind mount + symlinks (see `PreparedMounts::finalize_for_session`
+/// in `launch_mounts.rs`).
 ///
 /// - `<state>/gitconfig` → symlinked to `/root/.gitconfig` in the
 ///   guest. Always contains `safe.directory = *`. When `identity` is
