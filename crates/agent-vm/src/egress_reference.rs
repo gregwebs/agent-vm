@@ -880,16 +880,19 @@ impl ReferenceRow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedAllowances {
     entries: Vec<SourcedAllowance>,
+    /// Allowance to entry, so deduplication on every insertion path is constant
+    /// time rather than a scan over all prior allowances (#521).
+    entry_index: std::collections::HashMap<Allowance, usize>,
     /// One row per distinct identity, in first-use order.
     references: Vec<ReferenceRow>,
     /// Identity to row, so a repeated reference is skipped in constant time
     /// rather than by a linear scan (#738 B4.1).
     index: std::collections::HashMap<crate::config_sets::scope::SetIdentity, usize>,
-    /// How many times [`Self::insert`] was called, deduplicated calls included.
+    /// How many allowances were merged in, deduplicated calls included.
     ///
     /// The bound R23 promises — one tier's *insert* work is bounded by its distinct
     /// references, not by how often each was written — is invisible in the output,
-    /// because `insert` folds both repeated values and repeated provenance. So the
+    /// because merging folds both repeated values and repeated provenance. So the
     /// work itself is counted, and equality ignores it: a work measure is not part
     /// of the value.
     insertions: usize,
@@ -914,28 +917,39 @@ pub(crate) struct EntryOrigin<'a> {
 
 impl ResolvedAllowances {
     fn insert(&mut self, allowance: Allowance, direct: bool, via: Option<usize>) {
+        self.merge_allowance(allowance, direct, via);
+    }
+
+    /// Merge one allowance into the entries, keeping first-occurrence order.
+    ///
+    /// Both [`Self::insert`] and [`Self::extend_from`] go through here so the
+    /// allowance index cannot drift from `entries`.
+    fn merge_allowance(
+        &mut self,
+        allowance: Allowance,
+        direct: bool,
+        via: impl IntoIterator<Item = usize>,
+    ) {
         self.insertions += 1;
         // First occurrence keeps its position: the union's order is the entry
         // order, which is what notices and tests read.
-        match self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.allowance == allowance)
-        {
-            Some(existing) => {
-                existing.direct |= direct;
-                if let Some(index) = via
-                    && !existing.via.contains(&index)
-                {
+        if let Some(&slot) = self.entry_index.get(&allowance) {
+            let existing = &mut self.entries[slot];
+            existing.direct |= direct;
+            for index in via {
+                if !existing.via.contains(&index) {
                     existing.via.push(index);
                 }
             }
-            None => self.entries.push(SourcedAllowance {
-                allowance,
-                direct,
-                via: via.into_iter().collect(),
-            }),
+            return;
         }
+        let slot = self.entries.len();
+        self.entry_index.insert(allowance.clone(), slot);
+        self.entries.push(SourcedAllowance {
+            allowance,
+            direct,
+            via: via.into_iter().collect(),
+        });
     }
 
     /// Fold another resolved set of allowances into this one (ADR-0076 R4.3).
@@ -971,32 +985,11 @@ impl ResolvedAllowances {
             }
         }
         for entry in &other.entries {
-            self.insertions += 1;
-            let via = entry
-                .via
-                .iter()
-                .map(|index| map[*index])
-                .collect::<Vec<_>>();
-            let allowance = entry.allowance.clone();
-            match self
-                .entries
-                .iter_mut()
-                .find(|existing| existing.allowance == allowance)
-            {
-                Some(existing) => {
-                    existing.direct |= entry.direct;
-                    for index in via {
-                        if !existing.via.contains(&index) {
-                            existing.via.push(index);
-                        }
-                    }
-                }
-                None => self.entries.push(SourcedAllowance {
-                    allowance,
-                    direct: entry.direct,
-                    via,
-                }),
-            }
+            self.merge_allowance(
+                entry.allowance.clone(),
+                entry.direct,
+                entry.via.iter().map(|index| map[*index]),
+            );
         }
     }
 
