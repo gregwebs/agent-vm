@@ -6,12 +6,10 @@
 //! are duplicated per test binary on purpose — the same rule `tests/mount_fork.rs`
 //! documents. Only a genuine cross-harness precondition lives in `tests/support/`.
 //!
-//! The file starts with the two **CLI-only** persisted-guest-HOME cases for
-//! ADR-0046 Decision 6: a mount that shadows a declared `persist` path must be
-//! refused *inside* `mount::prepare`, i.e. before any fork is published. They
-//! are CLI-only so the boundary they assert — which does not depend on which
-//! source declared the mount — stays pinned independently of the config rows
-//! that follow them.
+//! Persisted-guest-HOME error-chain and fork-publication controls moved to the
+//! direct `LaunchMounts` tests in `launch_mounts/tests.rs` (#869). This file
+//! keeps CLI flag parsing, verified config/tool inheritance, `off`/positive
+//! controls, and end-to-end smoke checks.
 //!
 //! Every refusal assertion goes through
 //! [`Harness::assert_refused_before_launch_state`], whose oracle is calibrated by
@@ -521,7 +519,7 @@ fn state_dir(stderr: &str) -> PathBuf {
 }
 
 /// A project tool with one declared `persist` path — the only way to declare a
-/// guest-HOME link, and the collision target of the two tests below.
+/// guest-HOME link, and the collision target of the persistence controls.
 const PERSIST_CODE: &str = "[[tools]]\nname = \"aider\"\ncommand = \"/bin/echo\"\ncredentials = []\npersist = [\"code\"]\n";
 
 /// The persisted-guest-HOME refusal, byte for byte, for a `persist = ["code"]`
@@ -532,113 +530,6 @@ fn persist_collision_message(guest_home: &str) -> String {
         "Error: config: persist path code would collide with the guest mount point \
          {guest_home}/code; rename the persist path or move the mount"
     )
-}
-
-// ---------------------------------------------------------------------------
-// ADR-0046 Decision 6 — a plan that would shadow a persist link publishes no fork
-// ---------------------------------------------------------------------------
-
-/// A `:fork` declaration whose guest path shadows a declared `persist` link must
-/// be refused *before* the fork is published. Published forks are host state
-/// (`<state>/<hash>.mounts/forks/<id>/data`) — a copy of the user's directory —
-/// so refusing afterwards would leave that copy behind for a launch that never
-/// happened.
-#[test]
-fn a_cli_fork_shadowing_a_persist_path_publishes_no_fork() {
-    let h = Harness::new();
-    h.write_project(PERSIST_CODE);
-    let source = h.home_root.join("src");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("seed"), "seed").unwrap();
-    let guest = format!("{}/code", h.home_root.display());
-    let mount = format!("{}:{guest}:fork", source.display());
-
-    let before = h.before();
-    let out = h.launch(&["--mount", &mount], "aider", &[]);
-    let stderr = stderr_of(&out);
-    assert!(
-        stderr.contains("would collide with the guest mount point"),
-        "expected the persisted-HOME refusal: {stderr}"
-    );
-    // Byte-exact and *unwrapped*: `prepare`'s caller must not add its
-    // `preparing --mount` context, because this collision can equally be caused
-    // by the core project bind, which is not a `--mount` at all.
-    assert_eq!(
-        stderr.lines().next().unwrap_or_default(),
-        persist_collision_message(&h.home_root.display().to_string()),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("preparing --mount"),
-        "the persisted-HOME refusal must not be wrapped in a --mount context: {stderr}"
-    );
-    assert!(
-        !stderr.contains("Initialized fork"),
-        "the fork must not be published before the collision is refused: {stderr}"
-    );
-    h.assert_refused_before_launch_state(&out, &before, "would collide with the guest mount point");
-}
-
-/// The same guarantee when the collision is caused by an unrelated live bind and
-/// the *fork* is a different declaration: nothing about the plan is invalid in
-/// isolation, so only a check over the complete normalized destination set (in
-/// `prepare`, ahead of `prepare_forks`) can refuse it without publishing `/f`.
-#[test]
-fn an_unrelated_fork_with_a_colliding_live_mount_publishes_no_fork() {
-    let h = Harness::new();
-    h.write_project(PERSIST_CODE);
-    let other = h.home_root.join("other");
-    std::fs::create_dir(&other).unwrap();
-    std::fs::write(other.join("seed"), "seed").unwrap();
-    let live = h.home_root.join("live");
-    std::fs::create_dir(&live).unwrap();
-    std::fs::write(live.join("content"), "content").unwrap();
-    let guest = format!("{}/code", h.home_root.display());
-    let fork = format!("{}:/f:fork", other.display());
-    let bind = format!("{}:{guest}:ro", live.display());
-
-    let before = h.before();
-    let out = h.launch(&["--mount", &fork, "--mount", &bind], "aider", &[]);
-    let stderr = stderr_of(&out);
-    assert_eq!(
-        stderr.lines().next().unwrap_or_default(),
-        persist_collision_message(&h.home_root.display().to_string()),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("Initialized fork"),
-        "the unrelated fork must not be published before the collision is refused: {stderr}"
-    );
-    h.assert_refused_before_launch_state(&out, &before, "would collide with the guest mount point");
-}
-
-/// A `persist` entry is config-chosen text, but this refusal names one file to
-/// rename, not two entries to compare, so it takes the one-line policy: a
-/// non-ASCII persist path prints as itself instead of `\xd0\xba\xd0\xbe\xd0\xb4`
-/// (issue #422). A control byte is still escaped — `a_config_source_spelling_cannot_forge_a_diagnostic_line`
-/// and the `persist` unit test in `session` cover that half.
-#[test]
-fn a_non_ascii_persist_path_is_printed_as_itself() {
-    let h = Harness::new();
-    h.write_project(
-        "[[tools]]\nname = \"aider\"\ncommand = \"/bin/echo\"\ncredentials = []\npersist = [\"код\"]\n",
-    );
-    let source = h.home_root.join("src");
-    std::fs::create_dir(&source).unwrap();
-    let guest = format!("{}/код", h.home_root.display());
-    let mount = format!("{}:{guest}:fork", source.display());
-
-    let out = h.launch(&["--mount", &mount], "aider", &[]);
-    let stderr = stderr_of(&out);
-    assert_eq!(
-        stderr.lines().next().unwrap_or_default(),
-        format!(
-            "Error: config: persist path код would collide with the guest mount point {guest}; \
-             rename the persist path or move the mount"
-        ),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("\\xd0"), "byte-escaped: {stderr}");
 }
 
 /// The oracle above is only meaningful if an accepted launch in the same harness
@@ -1748,69 +1639,6 @@ fn config_fifo_source_names_the_declaration() {
     assert!(h.mount_store().is_none());
 }
 
-/// A prepared volume's host path is *measured* — the canonicalized path of
-/// whatever the declaration resolved to — so the launch notice escapes it. A
-/// directory whose name carries a newline would otherwise end the notice and
-/// start a line the reader would take for agent-vm's own output.
-#[test]
-fn a_mount_notice_escapes_the_measured_host_path() {
-    let h = Harness::new();
-    let dir = h.home_root.join("ok\nFORGED-MOUNT");
-    std::fs::create_dir(&dir).unwrap();
-    h.write_user("mounts = [\"~/ok\\nFORGED-MOUNT:/g/x:rw\"]\n");
-    let out = h.launch(&[], "shell", &[]);
-    let stderr = stderr_of(&out);
-    // A forged continuation does not contain `==> Mounting`, so counting lines
-    // that do would count one either way. What sees the forgery is the exact
-    // string below plus the two absence checks: the raw newline, and the forged
-    // second line it would have produced.
-    assert!(
-        !stderr.contains("\nFORGED-MOUNT"),
-        "the notice ended at the newline in the directory name:\n{stderr}"
-    );
-    let notice = stderr
-        .lines()
-        .find(|line| line.contains("==> Mounting"))
-        .unwrap_or_else(|| panic!("no mount notice in:\n{stderr}"));
-    assert_eq!(
-        notice.trim(),
-        format!(
-            "==> Mounting {}/ok\\x0aFORGED-MOUNT -> /g/x",
-            h.home_root.display()
-        ),
-        "the measured host path is escaped, not interpolated raw:\n{stderr}"
-    );
-    assert!(
-        !stderr
-            .lines()
-            .any(|line| line.trim() == "FORGED-MOUNT -> /g/x"),
-        "a directory name forged a launch notice:\n{stderr}"
-    );
-}
-
-/// The other half of the policy: escaping exists to keep a notice on one line,
-/// not to make it unreadable. This repository supports non-ASCII project and
-/// mount paths, so a Cyrillic directory must print as itself — escaping it to
-/// `\xd0\xbf…` would hand a user a path they cannot read or copy.
-#[test]
-fn a_non_ascii_mount_path_is_printed_as_itself() {
-    let h = Harness::new();
-    let dir = h.home_root.join("проект-тест");
-    std::fs::create_dir(&dir).unwrap();
-    h.write_user("mounts = [\"~/проект-тест:/g/п:rw\"]\n");
-    let out = h.launch(&[], "shell", &[]);
-    let stderr = stderr_of(&out);
-    let notice = stderr
-        .lines()
-        .find(|line| line.contains("==> Mounting"))
-        .unwrap_or_else(|| panic!("no mount notice in:\n{stderr}"));
-    assert_eq!(
-        notice.trim(),
-        format!("==> Mounting {}/проект-тест -> /g/п", h.home_root.display()),
-        "a non-ASCII path must be byte-identical, not escaped:\n{stderr}"
-    );
-}
-
 /// A config source spelling can carry a newline (TOML basic strings escape
 /// one), and the refusal must still be one diagnostic: the value is rendered
 /// with the config module's escaping, so it cannot forge a second line that the
@@ -2110,79 +1938,6 @@ fn config_fork_of_the_pi_home_omits_credentials() {
         "{\"token\":\"host-auth\"}",
         "the host credential must be untouched"
     );
-}
-
-/// A config `:fork` that would shadow a declared `persist` link is refused
-/// before the fork store exists, with the persisted-HOME message bytes and
-/// without the config-mount context wrapping them.
-#[test]
-fn a_config_fork_shadowing_a_persist_path_is_refused_before_any_fork() {
-    let h = Harness::new();
-    h.write_project(PERSIST_CODE);
-    let src = h.home_root.join("src");
-    std::fs::create_dir(&src).unwrap();
-    std::fs::write(src.join("seed"), "seed").unwrap();
-    h.write_user(&format!(
-        "mounts = [\"~/src:{}/code:fork\"]\n",
-        h.home_root.display()
-    ));
-
-    let before = h.before();
-    let out = h.launch(&[], "aider", &[]);
-    let stderr = stderr_of(&out);
-    assert_eq!(
-        stderr.lines().next().unwrap_or_default(),
-        persist_collision_message(&h.home_root.display().to_string()),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("preparing"),
-        "the persisted-HOME refusal must not be wrapped: {stderr}"
-    );
-    assert!(
-        !stderr.contains("Initialized fork"),
-        "no fork may be published before the collision is refused: {stderr}"
-    );
-    h.assert_refused_before_launch_state(&out, &before, "would collide with the guest mount point");
-    assert!(
-        h.mount_store().is_none(),
-        "the mount store must not exist after a refused plan"
-    );
-
-    // Positive control: the same config and the same fork publish once nothing
-    // shadows the persist link. Without this, the refusal above could be caused
-    // by `:fork` being broken rather than by the collision.
-    h.write_project("[[tools]]\nname = \"aider\"\ncommand = \"/bin/echo\"\ncredentials = []\npersist = [\"other\"]\n");
-    let accepted = h.launch(&[], "aider", &[]);
-    let accepted_stderr = stderr_of(&accepted);
-    assert!(
-        accepted_stderr.contains(&initialized_fork(&src.display().to_string())),
-        "the control must publish the fork: {accepted_stderr}"
-    );
-    assert_eq!(h.fork_dirs().len(), 1);
-}
-
-/// The same refusal under `--root`, where the guest home is `/root` and the
-/// collision target is a config-declared `/root/code`.
-#[test]
-fn a_root_mode_config_fork_shadowing_a_persist_path_is_refused_before_any_fork() {
-    let h = Harness::new();
-    h.write_project(PERSIST_CODE);
-    let src = h.home_root.join("src");
-    std::fs::create_dir(&src).unwrap();
-    std::fs::write(src.join("seed"), "seed").unwrap();
-    h.write_user("mounts = [\"~/src:/root/code:fork\"]\n");
-
-    let before = h.before();
-    let out = h.launch(&["--root"], "aider", &[]);
-    let stderr = stderr_of(&out);
-    assert_eq!(
-        stderr.lines().next().unwrap_or_default(),
-        persist_collision_message("/root"),
-        "{stderr}"
-    );
-    h.assert_refused_before_launch_state(&out, &before, "would collide with the guest mount point");
-    assert!(h.mount_store().is_none());
 }
 
 /// Config provenance is not part of fork identity: a `--mount` and a config

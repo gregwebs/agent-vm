@@ -2,8 +2,9 @@
 //!
 //! `persist` extends [`crate::credential_provider::guest_home_links`] with
 //! config-declared paths, and both provisioning sites consume the *same* list:
-//! root mode bakes it into the rootfs via `LaunchPlan::prepare`'s `.patch()`
-//! block, and the non-root default wires it up host-side in
+//! root mode bakes it into the rootfs as patches lowered by
+//! `PreparedMounts::finalize_for_session` in `launch_mounts.rs`, and the non-root
+//! default wires it up host-side in
 //! [`crate::session::ProjectSession::provision_guest_home`]. That shared list is
 //! the only thing stopping the two from drifting (CONTEXT.md → *Guest HOME*,
 //! ADR-0002).

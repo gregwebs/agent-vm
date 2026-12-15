@@ -181,7 +181,8 @@ The in-guest `$HOME` for the current mode. **Non-root (default):** the
 mirrored host `$HOME` path — a real bind mount of `<state_dir>/home`,
 provisioned host-side by `ProjectSession::provision_guest_home`; mirroring the
 literal host path keeps `$HOME`-relative paths interpretable on the host.
-**Root:** `/root`, with dotfile symlinks baked by `run.rs`'s `.patch()` block.
+**Root:** `/root`, with dotfile symlinks lowered into rootfs patches by
+`PreparedMounts::finalize_for_session` in `launch_mounts.rs`.
 Both modes consume the single `credential_provider::guest_home_links()` mapping
 so they cannot drift. See
 [ADR-0002](docs/adr/0002-mirror-host-home-and-username.md).

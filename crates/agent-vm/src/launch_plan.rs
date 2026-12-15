@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -27,17 +27,17 @@ use crate::credential_resolver::{
 use crate::direct_terminal::DirectIo;
 use crate::image_contract;
 use crate::launch_mounts::{
-    LaunchMountDeclarations, LaunchMountInputs, LaunchMounts, LaunchProject,
+    BuilderParts, CoreBind, ExtraBind, ExtraBindAccess, LaunchMountDeclarations, LaunchMountInputs,
+    LaunchMounts, LaunchProject, RootfsPatch, RootfsPatches,
 };
 use crate::launch_notice::LaunchNotices;
 use crate::launch_target::{LaunchTarget, ProgramGuard};
-use crate::mount;
 use crate::one_line;
 use crate::project::ProjectDir;
 use crate::run::{
     Args, GUEST_ALWAYS_ENV, boot_notice, creds_notice, git_identity_notice,
-    guest_path_is_cmdline_safe, image_config_env, launch_banner, mkdir_chain,
-    reap_stale_project_sandboxes, repo_scope_notice,
+    guest_path_is_cmdline_safe, image_config_env, launch_banner, reap_stale_project_sandboxes,
+    repo_scope_notice,
 };
 use crate::session::ProjectSession;
 use crate::session_control::LiveSession;
@@ -708,7 +708,7 @@ impl LaunchPlan {
         let guest_identity = user::resolve_guest_identity(root_mode)?;
 
         let session = ProjectSession::for_project(inputs.project)?;
-        let mut mounts = LaunchMounts::prepare(LaunchMountInputs {
+        let mounts = LaunchMounts::prepare(LaunchMountInputs {
             project: LaunchProject::new(inputs.project, &session)?,
             guest_identity: guest_identity.as_ref(),
             home_links: &home_links,
@@ -723,6 +723,7 @@ impl LaunchPlan {
             trusted_sources: inputs.trusted_sources,
         })?;
         let project_guest_path = mounts.project_guest_path().to_owned();
+        let project_host_path = mounts.project_host_path().to_owned();
         let remap_reason = mounts.remap_reason();
         let authority_home = crate::config::host_home_dir()?;
         let repo_inputs = crate::github_repos::LaunchRepoInputs {
@@ -792,17 +793,7 @@ impl LaunchPlan {
                 .provision_guest_home(&home_links)
                 .context("provisioning non-root guest HOME")?;
         }
-        for (guest, host_path) in mounts.core_host_paths_mut() {
-            let source = host_path.clone();
-            let canonical = source.canonicalize().with_context(|| {
-                format!(
-                    "canonicalizing core bind source {} for {}",
-                    one_line::path(&source),
-                    one_line::path(Path::new(guest))
-                )
-            })?;
-            *host_path = canonical;
-        }
+        let finalized = mounts.finalize_for_session()?;
         if image_source.should_reap_stale_sandboxes() {
             reap_stale_project_sandboxes(&session.project_hash).await;
         }
@@ -816,13 +807,12 @@ impl LaunchPlan {
         if let Some(reason) = remap_reason {
             notices.emit(format!(
                 "==> Project path {} {reason}; mounting at /workspace instead",
-                one_line::text(mounts.project_host_path())
+                one_line::text(project_host_path.as_str())
             ))?;
         }
-        let mut patch_builder_steps = mkdir_chain(Path::new(&project_guest_path));
 
-        for line in mounts.mount_notice_lines() {
-            notices.emit(line)?;
+        for line in finalized.notices() {
+            notices.emit(line.as_str())?;
         }
 
         for warning in resolved_repos.warnings {
@@ -847,7 +837,7 @@ impl LaunchPlan {
                 replaced: launch_credentials.replaced(),
                 github_egress: use_github,
             },
-            mounts.pi_home_host_root(),
+            finalized.pi_home_host_root(),
         )
         .context("snapshotting host credentials")?;
 
@@ -908,8 +898,13 @@ impl LaunchPlan {
             .pull_policy(prepared.pull_policy())
             .workdir(krun_workdir);
         builder = inputs.resources.apply_to(builder);
-        for volume in mounts.take_core_binds() {
-            builder = builder.volume(volume.guest_path, |m| m.bind(volume.host_path));
+        let BuilderParts {
+            core_binds,
+            extra_binds,
+            rootfs_patches,
+        } = finalized.into_builder_parts();
+        for CoreBind { guest, host } in core_binds {
+            builder = builder.volume(guest, |m| m.bind(host));
         }
 
         let exec_user = guest_identity
@@ -918,70 +913,48 @@ impl LaunchPlan {
             .to_owned();
         builder = builder.user(exec_user.clone());
 
-        let mut extra_mount_mkdirs: Vec<String> = Vec::new();
-        for volume in mounts.take_extra_binds() {
-            let guest = volume.guest.clone();
-            let guest_str = guest
+        for ExtraBind {
+            guest,
+            host,
+            access,
+        } in extra_binds
+        {
+            let guest = guest
                 .to_str()
                 .context("--mount guest path must be UTF-8")?
                 .to_owned();
-            match &volume.source {
-                mount::PreparedVolumeSource::WritableBind(host)
-                | mount::PreparedVolumeSource::Fork(host) => {
-                    let host = host.clone();
-                    builder =
-                        builder.volume(guest_str, move |m| m.bind(host).follow_root_symlinks(true));
+            builder = match access {
+                ExtraBindAccess::Writable => {
+                    builder.volume(guest, move |m| m.bind(host).follow_root_symlinks(true))
                 }
-                mount::PreparedVolumeSource::ReadOnlyBind(host) => {
-                    let host = host.clone();
-                    builder = builder.volume(guest_str, move |m| {
-                        m.bind(host).follow_root_symlinks(true).readonly()
-                    });
-                }
-            }
-            match volume.node_kind {
-                mount::PreparedNodeKind::Directory => {
-                    extra_mount_mkdirs.extend(mkdir_chain(&guest));
-                }
-                mount::PreparedNodeKind::File => {
-                    if let Some(parent) = guest.parent() {
-                        extra_mount_mkdirs.extend(mkdir_chain(parent));
-                    }
-                }
-            }
+                ExtraBindAccess::ReadOnly => builder.volume(guest, move |m| {
+                    m.bind(host).follow_root_symlinks(true).readonly()
+                }),
+            };
         }
+        let RootfsPatches {
+            mount_mkdirs,
+            session: session_patches,
+        } = rootfs_patches;
         builder = builder.patch(|mut patch| {
-            for parent in extra_mount_mkdirs.drain(..) {
-                patch = patch.mkdir(parent, None);
+            for path in mount_mkdirs {
+                patch = patch.mkdir(path, None);
             }
             patch
         });
-        let mut builder = builder.patch(|mut p| {
-            for parent in patch_builder_steps.drain(..) {
-                p = p.mkdir(parent, None);
+        let mut builder = builder.patch(|mut patch| {
+            for op in session_patches {
+                patch = match op {
+                    RootfsPatch::Mkdir(path) => patch.mkdir(path, None),
+                    RootfsPatch::Symlink {
+                        target,
+                        link,
+                        replace,
+                    } => patch.symlink(target, link, replace),
+                    RootfsPatch::Append { path, content } => patch.append(path, content),
+                };
             }
-            if root_mode {
-                for dir in crate::guest_home::link_parent_dirs(&home_links) {
-                    p = p.mkdir(format!("/root/{}", dir.display()), None);
-                }
-                for link in &home_links {
-                    p = p.symlink(
-                        link.guest_target(),
-                        format!("/root/{}", link.home_relative.display()),
-                        true,
-                    );
-                }
-                p
-            } else {
-                let gi = guest_identity
-                    .as_ref()
-                    .expect("non-root mode always resolves a guest identity");
-                p = p.append("/etc/passwd", user::passwd_append_line(gi));
-                if let Some(line) = user::group_append_line(gi.gid) {
-                    p = p.append("/etc/group", line);
-                }
-                p
-            }
+            patch
         });
 
         for note in launch_credentials.notes() {
@@ -1225,6 +1198,7 @@ impl LaunchPlan {
 mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use clap::Parser as _;
@@ -2520,6 +2494,124 @@ mod tests {
             );
             assert_no_post_provision_notices(&streamed);
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_ordered_core_extra_binds_and_both_patch_batches() {
+        let fixture_root = crate::test_fixtures::fixture_root("launch-plan-patches");
+        let base = fixture_root.path().canonicalize().unwrap();
+        let project_dir = base.join("project\tremap");
+        let extra_dir = base.join("extra-dir");
+        let extra_file = base.join("extra-file");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(&extra_file, "leaf\n").unwrap();
+
+        let env = TestEnv::new_with_project_path(project_dir);
+        let dir_spec = format!("{}:/gmnt-dir", extra_dir.display());
+        let file_spec = format!("{}:/gmnt-file/deep/leaf.txt:ro", extra_file.display());
+        let args = env.args(&[
+            "--root", "--no-git", "--mount", &dir_spec, "--mount", &file_spec,
+        ]);
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            args,
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .expect("patch plan prepares");
+
+        let patches = serde_json::to_value(&plan.config().spec.patches).unwrap();
+        let mkdir = |path: &str| serde_json::json!({"Mkdir": {"path": path, "mode": null}});
+        let symlink = |target: &str, link: &str| serde_json::json!({"Symlink": {"target": target, "link": link, "replace": true}});
+        let expected = serde_json::json!([
+            mkdir("/gmnt-dir"),
+            mkdir("/gmnt-file"),
+            mkdir("/gmnt-file/deep"),
+            mkdir("/workspace"),
+            mkdir("/root/.local"),
+            mkdir("/root/.local/share"),
+            mkdir("/root/.config"),
+            symlink("/agent-vm-state/claude", "/root/.claude"),
+            symlink("/agent-vm-state/claude.json", "/root/.claude.json"),
+            symlink("/agent-vm-state/opencode", "/root/.local/share/opencode"),
+            symlink("/agent-vm-state/opencode-config", "/root/.config/opencode"),
+            symlink("/agent-vm-state/copilot", "/root/.copilot"),
+            symlink("/agent-vm-state/gitconfig", "/root/.gitconfig"),
+            symlink("/agent-vm-state/gh-config", "/root/.config/gh"),
+            symlink("/agent-vm-state/bash_history", "/root/.bash_history"),
+            symlink("/agent-vm-state/pi", "/root/.pi"),
+        ]);
+        assert_eq!(patches, expected);
+
+        use microsandbox::sandbox::VolumeMount;
+        let mut binds: Vec<(String, String, bool, bool)> = plan
+            .config()
+            .spec
+            .mounts
+            .iter()
+            .filter_map(|mount| match mount {
+                VolumeMount::Bind {
+                    host,
+                    guest,
+                    options,
+                    follow_root_symlinks,
+                    ..
+                } => Some((
+                    host.to_string_lossy().into_owned(),
+                    guest.clone(),
+                    options.readonly,
+                    *follow_root_symlinks,
+                )),
+                _ => None,
+            })
+            .collect();
+        binds.sort();
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        let mut expected_binds = vec![
+            (
+                env.project.path().to_string_lossy().into_owned(),
+                "/workspace".to_string(),
+                false,
+                false,
+            ),
+            (
+                session
+                    .state_dir
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/agent-vm-state".to_string(),
+                false,
+                false,
+            ),
+            (
+                extra_dir
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/gmnt-dir".to_string(),
+                false,
+                true,
+            ),
+            (
+                extra_file
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "/gmnt-file/deep/leaf.txt".to_string(),
+                true,
+                true,
+            ),
+        ];
+        expected_binds.sort();
+        assert_eq!(binds, expected_binds);
     }
 
     #[tokio::test]

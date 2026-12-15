@@ -243,28 +243,6 @@ pub(crate) fn guest_path_is_cmdline_safe(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Absolute directories that must exist inside the guest rootfs before
-/// microsandbox can mount the project at its host path. Returns paths from
-/// shallowest to deepest, e.g. for `/home/boger/work/foo`:
-/// `["/home", "/home/boger", "/home/boger/work", "/home/boger/work/foo"]`.
-/// The leaf is included because microsandbox validates `workdir` against the
-/// rootfs at create time, *before* the bind mount is materialized — without
-/// the empty mount point dir it errors with "workdir does not exist in
-/// guest". The bind mount then overlays this empty dir with the host's
-/// project contents at boot.
-pub(crate) fn mkdir_chain(project: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut acc = PathBuf::new();
-    for c in project.components() {
-        acc.push(c.as_os_str());
-        let s = acc.to_string_lossy().to_string();
-        if s != "/" && !s.is_empty() {
-            out.push(s);
-        }
-    }
-    out
-}
-
 /// The direct runner's fixed usage lines: both spellings, and never rendered
 /// argv. Used for `help run` and for every direct usage error (status 2).
 pub(crate) const DIRECT_USAGE: &str = "\
@@ -2889,26 +2867,6 @@ options ndots:2 timeout:1";
         for name in ["HOME", "USER", "LOGNAME"] {
             assert!(GuestEnvName::parse(name).is_err(), "{name}");
         }
-    }
-
-    // ── mkdir_chain ──────────────────────────────────────────────
-
-    #[test]
-    fn mkdir_chain_yields_path_prefixes() {
-        let chain = mkdir_chain(std::path::Path::new("/home/user/proj"));
-        assert_eq!(chain, vec!["/home", "/home/user", "/home/user/proj"]);
-    }
-
-    #[test]
-    fn mkdir_chain_root_is_empty() {
-        let chain = mkdir_chain(std::path::Path::new("/"));
-        assert_eq!(chain, Vec::<String>::new());
-    }
-
-    #[test]
-    fn mkdir_chain_single_segment() {
-        let chain = mkdir_chain(std::path::Path::new("/workspace"));
-        assert_eq!(chain, vec!["/workspace"]);
     }
 
     /// The route table, pinned: only a direct **streamed** launch reserves the

@@ -768,9 +768,14 @@ mod tests {
         ("image_publish.rs", 2, "#419 recorded; conversion unowned"),
         ("intercept_hook.rs", 1, "#419 recorded; conversion unowned"),
         (
+            "launch_mounts.rs",
+            2,
+            "#869 moved the two root home_links `.display()` sites from launch_plan.rs",
+        ),
+        (
             "launch_plan.rs",
-            3,
-            "#859 moved from run.rs (guest home_links paths + GuestInvocation::display)",
+            1,
+            "#859 moved from run.rs; #869 moved the two home_links sites to launch_mounts.rs",
         ),
         ("mount.rs", 8, "#419 recorded; conversion unowned"),
         ("msb_cmd.rs", 1, "#419 recorded; conversion unowned"),
