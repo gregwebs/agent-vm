@@ -327,6 +327,19 @@ impl AgentShellLine<'_> {
     /// Direct-launch guard: a real `PATH` search after the hook, keeping the
     /// looked-up pathname bytes intact, then 127 (not found) versus 126 (found
     /// but not executable).
+    ///
+    /// Clearing the hash before the lookup stops a hook's stale hash entry from
+    /// deciding resolution (`type -P` answers from the hash table). Nothing the
+    /// guard runs itself repopulates the table — the lookup is a command
+    /// substitution and only builtins follow — but a hook's `DEBUG` trap runs
+    /// between the guard's own commands: one that fires after the lookup can
+    /// `hash -p` the looked-up name and make `exec` run a pathname the checks
+    /// never saw, so the clear is repeated after the checks. A trap can fire
+    /// between that last clear and `exec` too, where code the hook can run
+    /// substitutes a program regardless. `|| builtin :` discards `hash -r`'s one
+    /// failure mode — a hook's `set +h`, where the table is ignored anyway —
+    /// because a hook's `set -e` would otherwise abort with a bare status 1 and
+    /// no direct diagnostic.
     fn direct_guard(&self) -> String {
         let command = guest_script_word(self.command);
         let not_found = guest_script_word(&format!(
@@ -363,6 +376,7 @@ impl AgentShellLine<'_> {
              \tbuiltin printf '%s\\n' {not_executable} >&2\n\
              \texit {unrunnable}\n\
              fi\n\
+             builtin hash -r 2>/dev/null || builtin :\n\
              unset _avm_command _avm_external _avm_lookup_status",
             missing = crate::launch_target::DIRECT_NOT_FOUND_EXIT,
             unrunnable = crate::launch_target::DIRECT_NOT_EXECUTABLE_EXIT,
