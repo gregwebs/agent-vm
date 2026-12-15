@@ -125,7 +125,12 @@ const PROOF_TARGET: &str = "target/verus";
 
 const AGENT_PACKAGE: &str = "crates/agent-vm/Cargo.toml";
 const HARNESS_PACKAGE: &str = "crates/harness/Cargo.toml";
-const LAUNCH_TARGET: &str = "config_launch_driven";
+/// The prefix every retargeted launch-plan control's filter starts with.
+///
+/// Those rows run one leaf of the `agent-vm` bin target, so their argv ends in
+/// `-- --exact` (§7.1); every other row keeps libtest's substring selection,
+/// because a group filter (`egress_policy`, `network::tests::`) is intentional.
+const LAUNCH_DRIVEN_PREFIX: &str = "launch_plan::tests::driven::";
 
 /// Cargo's whole-build failure line, as `--message-format=json-render-diagnostics`
 /// renders it: that mode renders diagnostics as *text*, so cargo emits no
@@ -597,9 +602,8 @@ fn ledger() -> Vec<Row> {
             old: r#"let policy = self.egress.policy();"#,
             new: r#"if self.publish_ports.is_empty() && !self.auto_publish { return builder; }
         let policy = self.egress.policy();"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -610,9 +614,8 @@ fn ledger() -> Vec<Row> {
             old: r#"let policy = self.egress.policy();"#,
             new: r#"if self.publish_ports.is_empty() && !self.auto_publish { return builder; }
         let policy = self.egress.policy();"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -730,7 +733,7 @@ fn ledger() -> Vec<Row> {
         // launcher began opting into ambient proxy discovery).
         Row {
             name: r#"zero-secret"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -744,16 +747,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"]["secrets"] = serde_json::json!([{ "env_var": "MSB_MUTANT" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-secret"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -767,16 +769,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"]["secrets"] = serde_json::json!([{ "env_var": "MSB_MUTANT" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-header"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -790,16 +791,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"]["header_credentials"] = serde_json::json!([{ "id": "mutant" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-header"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -813,16 +813,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"]["header_credentials"] = serde_json::json!([{ "id": "mutant" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-route"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -836,16 +835,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"]["rules"] = serde_json::json!([{ "host": "example.com" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-route"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -859,16 +857,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"]["rules"] = serde_json::json!([{ "host": "example.com" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-hook"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -882,16 +879,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"]["hook"] = serde_json::json!(["mutant"]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-hook"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -905,16 +901,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"]["hook"] = serde_json::json!(["mutant"]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-tls"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -928,16 +923,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["tls"]["enabled"] = serde_json::json!(true);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-tls"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -951,16 +945,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["tls"]["enabled"] = serde_json::json!(true);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-policy"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -974,16 +967,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["policy"]["rules"] = serde_json::json!([{ "action": "allow" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-policy"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -997,16 +989,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["policy"]["rules"] = serde_json::json!([{ "action": "allow" }]);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-strict"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1020,16 +1011,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["strict"] = serde_json::json!(false);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-strict"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1043,16 +1033,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["strict"] = serde_json::json!(false);"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-missing-secrets"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1066,16 +1055,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"].as_object_mut().unwrap().remove("secrets");"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-missing-secrets"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1089,16 +1077,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["secrets"].as_object_mut().unwrap().remove("secrets");"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"zero-missing-rules"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1112,16 +1099,15 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"].as_object_mut().unwrap().remove("rules");"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::a_zero_provisioning_launch_boots_with_no_tls_overlay"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"g1-missing-rules"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven.rs"#,
             old: r#"fn assert_default_deny_zero_provision_network(
     network: &serde_json::Value,
     context: &str,
@@ -1135,9 +1121,8 @@ fn ledger() -> Vec<Row> {
     let mut changed = network.clone();
     let network = &mut changed;
     network["intercept"].as_object_mut().unwrap().remove("rules");"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"default_tools_launch_with_their_declared_provisioning"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::catalog::default_tools_launch_with_their_declared_provisioning"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -1181,9 +1166,8 @@ fn ledger() -> Vec<Row> {
             Some(inputs.set_scopes),
             grant.authorized_tool_egress(),
         )?;"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::rejected_allowance_is_refused_before_launch_state_is_created"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -1207,9 +1191,8 @@ fn ledger() -> Vec<Row> {
             Some(inputs.set_scopes),
             grant.authorized_tool_egress(),
         )?;"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::rejected_allowance_is_refused_before_launch_state_is_created"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -1233,21 +1216,19 @@ fn ledger() -> Vec<Row> {
             Some(inputs.set_scopes),
             grant.authorized_tool_egress(),
         )?;"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::rejected_allowance_is_refused_before_launch_state_is_created"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
         Row {
             name: r#"valid-no-fork"#,
-            path: r#"crates/agent-vm/tests/config_launch_driven.rs"#,
-            old: r#"&["--mount", &mount, "--allow-egress", "api.example.com"],"#,
-            new: r#"&["--allow-egress", "api.example.com"],"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
+            path: r#"crates/agent-vm/src/launch_plan/tests/driven/network.rs"#,
+            old: r#"&["--mount", &mount, "--allow-egress", "api.example.com"]"#,
+            new: r#"&["--allow-egress", "api.example.com"]"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::rejected_allowance_is_refused_before_launch_state_is_created"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -1258,9 +1239,8 @@ fn ledger() -> Vec<Row> {
             old: r#".context("snapshotting host credentials")?;"#,
             new: r#".context("snapshotting host credentials")?;
         if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"rejected_allowance_is_refused_before_launch_state_is_created"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::rejected_allowance_is_refused_before_launch_state_is_created"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2263,9 +2243,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/egress_policy.rs"#,
             old: r#".flat_map(ResolvedAllowances::allowances)"#,
             new: r#".flat_map(ResolvedAllowances::allowances).take(0)"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"user_network_table_reaches_the_sandbox_policy"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::user_network_table_reaches_the_sandbox_policy"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2301,9 +2280,8 @@ fn ledger() -> Vec<Row> {
             new: r#"    pub(crate) fn require(&self) -> Result<(), UntrustedConfig> {
         Ok(())
     }"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"cli_set_reference_requires_a_verified_user_file"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::cli_set_reference_requires_a_verified_user_file"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -2318,9 +2296,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"            authorized: verification.authorized,"#,
             new: r#"            authorized: None,"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"unsafe_user_network_is_refused_before_launch_state"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::unsafe_user_network_is_refused_before_launch_state"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3851,9 +3828,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"        default_tools: allowed && document.contains_key("default_tools"),"#,
             new: r#"        default_tools: false,"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"the_default_tools_trigger_is_verified_before_decoding"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::the_default_tools_trigger_is_verified_before_decoding"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3984,9 +3960,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"        if defaults.is_empty() {"#,
             new: r#"        if true {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"the_effective_defaults_grant_exactly_the_shell_and_an_authored_direct_route"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::the_effective_defaults_grant_exactly_the_shell_and_an_authored_direct_route"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4001,9 +3976,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"            Self::Direct { grant, .. } => grant.requested_services(),"#,
             new: r#"            Self::Direct { .. } => RequestedServices::new(),"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"an_authored_defaults_named_service_is_provisioned_on_the_direct_route"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::an_authored_defaults_named_service_is_provisioned_on_the_direct_route"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4028,9 +4002,8 @@ fn ledger() -> Vec<Row> {
             order.push(position);
         }
     }"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"an_authorized_source_tool_activates_every_field_of_its_closure"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::an_authorized_source_tool_activates_every_field_of_its_closure"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4044,9 +4017,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"        if declared || requests == RequestMembers::Every {"#,
             new: r#"        if false && (declared || requests == RequestMembers::Every) {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"starter_tool_network_requests_are_granted"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::starter_tool_network_requests_are_granted"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4060,9 +4032,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"        if let Some(trust) = defaults.refusal() {"#,
             new: r#"        if let Some(trust) = defaults.refusal().filter(|_| false) {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_blocked_default_contributor_refuses_a_direct_launch"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::a_blocked_default_contributor_refuses_a_direct_launch"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4238,9 +4209,8 @@ fn ledger() -> Vec<Row> {
             old: r#"        self.bare_label.as_deref() == Some(SHELL_TOOL_NAME)
             && !matches!(self.tool.origin(), ToolOrigin::Source { .. })"#,
             new: r#"        self.tool.name() == SHELL_TOOL_NAME"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"the_effective_defaults_grant_exactly_the_shell_and_an_authored_direct_route"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::the_effective_defaults_grant_exactly_the_shell_and_an_authored_direct_route"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4253,9 +4223,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"                    required: tool.credential_providers(),"#,
             new: r#"                    required: ProviderSet::default(),"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"the_missing_credential_matrix_separates_own_from_inherited_on_both_routes"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::credentials::the_missing_credential_matrix_separates_own_from_inherited_on_both_routes"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4285,9 +4254,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"                        let provenance = if own.contains(&service) {"#,
             new: r#"                        let provenance = if true || own.contains(&service) {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"an_inherited_missing_yaml_service_continues_and_a_selected_one_fails"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::credentials::an_inherited_missing_yaml_service_continues_and_a_selected_one_fails"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4339,9 +4307,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/cli.rs"#,
             old: r#"                    if let Some(trust) = entry.launch_trust() {"#,
             new: r#"                    if let Some(trust) = None::<&crate::config_authority::ReferenceTrust> {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"an_unverified_user_configs_tool_cannot_launch"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::an_unverified_user_configs_tool_cannot_launch"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4389,9 +4356,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config_authority.rs"#,
             old: r#"if t.network { true } else { t.mounts || t.mount_sets || t.egress_sets || t.default_tools }"#,
             new: r#"if t.network { true } else { t.mounts || t.mount_sets || t.egress_sets }"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"the_default_tools_trigger_is_verified_before_decoding"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::authority::the_default_tools_trigger_is_verified_before_decoding"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -4401,9 +4367,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/launch_target.rs"#,
             old: r#"                    tool_egress: entry.is_authorized_egress().then(|| ToolEgress {"#,
             new: r#"                    tool_egress: false.then(|| ToolEgress {"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"an_authorized_tool_grants_its_exact_hostnames"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::network::an_authorized_tool_grants_its_exact_hostnames"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -5869,9 +5834,8 @@ fn ledger() -> Vec<Row> {
             .iter()
             .find(|read| read.is_default_user)
             .map(|_| crate::config_sources::SourceAlias::home()),"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_renamed_default_user_config_answers_to_its_own_alias"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::mounts::a_renamed_default_user_config_answers_to_its_own_alias"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -6340,9 +6304,8 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/mount_selection.rs"#,
             old: r#"                let selected = explicit_set(sets, &reference)?;"#,
             new: r#"                let selected = explicit_set(None, &reference)?;"#,
-            run: Run::AgentTest(
-                r#"config_launch_driven"#,
-                r#"a_cli_mount_set_resolves_through_the_project_scope"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::driven::mounts::a_cli_mount_set_resolves_through_the_project_scope"#,
             ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -7324,8 +7287,6 @@ fn warmups(rows: &[Row]) -> Vec<(&'static str, Vec<&'static str>, &'static str)>
                 "--bin",
                 "agent-vm",
                 "--test",
-                LAUNCH_TARGET,
-                "--test",
                 "config_mounts",
                 "--test",
                 "git_metadata_mounts",
@@ -7777,6 +7738,12 @@ fn agent_argv(target: Option<&str>, filter: &str) -> Vec<String> {
         None => argv.extend(["--bin".to_owned(), "agent-vm".to_owned()]),
     }
     argv.push(filter.to_owned());
+    // Only a retargeted launch-plan row is one leaf: `--exact` turns a typo into
+    // "0 passed" instead of a neighbour, and `judge`'s `ran_tests` then names the
+    // empty selection as a harness failure rather than a surviving mutant.
+    if target.is_none() && filter.starts_with(LAUNCH_DRIVEN_PREFIX) {
+        argv.extend(["--".to_owned(), "--exact".to_owned()]);
+    }
     argv
 }
 
@@ -8697,5 +8664,83 @@ mod tests {
         let unmatched = select(&rows, &args(Some("no such row"), None, None, None))
             .expect_err("an unmatched --only");
         assert!(unmatched.contains("matched no mutation"));
+    }
+
+    /// §7.1: each launch-plan control runs one exact leaf of the `agent-vm` bin
+    /// target.
+    ///
+    /// The retarget replaces the rows that ran the C target, which §7.5 trims, so
+    /// a leftover one has to fail here rather than as "never compiled" in a
+    /// 3-hour matrix. `--exact` is the other half: a group filter would let a row
+    /// pass while a neighbouring leaf failed. Every other row keeps libtest's
+    /// substring selection, which is why the flag is asserted on the produced argv
+    /// in both directions.
+    #[test]
+    fn the_launch_plan_controls_run_one_exact_leaf_of_the_bin_target() {
+        // Spelled in two pieces so §7.1's audit — `git grep -c` must report 19 and
+        // then 0 — counts ledger rows and not this guard.
+        const TRIMMED: &str = concat!("config_launch", "_driven");
+        let rows = ledger();
+        let exact = ["--".to_owned(), "--exact".to_owned()];
+        let mut driven: Vec<(&str, &str)> = Vec::new();
+        for row in &rows {
+            let Run::AgentBin(filter) = row.run else {
+                if let Run::AgentTest(target, _) = row.run {
+                    assert_ne!(
+                        target, TRIMMED,
+                        "{} still runs the trimmed target",
+                        row.name
+                    );
+                }
+                assert!(!control_argv(row).ends_with(&exact), "{}", row.name);
+                continue;
+            };
+            if !filter.starts_with(LAUNCH_DRIVEN_PREFIX) {
+                assert!(!control_argv(row).ends_with(&exact), "{}", row.name);
+                continue;
+            }
+            assert_eq!(
+                control_argv(row),
+                vec![
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "agent-vm",
+                    "--message-format=json-render-diagnostics",
+                    "--bin",
+                    "agent-vm",
+                    filter,
+                    "--",
+                    "--exact",
+                ],
+                "{}",
+                row.name
+            );
+            assert!(
+                matches!(
+                    compile_check(row),
+                    Ok(Check::AgentTarget {
+                        target: "agent-vm",
+                        ..
+                    })
+                ),
+                "{} does not compile-check the bin target",
+                row.name
+            );
+            driven.push((row.name, filter));
+        }
+        assert_eq!(driven.len(), 42, "the ledger has 42 launch-plan controls");
+        let mut filters: Vec<&str> = driven.iter().map(|(_, filter)| *filter).collect();
+        filters.sort_unstable();
+        filters.dedup();
+        assert_eq!(filters.len(), 18, "18 distinct leaves cover the 42 rows");
+        assert!(
+            rows.iter().any(|row| matches!(
+                row.run,
+                Run::AgentBin(filter) if !filter.starts_with(LAUNCH_DRIVEN_PREFIX)
+            )),
+            "the non-driven bin controls are still there and unchanged"
+        );
     }
 }

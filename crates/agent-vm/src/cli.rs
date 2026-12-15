@@ -410,6 +410,43 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    parse_from_with(argv, config, |error| error.exit())
+}
+
+/// [`parse_from`] for tests: a clap outcome that would end the process fails the
+/// *case* instead.
+///
+/// `error.exit()` terminates the whole test binary with status 0 or 2, so a
+/// stray `--help`/`--version`/usage argv in an in-process launch test is not a
+/// red test, it is a green binary that stopped early. `driven` therefore parses
+/// through this entry and never through [`parse_from`].
+#[cfg(test)]
+pub(crate) fn parse_from_refusing_exit<I, T>(
+    argv: I,
+    config: Result<ConfigReport>,
+) -> Result<Dispatch>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+    parse_from_with(argv.iter().cloned(), config, |error| {
+        panic!(
+            "clap wanted to exit the test binary for argv {argv:?}: {:?}",
+            error.kind()
+        )
+    })
+}
+
+fn parse_from_with<I, T>(
+    argv: I,
+    config: Result<ConfigReport>,
+    on_clap: impl FnOnce(clap::Error) -> Result<Dispatch>,
+) -> Result<Dispatch>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
     // A test must hold the environment guard before parsing: clap reads and
     // validates the launch bindings (`AGENT_VM_MEMORY_GIB`, …) from the process
     // environment, so a sibling test's deliberately malformed value would turn
@@ -478,7 +515,7 @@ where
             // Help and version are not failures: clap's own `exit()` writes them to
             // stdout with status 0. Propagating them as `anyhow::Error` through
             // main's `?` would print help to *stderr* with status 2.
-            RawArgv::Clap(error) => error.exit(),
+            RawArgv::Clap(error) => return on_clap(error),
             RawArgv::Error(error) => return Err(error),
         };
     // The dispatch arms below format a usage refusal with clap's own renderer.

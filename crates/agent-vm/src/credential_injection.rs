@@ -622,7 +622,8 @@ mod tests {
     /// So this test pins the *composition*: no `FileSecret` and no OAuth route
     /// for the replaced provider, while the authorization's own header
     /// credential is registered. It is what makes the end-to-end precedence
-    /// assertion in `config_launch_driven.rs` meaningful rather than incidental.
+    /// assertion in `launch_plan::tests::driven::credentials` meaningful rather
+    /// than incidental.
     #[test]
     fn a_replaced_provider_registers_no_secret_but_keeps_the_yaml_credential() {
         // Provisioned Anthropic with no token file: exactly the state a

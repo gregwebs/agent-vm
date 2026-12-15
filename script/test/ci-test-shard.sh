@@ -2,9 +2,11 @@
 # Run one shard of the agent-vm test suite.
 #
 # `cargo test -p agent-vm` runs a package's test binaries one at a time, so the
-# suite costs the *sum* of every binary's wall clock: 609s on a 4-vCPU runner,
-# 243s of it in tests/config_launch_driven.rs alone. CI gives the suite several
-# runners and this script deals the binaries between them.
+# suite costs the *sum* of every binary's wall clock. Before #860 that was 609s
+# on a 4-vCPU runner, 243s of it in tests/config_launch_driven.rs alone; after
+# #860 that target is ~3s and tests/launch_boundaries.rs (~113s) plus the
+# binary's unit tests are the heavy legs. CI gives the suite several runners
+# and this script deals the binaries between them.
 #
 # Usage: script/test/ci-test-shard.sh <shard-index> <shard-count>
 #
@@ -12,11 +14,13 @@
 # `crates/agent-vm/tests/*.rs` file is one cargo test target (the crate declares
 # no `[[test]]` sections), so a new test file joins a shard with no edit here.
 # Targets are dealt greedily, heaviest first, to the lightest shard. The weight
-# is the count of test functions, which is a proxy for cost, not the cost: a
-# `config_launch_driven` case measured ~1.0s, a `config_mounts` case ~0.5s and a
-# unit test in the binary ~0.04s. The binary's own unit tests are why the proxy
-# is imperfect — 1907 of them cost 126s in total, so instead of being dealt like
-# a 1907-case target they go to the shard with the fewest test functions.
+# is the count of test functions, which is a proxy for cost, not the cost: before
+# #860 a `config_launch_driven` case measured ~1.0s and a `config_mounts` case
+# ~0.5s, while after #860 the trimmed smoke target is ~3s in total and
+# `launch_boundaries` is the current heavy target. The binary's own unit tests
+# are why the proxy is imperfect — before #860 its 1907 tests cost 126s in
+# total, so instead of being dealt like a 1907-test target they go to the shard
+# with the fewest test functions.
 set -euo pipefail
 
 REPO_ROOT="$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd)"

@@ -1697,6 +1697,15 @@ struct StartLog {
     dir: tempfile::TempDir,
 }
 
+/// §6's transport: one fake endpoint for a launch that runs in process.
+///
+/// The returned starter serves every child from `scenario` and is installed by
+/// [`super::with_launch_scenario_for_test`]; the caller never points SecretSpec
+/// at the libtest binary.
+pub(super) fn launch_scenario_starter(scenario: Value) -> super::pool::TestStarter {
+    StartLog::new().starter(scenario)
+}
+
 impl StartLog {
     fn new() -> Arc<Self> {
         Arc::new(Self {

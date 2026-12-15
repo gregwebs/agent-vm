@@ -1,8 +1,9 @@
 //! Unit tests for the credential authorization loader.
 //!
 //! No keychain, no launch: every case here is the file → validated set (or
-//! refusal) decision. `tests/config_launch_driven.rs` covers the subprocess
-//! side; the resolver decision lives in `credential_resolver.rs`.
+//! refusal) decision. `launch_plan::tests::driven::credentials` and
+//! `tests/launch_boundaries.rs` cover the launch side; the resolver decision
+//! lives in `credential_resolver.rs`.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

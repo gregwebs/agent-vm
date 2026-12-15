@@ -208,7 +208,8 @@ microsandbox-types = { path = "../../vendor/microsandbox/packages/microsandbox-t
 # filename the SDK's runtime resolver looks for. `microsandbox-utils` is
 # already in the graph (every vendored crate depends on it), so this adds no
 # new compilation -- it only makes the function nameable. See
-# `tests/config_launch_driven.rs`'s fake-runtime fixture.
+# `tests/support/fake_msb.rs`, shared by the `launch_boundaries` and
+# `config_launch_driven` targets.
 microsandbox-utils = { path = "../../vendor/microsandbox/crates/utils" }
 # Dev-dependency only: the harness is an independent oracle (ADR-0072), never a
 # part of the shipped binary. The allowance seed the ADR-0065 boot cases launch

@@ -1196,7 +1196,8 @@ impl LaunchPlan {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
+    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -1214,6 +1215,7 @@ mod tests {
     use crate::secret_store::{Resolved, ServiceName};
     use crate::test_fixtures::{assert_absent, chain};
 
+    mod driven;
     mod ignore_acceptance;
     use crate::config_sets::scope::SetScopes;
 
@@ -1221,7 +1223,12 @@ mod tests {
         _guard: crate::test_env::EnvGuard,
         _root: tempfile::TempDir,
         home: PathBuf,
+        state: PathBuf,
+        config: PathBuf,
+        msb_home: PathBuf,
+        security: PathBuf,
         project: ProjectDir,
+        update_launch_goldens: bool,
     }
 
     impl TestEnv {
@@ -1240,14 +1247,26 @@ mod tests {
         }
 
         fn scratch_root() -> tempfile::TempDir {
-            // A launch derives the runtime's control socket under this root, and
-            // `sun_path` is 103 bytes on macOS, so the fixture's own root has to
-            // be short. Inheriting a per-user `$TMPDIR` (`/var/folders/…`) made
-            // prepare refuse before boot (#897).
+            // A launch derives the runtime's control socket under this root
+            // (`…/state/agent-vm/msb-home/run/sandboxes/<24hex>/control.sock` is
+            // 78 bytes past it), and `sun_path` is 103 bytes on macOS, so the
+            // fixture's own root has to be short. Inheriting a per-user `$TMPDIR`
+            // (`/var/folders/…`) made prepare refuse before boot (#897).
+            //
+            // `/var/tmp` is short and is not one of the guest's tmpfs prefixes,
+            // so a project rooted there is mirrored at its own path on every
+            // platform; `/tmp` is remapped to `/workspace` on Linux and would
+            // change the goldens. `from_scratch_root` falls back to `/tmp` when
+            // `ensure_socket_paths_fit` still fails.
             tempfile::Builder::new()
                 .prefix("avm-lp-")
-                .tempdir_in("/tmp")
-                .expect("a short fixture root under /tmp")
+                .tempdir_in("/var/tmp")
+                .or_else(|_| {
+                    tempfile::Builder::new()
+                        .prefix("avm-lp-")
+                        .tempdir_in("/tmp")
+                })
+                .expect("a short fixture root under /var/tmp or /tmp")
         }
 
         fn from_scratch_root(root: tempfile::TempDir, project_dir: PathBuf) -> Self {
@@ -1256,11 +1275,18 @@ mod tests {
             let state_root = state.join("agent-vm");
             let config = root.path().join("config");
             let msb_home = root.path().join("msb");
+            let security = root.path().join("no-keychain/security");
             for dir in [&home, &state, &state_root, &config, &msb_home] {
                 std::fs::create_dir_all(dir).unwrap();
             }
             std::fs::create_dir_all(&project_dir).unwrap();
+            std::fs::create_dir_all(security.parent().unwrap()).unwrap();
+            // 44 is `errSecItemNotFound`: the reader treats it as "no item", so
+            // no test ever reads a developer's real keychain (#492, R12).
+            std::fs::write(&security, "#!/bin/sh\nexit 44\n").unwrap();
+            std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut guard = crate::test_env::guard();
+            let update_launch_goldens = std::env::var_os("UPDATE_LAUNCH_GOLDENS").is_some();
             guard.set_var("HOME", &home);
             guard.set_var("XDG_STATE_HOME", &state);
             guard.set_var("XDG_CONFIG_HOME", &config);
@@ -1277,7 +1303,12 @@ mod tests {
                 _guard: guard,
                 _root: root,
                 home,
+                state,
+                config,
+                msb_home,
+                security,
                 project,
+                update_launch_goldens,
             };
             let session = ProjectSession::for_project(&env.project).unwrap();
             assert!(session.state_dir.starts_with(env._root.path()));
@@ -1291,14 +1322,109 @@ mod tests {
             // The production preflight names the byte budget; asserting it here
             // makes an over-long fixture fail as itself instead of as an opaque
             // prepare error deep in the launch (#897).
-            crate::msb_install::ensure_socket_paths_fit("launch-plan-fixture").unwrap_or_else(
-                |error| {
-                    panic!(
-                        "the launch_plan fixture's state root must fit the runtime's control-socket budget: {error}"
-                    )
-                },
-            );
+            if let Err(error) = crate::msb_install::ensure_socket_paths_fit("launch-plan-fixture") {
+                drop(env);
+                let fallback = tempfile::Builder::new()
+                    .prefix("avm-lp-")
+                    .tempdir_in("/tmp")
+                    .expect("a short fixture root under /tmp");
+                let canonical = fallback.path().canonicalize().unwrap();
+                assert!(
+                    crate::guest_paths::guest_path_is_safe(&canonical),
+                    "the fixture root is too long for the runtime's control-socket budget \
+                     and /tmp is a guest tmpfs prefix on this platform: {error}"
+                );
+                return Self::from_scratch_root(fallback, project_dir);
+            }
+            // The synthetic host identity, but **not** the provider logins: a
+            // launch that has no cached identity shells out to `gh api user` /
+            // `git config`, which is a host round trip no unit test may make.
+            // Logins are opt-in (`seed_fake_logins`) because writing them adds a
+            // credential surface the credential-free tests assert against.
+            env.seed_host_git_identity();
             env
+        }
+
+        /// The workspace `target/tmp` root for unit-side project fixtures.
+        ///
+        /// `CARGO_TARGET_TMPDIR` does not exist for a binary's unit tests, so this
+        /// is the same directory by hand. It is deliberately *not* the integration
+        /// targets' `$CARGO_TARGET_DIR/tmp` (§5.1 step 2, §9 risk 7): the fixture
+        /// derives `GIT_CEILING_DIRECTORIES` from this root, so git can never
+        /// ascend from a unit-side project into this checkout.
+        fn workspace_tmp_root() -> PathBuf {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")
+        }
+
+        fn project_config(&self) -> PathBuf {
+            crate::project_config::path(&self.home, &self.project)
+        }
+
+        fn user_config(&self) -> PathBuf {
+            self.home
+                .join(crate::config::USER_CONFIG_DIR_RELATIVE)
+                .join("config.toml")
+        }
+
+        fn write_user_config(&self, contents: &str) {
+            let path = self.user_config();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        fn write_project_config(&self, contents: &str) {
+            let path = self.project_config();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+        }
+
+        /// The synthetic host git identity every fixture launch sees.
+        ///
+        /// `TestEnv::new` calls this unconditionally: the existing nine
+        /// `prepare_*` tests need the cache hit, and without a cached identity
+        /// `prepare` shells out to `gh api user` / `git config`, a host round trip
+        /// no unit test may make. It lives under `$XDG_STATE_HOME/agent-vm/cache`,
+        /// outside the project state dir the launch allocates.
+        fn seed_host_git_identity(&self) {
+            let cache = self.state.join("agent-vm/cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(
+                cache.join("host-git-identity"),
+                "Test User\ntest@example.invalid\n\n",
+            )
+            .unwrap();
+        }
+
+        /// Fake-but-well-formed host logins for every built-in provider.
+        ///
+        /// `claude` and `copilot` hard-bail without a usable one; codex,
+        /// opencode and shell do not, but get them anyway so every tool sees the
+        /// same host. Synthetic bytes only: no real credential is ever read
+        /// (`CONTRIBUTING.md`).
+        fn seed_fake_logins(&self) {
+            for (relative, body) in [
+                (
+                    ".claude/.credentials.json",
+                    r#"{"claudeAiOauth":{"accessToken":"fake"}}"#,
+                ),
+                (
+                    ".cache/claude-vm/copilot-token.json",
+                    r#"{"access_token":"fake"}"#,
+                ),
+                (
+                    ".codex/auth.json",
+                    r#"{"tokens":{"access_token":"fake","refresh_token":"fake","account_id":"00000000-0000-0000-0000-000000000000"}}"#,
+                ),
+                (
+                    ".local/share/opencode/auth.json",
+                    r#"{"openai":{"access":"fake","refresh":"fake"}}"#,
+                ),
+            ] {
+                let path = self.home.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, body).unwrap();
+            }
         }
 
         /// Drop every proxy variable a developer's shell might carry, so what a
@@ -1316,6 +1442,237 @@ mod tests {
             ] {
                 self._guard.remove_var(variable);
             }
+        }
+
+        /// Reset the ambient environment **from the source**, before each launch.
+        ///
+        /// `Harness::base_command` emptied the child's environment; an in-process
+        /// launch inherits the developer's shell instead, so every variable the
+        /// launch path reads is derived here rather than listed from memory:
+        ///
+        /// 1. `AGENT_VM_*` plus `XDG_STATE_HOME`/`XDG_CACHE_HOME`
+        ///    ([`crate::host_paths::is_launcher_config_env`]);
+        /// 2. the host-CLI child allow-list ([`crate::host_cli`], the 17 names);
+        /// 3. the non-prefixed names the launch path reads directly, from
+        ///    `git grep -hEo '(std::)?env::(var|var_os)\("[A-Za-z_][A-Za-z0-9_]*"\)|…'`
+        ///    (55 names at `bff68052`, 19 of them neither `AGENT_VM_*` nor `XDG_*`);
+        /// 4. the two that change what a *unit run does* rather than a launch:
+        ///    `UPDATE_LAUNCH_GOLDENS` (rewrites `tests/fixtures/config-launch`)
+        ///    and `AGENT_VM_TEST_DEFAULT_IMAGE` (changes the recommended boot
+        ///    reference in every debug build; covered by rule 1, named here);
+        /// 5. the dynamic set: every service name the fixture `credentials.yaml`
+        ///    selects, plus `GH_TOKEN`/`GITHUB_TOKEN`/`GH_CONFIG_DIR` —
+        ///    `EnvCapture::take_with` reads *by name from the file*.
+        ///
+        /// Then the fixture's own baseline is restored, including `PATH` (a
+        /// child's `PATH` is the launcher's own `PATH_VALUE`, but host-CLI
+        /// children still need one). `TMPDIR` is not restored from the ambient
+        /// environment: it is set to [`fixture_tmpdir`], a process-wide `/tmp`
+        /// sibling of the fixture roots. Nested tempdirs therefore stay inside
+        /// the 103-byte socket-path limit, the developer's `TMPDIR` never reaches
+        /// the launch or a host-CLI child, and an unguarded test running in
+        /// parallel never has its tempdir deleted with one case's `TempDir`.
+        fn reset_for_case(&mut self) {
+            let path = std::env::var_os("PATH");
+            let tmpdir = fixture_tmpdir();
+            self._guard
+                .remove_matching(crate::host_paths::is_launcher_config_env);
+            for variable in crate::host_cli::ENV_ALLOW_LIST {
+                self._guard.remove_var(variable);
+            }
+            for variable in LAUNCH_PATH_ENV_NAMES {
+                self._guard.remove_var(variable);
+            }
+            for variable in [
+                "UPDATE_LAUNCH_GOLDENS",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_CONFIG_DIR",
+            ] {
+                self._guard.remove_var(variable);
+            }
+            self._guard.set_var("HOME", &self.home);
+            self._guard.set_var("XDG_STATE_HOME", &self.state);
+            self._guard.set_var("XDG_CONFIG_HOME", &self.config);
+            self._guard.set_var("MSB_HOME", &self.msb_home);
+            self._guard
+                .set_var("AGENT_VM_TEST_SECURITY", &self.security);
+            self._guard
+                .set_var("GIT_CEILING_DIRECTORIES", Self::workspace_tmp_root());
+            if let Some(path) = path {
+                self._guard.set_var("PATH", path);
+            }
+            self._guard.set_var("TMPDIR", tmpdir);
+        }
+
+        /// One launch through the real pre-boot chain.
+        ///
+        /// `config::load` → `cli::parse_from_refusing_exit` → `Dispatch::Launch`
+        /// → `LaunchPlan::prepare` over a [`TestImageStub`], stopping there: no
+        /// `boot`, no import, no runtime. `values` is the fixture's credential
+        /// map (`EnvCapture::take_with` over it), so a named service is selected
+        /// for real without removing the process environment.
+        async fn attempt(
+            &mut self,
+            argv: &[&str],
+            stub: TestImageStub,
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>) {
+            self.attempt_with_env(argv, &[], stub, values).await
+        }
+
+        /// [`Self::attempt`] with ambient variables the case itself sets.
+        ///
+        /// `reset_for_case` derives the launch path's variables from the
+        /// source, so a case about one of them (the herdr label, a stale
+        /// selection variable) must set it *after* the reset rather than
+        /// through the guard beforehand.
+        async fn attempt_with_env(
+            &mut self,
+            argv: &[&str],
+            envs: &[(&'static str, &'static str)],
+            stub: TestImageStub,
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>) {
+            let (result, sink, _) = self.attempt_with_boot(argv, envs, Some(stub), values).await;
+            (result, sink)
+        }
+
+        /// [`Self::attempt`] with the real boot-image selection instead of a
+        /// fixed stub.
+        ///
+        /// The selection runs through `boot_image::select` on the dispatch's
+        /// own configured tiers and parsed `Args` (the same call
+        /// `boot_plan::for_launch_with` makes), and the returned image is both
+        /// the plan's `stub.boot` and a value the case asserts against.
+        async fn attempt_selected(
+            &mut self,
+            argv: &[&str],
+            envs: &[(&'static str, &'static str)],
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>, Option<BootImage>) {
+            self.attempt_with_boot(argv, envs, None, values).await
+        }
+
+        async fn attempt_with_boot(
+            &mut self,
+            argv: &[&str],
+            envs: &[(&'static str, &'static str)],
+            stub: Option<TestImageStub>,
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>, Option<BootImage>) {
+            self.reset_for_case();
+            for (key, value) in envs {
+                self._guard.set_var(key, value);
+            }
+            let home = self.home.clone();
+            let project = &self.project;
+            let outcome = Self::dispatch(&home, project, argv, stub, values).await;
+            if self.update_launch_goldens {
+                self._guard.set_var("UPDATE_LAUNCH_GOLDENS", "1");
+            }
+            outcome
+        }
+
+        /// [`Self::attempt`] in a **different captured project**.
+        ///
+        /// The project is captured once per command in production, so a case
+        /// about a project's location (moved, copied, a sibling) cannot reuse the
+        /// fixture's capture. Everything else — the reset, the real load, the
+        /// refusing parse and `prepare` — is the same chain.
+        async fn attempt_in(
+            &mut self,
+            project: &ProjectDir,
+            argv: &[&str],
+            stub: TestImageStub,
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>) {
+            self.reset_for_case();
+            let home = self.home.clone();
+            let (result, sink, _) = Self::dispatch(&home, project, argv, Some(stub), values).await;
+            if self.update_launch_goldens {
+                self._guard.set_var("UPDATE_LAUNCH_GOLDENS", "1");
+            }
+            (result, sink)
+        }
+
+        async fn dispatch(
+            home: &Path,
+            project: &ProjectDir,
+            argv: &[&str],
+            stub: Option<TestImageStub>,
+            values: &mut BTreeMap<String, OsString>,
+        ) -> (Result<LaunchPlan>, Vec<u8>, Option<BootImage>) {
+            let mut sink = Vec::new();
+            let paths = crate::config::ConfigPaths::for_test_captured(home.to_path_buf(), project);
+            // The `Result` passes through unchanged: a broken catalog keeps its
+            // deferred-error path rather than becoming a dispatch panic.
+            let config = crate::config::load(&paths);
+            let dispatch = match crate::cli::parse_from_refusing_exit(argv.iter().copied(), config)
+            {
+                Ok(dispatch) => dispatch,
+                Err(error) => return (Err(error), sink, None),
+            };
+            let crate::cli::Dispatch::Launch {
+                target,
+                images,
+                user_network,
+                user_mounts,
+                set_scopes,
+                resources,
+                trusted_sources,
+                args,
+                ..
+            } = dispatch
+            else {
+                panic!("the fixture argv is not a launch: {argv:?}");
+            };
+            let (stub, selected) = match stub {
+                Some(stub) => (stub, None),
+                None => {
+                    let selected = match args.image.requested().and_then(|requested| {
+                        crate::boot_image::select(
+                            requested,
+                            ConfiguredTiers::Read(&images),
+                            project,
+                        )
+                    }) {
+                        Ok(selected) => selected,
+                        Err(error) => return (Err(error), sink, None),
+                    };
+                    let mut stub = stub_image();
+                    stub.boot = selected.clone();
+                    stub.sdk_reference = selected.reference().as_str().to_string();
+                    (stub, Some(selected))
+                }
+            };
+            // Taken before the target moves: the grant owns the names.
+            let requested = target.requested_services();
+            let preflight = CredentialPreflight::for_launch_test(requested, |name| {
+                values.remove(name.as_str())
+            });
+            let result = {
+                let mut notices = LaunchNotices::new(&mut sink);
+                LaunchPlan::prepare(
+                    LaunchInputs {
+                        target,
+                        image: ImageAcquisition::TestStub(Box::new(stub)),
+                        user_network: user_network.as_deref(),
+                        user_mounts: user_mounts.as_ref(),
+                        set_scopes: &set_scopes,
+                        credential_preflight: preflight,
+                        resources,
+                        trusted_sources: trusted_sources.to_vec(),
+                        args: *args,
+                        project,
+                        // Deterministic: no case depends on the harness's tty.
+                        stdin_is_terminal: false,
+                    },
+                    &mut notices,
+                )
+                .await
+            };
+            (result, sink, selected)
         }
 
         fn args(&self, extra: &[&str]) -> Args {
@@ -1357,6 +1714,48 @@ mod tests {
             );
             CredentialPreflight::capture(requested)
         }
+    }
+
+    /// The non-prefixed names the launch path reads directly (§5.1 step 3).
+    ///
+    /// Derived by the `git grep` in §5.1 at `bff68052`: 55 names, minus the
+    /// `AGENT_VM_*`/`XDG_*` ones rule 1 already removes. Re-run that grep when a
+    /// case is added; a new environment read in the launch path is a plan defect,
+    /// not a fixture defect.
+    const LAUNCH_PATH_ENV_NAMES: [&str; 19] = [
+        "CREDENTIAL_ENV_TEST_INERT",
+        "CREDENTIAL_ENV_TEST_SELECTED",
+        "EDITOR",
+        "HARNESS_BIN_DIR",
+        "HERDR_AGENT",
+        "HERDR_ENV",
+        "HOME",
+        "LOGNAME",
+        "MSB_HOME",
+        "MSB_LIBKRUNFW_PATH",
+        "MSB_INTERCEPT_SNI",
+        "MSB_PATH",
+        "PATH",
+        "S1_EVIDENCE",
+        "TERM",
+        "TMPDIR",
+        "UPDATE_HELP_FIXTURES",
+        "USER",
+        "VISUAL",
+    ];
+
+    /// The short process-wide temp root every fixture launch is handed as
+    /// `TMPDIR`; created once under `/tmp` and kept for the test binary's
+    /// lifetime.
+    fn fixture_tmpdir() -> &'static Path {
+        static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("avm-fixture-tmp-")
+                .tempdir_in("/tmp")
+                .expect("the fixture temp root is creatable under /tmp")
+        })
+        .path()
     }
 
     fn stub_image() -> TestImageStub {

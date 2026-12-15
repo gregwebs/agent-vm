@@ -145,13 +145,13 @@ impl KeychainCredentialSource {
     }
 }
 
-/// Debug-only launch-credential seam for the subprocess tests (agent-vm #161).
+/// Debug-only launch-credential seam for the launch tests (agent-vm #161).
 ///
 /// When `AGENT_VM_TEST_CREDENTIAL` is set to `<service>=<value>`, that one
 /// service resolves to the synthetic value and every other service is
 /// [`Resolved::Missing`].
 ///
-/// It exists so `tests/config_launch_driven.rs` can reach a *genuinely
+/// It exists so `tests/launch_boundaries.rs` and `launch_plan::tests::driven` can reach a *genuinely
 /// credential-bearing* create - a durable `header_credentials` entry and
 /// therefore the runtime's `__capabilities` probe - without an OS keychain
 /// (Linux CI has no Secret Service, so a real key would read as `Unavailable`
@@ -416,8 +416,13 @@ fn keychain_built() -> usize {
 }
 
 impl CredentialPreflight {
-    /// `main`'s prologue only (see `EnvCapture::take_from_process`).
-    pub(crate) fn capture(requested: RequestedServices) -> Self {
+    /// The single decision `main`'s prologue and the in-process launch tests
+    /// share: an empty request reads nothing, a load error is carried (never
+    /// turned into missing values), and the capture itself is injected.
+    fn capture_with(
+        requested: RequestedServices,
+        capture: impl FnOnce(&RequestedServices, &AuthorizationSet) -> EnvCapture,
+    ) -> Self {
         if requested.is_empty() {
             // A launch that requests nothing never reads the file (#161).
             return Self {
@@ -428,7 +433,7 @@ impl CredentialPreflight {
         }
         match load_authorizations() {
             Ok(set) => {
-                let environment = EnvCapture::take_from_process(requested.names(), &set);
+                let environment = capture(&requested, &set);
                 Self {
                     requested,
                     authorizations: Ok(set),
@@ -442,6 +447,28 @@ impl CredentialPreflight {
                 environment: EnvCapture::none(),
             },
         }
+    }
+
+    /// `main`'s prologue only (see `EnvCapture::take_from_process`).
+    pub(crate) fn capture(requested: RequestedServices) -> Self {
+        Self::capture_with(requested, |requested, set| {
+            EnvCapture::take_from_process(requested.names(), set)
+        })
+    }
+
+    /// [`Self::capture`] over a fixture map.
+    ///
+    /// `take_from_process` may only run while the process is single-threaded, so
+    /// a parallel libtest cannot call it. Taking the value from the caller's map
+    /// keeps the *decision* above in one place and only the removal injected.
+    #[cfg(test)]
+    pub(crate) fn for_launch_test(
+        requested: RequestedServices,
+        mut take: impl FnMut(&crate::credential_yaml::GuestEnvName) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        Self::capture_with(requested, move |requested, set| {
+            EnvCapture::take_with(requested.names(), set, &mut take)
+        })
     }
 
     /// For built-in commands and tests: no request, nothing captured.
