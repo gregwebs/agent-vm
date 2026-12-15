@@ -15,9 +15,9 @@ When writing something intended for human consumption, (comment, commit message,
 
 ## Versioning
 
-The workspace version bump lives in
-[CONTRIBUTING.md](CONTRIBUTING.md#release--version-bump) — do it in the
-feature branch, before the PR lands on `main`.
+Never bump the workspace version in a pull request; it causes merge conflicts.
+The bump happens on `main` at release time. See
+[CONTRIBUTING.md](CONTRIBUTING.md#release--version-bump).
 
 ## Submodules
 
