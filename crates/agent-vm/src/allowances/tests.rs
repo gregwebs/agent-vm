@@ -1515,9 +1515,10 @@ fn doctor_reports_an_uninspectable_project_as_unknown() {
 // Group L: the live controller, coverage, and grantable destinations (PR 2)
 // ---------------------------------------------------------------------------
 
+use crate::allowances::AllowanceScope;
 use crate::allowances::apply::{
-    GrantResult, GrantScope, LiveAllowances, RevokeResult, RevokeScope, SessionAllowancesSnapshot,
-    UnconfirmedReason, WireAllowance,
+    GrantResult, LiveAllowances, RevokeResult, SessionAllowancesSnapshot, UnconfirmedReason,
+    WireAllowance,
 };
 use crate::refusal::feed::LiveRefusals;
 use std::sync::{Arc, Mutex};
@@ -1792,7 +1793,7 @@ async fn live_grant_rederives_through_egress_authority_policy() {
             &refusals,
             None,
             Some("tcp://[203.0.113.10/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -1826,7 +1827,7 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
             &refusals,
             None,
             Some("api.example.com"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -1847,7 +1848,7 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
             &refusals,
             None,
             Some("api.example.com"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -1891,7 +1892,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
             &refusals,
             None,
             Some("api.example.com"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -1904,7 +1905,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
             &refusals,
             None,
             Some("api.example.com"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -1921,7 +1922,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     let result = controller
         .revoke(
             &Allowance::parse("api.example.com").unwrap(),
-            RevokeScope::Project,
+            AllowanceScope::Project,
         )
         .await;
     match result {
@@ -1966,7 +1967,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     let result = controller
         .revoke(
             &Allowance::parse("fixed.example").unwrap(),
-            RevokeScope::All,
+            AllowanceScope::All,
         )
         .await;
     assert!(
@@ -1997,7 +1998,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
             &refusals,
             None,
             Some("api.example.com"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             4_000,
         )
         .await;
@@ -2012,7 +2013,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
             &refusals,
             None,
             Some("tcp://[203.0.113.10/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             5_000,
         )
         .await;
@@ -2023,7 +2024,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     let result = controller
         .revoke(
             &Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap(),
-            RevokeScope::All,
+            AllowanceScope::All,
         )
         .await;
     assert!(
@@ -2185,7 +2186,7 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
             &live_refusals(),
             None,
             Some("tcp://[198.51.100.0/24]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2201,7 +2202,7 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
             &live_refusals(),
             None,
             Some("other.example"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -2238,7 +2239,7 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
             &refusals,
             None,
             Some("tcp://[203.0.113.10/32]:443"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             1_000,
         )
         .await;
@@ -2246,7 +2247,7 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
         matches!(
             queued,
             GrantResult::QueuedForBoot {
-                scope: GrantScope::Project,
+                scope: AllowanceScope::Project,
                 ..
             }
         ),
@@ -2271,7 +2272,7 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
             &refusals,
             None,
             Some("tcp://[198.51.100.0/24]:443"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -2280,7 +2281,7 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
             &refusals,
             None,
             Some("tcp://[203.0.113.0/24]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             3_000,
         )
         .await;
@@ -2320,7 +2321,7 @@ async fn revoke_names_only_what_the_policy_still_allows() {
         live_plan(&["tcp://[203.0.113.7/32]:443"], false),
     );
     let configured = Allowance::parse("tcp://[203.0.113.7/32]:443").unwrap();
-    match controller.revoke(&configured, RevokeScope::All).await {
+    match controller.revoke(&configured, AllowanceScope::All).await {
         RevokeResult::NotInSession {
             scope,
             revision,
@@ -2331,7 +2332,7 @@ async fn revoke_names_only_what_the_policy_still_allows() {
                 still_effective,
                 "the launch's own --allow-egress still admits it"
             );
-            assert_eq!(scope, RevokeScope::All);
+            assert_eq!(scope, AllowanceScope::All);
             assert_eq!(revision, None, "no swap happened, so there is no revision");
         }
         other => panic!("{other:?}"),
@@ -2346,13 +2347,16 @@ async fn revoke_names_only_what_the_policy_still_allows() {
             &live_refusals(),
             None,
             Some("tcp://[198.51.100.9/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
     assert!(matches!(held, GrantResult::Applied { .. }), "{held:?}");
     let destination = Allowance::parse("tcp://[198.51.100.9/32]:443").unwrap();
-    match controller.revoke(&destination, RevokeScope::Project).await {
+    match controller
+        .revoke(&destination, AllowanceScope::Project)
+        .await
+    {
         RevokeResult::NotInSession {
             scope,
             revision,
@@ -2360,7 +2364,7 @@ async fn revoke_names_only_what_the_policy_still_allows() {
             ..
         } => {
             assert!(still_effective, "the session table still holds it");
-            assert_eq!(scope, RevokeScope::Project);
+            assert_eq!(scope, AllowanceScope::Project);
             assert_eq!(revision, Some(2), "the session has a confirmed revision");
         }
         other => panic!("{other:?}"),
@@ -2369,7 +2373,7 @@ async fn revoke_names_only_what_the_policy_still_allows() {
     // (c) Neither table nor the configured authority names it: nothing is in force.
     let (controller, _root) = live(&live_project("b01c"), live_plan(&[], false));
     let absent = Allowance::parse("tcp://[192.0.2.44/32]:443").unwrap();
-    match controller.revoke(&absent, RevokeScope::All).await {
+    match controller.revoke(&absent, AllowanceScope::All).await {
         RevokeResult::NotInSession {
             revision,
             still_effective,
@@ -2391,7 +2395,7 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
             &live_refusals(),
             None,
             Some("tcp://[203.0.113.11/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2405,7 +2409,7 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
     match controller
         .revoke(
             &Allowance::parse("tcp://[203.0.113.11/32]:443").unwrap(),
-            RevokeScope::All,
+            AllowanceScope::All,
         )
         .await
     {
@@ -2431,7 +2435,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
             &refusals,
             None,
             Some(destination),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2439,7 +2443,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
         matches!(
             queued,
             GrantResult::QueuedForBoot {
-                scope: GrantScope::Session,
+                scope: AllowanceScope::Session,
                 ..
             }
         ),
@@ -2451,7 +2455,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
             &refusals,
             None,
             Some(destination),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -2459,7 +2463,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
         matches!(
             recorded,
             GrantResult::QueuedForBoot {
-                scope: GrantScope::Project,
+                scope: AllowanceScope::Project,
                 ..
             }
         ),
@@ -2480,7 +2484,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
             &refusals,
             None,
             Some(destination),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2491,7 +2495,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
             &refusals,
             None,
             Some(destination),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await
@@ -2525,7 +2529,7 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
             &refusals,
             None,
             Some("tcp://[203.0.113.13/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2536,7 +2540,7 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
             &refusals,
             None,
             Some("tcp://[198.51.100.13/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             2_000,
         )
         .await;
@@ -2574,7 +2578,7 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
             &refusals,
             None,
             Some("tcp://[192.0.2.13/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             3_000,
         )
         .await;
@@ -2601,7 +2605,7 @@ async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
             &refusals,
             None,
             Some(destination),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2614,7 +2618,7 @@ async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
             &refusals,
             None,
             Some(destination),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -2664,7 +2668,7 @@ async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
                     &refusals,
                     None,
                     Some(destination),
-                    GrantScope::Project,
+                    AllowanceScope::Project,
                     1_000,
                 )
                 .await
@@ -2714,14 +2718,7 @@ async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
     drop(lock);
     let result = granting.await.unwrap();
     assert!(
-        matches!(
-            result,
-            GrantResult::Applied {
-                scope: GrantScope::Project,
-                revision: 2,
-                ..
-            }
-        ),
+        matches!(result, GrantResult::Applied { revision: 2, .. }),
         "{result:?}"
     );
     let after = controller.effective_egress(Default::default());
@@ -2772,7 +2769,7 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
             &refusals,
             None,
             Some("tcp://[203.0.113.15/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             2_000,
         )
         .await;
@@ -2840,7 +2837,7 @@ async fn live_tables_are_bounded_and_refused_with_a_reason() {
                 &refusals,
                 None,
                 Some(&destination),
-                GrantScope::Session,
+                AllowanceScope::Session,
                 1_000,
             )
             .await;
@@ -2854,7 +2851,7 @@ async fn live_tables_are_bounded_and_refused_with_a_reason() {
             &refusals,
             None,
             Some("tcp://[192.0.2.99/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -2957,7 +2954,7 @@ async fn effective_egress_marks_status_by_revision() {
             &live_refusals(),
             None,
             Some("tcp://[203.0.113.10/32]:443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             2_000,
         )
         .await;
@@ -2991,7 +2988,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
             &live_refusals(),
             None,
             Some("tcp://a.example:8443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -3073,7 +3070,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
             &live_refusals(),
             None,
             Some("tcp://a.example:8443"),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -3127,7 +3124,7 @@ async fn effective_egress_tracks_grant_and_revoke() {
             &live_refusals(),
             None,
             Some(destination),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -3170,7 +3167,7 @@ async fn effective_egress_tracks_grant_and_revoke() {
     let revoked = controller
         .revoke(
             &Allowance::parse(destination).unwrap(),
-            RevokeScope::Session,
+            AllowanceScope::Session,
         )
         .await;
     assert!(
@@ -3216,7 +3213,7 @@ async fn effective_egress_writes_nothing() {
             &live_refusals(),
             None,
             Some("tcp://[203.0.113.10/32]:443"),
-            GrantScope::Project,
+            AllowanceScope::Project,
             1_000,
         )
         .await;
@@ -3357,7 +3354,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
             &refusals,
             Some(&id),
             None,
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;
@@ -3366,7 +3363,12 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
         "{cli:?}"
     );
     let prompt = controller
-        .grant_unless_answered(&refusals, &id, crate::allowances::GrantScope::Project, 0)
+        .grant_unless_answered(
+            &refusals,
+            &id,
+            crate::allowances::AllowanceScope::Project,
+            0,
+        )
         .await;
     assert_eq!(prompt, crate::allowances::PromptGrant::AnsweredElsewhere);
     let store_file = root.path().join("store").join(crate::allowances::FILE);
@@ -3396,7 +3398,12 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     });
     controller.attach_updater(updater);
     let prompt = controller
-        .grant_unless_answered(&refusals, &id, crate::allowances::GrantScope::Project, 0)
+        .grant_unless_answered(
+            &refusals,
+            &id,
+            crate::allowances::AllowanceScope::Project,
+            0,
+        )
         .await;
     assert!(
         matches!(
@@ -3410,7 +3417,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
             &refusals,
             Some(&id),
             None,
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;
@@ -3424,4 +3431,19 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
         contents.contains("203.0.113.10"),
         "the prompt's own record must stand: {contents:?}"
     );
+}
+
+#[test]
+fn allowance_scope_wire_spelling_round_trips() {
+    for (scope, text) in [
+        (AllowanceScope::Session, "session"),
+        (AllowanceScope::Project, "project"),
+        (AllowanceScope::All, "all"),
+    ] {
+        assert_eq!(scope.to_string(), text);
+        assert_eq!(text.parse::<AllowanceScope>(), Ok(scope));
+    }
+    for bad in ["", "Session", "session ", "everything"] {
+        assert!(bad.parse::<AllowanceScope>().is_err(), "{bad:?}");
+    }
 }

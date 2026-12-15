@@ -4031,7 +4031,7 @@ async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
             live.refusals().as_ref().expect("a feed").as_ref(),
             None,
             Some("tcp://a.example:8443"),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
             NOW,
         )
         .await;
@@ -4081,7 +4081,7 @@ async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
         .allowances()
         .revoke(
             &crate::egress_policy::Allowance::parse("tcp://a.example:8443").unwrap(),
-            crate::allowances::RevokeScope::Session,
+            crate::allowances::AllowanceScope::Session,
         )
         .await;
     assert!(

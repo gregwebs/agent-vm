@@ -27,7 +27,7 @@ use microsandbox_types::Protocol;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::allowances::{GrantScope, StoreHandle};
+use crate::allowances::{AllowanceScope, StoreHandle};
 use crate::notify::{FinalWriteStatus, NOTIFICATIONS_OFF, NotifierHandle};
 use crate::refusal::SessionInfo;
 use crate::refusal::SessionRefusals;
@@ -236,7 +236,7 @@ async fn grant(allowances: &LiveAllowances, refusals: &LiveRefusals, ip: &str) {
             refusals,
             None,
             Some(destination.as_str()),
-            GrantScope::Session,
+            AllowanceScope::Session,
             0,
         )
         .await;

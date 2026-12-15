@@ -627,9 +627,10 @@ mod control_socket {
         pub grant: String,
         pub revoke: String,
         /// A project grant's *other* half. The launcher, not the CLI, writes the
-        /// record — `GrantResult::Applied { scope: Project }` means it did — so a
-        /// fake launcher that answered `Applied` without recording would be a
-        /// launcher that lied. `(file, contents)` is that write.
+        /// record — the CLI sent a project-scoped grant and the launcher answers
+        /// `Applied` only after recording it — so a fake launcher that answered
+        /// `Applied` without recording would be a launcher that lied.
+        /// `(file, contents)` is that write.
         pub grant_records: Option<(PathBuf, String)>,
     }
 
@@ -846,10 +847,10 @@ fn record_json(project: &Path, destination: &str) -> String {
     )
 }
 
-fn applied_grant(destination: &str, scope: &str, revision: u64) -> String {
+fn applied_grant(destination: &str, revision: u64) -> String {
     format!(
         "{{\"reply\":\"grant\",\"v\":2,\"result\":{{\"Applied\":{{\"destination\":\"{destination}\",\
-         \"scope\":\"{scope}\",\"revision\":{revision},\"recorded_ms\":{RECORDED_MS}}}}}}}"
+         \"revision\":{revision},\"recorded_ms\":{RECORDED_MS}}}}}}}"
     )
 }
 
@@ -908,13 +909,7 @@ fn allow_project_writes_store_updates_live_session_and_isolates_other_projects()
                 record_json(&project, DESTINATION),
             )),
             ignores: String::new(),
-            ..replies(
-                now,
-                true,
-                false,
-                &applied_grant(DESTINATION, "Project", 2),
-                "",
-            )
+            ..replies(now, true, false, &applied_grant(DESTINATION, 2), "")
         },
     );
 
@@ -993,13 +988,7 @@ fn allow_session_updates_live_session_and_leaves_authority_dir_untouched() {
     let fake = FakeSession::start(
         &dir,
         SESSION_ID,
-        replies(
-            now,
-            true,
-            false,
-            &applied_grant(DESTINATION, "Session", 2),
-            "",
-        ),
+        replies(now, true, false, &applied_grant(DESTINATION, 2), ""),
     );
     let before = authority_snapshot::take(&authority);
 

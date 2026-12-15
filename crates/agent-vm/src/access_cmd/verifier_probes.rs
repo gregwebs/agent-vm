@@ -14,9 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::allowances::{
-    GrantResult, GrantScope, ProjectView, RevokeResult, RevokeScope, StoreHandle,
-};
+use crate::allowances::{AllowanceScope, GrantResult, ProjectView, RevokeResult, StoreHandle};
 use crate::refusal::SessionId;
 use crate::refusal::feed::LiveRefusals;
 use crate::refusal::log::SessionsDir;
@@ -206,7 +204,7 @@ async fn verifier_blocker1_revoke_names_the_launch_authority_it_cannot_remove() 
 
     match live
         .allowances()
-        .revoke(&destination, RevokeScope::Project)
+        .revoke(&destination, AllowanceScope::Project)
         .await
     {
         RevokeResult::NotInSession {
@@ -246,7 +244,7 @@ async fn verifier_blocker2_project_grant_over_a_queued_session_entry_records_it(
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -265,14 +263,14 @@ async fn verifier_blocker2_project_grant_over_a_queued_session_entry_records_it(
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
     match &second {
         GrantResult::QueuedForBoot { scope, .. } => assert_eq!(
             scope,
-            &GrantScope::Project,
+            &AllowanceScope::Project,
             "the reply must echo the scope the entry now lives in"
         ),
         other => panic!("expected a queued project grant, got {other:?}"),
@@ -299,7 +297,7 @@ async fn verifier_blocker2_a_refusing_store_never_claims_recorded() {
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -309,7 +307,7 @@ async fn verifier_blocker2_a_refusing_store_never_claims_recorded() {
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -412,7 +410,7 @@ async fn verifier_blocker3_a_swap_while_the_boot_queue_is_pending_makes_no_call(
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -430,7 +428,7 @@ async fn verifier_blocker3_a_swap_while_the_boot_queue_is_pending_makes_no_call(
             &refusals,
             None,
             Some(SESSION_ONLY),
-            GrantScope::Session,
+            AllowanceScope::Session,
             2_000,
         )
         .await;
@@ -484,7 +482,7 @@ async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
             &refusals,
             None,
             Some(DESTINATION),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -495,7 +493,7 @@ async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
 
     // A revoke of the confirmed entry cannot confirm while the queue is pending.
     match controller
-        .revoke(&allowance(SESSION_ONLY), RevokeScope::Project)
+        .revoke(&allowance(SESSION_ONLY), AllowanceScope::Project)
         .await
     {
         RevokeResult::Unconfirmed { reason, .. } => assert!(
@@ -849,7 +847,7 @@ async fn verifier_ac3_an_unfixed_intercepted_port_is_refused_or_deferred() {
             &refusals,
             None,
             Some(destination),
-            GrantScope::Session,
+            AllowanceScope::Session,
             1_000,
         )
         .await;
@@ -864,7 +862,7 @@ async fn verifier_ac3_an_unfixed_intercepted_port_is_refused_or_deferred() {
             &refusals,
             None,
             Some(destination),
-            GrantScope::Project,
+            AllowanceScope::Project,
             2_000,
         )
         .await;
@@ -919,7 +917,7 @@ async fn verifier_ac4_a_queued_grant_does_not_promise_an_outcome() {
 ///
 /// This is red on the tree as delivered: `run_revoke`'s no-active-session branch
 /// prints `if removed { "deleted" } else { "no record for" }` without consulting
-/// `scope`, and `removed` is false for `RevokeScope::Session` by construction.
+/// `scope`, and `removed` is false for `AllowanceScope::Session` by construction.
 #[tokio::test]
 async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
     let root = tempfile::tempdir().unwrap();

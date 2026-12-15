@@ -35,7 +35,7 @@ use crate::access_prompt::guard::{self, Answer};
 use crate::access_prompt::input::{InputScan, Position};
 use crate::access_prompt::screen::{self, OfferText, ResultView, Status, View};
 use crate::access_prompt::vt::{RestorableModes, Screen, VtState};
-use crate::allowances::{GrantScope, Offer, PromptGrant};
+use crate::allowances::{AllowanceScope, Offer, PromptGrant};
 use crate::egress_policy::Allowance;
 use crate::notify::PromptSignal;
 
@@ -97,7 +97,7 @@ impl Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GrantRequest {
     pub(crate) entry_id: String,
-    pub(crate) scope: GrantScope,
+    pub(crate) scope: AllowanceScope,
     pub(crate) destination: Allowance,
 }
 
@@ -364,7 +364,7 @@ pub(crate) struct Relay {
     flush_pending: bool,
     /// The scope the shown question's grant was asked for, so its sentence reads as
     /// the CLI's would.
-    grant_scope: Option<GrantScope>,
+    grant_scope: Option<AllowanceScope>,
     /// D3-b's counter: consecutive timeouts with no host input. Inert until the
     /// operator adopts D3-b; the rule below never stops prompting.
     unanswered_in_a_row: u8,
@@ -693,8 +693,8 @@ impl Relay {
         match answer {
             Answer::Session | Answer::Project => {
                 let scope = match answer {
-                    Answer::Session => GrantScope::Session,
-                    _ => GrantScope::Project,
+                    Answer::Session => AllowanceScope::Session,
+                    _ => AllowanceScope::Project,
                 };
                 self.grant_scope = Some(scope);
                 // The "allowing..." redraw comes before the grant, so a queued grant
@@ -1200,7 +1200,7 @@ impl Relay {
                 {
                     self.settling.push(destination.clone());
                 }
-                let scope = self.grant_scope.unwrap_or(GrantScope::Session);
+                let scope = self.grant_scope.unwrap_or(AllowanceScope::Session);
                 let report = result.report(&format!("session {}", self.session), scope);
                 let mut view = ResultView {
                     sentence: report.text,
@@ -1208,7 +1208,7 @@ impl Relay {
                     retry: true,
                 };
                 if let Some(destination) = &destination {
-                    view.undo = undo_command(&result, destination);
+                    view.undo = undo_command(&result, destination, scope);
                 }
                 view
             }
@@ -1655,14 +1655,15 @@ impl Relay {
 fn undo_command(
     result: &crate::allowances::GrantResult,
     destination: &Allowance,
+    scope: AllowanceScope,
 ) -> Option<String> {
     let destination = crate::config::escape_str(&destination.to_string());
     match result {
-        crate::allowances::GrantResult::Applied { scope, .. } => Some(match scope {
-            GrantScope::Session => {
+        crate::allowances::GrantResult::Applied { .. } => Some(match scope {
+            AllowanceScope::Session | AllowanceScope::All => {
                 format!("Undo: agent-vm access revoke {destination} --session-only")
             }
-            GrantScope::Project => format!("Undo: agent-vm access revoke {destination}"),
+            AllowanceScope::Project => format!("Undo: agent-vm access revoke {destination}"),
         }),
         crate::allowances::GrantResult::NextLaunch { .. } => Some(format!(
             "Undo: agent-vm access revoke {destination} --project"
@@ -1672,10 +1673,10 @@ fn undo_command(
             "Undo: agent-vm access revoke {destination} --session-only"
         )),
         crate::allowances::GrantResult::QueuedForBoot { scope, .. } => Some(match scope {
-            GrantScope::Session => {
+            AllowanceScope::Session | AllowanceScope::All => {
                 format!("Undo: agent-vm access revoke {destination} --session-only")
             }
-            GrantScope::Project => format!("Undo: agent-vm access revoke {destination}"),
+            AllowanceScope::Project => format!("Undo: agent-vm access revoke {destination}"),
         }),
         crate::allowances::GrantResult::Refused { .. } => None,
     }

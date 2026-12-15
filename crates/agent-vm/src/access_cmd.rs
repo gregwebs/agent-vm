@@ -688,7 +688,7 @@ fn action(
     live: Option<&crate::allowances::SessionAllowancesSnapshot>,
     doubled: bool,
 ) -> String {
-    use crate::allowances::{AllowanceScope, Coverage};
+    use crate::allowances::Coverage;
     match allowances.covers_in_session(entry, live) {
         Some(Coverage::Applied {
             scope,
@@ -697,11 +697,7 @@ fn action(
             revision,
             not_recorded_error: None,
         }) => format!(
-            "applied {} allowance {} ({}); allowed in this session (rev {revision})",
-            match scope {
-                AllowanceScope::Session => "session",
-                AllowanceScope::Project => "project",
-            },
+            "applied {scope} allowance {} ({}); allowed in this session (rev {revision})",
             escape(&destination.to_string()),
             seen_at(recorded_ms),
         ),
@@ -1107,9 +1103,9 @@ async fn run_allow(
         }
     };
     let scope = if args.project {
-        crate::allowances::GrantScope::Project
+        crate::allowances::AllowanceScope::Project
     } else {
-        crate::allowances::GrantScope::Session
+        crate::allowances::AllowanceScope::Session
     };
     let id = row.snapshot.info.id.clone();
     print_siblings_before(out, sessions, Some(&id))?;
@@ -1125,7 +1121,7 @@ async fn run_allow(
         // `--project` grant writes the record as well.
         (
             AllowOffer::SessionOrProject,
-            crate::allowances::GrantScope::Session | crate::allowances::GrantScope::Project,
+            crate::allowances::AllowanceScope::Session | crate::allowances::AllowanceScope::Project,
         ) => match socket_of(dir, &id) {
             Some(path) => match crate::session_control::grant(&path, Some(&spelled), scope).await {
                 Ok(result) => report_grant(out, err, &id, scope, result)?,
@@ -1153,7 +1149,7 @@ async fn run_allow(
         // A finished session: only the record, which the next launch reads. It
         // takes no socket call, so an ended row's command cannot mutate a live
         // session.
-        (AllowOffer::ProjectOnly, crate::allowances::GrantScope::Project) => {
+        (AllowOffer::ProjectOnly, crate::allowances::AllowanceScope::Project) => {
             let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
             match record.record(&destination, now_ms).await {
                 Ok(record) => {
@@ -1178,7 +1174,7 @@ async fn run_allow(
             }
         }
         // The scopes no offer contains.
-        (AllowOffer::ProjectOnly, crate::allowances::GrantScope::Session) => {
+        (AllowOffer::ProjectOnly, crate::allowances::AllowanceScope::Session) => {
             writeln!(
                 err,
                 "{} has ended, so a session-only allowance cannot be recorded; \
@@ -1190,7 +1186,7 @@ async fn run_allow(
         }
         (
             AllowOffer::None,
-            crate::allowances::GrantScope::Session | crate::allowances::GrantScope::Project,
+            crate::allowances::AllowanceScope::Session | crate::allowances::AllowanceScope::Project,
         ) => {
             // `not responding`, `running (no control socket)`: a live session
             // that cannot confirm must not be reported as if it had.
@@ -1203,12 +1199,17 @@ async fn run_allow(
             .context("writing the unresponsive-session message")?;
             1
         }
+        (_, crate::allowances::AllowanceScope::All) => {
+            writeln!(err, "`all` is not a grant scope; use session or project")
+                .context("writing the invalid-scope message")?;
+            1
+        }
     };
     print_siblings_after(
         out,
         sessions,
         Some(&id),
-        if scope == crate::allowances::GrantScope::Session {
+        if scope == crate::allowances::AllowanceScope::Session {
             "running siblings keep refusing until relaunched"
         } else {
             "running siblings keep refusing until relaunched; the record reaches them then"
@@ -1226,7 +1227,7 @@ fn report_grant(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
     id: &SessionId,
-    scope: crate::allowances::GrantScope,
+    scope: crate::allowances::AllowanceScope,
     result: crate::allowances::GrantResult,
 ) -> Result<i32> {
     let report = result.report(&describe_session(id, SessionState::Running), scope);
@@ -1411,7 +1412,7 @@ async fn run_revoke(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    use crate::allowances::RevokeScope;
+    use crate::allowances::AllowanceScope;
     // `--session` is parsed here, before anything reads or writes the store. A
     // value that is not an ID is an argument error, so it must cost nothing; a
     // well-formed ID that names no session still costs the project record (R10,
@@ -1429,11 +1430,11 @@ async fn run_revoke(
         return Ok(1);
     };
     let scope = if args.project {
-        RevokeScope::Project
+        AllowanceScope::Project
     } else if args.session_only {
-        RevokeScope::Session
+        AllowanceScope::Session
     } else {
-        RevokeScope::All
+        AllowanceScope::All
     };
 
     // The record is deleted **before** a target can be chosen, so an ambiguous
@@ -1442,7 +1443,7 @@ async fn run_revoke(
     // concurrent grant can still write the record after this delete, because
     // `LiveAllowances::op_lock` does not cover this store write.
     let mut removed = false;
-    if matches!(scope, RevokeScope::Project | RevokeScope::All) {
+    if matches!(scope, AllowanceScope::Project | AllowanceScope::All) {
         let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
         match record.forget(&destination).await {
             Ok(was_removed) => removed = was_removed,
@@ -1469,7 +1470,7 @@ async fn run_revoke(
     // ended siblings) was missing.
     let select_record_note = |removed: bool| -> &'static str {
         match scope {
-            RevokeScope::Session => "",
+            AllowanceScope::Session => "",
             _ if removed => " (the project record was deleted)",
             _ => " (no project record named it)",
         }
@@ -1523,13 +1524,13 @@ async fn run_revoke(
         // non-zero status would tell a script the revoke failed when nothing
         // failed, and the sentence below says exactly what did and did not change.
         match scope {
-            RevokeScope::Session => writeln!(
+            AllowanceScope::Session => writeln!(
                 out,
                 "no session is active, so {spelled} was not revoked from any session; \
                  the project record for this project is unchanged"
             )
             .context("writing the offline session-only revoke")?,
-            RevokeScope::Project | RevokeScope::All => writeln!(
+            AllowanceScope::Project | AllowanceScope::All => writeln!(
                 out,
                 "{} {} for this project; no session is active, so the next launch starts without it",
                 if removed { "deleted" } else { "no record for" },
@@ -1658,9 +1659,9 @@ fn report_revoke(
                 out,
                 "{destination} is not a{} allowance of {}{}{}",
                 match scope {
-                    crate::allowances::RevokeScope::Session => " session",
-                    crate::allowances::RevokeScope::Project => " project",
-                    crate::allowances::RevokeScope::All => " session or project",
+                    crate::allowances::AllowanceScope::Session => " session",
+                    crate::allowances::AllowanceScope::Project => " project",
+                    crate::allowances::AllowanceScope::All => " session or project",
                 },
                 describe_session(id, SessionState::Running),
                 revision_clause(revision),

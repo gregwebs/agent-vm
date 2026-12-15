@@ -7,7 +7,8 @@ use super::*;
 
 // -- #631: the effective-egress rows ------------------------------------
 
-use crate::effective_egress::{EgressRow, LiveEntry, LiveScope, RowDestination, RowStatus};
+use crate::allowances::AllowanceScope;
+use crate::effective_egress::{EgressRow, LiveEntry, RowDestination, RowStatus};
 
 /// One row, spelled the way the table prints it.
 fn cells_of(row: &EgressRow) -> (String, String, String, String, String) {
@@ -24,7 +25,7 @@ fn table_of(rows: &[EgressRow]) -> Vec<(String, String, String, String, String)>
     rows.iter().map(cells_of).collect()
 }
 
-fn live_entry(text: &str, scope: LiveScope, status: RowStatus) -> LiveEntry {
+fn live_entry(text: &str, scope: AllowanceScope, status: RowStatus) -> LiveEntry {
     LiveEntry {
         allowance: Allowance::parse(text).unwrap(),
         scope,
@@ -54,7 +55,7 @@ fn effective_rows_match_the_ticket_table() {
     );
     let live = [live_entry(
         "tcp://[203.0.113.10/32]:443",
-        LiveScope::Session,
+        AllowanceScope::Session,
         RowStatus::AppliedAt { revision: 2 },
     )];
     // As the launcher does: the recorded tier is exactly the live entries.
@@ -228,12 +229,12 @@ fn live_rows_split_by_confirmation_state() {
     let live = [
         live_entry(
             "tcp://a.example:443",
-            LiveScope::Session,
+            AllowanceScope::Session,
             RowStatus::AppliedAt { revision: 2 },
         ),
         live_entry(
             "tcp://a.example:8443",
-            LiveScope::Session,
+            AllowanceScope::Session,
             RowStatus::AppliedAt { revision: 3 },
         ),
     ];
@@ -260,12 +261,12 @@ fn live_rows_split_by_confirmation_state() {
     let live = [
         live_entry(
             "tcp://b.example:443",
-            LiveScope::Project,
+            AllowanceScope::Project,
             RowStatus::Applied,
         ),
         live_entry(
             "tcp://b.example:8443",
-            LiveScope::Project,
+            AllowanceScope::Project,
             RowStatus::Queued,
         ),
     ];
@@ -297,12 +298,12 @@ fn live_rows_split_by_confirmation_state() {
     let live = [
         live_entry(
             "tcp://c.example:443",
-            LiveScope::Session,
+            AllowanceScope::Session,
             RowStatus::Applied,
         ),
         live_entry(
             "tcp://c.example:8443",
-            LiveScope::Session,
+            AllowanceScope::Session,
             RowStatus::Applied,
         ),
     ];
@@ -353,7 +354,7 @@ fn rows_and_notice_agree_on_every_source() {
     // As the launcher does: the recorded tier is exactly the live entries.
     let live = [live_entry(
         "recorded.example",
-        LiveScope::Project,
+        AllowanceScope::Project,
         RowStatus::Applied,
     )];
     type Key = (String, Option<String>, &'static str);
@@ -396,7 +397,7 @@ fn a_destination_granted_twice_has_two_rows() {
     let authority = resolve_saved(Default::default(), &["api.example.com"], empty_cli());
     let live = [live_entry(
         "tcp://api.example.com:443",
-        LiveScope::Session,
+        AllowanceScope::Session,
         RowStatus::AppliedAt { revision: 2 },
     )];
     assert_eq!(
