@@ -116,21 +116,16 @@ pub(crate) struct EgressNarrowing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveEntry {
     pub(crate) allowance: crate::egress_policy::Allowance,
-    pub(crate) scope: LiveScope,
+    pub(crate) scope: crate::allowances::AllowanceScope,
     pub(crate) status: RowStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveScope {
-    Session,
-    Project,
-}
-
-impl LiveScope {
+impl crate::allowances::AllowanceScope {
     pub(crate) fn source(self) -> RowSource {
         match self {
             Self::Session => RowSource::SessionAllowance,
-            Self::Project => RowSource::ProjectAllowance,
+            // `All` is a revoke selection and never reaches a live entry.
+            Self::Project | Self::All => RowSource::ProjectAllowance,
         }
     }
 }

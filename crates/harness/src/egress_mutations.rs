@@ -3475,11 +3475,11 @@ fn ledger() -> Vec<Row> {
             name: r#"grant-failed-writes-project-record"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
             old: r#"                let record_on_runtime_failure = false;
-                if record_on_runtime_failure && scope == GrantScope::Project {
+                if record_on_runtime_failure && scope == AllowanceScope::Project {
                     let _ = record.record(&destination, now_ms).await;
 "#,
             new: r#"                let record_on_runtime_failure = true;
-                if record_on_runtime_failure && scope == GrantScope::Project {
+                if record_on_runtime_failure && scope == AllowanceScope::Project {
                     let _ = record.record(&destination, now_ms).await;
 "#,
             run: Run::AgentBin(
@@ -3507,7 +3507,7 @@ fn ledger() -> Vec<Row> {
             name: r#"session-allowance-writes-store"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
             old: r#"            Ok(revision) => {
-                if scope == GrantScope::Project {"#,
+                if scope == AllowanceScope::Project {"#,
             new: r#"            Ok(revision) => {
                 if true {"#,
             run: Run::AgentBin(
@@ -3579,13 +3579,13 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"queued-project-grant-skips-record"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
-            old: r#"                (GrantScope::Project, false) => {
+            old: r#"                (AllowanceScope::Project, false) => {
                     self.record_queued_as_project(entry, destination, record)
                         .await
                 }"#,
-            new: r#"                (GrantScope::Project, false) => GrantResult::QueuedForBoot {
+            new: r#"                (AllowanceScope::Project, false) => GrantResult::QueuedForBoot {
                     destination: destination.to_string(),
-                    scope: GrantScope::Project,
+                    scope: AllowanceScope::Project,
                     recorded_ms: entry.allowance.granted_ms(),
                 },"#,
             run: Run::AgentBin(
@@ -3676,7 +3676,7 @@ fn ledger() -> Vec<Row> {
             name: r#"offline-session-only-claims-the-record"#,
             path: r#"crates/agent-vm/src/access_cmd.rs"#,
             old: r#"        match scope {
-            RevokeScope::Session => writeln!(
+            AllowanceScope::Session => writeln!(
                 out,
                 "no session is active, so {spelled} was not revoked from any session; \
                  the project record for this project is unchanged"
@@ -3684,7 +3684,7 @@ fn ledger() -> Vec<Row> {
             .context("writing the offline session-only revoke")?,
 "#,
             new: r#"        match scope {
-            RevokeScope::Session => writeln!(
+            AllowanceScope::Session => writeln!(
                 out,
                 "{} {} for this project; no session is active, so the next launch starts without it",
                 if removed { "deleted" } else { "no record for" },

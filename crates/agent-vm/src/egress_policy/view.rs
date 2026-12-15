@@ -10,9 +10,10 @@ use crate::egress_reference::{EntryOrigin, ReferenceLabels, ReferenceRow, Resolv
 use microsandbox_network::policy::{Destination, DomainName};
 
 use super::{Allowance, EgressAllowance, EgressAuthority, GrantSource, Transport};
+use crate::allowances::AllowanceScope;
 use crate::effective_egress::{
-    DnsAuthorization, EgressGroup, EgressRow, LiveEntry, LiveScope, RowDestination, RowPorts,
-    RowSource, RowStatus, WireTransport,
+    DnsAuthorization, EgressGroup, EgressRow, LiveEntry, RowDestination, RowPorts, RowSource,
+    RowStatus, WireTransport,
 };
 
 /// One hostname rule and how each tier reached it: `hostname_origin`, the union
@@ -448,7 +449,7 @@ fn tier_hostname_rows(
 /// one scope with different states are two rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LiveKey {
-    scope: LiveScope,
+    scope: AllowanceScope,
     status: RowStatus,
 }
 
@@ -457,8 +458,9 @@ impl LiveKey {
     /// `queued`.
     fn order(self) -> (u8, u8, u64) {
         let scope = match self.scope {
-            LiveScope::Session => 0,
-            LiveScope::Project => 1,
+            AllowanceScope::Session => 0,
+            AllowanceScope::Project => 1,
+            AllowanceScope::All => 2,
         };
         let status = match self.status {
             RowStatus::Applied => (0, 0),

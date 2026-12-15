@@ -469,7 +469,7 @@ fn an_answer_needs_the_epoch_and_enter() {
     let mut grants = 0;
     while let Some(item) = relay.take_outbound_if(|_| true) {
         if let Outbound::Grant(grant) = item {
-            assert_eq!(grant.scope, GrantScope::Session);
+            assert_eq!(grant.scope, AllowanceScope::Session);
             grants += 1;
         }
     }
@@ -579,7 +579,6 @@ fn s_queues_one_grant_and_the_result_lingers_through_its_own_wakeup() {
         g,
         PromptGrant::Reached(GrantResult::Applied {
             destination: allowance().to_string(),
-            scope: GrantScope::Session,
             revision: 2,
             recorded_ms: 0,
         }),
@@ -911,7 +910,7 @@ fn finish_hands_a_queued_grant_to_the_caller() {
         1,
         "the user's answer survives the session's end"
     );
-    assert_eq!(grants[0].scope, GrantScope::Session);
+    assert_eq!(grants[0].scope, AllowanceScope::Session);
     // The frames that were owed are still returned, in order.
     let _ = (owed,);
 }
@@ -1383,7 +1382,6 @@ fn a_resize_in_lingering_redraws_the_result() {
         g,
         PromptGrant::Reached(GrantResult::Applied {
             destination: allowance().to_string(),
-            scope: GrantScope::Session,
             revision: 2,
             recorded_ms: 0,
         }),
@@ -1556,7 +1554,6 @@ fn a_grant_whose_result_no_longer_fits_still_ends_the_takeover() {
         g,
         PromptGrant::Reached(GrantResult::Applied {
             destination: allowance().to_string(),
-            scope: GrantScope::Session,
             revision: 2,
             recorded_ms: 0,
         }),
@@ -1827,7 +1824,6 @@ fn a_refusal_while_the_result_is_up_does_not_extend_the_linger() {
         g,
         PromptGrant::Reached(GrantResult::Applied {
             destination: allowance().to_string(),
-            scope: GrantScope::Session,
             revision: 2,
             recorded_ms: 0,
         }),
@@ -1892,7 +1888,6 @@ fn a_resize_to_a_tiny_terminal_closes_a_lingering_question() {
         g,
         PromptGrant::Reached(GrantResult::Applied {
             destination: allowance().to_string(),
-            scope: GrantScope::Session,
             revision: 2,
             recorded_ms: 0,
         }),

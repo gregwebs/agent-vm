@@ -1330,6 +1330,24 @@ async fn egress_carries_the_recorded_narrowing() {
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn scope_wire_spelling_rejects_all_for_grant_and_unknown_scopes() {
+    let harness = Harness::new().await;
+    for line in [
+        "{\"v\":2,\"op\":\"grant\",\"destination\":\"tcp://[203.0.113.10/32]:443\",\"scope\":\"all\"}",
+        "{\"v\":2,\"op\":\"grant\",\"destination\":\"tcp://[203.0.113.10/32]:443\",\"scope\":\"bogus\"}",
+        "{\"v\":2,\"op\":\"revoke\",\"destination\":\"tcp://[203.0.113.10/32]:443\",\"scope\":\"bogus\"}",
+    ] {
+        let mut client = Client::connect(&harness.socket).await;
+        client.send(line).await;
+        match client.reply().await {
+            Reply::Error { code, .. } => assert_eq!(code, "bad-request", "{line}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    harness.shutdown().await;
+}
+
 /// P1: `v: 1` and `v: 2` coexist; an unknown version is answered with the list of
 /// versions even when it carries extra fields; a `v: 1` mutation is refused; and
 /// discovery keeps `live` and `unresponsive` disjoint.
@@ -1395,14 +1413,10 @@ async fn protocol_v1_and_v2_coexist_and_reject_unknown_versions() {
     match client.reply().await {
         Reply::Grant {
             v,
-            result:
-                crate::allowances::GrantResult::Applied {
-                    revision, scope, ..
-                },
+            result: crate::allowances::GrantResult::Applied { revision, .. },
         } => {
             assert_eq!(v, 2);
             assert_eq!(revision, 2);
-            assert_eq!(scope, crate::allowances::GrantScope::Session);
         }
         other => panic!("{other:?}"),
     }
@@ -1469,7 +1483,7 @@ async fn grant_before_follow_is_queued_for_boot_and_applied_or_dropped_with_noti
     let queued = crate::session_control::grant(
         &harness.socket,
         Some("tcp://[203.0.113.10/32]:443"),
-        crate::allowances::GrantScope::Session,
+        crate::allowances::AllowanceScope::Session,
     )
     .await
     .unwrap();
@@ -1494,14 +1508,14 @@ async fn grant_before_follow_is_queued_for_boot_and_applied_or_dropped_with_noti
     crate::session_control::grant(
         &harness.socket,
         Some("tcp://[198.51.100.0/24]:443"),
-        crate::allowances::GrantScope::Project,
+        crate::allowances::AllowanceScope::Project,
     )
     .await
     .unwrap();
     crate::session_control::grant(
         &harness.socket,
         Some("tcp://[203.0.113.0/24]:443"),
-        crate::allowances::GrantScope::Session,
+        crate::allowances::AllowanceScope::Session,
     )
     .await
     .unwrap();
@@ -1541,7 +1555,7 @@ async fn concurrent_grants_on_socket_are_idempotent_first_writer_wins() {
         crate::session_control::grant(
             &socket,
             Some("tcp://[203.0.113.10/32]:443"),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
         )
         .await
     });
@@ -1550,7 +1564,7 @@ async fn concurrent_grants_on_socket_are_idempotent_first_writer_wins() {
         crate::session_control::grant(
             &socket,
             Some("tcp://[203.0.113.10/32]:443"),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
         )
         .await
     });
@@ -2082,7 +2096,7 @@ async fn a_grant_during_the_final_persist_is_refused_and_changes_nothing() {
         let result = crate::session_control::grant(
             &socket,
             Some(destination),
-            crate::allowances::GrantScope::Session,
+            crate::allowances::AllowanceScope::Session,
         )
         .await
         .expect("the control socket still answers");
@@ -2101,7 +2115,10 @@ async fn a_grant_during_the_final_persist_is_refused_and_changes_nothing() {
         "the refusal names the session's end"
     );
     // The operator reads it as a refusal with a reason, not as a success.
-    let report = result.report("session 0a1b2c3d", crate::allowances::GrantScope::Session);
+    let report = result.report(
+        "session 0a1b2c3d",
+        crate::allowances::AllowanceScope::Session,
+    );
     assert_eq!(report.code, 1, "{report:?}");
     assert!(
         report.text.contains("has ended"),
@@ -2150,7 +2167,7 @@ async fn the_session_s_own_answer_is_not_refused_by_its_own_ending() {
         .grant_unless_answered(
             &refusals,
             &entry_id,
-            crate::allowances::GrantScope::Project,
+            crate::allowances::AllowanceScope::Project,
             crate::refusal::feed::now_ms(),
         )
         .await;
