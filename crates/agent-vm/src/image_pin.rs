@@ -7,9 +7,10 @@
 //! cached bytes stay shared. Everything a launch or a
 //! setup boots from a registry goes through [`prepare_selected`], every
 //! deliberate re-resolution goes through [`refresh`], and an explicit
-//! build/import approves its own published result through [`approve_published`]
-//! (#391): there is one ordinary preparation and one explicit approval path, so
-//! no consumer can quietly acquire content the others would refuse.
+//! build/import approves its own published result through
+//! [`ApprovedPublication::publish_and_approve`] (#391): there is one ordinary
+//! preparation and one explicit approval path, so no consumer can quietly
+//! acquire content the others would refuse.
 //!
 //! # Approval normally precedes create
 //!
@@ -72,7 +73,6 @@ mod store;
 mod unpinned;
 
 use active::{Role, RoleClaim, ScopeKey};
-pub(crate) use completion::{CommitReport, finish_publication};
 pub(crate) use presentation::{ActiveImagesObservation, observe_active_images, pins_report};
 // Only `doctor`'s unit tests name the count type directly: the production row
 // reads it through `ActiveImagesObservation`, so an unconditional re-export
@@ -87,7 +87,7 @@ pub(crate) use project_default::{
     DefaultSlot, ObservedDefaults, ProjectDefaultChange, acquire_for_project_default,
     observe_defaults, preflight_project_default,
 };
-pub(crate) use publication::{approve_published, publication_preflight};
+pub(crate) use publication::ApprovedPublication;
 pub(crate) use refresh::{
     AmbientRefresh, ApprovalDelta, NOT_A_MEMBER_REASON, RefreshRequest, RefreshSuccess,
     plan_refresh, refresh_target,
@@ -97,8 +97,12 @@ pub(crate) use selection::{
 };
 pub(crate) use store::RefreshScopeSnapshot;
 pub(crate) use unpinned::{
-    BuiltImage, ProbedCache, cached_unpinned, prepare_unpinned, read_back_unpinned,
+    BuiltImage, ProbedCache, UnpinnedPublication, cached_unpinned, prepare_unpinned,
 };
+// Kept reachable for the launch-build tests that construct a verified cache
+// entry directly. Production reaches it only through `UnpinnedPublication`.
+#[cfg(test)]
+pub(crate) use unpinned::read_back_unpinned;
 
 // `Option` normally accepts missing fields in serde. Version 1 requires the
 // field even when its value is null; deserialize_with disables that default.

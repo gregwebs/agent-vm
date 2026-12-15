@@ -83,7 +83,8 @@ Docker daemon / archive → image import ─────────────
   explicit image write performs — is the one write that may, and it adopts
   nothing). The approval runs after the
   exclusive publication barrier is released, because its cache-only read-back
-  takes the shared barrier: approving inside `publish` would self-deadlock. A
+  takes the shared barrier: approving while still holding the exclusive guard
+  would self-deadlock. One publication workflow owns that handoff internally. A
   published result that cannot be validated for this host is not approved, and
   the command exits nonzero saying the image was published but not approved.
 

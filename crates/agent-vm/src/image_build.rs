@@ -22,10 +22,10 @@
 //! result ref is launchable via `agent-vm --image result shell`
 //! ```
 //!
-//! Publication lives in [`crate::image_publish`]; the approval of its result in
-//! [`crate::image_pin::approve_published`]. The launch build
-//! ([`crate::launch_build`]) reuses this export with null stdin, after its
-//! [`probe`] (ADR-0071).
+//! Publication and approval run through one workflow,
+//! [`crate::image_pin::ApprovedPublication`], which owns the exclusive-to-shared
+//! barrier handoff. The launch build ([`crate::launch_build`]) reuses this
+//! export with null stdin, after its [`probe`] (ADR-0071).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -35,7 +35,8 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_pin::ApprovedPublication;
+use crate::image_publish::ResultReference;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use clap::builder::TypedValueParser as _;
@@ -240,11 +241,10 @@ pub(crate) async fn run(args: Args, project: Result<crate::project::ProjectDir>)
     // approves its result under the project it started in, however Docker
     // changes what `getcwd` reports, and a second read could name a second one.
     let project = project?;
-    let target = ImageTarget::resolve().await?;
     // HOME and a readable pin store are checked before Docker runs or the
     // archive is published (R9): a damaged store must not cost a build.
-    let scope = crate::image_pin::publication_preflight(&args.tag, &project)?;
-    let staging = target.stage()?;
+    let publication = ApprovedPublication::begin(&args.tag, &project).await?;
+    let staging = publication.stage()?;
     let build = DockerBuild {
         dockerfile: args.dockerfile.as_deref().map(Path::as_os_str),
         context: &args.context,
@@ -269,22 +269,17 @@ pub(crate) async fn run(args: Args, project: Result<crate::project::ProjectDir>)
         return Ok(exit);
     }
 
-    let published = target
-        .publish(staging.path(), &args.tag, PublishPurpose::Approval)
+    publication
+        .publish_and_approve(staging.path(), "importing build result", || {
+            // Committed. The completion notice and its own I/O are reporting,
+            // not part of the commit: the command exits 0 either way.
+            let shown = args.tag.shell_arg();
+            let shell_note = crate::shell::note_parenthetical(&[&shown]);
+            Some(format!(
+                "Imported build result as {shown}; launch it with `--image {shown}`{shell_note}"
+            ))
+        })
         .await
-        .context("importing build result")?;
-    // The command that supplied the bytes is the consent (#391). The read-back
-    // runs only now, after `publish`'s exclusive barrier is released.
-    #[allow(clippy::disallowed_methods)]
-    // `image build --tag` names the result it approves (#391).
-    let report = crate::image_pin::approve_published(&published, &scope).await?;
-    // Committed. The completion notice and its own I/O are reporting, not part
-    // of the commit: the command exits 0 either way.
-    let shown = args.tag.shell_arg();
-    let shell_note = crate::shell::note_parenthetical(&[&shown]);
-    let notice =
-        format!("Imported build result as {shown}; launch it with `--image {shown}`{shell_note}");
-    Ok(crate::image_pin::finish_publication(report, Some(notice)))
 }
 
 /// Run `docker buildx build …` with `archive` as stdout and stderr inherited.

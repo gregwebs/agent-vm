@@ -33,8 +33,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::boot_image::BootImage;
 use crate::boot_image::ImageLabel;
 use crate::image_build::{self, BuildOptions, DockerBuild, ProbeRun, ProbeUnreported};
-use crate::image_pin::{BuiltImage, ManifestDigest, ProbedCache};
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_pin::{BuiltImage, ManifestDigest, ProbedCache, UnpinnedPublication};
+use crate::image_publish::{PublishPurpose, ResultReference};
 use crate::one_line;
 use std::os::fd::AsFd as _;
 
@@ -298,8 +298,8 @@ impl LaunchBuild {
         context: &Path,
         label: &ImageLabel,
     ) -> Result<BuiltImage> {
-        let target = ImageTarget::resolve().await?;
-        let staging = target.stage()?;
+        let publication = UnpinnedPublication::begin().await?;
+        let staging = publication.stage()?;
         let options = BuildOptions::default();
         let docker = DockerBuild {
             dockerfile: Some(dockerfile.as_os_str()),
@@ -325,17 +325,18 @@ impl LaunchBuild {
             // Never import from a command that reported failure (same rule as `image build`).
             return Err(self.build_failed(exit));
         }
-        let published = target
-            .publish(
+        let built = publication
+            .publish_unpinned(
                 staging.path(),
                 &self.result,
                 PublishPurpose::LaunchBuild {
                     origin: &self.origin,
                 },
+                label,
             )
-            .await
-            .with_context(|| format!("publishing the {} build result", self.origin))?;
-        self.verify_published(published, probed, label).await
+            .await?;
+        self.log_probe_disagreement(probed.as_ref(), built.digest());
+        Ok(built)
     }
 
     /// ADR-0087 §5: agent-vm hands Docker only the approved buffer and the held
@@ -351,7 +352,7 @@ impl LaunchBuild {
         runtime: &crate::image_staging::MaterializedRuntime,
         label: &ImageLabel,
     ) -> Result<BuiltImage> {
-        let target = ImageTarget::resolve().await?;
+        let publication = UnpinnedPublication::begin().await?;
         // Read-only admission ran before consent; materialization is the one
         // creation point, and it has already happened.
         let staging = runtime.stage()?;
@@ -390,48 +391,32 @@ impl LaunchBuild {
             return Err(self.build_failed(exit));
         }
         let archive = staging.archive_for_publish()?;
-        let published = target
-            .publish(
+        let built = publication
+            .publish_unpinned(
                 &archive,
                 &self.result,
                 PublishPurpose::LaunchBuild {
                     origin: &self.origin,
                 },
+                label,
             )
-            .await
-            .with_context(|| format!("publishing the {} build result", self.origin))?;
-        self.verify_published(published, probed, label).await
+            .await?;
+        self.log_probe_disagreement(probed.as_ref(), built.digest());
+        Ok(built)
     }
 
-    /// The write-once read-back every route shares: the result must be the digest
-    /// this launch built, cache-only, never acquired from a registry.
-    async fn verify_published(
-        &self,
-        published: crate::image_publish::Published,
-        probed: Option<ManifestDigest>,
-        label: &ImageLabel,
-    ) -> Result<BuiltImage> {
-        if let Some(probed) = &probed
-            && probed != published.digest()
+    /// Keep the probe/export disagreement debug line in this module's tracing
+    /// target. The publication workflow already verified the published digest.
+    fn log_probe_disagreement(&self, probed: Option<&ManifestDigest>, published: &ManifestDigest) {
+        if let Some(probed) = probed
+            && probed != published
         {
             tracing::debug!(
                 %probed,
-                published = %published.digest(),
+                published = %published,
                 "launch-build probe and export digests differ"
             );
         }
-        #[allow(clippy::disallowed_methods)]
-        // A launch build boots its own result unpinned; the approval is the
-        // Dockerfile pin, not the result (ADR-0061 §6, ADR-0087 D8).
-        let built = crate::image_pin::read_back_unpinned(&published, label)
-            .await
-            .with_context(|| {
-                format!(
-                    "verifying the {} build result in the image cache",
-                    self.origin
-                )
-            })?;
-        Ok(built)
     }
 }
 

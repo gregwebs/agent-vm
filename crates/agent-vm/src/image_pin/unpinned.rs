@@ -12,13 +12,21 @@
 //! that cache-only `repo@digest` read stands in for publication and read-back
 //! (ADR-0071). It leaves the tag alone, and `prepare_unpinned` still re-reads the
 //! digest under the shared barrier through create.
+//!
+//! [`UnpinnedPublication::publish_unpinned`] owns the publication barrier
+//! handoff. It calls [`crate::image_publish::ImageTarget::publish`], which holds
+//! the exclusive barrier and releases it before returning, and only then reads
+//! the tag back under the shared barrier. The two phases cannot be reordered by
+//! a caller.
 
-use anyhow::{Result, anyhow};
+use std::path::Path;
+
+use anyhow::{Context as _, Result, anyhow};
 
 use super::*;
 use crate::boot_image::ImageLabel;
 use crate::image_acquire::{AcquireMode, OciTarget, ValidatedDigest as ManifestDigest};
-use crate::image_publish::{Published, ResultReference};
+use crate::image_publish::{ImageTarget, PublishPurpose, Published, ResultReference, Staging};
 
 /// What one launch build verified in the cache. Holds no barrier. Fields are
 /// private and only this module constructs one ([`read_back_unpinned`] after a
@@ -31,6 +39,69 @@ pub(crate) struct BuiltImage {
     /// Dockerfile keeps one report entry across rebuilds (R15).
     selection: String,
     digest: ManifestDigest,
+}
+
+impl BuiltImage {
+    /// The verified manifest digest this build published and read back.
+    pub(crate) fn digest(&self) -> &ManifestDigest {
+        &self.digest
+    }
+}
+
+/// One launch-build publication workflow.
+///
+/// [`Self::begin`] resolves the cache target. [`Self::stage`] provides the
+/// ordinary by-name staging leaf for the typed route. [`Self::publish_unpinned`]
+/// owns the exclusive-to-shared barrier handoff and the cache-only read-back in
+/// one call.
+pub(crate) struct UnpinnedPublication {
+    target: ImageTarget,
+}
+
+impl UnpinnedPublication {
+    /// Resolve the cache target the build will publish into.
+    pub(crate) async fn begin() -> Result<Self> {
+        Ok(Self {
+            target: ImageTarget::resolve().await?,
+        })
+    }
+
+    /// The typed route's staging leaf. The project route has its own admitted
+    /// staging and publishes from that archive instead.
+    pub(crate) fn stage(&self) -> Result<Staging> {
+        self.target.stage()
+    }
+
+    /// Publish `archive` under the exclusive barrier, then read the result back
+    /// cache-only under the shared barrier.
+    ///
+    /// `ImageTarget::publish` releases the exclusive guard before it returns;
+    /// the read-back runs only afterwards. Both phases stay in this method so a
+    /// caller cannot hold the exclusive barrier across the shared read.
+    pub(crate) async fn publish_unpinned(
+        &self,
+        archive: &Path,
+        result: &ResultReference,
+        purpose: PublishPurpose<'_>,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
+        let PublishPurpose::LaunchBuild { origin } = purpose else {
+            return Err(anyhow!(
+                "internal error: an unpinned publication requires a launch-build origin"
+            ));
+        };
+        let published = self
+            .target
+            .publish(archive, result, purpose)
+            .await
+            .with_context(|| format!("publishing the {origin} build result"))?;
+        #[allow(clippy::disallowed_methods)]
+        // this workflow is the launch build's read-back decision (ADR-0061).
+        let built = read_back_unpinned(&published, label)
+            .await
+            .with_context(|| format!("verifying the {origin} build result in the image cache"))?;
+        Ok(built)
+    }
 }
 
 pub(crate) async fn read_back_unpinned(
