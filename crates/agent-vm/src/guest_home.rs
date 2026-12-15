@@ -2,8 +2,8 @@
 //!
 //! `persist` extends [`crate::credential_provider::guest_home_links`] with
 //! config-declared paths, and both provisioning sites consume the *same* list:
-//! root mode bakes it into the rootfs via `run.rs`'s `.patch()` block, and the
-//! non-root default wires it up host-side in
+//! root mode bakes it into the rootfs via `LaunchPlan::prepare`'s `.patch()`
+//! block, and the non-root default wires it up host-side in
 //! [`crate::session::ProjectSession::provision_guest_home`]. That shared list is
 //! the only thing stopping the two from drifting (CONTEXT.md → *Guest HOME*,
 //! ADR-0002).
@@ -103,7 +103,7 @@ pub(crate) fn link_parent_dirs(links: &[GuestHomeLink]) -> Vec<PathBuf> {
 
 /// Declared links that would shadow (or be shadowed by) a guest mount point.
 /// Pure: takes the already-resolved guest-absolute mount paths, so the
-/// env/mount-plan I/O stays in `run::launch`. Empty means no conflict.
+/// env/mount-plan I/O stays in `LaunchMounts::prepare`. Empty means no conflict.
 ///
 /// **Precondition:** every entry of `guest_mount_paths` must be a normalized
 /// guest path — its HOME-relative rendering is components joined by single `/`
@@ -153,8 +153,8 @@ pub(crate) fn mount_conflicts<'a>(
 /// answers "which mount shadows a link", and this type answers "does this
 /// complete normalized destination set do so" at the boundary where that can
 /// still be refused without publishing anything ([`crate::mount::prepare`]).
-/// `run::launch` builds one per launch from the same link list it hands to both
-/// provisioning sites, so the check and the links cannot drift.
+/// `LaunchMounts::prepare` builds one per launch from the same link list it hands
+/// to both provisioning sites, so the check and the links cannot drift.
 ///
 /// There is deliberately no `Default`: the empty value is the "no persisted
 /// HOME" context of a mount context that cannot have `persist` paths, which is
@@ -198,7 +198,7 @@ impl PersistedHome {
     }
 
     /// [`mount_conflicts`] over the complete destination list; the first
-    /// conflict is the error, exactly as `run::launch` reported it before the
+    /// conflict is the error, exactly as the launch reported it before the
     /// check moved into mount preparation.
     ///
     /// **Precondition:** every entry of `guest_mount_paths` is a normalized
@@ -218,9 +218,11 @@ impl PersistedHome {
 /// A declared `persist` path that a guest mount point would shadow (or be
 /// shadowed by).
 ///
-/// `Display` is byte-identical to the pre-#394 `run::launch` refusal, and no
-/// caller wraps it: it is not a `--mount` failure, because the core project bind
-/// alone can cause it, and its own sentence already names what to fix.
+/// `Display` is byte-identical to the pre-#394 `run::launch` refusal. The
+/// preparation-context wrapper is skipped for it: it is not a `--mount`
+/// failure, because the core project bind alone can cause it, and its own
+/// sentence already names what to fix. Automatic Git metadata annotation still
+/// wraps it when the launch added automatic requests.
 #[derive(Debug)]
 pub(crate) struct PersistCollision {
     home_relative: PathBuf,

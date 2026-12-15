@@ -234,7 +234,7 @@ impl Harness {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let state = tempfile::tempdir_in("/tmp").unwrap();
         // `support::project_tempdir` keeps the project off the guest's tmpfs
-        // prefixes so `run::resolve_project_guest_path` mirrors it in the guest
+        // prefixes so `LaunchMounts::resolve_project_guest_path` mirrors it in the guest
         // on every platform — the shape every real user gets — instead of
         // falling back to `/workspace`, and fails fast if `CARGO_TARGET_DIR`
         // pushed it under one. `HOME` and `AGENT_VM_STATE_DIR` stay under
