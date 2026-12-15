@@ -16,7 +16,7 @@
 //! # Why this module only encodes, decodes and snapshots now
 //!
 //! The record's *decisions* belong to the project approval authority
-//! ([`crate::image_pin`]): a default can only be retained for content that was
+//! ([`super`]): a default can only be retained for content that was
 //! measured and approved. `image set-default` makes the one host save; a
 //! selection that was the initial recommendation lets the first pin write the
 //! host record **before** the pin store, which is the narrowed ADR-0047
@@ -116,7 +116,7 @@ pub(super) fn record_path() -> Result<PathBuf> {
 /// the user's choice (and, on a shared host, could pick a different image than
 /// a concurrent session).
 pub(super) fn load() -> Result<Option<ImmutableImageRef>> {
-    crate::image_pin::load_default()
+    super::load_default()
 }
 
 /// The image this launcher offers when no record exists. Not persisted here:
@@ -349,6 +349,34 @@ mod tests {
                 .unwrap()
                 .as_str(),
             B
+        );
+    }
+
+    /// A released build must ignore the debug-only initial-recommendation
+    /// seam, and the seam is itself held to the immutable-reference rule: an
+    /// unpinned value is rejected, never lossily converted.
+    #[test]
+    fn a_release_build_ignores_the_test_default_image_seam() {
+        const SEAM: &str = "localhost:1/seam@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let mut env = crate::test_env::guard();
+        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", SEAM);
+        #[cfg(debug_assertions)]
+        assert_eq!(initial_recommendation().unwrap().as_str(), SEAM);
+        #[cfg(not(debug_assertions))]
+        assert_eq!(
+            initial_recommendation().unwrap().as_str(),
+            crate::defaults::INITIAL_DEFAULT_IMAGE_REF
+        );
+        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", "localhost:1/seam:latest");
+        #[cfg(debug_assertions)]
+        assert!(
+            initial_recommendation().is_err(),
+            "a tag-only seam must be rejected, not converted"
+        );
+        env.remove_var("AGENT_VM_TEST_DEFAULT_IMAGE");
+        assert_eq!(
+            initial_recommendation().unwrap().as_str(),
+            crate::defaults::INITIAL_DEFAULT_IMAGE_REF
         );
     }
 }

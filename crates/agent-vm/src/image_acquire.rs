@@ -153,6 +153,7 @@ pub(crate) use receipt::{ContentIdentity, SourceBinding, is_printable_variant_by
 use receipt::{MergedBinding, Receipt, ReceiptError};
 pub(crate) use reference::{
     CanonicalOciReference, OciTarget, OciTargetError, PinnedReference, ValidatedDigest,
+    registry_is_insecure,
 };
 
 /// What a diagnostic label read found (ADR-0060 R20). Three outcomes, no error
@@ -843,7 +844,7 @@ impl NativeAcquisition {
             .registry_config(
                 &self.registry_host,
                 microsandbox::config::RegistryOptions {
-                    insecure: crate::pull::is_plain_http_registry(&self.registry_host),
+                    insecure: reference::is_plain_http_registry(&self.registry_host),
                     ..Default::default()
                 },
             )

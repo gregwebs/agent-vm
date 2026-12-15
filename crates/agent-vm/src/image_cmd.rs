@@ -87,7 +87,7 @@ pub(crate) enum ImageCmd {
     /// replaced; if this project already approves the reference at different
     /// content the command refuses instead of promising a boot it cannot deliver.
     /// Overrides, approvals, other projects and running sessions are unchanged.
-    SetDefault(crate::boot_image::upgrade::Args),
+    SetDefault(crate::upgrade::Args),
     /// Explicitly build a Dockerfile, import the result into agent-vm's image
     /// cache and approve it for its `--tag`.
     Build(crate::image_build::Args),
@@ -108,7 +108,7 @@ pub(crate) fn preflight(
 ) -> Result<()> {
     match &args.cmd {
         ImageCmd::Show | ImageCmd::Pins | ImageCmd::Build(_) => Ok(()),
-        ImageCmd::SetDefault(args) => crate::boot_image::upgrade::preflight(args, project),
+        ImageCmd::SetDefault(args) => crate::upgrade::preflight(args, project),
         ImageCmd::Pull(args) => crate::pull::preflight(args, declared, catalog),
         ImageCmd::Import(args) => crate::image_import::preflight(args),
     }
@@ -130,7 +130,7 @@ pub(crate) fn show(
     // passed as data because a higher explicit source resolves first whenever
     // the config did load. Nothing is created, so the read-only, offline
     // contract holds.
-    let report = crate::boot_image::inspect_selection(configured, project)?;
+    let report = crate::image_pin::inspect_selection(configured, project)?;
     std::io::stdout()
         .lock()
         .write_all(report.as_bytes())
@@ -181,7 +181,7 @@ pub(crate) async fn run(
             crate::pull::run(args, catalog, images, declared, project).await
         }
         ImageCmd::SetDefault(args) => {
-            crate::boot_image::upgrade::run(args, project).await?;
+            crate::upgrade::run(args, project).await?;
             Ok(0)
         }
         ImageCmd::Build(args) => crate::image_build::run(args, project).await,

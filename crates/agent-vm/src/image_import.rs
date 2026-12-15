@@ -217,7 +217,7 @@ pub(crate) async fn run(
     // is advisory — a broken configuration must not turn a committed
     // publication into a failure, and this command changes no selection.
     let selection = configured
-        .and_then(|configured| crate::boot_image::ambient_selection(configured, Ok(project)));
+        .and_then(|configured| crate::image_pin::ambient_selection(configured, Ok(project)));
     // The advisory selection above may itself fail; it is converted into the
     // completion text and never into an operation error. A committed import
     // exits 0 even when that notice cannot be written.

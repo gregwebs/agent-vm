@@ -66,13 +66,15 @@ crates/agent-vm/src/
 │                           #   mount_sets and egress_sets (four presence triggers)
 ├── authority_manifest.rs   # one bounded read for allowances.json, pins.json, github-repos.json:
 │                           #   retry, version probes, damage (#863)
-├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default)
-│   ├── default_selection.rs#   journal-aware host starting choice (bounded shared lock)
-│   └── upgrade.rs          #   set-default order, typed target and notice
+├── boot_image.rs           # the one boot-image selection seam (CLI/env/config/default):
+│                           #   pure precedence/redaction over an observed default slot
+├── upgrade.rs              # `image set-default` order, typed target and notice
 ├── project_config_writer.rs# the project config store: walks, snapshot, splice, publish, config.lock, rm (ADR-0078, #863)
 │   └── route.rs            #   the readers' one descriptor walk to the store and their fence (#863)
 ├── project.rs              # the one project capture (canonical cwd → session + approval scope)
 ├── image_pin.rs            # project-scoped OCI approval: prepare before create, explicit pull
+│   ├── default_selection.rs#   default-image.json byte schema and initial recommendation
+│   ├── selection.rs        #   default-slot observation fed to boot_image::select
 │   ├── project_default.rs  #   a project's own default and the host starting choice
 │   ├── store.rs            #   strict HOME pin store, CAS kernel, roles/scopes, sequence, defaults, S1 recovery
 │   ├── active.rs           #   held roles, scope resolution, the knowledge/retirement and allocation kernels
@@ -1367,7 +1369,7 @@ references on stdout by design while every diagnostic stays redacted.
 only whether to print guidance and never discloses the selection (#385).
 
 ```text
-boot_image::inspect_selection ──► escaped "Image:/Source:/File:" report ──► stdout
+image_pin::inspect_selection ──► escaped "Image:/Source:/File:" report ──► stdout
    (same select(); default slot read only if the fallback wins; no runtime, cache, registry or write)
 ```
 

@@ -114,7 +114,7 @@ coupling to catalog declarations.
     cache-only by construction: the create must not resolve its internal name
     against a registry, so the plain-HTTP reading that a `.local`-style name would
     attract is suppressed as well as the fetch. `PreparedSelection` carries this,
-    and `pull::registry_is_insecure` is the one decision function.
+    and `image_acquire::reference::registry_is_insecure` is the one decision function.
 13. **Contract diagnostics are the only display surface.** `image show` and the
     inspection verbs refuse a launch-build selection as an internal error, since
     no verb but a launch can hold one.

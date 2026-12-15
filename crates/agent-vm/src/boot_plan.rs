@@ -17,7 +17,7 @@
 
 use anyhow::{Result, anyhow};
 
-use crate::boot_image::{self, BootImage, ConfiguredTiers};
+use crate::boot_image::{BootImage, ConfiguredTiers};
 use crate::config::{Catalog, ConfiguredImages, DeclaredSlot};
 use crate::config_pins::prompt::{ApprovalTerminal, StdTerminal};
 use crate::launch_build::{BuildRuntime, LaunchBuild};
@@ -185,7 +185,7 @@ pub(crate) fn for_setup(
     } else {
         ConfiguredTiers::Unreadable
     };
-    let boot = boot_image::select(args.image.requested()?, tiers, project)?;
+    let boot = crate::image_pin::select_boot_image(args.image.requested()?, tiers, project)?;
     let Some(dockerfile) = images.selected_dockerfile(&boot)? else {
         return Ok(BootPlan {
             boot,
@@ -295,7 +295,8 @@ pub(crate) fn for_launch_with(
             activation: None,
         });
     }
-    let boot = boot_image::select(requested, ConfiguredTiers::Read(images), project)?;
+    let boot =
+        crate::image_pin::select_boot_image(requested, ConfiguredTiers::Read(images), project)?;
     let Some(dockerfile) = images.selected_dockerfile(&boot)? else {
         return Ok(BootPlan {
             boot,

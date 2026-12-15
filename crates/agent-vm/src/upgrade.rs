@@ -34,7 +34,7 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use super::ImageRef;
+use crate::boot_image::ImageRef;
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::project::ProjectDir;
 use crate::project_config_writer::{
