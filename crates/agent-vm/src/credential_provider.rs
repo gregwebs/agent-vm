@@ -135,8 +135,7 @@ impl CredentialProvider {
     /// is what `doctor` prints and what `snapshot_host_creds` hashes, and a
     /// keychain item has no path to print or hash.
     pub fn host_credential_path(self) -> Option<PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join(self.spec().host_credential.file))
+        crate::host_credential::host_home_credential_path(self.spec().host_credential.file)
     }
 
     /// The generic-password service this provider's CLI keeps its macOS login
@@ -583,7 +582,7 @@ const SPECS: [ProviderSpec; 5] = [
         config_name: "anthropic",
         doctor_label: "claude",
         host_credential: HostCredentialSpec {
-            file: ".claude/.credentials.json",
+            file: crate::host_credential::ANTHROPIC_HOST_CREDENTIAL_FILE,
             mac_keychain: Some(crate::host_credential::CLAUDE_KEYCHAIN_SERVICE),
         },
         eager_state_dirs: &["claude"],
@@ -627,7 +626,7 @@ const SPECS: [ProviderSpec; 5] = [
         config_name: "openai",
         doctor_label: "codex",
         host_credential: HostCredentialSpec {
-            file: ".codex/auth.json",
+            file: crate::host_credential::OPENAI_HOST_CREDENTIAL_FILE,
             mac_keychain: None,
         },
         eager_state_dirs: &["codex"],
@@ -662,7 +661,7 @@ const SPECS: [ProviderSpec; 5] = [
         config_name: "opencode-static",
         doctor_label: "opencode",
         host_credential: HostCredentialSpec {
-            file: ".local/share/opencode/auth.json",
+            file: crate::host_credential::OPENCODE_HOST_CREDENTIAL_FILE,
             mac_keychain: None,
         },
         eager_state_dirs: &["opencode"],
@@ -694,7 +693,7 @@ const SPECS: [ProviderSpec; 5] = [
         config_name: "copilot",
         doctor_label: "copilot",
         host_credential: HostCredentialSpec {
-            file: ".cache/claude-vm/copilot-token.json",
+            file: crate::host_credential::COPILOT_HOST_CREDENTIAL_FILE,
             mac_keychain: None,
         },
         // Deliberately empty even though the provider owns `copilot/`:
@@ -740,7 +739,7 @@ const SPECS: [ProviderSpec; 5] = [
         host_credential: HostCredentialSpec {
             // Pi's provider credential document. Capture reads only the
             // `antigravity` entry out of it (see `secrets::refresh_antigravity`).
-            file: ".pi/agent/auth.json",
+            file: crate::host_credential::ANTIGRAVITY_HOST_CREDENTIAL_FILE,
             mac_keychain: None,
         },
         // The generic `pi` eager dir and the generic `.pi` home link already

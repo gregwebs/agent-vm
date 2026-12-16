@@ -79,10 +79,11 @@
 //! fail to compile for `cargo test`, not just be awkward to fake.
 //!
 //! [`CredentialSource`] is that seam: a minimal `Send + Sync` read that the
-//! resolver holds behind a `dyn`, with the production implementation wrapping
-//! the store in a `Mutex` (which is `Sync` whenever the store is `Send`). A
-//! unit test supplies a plain pre-seeded source, and `SecretStore::resolve`
-//! is tested separately where no `Sync` bound applies.
+//! resolver holds behind a `dyn`. It and its production OS-store adapter live
+//! in [`crate::host_credential_source`] and are re-exported here for existing
+//! callers; [`CredentialPreflight::resolve_with`] accepts a
+//! [`crate::host_environment::HostEnvironment`], while [`CredentialPreflight::resolve`]
+//! keeps the production [`crate::host_environment::SystemHost`] default.
 //!
 //! # No plaintext anywhere durable
 //!
@@ -93,7 +94,7 @@
 //! failure class only.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use vstd::prelude::*;
@@ -103,104 +104,10 @@ use crate::config::USER_CONFIG_DIR_RELATIVE;
 use crate::credential_env::EnvCapture;
 use crate::credential_provider::{CredentialProvider, ProviderSet};
 use crate::credential_yaml::{self, AuthorizationSet, GuestEnvName, SourceKind, SourceSelection};
-use crate::secret_store::{
-    BoundedKeychainReads, KeychainFailure, Resolved, SecretStore, ServiceName, SystemKeychain,
-    system_store,
-};
-// Named only by the debug-only seam below and by the tests, so a release build
-// (which compiles neither) would report it as an unused import.
-#[cfg(debug_assertions)]
-use crate::secret_store::SecretValue;
+use crate::host_environment::{HostEnvironment, SystemHost};
+use crate::secret_store::{KeychainFailure, Resolved, ServiceName};
 
-/// The minimal read the resolver needs, and the `Send + Sync` boundary that
-/// keeps the SDK's trait bound away from the store's test-only `!Sync` fields.
-pub(crate) trait CredentialSource: Send + Sync {
-    fn resolve(&self, service: &ServiceName) -> Resolved;
-}
-
-/// The production source: the host keychain, read under the store's own lock.
-///
-/// The `Mutex` is not for mutual exclusion (a resolve already takes the store's
-/// file lock) but for the trait bound: it makes the source `Sync` from the
-/// store being `Send`, independent of whether the test-only `Cell` field is
-/// compiled in.
-///
-/// The backend is [`BoundedKeychainReads`] because a phase-1 resolve is exactly
-/// where an unbounded platform read used to park the launcher forever while
-/// holding the secret inventory's lock (#251). The store's lock wait is bounded
-/// the same way, so a peer holding it cannot park a launch either (#291).
-pub(crate) struct KeychainCredentialSource {
-    store: Mutex<SecretStore<BoundedKeychainReads<SystemKeychain>>>,
-}
-
-impl KeychainCredentialSource {
-    pub(crate) fn system() -> Result<Arc<dyn CredentialSource>> {
-        #[cfg(debug_assertions)]
-        if let Some(source) = test_credential_override() {
-            return Ok(source);
-        }
-        Ok(Arc::new(Self {
-            store: Mutex::new(system_store()?),
-        }))
-    }
-}
-
-/// Debug-only launch-credential seam for the launch tests (agent-vm #161).
-///
-/// When `AGENT_VM_TEST_CREDENTIAL` is set to `<service>=<value>`, that one
-/// service resolves to the synthetic value and every other service is
-/// [`Resolved::Missing`].
-///
-/// It exists so `tests/launch_boundaries.rs` and `launch_plan::tests::driven` can reach a *genuinely
-/// credential-bearing* create - a durable `header_credentials` entry and
-/// therefore the runtime's `__capabilities` probe - without an OS keychain
-/// (Linux CI has no Secret Service, so a real key would read as `Unavailable`
-/// and withhold). It is **not** a value oracle: it never reads the user's store
-/// or any value an `agent-vm secret set` wrote, and it returns only the bytes
-/// the test process itself supplied in its own environment. Like
-/// `RecordingKeychain`, it is compiled out of release builds, so a shipped
-/// binary cannot be pointed at it.
-#[cfg(debug_assertions)]
-fn test_credential_override() -> Option<Arc<dyn CredentialSource>> {
-    let spec = std::env::var("AGENT_VM_TEST_CREDENTIAL").ok()?;
-    let (service, value) = spec.split_once('=')?;
-    let service = ServiceName::parse(service).ok()?;
-    Some(Arc::new(TestCredentialSource {
-        service,
-        value: value.to_owned(),
-    }))
-}
-
-#[cfg(debug_assertions)]
-struct TestCredentialSource {
-    service: ServiceName,
-    value: String,
-}
-
-#[cfg(debug_assertions)]
-impl CredentialSource for TestCredentialSource {
-    fn resolve(&self, service: &ServiceName) -> Resolved {
-        if *service != self.service {
-            return Resolved::Missing;
-        }
-        match SecretValue::try_parse(self.value.as_bytes().to_vec()) {
-            Ok(value) => Resolved::Value(value),
-            Err(rejection) => Resolved::InvalidValue(rejection),
-        }
-    }
-}
-
-impl CredentialSource for KeychainCredentialSource {
-    fn resolve(&self, service: &ServiceName) -> Resolved {
-        match self.store.lock() {
-            Ok(store) => store.resolve(service),
-            // A poisoned lock is a panic in another thread, not a keychain
-            // failure; from the launch's point of view the source could not be
-            // read, which is the `Unavailable` class.
-            Err(_) => Resolved::Unavailable(KeychainFailure::Unknown),
-        }
-    }
-}
+pub(crate) use crate::host_credential_source::CredentialSource;
 
 /// The one source a launch reads (#163): each requested service is routed to
 /// the single source its authorization selects. An env-sourced service whose
@@ -471,6 +378,18 @@ impl CredentialPreflight {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_authorizations(
+        requested: RequestedServices,
+        authorizations: AuthorizationSet,
+    ) -> Self {
+        Self {
+            requested,
+            authorizations: Ok(authorizations),
+            environment: EnvCapture::none(),
+        }
+    }
+
     /// For built-in commands and tests: no request, nothing captured.
     pub(crate) fn none() -> Self {
         Self {
@@ -488,6 +407,15 @@ impl CredentialPreflight {
     /// keychain-sourced, and a SecretSpec pool only when one selects
     /// `source: secretspec`, so a launch that names neither constructs neither.
     pub(crate) fn resolve(self, policy: MissingCredentialPolicy) -> Result<ResolvedLaunch> {
+        self.resolve_with(policy, &SystemHost)
+    }
+
+    /// [`Self::resolve`] with the host facts supplied by `host`.
+    pub(crate) fn resolve_with(
+        self,
+        policy: MissingCredentialPolicy,
+        host: &dyn HostEnvironment,
+    ) -> Result<ResolvedLaunch> {
         if self.requested.is_empty() {
             return Ok((
                 LaunchCredentials::default(),
@@ -504,7 +432,7 @@ impl CredentialPreflight {
         let keychain = if needs_keychain {
             #[cfg(test)]
             KEYCHAIN_BUILT.with(|count| count.set(count.get() + 1));
-            Some(KeychainCredentialSource::system()?)
+            Some(host.secret_store_source()?)
         } else {
             None
         };
@@ -2951,5 +2879,57 @@ credentials:
             }
         }
         assert_eq!(positive_outputs[0], positive_outputs[1]);
+    }
+
+    const ALPHA_KEYCHAIN_OPTIONAL: &str = "\
+credentials:
+  - service: alpha
+    required: false
+    apiKey:
+      name: ALPHA_KEY
+      sentinelEnv: true
+      inject:
+        - domain: api.alpha.example
+          scheme: bearer
+";
+
+    #[test]
+    fn resolve_with_supplies_in_memory_secret_store_entries() {
+        let (_home, set) = authorizations(ALPHA_KEYCHAIN_OPTIONAL);
+        let host =
+            crate::host_environment::InMemoryHost::new().with_secret("alpha", "sk-in-memory-value");
+        let (launch, source, _sessions) =
+            CredentialPreflight::for_test_authorizations(selected(&["alpha"]), set)
+                .resolve_with(MissingCredentialPolicy::Fail, &host)
+                .expect("the in-memory host supplies alpha");
+        assert_eq!(launch.ready().len(), 1);
+        let source = source.expect("a resolved source is returned for a nonempty request");
+        let alpha = ServiceName::parse("alpha").unwrap();
+        match source.resolve(&alpha) {
+            Resolved::Value(value) => assert_eq!(value.expose_for_test(), "sk-in-memory-value"),
+            other => panic!("expected the configured value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_with_authorized_but_missing_secret_yields_exact_withheld() {
+        let (_home, set) = authorizations(ALPHA_KEYCHAIN_OPTIONAL);
+        let host = crate::host_environment::InMemoryHost::new();
+        let (launch, _source, _sessions) =
+            CredentialPreflight::for_test_authorizations(selected(&["alpha"]), set)
+                .resolve_with(MissingCredentialPolicy::Fail, &host)
+                .expect("an optional missing credential is withheld, not fatal");
+        assert!(launch.ready().is_empty());
+        assert_eq!(launch.withheld().len(), 1);
+        let notice = launch.withheld()[0].notice();
+        assert!(
+            notice.contains("no value is stored in the system keychain for `alpha`"),
+            "{notice}"
+        );
+        assert!(notice.contains("agent-vm secret set alpha"), "{notice}");
+        assert!(
+            !notice.contains("neither a built-in credential provider nor authorized"),
+            "{notice}"
+        );
     }
 }

@@ -787,7 +787,11 @@ mod tests {
             "#419 recorded; 3 moved to launch_plan.rs in #859",
         ),
         ("secret_store.rs", 5, "#419 recorded; conversion unowned"),
-        ("secrets.rs", 14, "#419 recorded; conversion unowned"),
+        (
+            "secrets.rs",
+            9,
+            "#419 recorded; #871 moved five locked-path sites into the host-credential adapter",
+        ),
         (
             "test_fixtures.rs",
             4,
