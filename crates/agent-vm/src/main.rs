@@ -23,7 +23,6 @@ mod config_sources;
 #[cfg(test)]
 mod cpu_evidence;
 mod credential_env;
-mod credential_injection;
 mod credential_provider;
 mod credential_resolver;
 mod credential_secretspec;
@@ -69,6 +68,7 @@ mod image_requests;
 mod image_staging;
 mod intercept_hook;
 mod launch_build;
+mod launch_credentials;
 mod launch_mounts;
 mod launch_notice;
 mod launch_plan;

@@ -9,24 +9,25 @@
 //! rendered for one mode cannot be executed under another.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-use std::collections::BTreeSet;
 use std::env;
 use std::marker::PhantomData;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use microsandbox::sandbox::Sandbox;
 use vstd::prelude::*;
 
 use crate::boot_image::{BootImage, ImageLabel};
 use crate::config;
-use crate::credential_provider;
-use crate::credential_resolver::{
-    CredentialPreflight, CredentialSessions, LaunchCredentials, MissingCredentialPolicy,
-};
+use crate::credential_resolver::{CredentialPreflight, MissingCredentialPolicy};
 use crate::direct_terminal::DirectIo;
+use crate::host_environment::SystemHost;
 use crate::image_contract;
+use crate::launch_credentials::{
+    GuestEnvInputs, LaunchCredentialsRequest, LaunchCredentialsSession, OverlayInputs,
+};
 use crate::launch_mounts::{
     BuilderParts, CoreBind, ExtraBind, ExtraBindAccess, LaunchMountDeclarations, LaunchMountInputs,
     LaunchMounts, LaunchProject, RootfsPatch, RootfsPatches,
@@ -36,9 +37,8 @@ use crate::launch_target::{LaunchTarget, ProgramGuard};
 use crate::one_line;
 use crate::project::ProjectDir;
 use crate::run::{
-    Args, GUEST_ALWAYS_ENV, boot_notice, creds_notice, git_identity_notice,
-    guest_path_is_cmdline_safe, image_config_env, launch_banner, reap_stale_project_sandboxes,
-    repo_scope_notice,
+    Args, GUEST_ALWAYS_ENV, boot_notice, guest_path_is_cmdline_safe, image_config_env,
+    launch_banner, reap_stale_project_sandboxes, repo_scope_notice,
 };
 use crate::session::ProjectSession;
 use crate::session_control::LiveSession;
@@ -531,18 +531,6 @@ impl PreparedImage {
     }
 }
 
-/// RAII guard so the Phase-5 host-cred mutation check runs on every exit path,
-/// including an unbooted [`LaunchPlan`] drop.
-pub(crate) struct SnapshotGuard(Option<crate::secrets::HostCredsSnapshot>);
-
-impl Drop for SnapshotGuard {
-    fn drop(&mut self) {
-        if let Some(snap) = self.0.take() {
-            crate::secrets::verify_snapshot(&snap);
-        }
-    }
-}
-
 /// Opaque handle holding the image publication barrier until `Sandbox::create_*`
 /// finishes consuming the cache.
 ///
@@ -557,27 +545,19 @@ pub(crate) struct ImageBarrier(#[allow(dead_code)] PreparedImage);
 /// reverse creation order on abort:
 /// 1. `prepared_image` releases the image cache publication barrier first so
 ///    other launches are never blocked across credential teardown.
-/// 2. `_snap_guard` runs the Phase-5 host-credential mutation check next.
-/// 3. `launch_credentials`, `credential_source`, and `credential_sessions`
-///    close SecretSpec sessions (which may block per ADR-0055) after the image
-///    barrier is free.
-/// 4. `live` unlinks the session socket last (ADR-0064).
+/// 2. `credentials` runs the host-credential snapshot check, then drops the
+///    credential state/source, then closes SecretSpec sessions (ADR-0055).
+/// 3. `live` unlinks the session socket last (ADR-0064).
 pub(crate) struct PreparedResources {
     prepared_image: PreparedImage,
-    _snap_guard: SnapshotGuard,
-    launch_credentials: LaunchCredentials,
-    credential_source: Option<Arc<dyn crate::credential_resolver::CredentialSource>>,
-    credential_sessions: CredentialSessions,
+    credentials: LaunchCredentialsSession,
     live: LiveSession,
 }
 
 /// Unpacked [`PreparedResources`] handed to `boot(plan)`.
 pub(crate) struct BootResources {
     pub(crate) live: LiveSession,
-    pub(crate) credential_sessions: CredentialSessions,
-    pub(crate) credential_source: Option<Arc<dyn crate::credential_resolver::CredentialSource>>,
-    pub(crate) launch_credentials: LaunchCredentials,
-    pub(crate) _snap_guard: SnapshotGuard,
+    pub(crate) credentials: LaunchCredentialsSession,
     pub(crate) image_barrier: ImageBarrier,
 }
 
@@ -585,10 +565,7 @@ impl PreparedResources {
     fn into_boot_resources(self) -> BootResources {
         BootResources {
             live: self.live,
-            credential_sessions: self.credential_sessions,
-            credential_source: self.credential_source,
-            launch_credentials: self.launch_credentials,
-            _snap_guard: self._snap_guard,
+            credentials: self.credentials,
             image_barrier: ImageBarrier(self.prepared_image),
         }
     }
@@ -853,50 +830,23 @@ impl LaunchPlan {
         let use_github = !allowed_repos.is_empty();
         notices.emit(repo_scope_notice(&allowed_repos))?;
 
-        let (launch_credentials, credential_source, credential_sessions) = inputs
-            .credential_preflight
-            .resolve(missing_credential_policy)?;
-
-        let creds = crate::secrets::refresh(
-            &session.state_dir,
-            &project_guest_path,
-            &crate::secrets::CredentialProvisioning {
-                provisioned,
-                replaced: launch_credentials.replaced(),
-                github_egress: use_github,
-            },
-            finalized.pi_home_host_root(),
-        )
-        .context("snapshotting host credentials")?;
-
-        let launch_providers = credential_provider::LaunchProviders {
-            provisioned,
-            wired: creds.wired(),
+        let credentials = {
+            let mut emit_notice = |line: &str| notices.emit(line);
+            LaunchCredentialsSession::start(
+                LaunchCredentialsRequest {
+                    preflight: inputs.credential_preflight,
+                    missing_policy: missing_credential_policy,
+                    state_dir: &session.state_dir,
+                    project_guest_path: &project_guest_path,
+                    pi_home: finalized.pi_home_host_root(),
+                    provisioned,
+                    required: grant.required(),
+                    github_egress: use_github,
+                    host: &SystemHost,
+                },
+                &mut emit_notice,
+            )?
         };
-        let replaced = launch_credentials.replaced();
-
-        for provider in grant.required().iter() {
-            if replaced.contains(provider) {
-                continue;
-            }
-            if creds.token_file(provider).is_none()
-                && let Some(message) = credential_provider::missing_credential_error(provider)
-            {
-                bail!("{message}");
-            }
-        }
-
-        notices.emit(creds_notice(&creds))?;
-        let _snap_guard = SnapshotGuard(creds.snapshot.clone());
-
-        let host_identity = crate::secrets::discover_host_git_identity();
-        notices.emit(git_identity_notice(host_identity.as_ref()))?;
-        crate::secrets::write_guest_gh_config(
-            &session.state_dir,
-            creds.gh_token_file.is_some(),
-            host_identity.as_ref(),
-        )
-        .context("writing guest gh/git config")?;
 
         let prepared = match image_source {
             ImageSource::Production { built, boot } => {
@@ -985,11 +935,8 @@ impl LaunchPlan {
             patch
         });
 
-        for note in launch_credentials.notes() {
-            notices.emit(format!("warning: {note}"))?;
-        }
-        for withheld in launch_credentials.withheld() {
-            notices.emit(format!("warning: {}", withheld.notice()))?;
+        for line in credentials.warning_notices() {
+            notices.emit(line.as_str())?;
         }
 
         let recorded = crate::allowances::for_launch(inputs.project);
@@ -1029,64 +976,32 @@ impl LaunchPlan {
             std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
         let declares_antigravity_web =
             tool_egress_declares_antigravity_web(grant.authorized_tool_egress());
-        let credential_plan = crate::credential_injection::Plan::new(
-            executable,
-            crate::credential_injection::Inputs {
-                creds: &creds,
-                state_dir: &session.state_dir,
-                allowed_repos: &allowed_repos,
-                provisioned,
-                launch: &launch_credentials,
-                declares_antigravity_web,
-            },
-        )?;
+        let overlay = credentials.overlay(OverlayInputs {
+            executable: &executable,
+            allowed_repos: &allowed_repos,
+            declares_antigravity_web,
+        })?;
 
-        live.record_narrowing(credential_plan.narrowing());
+        live.record_narrowing(overlay.narrowing());
 
         builder = network_plan.apply_to(builder);
-        builder = credential_plan.apply_to(builder)?;
+        builder = overlay.apply_to(builder)?;
 
-        if launch_credentials.needs_image_env_check() {
+        if credentials.needs_image_env_check() {
             let image_env = prepared.resolve_image_env(&sdk_image).await;
-            match image_env {
-                Some(image_env) => {
-                    let image_env: BTreeSet<String> = image_env.into_iter().collect();
-                    if let Some(name) = launch_credentials
-                        .unset_names_in_image_env(&image_env)
-                        .into_iter()
-                        .next()
-                    {
-                        bail!(
-                            "the boot image defines the environment variable `{name}`, which an \
-                             authorized credential declares `sentinelEnv: false` (it must be unset in \
-                             the guest). An image `ENV` cannot be removed through the sandbox builder; \
-                             rename the variable in credentials.yaml"
-                        );
-                    }
-                }
-                None => {
-                    bail!(
-                        "the boot image's environment could not be read, so agent-vm cannot verify that a \
-                         `sentinelEnv: false` variable is unset in the guest for `{image_display}`. Use an OCI \
-                         image so agent-vm can read its environment. Alternatively declare \
-                         `sentinelEnv: true` in credentials.yaml"
-                    );
-                }
-            }
+            credentials.validate_image_env(&image_display, image_env.as_deref())?;
         }
 
         let identity: Vec<(&'static str, String)> = match &guest_identity {
             Some(gi) => user::guest_identity_env(gi).into_iter().collect(),
             None => user::root_identity_env().into_iter().collect(),
         };
-        let provider_env = credential_provider::provider_guest_env(launch_providers);
-        let assembled = launch_credentials
-            .assemble_guest_env(crate::credential_resolver::GuestEnvSources {
+        let assembled = credentials
+            .assemble_guest_env(GuestEnvInputs {
                 tool_env: grant.guest_env(),
                 path: None,
                 identity: &identity,
                 always: GUEST_ALWAYS_ENV,
-                provider: &provider_env,
             })
             .context("assembling the credential-owned guest environment")?;
         for (key, value) in &assembled {
@@ -1134,10 +1049,7 @@ impl LaunchPlan {
             notices: recorded_notices,
             resources: PreparedResources {
                 prepared_image: prepared,
-                _snap_guard,
-                launch_credentials,
-                credential_source,
-                credential_sessions,
+                credentials,
                 live,
             },
             session,
@@ -3295,18 +3207,25 @@ mod tests {
             events_img.lock().unwrap().push("prepared_image");
         }));
 
-        let (launch_credentials, _, credential_sessions) = CredentialPreflight::none()
-            .resolve(MissingCredentialPolicy::Fail)
-            .unwrap();
-        let resources = PreparedResources {
-            prepared_image: PreparedImage::Stub(Box::new(stub)),
-            _snap_guard: SnapshotGuard(None),
-            launch_credentials,
-            credential_source: Some(Arc::new(RecordingCredentialSource {
+        let events_snapshot = Arc::clone(&events);
+        let socket_snapshot = socket_path.clone();
+        let credentials = LaunchCredentialsSession::for_test_with_source(
+            Some(Arc::new(RecordingCredentialSource {
                 events: Arc::clone(&events),
                 socket_path: socket_path.clone(),
             })),
-            credential_sessions,
+            crate::credential_resolver::CredentialSessions::none(),
+            move || {
+                assert!(
+                    socket_snapshot.exists(),
+                    "snapshot guard must drop BEFORE LiveSession unlinks its socket"
+                );
+                events_snapshot.lock().unwrap().push("snapshot_guard");
+            },
+        );
+        let resources = PreparedResources {
+            prepared_image: PreparedImage::Stub(Box::new(stub)),
+            credentials,
             live,
         };
 
@@ -3314,7 +3233,7 @@ mod tests {
 
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["prepared_image", "credential_source"]
+            vec!["prepared_image", "snapshot_guard", "credential_source"]
         );
         assert!(!socket_path.exists());
     }

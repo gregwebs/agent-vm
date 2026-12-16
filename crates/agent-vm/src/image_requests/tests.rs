@@ -1698,7 +1698,7 @@ fn doctor_section_has_a_fixed_row_for_every_unavailable_state() {
 
 /// Tokens that construct or mutate egress authority, reach network I/O or a
 /// resolver, or reach credential or provisioning code (R23).
-const FORBIDDEN: [&str; 16] = [
+const FORBIDDEN: [&str; 17] = [
     "std::net",
     "tokio",
     "lookup_host",
@@ -1713,13 +1713,14 @@ const FORBIDDEN: [&str; 16] = [
     ".policy(",
     "egress_reference",
     "credential_injection",
+    "launch_credentials",
     "credential_resolver",
     "provision",
 ];
 
-/// The same sixteen obligations, written out again: an oracle that *is* the list
+/// The same seventeen obligations, written out again: an oracle that *is* the list
 /// moves with it, so deleting an entry would leave the self-test green.
-const OBLIGATIONS: [&str; 16] = [
+const OBLIGATIONS: [&str; 17] = [
     "std::net",
     "tokio",
     "lookup_host",
@@ -1734,6 +1735,7 @@ const OBLIGATIONS: [&str; 16] = [
     ".policy(",
     "egress_reference",
     "credential_injection",
+    "launch_credentials",
     "credential_resolver",
     "provision",
 ];

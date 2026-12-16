@@ -7,17 +7,24 @@
 //! `InMemoryHost` (test builds) answers from controlled maps and values.
 //!
 //! Dependency direction is one-way: the launch consumers (`secrets`,
-//! `credential_resolver`) depend on this module, and this module imports only
+//! `credential_resolver`, `launch_credentials::provisioning`) depend on this
+//! module, and this module imports only
 //! host-side modules (`host_credential`, `host_credential_source`,
 //! `host_identity`, `host_paths`) and `secret_store`. It never imports the
 //! launch consumers.
+//!
+//! `HostCredentialReadError::FailedGone` is the typed vanished-at-recheck result
+//! (#872) so capture code never probes a path after a failed single-location
+//! read.
 //!
 //! Non-goals in #871: `gh auth token` subprocess capture stays in `secrets.rs`,
 //! and single-location host reads keep `read_bounded_regular_file` rather than
 //! migrating to wiping buffers. ADR-0018, ADR-0024 and ADR-0056 contracts are
 //! unchanged; Anthropic's two-location selection stays in `host_credential`.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -75,6 +82,7 @@ pub(crate) enum HostCredentialLocation {
 }
 
 impl HostCredentialLocation {
+    #[cfg(test)]
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path),
@@ -89,6 +97,14 @@ pub(crate) enum HostCredentialReadError {
     /// The direct bounded reader failed; carries its exact error chain and path
     /// context.
     Failed(anyhow::Error),
+    /// The direct read failed and the adapter rechecked the location and found
+    /// it gone. The error chain is retained for callers that still report it.
+    ///
+    /// Classification uses `Path::exists()`, so any stat error (for example
+    /// `EACCES` on a parent directory) also reads as gone. This matches the
+    /// prior Copilot fallback; callers must not treat `FailedGone` as proof
+    /// that the file was never present without their own check.
+    FailedGone(anyhow::Error),
 }
 
 pub(crate) struct HostCredentialRead {
@@ -144,8 +160,14 @@ impl HostEnvironment for SystemHost {
                 outcome: Err(HostCredentialReadError::NoLocation),
             };
         };
-        let outcome = read_bounded_regular_file(&path, MAX_HOST_CREDENTIAL_FILE_BYTES)
-            .map_err(HostCredentialReadError::Failed);
+        let outcome =
+            read_bounded_regular_file(&path, MAX_HOST_CREDENTIAL_FILE_BYTES).map_err(|error| {
+                if path.exists() {
+                    HostCredentialReadError::Failed(error)
+                } else {
+                    HostCredentialReadError::FailedGone(error)
+                }
+            });
         HostCredentialRead {
             location: HostCredentialLocation::Path(path),
             outcome,
@@ -167,8 +189,15 @@ pub(crate) struct InMemoryHost {
     secrets: BTreeMap<ServiceName, Vec<u8>>,
     anthropic_file: Option<Vec<u8>>,
     anthropic_keychain: Option<Vec<u8>>,
-    host_files: BTreeMap<SingleLocationProvider, Vec<u8>>,
+    host_files: BTreeMap<SingleLocationProvider, InMemoryHostFile>,
     git_identity: Option<HostGitIdentity>,
+}
+
+#[cfg(test)]
+enum InMemoryHostFile {
+    Bytes(Vec<u8>),
+    Failed,
+    FailedGone,
 }
 
 #[cfg(test)]
@@ -205,7 +234,25 @@ impl InMemoryHost {
         provider: SingleLocationProvider,
         bytes: impl Into<Vec<u8>>,
     ) -> Self {
-        self.host_files.insert(provider, bytes.into());
+        self.host_files
+            .insert(provider, InMemoryHostFile::Bytes(bytes.into()));
+        self
+    }
+
+    pub(crate) fn with_host_credential_gone_at_recheck(
+        mut self,
+        provider: SingleLocationProvider,
+    ) -> Self {
+        self.host_files
+            .insert(provider, InMemoryHostFile::FailedGone);
+        self
+    }
+
+    pub(crate) fn with_host_credential_failed_at_recheck(
+        mut self,
+        provider: SingleLocationProvider,
+    ) -> Self {
+        self.host_files.insert(provider, InMemoryHostFile::Failed);
         self
     }
 
@@ -239,11 +286,22 @@ impl HostEnvironment for InMemoryHost {
         provider: SingleLocationProvider,
     ) -> HostCredentialRead {
         let location = HostCredentialLocation::Unnamed(provider.label());
-        let outcome = self
-            .host_files
-            .get(&provider)
-            .cloned()
-            .ok_or(HostCredentialReadError::NoLocation);
+        let outcome = match self.host_files.get(&provider) {
+            None => Err(HostCredentialReadError::NoLocation),
+            Some(InMemoryHostFile::Bytes(bytes)) => Ok(bytes.clone()),
+            Some(InMemoryHostFile::Failed) => {
+                Err(HostCredentialReadError::Failed(anyhow::anyhow!(
+                    "scripted host credential read failure for {}",
+                    provider.label()
+                )))
+            }
+            Some(InMemoryHostFile::FailedGone) => {
+                Err(HostCredentialReadError::FailedGone(anyhow::anyhow!(
+                    "scripted vanished host credential read for {}",
+                    provider.label()
+                )))
+            }
+        };
         HostCredentialRead { location, outcome }
     }
 
@@ -315,6 +373,50 @@ mod tests {
             absent.outcome,
             Err(HostCredentialReadError::NoLocation)
         ));
+    }
+
+    #[test]
+    fn scripted_gone_and_failed_recheck_outcomes_surface_through_the_trait() {
+        let gone = InMemoryHost::new()
+            .with_host_credential_gone_at_recheck(SingleLocationProvider::Copilot);
+        let read = gone.read_single_location_host_credential(SingleLocationProvider::Copilot);
+        assert!(matches!(
+            read.outcome,
+            Err(HostCredentialReadError::FailedGone(_))
+        ));
+
+        let failed = InMemoryHost::new()
+            .with_host_credential_failed_at_recheck(SingleLocationProvider::Copilot);
+        let read = failed.read_single_location_host_credential(SingleLocationProvider::Copilot);
+        assert!(matches!(
+            read.outcome,
+            Err(HostCredentialReadError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn system_host_classifies_missing_path_as_gone_and_present_failure_as_failed() {
+        let mut env = crate::test_env::guard();
+        let home = tempfile::tempdir().unwrap();
+        env.set_var("HOME", home.path());
+
+        let missing =
+            SystemHost.read_single_location_host_credential(SingleLocationProvider::OpenAi);
+        assert!(
+            matches!(missing.outcome, Err(HostCredentialReadError::FailedGone(_))),
+            "a missing host file is gone at recheck"
+        );
+
+        let present_path = home.path().join(".codex/auth.json");
+        std::fs::create_dir_all(present_path.parent().unwrap()).unwrap();
+        let oversize = vec![b'x'; MAX_HOST_CREDENTIAL_FILE_BYTES as usize + 1];
+        std::fs::write(&present_path, oversize).unwrap();
+        let present =
+            SystemHost.read_single_location_host_credential(SingleLocationProvider::OpenAi);
+        assert!(
+            matches!(present.outcome, Err(HostCredentialReadError::Failed(_))),
+            "a present unreadable file stays a hard failure"
+        );
     }
 
     #[test]

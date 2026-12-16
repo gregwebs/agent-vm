@@ -5,9 +5,10 @@ use anyhow::{Context, Result};
 use microsandbox::sandbox::SandboxBuilder;
 use microsandbox_network::builder::NetworkBuilder;
 
+use super::provisioning::CredsState;
 use crate::credential_provider::{self, CredentialProvider, ProviderSet};
 use crate::credential_resolver::{LaunchCredentials, ReadyCredential};
-use crate::secrets::{self, CredsState};
+use crate::secrets;
 
 const MAX_BUFFERED_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const API_METHODS: [&str; 5] = ["GET", "POST", "PATCH", "PUT", "DELETE"];
@@ -20,21 +21,21 @@ pub(crate) const SECRET_DENY_MESSAGE: &str = concat!(
     "Run `agent-vm access` outside the sandbox."
 );
 
-pub(crate) struct Inputs<'a> {
-    pub creds: &'a CredsState,
-    pub state_dir: &'a Path,
-    pub allowed_repos: &'a [String],
+pub(super) struct Inputs<'a> {
+    pub(super) creds: &'a CredsState,
+    pub(super) state_dir: &'a Path,
+    pub(super) allowed_repos: &'a [String],
     /// The launch's provisioning set; a provider outside it is never
     /// registered.
-    pub provisioned: ProviderSet,
+    pub(super) provisioned: ProviderSet,
     /// The credentials this launch resolved (#161). Registered *after* every
     /// legacy wire slot so the existing order stays byte-identical.
-    pub launch: &'a LaunchCredentials,
+    pub(super) launch: &'a LaunchCredentials,
     /// True iff this launch's declared tool requests include
     /// `www.googleapis.com:443`. Appends `www.googleapis.com` to the Antigravity
     /// substitution hosts only for clients that declare that userinfo request
     /// (agy), never from a user `[network]` grant or CLI egress allowance.
-    pub declares_antigravity_web: bool,
+    pub(super) declares_antigravity_web: bool,
 }
 
 /// Registration order for the substituting proxy's secrets. Explicit because
@@ -61,7 +62,7 @@ const WIRE_ORDER: [WireSlot; 6] = [
     WireSlot::Provider(CredentialProvider::Antigravity),
 ];
 
-pub(crate) struct Plan {
+pub(super) struct Plan {
     secrets: Vec<FileSecret>,
     /// The GitHub hook's repo allow-list, when this launch registered it. It
     /// narrows egress and never adds to it (#631).
@@ -89,7 +90,7 @@ struct Route {
 }
 
 impl Plan {
-    pub(crate) fn new(executable: PathBuf, inputs: Inputs<'_>) -> Result<Self> {
+    pub(super) fn new(executable: PathBuf, inputs: Inputs<'_>) -> Result<Self> {
         let executable = utf8_path(&executable, "agent-vm executable")?;
         let state_dir = utf8_path(inputs.state_dir, "credential hook state directory")?;
         let mut hook_argv = vec![
@@ -219,14 +220,14 @@ impl Plan {
 
     /// What this plan narrows, for `access egress` (#631). Read before `apply_to`
     /// consumes the plan.
-    pub(crate) fn narrowing(&self) -> crate::effective_egress::EgressNarrowing {
+    pub(super) fn narrowing(&self) -> crate::effective_egress::EgressNarrowing {
         crate::effective_egress::EgressNarrowing {
             credential_rules: !self.is_empty(),
             github_repos: self.github_repos.clone(),
         }
     }
 
-    pub(crate) fn apply_to(self, builder: SandboxBuilder) -> Result<SandboxBuilder> {
+    pub(super) fn apply_to(self, builder: SandboxBuilder) -> Result<SandboxBuilder> {
         // An empty plan must leave the builder untouched: installing a default
         // network overlay changes the durable config's shape for a launch that
         // registers nothing, which the goldens pin.
@@ -254,7 +255,7 @@ impl Plan {
     /// The guard plus configuration `apply_to` actually runs. Split out so a
     /// test can exercise the emptiness guard - the "YAML-only launch registers
     /// nothing" regression - without an async `SandboxBuilder`.
-    pub(crate) fn apply_to_network(self, network: NetworkBuilder) -> Result<NetworkBuilder> {
+    pub(super) fn apply_to_network(self, network: NetworkBuilder) -> Result<NetworkBuilder> {
         if self.is_empty() {
             return Ok(network);
         }
@@ -633,8 +634,8 @@ mod tests {
 
     /// D2 (#162): a provider is *provisioned* but was **replaced** by a
     /// same-named YAML authorization, so this launch captured no token for it
-    /// (`replaced` suppresses capture; see `secrets.rs`). `credential_injection`
-    /// deliberately holds **no second `replaced` gate**: the
+    /// (`replaced` suppresses capture; see `launch_credentials::provisioning`).
+    /// This overlay deliberately holds **no second `replaced` gate**: the
     /// `(proxy_secret, creds.token_file(p))` tuple already registers nothing,
     /// and a redundant gate reading the same `replaced` set would only mask a
     /// capture-gate regression.

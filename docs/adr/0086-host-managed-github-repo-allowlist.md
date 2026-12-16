@@ -35,7 +35,7 @@ with permanent coordination lock `github-repos.lock` (`0600`, `nlink == 1`, desc
 
 ### 2. Fail closed or prompt on `D ⊈ A` before any side effect
 
-In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `ensure_msb_home`, `launch_build`, `LiveSession::start`, `secrets::refresh`, or launch banners:
+In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `ensure_msb_home`, `launch_build`, `LiveSession::start`, `launch_credentials::provisioning::capture` (historically `secrets::refresh`), or launch banners:
 
 - `--no-git` skips discovery and store checks (`allowed_repos = cli_repos`).
 - If `D = ∅` (and `!cap_exceeded`), no store directory or manifest is required or created.
