@@ -229,16 +229,10 @@ fn record(ip: &str, revision: u64) -> NetworkLogRecord {
 
 /// The operator answered this destination: the live tables hold it and the
 /// answers broadcast fires, exactly as `access allow` or a prompt `s` does.
-async fn grant(allowances: &LiveAllowances, refusals: &LiveRefusals, ip: &str) {
+async fn grant(allowances: &LiveAllowances, ip: &str) {
     let destination = destination(ip);
     let result = allowances
-        .grant(
-            refusals,
-            None,
-            Some(destination.as_str()),
-            AllowanceScope::Session,
-            0,
-        )
+        .grant(Some(destination.as_str()), AllowanceScope::Session, 0)
         .await;
     assert!(result.allowed().is_some(), "{result:?}");
     assert!(
@@ -339,7 +333,7 @@ impl Fixture {
     }
 
     async fn grant(&self, ip: &str) {
-        grant(&self.allowances, &self.refusals, ip).await;
+        grant(&self.allowances, ip).await;
     }
 
     fn start(self, mode: PromptMode) -> Bench {
@@ -456,7 +450,7 @@ impl Bench {
     }
 
     async fn grant(&self, ip: &str) {
-        grant(&self.allowances, &self.refusals, ip).await;
+        grant(&self.allowances, ip).await;
     }
 
     fn entry_id(&self, ip: &str) -> String {
@@ -2265,7 +2259,7 @@ mod child_contract {
 
         // The banner is still in Notification Center, so the removal a later answer
         // owes is written by exactly one bounded cleanup-only spawn.
-        grant(&fixture.allowances, &fixture.refusals, FIRST_IP).await;
+        grant(&fixture.allowances, FIRST_IP).await;
         eventually("the cleanup spawn", || oracle.starts() == 2).await;
         eventually("its verdict", || oracle.verdicts().len() == 2).await;
 

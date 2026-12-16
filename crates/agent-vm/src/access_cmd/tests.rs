@@ -4028,8 +4028,6 @@ async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
     let queued = live
         .allowances()
         .grant(
-            live.refusals().as_ref().expect("a feed").as_ref(),
-            None,
             Some("tcp://a.example:8443"),
             crate::allowances::AllowanceScope::Session,
             NOW,

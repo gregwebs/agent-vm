@@ -1787,12 +1787,9 @@ async fn live_grant_rederives_through_egress_authority_policy() {
     let (controller, _root) = live(&project, live_plan(&["api.example.com"], false));
     let recorder = Recorder::new();
     assert!(!controller.attach_updater(recorder.updater()));
-    let refusals = live_refusals();
 
     let result = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -1820,17 +1817,10 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
     let (controller, root) = live(&project, live_plan(&[], false));
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
 
     // A launch that intercepted nothing cannot grant a hostname live.
     let result = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(
@@ -1845,13 +1835,7 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
 
     // With `--project` the same grant becomes a next-launch record.
     let result = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(
@@ -1886,29 +1870,16 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     let (controller, _root) = live(&project, live_plan(&["api.example.com"], false));
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
 
     let session = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(session, GrantResult::Applied { .. }),
         "{session:?}"
     );
     let project_grant = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(project_grant, GrantResult::Applied { .. }),
@@ -1964,7 +1935,6 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     };
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
     let result = controller
         .revoke(
             &Allowance::parse("fixed.example").unwrap(),
@@ -1995,13 +1965,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     // intercept, so a fresh hostname applies live instead of deferring to the
     // next launch.
     let regranted = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            4_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 4_000)
         .await;
     assert!(
         matches!(regranted, GrantResult::Applied { .. }),
@@ -2011,8 +1975,6 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     // Part 3: a runtime failure keeps every entry.
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             5_000,
@@ -2184,8 +2146,6 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
     controller.attach_updater(recorder.updater());
     let result = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[198.51.100.0/24]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2199,13 +2159,7 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
     // into a next-launch record would write a hostname the proxy cannot honour).
     let before = recorder.calls();
     let refused = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("other.example"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("other.example"), AllowanceScope::Project, 2_000)
         .await;
     match refused {
         GrantResult::Refused { reason } => assert!(
@@ -2233,12 +2187,9 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
 async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
     let project = live_project("p2");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
 
     let queued = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Project,
             1_000,
@@ -2267,11 +2218,8 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
 
     // Failure: the queued entry is dropped, and the notice names the record.
     let (controller, _root) = self::live(&live_project("p2b"), live_plan(&[], false));
-    let refusals = live_refusals();
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[198.51.100.0/24]:443"),
             AllowanceScope::Project,
             2_000,
@@ -2279,8 +2227,6 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
         .await;
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.0/24]:443"),
             AllowanceScope::Session,
             3_000,
@@ -2345,8 +2291,6 @@ async fn revoke_names_only_what_the_policy_still_allows() {
     controller.attach_updater(recorder.updater());
     let held = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[198.51.100.9/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2393,8 +2337,6 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
     let (controller, _root) = live(&live_project("m01"), live_plan(&[], false));
     let queued = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.11/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2429,16 +2371,9 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
 async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() {
     let project = live_project("b02");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.12/32]:443";
     let queued = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(
@@ -2452,13 +2387,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
     );
 
     let recorded = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(
@@ -2481,24 +2410,12 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
     // A store that cannot be written refuses instead, and moves nothing.
     let (blocked, blocked_root) = live(&live_project("b02b"), live_plan(&[], false));
     blocked
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(blocked_root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     match blocked
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await
     {
         GrantResult::Refused { reason } => assert!(
@@ -2524,11 +2441,8 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
 #[tokio::test]
 async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
     let (controller, _root) = live(&live_project("b03"), live_plan(&[], false));
-    let refusals = live_refusals();
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.13/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2538,8 +2452,6 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
     assert!(controller.attach_updater(recorder.updater()));
     let second = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[198.51.100.13/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2576,8 +2488,6 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let third = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[192.0.2.13/32]:443"),
             AllowanceScope::Session,
             3_000,
@@ -2597,31 +2507,18 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
 async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
     let project = live_project("m02");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.14/32]:443";
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     let first = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(matches!(first, GrantResult::Applied { .. }), "{first:?}");
 
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let failed = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await;
     let expected =
         "the project allowance store is not trusted: is in a group- or other-writable directory";
@@ -2647,7 +2544,6 @@ async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
 async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
     let project = live_project("project-window");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.10/32]:443";
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
@@ -2662,16 +2558,9 @@ async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
 
     let granting = tokio::spawn({
         let controller = Arc::clone(&controller);
-        let refusals = Arc::clone(&refusals);
         async move {
             controller
-                .grant(
-                    &refusals,
-                    None,
-                    Some(destination),
-                    AllowanceScope::Project,
-                    1_000,
-                )
+                .grant(Some(destination), AllowanceScope::Project, 1_000)
                 .await
         }
     });
@@ -2763,12 +2652,9 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
     assert_eq!(adopted.len(), 1);
 
     let (controller, _root) = live(&project, launch.live_policy_plan(Some(file)));
-    let refusals = live_refusals();
     // Queued before adoption, on the configured-only plan.
     let queued = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.15/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2828,19 +2714,12 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
 #[tokio::test]
 async fn live_tables_are_bounded_and_refused_with_a_reason() {
     let (controller, _root) = live(&live_project("m08"), live_plan(&[], false));
-    let refusals = live_refusals();
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     for index in 0..256u32 {
         let destination = format!("tcp://[10.{}.{}.1/32]:443", index / 256, index % 256);
         let result = controller
-            .grant(
-                &refusals,
-                None,
-                Some(&destination),
-                AllowanceScope::Session,
-                1_000,
-            )
+            .grant(Some(&destination), AllowanceScope::Session, 1_000)
             .await;
         assert!(
             matches!(result, GrantResult::Applied { .. }),
@@ -2849,8 +2728,6 @@ async fn live_tables_are_bounded_and_refused_with_a_reason() {
     }
     let refused = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[192.0.2.99/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2952,8 +2829,6 @@ async fn effective_egress_marks_status_by_revision() {
 
     let granted = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2985,13 +2860,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
         crate::network::plan_for_tests(&["tcp://a.example:443", "tcp://b.example:8443"], false);
     let (controller, _root) = live(&project, launch.live_policy_plan(None));
     let queued = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("tcp://a.example:8443"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("tcp://a.example:8443"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(queued, GrantResult::QueuedForBoot { .. }),
@@ -3067,13 +2936,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
         crate::network::plan_for_tests(&["tcp://a.example:443", "tcp://b.example:8443"], false);
     let (controller, _root) = live(&project, launch.live_policy_plan(None));
     let queued = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("tcp://a.example:8443"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("tcp://a.example:8443"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(queued, GrantResult::QueuedForBoot { .. }),
@@ -3121,13 +2984,7 @@ async fn effective_egress_tracks_grant_and_revoke() {
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     let granted = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(granted, GrantResult::Applied { revision: 2, .. }),
@@ -3211,8 +3068,6 @@ async fn effective_egress_writes_nothing() {
     controller.attach_updater(recorder.updater());
     let recorded = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Project,
             1_000,
@@ -3314,8 +3169,9 @@ fn refusal_record(ip: &str, port: u16) -> microsandbox::logs::NetworkLogRecord {
     }
 }
 
-/// A live feed holding one address refusal, and the ID it coalesced to.
-fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String) {
+/// A live feed holding one address refusal, the ID it coalesced to and the
+/// allowance spelling the CLI would send for it.
+fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String, String) {
     let refusals = live_refusals();
     let mut dirty = false;
     assert!(
@@ -3324,13 +3180,15 @@ fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String) {
             .is_some()
     );
     let snapshot = refusals.snapshot();
-    let id = snapshot
+    let entry = snapshot
         .entries
         .first()
-        .expect("the refusal is in the feed")
-        .id
-        .clone();
-    (refusals, id)
+        .expect("the refusal is in the feed");
+    let id = entry.id.clone();
+    let destination = crate::allowances::grantable_destination(entry)
+        .expect("the refusal is grantable")
+        .to_string();
+    (refusals, id, destination)
 }
 
 #[tokio::test]
@@ -3342,7 +3200,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan);
-    let (refusals, id) = feed_with_refusal("203.0.113.10", 443);
+    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3352,9 +3210,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     controller.attach_updater(updater);
     let cli = controller
         .grant(
-            &refusals,
-            Some(&id),
-            None,
+            Some(&destination),
             crate::allowances::AllowanceScope::Session,
             0,
         )
@@ -3390,7 +3246,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan);
-    let (refusals, id) = feed_with_refusal("203.0.113.10", 443);
+    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3415,9 +3271,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     );
     let cli = controller
         .grant(
-            &refusals,
-            Some(&id),
-            None,
+            Some(&destination),
             crate::allowances::AllowanceScope::Session,
             0,
         )

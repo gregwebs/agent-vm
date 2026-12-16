@@ -75,8 +75,8 @@ pub(crate) enum NextLaunchReason {
 pub(crate) enum GrantRefusalReason {
     HostProxyInUse,
     InterceptedPortsFixedAtLaunch,
-    /// The named refusal does not exist in this session, or cannot become an
-    /// allowance.
+    /// The request names no destination, its spelling is not an allowance, or
+    /// the named refusal does not exist in this session or cannot become one.
     NotAllowable {
         message: String,
     },
@@ -583,8 +583,6 @@ impl LiveAllowances {
     /// skips it — that is the session's own answer, given while its question was up.
     pub(crate) async fn grant(
         &self,
-        live_refusals: &LiveRefusals,
-        id: Option<&str>,
         destination: Option<&str>,
         scope: AllowanceScope,
         now_ms: i64,
@@ -593,9 +591,22 @@ impl LiveAllowances {
         if self.ending() {
             return self.ended_refusal();
         }
-        let destination = match resolve_entry(live_refusals, id, destination) {
-            Ok(entry) => entry,
-            Err(reason) => return GrantResult::Refused { reason },
+        let Some(text) = destination else {
+            return GrantResult::Refused {
+                reason: GrantRefusalReason::NotAllowable {
+                    message: "the request names no destination".to_owned(),
+                },
+            };
+        };
+        let destination = match Allowance::parse(text) {
+            Ok(destination) => destination,
+            Err(error) => {
+                return GrantResult::Refused {
+                    reason: GrantRefusalReason::NotAllowable {
+                        message: format!("{error}"),
+                    },
+                };
+            }
         };
         self.grant_locked(&destination, scope, now_ms).await
     }
@@ -643,7 +654,7 @@ impl LiveAllowances {
         now_ms: i64,
     ) -> PromptGrant {
         let _op = self.op_lock.lock().await;
-        let destination = match resolve_entry(live_refusals, Some(id), None) {
+        let destination = match resolve_entry(live_refusals, id) {
             Ok(destination) => destination,
             Err(reason) => return PromptGrant::Reached(GrantResult::Refused { reason }),
         };
@@ -1457,27 +1468,12 @@ fn holds_locked(state: &State, destination: &Allowance) -> bool {
         .any(|entry| entry.destination() == destination)
 }
 
-/// Resolve the destination one `grant` request names.
+/// Resolve the destination one refusal ID names in this session's live feed,
+/// through the same [`grantable_destination`] gate.
 ///
-/// The CLI normally resolves `<ID>` itself and sends the spelling, so a refusal
-/// it cannot grant never reaches the socket. A request that names only the ID is
-/// answered here from the session's own live feed, through the same
-/// [`grantable_destination`] gate.
-fn resolve_entry(
-    live_refusals: &LiveRefusals,
-    id: Option<&str>,
-    destination: Option<&str>,
-) -> Result<Allowance, GrantRefusalReason> {
-    if let Some(text) = destination {
-        return Allowance::parse(text).map_err(|error| GrantRefusalReason::NotAllowable {
-            message: format!("{error}"),
-        });
-    }
-    let Some(id) = id else {
-        return Err(GrantRefusalReason::NotAllowable {
-            message: "the request names neither a refusal ID nor a destination".to_owned(),
-        });
-    };
+/// The access prompt answers a refusal by ID; the socket's `grant` names a
+/// destination directly.
+fn resolve_entry(live_refusals: &LiveRefusals, id: &str) -> Result<Allowance, GrantRefusalReason> {
     let snapshot = live_refusals.snapshot();
     let entry: Option<&RefusalEntry> = snapshot.entries.iter().find(|entry| entry.id == id);
     let Some(entry) = entry else {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 use microsandbox::Sandbox;
 
-use crate::refusal::feed::{self, LiveRefusals};
+use crate::refusal::feed;
 
 use super::{EXCHANGE_TIMEOUT, LiveSession, Reply, Request, error, exchange, notice};
 
@@ -70,7 +70,6 @@ impl LiveSession {
 pub(super) async fn handle_request(
     version: u32,
     request: &Request,
-    live: &LiveRefusals,
     allowances: &crate::allowances::LiveAllowances,
 ) -> Reply {
     match request.op.as_str() {
@@ -86,13 +85,7 @@ pub(super) async fn handle_request(
                 },
             };
             let result = allowances
-                .grant(
-                    live,
-                    request.id.as_deref(),
-                    request.destination.as_deref(),
-                    scope,
-                    feed::now_ms(),
-                )
+                .grant(request.destination.as_deref(), scope, feed::now_ms())
                 .await;
             Reply::Grant { v: version, result }
         }

@@ -745,11 +745,9 @@ struct VersionProbe {
 struct Request {
     v: u32,
     op: String,
-    /// `grant`: the refusal to allow. `revoke`: unused.
-    #[serde(default)]
-    id: Option<String>,
     /// `grant`/`revoke`: the allowance spelling. The CLI resolves `<ID>` to this
     /// before sending, so a refusal it cannot grant never reaches the socket.
+    /// A `grant` that names none is refused.
     #[serde(default)]
     destination: Option<String>,
     /// `grant`: `session` (default) or `project`. `revoke`: `session`,
@@ -1017,7 +1015,7 @@ async fn handle_connection(
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
         (2..=4, "grant" | "revoke" | "allowances") => {
-            let reply = mutations::handle_request(version, &request, &live, &allowances).await;
+            let reply = mutations::handle_request(version, &request, &allowances).await;
             let _ = write_reply(&mut writer, &reply).await;
         }
         (3..=4, "egress") => {

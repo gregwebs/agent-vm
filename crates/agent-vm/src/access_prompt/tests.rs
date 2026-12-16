@@ -257,7 +257,6 @@ async fn a_lagged_answers_channel_closes_only_what_was_actually_answered() {
     // `recheck_answers` through `handle_feed`, both ways.
     let (feed, _root) = feed();
     let allowances = Arc::clone(&feed.allowances);
-    let refusals = Arc::clone(&feed.refusals);
     let size = Size { rows: 30, cols: 80 };
     let mut prompt = Prompt::start(feed, size, relay::Timings::default());
     let now = Instant::now();
@@ -306,8 +305,6 @@ async fn a_lagged_answers_channel_closes_only_what_was_actually_answered() {
     let destination = crate::allowances::grantable_destination(&entry).expect("grantable");
     let grant = allowances
         .grant(
-            &refusals,
-            None,
             Some(&destination.to_string()),
             crate::allowances::AllowanceScope::Session,
             0,
@@ -487,8 +484,8 @@ async fn an_ignored_refusal_never_becomes_a_question() {
             "agy",
         )])),
     );
-    let refusals = Arc::clone(&feed.refusals);
     let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let refusals = Arc::clone(&prompt.feed.refusals);
     let mut dirty = false;
     let at = crate::refusal::feed::now_ms();
     for name in ["play.googleapis.com", "announced.example"] {
@@ -639,13 +636,10 @@ async fn an_ungrantable_refusal_is_declined_and_an_answered_one_is_answered() {
     let mut entry = refusal();
     entry.count = 2;
     let destination = crate::allowances::grantable_destination(&entry).expect("grantable");
-    let refusals = Arc::clone(&prompt.feed.refusals);
     prompt
         .feed
         .allowances
         .grant(
-            &refusals,
-            None,
             Some(&destination.to_string()),
             crate::allowances::AllowanceScope::Session,
             0,
