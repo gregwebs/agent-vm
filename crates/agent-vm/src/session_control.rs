@@ -113,13 +113,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One launch's refusal feed, socket and log.
-///
-/// Constructed before `Sandbox::create` (AC9) so a session that is still
-/// starting cannot miss a change aimed at it, and torn down from exactly one
-/// place ([`crate::teardown::ExecTeardown::before_remove`]).
-/// Explicit setup for [`LiveSession::start`] — no hidden construction and no
-/// production default (Ruling 1, B3, M1).
+/// Explicit test setup for [`LiveSession::start`] — no hidden construction and
+/// no production default (Ruling 1, B3, M1). Production goes through
+/// [`crate::session_egress::SessionEgress::boot`] and `start_with`.
+#[cfg(test)]
 pub(crate) struct LiveSetup<'a> {
     pub(crate) project: &'a crate::project::ProjectDir,
     pub(crate) store: crate::allowances::StoreHandle,
@@ -128,6 +125,8 @@ pub(crate) struct LiveSetup<'a> {
     /// the feed decides which attempts are announced, and the log's rows carry the
     /// mark, so no later mutation path exists (that is #904).
     pub(crate) ignores: crate::ignores::DeclaredIgnores,
+    pub(crate) adopted: &'a [crate::allowances::ProjectAllowance],
+    pub(crate) narrowing: crate::effective_egress::EgressNarrowing,
 }
 
 pub(crate) struct LiveSession {
@@ -153,15 +152,20 @@ pub(crate) struct LiveSession {
     open: Mutex<Option<Opener>>,
     running: Mutex<Option<Running>>,
     following: Mutex<Option<Following>>,
+    /// The scheduled boot-to-runtime attach task this session owns. Its
+    /// cancellation is the session's abandonment flag in `allowances`; dropping
+    /// the handle never waits on `op_lock`.
+    attach_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     finished: AtomicBool,
-    /// What narrows this session's egress, recorded once the credential plan
-    /// exists (#631). Empty until then, and the header says `(starting)`.
-    narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>,
-    /// A test-only observer of this session's real boundary calls. Absent from
-    /// every production build: the slot and both call sites are `cfg(test)`, so
-    /// nothing here can echo a desired action back to a caller.
+    /// A test-only observer of this session's real boundary calls. Shared behind
+    /// an `Arc` so a spawned attach task's submitter observes the same installed
+    /// observer as the notifier/finish hooks. Absent from every production build.
     #[cfg(test)]
-    observer: Mutex<Option<SessionObserver>>,
+    observer: Arc<Mutex<Option<SessionObserver>>>,
+    /// Test-only gate delaying the scheduled attach task before it takes
+    /// `op_lock`, so lifecycle tests can win the lock with teardown.
+    #[cfg(test)]
+    attach_gate: Mutex<Option<ScheduledAttachGate>>,
 }
 
 /// What a session tells a test observer, at the moment it happens.
@@ -169,6 +173,9 @@ pub(crate) struct LiveSession {
 pub(crate) enum Observation<'a> {
     /// The real notifier was started with this launch and prompt mode.
     Notifier(&'a crate::notify::Launch, crate::notify::PromptMode),
+    /// One controller-generated allowance warning was submitted at the shared
+    /// nonblocking seam under `op_lock`.
+    AllowanceNotice(&'a str),
     /// `finish` returned from the notifier's teardown, so the session is over.
     Finished,
 }
@@ -177,11 +184,68 @@ pub(crate) enum Observation<'a> {
 #[cfg(test)]
 pub(crate) type SessionObserver = Box<dyn Fn(Observation<'_>) + Send + Sync>;
 
-/// What a bound socket needs to be served and then closed.
+/// Test-only gate in the production scheduled-attach spawn path.
+#[cfg(test)]
+pub(super) struct ScheduledAttachGate {
+    pub(super) started_tx: watch::Sender<bool>,
+    pub(super) release_rx: watch::Receiver<bool>,
+    pub(super) completed_tx: watch::Sender<bool>,
+}
+
+/// Test handle observing and releasing [`ScheduledAttachGate`].
+#[cfg(test)]
+pub(crate) struct ScheduledAttachHandle {
+    pub(crate) started_rx: watch::Receiver<bool>,
+    pub(crate) release_tx: Option<watch::Sender<bool>>,
+    pub(crate) completed_rx: watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl ScheduledAttachHandle {
+    pub(crate) async fn wait_started(&mut self) {
+        let _ = self.started_rx.wait_for(|started| *started).await;
+    }
+
+    pub(crate) async fn wait_completed(&mut self) {
+        let _ = self.completed_rx.wait_for(|completed| *completed).await;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScheduledAttachHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// What a bound socket needs to be served and then closed. `socket` is the
+/// movable RAII unlink owner carried from publish through the serve task.
 struct Running {
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
-    socket: PathBuf,
+    socket: SocketPath,
+}
+
+/// Outcome of the synchronous bind/publish attempt, before the read closure.
+enum BindingOutcome {
+    Published {
+        dir: SessionsDir,
+        snapshot: SessionSnapshot,
+        published: PublishedSocket,
+    },
+    WithDir {
+        dir: SessionsDir,
+        info: SessionInfo,
+    },
+    Degraded {
+        info: SessionInfo,
+    },
 }
 
 /// A running follower.
@@ -190,12 +254,43 @@ struct Following {
     task: tokio::task::JoinHandle<Option<microsandbox::logs::LogCursor>>,
 }
 
+/// If `finish` is cancelled before settlement completes, cancellation signals
+/// abandonment immediately without waiting on `op_lock`; abandonment is terminal
+/// for new session-local mutations and updater installation. Once settlement
+/// completes, its submitted notices stand and later teardown cancellation does
+/// not withdraw it.
+struct SettlementAbandon<'a> {
+    live: &'a LiveSession,
+    settled: bool,
+}
+
+impl Drop for SettlementAbandon<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.live.abandon_attachment();
+        }
+    }
+}
+
 impl LiveSession {
-    /// Reserve a session ID, bind the socket and open the log.
+    /// Bind/publish the control socket, then run the synchronous egress read
+    /// closure exactly once, then spawn the serve task if a socket exists.
     ///
-    /// Never fails: a launch whose refusal record cannot be kept still runs, with
-    /// one notice saying what is missing.
-    pub(crate) async fn start(session: &ProjectSession, setup: LiveSetup<'_>) -> Self {
+    /// AC9: a published listening socket is visible before the store read. A
+    /// degraded bind still reads the store and adopts recorded allowances (R6).
+    /// There is no `.await` here, so the production publish-to-handoff path has no
+    /// cancellation window; the armed [`SocketPath`] guard unlinks the hidden or
+    /// visible name if any later step unwinds or fails. A pre-handoff unwind
+    /// guarantees that unlink only, not socket-last order relative to the outer
+    /// image and credential resources.
+    pub(crate) fn start_with(
+        session: &ProjectSession,
+        ignores: crate::ignores::DeclaredIgnores,
+        prepare: impl FnOnce() -> (
+            Arc<crate::allowances::LiveAllowances>,
+            crate::effective_egress::EgressNarrowing,
+        ),
+    ) -> Self {
         let path = session.sessions_dir();
         let info = SessionInfo {
             id: SessionId::generate(),
@@ -203,13 +298,98 @@ impl LiveSession {
             started_ms: feed::now_ms(),
             socket: false,
         };
-        let allowances =
-            crate::allowances::LiveAllowances::new(setup.project, setup.store, setup.plan);
-        let dir = match SessionsDir::open_or_create(&path) {
+        let outcome = Self::bind_outcome(&path, info);
+        let (allowances, narrowing) = prepare();
+        match outcome {
+            BindingOutcome::Published {
+                dir,
+                snapshot,
+                published,
+            } => {
+                let listening = LiveRefusals::new(
+                    SessionRefusals::resume(snapshot.clone()).with_ignores(ignores),
+                );
+                let persister = Persister::new(dir);
+                let running = published.into_running(
+                    Arc::clone(&listening),
+                    Arc::clone(&allowances),
+                    Arc::new(narrowing),
+                );
+                Self {
+                    info: snapshot.info,
+                    allowances,
+                    live: Some(listening),
+                    persister: Some(persister),
+                    hint: Arc::new(Hint::new()),
+                    notifications_off: Arc::new(Hint::notifications_off()),
+                    notifier: Mutex::new(None),
+                    open: Mutex::new(None),
+                    running: Mutex::new(Some(running)),
+                    following: Mutex::new(None),
+                    attach_task: Mutex::new(None),
+                    finished: AtomicBool::new(false),
+                    #[cfg(test)]
+                    observer: Arc::new(Mutex::new(None)),
+                    #[cfg(test)]
+                    attach_gate: Mutex::new(None),
+                }
+            }
+            BindingOutcome::WithDir { dir, info } => {
+                let live =
+                    LiveRefusals::new(SessionRefusals::new(info.clone()).with_ignores(ignores));
+                let persister = Persister::new(dir);
+                // The session's empty record is written now, so `access --session`
+                // can name a session that exists but has refused nothing yet.
+                persister.post(live.snapshot());
+                Self {
+                    info,
+                    allowances,
+                    live: Some(live),
+                    persister: Some(persister),
+                    hint: Arc::new(Hint::new()),
+                    notifications_off: Arc::new(Hint::notifications_off()),
+                    notifier: Mutex::new(None),
+                    open: Mutex::new(None),
+                    running: Mutex::new(None),
+                    following: Mutex::new(None),
+                    attach_task: Mutex::new(None),
+                    finished: AtomicBool::new(false),
+                    #[cfg(test)]
+                    observer: Arc::new(Mutex::new(None)),
+                    #[cfg(test)]
+                    attach_gate: Mutex::new(None),
+                }
+            }
+            BindingOutcome::Degraded { info } => Self {
+                info,
+                allowances,
+                live: None,
+                persister: None,
+                hint: Arc::new(Hint::new()),
+                notifications_off: Arc::new(Hint::notifications_off()),
+                notifier: Mutex::new(None),
+                open: Mutex::new(None),
+                running: Mutex::new(None),
+                following: Mutex::new(None),
+                attach_task: Mutex::new(None),
+                finished: AtomicBool::new(false),
+                #[cfg(test)]
+                observer: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                attach_gate: Mutex::new(None),
+            },
+        }
+    }
+
+    /// Reserve a session ID, bind/publish a hidden socket, or degrade with its
+    /// existing detached warning. No fallible result escapes: a launch always
+    /// continues to the store read and the session.
+    fn bind_outcome(path: &Path, info: SessionInfo) -> BindingOutcome {
+        let dir = match SessionsDir::open_or_create(path) {
             Ok(dir) => dir,
             Err(error) => {
                 notice(format!("==> Refusals are not recorded: {error}"));
-                return Self::degraded(info, allowances);
+                return BindingOutcome::Degraded { info };
             }
         };
         let socket = dir.socket_path(&info.id);
@@ -221,15 +401,13 @@ impl LiveSession {
                  socket path allows. Set a shorter AGENT_VM_STATE_DIR to get live refusals.",
                 crate::one_line::path(&socket)
             ));
-            return Self::with_dir(
-                &dir,
-                SessionInfo {
+            return BindingOutcome::WithDir {
+                dir,
+                info: SessionInfo {
                     socket: false,
                     ..info
                 },
-                allowances,
-                &setup.ignores,
-            );
+            };
         }
 
         // Binding happens inside the reservation, so a name another session still
@@ -239,142 +417,73 @@ impl LiveSession {
             match dir.reserve(info.started_ms, info.pid, true, |id| Hidden::bind(&dir, id)) {
                 Ok(Some(reserved)) => reserved,
                 Ok(None) => {
-                    // Only the *live view* is lost: the session keeps its log, and
-                    // the persister below writes through it on its first attempt, so
-                    // "not recorded" would be wrong.
                     notice(
                         "==> Refusals are not served live: another session holds this project's \
                      refusal log lock. They are still recorded once the lock is free.",
                     );
-                    return Self::with_dir(
-                        &dir,
-                        SessionInfo {
+                    return BindingOutcome::WithDir {
+                        dir,
+                        info: SessionInfo {
                             socket: false,
                             ..info
                         },
-                        allowances,
-                        &setup.ignores,
-                    );
+                    };
                 }
                 Err(error) => {
                     notice(format!(
                         "==> Refusals are recorded but not served live: {error:#}"
                     ));
-                    return Self::with_dir(
-                        &dir,
-                        SessionInfo {
+                    return BindingOutcome::WithDir {
+                        dir,
+                        info: SessionInfo {
                             socket: false,
                             ..info
                         },
-                        allowances,
-                        &setup.ignores,
-                    );
+                    };
                 }
             };
-        let bound_socket = dir.socket_path(&reserved.snapshot.info.id);
-        let listener = match reserved.bound.publish() {
-            Ok(listener) => listener,
+        let published = reserved.bound.publish();
+        match published {
+            Ok(published) => BindingOutcome::Published {
+                dir,
+                snapshot: reserved.snapshot,
+                published,
+            },
             Err(error) => {
                 notice(format!(
                     "==> Refusals are recorded but not served live: {error:#}"
                 ));
                 // The session is left with no socket, and with *its own* reserved
                 // ID: writing the unreserved one would orphan the reservation.
-                return Self::with_dir(
-                    &dir,
-                    SessionInfo {
+                BindingOutcome::WithDir {
+                    dir,
+                    info: SessionInfo {
                         socket: false,
                         ..reserved.snapshot.info
                     },
-                    allowances,
-                    &setup.ignores,
-                );
+                }
             }
-        };
-        let listening = LiveRefusals::new(
-            SessionRefusals::resume(reserved.snapshot.clone()).with_ignores(setup.ignores.clone()),
-        );
-        let persister = Persister::new(dir.clone());
-        let (stop, receiver) = watch::channel(false);
-        let narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>> =
-            Arc::default();
-        let task = tokio::spawn(serve(
-            listener,
-            Arc::clone(&listening),
-            Arc::clone(&allowances),
-            Arc::clone(&narrowing),
-            receiver,
-        ));
-        Self {
-            info: reserved.snapshot.info,
-            allowances: Arc::clone(&allowances),
-            live: Some(listening),
-            persister: Some(persister),
-            hint: Arc::new(Hint::new()),
-            notifications_off: Arc::new(Hint::notifications_off()),
-            notifier: Mutex::new(None),
-            open: Mutex::new(None),
-            running: Mutex::new(Some(Running {
-                stop,
-                task,
-                socket: bound_socket,
-            })),
-            following: Mutex::new(None),
-            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Test-only synchronous wrapper over [`Self::start_with`] with explicit
+    /// setup, so existing fixtures keep one construction path.
+    #[cfg(test)]
+    pub(crate) fn start(session: &ProjectSession, setup: LiveSetup<'_>) -> Self {
+        let LiveSetup {
+            project,
+            store,
+            plan,
+            ignores,
+            adopted,
             narrowing,
-            #[cfg(test)]
-            observer: Mutex::new(None),
-        }
-    }
-
-    fn degraded(info: SessionInfo, allowances: Arc<crate::allowances::LiveAllowances>) -> Self {
-        Self {
-            info,
-            allowances,
-            live: None,
-            persister: None,
-            hint: Arc::new(Hint::new()),
-            notifications_off: Arc::new(Hint::notifications_off()),
-            notifier: Mutex::new(None),
-            open: Mutex::new(None),
-            running: Mutex::new(None),
-            following: Mutex::new(None),
-            finished: AtomicBool::new(false),
-            narrowing: Arc::default(),
-            #[cfg(test)]
-            observer: Mutex::new(None),
-        }
-    }
-
-    /// The log without a socket: the feed still runs, `access` still lists it.
-    fn with_dir(
-        dir: &SessionsDir,
-        info: SessionInfo,
-        allowances: Arc<crate::allowances::LiveAllowances>,
-        ignores: &crate::ignores::DeclaredIgnores,
-    ) -> Self {
-        let live =
-            LiveRefusals::new(SessionRefusals::new(info.clone()).with_ignores(ignores.clone()));
-        let persister = Persister::new(dir.clone());
-        // The session's empty record is written now, so `access --session` can
-        // name a session that exists but has refused nothing yet.
-        persister.post(live.snapshot());
-        Self {
-            info,
-            allowances,
-            live: Some(live),
-            persister: Some(persister),
-            hint: Arc::new(Hint::new()),
-            notifications_off: Arc::new(Hint::notifications_off()),
-            notifier: Mutex::new(None),
-            open: Mutex::new(None),
-            running: Mutex::new(None),
-            following: Mutex::new(None),
-            finished: AtomicBool::new(false),
-            narrowing: Arc::default(),
-            #[cfg(test)]
-            observer: Mutex::new(None),
-        }
+        } = setup;
+        Self::start_with(session, ignores, move || {
+            (
+                crate::allowances::LiveAllowances::new(project, store, plan, adopted),
+                narrowing,
+            )
+        })
     }
 
     /// The session's own ID. Read by the teardown tests and by any caller that
@@ -388,7 +497,46 @@ impl LiveSession {
     /// shared with the runner.
     #[cfg(test)]
     pub(crate) fn observe_for_tests(&mut self, observer: SessionObserver) {
-        self.observer = Mutex::new(Some(observer));
+        *lock(&self.observer) = Some(observer);
+    }
+
+    /// Arm the scheduled-attach task gate for the next `follow`/scheduled attach.
+    #[cfg(test)]
+    pub(crate) fn arm_scheduled_attach_gate(&self) -> ScheduledAttachHandle {
+        let (started_tx, started_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        let (completed_tx, completed_rx) = watch::channel(false);
+        *lock(&self.attach_gate) = Some(ScheduledAttachGate {
+            started_tx,
+            release_rx,
+            completed_tx,
+        });
+        ScheduledAttachHandle {
+            started_rx,
+            release_tx: Some(release_tx),
+            completed_rx,
+        }
+    }
+
+    /// The shared nonblocking allowance-warning submitter: production detaches
+    /// the existing notice writer; tests also observe the submission at this seam.
+    /// Batch admission is fenced once at `LiveAllowances::submit_warnings`.
+    pub(crate) fn allowance_notice_submitter(&self) -> crate::allowances::AllowanceNoticeSubmitter {
+        #[cfg(test)]
+        let observer = Arc::clone(&self.observer);
+        Arc::new(move |warning: &str| {
+            notice(format!("==> {warning}"));
+            #[cfg(test)]
+            if let Some(observer) = lock(&observer).as_ref() {
+                observer(Observation::AllowanceNotice(warning));
+            }
+        })
+    }
+
+    /// Abandon the scheduled attach and fence late notices without waiting on
+    /// `op_lock`. A dispatched runtime swap is not promised to be undone.
+    fn abandon_attachment(&self) {
+        self.allowances.abandon_attachment();
     }
 
     /// The prompt's view of this session (#501 slice 3), or `None` when the feed is
@@ -444,13 +592,6 @@ impl LiveSession {
         *lock(&self.notifier) = handle;
     }
 
-    /// Record what narrows this session's egress, once its credential plan
-    /// exists (#631). Set once: the credential plan is built once per launch.
-    pub(crate) fn record_narrowing(&self, narrowing: crate::effective_egress::EgressNarrowing) {
-        let first = self.narrowing.set(narrowing).is_ok();
-        debug_assert!(first, "a launch records its narrowing once");
-    }
-
     /// This session's live refusal feed, so a test can ingest one refusal and see
     /// it through the control socket.
     #[cfg(test)]
@@ -464,9 +605,9 @@ impl LiveSession {
     /// following before it has written anything is the only way not to lose the
     /// first refusal.
     pub(crate) fn follow(&self, sandbox: &Sandbox) {
-        // The runtime is attached before the early return below: a session whose
-        // refusal feed is degraded still launched a sandbox, and `access allow`
-        // must still be able to swap its policy.
+        // `follow` schedules attachment before the early return below, without
+        // waiting for it: a session whose refusal feed is degraded still launched
+        // a sandbox, and `access allow` must still be able to swap its policy.
         self.attach_allowance_updater(sandbox);
         let (Some(live), Some(persister)) = (self.live.as_ref().cloned(), self.persister.as_ref())
         else {
@@ -503,6 +644,12 @@ impl LiveSession {
     /// what makes `ended` classification and grant refusal effective immediately, so
     /// no banner can offer a grant this session would refuse. Idempotent, because
     /// teardown can arrive twice.
+    ///
+    /// Settlement of a pending boot queue happens in `end_mutations_and_settle`
+    /// under `op_lock`; the final persistence wait is bounded (`FINAL_WAIT` via
+    /// `spawn_blocking`) and the finish notifier posts only when that write
+    /// persisted. Only `Drop` owns the unawaited best-effort final post and never
+    /// awaits `op_lock`.
     pub(crate) async fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
@@ -513,7 +660,14 @@ impl LiveSession {
         // acceptances the session actually made. The cost of taking the lock is
         // bounded by an in-flight runtime swap, which is the wait the operator's own
         // `access allow` already has.
-        self.allowances.end_mutations().await;
+        let mut settlement = SettlementAbandon {
+            live: self,
+            settled: false,
+        };
+        self.allowances
+            .end_mutations_and_settle(&self.allowance_notice_submitter())
+            .await;
+        settlement.settled = true;
         let Some(live) = self.live.clone() else {
             self.close_socket().await;
             // No feed, so `start_notifier` started nothing.
@@ -616,9 +770,11 @@ impl LiveSession {
     async fn close_socket(&self) {
         let running = lock(&self.running).take();
         if let Some(running) = running {
-            let _ = running.stop.send(true);
-            let _ = tokio::time::timeout(CONNECTION_GRACE + EXCHANGE_TIMEOUT, running.task).await;
-            let _ = std::fs::remove_file(&running.socket);
+            let Running { stop, task, socket } = running;
+            let _ = stop.send(true);
+            let _ = tokio::time::timeout(CONNECTION_GRACE + EXCHANGE_TIMEOUT, task).await;
+            // The guard stays alive across the join and unlinks only after it.
+            drop(socket);
         }
     }
 }
@@ -628,23 +784,117 @@ fn peer_is_allowed(peer_uid: u32, euid: u32) -> bool {
     peer_uid == euid
 }
 
+/// Owns one socket pathname and unlinks it best-effort on drop.
+///
+/// Armed only after our own `bind(2)` succeeds, so a colliding `AddrInUse` name
+/// belonging to another process is never touched.
+struct SocketPath(PathBuf);
+
+impl SocketPath {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn set_path(&mut self, path: PathBuf) {
+        self.0 = path;
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A socket bound but not yet announced: the hidden name, and the name it will
 /// be renamed to.
 ///
-/// Tokio's `UnixListener::bind` is `bind()` then `listen()`. A `connect` that
-/// lands between the two gets `ECONNREFUSED`, and [`discover`] reads a refused
-/// connection as a stale socket and unlinks it — so the session would spend its
-/// whole life reading `ended (unclean)` and `access` could never reach it. Bound
-/// under `<sid>.sock.tmp`, listened, chmodded and *then* renamed, the visible name
-/// never exists in a not-listening state. The rename is also what lets the mode be
-/// set before anything can connect.
-///
-/// Discovery ignores the hidden name for free: it only ever considers a name that
-/// ends in `.sock` whose stem is 8 hex, and `deadbeef.sock.tmp` is neither.
+/// Bound under `<sid>.sock.tmp`, listened, chmodded and *then* renamed, so the
+/// visible name never exists in a not-listening state. The rename is also what
+/// lets the mode be set before anything can connect. `Hidden` has no `Drop` impl
+/// so its listener and movable `SocketPath` guard can move into `PublishedSocket`.
 struct Hidden {
     listener: UnixListener,
-    tmp: PathBuf,
-    path: PathBuf,
+    tmp: SocketPath,
+    visible: PathBuf,
+}
+
+/// A published listening socket with its pathname guard, ready to be moved into
+/// [`Running`].
+struct PublishedSocket {
+    listener: UnixListener,
+    path: SocketPath,
+}
+
+impl PublishedSocket {
+    fn into_running(
+        self,
+        live: Arc<LiveRefusals>,
+        allowances: Arc<crate::allowances::LiveAllowances>,
+        narrowing: Arc<crate::effective_egress::EgressNarrowing>,
+    ) -> Running {
+        let Self { listener, path } = self;
+        let (stop, receiver) = watch::channel(false);
+        let task = tokio::spawn(serve(listener, live, allowances, narrowing, receiver));
+        Running {
+            stop,
+            task,
+            socket: path,
+        }
+    }
+}
+
+/// Create the Unix stream socket with close-on-exec and nonblocking set. Linux
+/// and Android use atomic creation flags; other Unix platforms fall back to
+/// `fcntl` and both paths verify the final flags.
+fn create_unix_stream_fd() -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::net::{SocketFlags, socket_with};
+        socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use rustix::io::{FdFlags, fcntl_setfd};
+        let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+            .map_err(std::io::Error::from)?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+        let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
+        fcntl_setfl(&fd, flags | OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+        Ok(fd)
+    }
+}
+
+/// Fail rather than proceed with a socket missing either flag Tokio and the
+/// launcher rely on.
+fn verify_socket_flags(fd: impl std::os::fd::AsFd) -> std::io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use rustix::io::{FdFlags, fcntl_getfd};
+    let describe = fcntl_getfd(&fd).map_err(std::io::Error::from)?;
+    if !describe.contains(FdFlags::CLOEXEC) {
+        return Err(std::io::Error::other(
+            "session control socket is missing close-on-exec",
+        ));
+    }
+    let status = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
+    if !status.contains(OFlags::NONBLOCK) {
+        return Err(std::io::Error::other(
+            "session control socket is missing nonblocking mode",
+        ));
+    }
+    Ok(())
 }
 
 impl Hidden {
@@ -656,45 +906,102 @@ impl Hidden {
     /// Bind and listen under the hidden name. Nothing can dial it under this name,
     /// and nothing can dial the visible name until [`Self::publish`] runs.
     fn bind(dir: &SessionsDir, id: &SessionId) -> std::io::Result<Self> {
-        let tmp = Self::tmp_path(dir, id);
-        let listener = UnixListener::bind(&tmp)?;
+        Self::bind_staged(
+            dir,
+            id,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn bind_staged(
+        dir: &SessionsDir,
+        id: &SessionId,
+        #[cfg(test)] post_bind_fault: Option<std::io::Error>,
+    ) -> std::io::Result<Self> {
+        use rustix::net::{SocketAddrUnix, bind, listen};
+        let tmp_path = Self::tmp_path(dir, id);
+        let address = SocketAddrUnix::new(&tmp_path).map_err(std::io::Error::from)?;
+        let fd = create_unix_stream_fd()?;
+        verify_socket_flags(&fd)?;
+        bind(&fd, &address).map_err(std::io::Error::from)?;
+        // Armed immediately after our own bind succeeds: any later failure drops
+        // this guard and unlinks only the hidden name this process created.
+        let tmp = SocketPath::new(tmp_path);
+        #[cfg(test)]
+        if let Some(error) = post_bind_fault {
+            return Err(error);
+        }
+        // Same backlog the standard library and Mio use for this platform.
+        let backlog = if cfg!(any(
+            target_os = "windows",
+            target_os = "redox",
+            target_os = "espidf",
+            target_os = "horizon"
+        )) {
+            128
+        } else if cfg!(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_vendor = "apple"
+        )) {
+            -1
+        } else {
+            libc::SOMAXCONN
+        };
+        listen(&fd, backlog).map_err(std::io::Error::from)?;
+        let std_listener = std::os::unix::net::UnixListener::from(fd);
+        verify_socket_flags(&std_listener)?;
+        let listener = UnixListener::from_std(std_listener)?;
+        verify_socket_flags(&listener)?;
         Ok(Self {
             listener,
             tmp,
-            path: dir.socket_path(id),
+            visible: dir.socket_path(id),
         })
     }
 
     /// Mode 0600, then rename into place. Both happen while the socket is already
     /// listening, so a client that sees the name can connect.
-    fn publish(self) -> Result<UnixListener> {
+    fn publish(self) -> Result<PublishedSocket> {
         use std::os::unix::fs::PermissionsExt as _;
-        let result = std::fs::set_permissions(&self.tmp, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting the mode of {}", crate::one_line::path(&self.tmp)))
+        let Self {
+            listener,
+            mut tmp,
+            visible,
+        } = self;
+        let result = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting the mode of {}", crate::one_line::path(tmp.path())))
             .and_then(|()| {
-                std::fs::rename(&self.tmp, &self.path).with_context(|| {
+                std::fs::rename(tmp.path(), &visible).with_context(|| {
                     format!(
                         "moving {} to {}",
-                        crate::one_line::path(&self.tmp),
-                        crate::one_line::path(&self.path)
+                        crate::one_line::path(tmp.path()),
+                        crate::one_line::path(&visible)
                     )
                 })
             });
-        if result.is_err() {
-            // The hidden name must not outlive a failed publish: it is not a name
-            // discovery can ever report or clean up.
-            let _ = std::fs::remove_file(&self.tmp);
+        match result {
+            Ok(()) => {
+                tmp.set_path(visible);
+                Ok(PublishedSocket {
+                    listener,
+                    path: tmp,
+                })
+            }
+            // The armed guard still owns the hidden tmp and unlinks it on drop;
+            // the visible path was never created by this process.
+            Err(error) => Err(error),
         }
-        // The listener is returned even for an error so it is closed with `self`.
-        result.map(|()| self.listener)
     }
 }
 
 impl Drop for LiveSession {
     /// Nonblocking: a launch that errors before `create`, or a non-direct
     /// `live_launch_result` failure, never reaches a teardown, so the follower and
-    /// the socket are released here instead. The socket is unlinked by the accept
-    /// loop when it observes the stop.
+    /// the socket are released here instead. The armed `SocketPath` guard unlinks
+    /// the socket; the notify task is never awaited.
     ///
     /// What is still here decides what runs, not the `finished` flag: a `finish`
     /// that was cancelled part-way has already set the flag and left the socket
@@ -702,12 +1009,16 @@ impl Drop for LiveSession {
     /// process's life. The slots are taken out by `finish` as it uses them, so a
     /// completed `finish` leaves nothing for this to repeat.
     ///
-    /// One thing this path deliberately cannot do: close the mutation gate, because
-    /// that needs the operation lock and `Drop` may not await (F1). It is the
-    /// fallback for a launch that never reached a teardown, and the socket is
-    /// unlinked by the time the record below is posted.
+    /// One thing this path deliberately cannot do: close the mutation gate or
+    /// settle a pending boot queue, because that needs the operation lock and
+    /// `Drop` may not await (F1). It still marks attachment abandonment terminal
+    /// without taking `op_lock`, so no new session-local mutation or updater
+    /// installation is admitted after the owner is gone. It is the fallback for
+    /// a launch that never reached a teardown; its final refusal-log post is
+    /// unawaited and best effort, unlike `finish`'s bounded awaited persistence wait.
     fn drop(&mut self) {
         self.finished.store(true, Ordering::SeqCst);
+        self.abandon_attachment();
         if let (Some(live), Some(persister)) = (&self.live, &self.persister) {
             // The final record, so a launch that never reaches a teardown still
             // leaves one that says the session ended. Not waited for: `Drop` may
@@ -723,13 +1034,15 @@ impl Drop for LiveSession {
             let _ = following.stop.send(true);
         }
         if let Some(running) = lock(&self.running).take() {
-            let _ = running.stop.send(true);
+            let Running { stop, task, socket } = running;
+            let _ = stop.send(true);
             // The accept loop exits when it observes the stop, but nothing here
-            // can await it: unlink now, so a launch that errors early leaves no
-            // socket behind for the next `access` to dial. Unlinking a bound
-            // socket is safe — the listener keeps working, and a *new* dial gets
-            // ENOENT, which is what a session that is gone should answer.
-            let _ = std::fs::remove_file(&running.socket);
+            // can await it: the guard unlinks now, so a launch that errors early
+            // leaves no socket behind for the next `access` to dial. Unlinking a
+            // bound socket is safe — the listener keeps working, and a *new* dial
+            // gets ENOENT, which is what a session that is gone should answer.
+            drop(socket);
+            drop(task);
         }
         // The driver's own `Drop` sends its non-blocking stop, in a task, because
         // nothing here may block (F3). Taking the slot first makes the close begin
@@ -758,11 +1071,9 @@ struct VersionProbe {
 struct Request {
     v: u32,
     op: String,
-    /// `grant`: the refusal to allow. `revoke`: unused.
-    #[serde(default)]
-    id: Option<String>,
     /// `grant`/`revoke`: the allowance spelling. The CLI resolves `<ID>` to this
     /// before sending, so a refusal it cannot grant never reaches the socket.
+    /// A `grant` that names none is refused.
     #[serde(default)]
     destination: Option<String>,
     /// `grant`: `session` (default) or `project`. `revoke`: `session`,
@@ -887,7 +1198,7 @@ async fn serve(
     listener: UnixListener,
     live: Arc<LiveRefusals>,
     allowances: Arc<crate::allowances::LiveAllowances>,
-    narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>,
+    narrowing: Arc<crate::effective_egress::EgressNarrowing>,
     mut stop: watch::Receiver<bool>,
 ) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -947,7 +1258,7 @@ async fn handle_connection(
     stream: UnixStream,
     live: Arc<LiveRefusals>,
     allowances: Arc<crate::allowances::LiveAllowances>,
-    narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>,
+    narrowing: Arc<crate::effective_egress::EgressNarrowing>,
     subscribers: Arc<Semaphore>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -1030,16 +1341,15 @@ async fn handle_connection(
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
         (2..=4, "grant" | "revoke" | "allowances") => {
-            let reply = mutations::handle_request(version, &request, &live, &allowances).await;
+            let reply = mutations::handle_request(version, &request, &allowances).await;
             let _ = write_reply(&mut writer, &reply).await;
         }
         (3..=4, "egress") => {
             // Computed per request from memory: session allowances are never
             // written down (ADR-0066).
-            let narrowing = narrowing.get().cloned().unwrap_or_default();
             let reply = Reply::Egress {
                 v: version,
-                egress: allowances.effective_egress(narrowing),
+                egress: allowances.effective_egress(narrowing.as_ref().clone()),
             };
             let _ = write_reply(&mut writer, &reply).await;
         }

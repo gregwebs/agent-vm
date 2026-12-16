@@ -1226,7 +1226,7 @@ pub(crate) fn flock_within(
 
 /// Internal seam: production supplies the real syscall, a no-op checkpoint and
 /// the caller's observer. Tests inject errno sequences, pause after the first
-/// contended attempt as default_selection's *_with_checkpoint helpers do, or
+/// contended attempt as the pin gate's *_with_checkpoint helpers do, or
 /// record the observer's elapsed samples.
 fn flock_within_using(
     wait: Duration,

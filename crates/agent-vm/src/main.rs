@@ -100,6 +100,7 @@ mod secret_store;
 mod secrets;
 mod session;
 mod session_control;
+mod session_egress;
 mod session_runner;
 mod setup;
 mod shell;
@@ -111,6 +112,7 @@ mod test_env;
 #[cfg(test)]
 mod test_fixtures;
 mod tools_cmd;
+mod upgrade;
 mod user;
 mod user_network;
 mod utc;

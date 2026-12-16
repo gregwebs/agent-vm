@@ -22,10 +22,10 @@
 //! result ref is launchable via `agent-vm --image result shell`
 //! ```
 //!
-//! Publication lives in [`crate::image_publish`]; the approval of its result in
-//! [`crate::image_pin::approve_published`]. The launch build
-//! ([`crate::launch_build`]) reuses this export with null stdin, after its
-//! [`probe`] (ADR-0071).
+//! Publication and approval run through one workflow,
+//! [`crate::image_pin::ApprovedPublication`], which owns the exclusive-to-shared
+//! barrier handoff. The launch build ([`crate::launch_build`]) reuses this
+//! export with null stdin, after its [`probe`] (ADR-0071).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -35,7 +35,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_acquire::ImageAdapter;
+use crate::image_pin::{ApprovedPublication, ImageAuthority};
+use crate::image_publish::ResultReference;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use clap::builder::TypedValueParser as _;
@@ -236,28 +238,45 @@ enum Output<'a> {
 /// Build the user's Dockerfile and import the result under `--tag`. Returns the
 /// process exit code.
 pub(crate) async fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
+    crate::msb_preflight::ensure_db_not_ahead().await?;
+    let authority = ImageAuthority::host()?;
+    run_with_authority(authority, args, project).await
+}
+
+/// [`run`] over an injected authority, so in-process tests can supply tempdir
+/// roots and an in-memory archive-exporter adapter.
+pub(crate) async fn run_with_authority(
+    authority: ImageAuthority,
+    args: Args,
+    project: Result<crate::project::ProjectDir>,
+) -> Result<i32> {
     // `main`'s one capture (ADR-0073 D5), taken before the build: this command
     // approves its result under the project it started in, however Docker
     // changes what `getcwd` reports, and a second read could name a second one.
     let project = project?;
-    let target = ImageTarget::resolve().await?;
+    let adapter = authority.acquisition().adapter().clone();
     // HOME and a readable pin store are checked before Docker runs or the
     // archive is published (R9): a damaged store must not cost a build.
-    let scope = crate::image_pin::publication_preflight(&args.tag, &project)?;
-    let staging = target.stage()?;
+    let publication = ApprovedPublication::begin_with(authority, &args.tag, &project).await?;
+    let staging = publication.stage()?;
     let build = DockerBuild {
         dockerfile: args.dockerfile.as_deref().map(Path::as_os_str),
         context: &args.context,
         options: &args.options,
     };
-    let exit = export_archive(&build, staging.writer()?, Stdio::inherit())
-        .await
-        .with_context(|| {
-            format!(
-                "running `docker buildx build` for --tag {}; {DOCKER_STAGE_HINT}",
-                escape_str(args.tag.as_str())
-            )
-        })?;
+    let exit = export_archive_with(
+        adapter.as_ref(),
+        &build,
+        staging.writer()?,
+        Stdio::inherit(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "running `docker buildx build` for --tag {}; {DOCKER_STAGE_HINT}",
+            escape_str(args.tag.as_str())
+        )
+    })?;
     if exit != 0 {
         // A nonzero exporter status is a failure even if complete bytes were
         // written: never import an archive from a command that reported
@@ -269,37 +288,34 @@ pub(crate) async fn run(args: Args, project: Result<crate::project::ProjectDir>)
         return Ok(exit);
     }
 
-    let published = target
-        .publish(staging.path(), &args.tag, PublishPurpose::Approval)
+    publication
+        .publish_and_approve(staging.path(), "importing build result", || {
+            // Committed. The completion notice and its own I/O are reporting,
+            // not part of the commit: the command exits 0 either way.
+            let shown = args.tag.shell_arg();
+            let shell_note = crate::shell::note_parenthetical(&[&shown]);
+            Some(format!(
+                "Imported build result as {shown}; launch it with `--image {shown}`{shell_note}"
+            ))
+        })
         .await
-        .context("importing build result")?;
-    // The command that supplied the bytes is the consent (#391). The read-back
-    // runs only now, after `publish`'s exclusive barrier is released.
-    #[allow(clippy::disallowed_methods)]
-    // `image build --tag` names the result it approves (#391).
-    let report = crate::image_pin::approve_published(&published, &scope).await?;
-    // Committed. The completion notice and its own I/O are reporting, not part
-    // of the commit: the command exits 0 either way.
-    let shown = args.tag.shell_arg();
-    let shell_note = crate::shell::note_parenthetical(&[&shown]);
-    let notice =
-        format!("Imported build result as {shown}; launch it with `--image {shown}`{shell_note}");
-    Ok(crate::image_pin::finish_publication(report, Some(notice)))
 }
 
 /// Run `docker buildx build …` with `archive` as stdout and stderr inherited.
 /// `stdin` is the caller's decision: `image build` inherits it (Docker's own
 /// `-f -`/context-on-stdin), while a launch build passes `Stdio::null()` so a
 /// direct command's input is never consumed (ADR-0061 §9, ADR-0052).
-pub(crate) async fn export_archive(
+pub(crate) async fn export_archive_with(
+    adapter: &dyn ImageAdapter,
     build: &DockerBuild<'_>,
     archive: std::fs::File,
     stdin: Stdio,
 ) -> std::io::Result<i32> {
-    run_status(
+    run_tool(
+        adapter,
         build_command(build, Output::OciArchive),
         stdin,
-        Stdio::from(archive),
+        crate::image_acquire::ToolOutput::File(archive),
     )
     .await
 }
@@ -310,14 +326,19 @@ pub(crate) async fn export_archive(
 ///
 /// A non-zero exit is Docker's verdict on the build and the caller's failure to
 /// report (ADR-0061 §11). Only after a zero exit does the metadata matter.
-pub(crate) async fn probe(build: &DockerBuild<'_>, metadata: &Path) -> std::io::Result<ProbeRun> {
-    let exit = run_status(
+pub(crate) async fn probe_with(
+    adapter: &dyn ImageAdapter,
+    build: &DockerBuild<'_>,
+    metadata: &Path,
+) -> std::io::Result<ProbeRun> {
+    let exit = run_tool(
+        adapter,
         build_command(build, Output::Probe { metadata }),
         // ADR-0061 §9: a launch build never consumes the guest's input.
         Stdio::null(),
         // The image exporter writes nothing there; the launcher's stdout stays the
         // guest's (R18).
-        Stdio::null(),
+        crate::image_acquire::ToolOutput::Null,
     )
     .await?;
     if exit != 0 {
@@ -458,14 +479,24 @@ pub(crate) mod child_exec_barrier {
 
 /// The project route's export: the same `type=oci,dest=-` output as
 /// [`export_archive`], with the child in the held context directory.
+#[cfg(all(test, debug_assertions))]
 pub(crate) async fn export_held(
     build: &HeldBuild<'_>,
     archive: std::fs::File,
 ) -> std::io::Result<i32> {
-    run_status(
+    export_held_with(&crate::image_acquire::ProductionAdapter, build, archive).await
+}
+
+pub(crate) async fn export_held_with(
+    adapter: &dyn ImageAdapter,
+    build: &HeldBuild<'_>,
+    archive: std::fs::File,
+) -> std::io::Result<i32> {
+    run_tool(
+        adapter,
         held_command(build, Output::OciArchive)?,
         Stdio::null(),
-        Stdio::from(archive),
+        crate::image_acquire::ToolOutput::File(archive),
     )
     .await
 }
@@ -474,32 +505,43 @@ pub(crate) async fn export_held(
 /// with the child in the held context directory. Only a zero exit makes the
 /// probe metadata — which the caller reads through the staging capability —
 /// matter.
+#[cfg(all(test, debug_assertions))]
 pub(crate) async fn probe_held(build: &HeldBuild<'_>, metadata: &Path) -> std::io::Result<i32> {
-    run_status(
+    probe_held_with(&crate::image_acquire::ProductionAdapter, build, metadata).await
+}
+
+pub(crate) async fn probe_held_with(
+    adapter: &dyn ImageAdapter,
+    build: &HeldBuild<'_>,
+    metadata: &Path,
+) -> std::io::Result<i32> {
+    run_tool(
+        adapter,
         held_command(build, Output::Probe { metadata })?,
         Stdio::null(),
-        Stdio::null(),
+        crate::image_acquire::ToolOutput::Null,
     )
     .await
 }
 
-/// Run `command` with the caller's `stdin`/`stdout` and stderr inherited,
-/// returning Docker's exit status. The probe and the export differ only in the
-/// descriptors and the output group, so neither can drift on how the child is
-/// wired.
-async fn run_status(
-    mut command: tokio::process::Command,
+/// Run `command` through the injected archive-exporter adapter with the
+/// caller's `stdin`/`stdout` and stderr inherited, returning Docker's exit
+/// status and naming any armed child-exec barrier failure on the parent side.
+async fn run_tool(
+    adapter: &dyn ImageAdapter,
+    command: tokio::process::Command,
     stdin: Stdio,
-    stdout: Stdio,
+    stdout: crate::image_acquire::ToolOutput,
 ) -> std::io::Result<i32> {
-    let status = command
-        .stdin(stdin)
-        .stdout(stdout)
-        .stderr(Stdio::inherit())
-        .status()
+    adapter
+        .run_tool(crate::image_acquire::ToolInvocation {
+            command,
+            stdin,
+            stdout,
+            stderr: Stdio::inherit(),
+        })
         .await
-        .map_err(barrier_failure)?;
-    Ok(crate::msb_cmd::exit_code_from_status(status))
+        .map_err(barrier_failure)
 }
 
 /// Name a child-exec barrier failure on the parent side (M12).
@@ -1503,5 +1545,49 @@ mod tests {
             other => panic!("unexpected test architecture {other}"),
         };
         assert_eq!(host_linux_platform(), expected);
+    }
+
+    /// The archive-exporter adapter seam: an in-process build over tempdir roots
+    /// and the in-memory adapter, with no fake Docker subprocess and no socket
+    /// gate, publishes and approves exactly the fixture archive.
+    #[tokio::test]
+    async fn in_memory_archive_exporter_builds_and_approves_in_process() {
+        use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cache = root.path().join("cache");
+        let project_dir = root.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(&project_dir).unwrap();
+        let adapter = MemoryImageAdapter::new();
+        let fixture = FixtureImage::from_marker("adapter-build");
+        adapter.set_tool_archive(&fixture);
+        let authority = ImageAuthority::rooted(home.clone(), cache.clone(), adapter.clone());
+        let args = Args {
+            tag: "app:dev".parse().unwrap(),
+            dockerfile: None,
+            options: BuildOptions::default(),
+            context: std::ffi::OsString::from("."),
+        };
+        let code = run_with_authority(authority, args, Ok(project))
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let calls = adapter.tool_log();
+        assert_eq!(calls.len(), 1, "one archive export: {calls:?}");
+        assert_eq!(calls[0].argv.first().map(String::as_str), Some("buildx"));
+        let store: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".config/agent-vm/image-pins.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store["pins"][0]["manifest_digest"],
+            serde_json::json!(fixture.manifest_digest)
+        );
+        let cached = microsandbox_image::GlobalCache::new(&cache)
+            .unwrap()
+            .image_metadata_path(&"docker.io/library/app:dev".parse().unwrap());
+        assert!(cached.exists(), "the result was published into the cache");
     }
 }

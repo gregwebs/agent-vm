@@ -34,7 +34,7 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use super::ImageRef;
+use crate::boot_image::ImageRef;
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::project::ProjectDir;
 use crate::project_config_writer::{
@@ -160,7 +160,7 @@ impl clap::builder::TypedValueParser for SetDefaultTargetParser {
 /// creates nothing: it reads the project config through the writer's verified walk
 /// and computes the same edit the write stage will publish, so an unsafe file or a
 /// file this command cannot edit narrowly refuses before any registry request. The
-/// approval check is [`crate::image_pin::preflight_project_default`], which honours a
+/// approval check is [`crate::image_pin::ImageAuthority::preflight_project_default`], which honours a
 /// pending journal and fails closed on damage without recovering anything.
 pub(crate) fn preflight(args: &Args, project: &Result<ProjectDir>) -> Result<()> {
     let project = project.as_ref().map_err(|error| {
@@ -186,7 +186,7 @@ fn preflight_with(home: &Path, project: &ProjectDir, reference: &ImageRef) -> Re
     }
     let existing = store.existing_bytes()?;
     plan(&store, existing.as_deref(), reference)?;
-    crate::image_pin::preflight_project_default(reference, project)
+    crate::image_pin::ImageAuthority::host()?.preflight_project_default(reference, project)
 }
 
 pub(crate) async fn run(args: Args, project: Result<ProjectDir>) -> Result<()> {
@@ -199,7 +199,9 @@ pub(crate) async fn run(args: Args, project: Result<ProjectDir>) -> Result<()> {
     // D3): the pin lock is never held across `config.lock`, and no cache or OCI
     // lock is taken from inside it. The barrier this returns keeps the validated
     // content published until after the commit.
-    let prepared = crate::image_pin::acquire_for_project_default(&args.target.0, &project).await?;
+    let prepared = crate::image_pin::ImageAuthority::host()?
+        .acquire_for_project_default(&args.target.0, &project)
+        .await?;
     let store = ProjectConfigStore::for_project(&home, &project);
     // The snapshot, not the preflight read: this is the base the save must still
     // match. Like the preflight read it creates nothing; `publish` is the one

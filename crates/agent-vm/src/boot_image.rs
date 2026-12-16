@@ -24,9 +24,9 @@
 //!
 //! The last slot is not a compiled-in string. In order it is the **project's own
 //! default** (recorded with that project's approvals, ADR-0067), then the host's
-//! **retained default** ([`default_selection`]), then the compiled-in **initial
-//! recommendation**. A project's default is established write-once by its first
-//! successful default-tier preparation, from whichever of the other two it
+//! **retained default**, then the compiled-in **initial recommendation**. A
+//! project's default is established write-once by its first successful
+//! default-tier preparation, from whichever of the other two it
 //! selected; only an explicit `image pull` moves it afterwards. A host record
 //! that is absent is offered the recommendation, and only a preparation that
 //! actually *acquires* that reference's content records it. A record that exists
@@ -43,9 +43,13 @@
 //!   user instead of stranding them on bytes their host cannot boot.
 //!
 //! `image set-default` replaces only the host's starting choice, after native
-//! success and host-platform validation; [`adoption_offer`] is the one place an
-//! explicit refresh offers that choice to an established project. Neither path
-//! changes overrides or running sessions.
+//! success and host-platform validation; the approval authority's adoption
+//! offer is the one place an explicit refresh offers that choice to an
+//! established project. Neither path changes overrides or running sessions.
+//!
+//! This module is a pure precedence and redaction selector: it reads no default
+//! record itself. The caller observes the default slot and passes it in as a
+//! [`DefaultSlotObservation`]; the selector only applies the table above.
 //!
 //! # The default tier is not display data
 //!
@@ -54,9 +58,9 @@
 //! is therefore the one place that turns a selection into user-facing text: an
 //! explicit source is its escaped reference plus origin, but the default tier is
 //! a fixed label. The actual [`ImageRef`] still goes to the SDK unchanged; only
-//! *display* redacts it, and [`inspect_selection`] is the one deliberate
-//! exception: `agent-vm image show` reports the selected reference and its
-//! provenance because that is what the user asked to inspect.
+//! *display* redacts it, and the authority's inspection entry point is the one
+//! deliberate exception: `agent-vm image show` reports the selected reference
+//! and its provenance because that is what the user asked to inspect.
 //!
 //! # Config-file images are OCI-only
 //!
@@ -86,10 +90,6 @@ use anyhow::{Result, bail};
 use vstd::prelude::*;
 
 use crate::config::ConfiguredImages;
-use crate::project::ProjectDir;
-
-pub(crate) mod default_selection;
-pub(crate) mod upgrade;
 
 /// A boot-image reference, validated at its boundary.
 ///
@@ -681,7 +681,7 @@ impl From<OverrideSource> for ImageSource {
 ///
 /// `image pull` deliberately does not flatten this type: its `--image` is a
 /// filter over the in-use set, not a boot selection, and its ambient input is
-/// the environment read independently (see [`crate::pull::Args`]).
+/// the environment read independently (see the `image pull` command's `Args`).
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct ImageArgs {
     /// Boot this image instead of the configured one.
@@ -798,17 +798,81 @@ pub(crate) fn read_env_override() -> EnvOverride {
     }
 }
 
+/// The default slot as the authority that owns its records observed it.
+///
+/// The selector never reads a default record. The authority passes this
+/// observation in lazily through [`select`], so a higher-precedence source still
+/// touches no record.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum DefaultSlotObservation {
+    /// This project's established default, recorded at `file`.
+    Project {
+        reference: ImmutableImageRef,
+        file: PathBuf,
+    },
+    /// The host's retained default, recorded at `path`.
+    Retained {
+        reference: ImmutableImageRef,
+        path: PathBuf,
+    },
+    /// No host record exists; `recommendation` is the initial recommendation.
+    InitialRecommendation { recommendation: ImmutableImageRef },
+}
+
+impl fmt::Debug for DefaultSlotObservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Project { file, .. } => formatter
+                .debug_struct("Project")
+                .field("reference", &"<redacted reference>")
+                .field("file", file)
+                .finish(),
+            Self::Retained { path, .. } => formatter
+                .debug_struct("Retained")
+                .field("reference", &"<redacted reference>")
+                .field("path", path)
+                .finish(),
+            Self::InitialRecommendation { .. } => formatter
+                .debug_struct("InitialRecommendation")
+                .field("recommendation", &"<redacted recommendation>")
+                .finish(),
+        }
+    }
+}
+
+impl DefaultSlotObservation {
+    fn into_selection(self) -> BootImage {
+        match self {
+            Self::Project { reference, file } => BootImage {
+                reference: reference.into_image_ref(),
+                source: ImageSource::ProjectDefault(file),
+                configuration: ConfigurationRead::Read,
+            },
+            Self::Retained { reference, path } => BootImage {
+                reference: reference.into_image_ref(),
+                source: ImageSource::RetainedDefault(path),
+                configuration: ConfigurationRead::Read,
+            },
+            Self::InitialRecommendation { recommendation } => BootImage {
+                reference: recommendation.into_image_ref(),
+                source: ImageSource::InitialRecommendation,
+                configuration: ConfigurationRead::Read,
+            },
+        }
+    }
+}
+
 /// The sole selection owner: first present source wins. Fallible because the
-/// default slot's records are host state that can be corrupt, and a fallback to
-/// the initial recommendation can itself be malformed. The default slot is read
-/// lazily: [`select_with`] evaluates its thunk only when every higher slot is
-/// absent, so `--image`/env/user/project never touch a record.
+/// default slot's observation can itself fail or carry an unusable
+/// recommendation. The observation is requested lazily: the thunk runs only
+/// when every higher slot is absent, so `--image`/env/user/project never touch
+/// a record.
 pub(crate) fn select(
     requested: Option<ImageOverride>,
     tiers: ConfiguredTiers<'_>,
-    project: &ProjectDir,
+    default: impl FnOnce() -> Result<DefaultSlotObservation>,
 ) -> Result<BootImage> {
-    select_with(requested, tiers, || default_slot(Ok(project)))
+    select_with(requested, tiers, || Ok(default()?.into_selection()))
 }
 
 /// [`select`] with the default slot supplied as a thunk, so the precedence
@@ -888,77 +952,6 @@ fn select_with(
     Ok(boot)
 }
 
-/// The default slot: this project's own default, else the host record, else the
-/// initial recommendation. Read-only — no branch writes, so an absent record
-/// stays absent until a default-tier preparation acquires content.
-///
-/// The project is a `Result` so a caller that could not capture it still
-/// reports a *higher* explicit source; the fixed capture error surfaces only
-/// when the default tier is actually reached.
-fn default_slot(project: Result<&ProjectDir, &anyhow::Error>) -> Result<BootImage> {
-    let project = project.map_err(|error| {
-        anyhow::anyhow!(
-            "the project directory could not be determined, so its default boot image cannot \
-             be selected: {error:#}"
-        )
-    })?;
-    match crate::image_pin::load_default_slot(project)? {
-        crate::image_pin::DefaultSlot::Project { reference, file } => Ok(BootImage {
-            reference: reference.into_image_ref(),
-            source: ImageSource::ProjectDefault(file),
-            configuration: ConfigurationRead::Read,
-        }),
-        crate::image_pin::DefaultSlot::Host(host) => {
-            observe_default_from(Ok(host)).selected_image()
-        }
-    }
-}
-
-/// The selection a launch *here* would make from the ambient environment:
-/// `AGENT_VM_IMAGE_TAG`, then the configured tiers, then the default slot.
-///
-/// The typed half of [`inspect_selection`], so a caller that needs only *which*
-/// image would boot — `image import`'s completion check (#385) — shares this one
-/// precedence table and environment rule instead of parsing the report text.
-/// Read-only, like the selector it wraps; the default slot is still read only
-/// when every higher source is absent.
-pub(crate) fn ambient_selection(
-    configured: &ConfiguredImages,
-    project: Result<&ProjectDir, &anyhow::Error>,
-) -> Result<BootImage> {
-    let requested = match read_env_override() {
-        EnvOverride::Unset => None,
-        EnvOverride::Present(override_) => Some(override_),
-        EnvOverride::Invalid => bail!(
-            "AGENT_VM_IMAGE_TAG is set but is not usable as an image override; \
-             a Unicode value is required"
-        ),
-    };
-    select_with(requested, ConfiguredTiers::Read(configured), || {
-        default_slot(project)
-    })
-}
-
-/// The explicit inspection report for `image show`.
-///
-/// This is the one interface that deliberately discloses the full selected
-/// reference, including a private retained default: the user asked to inspect
-/// it. Ordinary diagnostics keep going through [`BootImage::label`], which
-/// redacts the default tier.
-///
-/// It shares [`select`]'s precedence and reads the default slot only on the
-/// fallback branch, so a damaged record that a higher source overrides is never
-/// read, reported or repaired. Read-only: no directory, lock, record, cache or
-/// runtime state is created, and nothing is acquired.
-pub(crate) fn inspect_selection(
-    configured: &ConfiguredImages,
-    project: &Result<ProjectDir>,
-) -> Result<String> {
-    let selected = ambient_selection(configured, project.as_ref())?;
-    let pin = tier_pin_observation(configured, &selected)?;
-    render_inspection(&selected, &pin)
-}
-
 /// The inspection report's fixed source label and the winning file, if any.
 ///
 /// Deliberately parallel to [`ImageSource::describe`] rather than reusing it:
@@ -1005,7 +998,7 @@ fn inspection_provenance(source: &ImageSource) -> Result<(String, Option<&Path>)
 /// report: escaping is display-only, and the reference is used exactly as the
 /// selector produced it. The `Pin:` row is the caller's [`TierPinObservation`],
 /// so this renderer performs no store I/O of its own (R22).
-fn render_inspection(selected: &BootImage, pin: &TierPinObservation) -> Result<String> {
+pub(crate) fn render_inspection(selected: &BootImage, pin: &TierPinObservation) -> Result<String> {
     let (label, file) = inspection_provenance(selected.source())?;
     let mut report = format!(
         "Image: {}\nSource: {label}\n",
@@ -1096,10 +1089,25 @@ pub(crate) fn tier_pin_observation(
 }
 
 /// The host's retained default, offered to an established project by an
-/// explicit refresh (ADR-0067). Constructed only by [`adoption_offer`].
+/// explicit refresh (ADR-0067). Constructed only by the approval authority's
+/// adoption offer.
 pub(crate) struct AdoptionOffer(BootImage);
 
 impl AdoptionOffer {
+    /// Offer the observed host record to an established project, carrying the
+    /// selection's configuration fact.
+    pub(crate) fn retained_default(
+        reference: ImmutableImageRef,
+        path: PathBuf,
+        configuration: ConfigurationRead,
+    ) -> Self {
+        Self(BootImage {
+            reference: reference.into_image_ref(),
+            source: ImageSource::RetainedDefault(path),
+            configuration,
+        })
+    }
+
     pub(crate) fn image(&self) -> &BootImage {
         &self.0
     }
@@ -1108,27 +1116,6 @@ impl AdoptionOffer {
 impl fmt::Debug for AdoptionOffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("AdoptionOffer(<redacted>)")
-    }
-}
-
-/// The host record as an offer to move `selected`, which is this project's own
-/// default, or nothing.
-///
-/// `None` unless `selected` is the project's own default and the host keeps a
-/// record: the initial recommendation initializes a host, it never moves a
-/// project (D4). A damaged record is an error here, before any registry request.
-pub(crate) fn adoption_offer(selected: &BootImage) -> Result<Option<AdoptionOffer>> {
-    if !matches!(selected.source(), ImageSource::ProjectDefault(_)) {
-        return Ok(None);
-    }
-    match observe_default() {
-        DefaultObservation::Retained { reference, path } => Ok(Some(AdoptionOffer(BootImage {
-            reference: reference.into_image_ref(),
-            source: ImageSource::RetainedDefault(path),
-            configuration: selected.configuration(),
-        }))),
-        DefaultObservation::Uninitialized { .. } => Ok(None),
-        DefaultObservation::Unavailable { message } => Err(anyhow::anyhow!(message)),
     }
 }
 
@@ -1178,32 +1165,6 @@ impl fmt::Debug for DefaultObservation {
     }
 }
 
-impl DefaultObservation {
-    /// The selection this snapshot represents, carrying the origin that decides
-    /// disclosure. Both the reference and the source come from `self`, so a
-    /// concurrent record replacement cannot pair one observation's reference
-    /// with another's provenance.
-    fn selected_image(&self) -> Result<BootImage> {
-        match self {
-            Self::Retained { reference, path } => Ok(BootImage {
-                reference: reference.clone().into_image_ref(),
-                source: ImageSource::RetainedDefault(path.clone()),
-                configuration: ConfigurationRead::Read,
-            }),
-            // The record's prospective path is not this selection's provenance:
-            // nothing was read from it, so no file is disclosed.
-            Self::Uninitialized { recommendation, .. } => Ok(BootImage {
-                reference: recommendation.clone().into_image_ref(),
-                source: ImageSource::InitialRecommendation,
-                configuration: ConfigurationRead::Read,
-            }),
-            // The store's diagnostic is already safe (fixed reason plus escaped
-            // path); re-wrapping it without a source chain keeps it that way.
-            Self::Unavailable { message } => Err(anyhow::anyhow!(message.clone())),
-        }
-    }
-}
-
 /// This project's own default, as `doctor` reports it.
 ///
 /// `Debug` redacts like [`DefaultObservation`]: it too can be printed.
@@ -1239,115 +1200,15 @@ impl fmt::Debug for ProjectDefaultObservation {
     }
 }
 
-impl ProjectDefaultObservation {
-    fn selected_image(&self) -> Option<Result<BootImage>> {
-        match self {
-            Self::Established { reference, path } => Some(Ok(BootImage {
-                reference: reference.clone().into_image_ref(),
-                source: ImageSource::ProjectDefault(path.clone()),
-                configuration: ConfigurationRead::Read,
-            })),
-            Self::Unknown => Some(Err(anyhow::anyhow!(
-                "the project directory could not be determined, so its default boot image \
-                 cannot be selected"
-            ))),
-            Self::NotEstablished | Self::Unavailable { .. } => None,
-        }
-    }
-}
-
-/// One read-only snapshot of the default slot: record path, the single content
-/// read, and — only when no record exists — the recommendation.
-fn observe_default() -> DefaultObservation {
-    observe_default_from(default_selection::load())
-}
-
-/// Map one host-record read into the observation, so the host-only path, the
-/// slot path and `doctor` report errors and the recommendation identically.
-fn observe_default_from(loaded: Result<Option<ImmutableImageRef>>) -> DefaultObservation {
-    let path = default_selection::record_path();
-    match (path, loaded) {
-        (Ok(path), Ok(Some(retained))) => DefaultObservation::Retained {
-            reference: retained,
-            path,
-        },
-        (Ok(path), Ok(None)) => match default_selection::initial_recommendation() {
-            Ok(recommendation) => DefaultObservation::Uninitialized {
-                recommendation,
-                path,
-            },
-            // The store's errors are already the safe adapter's output: a
-            // fixed reason plus an escaped path, with no source chain. `{:#}`
-            // and `{}` are therefore the same text and carry nothing unsafe.
-            Err(error) => DefaultObservation::Unavailable {
-                message: format!("{error:#}"),
-            },
-        },
-        (Err(error), _) | (_, Err(error)) => DefaultObservation::Unavailable {
-            message: format!("{error:#}"),
-        },
-    }
-}
-
 /// The default records plus the effective selection, from one snapshot.
+///
+/// Built by the approval authority's observational read; the selector consumes
+/// the same observation it reports.
 #[derive(Debug)]
 pub(crate) struct BootImageObservation {
     pub(crate) default: DefaultObservation,
     pub(crate) project_default: ProjectDefaultObservation,
     pub(crate) selected: Result<BootImage>,
-}
-
-/// Observe selection without mutating anything: no directory, no lock, no
-/// record. The default records are *always* read here, so `doctor` diagnoses a
-/// damaged default even when a higher source wins the launch; `image show`
-/// calls [`select`] instead and reads that slot only when it must.
-pub(crate) fn observe(
-    requested: Option<ImageOverride>,
-    tiers: ConfiguredTiers<'_>,
-    project: Option<&ProjectDir>,
-) -> BootImageObservation {
-    let observed = crate::image_pin::observe_defaults(project);
-    let (default, project_default) = match observed {
-        Ok(observed) => (
-            observe_default_from(observed.host),
-            project.map_or(ProjectDefaultObservation::Unknown, |_| {
-                match &observed.project {
-                    Ok(Some(reference)) => ProjectDefaultObservation::Established {
-                        reference: reference.clone(),
-                        path: observed.file.clone(),
-                    },
-                    Ok(None) => ProjectDefaultObservation::NotEstablished,
-                    // A project record that does not decode is this project's
-                    // damage; the host row was read independently.
-                    Err(error) => ProjectDefaultObservation::Unavailable {
-                        message: format!("{error:#}"),
-                    },
-                }
-            }),
-        ),
-        // One read serves both rows, and a store that cannot be read at all is
-        // reported by each, so no row can claim a state the other contradicts.
-        Err(error) => {
-            let message = format!("{error:#}");
-            (
-                DefaultObservation::Unavailable {
-                    message: message.clone(),
-                },
-                ProjectDefaultObservation::Unavailable { message },
-            )
-        }
-    };
-    let selected = select_with(requested, tiers, || {
-        match project_default.selected_image() {
-            Some(selected) => selected,
-            None => default.selected_image(),
-        }
-    });
-    BootImageObservation {
-        default,
-        project_default,
-        selected,
-    }
 }
 
 verus! {
@@ -1441,11 +1302,13 @@ pub(crate) fn default_source_is_default(facts: DefaultSourceFacts) -> (is_defaul
 
 #[cfg(test)]
 mod tests {
-    use super::default_selection::initial_recommendation;
     use super::*;
     use crate::config::{ConfiguredImage, ConfiguredImages, ImageTierFixture};
-    use crate::defaults;
     use proptest::prelude::*;
+
+    fn no_default_slot() -> Result<DefaultSlotObservation> {
+        panic!("the default slot must not run when a higher source wins")
+    }
 
     fn configured_user(reference: &str) -> ConfiguredImages {
         ConfiguredImages::for_test(ImageTierFixture {
@@ -1585,13 +1448,6 @@ mod tests {
             render_inspection(&boot, &TierPinObservation::NoUsableSelection).unwrap(),
             "Image: localhost:1/repo:latest\nSource: project config (repo:image)\nFile: /w/app/.agent-vm/config.toml\n"
         );
-        assert!(
-            matches!(
-                crate::image_pin::establishment_for_tests(&boot).unwrap(),
-                crate::image_pin::DefaultAction::None
-            ),
-            "an explicit source never establishes a project default"
-        );
     }
 
     /// An unreadable configuration knows no user or project tier: a requested
@@ -1660,34 +1516,6 @@ mod tests {
                 "project={project} retained={retained} initial={initial}"
             );
         }
-    }
-
-    /// A released build must ignore the debug-only initial-recommendation
-    /// seam, and the seam is itself held to the immutable-reference rule: an
-    /// unpinned value is rejected, never lossily converted.
-    #[test]
-    fn a_release_build_ignores_the_test_default_image_seam() {
-        const SEAM: &str = "localhost:1/seam@sha256:1111111111111111111111111111111111111111111111111111111111111111";
-        let mut env = crate::test_env::guard();
-        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", SEAM);
-        #[cfg(debug_assertions)]
-        assert_eq!(initial_recommendation().unwrap().as_str(), SEAM);
-        #[cfg(not(debug_assertions))]
-        assert_eq!(
-            initial_recommendation().unwrap().as_str(),
-            defaults::INITIAL_DEFAULT_IMAGE_REF
-        );
-        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", "localhost:1/seam:latest");
-        #[cfg(debug_assertions)]
-        assert!(
-            initial_recommendation().is_err(),
-            "a tag-only seam must be rejected, not converted"
-        );
-        env.remove_var("AGENT_VM_TEST_DEFAULT_IMAGE");
-        assert_eq!(
-            initial_recommendation().unwrap().as_str(),
-            defaults::INITIAL_DEFAULT_IMAGE_REF
-        );
     }
 
     #[test]
@@ -1924,35 +1752,13 @@ mod tests {
         }
     }
 
-    /// `ConfiguredImages`/`ConfiguredImage` need a public path to file for the
-    /// Seed the physical retained-default record the coordinated reader observes,
-    /// so these selection tests need no approval store of their own.
-    /// The selection tests need only a stable project identity: none of them
-    /// writes an approval store, and a higher tier or the host record answers.
-    fn project() -> ProjectDir {
-        ProjectDir::from_path_for_tests(&std::env::current_dir().unwrap()).unwrap()
-    }
-
-    fn retain(home: &Path, reference: &str) {
-        let directory = home.join(crate::config::USER_CONFIG_DIR_RELATIVE);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join("default-image.json"),
-            super::default_selection::encode_snapshot(
-                &ImmutableImageRef::parse(reference).unwrap(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    }
-
     /// doctor section: the source must name the declaring file.
     #[test]
     fn user_tier_names_its_file_in_the_source() {
         let boot = select(
             None,
             ConfiguredTiers::Read(&configured_user("localhost:1/u:latest")),
-            &project(),
+            no_default_slot,
         )
         .unwrap();
         assert_eq!(
@@ -2040,7 +1846,7 @@ mod tests {
         let images = dockerfile_images(dir.path());
         assert!(images.project().is_none());
         assert!(images.project_is_set());
-        let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
+        let boot = select(None, ConfiguredTiers::Read(&images), no_default_slot).unwrap();
         let (dockerfile, file) = boot
             .project_dockerfile_paths()
             .expect("the dockerfile is the selection");
@@ -2088,7 +1894,7 @@ mod tests {
                 OverrideSource::Environment,
             )),
             ConfiguredTiers::Read(&images),
-            &project(),
+            no_default_slot,
         )
         .unwrap();
         assert!(overridden.project_dockerfile_paths().is_none());
@@ -2098,7 +1904,7 @@ mod tests {
     fn selected_dockerfile_names_the_one_selection_and_refuses_another() {
         let dir = tempfile::tempdir().unwrap();
         let images = dockerfile_images(dir.path());
-        let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
+        let boot = select(None, ConfiguredTiers::Read(&images), no_default_slot).unwrap();
         let selected = images
             .selected_dockerfile(&boot)
             .unwrap()
@@ -2112,7 +1918,7 @@ mod tests {
                 OverrideSource::Environment,
             )),
             ConfiguredTiers::Read(&images),
-            &project(),
+            no_default_slot,
         )
         .unwrap();
         assert!(images.selected_dockerfile(&image_boot).unwrap().is_none());
@@ -2172,7 +1978,7 @@ mod tests {
             project: Some(ConfiguredImage::for_test("localhost:1/p:latest", file)),
             ..Default::default()
         });
-        let boot = select(None, ConfiguredTiers::Read(&images), &project()).unwrap();
+        let boot = select(None, ConfiguredTiers::Read(&images), no_default_slot).unwrap();
 
         let report = render_inspection(&boot, &TierPinObservation::NoUsableSelection).unwrap();
 
@@ -2181,92 +1987,6 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("\\xd0"), "byte-escaped: {report}");
-    }
-
-    /// The exact default SDK reference is asserted in memory, never through
-    /// printed output (which redacts the default tier). With an isolated `HOME`
-    /// and a record seeded from `A`, a changed recommendation `B` must not win,
-    /// and neither `Display` nor `Debug` may name the record-sourced reference.
-    #[test]
-    fn a_retained_record_is_the_exact_default_reference() {
-        const A: &str =
-            "localhost:1/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const B: &str =
-            "localhost:1/b@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let mut env = crate::test_env::guard();
-        let home = tempfile::tempdir().unwrap();
-        env.set_var("HOME", home.path());
-        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", B);
-        retain(home.path(), A);
-
-        let empty = ConfiguredImages::for_test(ImageTierFixture {
-            user: None,
-            project: None,
-            ..Default::default()
-        });
-        let boot = select(None, ConfiguredTiers::Read(&empty), &project()).unwrap();
-        assert_eq!(
-            boot.reference().as_str(),
-            A,
-            "the record wins over the seam"
-        );
-        assert!(boot.is_default());
-        assert!(
-            !boot.to_string().contains(A),
-            "Display leaked the record: {boot}"
-        );
-        assert!(
-            !format!("{boot:?}").contains(A),
-            "Debug leaked the record: {boot:?}"
-        );
-        assert!(
-            !boot.to_string().contains(B),
-            "Display leaked the seam: {boot}"
-        );
-    }
-
-    /// The *SDK input*, not merely the selector: the reference the real
-    /// `SandboxConfig` is built with must be the retained record's exact digest.
-    /// Asserted in memory (serialized to a `Value`, never printed), so it holds
-    /// even though the default tier is display-redacted.
-    #[test]
-    fn a_retained_record_is_the_sdk_config_image_reference() {
-        const A: &str =
-            "localhost:1/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const B: &str =
-            "localhost:1/b@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let mut env = crate::test_env::guard();
-        let home = tempfile::tempdir().unwrap();
-        env.set_var("HOME", home.path());
-        env.set_var("AGENT_VM_TEST_DEFAULT_IMAGE", B);
-        // A retained default that already names B: the selection must hand the
-        // SDK exactly that digest, not the recommendation the seam offers.
-        retain(home.path(), B);
-        let empty = ConfiguredImages::for_test(ImageTierFixture {
-            user: None,
-            project: None,
-            ..Default::default()
-        });
-        let boot = select(None, ConfiguredTiers::Read(&empty), &project()).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let config = runtime.block_on(async {
-            microsandbox::Sandbox::builder("agent-vm-test")
-                .image(boot.reference().as_str())
-                .replace()
-                .build()
-                .await
-                .expect("building the test sandbox config")
-        });
-        let value = serde_json::to_value(&config).unwrap();
-        assert_eq!(
-            value["image"]["Oci"]["reference"],
-            serde_json::json!(B),
-            "the SDK config must carry the retained digest"
-        );
-        assert!(boot.reference().as_str() != A);
     }
 
     #[test]
@@ -2280,7 +2000,7 @@ mod tests {
         let boot = select(
             Some(requested),
             ConfiguredTiers::Read(&configured),
-            &project(),
+            no_default_slot,
         )
         .unwrap();
         assert!(!boot.to_string().contains('\u{1b}'), "{boot}");

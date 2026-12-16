@@ -188,7 +188,7 @@ async fn run_with(
         );
     }
     let offer = match (&filter, &ambient) {
-        (None, AmbientRefresh::Selected(boot)) => boot_image::adoption_offer(boot)?,
+        (None, AmbientRefresh::Selected(boot)) => image_pin::adoption_offer(boot)?,
         _ => None,
     };
     let plan = image_pin::plan_refresh(
@@ -281,16 +281,18 @@ fn ambient_selection(
         }
         Err(_) => return Err(anyhow!(BROKEN_CONFIG_REASON)),
     };
-    Ok(match boot_image::select(ambient_override, tiers, project) {
-        // ADR-0087 R21: the project's launch build is an operation, not a
-        // reference. It supplies no target and no default, and bare pull says
-        // so instead of resolving `agent-vm.invalid` as a registry.
-        Ok(boot) if boot.project_dockerfile_paths().is_some() => {
-            AmbientRefresh::LaunchBuild(boot.label())
-        }
-        Ok(boot) => AmbientRefresh::Selected(boot),
-        Err(error) => AmbientRefresh::Unavailable(error),
-    })
+    Ok(
+        match image_pin::select_boot_image(ambient_override, tiers, project) {
+            // ADR-0087 R21: the project's launch build is an operation, not a
+            // reference. It supplies no target and no default, and bare pull says
+            // so instead of resolving `agent-vm.invalid` as a registry.
+            Ok(boot) if boot.project_dockerfile_paths().is_some() => {
+                AmbientRefresh::LaunchBuild(boot.label())
+            }
+            Ok(boot) => AmbientRefresh::Selected(boot),
+            Err(error) => AmbientRefresh::Unavailable(error),
+        },
+    )
 }
 
 /// One result row per planned operation, in worklist order.
@@ -414,113 +416,11 @@ pub(crate) fn preflight(args: &Args, config: &ConfigState) -> Result<()> {
     Ok(())
 }
 
-/// Decide whether the registry needs `--insecure` (plain HTTP).
-///
-/// Two ways to get a `true`:
-/// 1. `AGENT_VM_INSECURE_REGISTRY=1` env var — opt-in escape hatch
-///    for airgapped/intranet plain-HTTP registries
-///    (`registry.corp.example:5000`, `192.168.1.10:5000`, etc.) that
-///    the heuristic can't recognise from the ref alone.
-/// 2. Hostname is unambiguously local: `localhost`, `127.0.0.1`,
-///    `0.0.0.0`, `*.local`, `*.localhost`.
-///
-/// The microsandbox SDK's `.insecure()` switches to plain HTTP, so
-/// applying it to ghcr.io or any other public HTTPS registry would
-/// break the pull. The heuristic stays narrow for safety; the env
-/// var is the operator-blessed override.
-///
-/// IPv6 literal hosts are not supported here (rare for local dev
-/// registries; bracketed form would need a real parser). Use
-/// `localhost` or `127.0.0.1` instead.
-pub(crate) fn is_plain_http_registry(image_ref: &str) -> bool {
-    if crate::env_flag::enabled("AGENT_VM_INSECURE_REGISTRY") {
-        return true;
-    }
-    // First path segment is the registry host (with optional :port).
-    // If there's no `/` in the ref OR the first segment has no `.` /
-    // `:` / `localhost`, the ref points at docker.io's default
-    // registry and we never want insecure for that.
-    let first = image_ref.split('/').next().unwrap_or("");
-    // Strip the port suffix to get just the host.
-    let host = first.split(':').next().unwrap_or("");
-    matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0")
-        || host.ends_with(".local")
-        || host.ends_with(".localhost")
-}
-
-/// Whether the SDK create must turn on `.insecure()` (plain-HTTP registry) for
-/// this image.
-///
-/// Never for a **launch build** (ADR-0061): its internal `agent-vm.invalid/…`
-/// name is a cache key, not a registry, and `PullPolicy::Never` forbids the
-/// fetch that would need the plain-HTTP reading. Extracted from the create chain
-/// so the decision is one named, testable predicate (ADR-0018's "new pure
-/// function that decides a security boundary"); [`is_plain_http_registry`] keeps
-/// owning what "plain HTTP" means.
-pub(crate) fn registry_is_insecure(cache_only: bool, image_ref: &str) -> bool {
-    !cache_only && is_plain_http_registry(image_ref)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::boot_image::EnvOverride;
     use crate::config::{DeclaredSlot, LoadFailure};
-
-    #[test]
-    fn local_registries_are_plain_http() {
-        let _guard = crate::test_env::guard();
-        assert!(is_plain_http_registry("localhost:5000/standard:test"));
-        assert!(is_plain_http_registry("127.0.0.1:5000/x"));
-        assert!(is_plain_http_registry("0.0.0.0:8080/x"));
-        assert!(is_plain_http_registry("dev.local/x"));
-        assert!(is_plain_http_registry("foo.localhost:5000/x"));
-    }
-
-    #[test]
-    fn public_registries_are_not_plain_http() {
-        let _guard = crate::test_env::guard();
-        assert!(!is_plain_http_registry(
-            "ghcr.io/gregwebs/agent-vm-standard:v0.1.3"
-        ));
-        assert!(!is_plain_http_registry("docker.io/library/debian:13"));
-        assert!(!is_plain_http_registry("registry.example.com/x"));
-        // Docker Hub short form has no `/` in the registry part.
-        assert!(!is_plain_http_registry("nginx:latest"));
-    }
-
-    // Single test exercising the env-var escape hatch in both directions —
-    // the heuristic says "secure" for `registry.corp.example` but a truthy
-    // env override wins, while a falsy/unrecognised value must not (the
-    // fail-closed direction, issue #65). Both directions live in one test
-    // (rather than two) because `test_env::guard()` serializes across the
-    // whole crate on a single mutex — splitting them would just make two
-    // tests take turns for no benefit.
-    #[test]
-    fn env_override_forces_plain_http() {
-        let mut env = crate::test_env::guard();
-        env.set_var("AGENT_VM_INSECURE_REGISTRY", "1");
-        assert!(is_plain_http_registry("registry.corp.example:5000/x"));
-        assert!(is_plain_http_registry(
-            "ghcr.io/gregwebs/agent-vm-standard:v0.1.3"
-        ));
-        env.remove_var("AGENT_VM_INSECURE_REGISTRY");
-        // After cleanup the heuristic resumes its normal behaviour.
-        assert!(!is_plain_http_registry("registry.corp.example:5000/x"));
-
-        // Fail-closed direction: an explicit falsy value (or a typo that
-        // isn't in `env_flag::TRUTHY`) must not be coerced into "insecure"
-        // — the widened accepted set only adds new spellings of an opt-in,
-        // never a new way to opt in by accident.
-        for falsy in ["0", ""] {
-            env.set_var("AGENT_VM_INSECURE_REGISTRY", falsy);
-            assert!(
-                !is_plain_http_registry("registry.corp.example:5000/x"),
-                "{falsy:?} must not force plain HTTP"
-            );
-        }
-        env.remove_var("AGENT_VM_INSECURE_REGISTRY");
-    }
 
     /// A sink that can be closed, recording every byte it accepted.
     #[derive(Default)]
@@ -940,28 +840,5 @@ mod tests {
         let error =
             preflight(&args_with(Some(""), EnvOverride::Unset), &unclassified()).unwrap_err();
         assert!(error.to_string().contains("must not be empty"), "{error}");
-    }
-
-    /// The exact conjunction behind `.insecure()`, over all four combinations.
-    /// A cache-only selection (a launch build) is never plain-HTTP, whatever the
-    /// reference looks like.
-    ///
-    /// Takes the env guard for the same reason as its siblings: the predicate
-    /// reads `AGENT_VM_INSECURE_REGISTRY`, which another test in this module sets.
-    #[test]
-    fn insecure_needs_a_non_cache_only_plain_http_reference() {
-        let _guard = crate::test_env::guard();
-        for (cache_only, reference, expected) in [
-            (false, "registry.local:5000/app:1", true),
-            (false, "ghcr.io/o/app:1", false),
-            (true, "registry.local:5000/app:1", false),
-            (true, "ghcr.io/o/app:1", false),
-        ] {
-            assert_eq!(
-                registry_is_insecure(cache_only, reference),
-                expected,
-                "cache_only={cache_only} reference={reference}"
-            );
-        }
     }
 }

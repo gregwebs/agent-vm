@@ -199,6 +199,18 @@ others:
       naming the file. The launcher's reader repairs nothing and says nothing;
     - a reader that cannot keep up is dropped or resynchronised, silently.
 
+_**#874 amendment.**_ The socket is published at `SessionEgress::boot` (AC9),
+before `allowances::for_launch` reads the store and before `Sandbox::create_*`.
+A movable RAII `SocketPath` guard is armed at successful pathname creation and
+carried through `Hidden`/`PublishedSocket` into `Running`, unlinking the hidden
+tmp or visible name on abandonment/unwind; a colliding `AddrInUse` name is never
+unlinked. The staged bind uses a `rustix` owned fd created atomically with
+`SOCK_CLOEXEC | SOCK_NONBLOCK` on Linux/Android and an `fcntl` fallback on macOS,
+with final close-on-exec/nonblocking flag checks and the bounded path check (no
+hand-encoded `sockaddr_un`). Pre-boot provisioning, credential, credential-plan,
+and pre-boot image-preparation failures leave no session or refusal record;
+image-environment validation still runs after boot.
+
 ## The guarantee
 
 A guest bind cannot write `<hash>.sessions`, anything in it, or any

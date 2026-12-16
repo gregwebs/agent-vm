@@ -177,6 +177,9 @@ impl From<ManifestDamage> for Damage {
 #[derive(Clone, Debug)]
 pub(super) struct Store {
     dir: PathBuf,
+    /// Test-only count of `record` attempts made through this store handle.
+    #[cfg(test)]
+    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Store {
@@ -186,6 +189,8 @@ impl Store {
     pub(super) fn host() -> anyhow::Result<Option<Self>> {
         Ok(config::host_home_dir()?.map(|home| Self {
             dir: home.join(config::USER_CONFIG_DIR_RELATIVE),
+            #[cfg(test)]
+            writes: Default::default(),
         }))
     }
 
@@ -194,6 +199,8 @@ impl Store {
     pub(super) fn at(dir: &Path) -> Self {
         Self {
             dir: dir.to_owned(),
+            #[cfg(test)]
+            writes: Default::default(),
         }
     }
 
@@ -467,14 +474,26 @@ enum StoreHandleInner {
 }
 
 impl StoreHandle {
-    /// Resolve `$HOME/.config/agent-vm` **without reading** `allowances.json`: a
-    /// launch needs the handle before `for_launch` reads the file (ADR-0064 AC9).
+    /// Test-only host store handle for fixtures; production gets the handle
+    /// from `ProjectView::store_handle()` after the boot store read.
+    #[cfg(test)]
     pub(super) fn host() -> Self {
         match Store::host() {
             Ok(Some(store)) => Self(StoreHandleInner::Ready(store)),
-            Ok(None) => Self(StoreHandleInner::HomeUnset),
-            Err(error) => Self(StoreHandleInner::InvalidHome(error_line(&error))),
+            Ok(None) => Self::home_unset(),
+            Err(error) => Self::invalid_home(&error),
         }
+    }
+
+    /// A host with no `$HOME`: the writer reports the resolved reason without a
+    /// second environment lookup.
+    pub(super) fn home_unset() -> Self {
+        Self(StoreHandleInner::HomeUnset)
+    }
+
+    /// A host whose `$HOME` was unusable: carries the resolved cause.
+    pub(super) fn invalid_home(error: &impl std::fmt::Display) -> Self {
+        Self(StoreHandleInner::InvalidHome(error_line(error)))
     }
 
     /// A store at a temporary directory: every test's seam, so no test can reach
@@ -517,6 +536,16 @@ impl StoreHandle {
             StoreHandleInner::NoStore => Err(WriteError::NoStore),
             StoreHandleInner::HomeUnset => Err(WriteError::NoHome("$HOME is not set".into())),
             StoreHandleInner::InvalidHome(error) => Err(WriteError::NoHome(error.clone())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_writes_for_tests(&self) -> usize {
+        match &self.0 {
+            StoreHandleInner::Ready(store) => {
+                store.writes.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            _ => 0,
         }
     }
 
@@ -595,6 +624,9 @@ impl Store {
         recorded_ms: i64,
         probe: WriteProbe<impl FnMut(std::time::Duration), impl FnOnce(), impl FnMut()>,
     ) -> Result<RecordOutcome, WriteError> {
+        #[cfg(test)]
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let canonical = destination.to_string();
         // The write's own directory may be created, but only as 0700: the store
         // is authority, so its container never admits another writer.

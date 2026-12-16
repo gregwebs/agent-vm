@@ -342,4 +342,4 @@ byte-for-byte and adds neither fields nor a schema registry.
   [ADR-0077](0077-pinned-config-sources.md) — source semantics and pins.
 - `crates/agent-vm/src/project_config_writer.rs` — verified writer and exact
   byte-edit planner.
-- `crates/agent-vm/src/boot_image/upgrade.rs` — command ordering and notices.
+- `crates/agent-vm/src/upgrade.rs` — command ordering and notices.

@@ -13,6 +13,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::Duration,
 };
 
 use microsandbox_network::{
@@ -137,6 +138,27 @@ fn view_dedups_by_parsed_value() {
     // in force was made.
     assert_eq!(view.allowances().entries[0].recorded_ms(), 111);
     assert!(view.notice().is_none());
+}
+
+/// An absent file with a known store path publishes `Some(path)` and is silent:
+/// no notice, nothing adopted, and `None` is reserved for "no store path".
+#[test]
+fn absent_file_with_known_path_is_silent_and_adopts_nothing() {
+    let project = project_id("absent-file");
+    let path = PathBuf::from("/home/a/.config/agent-vm/allowances.json");
+    let view = from_read(store::Read::Absent, path.clone(), &project);
+    assert!(view.notice().is_none(), "an absent file prints nothing");
+    assert_eq!(view.file(), Some(path.as_path()));
+    assert_eq!(view.allowances().len(), 0);
+    let mut launch = crate::network::plan_for_tests(&["api.example.com"], false);
+    let before = launch.live_policy_plan(view.file()).policy();
+    let (adopted, notice) = launch.adopt_recorded(view.file().unwrap(), view.allowances());
+    assert!(adopted.is_empty());
+    assert!(notice.is_none());
+    assert_eq!(
+        format!("{:?}", launch.live_policy_plan(view.file()).policy()),
+        format!("{before:?}")
+    );
 }
 
 /// A spelling this build cannot parse is named, and the rest of the file still
@@ -1591,7 +1613,7 @@ fn live(
 ) -> (Arc<LiveAllowances>, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let store = crate::allowances::StoreHandle::at_for_tests(root.path());
-    let controller = LiveAllowances::new(project, store, plan);
+    let controller = LiveAllowances::new(project, store, plan, &[]);
     (controller, root)
 }
 
@@ -1675,7 +1697,7 @@ fn fresh_policy(allow_egress: &[&str], combined: &[&str]) -> NetworkPolicy {
     for text in allow_egress.iter().chain(combined.iter()) {
         effective.push(Allowance::parse(text).unwrap());
     }
-    authority.set_recorded(Path::new("/live"), effective);
+    authority.set_recorded(Some(Path::new("/live")), effective);
     authority.policy()
 }
 
@@ -1787,12 +1809,9 @@ async fn live_grant_rederives_through_egress_authority_policy() {
     let (controller, _root) = live(&project, live_plan(&["api.example.com"], false));
     let recorder = Recorder::new();
     assert!(!controller.attach_updater(recorder.updater()));
-    let refusals = live_refusals();
 
     let result = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -1820,17 +1839,10 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
     let (controller, root) = live(&project, live_plan(&[], false));
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
 
     // A launch that intercepted nothing cannot grant a hostname live.
     let result = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(
@@ -1845,13 +1857,7 @@ async fn live_grant_refuses_or_defers_when_intercepted_ports_change() {
 
     // With `--project` the same grant becomes a next-launch record.
     let result = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(
@@ -1886,29 +1892,16 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     let (controller, _root) = live(&project, live_plan(&["api.example.com"], false));
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
 
     let session = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(session, GrantResult::Applied { .. }),
         "{session:?}"
     );
     let project_grant = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(project_grant, GrantResult::Applied { .. }),
@@ -1942,7 +1935,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
 
     // Part 2: a launch whose only hostname came from the project record, so
     // port 443 was fixed by `adopt_recorded` rather than by a configured
-    // hostname — the shape `run.rs` builds. Revoking the record removes the last
+    // hostname — the shape `SessionEgress::boot` builds. Revoking the record removes the last
     // Domain rule while the launch's ports are kept: a later hostname grant at
     // 443 is intercepted already, so it applies without a relaunch.
     let (controller, _root) = {
@@ -1951,20 +1944,19 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
         let store = crate::allowances::StoreHandle::at_for_tests(root.path());
         let view = ProjectView::for_tests(&["fixed.example"], 3_000, None);
         let mut plan = crate::network::plan_for_tests(&[], false);
-        // `run.rs`'s order: the session starts on the pre-adoption plan, the store
-        // joins the authority, then adoption hands over the post-adoption plan.
-        let controller = LiveAllowances::new(&project, store, plan.live_policy_plan(None));
         let (adopted, notice) = plan.adopt_recorded(view.file().unwrap(), view.allowances());
         assert!(notice.is_none(), "{notice:?}");
         assert_eq!(adopted.len(), 1, "the record joined the authority");
-        let warnings =
-            controller.adopt_boot_allowances(&view, &adopted, plan.live_policy_plan(view.file()));
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let controller = LiveAllowances::new(
+            &project,
+            store,
+            plan.live_policy_plan(view.file()),
+            &adopted,
+        );
         (controller, root)
     };
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
-    let refusals = live_refusals();
     let result = controller
         .revoke(
             &Allowance::parse("fixed.example").unwrap(),
@@ -1995,13 +1987,7 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     // intercept, so a fresh hostname applies live instead of deferring to the
     // next launch.
     let regranted = controller
-        .grant(
-            &refusals,
-            None,
-            Some("api.example.com"),
-            AllowanceScope::Session,
-            4_000,
-        )
+        .grant(Some("api.example.com"), AllowanceScope::Session, 4_000)
         .await;
     assert!(
         matches!(regranted, GrantResult::Applied { .. }),
@@ -2011,8 +1997,6 @@ async fn live_revoke_of_last_hostname_stops_connections_within_launch_ports_and_
     // Part 3: a runtime failure keeps every entry.
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             5_000,
@@ -2162,8 +2146,14 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
     assert!(notice.is_some(), "the skipped hostname has one notice");
     assert_eq!(adopted.len(), 1, "only the address was adopted");
 
-    let (controller, root) = live(&project, plan.live_policy_plan(view.file()));
-    controller.adopt_boot_allowances(&view, &adopted, plan.live_policy_plan(view.file()));
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(
+        &project,
+        store,
+        plan.live_policy_plan(view.file()),
+        &adopted,
+    );
     let snapshot = controller.snapshot();
     assert!(
         snapshot
@@ -2184,8 +2174,6 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
     controller.attach_updater(recorder.updater());
     let result = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[198.51.100.0/24]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2199,13 +2187,7 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
     // into a next-launch record would write a hostname the proxy cannot honour).
     let before = recorder.calls();
     let refused = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("other.example"),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some("other.example"), AllowanceScope::Project, 2_000)
         .await;
     match refused {
         GrantResult::Refused { reason } => assert!(
@@ -2228,17 +2210,14 @@ async fn proxy_skipped_boot_hostname_stays_recorded_and_does_not_block_live_addr
 }
 
 /// A queued grant is promoted at `follow`, and a failed flush drops it with a
-/// notice that says whether a project record carries it forward.
+/// notice that says whether a project record was written when it queued.
 #[tokio::test]
 async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
     let project = live_project("p2");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
 
     let queued = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Project,
             1_000,
@@ -2267,11 +2246,8 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
 
     // Failure: the queued entry is dropped, and the notice names the record.
     let (controller, _root) = self::live(&live_project("p2b"), live_plan(&[], false));
-    let refusals = live_refusals();
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[198.51.100.0/24]:443"),
             AllowanceScope::Project,
             2_000,
@@ -2279,8 +2255,6 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
         .await;
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.0/24]:443"),
             AllowanceScope::Session,
             3_000,
@@ -2293,15 +2267,14 @@ async fn queued_grants_are_promoted_or_dropped_with_a_notice() {
     assert!(controller.attach_updater(failing.updater()));
     let warnings = controller.flush_queued().await;
     assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().any(
+        |line| line.contains("project grant was recorded when queued")
+            && line.contains("future launches use the current store")
+    ));
     assert!(
         warnings
             .iter()
-            .any(|line| line.contains("still carries it"))
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|line| line.contains("no project record"))
+            .any(|line| line.contains("no project record was written"))
     );
     assert!(controller.snapshot().project.is_empty());
     assert!(controller.snapshot().session.is_empty());
@@ -2345,8 +2318,6 @@ async fn revoke_names_only_what_the_policy_still_allows() {
     controller.attach_updater(recorder.updater());
     let held = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[198.51.100.9/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2393,8 +2364,6 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
     let (controller, _root) = live(&live_project("m01"), live_plan(&[], false));
     let queued = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.11/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2429,16 +2398,9 @@ async fn revoke_of_a_queued_entry_reports_no_revision() {
 async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() {
     let project = live_project("b02");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.12/32]:443";
     let queued = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(
@@ -2452,13 +2414,7 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
     );
 
     let recorded = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await;
     assert!(
         matches!(
@@ -2481,24 +2437,12 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
     // A store that cannot be written refuses instead, and moves nothing.
     let (blocked, blocked_root) = live(&live_project("b02b"), live_plan(&[], false));
     blocked
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(blocked_root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     match blocked
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await
     {
         GrantResult::Refused { reason } => assert!(
@@ -2524,11 +2468,8 @@ async fn project_grant_over_a_queued_session_entry_records_before_claiming_it() 
 #[tokio::test]
 async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
     let (controller, _root) = live(&live_project("b03"), live_plan(&[], false));
-    let refusals = live_refusals();
     controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.13/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2538,8 +2479,6 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
     assert!(controller.attach_updater(recorder.updater()));
     let second = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[198.51.100.13/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2576,8 +2515,6 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let third = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[192.0.2.13/32]:443"),
             AllowanceScope::Session,
             3_000,
@@ -2597,31 +2534,18 @@ async fn a_grant_while_the_boot_queue_is_pending_makes_no_swap() {
 async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
     let project = live_project("m02");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.14/32]:443";
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     let first = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(matches!(first, GrantResult::Applied { .. }), "{first:?}");
 
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let failed = controller
-        .grant(
-            &refusals,
-            None,
-            Some(destination),
-            AllowanceScope::Project,
-            2_000,
-        )
+        .grant(Some(destination), AllowanceScope::Project, 2_000)
         .await;
     let expected =
         "the project allowance store is not trusted: is in a group- or other-writable directory";
@@ -2647,7 +2571,6 @@ async fn project_grant_over_a_session_entry_keeps_the_demotion_on_the_entry() {
 async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
     let project = live_project("project-window");
     let (controller, root) = live(&project, live_plan(&[], false));
-    let refusals = live_refusals();
     let destination = "tcp://[203.0.113.10/32]:443";
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
@@ -2662,16 +2585,9 @@ async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
 
     let granting = tokio::spawn({
         let controller = Arc::clone(&controller);
-        let refusals = Arc::clone(&refusals);
         async move {
             controller
-                .grant(
-                    &refusals,
-                    None,
-                    Some(destination),
-                    AllowanceScope::Project,
-                    1_000,
-                )
+                .grant(Some(destination), AllowanceScope::Project, 1_000)
                 .await
         }
     });
@@ -2746,14 +2662,11 @@ async fn a_confirmed_project_grant_is_effective_while_its_record_is_written() {
     assert_eq!(recorder.calls(), 1, "one swap, before the write");
 }
 
-/// B-S4: the adoption-window re-derivation plan §8.5 P2 Part A asks for.
-///
-/// A grant that arrives between `for_launch` and `adopt_boot_allowances` is queued
-/// on the pre-adoption plan; adoption must re-derive it over the post-adoption one
-/// (`configured ∪ adopted ∪ queued`), promote an adopted record to `rev 1`, and
-/// hand the runtime a policy containing all three.
+/// A controller constructed from the post-adoption baseline seeds adopted
+/// records at rev 1, and a grant queued before attachment drains over
+/// `configured ∪ adopted ∪ queued`.
 #[tokio::test]
-async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_plan() {
+async fn new_with_adopted_baseline_drains_a_queued_grant_over_the_post_adoption_plan() {
     let project = live_project("s4");
     let mut launch = crate::network::plan_for_tests(&["api.example.com"], false);
     let view = ProjectView::for_tests(&["adopted.example"], 1_000, None);
@@ -2762,13 +2675,27 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
     assert!(notice.is_none(), "{notice:?}");
     assert_eq!(adopted.len(), 1);
 
-    let (controller, _root) = live(&project, launch.live_policy_plan(Some(file)));
-    let refusals = live_refusals();
-    // Queued before adoption, on the configured-only plan.
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(
+        &project,
+        store,
+        launch.live_policy_plan(Some(file)),
+        &adopted,
+    );
+    let snapshot = controller.snapshot();
+    assert_eq!(
+        snapshot.project.len(),
+        1,
+        "the adopted record is seeded at construction: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.project[0].revision,
+        Some(1),
+        "boot adoption is rev 1"
+    );
     let queued = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[203.0.113.15/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2778,21 +2705,7 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
         matches!(queued, GrantResult::QueuedForBoot { .. }),
         "{queued:?}"
     );
-
-    let warnings =
-        controller.adopt_boot_allowances(&view, &adopted, launch.live_policy_plan(Some(file)));
-    assert!(warnings.is_empty(), "{warnings:?}");
     let snapshot = controller.snapshot();
-    assert_eq!(
-        snapshot.project.len(),
-        1,
-        "the adopted record: {snapshot:?}"
-    );
-    assert_eq!(
-        snapshot.project[0].revision,
-        Some(1),
-        "boot adoption is rev 1"
-    );
     assert_eq!(
         snapshot.session.len(),
         1,
@@ -2828,19 +2741,12 @@ async fn adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_p
 #[tokio::test]
 async fn live_tables_are_bounded_and_refused_with_a_reason() {
     let (controller, _root) = live(&live_project("m08"), live_plan(&[], false));
-    let refusals = live_refusals();
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     for index in 0..256u32 {
         let destination = format!("tcp://[10.{}.{}.1/32]:443", index / 256, index % 256);
         let result = controller
-            .grant(
-                &refusals,
-                None,
-                Some(&destination),
-                AllowanceScope::Session,
-                1_000,
-            )
+            .grant(Some(&destination), AllowanceScope::Session, 1_000)
             .await;
         assert!(
             matches!(result, GrantResult::Applied { .. }),
@@ -2849,8 +2755,6 @@ async fn live_tables_are_bounded_and_refused_with_a_reason() {
     }
     let refused = controller
         .grant(
-            &refusals,
-            None,
             Some("tcp://[192.0.2.99/32]:443"),
             AllowanceScope::Session,
             1_000,
@@ -2904,10 +2808,14 @@ async fn effective_egress_marks_status_by_revision() {
     assert!(notice.is_none(), "{notice:?}");
     assert_eq!(adopted.len(), 1);
 
-    let (controller, _root) = live(&project, launch.live_policy_plan(Some(file)));
-    let warnings =
-        controller.adopt_boot_allowances(&view, &adopted, launch.live_policy_plan(Some(file)));
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(
+        &project,
+        store,
+        launch.live_policy_plan(Some(file)),
+        &adopted,
+    );
 
     // Before `follow`: starting, and every row queued.
     let before = controller.effective_egress(Default::default());
@@ -2952,8 +2860,6 @@ async fn effective_egress_marks_status_by_revision() {
 
     let granted = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Session,
             2_000,
@@ -2985,13 +2891,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
         crate::network::plan_for_tests(&["tcp://a.example:443", "tcp://b.example:8443"], false);
     let (controller, _root) = live(&project, launch.live_policy_plan(None));
     let queued = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("tcp://a.example:8443"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("tcp://a.example:8443"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(queued, GrantResult::QueuedForBoot { .. }),
@@ -3067,13 +2967,7 @@ async fn a_queued_hostname_never_widens_an_applied_row() {
         crate::network::plan_for_tests(&["tcp://a.example:443", "tcp://b.example:8443"], false);
     let (controller, _root) = live(&project, launch.live_policy_plan(None));
     let queued = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some("tcp://a.example:8443"),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some("tcp://a.example:8443"), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(queued, GrantResult::QueuedForBoot { .. }),
@@ -3121,13 +3015,7 @@ async fn effective_egress_tracks_grant_and_revoke() {
     let recorder = Recorder::new();
     controller.attach_updater(recorder.updater());
     let granted = controller
-        .grant(
-            &live_refusals(),
-            None,
-            Some(destination),
-            AllowanceScope::Session,
-            1_000,
-        )
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
         .await;
     assert!(
         matches!(granted, GrantResult::Applied { revision: 2, .. }),
@@ -3211,8 +3099,6 @@ async fn effective_egress_writes_nothing() {
     controller.attach_updater(recorder.updater());
     let recorded = controller
         .grant(
-            &live_refusals(),
-            None,
             Some("tcp://[203.0.113.10/32]:443"),
             AllowanceScope::Project,
             1_000,
@@ -3314,8 +3200,9 @@ fn refusal_record(ip: &str, port: u16) -> microsandbox::logs::NetworkLogRecord {
     }
 }
 
-/// A live feed holding one address refusal, and the ID it coalesced to.
-fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String) {
+/// A live feed holding one address refusal, the ID it coalesced to and the
+/// allowance spelling the CLI would send for it.
+fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String, String) {
     let refusals = live_refusals();
     let mut dirty = false;
     assert!(
@@ -3324,13 +3211,15 @@ fn feed_with_refusal(ip: &str, port: u16) -> (Arc<LiveRefusals>, String) {
             .is_some()
     );
     let snapshot = refusals.snapshot();
-    let id = snapshot
+    let entry = snapshot
         .entries
         .first()
-        .expect("the refusal is in the feed")
-        .id
-        .clone();
-    (refusals, id)
+        .expect("the refusal is in the feed");
+    let id = entry.id.clone();
+    let destination = crate::allowances::grantable_destination(entry)
+        .expect("the refusal is grantable")
+        .to_string();
+    (refusals, id, destination)
 }
 
 #[tokio::test]
@@ -3341,8 +3230,8 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-    let controller = LiveAllowances::new(&project, store, plan);
-    let (refusals, id) = feed_with_refusal("203.0.113.10", 443);
+    let controller = LiveAllowances::new(&project, store, plan, &[]);
+    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3352,9 +3241,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     controller.attach_updater(updater);
     let cli = controller
         .grant(
-            &refusals,
-            Some(&id),
-            None,
+            Some(&destination),
             crate::allowances::AllowanceScope::Session,
             0,
         )
@@ -3389,8 +3276,8 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-    let controller = LiveAllowances::new(&project, store, plan);
-    let (refusals, id) = feed_with_refusal("203.0.113.10", 443);
+    let controller = LiveAllowances::new(&project, store, plan, &[]);
+    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3415,9 +3302,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     );
     let cli = controller
         .grant(
-            &refusals,
-            Some(&id),
-            None,
+            Some(&destination),
             crate::allowances::AllowanceScope::Session,
             0,
         )
@@ -3447,4 +3332,873 @@ fn allowance_scope_wire_spelling_round_trips() {
     for bad in ["", "Session", "session ", "everything"] {
         assert!(bad.parse::<AllowanceScope>().is_err(), "{bad:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// #874 checkpoint 1: single baseline, serialized attach, ended settlement
+// ---------------------------------------------------------------------------
+
+struct NoticeRecorder {
+    warnings: Mutex<Vec<String>>,
+}
+
+impl NoticeRecorder {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            warnings: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn submitter(self: &Arc<Self>) -> crate::allowances::AllowanceNoticeSubmitter {
+        let recorder = Arc::clone(self);
+        Arc::new(move |warning: &str| {
+            recorder.warnings.lock().unwrap().push(warning.to_owned());
+        })
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap().clone()
+    }
+}
+
+/// A delayed flush after the queue was cleared by a revoke must return without
+/// calling the updater or rolling back a later accepted swap.
+#[tokio::test]
+async fn flush_without_pending_queue_makes_no_updater_call_or_rollback() {
+    let (controller, _root) = live(&live_project("stale-flush"), live_plan(&[], false));
+    let first = "tcp://[203.0.113.20/32]:443";
+    let second = "tcp://[198.51.100.21/32]:443";
+    let queued = controller
+        .grant(Some(first), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(queued, GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    let recorder = Recorder::new();
+    assert!(controller.attach_updater(recorder.updater()));
+    let revoked = controller
+        .revoke(&Allowance::parse(first).unwrap(), AllowanceScope::Session)
+        .await;
+    assert!(
+        matches!(revoked, RevokeResult::Revoked { revision: None, .. }),
+        "{revoked:?}"
+    );
+    assert_eq!(recorder.calls(), 0);
+    let applied = controller
+        .grant(Some(second), AllowanceScope::Session, 2_000)
+        .await;
+    assert!(
+        matches!(applied, GrantResult::Applied { revision: 2, .. }),
+        "{applied:?}"
+    );
+    assert_eq!(recorder.calls(), 1);
+
+    let warnings = controller.flush_queued().await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        recorder.calls(),
+        1,
+        "the delayed flush made no updater call"
+    );
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.session[0].revision, Some(2), "{snapshot:?}");
+    let egress = controller.effective_egress(Default::default());
+    assert_eq!(
+        table(&egress),
+        vec![(
+            "198.51.100.21/32".to_owned(),
+            "tcp:443".to_owned(),
+            "-".to_owned(),
+            "session allowance".to_owned(),
+            "applied (rev 2)".to_owned()
+        )],
+        "the accepted swap remains applied and unreverted"
+    );
+}
+
+/// A project grant paused before its pre-attach commit holds `op_lock`; the
+/// shared attach future must be polled and wait on that lock, then drain the
+/// grant in the same attach transition with no second grant or manual flush.
+#[tokio::test]
+async fn attach_drains_project_grant_paused_before_pre_attach_commit() {
+    let project = live_project("paused-pre-attach");
+    let (controller, root) = live(&project, live_plan(&["api.example.com"], false));
+    let destination = "tcp://[203.0.113.22/32]:443";
+    let mut pause = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(Some(destination), AllowanceScope::Project, 2_000)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_entered())
+        .await
+        .expect("the grant reached the pre-attach commit gate");
+
+    let recorder = Recorder::new();
+    let submitter = NoticeRecorder::new();
+    let submit = submitter.submitter();
+    let mut attach = Box::pin(controller.attach_and_flush(recorder.updater(), &submit));
+    assert!(
+        futures::poll!(attach.as_mut()).is_pending(),
+        "attach is blocked on op_lock held by the paused grant"
+    );
+    assert_eq!(
+        recorder.calls(),
+        0,
+        "no updater call before the grant commits"
+    );
+
+    pause.release();
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(5), granting)
+        .await
+        .expect("the paused grant finishes")
+        .unwrap();
+    assert!(
+        matches!(
+            queued,
+            GrantResult::QueuedForBoot {
+                scope: AllowanceScope::Project,
+                ..
+            }
+        ),
+        "{queued:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), attach)
+        .await
+        .expect("attach completes after the grant releases op_lock");
+    assert_eq!(recorder.calls(), 1, "the attach drained the queue once");
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.project.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.project[0].revision, Some(2), "{snapshot:?}");
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(
+        submitter.warnings().is_empty(),
+        "{:?}",
+        submitter.warnings()
+    );
+    let (policy, revision) = recorder.last().unwrap();
+    assert_eq!(revision, 2);
+    assert_eq!(
+        format!("{policy:?}"),
+        format!("{:?}", fresh_policy(&["api.example.com"], &[destination]))
+    );
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(
+        destinations(&view),
+        vec![destination.to_owned()],
+        "the project record exists for the same project"
+    );
+}
+
+/// An attach that loses to `end_mutations_and_settle` makes no updater call,
+/// restores the baseline, keeps unattached egress coherent, and produces no
+/// duplicate notice.
+#[tokio::test]
+async fn attachment_losing_to_end_mutations_makes_no_updater_call() {
+    let configured = "api.example.com";
+    let (controller, _root) = live(
+        &live_project("attach-loses-end"),
+        live_plan(&[configured], false),
+    );
+    let dropped = "tcp://[203.0.113.23/32]:443";
+    controller
+        .grant(Some(dropped), AllowanceScope::Session, 1_000)
+        .await;
+    let recorder = Recorder::new();
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    controller.end_mutations_and_settle(&submit).await;
+    let first_warnings = notices.warnings();
+    assert_eq!(first_warnings.len(), 1, "{first_warnings:?}");
+    assert!(
+        first_warnings[0].contains("203.0.113.23/32"),
+        "{first_warnings:?}"
+    );
+    assert!(controller.snapshot().session.is_empty());
+    assert!(controller.snapshot().project.is_empty());
+
+    controller
+        .attach_and_flush(recorder.updater(), &submit)
+        .await;
+    assert_eq!(recorder.calls(), 0, "the losing attach called no updater");
+    assert_eq!(
+        notices.warnings(),
+        first_warnings,
+        "the losing attach submitted no duplicate notice"
+    );
+    let egress = controller.effective_egress(Default::default());
+    assert_eq!(
+        table(&egress),
+        vec![(
+            "api.example.com".to_owned(),
+            "443".to_owned(),
+            "-".to_owned(),
+            "--allow-egress".to_owned(),
+            "queued".to_owned()
+        )],
+        "unattached egress stays coherent with baseline only"
+    );
+    let refused = controller
+        .grant(
+            Some("tcp://[198.51.100.24/32]:443"),
+            AllowanceScope::Session,
+            2_000,
+        )
+        .await;
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        }
+    );
+}
+
+/// A late authorized prompt grant after ended attachment records a project
+/// allowance for the next launch without requeueing a session entry; a session
+/// answer is refused, and the answered destination is never granted twice.
+#[tokio::test]
+async fn late_authorized_prompt_grant_after_ended_attachment_records_without_queueing() {
+    let project = live_project("late-prompt-ended");
+    let (controller, root) = live(&project, live_plan(&["api.example.com"], false));
+    let dropped = "tcp://[203.0.113.25/32]:443";
+    controller
+        .grant(Some(dropped), AllowanceScope::Session, 1_000)
+        .await;
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    controller.end_mutations_and_settle(&submit).await;
+    let recorder = Recorder::new();
+    controller
+        .attach_and_flush(recorder.updater(), &submit)
+        .await;
+    assert_eq!(recorder.calls(), 0);
+    assert_eq!(notices.warnings().len(), 1);
+
+    let (feed_a, id_a, _) = feed_with_refusal("203.0.113.26", 443);
+    let (feed_b, id_b, _) = feed_with_refusal("198.51.100.27", 443);
+    let project_result = controller
+        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 2_000)
+        .await;
+    match project_result {
+        PromptGrant::Reached(GrantResult::NextLaunch {
+            destination,
+            reason: NextLaunchReason::SessionEnding,
+            ..
+        }) => assert_eq!(destination, "tcp://[203.0.113.26/32]:443"),
+        other => panic!("expected a project next-launch outcome, got {other:?}"),
+    }
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(
+        destinations(&view),
+        vec!["tcp://[203.0.113.26/32]:443"],
+        "the durable project record exists"
+    );
+    let snapshot = controller.snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    let egress = controller.effective_egress(Default::default());
+    assert_eq!(
+        table(&egress),
+        vec![(
+            "api.example.com".to_owned(),
+            "443".to_owned(),
+            "-".to_owned(),
+            "--allow-egress".to_owned(),
+            "queued".to_owned()
+        )],
+        "no session entry was queued"
+    );
+    assert_eq!(recorder.calls(), 0, "no updater call");
+
+    let session_result = controller
+        .grant_unless_answered(&feed_b, &id_b, AllowanceScope::Session, 3_000)
+        .await;
+    assert_eq!(
+        session_result,
+        PromptGrant::Reached(GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        })
+    );
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(
+        destinations(&view),
+        vec!["tcp://[203.0.113.26/32]:443"],
+        "the session answer wrote no record"
+    );
+    let repeated = controller
+        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 4_000)
+        .await;
+    assert_eq!(repeated, PromptGrant::AnsweredElsewhere);
+    assert!(controller.snapshot().session.is_empty());
+    assert!(controller.snapshot().project.is_empty());
+    assert_eq!(recorder.calls(), 0);
+}
+
+/// Cross-thread race at the dispatch boundary: once the updater dispatch is
+/// paused before admission, abandonment on another thread wins without waiting
+/// on `op_lock` (still held by this attach), and releasing the gate dispatches
+/// no updater.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandonment_wins_dispatch_boundary_across_threads() {
+    let project = live_project("abandon-dispatch-boundary");
+    let (controller, _root) = live(&project, live_plan(&[], false));
+    let destination = "tcp://[203.0.113.60/32]:443";
+    let queued = controller
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(queued, GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    let recorder = Recorder::new();
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    let mut dispatch = controller.arm_dispatch_gate_for_tests();
+    let attach_controller = Arc::clone(&controller);
+    let attach = tokio::spawn(async move {
+        attach_controller
+            .attach_and_flush(recorder.updater(), &submit)
+            .await;
+        recorder
+    });
+    tokio::time::timeout(Duration::from_secs(5), dispatch.wait_entered())
+        .await
+        .expect("the attach reached the dispatch boundary");
+
+    let abandon_controller = Arc::clone(&controller);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let abandon = std::thread::spawn(move || {
+        abandon_controller.abandon_attachment();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abandonment completes on another thread without waiting on op_lock");
+    abandon.join().unwrap();
+    dispatch.release();
+    let recorder = tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("the attach task completes")
+        .unwrap();
+    assert_eq!(
+        recorder.calls(),
+        0,
+        "an abandoned attach dispatches no updater after the boundary"
+    );
+    assert!(
+        notices.warnings().is_empty(),
+        "the abandoned attach submitted no notice: {:?}",
+        notices.warnings()
+    );
+}
+
+/// Cross-thread race on the other side of the dispatch boundary: an already
+/// admitted SDK call may complete, abandonment returns while it is still in
+/// flight without waiting on the updater, and its late failure notice is
+/// suppressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dispatch_completes_after_cross_thread_abandonment() {
+    let project = live_project("admitted-dispatch-abandon");
+    let (controller, _root) = live(&project, live_plan(&[], false));
+    let destination = "tcp://[203.0.113.61/32]:443";
+    let queued = controller
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(queued, GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_in_updater = Arc::clone(&calls);
+    let updater: crate::allowances::PolicyUpdater = Arc::new(move |_policy| {
+        let entered_tx = entered_tx.clone();
+        let mut release_rx = release_rx.clone();
+        let calls = Arc::clone(&calls_in_updater);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = entered_tx.send(true);
+            let _ = release_rx.wait_for(|released| *released).await;
+            Err(microsandbox::MicrosandboxError::ControlStateChanged)
+        })
+    });
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    let attach_controller = Arc::clone(&controller);
+    let attach = tokio::spawn(async move {
+        attach_controller.attach_and_flush(updater, &submit).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("the admitted updater is in flight")
+        .expect("the entered watch is still open");
+
+    let abandon_controller = Arc::clone(&controller);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let abandon = std::thread::spawn(move || {
+        abandon_controller.abandon_attachment();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abandonment returns while the admitted SDK call is still in flight");
+    abandon.join().unwrap();
+    let _ = release_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("the attach task completes after the updater returns")
+        .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the admitted updater ran exactly once"
+    );
+    assert!(
+        notices.warnings().is_empty(),
+        "no late notice is submitted after abandonment: {:?}",
+        notices.warnings()
+    );
+    assert!(controller.snapshot().session.is_empty());
+}
+
+/// Cross-thread race at the notice submission boundary: warnings from a failed
+/// flush are paused before admission, abandonment wins on another thread, and
+/// releasing the gate submits no notice batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandonment_wins_notice_submission_boundary_across_threads() {
+    let project = live_project("abandon-submission-boundary");
+    let (controller, _root) = live(&project, live_plan(&[], false));
+    let session_dest = "tcp://[203.0.113.62/32]:443";
+    let project_dest = "tcp://[198.51.100.63/32]:443";
+    for (destination, scope) in [
+        (session_dest, AllowanceScope::Session),
+        (project_dest, AllowanceScope::Project),
+    ] {
+        let queued = controller.grant(Some(destination), scope, 1_000).await;
+        assert!(
+            matches!(queued, GrantResult::QueuedForBoot { .. }),
+            "{queued:?}"
+        );
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_in_updater = Arc::clone(&calls);
+    let failing: crate::allowances::PolicyUpdater = Arc::new(move |_policy| {
+        let calls = Arc::clone(&calls_in_updater);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(microsandbox::MicrosandboxError::ControlStateChanged)
+        })
+    });
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    let mut submission = controller.arm_submission_gate_for_tests();
+    let attach_controller = Arc::clone(&controller);
+    let attach = tokio::spawn(async move {
+        attach_controller.attach_and_flush(failing, &submit).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), submission.wait_entered())
+        .await
+        .expect("the failed flush reached the submission boundary");
+
+    let abandon_controller = Arc::clone(&controller);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let abandon = std::thread::spawn(move || {
+        abandon_controller.abandon_attachment();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abandonment completes without waiting on op_lock");
+    abandon.join().unwrap();
+    submission.release();
+    tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("the attach task completes")
+        .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the failed flush ran its admitted updater once"
+    );
+    assert!(
+        notices.warnings().is_empty(),
+        "no notice batch is submitted after abandonment: {:?}",
+        notices.warnings()
+    );
+    assert!(controller.snapshot().session.is_empty());
+    assert!(controller.snapshot().project.is_empty());
+}
+
+/// Once a notice batch is admitted, abandonment on another thread returns
+/// without waiting for the notice callbacks, and the whole admitted batch still
+/// submits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_notice_batch_completes_after_cross_thread_abandonment() {
+    let project = live_project("admitted-notice-abandon");
+    let (controller, _root) = live(&project, live_plan(&[], false));
+    let session_dest = "tcp://[203.0.113.64/32]:443";
+    let project_dest = "tcp://[198.51.100.65/32]:443";
+    for (destination, scope) in [
+        (session_dest, AllowanceScope::Session),
+        (project_dest, AllowanceScope::Project),
+    ] {
+        let queued = controller.grant(Some(destination), scope, 1_000).await;
+        assert!(
+            matches!(queued, GrantResult::QueuedForBoot { .. }),
+            "{queued:?}"
+        );
+    }
+
+    let failing: crate::allowances::PolicyUpdater = Arc::new(|_policy| {
+        Box::pin(async move { Err(microsandbox::MicrosandboxError::ControlStateChanged) })
+    });
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let submit: crate::allowances::AllowanceNoticeSubmitter = {
+        let recorded = Arc::clone(&recorded);
+        let release_rx = Arc::clone(&release_rx);
+        Arc::new(move |warning: &str| {
+            let first = {
+                let mut warnings = recorded.lock().unwrap();
+                warnings.push(warning.to_owned());
+                warnings.len() == 1
+            };
+            if first {
+                let _ = entered_tx.send_replace(true);
+                let receiver = release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("the first notice blocks once");
+                receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the test releases the first notice");
+            }
+        })
+    };
+    let attach_controller = Arc::clone(&controller);
+    let attach = tokio::spawn(async move {
+        attach_controller.attach_and_flush(failing, &submit).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("the first admitted notice is being delivered")
+        .expect("the entered watch is still open");
+
+    let abandon_controller = Arc::clone(&controller);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let abandon = std::thread::spawn(move || {
+        abandon_controller.abandon_attachment();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abandonment returns without waiting for notice delivery");
+    abandon.join().unwrap();
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("the attach task completes")
+        .unwrap();
+    let warnings = recorded.lock().unwrap().clone();
+    assert_eq!(
+        warnings.len(),
+        2,
+        "the whole admitted batch submitted even after abandonment: {warnings:?}"
+    );
+    assert!(warnings.iter().any(|line| line.contains("203.0.113.64")));
+    assert!(warnings.iter().any(|line| line.contains("198.51.100.65")));
+}
+
+/// Abandonment is terminal even for a destination this session already holds:
+/// the socket grant entry refuses before `settle_existing` can report or retry
+/// the held entry.
+#[tokio::test]
+async fn abandoned_controller_refuses_grant_of_already_held_destination() {
+    let project = live_project("abandon-held-grant");
+    let (controller, _root) = live(&project, live_plan(&[], false));
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = "tcp://[203.0.113.69/32]:443";
+    let applied = controller
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(applied, GrantResult::Applied { revision: 2, .. }),
+        "{applied:?}"
+    );
+    let calls_before = recorder.calls();
+    controller.abandon_attachment();
+
+    let refused = controller
+        .grant(Some(destination), AllowanceScope::Session, 2_000)
+        .await;
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        },
+        "a cancelled finish refuses a fresh grant of an already-held destination"
+    );
+    assert_eq!(recorder.calls(), calls_before, "no second updater call");
+}
+
+/// Abandonment is terminal for new external mutations and revokes, but a late
+/// authorized prompt answer can still record a project-only allowance and
+/// reports the session-ending reason.
+#[tokio::test]
+async fn abandoned_controller_keeps_late_authorized_project_prompt_recording() {
+    let project = live_project("late-prompt-abandoned");
+    let (controller, root) = live(&project, live_plan(&["api.example.com"], false));
+    controller.abandon_attachment();
+    let recorder = Recorder::new();
+    let notices = NoticeRecorder::new();
+    let submit = notices.submitter();
+    controller
+        .attach_and_flush(recorder.updater(), &submit)
+        .await;
+    assert_eq!(recorder.calls(), 0, "abandoned attach calls no updater");
+
+    let refused = controller
+        .grant(
+            Some("tcp://[203.0.113.66/32]:443"),
+            AllowanceScope::Session,
+            1_000,
+        )
+        .await;
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        }
+    );
+    assert!(controller.snapshot().session.is_empty());
+    let revoked = controller
+        .revoke(
+            &Allowance::parse("tcp://[203.0.113.66/32]:443").unwrap(),
+            AllowanceScope::Session,
+        )
+        .await;
+    assert_eq!(
+        revoked,
+        RevokeResult::Unconfirmed {
+            destination: "tcp://[203.0.113.66/32]:443".to_owned(),
+            scope: AllowanceScope::Session,
+            reason: UnconfirmedReason::SessionEnding,
+        },
+        "an abandoned controller refuses a fresh revoke"
+    );
+
+    let (feed_a, id_a, _) = feed_with_refusal("203.0.113.67", 443);
+    let (feed_b, id_b, _) = feed_with_refusal("198.51.100.68", 443);
+    let project_result = controller
+        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 2_000)
+        .await;
+    match project_result {
+        PromptGrant::Reached(GrantResult::NextLaunch {
+            destination,
+            reason: NextLaunchReason::SessionEnding,
+            ..
+        }) => assert_eq!(destination, "tcp://[203.0.113.67/32]:443"),
+        other => panic!("expected a project next-launch outcome, got {other:?}"),
+    }
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(
+        destinations(&view),
+        vec!["tcp://[203.0.113.67/32]:443"],
+        "the durable project record exists"
+    );
+    assert!(controller.snapshot().session.is_empty());
+    assert!(controller.snapshot().project.is_empty());
+    let session_result = controller
+        .grant_unless_answered(&feed_b, &id_b, AllowanceScope::Session, 3_000)
+        .await;
+    assert_eq!(
+        session_result,
+        PromptGrant::Reached(GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        })
+    );
+    assert_eq!(recorder.calls(), 0);
+}
+
+/// Finding 1: the queued duplicate project branch shares the pre-write
+/// admission boundary; abandonment while paused there refuses the socket grant
+/// with zero project writes and unchanged tables.
+#[tokio::test]
+async fn abandonment_at_write_admission_refuses_queued_duplicate_project_write() {
+    let project = live_project("abandon-queued-duplicate");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let handle = store.clone();
+    let controller = LiveAllowances::new(&project, store, live_plan(&[], false), &[]);
+    let destination = "tcp://[203.0.113.85/32]:443";
+    let queued = controller
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(queued, GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    let mut gate = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(Some(destination), AllowanceScope::Project, 2_000)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the queued duplicate project grant is paused before its store write");
+    controller.abandon_attachment();
+    gate.release();
+    let refused = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        },
+        "the socket duplicate loses write admission to abandonment"
+    );
+    assert_eq!(
+        handle.record_writes_for_tests(),
+        0,
+        "no project record was written after abandonment"
+    );
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.session[0].revision, None, "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+/// Finding 1: the confirmed duplicate retry branch shares the same pre-write
+/// admission boundary; abandonment refuses without a store write or updater
+/// call and leaves the confirmed session entry unchanged.
+#[tokio::test]
+async fn abandonment_at_write_admission_refuses_confirmed_duplicate_retry_write() {
+    let project = live_project("abandon-confirmed-duplicate");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let handle = store.clone();
+    let controller = LiveAllowances::new(&project, store, live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = "tcp://[203.0.113.86/32]:443";
+    let applied = controller
+        .grant(Some(destination), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(applied, GrantResult::Applied { revision: 2, .. }),
+        "{applied:?}"
+    );
+    assert_eq!(recorder.calls(), 1);
+
+    let mut gate = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(Some(destination), AllowanceScope::Project, 2_000)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the confirmed retry grant is paused before its store write");
+    controller.abandon_attachment();
+    gate.release();
+    let refused = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        },
+        "the confirmed duplicate loses write admission to abandonment"
+    );
+    assert_eq!(
+        handle.record_writes_for_tests(),
+        0,
+        "no project record was written after abandonment"
+    );
+    assert_eq!(recorder.calls(), 1, "no additional updater call");
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.session[0].revision, Some(2), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+/// Finding 1: the fixed-intercept-port deferral shares the same pre-write
+/// admission boundary; abandonment refuses the socket grant with no project
+/// record and no updater dispatch.
+#[tokio::test]
+async fn abandonment_at_write_admission_refuses_deferred_project_write() {
+    let project = live_project("abandon-deferred-write");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let handle = store.clone();
+    let controller = LiveAllowances::new(&project, store, live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+
+    let mut gate = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(Some("api.example.com"), AllowanceScope::Project, 2_000)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the deferred project grant is paused before its store write");
+    controller.abandon_attachment();
+    gate.release();
+    let refused = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        refused,
+        GrantResult::Refused {
+            reason: GrantRefusalReason::SessionEnding
+        },
+        "the deferred socket request loses write admission to abandonment"
+    );
+    assert_eq!(
+        handle.record_writes_for_tests(),
+        0,
+        "no next-launch record was written after abandonment"
+    );
+    assert_eq!(recorder.calls(), 0);
+    let snapshot = controller.snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert!(
+        destinations(&view).is_empty(),
+        "no project record exists: {:?}",
+        destinations(&view)
+    );
 }

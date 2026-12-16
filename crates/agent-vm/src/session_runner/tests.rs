@@ -215,6 +215,7 @@ async fn fixture() -> Fixture {
                     mode,
                 })
             }
+            Observation::AllowanceNotice(_) => {}
             Observation::Finished => note(&lane, "Finished"),
         }));
     }

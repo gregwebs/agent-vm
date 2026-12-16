@@ -81,7 +81,7 @@
 //! [`crate::boot_image::ImageSource::describe`] on the `selected` line. Those are
 //! measured paths like any other, so they moved to [`crate::one_line`] too, the
 //! renderers those modules own ([`crate::boot_image::ImageSource::describe`],
-//! [`crate::boot_image::default_selection`]) moved with them, and so did the config
+//! [`crate::image_pin::default_selection`]) moved with them, and so did the config
 //! file a `config:` error quotes ([`crate::one_line::quoted_path`]), as do the
 //! reader causes those errors repeat. A non-ASCII `$HOME` reads the same on every
 //! line, including on the `error:` line a broken config produces — once for the
@@ -1589,7 +1589,7 @@ pub(crate) fn describe_tier(tier: &TierReport, label: &str) -> String {
 /// Renders the boot-image section and returns the failure it found, if any, plus
 /// the `Ok` selection so the image-request section can observe the same one.
 ///
-/// Observational by construction: [`boot_image::observe`] reads the retained
+/// Observational by construction: [`crate::image_pin::observe_boot_image`] reads the retained
 /// record and resolves the selection from **one** snapshot, so the `default`
 /// row and `selected (without --image)` row cannot disagree across a concurrent
 /// adoption, and nothing is created, locked or repaired. A damaged default still
@@ -1645,7 +1645,7 @@ fn describe_boot_image(
         None => boot_image::ConfiguredTiers::Unreadable,
     };
     let env_override_present = env_override.is_some();
-    let observation = boot_image::observe(env_override, tiers, project);
+    let observation = crate::image_pin::observe_boot_image(env_override, tiers, project);
     let default_row = describe_default_observation(&observation.default);
     let project_default_row = describe_project_default_observation(&observation.project_default);
     // A user scope that cannot be *located* (`$HOME` unset, empty or relative)

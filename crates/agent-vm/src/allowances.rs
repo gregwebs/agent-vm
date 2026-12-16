@@ -39,13 +39,13 @@ mod apply;
 mod coverage;
 mod store;
 
-#[cfg(test)]
-pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};
 /// The live allowance controller: one policy computation, one confirmed swap.
 pub(crate) use apply::{
-    GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant, ReportStream, RevokeResult,
-    SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
+    AllowanceNoticeSubmitter, GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant,
+    ReportStream, RevokeResult, SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
 };
+#[cfg(test)]
+pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};
 #[cfg(test)]
 use coverage::wire_protocol;
 pub(crate) use coverage::{
@@ -183,9 +183,10 @@ pub(crate) struct ProjectView {
     notice: Option<String>,
 }
 
-/// Resolve the host store handle (`$HOME/.config/agent-vm`) **without** reading
-/// `allowances.json`, so `LiveSession::start` receives it before `for_launch`
-/// reads the file (ADR-0064 AC9, Ruling 1).
+/// Test-only host store handle for fixtures that need a real `$HOME` store.
+/// Production reaches the store through `ProjectView::store_handle()` after
+/// [`crate::session_egress::SessionEgress::boot`] reads it.
+#[cfg(test)]
 pub(crate) fn host_store_handle() -> StoreHandle {
     StoreHandle::host()
 }
@@ -360,17 +361,23 @@ fn view(
 ) -> ProjectView {
     let Some(store) = store else {
         // `$HOME` unset is not a problem to report: no user config is read at
-        // all then (ADR-0038), so there is nothing to be wrong with.
-        return ProjectView {
-            store: StoreHandle::without_a_store(),
-            file: None,
-            allowances: ProjectAllowances::default(),
-            notice: host_error.map(|error| {
-                format!(
+        // all then (ADR-0038), so there is nothing to be wrong with. The writer
+        // handle still carries the resolved reason, without a second HOME lookup.
+        let (store, notice) = match host_error {
+            None => (StoreHandle::home_unset(), None),
+            Some(error) => (
+                StoreHandle::invalid_home(&error),
+                Some(format!(
                     "project allowances not read: {}",
                     crate::one_line::text(&format!("{error:#}"))
-                )
-            }),
+                )),
+            ),
+        };
+        return ProjectView {
+            store,
+            file: None,
+            allowances: ProjectAllowances::default(),
+            notice,
         };
     };
     let mut view = from_read(store.read(), store.file(), project);
