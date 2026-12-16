@@ -9,7 +9,9 @@ use microsandbox::Sandbox;
 
 use crate::refusal::feed;
 
-use super::{EXCHANGE_TIMEOUT, LiveSession, Reply, Request, error, exchange, notice};
+use super::{EXCHANGE_TIMEOUT, LiveSession, Reply, Request, error, exchange, lock};
+#[cfg(test)]
+use tokio::sync::watch;
 
 /// The version this build's mutations and `allowances` ask for, and the `v` on
 /// every error reply. Deliberately **not** bumped by `egress` (#631): a CLI
@@ -22,23 +24,6 @@ pub(crate) const PROTOCOL_VERSION: u32 = 2;
 pub(crate) const MUTATION_TIMEOUT: Duration = Duration::from_secs(40);
 
 impl LiveSession {
-    /// Adopt the project allowances the launch actually applied (ADR-0065).
-    ///
-    /// Called once, after `allowances::for_launch` read the store and before
-    /// `follow` attaches the runtime, so a grant that arrived in between is
-    /// re-derived over the post-adoption plan.
-    /// Returns the launch notices the adoption owes: it drops a queued entry only
-    /// in the unreachable case that the post-adoption policy cannot express it.
-    pub(crate) fn adopt_boot_allowances(
-        &self,
-        recorded: &crate::allowances::ProjectView,
-        adopted: &[crate::allowances::ProjectAllowance],
-        plan: crate::network::LivePolicyPlan,
-    ) -> Vec<String> {
-        self.allowances
-            .adopt_boot_allowances(recorded, adopted, plan)
-    }
-
     /// This session's live allowance controller (the tests' view of it).
     #[cfg(test)]
     pub(crate) fn allowances(&self) -> &Arc<crate::allowances::LiveAllowances> {
@@ -55,14 +40,55 @@ impl LiveSession {
             let sandbox = owner.clone();
             Box::pin(async move { sandbox.update_network_policy(policy).await })
         });
-        if self.allowances.attach_updater(updater) {
-            let allowances = Arc::clone(&self.allowances);
-            tokio::spawn(async move {
-                for warning in allowances.flush_queued().await {
-                    notice(format!("==> {warning}"));
-                }
-            });
+        self.schedule_allowance_attach(updater);
+    }
+
+    /// Schedule the one controller-owned attach transition; `follow` returns
+    /// without waiting for the flush to drain.
+    fn schedule_allowance_attach(&self, updater: crate::allowances::PolicyUpdater) {
+        if self.allowances.attachment_abandoned() {
+            return;
         }
+        let allowances = Arc::clone(&self.allowances);
+        let submit = self.allowance_notice_submitter();
+        #[cfg(test)]
+        let gate = lock(&self.attach_gate).take();
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            let _completed = gate.as_ref().map(|gate| {
+                struct Completion(watch::Sender<bool>);
+                impl Drop for Completion {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(true);
+                    }
+                }
+                Completion(gate.completed_tx.clone())
+            });
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                let _ = gate.started_tx.send(true);
+                let mut release = gate.release_rx.clone();
+                tokio::select! {
+                    biased;
+                    _ = allowances.wait_attachment_abandoned() => return,
+                    _ = release.wait_for(|released| *released) => {}
+                }
+            }
+            allowances.attach_and_flush(updater, &submit).await;
+        });
+        if let Some(previous) = lock(&self.attach_task).replace(task) {
+            previous.abort();
+        }
+    }
+
+    /// Test seam driving the same scheduled-task path as `follow` with an
+    /// injected updater.
+    #[cfg(test)]
+    pub(crate) fn schedule_allowance_attach_for_tests(
+        &self,
+        updater: crate::allowances::PolicyUpdater,
+    ) {
+        self.schedule_allowance_attach(updater);
     }
 }
 
@@ -86,7 +112,8 @@ pub(super) async fn handle_request(
             };
             let result = allowances
                 .grant(request.destination.as_deref(), scope, feed::now_ms())
-                .await;
+                .await
+                .for_wire();
             Reply::Grant { v: version, result }
         }
         "revoke" => {
@@ -104,7 +131,7 @@ pub(super) async fn handle_request(
             else {
                 return error("bad-request");
             };
-            let result = allowances.revoke(&destination, scope).await;
+            let result = allowances.revoke(&destination, scope).await.for_wire();
             Reply::Revoke { v: version, result }
         }
         "allowances" => Reply::Allowances {

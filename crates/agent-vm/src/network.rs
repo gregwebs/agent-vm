@@ -400,7 +400,7 @@ impl Plan {
         // a skipped record must still leave the authority's own grants untouched.
         if recorded.len() > 0 {
             self.egress.set_recorded(
-                file,
+                Some(file),
                 adopted.iter().map(|a| a.destination().clone()).collect(),
             );
         }
@@ -797,9 +797,6 @@ fn connector_would_select(value: &str) -> bool {
     valid_proxy_authority(host_port)
 }
 
-/// The provenance label of a plan captured before the store was read.
-const PRE_ADOPTION_FILE: &str = "<pre-adoption>";
-
 /// A plan for a live-allowance test: an explicit authority and an explicit
 /// host-proxy flag, with no environment lookup, so a developer's proxy settings
 /// cannot change what the test measures.
@@ -868,24 +865,24 @@ pub(crate) struct LivePolicyPlan {
     /// A live swap may narrow within it but never add to it.
     launch_intercepted_ports: Option<crate::egress_hostname::InterceptedPorts>,
     host_proxy_used: bool,
-    allowances_file: std::path::PathBuf,
+    /// Where this launch's store lives, when one is available. `None` means no
+    /// store path resolved (for example `$HOME` unset), not "no allowance file":
+    /// an absent file can still have `Some(path)` and is silent.
+    allowances_file: Option<std::path::PathBuf>,
 }
 
 impl Plan {
     /// Capture this launch's live policy inputs. There is deliberately no
     /// production `default_deny()`: every caller passes the plan its launch
     /// resolved, so a test cannot accidentally get a silent empty authority.
+    /// `allowances_file: None` means no store path is available for this launch,
+    /// not "no allowance file"; an absent file can still be `Some(path)`.
     pub(crate) fn live_policy_plan(&self, allowances_file: Option<&Path>) -> LivePolicyPlan {
         LivePolicyPlan {
             egress: self.egress.clone(),
             launch_intercepted_ports: self.egress.intercepted_ports(),
             host_proxy_used: self.host_proxy_used,
-            // Before the store is read there is no file, and naming a relative
-            // `allowances.json` would read as one: it is only ever a provenance
-            // label, and adoption replaces it with the real path.
-            allowances_file: allowances_file
-                .map(Path::to_owned)
-                .unwrap_or_else(|| std::path::PathBuf::from(PRE_ADOPTION_FILE)),
+            allowances_file: allowances_file.map(Path::to_owned),
         }
     }
 }
@@ -946,7 +943,7 @@ impl LivePolicyPlan {
             return Err(LivePolicyPrecondition::HostProxyInUse);
         }
         let mut candidate = self.egress.clone();
-        candidate.set_recorded(&self.allowances_file, combined);
+        candidate.set_recorded(self.allowances_file.as_deref(), combined);
         if !crate::egress_hostname::InterceptedPorts::is_subset(
             candidate.intercepted_ports().as_ref(),
             self.launch_intercepted_ports.as_ref(),
@@ -1030,7 +1027,7 @@ mod tests {
         )
         .unwrap();
         authority.set_recorded(
-            Path::new(ALLOWANCE_FILE),
+            Some(Path::new(ALLOWANCE_FILE)),
             vec![crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap()],
         );
         assert_eq!(format!("{policy:?}"), format!("{:?}", authority.policy()));
@@ -1041,6 +1038,46 @@ mod tests {
             ])
             .expect("a port-8443 address is not intercepted");
         assert!(again.launch_intercepted_ports.is_none());
+    }
+
+    /// `None` provenance is "no store path available", not a placeholder: the
+    /// derived policy equals the configured policy, derivation still works, and
+    /// notices print no project-allowance header.
+    #[test]
+    fn live_policy_plan_without_store_path_derives_without_placeholder() {
+        let configured = plan(Args {
+            allow_egress: vec!["tcp://[203.0.113.10/32]:443".to_owned()],
+            ..args()
+        });
+        let live = configured.live_policy_plan(None);
+        assert_eq!(
+            format!("{:?}", live.policy()),
+            format!("{:?}", configured.egress.policy())
+        );
+        let (derived, policy) = live
+            .derive_for(vec![
+                crate::egress_policy::Allowance::parse("tcp://[198.51.100.0/24]:443").unwrap(),
+            ])
+            .expect("derivation without a store path succeeds");
+        let mut expected = configured.egress.clone();
+        expected.set_recorded(
+            None,
+            vec![crate::egress_policy::Allowance::parse("tcp://[198.51.100.0/24]:443").unwrap()],
+        );
+        assert_eq!(format!("{policy:?}"), format!("{:?}", expected.policy()));
+        let mut notices = Vec::new();
+        derived.egress.write_notices(&mut notices).unwrap();
+        let text = String::from_utf8(notices).unwrap();
+        assert!(
+            !text.contains("project allowance(s) from"),
+            "no placeholder header: {text}"
+        );
+        assert!(
+            text.contains(
+                "==> Egress policy: allowing tcp://[198.51.100.0/24]:443 (project allowance)"
+            ),
+            "{text}"
+        );
     }
 
     /// Adding a TLS-intercepted port the launch did not fix is refused, and

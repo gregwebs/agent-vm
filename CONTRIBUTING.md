@@ -1177,25 +1177,27 @@ seams make the coordination behaviour orderable without sleeps:
   `before-lock`, `lock-contended`, `snapshot`, `native-ok`, `before-restore`,
   `after-restore`, and — whichever consumer is running — `before-sdk-consume`
   (a launch has validated its cache entry and is about to hand it to the SDK)
-  and `create-returned` (the create call returned, so the shared barrier is
-  about to be released). `publication-contended` is emitted once, only after
+  and `create-returned` (the create call returned; the shared image barrier has
+  already been released and credential sessions closed before this checkpoint). `publication-contended` is emitted once, only after
   a real shared/exclusive publication-lock attempt contends; it blocks for the
   same reply before resuming the lock wait. `AGENT_VM_TEST_ACQUIRE_GATE_DETAIL`
-  additionally enables the observation-only `cache-hit`, `cache-validated` (a
+  additionally enables the observation-only `cache-validated` stage (a
   complete, associated cached entry was validated and nothing has been
   republished for it yet — the one window in which a peer's tag publication is
-  still ahead of this consumer), `canonical-readback` and `receipt` stages. A
-  missing or malformed reply is a failure, never a skip.
+  still ahead of this consumer). A missing or malformed reply is a failure,
+  never a skip. The in-process adapter (`image_acquire::test_adapter`) covers
+  CAS, rollback, retirement and publication-concurrency rows without these
+  sockets; the gates remain only for the true cross-process `flock` rows.
 - `AGENT_VM_TEST_PIN_GATE` is the same shape for the host approval transaction.
-  It reports `published` (an explicit build/import has published its result
-  reference and the exclusive barrier is released, before the read-back),
-  `candidate-ready`, `before-pin-lock`, `pin-locked`, `before-default-save`,
-  `default-saved`, `before-pin-save` and `pin-committed`, and accepts
-  `continue`, or `fail-before-save` only at the write-preceding stages (each
-  seam is one atomic save, so a rename fault is not a separate stage). Stages
-  name no reference, digest or path, so a gate can neither forge content nor
-  grant approval. Release builds ignore the variable entirely; a test pins that
-  exclusion.
+  It reports `candidate-ready`, `before-pin-lock`, `pin-locked`,
+  `before-default-save`, `default-saved`, `before-pin-save` and `pin-committed`,
+  and accepts `continue`, or `fail-before-save` only at the write-preceding
+  stages (each seam is one atomic save, so a rename fault is not a separate
+  stage). Stages name no reference, digest or path, so a gate can neither forge
+  content nor grant approval. Release builds ignore the variable entirely; a
+  test pins that exclusion. The in-process adapter covers publication/approval
+  ordering, so the remaining checkpoints are the cross-process pin-lock
+  transaction rows only.
 - The publication barrier is a real `flock`; tests probe it with an independent
   descriptor instead of inferring ownership. One row holds it shared behind a
   stalled acquisition and proves an unrelated warm launch still reaches create;

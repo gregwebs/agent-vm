@@ -194,11 +194,28 @@ pub(crate) type ResolvedLaunch = (
 /// `JoinHandle` detaches its task, so this cannot withdraw a value the create
 /// task already acquired (ADR-0055).
 #[must_use]
-pub(crate) struct CredentialSessions(Option<Arc<crate::credential_secretspec::SecretspecSource>>);
+pub(crate) struct CredentialSessions {
+    source: Option<Arc<crate::credential_secretspec::SecretspecSource>>,
+    /// Test-only close observer: records the exact production close point.
+    #[cfg(test)]
+    close_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl CredentialSessions {
     pub(crate) fn none() -> Self {
-        Self(None)
+        Self {
+            source: None,
+            #[cfg(test)]
+            close_observer: None,
+        }
+    }
+
+    fn for_launch(source: Option<Arc<crate::credential_secretspec::SecretspecSource>>) -> Self {
+        Self {
+            source,
+            #[cfg(test)]
+            close_observer: None,
+        }
     }
 
     /// Explicit close, at the one point the launch knows phase 2 has ended.
@@ -210,14 +227,32 @@ impl CredentialSessions {
     pub(crate) fn for_test(
         source: Option<Arc<crate::credential_secretspec::SecretspecSource>>,
     ) -> Self {
-        Self(source)
+        Self {
+            source,
+            close_observer: None,
+        }
+    }
+
+    /// Test-only guard that reports the close without needing a SecretSpec child.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_close_observer(
+        close_observer: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            source: None,
+            close_observer: Some(close_observer),
+        }
     }
 }
 
 impl Drop for CredentialSessions {
     fn drop(&mut self) {
-        if let Some(source) = self.0.take() {
+        if let Some(source) = self.source.take() {
             source.close();
+        }
+        #[cfg(test)]
+        if let Some(observer) = self.close_observer.take() {
+            observer();
         }
     }
 }
@@ -309,6 +344,16 @@ pub(crate) struct CredentialPreflight {
     requested: RequestedServices,
     authorizations: Result<AuthorizationSet>,
     environment: EnvCapture,
+    /// Test-only injected phase-2 source returned to the caller as the launch's
+    /// only owning `Arc`, so a drop-order test can observe the resource prepare
+    /// actually owns.
+    #[cfg(test)]
+    test_source: Option<Arc<dyn CredentialSource>>,
+    /// Test-only observer called when the launch closes the credential sessions
+    /// guard, so a boot create-failure test can order that close against the
+    /// image barrier and socket unlink.
+    #[cfg(test)]
+    close_observer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -344,6 +389,10 @@ impl CredentialPreflight {
                 requested,
                 authorizations: Ok(AuthorizationSet::empty()),
                 environment: EnvCapture::none(),
+                #[cfg(test)]
+                test_source: None,
+                #[cfg(test)]
+                close_observer: None,
             };
         }
         match load_authorizations() {
@@ -353,6 +402,10 @@ impl CredentialPreflight {
                     requested,
                     authorizations: Ok(set),
                     environment,
+                    #[cfg(test)]
+                    test_source: None,
+                    #[cfg(test)]
+                    close_observer: None,
                 }
             }
             // Nothing is selected without a valid file, so nothing is captured.
@@ -360,6 +413,10 @@ impl CredentialPreflight {
                 requested,
                 authorizations: Err(error),
                 environment: EnvCapture::none(),
+                #[cfg(test)]
+                test_source: None,
+                #[cfg(test)]
+                close_observer: None,
             },
         }
     }
@@ -395,6 +452,8 @@ impl CredentialPreflight {
             requested,
             authorizations: Ok(authorizations),
             environment: EnvCapture::none(),
+            test_source: None,
+            close_observer: None,
         }
     }
 
@@ -404,6 +463,43 @@ impl CredentialPreflight {
             requested: RequestedServices::new(),
             authorizations: Ok(AuthorizationSet::empty()),
             environment: EnvCapture::none(),
+            #[cfg(test)]
+            test_source: None,
+            #[cfg(test)]
+            close_observer: None,
+        }
+    }
+
+    /// Test-only preflight whose `resolve` returns the injected source as the
+    /// launch's credential source, even for an empty request.
+    #[cfg(test)]
+    pub(crate) fn for_launch_test_with_source(
+        requested: RequestedServices,
+        source: Arc<dyn CredentialSource>,
+    ) -> Self {
+        Self {
+            requested,
+            authorizations: Ok(AuthorizationSet::empty()),
+            environment: EnvCapture::none(),
+            test_source: Some(source),
+            close_observer: None,
+        }
+    }
+
+    /// Test-only preflight like [`Self::for_launch_test_with_source`] that also
+    /// exposes the credential-session close to an ordering test.
+    #[cfg(test)]
+    pub(crate) fn for_launch_test_with_source_and_close_observer(
+        requested: RequestedServices,
+        source: Arc<dyn CredentialSource>,
+        close_observer: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            requested,
+            authorizations: Ok(AuthorizationSet::empty()),
+            environment: EnvCapture::none(),
+            test_source: Some(source),
+            close_observer: Some(close_observer),
         }
     }
 
@@ -428,6 +524,20 @@ impl CredentialPreflight {
         policy: MissingCredentialPolicy,
         host: &dyn HostEnvironment,
     ) -> Result<ResolvedLaunch> {
+        #[cfg(test)]
+        if let Some(source) = self.test_source {
+            let launch = if self.requested.is_empty() {
+                LaunchCredentials::default()
+            } else {
+                let authorizations = self.authorizations?;
+                resolve_launch(&self.requested, &authorizations, source.as_ref(), policy)?
+            };
+            let sessions = match self.close_observer {
+                Some(observer) => CredentialSessions::for_test_with_close_observer(observer),
+                None => CredentialSessions::none(),
+            };
+            return Ok((launch, Some(source), sessions));
+        }
         if self.requested.is_empty() {
             return Ok((
                 LaunchCredentials::default(),
@@ -455,7 +565,7 @@ impl CredentialPreflight {
         .map(Arc::new);
         // Cloned before phase 1 runs, so a `?` below drops the guard and closes
         // whatever phase 1 already started.
-        let sessions = CredentialSessions(secretspec.clone());
+        let sessions = CredentialSessions::for_launch(secretspec.clone());
         let source: Arc<dyn CredentialSource> = Arc::new(LaunchSource {
             keychain,
             environment: self.environment,

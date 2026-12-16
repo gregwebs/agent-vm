@@ -1151,7 +1151,7 @@ fn ledger() -> Vec<Row> {
             name: r#"preparse-project"#,
             path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -1160,7 +1160,7 @@ fn ledger() -> Vec<Row> {
             new: r#"
         let early = ProjectSession::for_project(inputs.project)?;
         std::fs::create_dir_all(&early.state_dir)?;
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -1176,7 +1176,7 @@ fn ledger() -> Vec<Row> {
             name: r#"preparse-mounts"#,
             path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -1185,7 +1185,7 @@ fn ledger() -> Vec<Row> {
             new: r#"
         let early = ProjectSession::for_project(inputs.project)?;
         std::fs::create_dir_all(early.state_dir.with_extension("mounts"))?;
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -1201,7 +1201,7 @@ fn ledger() -> Vec<Row> {
             name: r#"preparse-secrets"#,
             path: r#"crates/agent-vm/src/launch_plan.rs"#,
             old: r#"
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -1210,7 +1210,7 @@ fn ledger() -> Vec<Row> {
             new: r#"
         let early = ProjectSession::for_project(inputs.project)?;
         std::fs::create_dir_all(early.state_dir.with_extension("secrets"))?;
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -3551,7 +3551,7 @@ fn ledger() -> Vec<Row> {
             name: r#"queued-project-grant-skips-record"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
             old: r#"                (AllowanceScope::Project, false) => {
-                    self.record_queued_as_project(entry, destination, record)
+                    self.record_queued_as_project(entry, destination, record, authorized)
                         .await
                 }"#,
             new: r#"                (AllowanceScope::Project, false) => GrantResult::QueuedForBoot {
@@ -3581,6 +3581,72 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
+            name: r#"boot-skips-recorded-adoption"#,
+            path: r#"crates/agent-vm/src/session_egress.rs"#,
+            old: r#"                Some(file) => {
+                    let (adopted, notice) = plan.adopt_recorded(file, recorded.allowances());
+                    if let Some(notice) = notice {
+                        warnings.push(format!("warning: {notice}"));
+                    }
+                    adopted
+                }"#,
+            new: r#"                Some(file) => {
+                    let _ = file;
+                    let (adopted, notice) = (
+                        Vec::<crate::allowances::ProjectAllowance>::new(),
+                        Option::<String>::None,
+                    );
+                    if let Some(notice) = notice {
+                        warnings.push(format!("warning: {notice}"));
+                    }
+                    adopted
+                }"#,
+            run: Run::AgentBin(
+                r#"session_egress::tests::boot_publishes_listening_socket_before_reading_allowances_and_adopts_temp_store"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"boot-drops-adopted-live-records"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let project_entries = adopted
+            .iter()
+            .map(|allowance| ActiveEntry {
+                allowance: SessionAllowance::new(
+                    allowance.destination().clone(),
+                    allowance.recorded_ms(),
+                ),
+                revision: Some(1),
+                not_recorded_error: None,
+            })
+            .collect();"#,
+            new: r#"        let _ = adopted;
+        let project_entries: Vec<ActiveEntry> = Vec::new();"#,
+            run: Run::AgentBin(
+                r#"session_egress::tests::boot_window_grant_uses_adopted_intercept_port_and_flushes"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"flush-without-pending-queue-calls-updater"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"            if !state.any_queued() {
+                state.queued_for_boot = false;
+                return Vec::new();
+            }"#,
+            new: r#"            if !state.any_queued() && false {
+                state.queued_for_boot = false;
+                return Vec::new();
+            }"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::flush_without_pending_queue_makes_no_updater_call_or_rollback"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
             name: r#"live-swap-while-boot-queue-pending"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
             old: r#"        let updater = if queued_for_boot { None } else { updater };"#,
@@ -3591,15 +3657,569 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
+        // #874 review: notices must be submitted while op_lock is still held.
+        // The attach row runs the no-waiter schedule so a try_lock probe cannot
+        // hide behind a queued finish waiter; both rows name the assertion text
+        // so only the lock-boundary failure kills the mutant.
         Row {
-            name: r#"adoption-skips-queued-rederive"#,
+            name: r#"notice-lock-boundary-attach-released-before-submit"#,
             path: r#"crates/agent-vm/src/allowances/apply.rs"#,
-            old: r#"            match post_adoption_plan.derive_for(state.combined()) {"#,
-            new: r#"            match post_adoption_plan.derive_for(Vec::new()) {"#,
+            old: r#"        let warnings = self.flush_queued_locked().await;
+        self.submit_warnings(submit, warnings).await;
+    }"#,
+            new: r#"        let warnings = self.flush_queued_locked().await;
+        drop(_op);
+        self.submit_warnings(submit, warnings).await;
+    }"#,
             run: Run::AgentBin(
-                r#"allowances::tests::adopt_boot_allowances_rederives_a_queued_grant_over_the_post_adoption_plan"#,
+                r#"session_control::tests::attach_failed_flush_notices_hold_op_lock_without_a_finish_waiter"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"op_lock must remain held when each allowance notice is submitted"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"notice-lock-boundary-teardown-released-before-submit"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let _op = self.op_lock.lock().await;
+        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let warnings = self.drop_queued_for_ended_locked();
+        self.submit_warnings(submit, warnings).await;
+    }"#,
+            new: r#"        let _op = self.op_lock.lock().await;
+        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let warnings = self.drop_queued_for_ended_locked();
+        drop(_op);
+        self.submit_warnings(submit, warnings).await;
+    }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::teardown_wins_op_lock_settles_pending_queue_and_submits_notices"#,
+            ),
+            markers: &[r#"op_lock must remain held when each allowance notice is submitted"#],
+            anchors: 1,
+        },
+        // #874 follow-up: abandonment serializes with updater dispatch and a
+        // notice batch at one shared ordering point, is terminal for new
+        // session-local mutations, revokes, and updater installation, and the
+        // common SDK-return boundary releases image then credentials before the
+        // fallible CreateReturned checkpoint.
+        Row {
+            name: r#"abandonment-ignored-at-updater-dispatch"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        #[cfg(test)]
+        self.pause_at_dispatch_gate().await;
+        if !self.admit_irrevocable() {
+            return Vec::new();
+        }
+        match updater(policy).await {"#,
+            new: r#"        #[cfg(test)]
+        self.pause_at_dispatch_gate().await;
+        if false && !self.admit_irrevocable() {
+            return Vec::new();
+        }
+        match updater(policy).await {"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandonment_wins_dispatch_boundary_across_threads"#,
+            ),
+            markers: &[r#"an abandoned attach dispatches no updater after the boundary"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"abandonment-ignored-at-notice-submission"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        #[cfg(test)]
+        self.pause_at_submission_gate().await;
+        if !self.admit_irrevocable() {
+            return;
+        }
+        for warning in warnings {"#,
+            new: r#"        #[cfg(test)]
+        self.pause_at_submission_gate().await;
+        if false && !self.admit_irrevocable() {
+            return;
+        }
+        for warning in warnings {"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandonment_wins_notice_submission_boundary_across_threads"#,
+            ),
+            markers: &[r#"no notice batch is submitted after abandonment"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"abandonment-ignored-by-socket-grant"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let _op = self.op_lock.lock().await;
+        if self.ending() || self.attachment_abandoned() {
+            return self.ended_refusal();
+        }"#,
+            new: r#"        let _op = self.op_lock.lock().await;
+        if self.ending() {
+            return self.ended_refusal();
+        }"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandoned_controller_refuses_grant_of_already_held_destination"#,
+            ),
+            markers: &[
+                r#"a cancelled finish refuses a fresh grant of an already-held destination"#,
+            ],
+            anchors: 1,
+        },
+        Row {
+            name: r#"abandonment-ignored-by-socket-revoke"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        if self.ending() || self.attachment_abandoned() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
+        let snapshot = {"#,
+            new: r#"        if self.ending() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
+        let snapshot = {"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandoned_controller_keeps_late_authorized_project_prompt_recording"#,
+            ),
+            markers: &[r#"an abandoned controller refuses a fresh revoke"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"abandonment-ignored-at-updater-install"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let installed = {
+            let admission = lock(&self.admission);
+            if admission.abandoned {
+                false
+            } else {"#,
+            new: r#"        let installed = {
+            let admission = lock(&self.admission);
+            if false && admission.abandoned {
+                false
+            } else {"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_abandons_before_updater_install_and_refuses_fresh_mutation"#,
+            ),
+            markers: &[r#"an abandoned attach installs no updater"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"ending-ignored-by-socket-revoke"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        if self.ending() || self.attachment_abandoned() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
+        let snapshot = {"#,
+            new: r#"        if self.attachment_abandoned() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
+        let snapshot = {"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::socket_revoke_during_finish_persist_is_refused_without_updater_call"#,
+            ),
+            markers: &[r#"the refused revoke made no updater call"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-queued-project-settle-ignored-abandonment"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                #[cfg(test)]
+                self.pause_after_store_write().await;
+                if !self.admit_irrevocable() {
+                    return Self::next_launch_from_receipt(destination, outcome);
+                }
+                let mut state = lock(&self.state);
+                state
+                    .session
+                    .retain(|item| item.destination() != destination);"#,
+            new: r#"                #[cfg(test)]
+                self.pause_after_store_write().await;
+                let mut state = lock(&self.state);
+                state
+                    .session
+                    .retain(|item| item.destination() != destination);"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_leaves_queued_entry_unchanged_after_store_write"#,
+            ),
+            markers: &[r#"the abandoned grant reports only its durable result"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-confirmed-project-settle-ignored-abandonment"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                #[cfg(test)]
+                self.pause_after_store_write().await;
+                if !self.admit_irrevocable() {
+                    return Self::next_launch_from_receipt(destination, outcome);
+                }
+                let mut state = lock(&self.state);
+                if !state
+                    .project"#,
+            new: r#"                #[cfg(test)]
+                self.pause_after_store_write().await;
+                let mut state = lock(&self.state);
+                if !state
+                    .project"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_leaves_confirmed_entry_unchanged_after_store_write"#,
+            ),
+            markers: &[r#"the abandoned confirmed-entry grant reports only its durable result"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-pre-attach-abandoned-grant-rewrites-record"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                        #[cfg(test)]
+                        self.pause_after_store_write().await;
+                        if !self.admit_irrevocable() {
+                            return Self::next_launch_from_receipt(&destination, outcome);
+                        }"#,
+            new: r#"                        #[cfg(test)]
+                        self.pause_after_store_write().await;
+                        if !self.admit_irrevocable() {
+                            return self
+                                .ended_grant(&destination, scope, now_ms, &record, true)
+                                .await;
+                        }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_pre_attach_grant_does_not_rewrite_deleted_record"#,
+            ),
+            markers: &[r#"the fallback reported the receipt instead of writing again"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-socket-ended-grant-writes-record"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        if scope != AllowanceScope::Project || !authorized {
+            return GrantResult::Refused {
+                reason: GrantRefusalReason::SessionEnding,
+            };
+        }"#,
+            new: r#"        if scope != AllowanceScope::Project {
+            return GrantResult::Refused {
+                reason: GrantRefusalReason::SessionEnding,
+            };
+        }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::live_grant_dispatch_admission_separates_socket_refusal_from_prompt_recording"#,
+            ),
+            markers: &[r#"a socket request with no admitted dispatch is refused without a record"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-session-ending-grant-wire-uses-new-tag"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"    pub(crate) fn for_wire(self) -> Self {
+        match self {
+            Self::NextLaunch {
+                reason: NextLaunchReason::SessionEnding,
+                ..
+            } => Self::Refused {
+                reason: GrantRefusalReason::SessionEnding,
+            },
+            other => other,
+        }
+    }"#,
+            new: r#"    pub(crate) fn for_wire(self) -> Self {
+        self
+    }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::post_write_project_grant_reply_decodes_with_legacy_closed_enums"#,
+            ),
+            markers: &[r#"post-write project grant reply not legacy-decodable"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-session-ending-revoke-wire-uses-new-tag"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"    pub(crate) fn for_wire(self) -> Self {
+        match self {
+            Self::Unconfirmed {
+                destination,
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            } => Self::Unconfirmed {
+                destination,
+                scope,
+                reason: UnconfirmedReason::RuntimeFailed {
+                    message: UnconfirmedReason::SessionEnding.line(),
+                },
+            },
+            other => other,
+        }
+    }"#,
+            new: r#"    pub(crate) fn for_wire(self) -> Self {
+        self
+    }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::session_ending_mutation_replies_decode_with_legacy_closed_enums"#,
+            ),
+            markers: &[r#"revoke reply not legacy-decodable"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-view-loses-home-failure-reason"#,
+            path: r#"crates/agent-vm/src/allowances.rs"#,
+            old: r#"            None => (StoreHandle::home_unset(), None),"#,
+            new: r#"            None => (StoreHandle::without_a_store(), None),"#,
+            run: Run::AgentBin(
+                r#"allowances::store::tests::host_view_carries_resolved_home_failure_into_writer_without_lookup"#,
+            ),
+            markers: &[r#"the writer reports the resolved missing-HOME cause"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review2-create-returned-cleanup-deferred-on-success"#,
+            path: r#"crates/agent-vm/src/run.rs"#,
+            old: r#"    drop(image_barrier);
+    credential_sessions.close();
+    crate::pull_progress::await_render(render_task).await;
+    checkpoint()?;
+    Ok(result)"#,
+            new: r#"    if result.is_ok() {
+        crate::pull_progress::await_render(render_task).await;
+        checkpoint()?;
+        drop(image_barrier);
+        credential_sessions.close();
+        return Ok(result);
+    }
+    drop(image_barrier);
+    credential_sessions.close();
+    crate::pull_progress::await_render(render_task).await;
+    checkpoint()?;
+    Ok(result)"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::ok_create_returned_boundary_observes_cleanup_at_checkpoint_entry"#,
+            ),
+            markers: &[r#"both cleanups happen before the CreateReturned checkpoint entry"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"create-returned-cleanup-order-swapped"#,
+            path: r#"crates/agent-vm/src/run.rs"#,
+            old: r#"    drop(image_barrier);
+    credential_sessions.close();
+    crate::pull_progress::await_render(render_task).await;"#,
+            new: r#"    credential_sessions.close();
+    crate::pull_progress::await_render(render_task).await;
+    drop(image_barrier);"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::boot_create_returned_checkpoint_failure_returns_after_cleanup"#,
+            ),
+            markers: &[
+                r#"the CreateReturned checkpoint error returns after image barrier and credential cleanup"#,
+            ],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-grant-handler-omits-wire-mapping"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"            let result = allowances
+                .grant(request.destination.as_deref(), scope, feed::now_ms())
+                .await
+                .for_wire();"#,
+            new: r#"            let result = allowances
+                .grant(request.destination.as_deref(), scope, feed::now_ms())
+                .await;"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::post_write_project_grant_reply_decodes_with_legacy_closed_enums"#,
+            ),
+            markers: &[r#"post-write project grant reply not legacy-decodable"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-revoke-handler-omits-wire-mapping"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"            let result = allowances.revoke(&destination, scope).await.for_wire();"#,
+            new: r#"            let result = allowances.revoke(&destination, scope).await;"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::session_ending_mutation_replies_decode_with_legacy_closed_enums"#,
+            ),
+            markers: &[r#"revoke reply not legacy-decodable"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-fresh-prewrite-admission-ignored"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                if !self.admit_undispatched_write(authorized) {
+                    return self.ended_refusal();
+                }"#,
+            new: r#"                if !self.admit_undispatched_write(true) {
+                    return self.ended_refusal();
+                }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_pre_write_gate_refuses_socket_write_and_allows_one_authorized_record"#,
+            ),
+            markers: &[r#"the socket request loses write admission to abandonment"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-queued-duplicate-prewrite-admission-ignored"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"    async fn record_queued_as_project(
+        &self,
+        entry: ActiveEntry,
+        destination: &Allowance,
+        record: &ProjectRecord,
+        authorized: bool,
+    ) -> GrantResult {
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }"#,
+            new: r#"    async fn record_queued_as_project(
+        &self,
+        entry: ActiveEntry,
+        destination: &Allowance,
+        record: &ProjectRecord,
+        authorized: bool,
+    ) -> GrantResult {
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(true) {
+            return self.ended_refusal();
+        }"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandonment_at_write_admission_refuses_queued_duplicate_project_write"#,
+            ),
+            markers: &[r#"the socket duplicate loses write admission to abandonment"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-confirmed-retry-prewrite-admission-ignored"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"    async fn retry_project_record(
+        &self,
+        entry: ActiveEntry,
+        destination: &Allowance,
+        record: &ProjectRecord,
+        authorized: bool,
+    ) -> GrantResult {
+        let revision = entry.revision.unwrap_or(1);
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }"#,
+            new: r#"    async fn retry_project_record(
+        &self,
+        entry: ActiveEntry,
+        destination: &Allowance,
+        record: &ProjectRecord,
+        authorized: bool,
+    ) -> GrantResult {
+        let revision = entry.revision.unwrap_or(1);
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(true) {
+            return self.ended_refusal();
+        }"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandonment_at_write_admission_refuses_confirmed_duplicate_retry_write"#,
+            ),
+            markers: &[r#"the confirmed duplicate loses write admission to abandonment"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-deferred-prewrite-admission-ignored"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }
+        match record.record(destination, now_ms).await {"#,
+            new: r#"        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(true) {
+            return self.ended_refusal();
+        }
+        match record.record(destination, now_ms).await {"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::abandonment_at_write_admission_refuses_deferred_project_write"#,
+            ),
+            markers: &[r#"the deferred socket request loses write admission to abandonment"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-fresh-live-promotion-ignored-abandonment"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                            #[cfg(test)]
+                            self.pause_after_store_write().await;
+                            if !self.admit_irrevocable() {
+                                return Self::next_launch_from_receipt(&destination, outcome);
+                            }
+                            self.promote_to_project(&destination, outcome.recorded_ms(), revision);"#,
+            new: r#"                            #[cfg(test)]
+                            self.pause_after_store_write().await;
+                            self.promote_to_project(&destination, outcome.recorded_ms(), revision);"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_denies_fresh_live_project_promotion_after_store_write"#,
+            ),
+            markers: &[r#"the denied promotion reports the original receipt as next-launch only"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-fresh-live-store-error-marks-abandoned-entry"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                            if self.admit_irrevocable() {
+                                self.mark_not_recorded(&destination, &message);
+                            }"#,
+            new: r#"                            self.mark_not_recorded(&destination, &message);"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_preserves_fresh_live_entry_on_store_failure_after_abandonment"#,
+            ),
+            markers: &[r#"the abandoned failed grant preserved the pre-completion entry"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-duplicate-retry-error-marks-abandoned-entry"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"                let message = error.to_string();
+                if !self.admit_irrevocable() {
+                    return GrantResult::Refused {
+                        reason: GrantRefusalReason::Store { message },
+                    };
+                }
+                self.mark_not_recorded(destination, &message);"#,
+            new: r#"                let message = error.to_string();
+                self.mark_not_recorded(destination, &message);"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::cancelled_finish_preserves_duplicate_retry_entry_on_store_failure_after_abandonment"#,
+            ),
+            markers: &[r#"the failed duplicate retry reported the store failure"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"review3-create-returned-cleanup-after-renderer-wait"#,
+            path: r#"crates/agent-vm/src/run.rs"#,
+            old: r#"    drop(image_barrier);
+    credential_sessions.close();
+    crate::pull_progress::await_render(render_task).await;
+    checkpoint()?;
+    Ok(result)"#,
+            new: r#"    crate::pull_progress::await_render(render_task).await;
+    drop(image_barrier);
+    credential_sessions.close();
+    checkpoint()?;
+    Ok(result)"#,
+            run: Run::AgentBin(
+                r#"launch_plan::tests::ok_create_returned_boundary_observes_cleanup_at_checkpoint_entry"#,
+            ),
+            markers: &[r#"both cleanups happen before the CreateReturned checkpoint entry"#],
             anchors: 1,
         },
         Row {
@@ -5442,10 +6062,10 @@ fn ledger() -> Vec<Row> {
             // reference whose next launch would consume the approved content.
             name: r#"set-default-post-acquire-pin-recheck-skipped"#,
             path: r#"crates/agent-vm/src/image_pin/project_default.rs"#,
-            old: r#"    if let Some(existing) = super::lookup(&key)?
+            old: r#"    if let Some(existing) = authority.lookup(&key)?
         && existing.digest != *prepared.image().acquired_digest()
     {"#,
-            new: r#"    if let Some(existing) = super::lookup(&key)?
+            new: r#"    if let Some(existing) = authority.lookup(&key)?
         && false
         && existing.digest != *prepared.image().acquired_digest()
     {"#,

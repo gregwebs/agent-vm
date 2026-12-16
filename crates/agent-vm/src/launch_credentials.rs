@@ -9,6 +9,9 @@
 mod injection;
 mod provisioning;
 
+#[cfg(test)]
+pub(crate) use injection::fail_plan_for_tests;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

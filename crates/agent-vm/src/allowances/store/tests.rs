@@ -1051,6 +1051,84 @@ fn invalid_home_is_one_notice() {
     assert!(silent.file().is_none());
 }
 
+/// Finding 7: the real host view carries its resolved HOME failure into the
+/// writer handle without a second HOME lookup, while a missing-HOME boot read
+/// stays silent.
+#[tokio::test]
+async fn host_view_carries_resolved_home_failure_into_writer_without_lookup() {
+    let mut env = crate::test_env::guard();
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = crate::project::ProjectDir::from_path_for_tests(&project_dir).unwrap();
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.80/32]:443").unwrap();
+
+    // Missing HOME: no boot notice, writer reports the resolved reason even if
+    // HOME is set later.
+    env.remove_var("HOME");
+    let view = crate::allowances::for_launch(&project_dir);
+    assert!(
+        view.notice().is_none(),
+        "missing-HOME boot read stays silent"
+    );
+    assert!(view.file().is_none());
+    let writer = view.store_handle();
+    let late_home = root.path().join("late-home");
+    std::fs::create_dir_all(&late_home).unwrap();
+    env.set_var("HOME", &late_home);
+    let error = crate::allowances::ProjectRecord::new(writer, &project_dir)
+        .record(&destination, 1_000)
+        .await
+        .expect_err("unset HOME has no store");
+    assert!(
+        matches!(&error, WriteError::NoHome(message) if message == "$HOME is not set"),
+        "the writer reports the resolved missing-HOME cause: {error:?}"
+    );
+    assert!(
+        !late_home.join(".config").exists(),
+        "the writer did not perform a second HOME lookup"
+    );
+
+    // Invalid HOME: both the boot notice and the writer carry the same cause,
+    // again without a second lookup.
+    env.set_var("HOME", "");
+    let view = crate::allowances::for_launch(&project_dir);
+    assert_eq!(
+        view.notice(),
+        Some("project allowances not read: $HOME is set but empty")
+    );
+    let writer = view.store_handle();
+    env.set_var("HOME", &late_home);
+    let error = crate::allowances::ProjectRecord::new(writer, &project_dir)
+        .record(&destination, 1_000)
+        .await
+        .expect_err("an invalid HOME has no store");
+    assert!(
+        matches!(&error, WriteError::NoHome(message) if message == "$HOME is set but empty"),
+        "the writer reports the resolved invalid-HOME cause: {error:?}"
+    );
+
+    // Valid HOME: the real view-to-writer path writes into its resolved store.
+    env.set_var("HOME", &late_home);
+    let view = crate::allowances::for_launch(&project_dir);
+    assert!(view.notice().is_none(), "{:?}", view.notice());
+    let stored = crate::allowances::ProjectRecord::new(view.store_handle(), &project_dir)
+        .record(&destination, 1_000)
+        .await
+        .expect("a valid view writes through its handle");
+    assert_eq!(stored.destination(), &destination);
+    let reread = crate::allowances::for_launch(&project_dir);
+    assert_eq!(
+        reread
+            .allowances()
+            .destinations()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["tcp://[203.0.113.80/32]:443".to_owned()]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Group W: the writer (ADR-0065 Constraints 1–6)
 // ---------------------------------------------------------------------------

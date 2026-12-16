@@ -1009,9 +1009,10 @@ async fn start_live_ignoring(
             store,
             plan,
             ignores: crate::ignores::DeclaredIgnores::for_tests(pairs),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
         },
     )
-    .await
 }
 
 fn project(root: &Path) -> ProjectSession {
@@ -1975,9 +1976,10 @@ async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
             store,
             plan,
             ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
         },
-    )
-    .await;
+    );
     let view = live_view(root.path());
     let (status, out, err) = run_command(
         root.path(),
@@ -2729,9 +2731,10 @@ async fn start_fixture_with_ignores(
             store,
             plan,
             ignores,
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
         },
-    )
-    .await;
+    );
     if let Some(updater) = updater {
         live.allowances().attach_updater(updater);
     }

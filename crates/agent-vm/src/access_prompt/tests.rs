@@ -145,7 +145,7 @@ fn feed_over(session_refusals: crate::refusal::SessionRefusals) -> (Feed, tempfi
     let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-    let allowances = crate::allowances::LiveAllowances::new(&project, store, plan);
+    let allowances = crate::allowances::LiveAllowances::new(&project, store, plan, &[]);
     let refusals = crate::refusal::feed::LiveRefusals::new(session_refusals);
     (
         Feed {

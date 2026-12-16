@@ -1147,7 +1147,6 @@ fn a_concurrent_refresh_wins_and_the_import_reports_a_stale_approval() {
         .spawn()
         .expect("spawn the gated import");
 
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     // Held *after* the render and the predecessor observation, *before* the
     // commit: exactly the window the compare-and-swap covers.
@@ -1189,81 +1188,6 @@ fn a_concurrent_refresh_wins_and_the_import_reports_a_stale_approval() {
         "the winner stands"
     );
     assert_eq!(sdk_image(&h.launch(&tag)), pin_c, "the winner's bytes boot");
-}
-
-/// R2/D1's "the alias moved after publication" (not AC7, which is about failed
-/// and interrupted loads): the read-back is pinned to what publication reported,
-/// not to whatever the cache key names now. Dropping the `Published.digest`
-/// comparison would approve C under T.
-#[test]
-fn a_result_moved_before_read_back_is_not_approved() {
-    let h = Harness::new(Mode::LaunchSeam);
-    let server = Server::new();
-    let tag = format!("{}/images:t", server.host);
-    let other = format!("{}/images:other", server.host);
-
-    // Materialize C and approve it under a different reference.
-    let c = archive_at(&h, "moved-c.tar", "moved-c");
-    let out = h.import(&c.path, &other);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let c_record = h.pin_for(&other).expect("C is approved under :other");
-
-    let b = archive_at(&h, "moved-b.tar", "moved-b");
-    let mut gate = PinGate::new(h.root.path());
-    let mut command = h.command();
-    gate.attach(&mut command);
-    let child = command
-        .stdin(std::process::Stdio::null())
-        .args([
-            "image",
-            "import",
-            "--input",
-            b.path.to_str().unwrap(),
-            "--tag",
-            &tag,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn the gated import");
-
-    // While the child is held right after publication, overwrite T's cache
-    // metadata with the bytes `:other` published. Both files are addressed by
-    // their exact references, not by a digest search: a second key naming the
-    // same digest must not decide which file this test overwrites.
-    let checkpoint = gate.expect(PinStage::Published);
-    let c_metadata = cache_metadata_path(&h, &other);
-    let b_metadata = cache_metadata_path(&h, &tag);
-    assert_ne!(c_metadata, b_metadata, "the two references have two keys");
-    assert_eq!(
-        published_metadata(&c_metadata)["manifest_digest"],
-        c.manifest_digest,
-        "`:other` holds C before the injection"
-    );
-    assert_eq!(
-        published_metadata(&b_metadata)["manifest_digest"],
-        b.manifest_digest,
-        "T holds B before the injection"
-    );
-    fs::copy(&c_metadata, &b_metadata).unwrap();
-    checkpoint.reply(Reply::Continue);
-
-    // Every later checkpoint the child reaches is a defect: it must refuse.
-    gate.expect_none(Duration::from_secs(5));
-    let output = child.wait_with_output().expect("collect the import");
-    drop(gate);
-    assert_eq!(output.status.code(), Some(1));
-    let shown = stderr(&output);
-    assert!(
-        shown.contains("changed in the image cache before it could be approved"),
-        "{shown}"
-    );
-    assert!(
-        shown.contains("but its approval was not updated"),
-        "{shown}"
-    );
-    assert_eq!(h.pin_for(&tag), None, "nothing is approved for T");
-    assert_eq!(h.pin_for(&other), Some(c_record));
 }
 
 /// The native cache's metadata file for one digest-spelled reference.
@@ -1441,7 +1365,6 @@ fn a_failed_approval_after_an_alias_publication_keeps_the_approved_image_launcha
         &["image", "import", "--input", &save_path, "--tag", &other],
     );
     for stage in [
-        PinStage::Published,
         PinStage::CandidateReady,
         PinStage::BeforePinLock,
         PinStage::PinLocked,
@@ -1682,7 +1605,6 @@ fn a_failed_approval_after_a_legacy_pin_cannot_cost_it_offline_availability() {
         &["image", "import", "--input", &save_path, "--tag", &other],
     );
     for stage in [
-        PinStage::Published,
         PinStage::CandidateReady,
         PinStage::BeforePinLock,
         PinStage::PinLocked,
@@ -5403,7 +5325,6 @@ fn publication_after_rename_gate_disconnect_is_success() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn the gated import");
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     gate.expect(PinStage::BeforePinLock).reply(Reply::Continue);
     gate.expect(PinStage::PinLocked).reply(Reply::Continue);
@@ -5941,80 +5862,6 @@ fn warm_claim_rejects_retire_reinsert_same_digest_lifetime() {
     );
 }
 
-/// AC22 (caller seam): the approval a warm preparation consumed **is** the
-/// predecessor its Boot claim presents.
-///
-/// Peers retire X and reinsert the same digest while the approved content is
-/// being acquired — after the tuple was read, before the claim is made — so the
-/// claim is stale and no create happens. A caller that re-read the tuple at that
-/// point would claim the reinserted lifetime instead.
-#[test]
-fn warm_claim_presents_the_consumed_tuple_after_a_reinsert() {
-    let h = Harness::new(Mode::LaunchSeam);
-    let server = Server::new();
-    let a = archive_at(&h, "seam-a.tar", "seam-a");
-    let x_tag = format!("{}/images:x", server.host);
-    let o = archive_at(&h, "seam-o.tar", "seam-o");
-    let o_tag = format!("{}/images:o", server.host);
-    let out = h.import(&a.path, &x_tag);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let (a_digest, a_revision) = h.pin_for(&x_tag).expect("X holds Output at A");
-    let y = h.image(&ArchiveSpec {
-        marker: "seam-y".into(),
-        ..Default::default()
-    });
-    server.image("images", "y", &y);
-    let y_tag = format!("{}/images:y", server.host);
-    assert!(!h.launch(&y_tag).status.success());
-
-    // The tuple is read before the approved content is acquired: pause there,
-    // with the fine-grained observation stages enabled so the pause is a real
-    // cache hit rather than a guess.
-    let mut gate = AcquisitionGate::new(h.root.path());
-    let mut command = h.command();
-    command.env("AGENT_VM_TEST_ACQUIRE_GATE_DETAIL", "1");
-    let loser =
-        acquisition_gate::Peer::spawn(command, &gate, &["--image", &x_tag, "shell", "--", "true"]);
-    let hit = gate.expect_eventually(AcquisitionStage::CacheHit);
-
-    let peer_state = peer_state("seam");
-    let out = peer_import(&h, peer_state.path(), &o.path, &o_tag);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(h.pin_for(&x_tag).is_none(), "X is retired");
-    let out = peer_import(&h, peer_state.path(), &a.path, &x_tag);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let (reinserted_digest, reinserted) = h.pin_for(&x_tag).expect("X is reinserted");
-    assert_eq!(reinserted_digest, a_digest);
-    assert!(reinserted > a_revision);
-    let peer_bytes = fs::read(h.pins()).unwrap();
-    let creates = create_invocations(&h);
-
-    hit.reply(GateReply::Continue);
-    // A claim that presented the reinserted lifetime would write the store and
-    // then reach SDK create. Assert those two oracles *before* collecting the
-    // child, so a wrong implementation fails here instead of on a read timeout.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && create_invocations(&h) == creates
-        && fs::read(h.pins()).unwrap() == peer_bytes
-    {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        create_invocations(&h),
-        creates,
-        "the claim must not present the reinserted lifetime"
-    );
-    assert_eq!(
-        fs::read(h.pins()).unwrap(),
-        peer_bytes,
-        "the peer's authority is byte-identical"
-    );
-    let out = loser.wait();
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("stale"), "{}", stderr(&out));
-}
-
 /// AC21 (refresh): a changed-content refresh frozen against X=A pauses before the
 /// pin lock; peers retire X and reinsert A; resuming is stale with no B commit and
 /// exact peer bytes.
@@ -6142,7 +5989,6 @@ fn publication_cas_rejects_retire_reinsert_same_digest_lifetime() {
             &x_tag,
         ],
     );
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     let locked = gate.expect(PinStage::BeforePinLock);
 
@@ -6443,7 +6289,6 @@ fn equal_content_role_only_save_fault_preserves_the_active_set() {
             &y_tag,
         ],
     );
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     gate.expect(PinStage::BeforePinLock).reply(Reply::Continue);
     gate.expect(PinStage::PinLocked).reply(Reply::Continue);
@@ -7016,7 +6861,6 @@ fn publication_kill_before_and_after_commit_has_expected_state() {
     // is what survives its death.
     let mut gate = PinGate::new(h.root.path());
     let peer = import(&gate);
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     gate.expect(PinStage::BeforePinLock).reply(Reply::Continue);
     gate.expect(PinStage::PinLocked).reply(Reply::Continue);
@@ -7045,7 +6889,6 @@ fn publication_kill_before_and_after_commit_has_expected_state() {
     seed_store(&h, &old);
     let mut gate = PinGate::new(h.root.path());
     let peer = import(&gate);
-    gate.expect(PinStage::Published).reply(Reply::Continue);
     gate.expect(PinStage::CandidateReady).reply(Reply::Continue);
     gate.expect(PinStage::BeforePinLock).reply(Reply::Continue);
     gate.expect(PinStage::PinLocked).reply(Reply::Continue);

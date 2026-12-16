@@ -673,6 +673,165 @@ impl Args {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only create failure injected through `boot`'s production handoff, so
+    /// the failed-create cleanup order is observable without a bootable runtime.
+    static CREATE_FAILURE_FOR_TESTS: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Test-only `CreateReturned` checkpoint failure injected at the production
+    /// checkpoint call.
+    static CREATE_RETURNED_FAILURE_FOR_TESTS: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Resets the injected create failure when the test ends or panics.
+#[cfg(test)]
+pub(crate) struct CreateFailureGuard;
+
+#[cfg(test)]
+impl Drop for CreateFailureGuard {
+    fn drop(&mut self) {
+        CREATE_FAILURE_FOR_TESTS.with(|flag| flag.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_create_for_tests(message: &'static str) -> CreateFailureGuard {
+    CREATE_FAILURE_FOR_TESTS.with(|flag| flag.set(Some(message)));
+    CreateFailureGuard
+}
+
+#[cfg(test)]
+fn take_create_failure_for_tests() -> Option<&'static str> {
+    CREATE_FAILURE_FOR_TESTS.with(std::cell::Cell::take)
+}
+
+/// Resets the injected `CreateReturned` checkpoint failure when the test ends.
+#[cfg(test)]
+pub(crate) struct CreateReturnedFailureGuard;
+
+#[cfg(test)]
+impl Drop for CreateReturnedFailureGuard {
+    fn drop(&mut self) {
+        CREATE_RETURNED_FAILURE_FOR_TESTS.with(|flag| flag.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_create_returned_for_tests(message: &'static str) -> CreateReturnedFailureGuard {
+    CREATE_RETURNED_FAILURE_FOR_TESTS.with(|flag| flag.set(Some(message)));
+    CreateReturnedFailureGuard
+}
+
+#[cfg(test)]
+fn take_create_returned_failure_for_tests() -> Option<&'static str> {
+    CREATE_RETURNED_FAILURE_FOR_TESTS.with(std::cell::Cell::take)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only observation of the state at `CreateReturned` checkpoint entry.
+    static CHECKPOINT_ENTRY_OBSERVER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reset the checkpoint-entry observer when the test ends or panics.
+#[cfg(test)]
+pub(crate) struct CheckpointEntryObserverGuard;
+
+#[cfg(test)]
+impl Drop for CheckpointEntryObserverGuard {
+    fn drop(&mut self) {
+        CHECKPOINT_ENTRY_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn observe_checkpoint_entry_for_tests(
+    observer: impl FnOnce() + 'static,
+) -> CheckpointEntryObserverGuard {
+    CHECKPOINT_ENTRY_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Box::new(observer)));
+    CheckpointEntryObserverGuard
+}
+
+#[cfg(test)]
+fn observe_checkpoint_entry() {
+    let observer = CHECKPOINT_ENTRY_OBSERVER.with(|slot| slot.borrow_mut().take());
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only gate that keeps a launched renderer pending, so tests can prove
+    /// both cleanup releases happen before the renderer wait.
+    static RENDER_COMPLETION_GATE_FOR_TESTS:
+        std::cell::RefCell<Option<tokio::sync::watch::Receiver<bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test handle for [`hold_render_completion_for_tests`].
+#[cfg(test)]
+pub(crate) struct RenderCompletionHandle {
+    release: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl RenderCompletionHandle {
+    /// Let the gated renderer finish.
+    pub(crate) fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(true);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RenderCompletionHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Hold the next launched renderer until the returned handle is released.
+#[cfg(test)]
+pub(crate) fn hold_render_completion_for_tests() -> RenderCompletionHandle {
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    RENDER_COMPLETION_GATE_FOR_TESTS.with(|slot| *slot.borrow_mut() = Some(release_rx));
+    RenderCompletionHandle {
+        release: Some(release_tx),
+    }
+}
+
+#[cfg(test)]
+fn take_render_completion_gate_for_tests() -> Option<tokio::sync::watch::Receiver<bool>> {
+    RENDER_COMPLETION_GATE_FOR_TESTS.with(|slot| slot.borrow_mut().take())
+}
+
+/// Test-only entry to the production `boot` handoff with stderr notices.
+#[cfg(test)]
+pub(crate) async fn boot_for_tests(plan: crate::launch_plan::LaunchPlan) -> Result<i32> {
+    let mut notices = LaunchNotices::to_stderr();
+    boot(plan, &mut notices).await
+}
+
+/// Start the SDK create task, choosing the resolver variant only when the
+/// credential session handed one to this launch.
+fn start_sandbox_create(
+    config: microsandbox::sandbox::SandboxConfig,
+    resolver: Option<std::sync::Arc<dyn microsandbox::CredentialResolver>>,
+) -> (
+    microsandbox::sandbox::PullProgressHandle,
+    tokio::task::JoinHandle<microsandbox::MicrosandboxResult<Sandbox>>,
+) {
+    match resolver {
+        Some(resolver) => Sandbox::create_with_pull_progress_and_resolver(config, resolver),
+        None => Sandbox::create_with_pull_progress(config),
+    }
+}
+
 /// Lower the selected target once, then retain the shared setup and exec path.
 #[allow(clippy::too_many_arguments)] // eight distinct launch inputs from one Dispatch; grouping them is a separate refactor
 pub(crate) async fn launch(
@@ -706,6 +865,38 @@ pub(crate) async fn launch(
     )
     .await?;
     boot(plan, &mut notices).await
+}
+
+/// The common SDK-return boundary: release the image barrier, close credential
+/// sessions, await render, then run the fallible `CreateReturned` checkpoint.
+///
+/// `#202` ends SecretSpec sessions at `create`, and no await separates the
+/// barrier release from credential close. The result is generic so tests can
+/// drive both `Ok` and `Err` through the same boundary.
+async fn finish_sdk_return<T>(
+    result: Result<T, anyhow::Error>,
+    image_barrier: crate::launch_plan::ImageBarrier,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
+    render_task: tokio::task::JoinHandle<()>,
+    checkpoint: impl FnOnce() -> anyhow::Result<()>,
+) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
+    drop(image_barrier);
+    credentials.close_sessions();
+    crate::pull_progress::await_render(render_task).await;
+    checkpoint()?;
+    Ok(result)
+}
+
+/// Test-only entry to the result-generic SDK-return boundary.
+#[cfg(test)]
+pub(crate) async fn finish_sdk_return_for_tests<T>(
+    result: Result<T, anyhow::Error>,
+    image_barrier: crate::launch_plan::ImageBarrier,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
+    render_task: tokio::task::JoinHandle<()>,
+    checkpoint: impl FnOnce() -> anyhow::Result<()>,
+) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
+    finish_sdk_return(result, image_barrier, credentials, render_task, checkpoint).await
 }
 
 async fn boot(
@@ -744,12 +935,29 @@ async fn boot(
     // `(PullProgressHandle, JoinHandle)` shape.
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
     let resolver = credentials.take_sdk_resolver();
-    let (progress, task) = match resolver {
-        Some(resolver) => Sandbox::create_with_pull_progress_and_resolver(config, resolver),
-        None => Sandbox::create_with_pull_progress(config),
+    #[cfg(test)]
+    let (progress, task) = match take_create_failure_for_tests() {
+        Some(message) => {
+            let (progress, _sender) = microsandbox_image::progress_channel();
+            let task = tokio::spawn(async move {
+                Err(microsandbox::MicrosandboxError::Runtime(message.to_owned()))
+            });
+            (progress, task)
+        }
+        None => start_sandbox_create(config, resolver),
     };
+    #[cfg(not(test))]
+    let (progress, task) = start_sandbox_create(config, resolver);
     let reference_label = label.is_redacted().then(|| label.text().to_string());
-    let render_task = tokio::spawn(crate::pull_progress::render(progress, reference_label));
+    #[cfg(test)]
+    let render_completion_gate = take_render_completion_gate_for_tests();
+    let render_task = tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(mut release) = render_completion_gate {
+            let _ = release.wait_for(|released| *released).await;
+        }
+        crate::pull_progress::render(progress, reference_label).await;
+    });
     // See pull.rs: await render before propagating errors so finish()
     // clears the bars, and use the logging helper so render-task panics
     // are visible instead of silently swallowed.
@@ -757,23 +965,26 @@ async fn boot(
         .await
         .context("create-with-pull-progress join")
         .and_then(|inner| inner.context("creating sandbox"));
-    // #202: phase 2 ended with `create`, so no SecretSpec session may outlive it
-    // (ADR-0055). Every `?` above drops the same guard, which closes them too.
-    //
-    // Untested in the boot-free harness, deliberately: there is no seam between
-    // this line and launch exit that a test could observe, so "closed when
-    // `create` returns" and "closed when the launch exits" are indistinguishable
-    // here. What the tests do assert is the narrower, observable claim — no
-    // session survives `create`'s own return path, and a read after close spawns
-    // nothing (`dropping_credential_sessions_closes_them`,
-    // `a_read_after_close_fails_without_spawning_and_close_is_idempotent`).
-    credentials.close_sessions();
-    crate::pull_progress::await_render(render_task).await;
-    // The SDK has finished consuming the image cache. Release the barrier
-    // before guest hooks, commands and the session: a long-running guest must
-    // never hold image publication.
-    crate::image_acquire::gate_create_returned().context("creating sandbox")?;
-    drop(image_barrier);
+    // The common SDK-return boundary handles success and error/join alike; the
+    // fallible checkpoint is inside it, after both cleanups.
+    let checkpoint = || {
+        #[cfg(test)]
+        observe_checkpoint_entry();
+        #[cfg(test)]
+        if let Some(message) = take_create_returned_failure_for_tests() {
+            return Err(anyhow::anyhow!(message));
+        }
+        crate::image_acquire::gate_create_returned()
+    };
+    let result = finish_sdk_return(
+        result,
+        image_barrier,
+        &mut credentials,
+        render_task,
+        checkpoint,
+    )
+    .await
+    .context("creating sandbox")?;
     // One seam from here to a session: the created sandbox (or the translated
     // create failure) goes straight to the runner, which follows this session's
     // feed, owns its monitor and runs it. The seam matches the result itself, so

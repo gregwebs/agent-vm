@@ -19,10 +19,10 @@ use anyhow::{Result, anyhow, bail};
 
 use super::approval;
 use super::refresh::{ApprovalDelta, RefreshSuccess};
-use super::store::{self, Store};
+use super::store;
 use super::{
-    ApprovedPin, BootImage, CanonicalOciReference, DefaultAction, ImageLabel, ImageRef,
-    ImageSource, ImmutableImageRef, ManifestDigest, PinKey, ProjectId, Rendering,
+    ApprovedPin, BootImage, CanonicalOciReference, DefaultAction, ImageAuthority, ImageLabel,
+    ImageRef, ImageSource, ImmutableImageRef, ManifestDigest, PinKey, ProjectId, Rendering,
     ValidatedCandidate, acquire_or_render, oci_target, revalidate_frozen,
 };
 use crate::boot_image::{AdoptionOffer, ConfigurationRead};
@@ -234,6 +234,7 @@ pub(crate) fn establishment(boot: &BootImage) -> Result<DefaultAction> {
 /// peer that retired H between freeze and this save must make the transaction
 /// stale rather than resurrect it.
 pub(super) async fn adopt_host_default(
+    authority: &ImageAuthority,
     established: &BootImage,
     offer: &AdoptionOffer,
     observed_host: Option<ApprovedPin>,
@@ -251,8 +252,9 @@ pub(super) async fn adopt_host_default(
     // user-input refusal `oci_target` renders.
     let established_target = OciTarget::parse(established.reference().as_str())
         .map_err(|_| anyhow!("the stored project default boot image is unusable"))?;
-    let current = super::lookup(&PinKey::new(&id, &established_target)?)?;
+    let current = authority.lookup(&PinKey::new(&id, &established_target)?)?;
     let prepared = acquire_or_render(
+        authority,
         &target,
         &label,
         Rendering::Selection,
@@ -264,8 +266,8 @@ pub(super) async fn adopt_host_default(
     let old = current.map_or_else(|| expected.stated_digest(), |pin| pin.digest);
     let adoption = approval::adopt(expected, proposed, &candidate, &old, observed_host)?;
     drop(prepared);
-    revalidate_frozen(&candidate, &label, Rendering::Selection).await?;
-    let completion = Store::host()?.adopt(&candidate, &adoption)?;
+    revalidate_frozen(authority, &candidate, &label, Rendering::Selection).await?;
+    let completion = authority.store().adopt(&candidate, &adoption)?;
     super::completion::finish_preparation(completion.report);
     let committed = &completion.value;
     Ok(RefreshSuccess {
@@ -311,11 +313,37 @@ const PIN_CONFLICT_PULL_REASON: &str = "this project already approves this image
 /// journal requires it**, and an unreadable or inconsistently paired journal fails
 /// closed here, before any registry request (ADR-0078 D5). Recovery is not this
 /// command's business and never happens in a read-only check. Writes nothing.
-pub(crate) fn preflight_project_default(reference: &ImageRef, project: &ProjectDir) -> Result<()> {
-    let target = oci_target(reference.as_str())?;
-    let key = PinKey::new(&ProjectId::of(project), &target)?;
-    let _ = super::lookup(&key)?;
-    Ok(())
+impl ImageAuthority {
+    pub(crate) fn preflight_project_default(
+        &self,
+        reference: &ImageRef,
+        project: &ProjectDir,
+    ) -> Result<()> {
+        let target = oci_target(reference.as_str())?;
+        let key = PinKey::new(&ProjectId::of(project), &target)?;
+        let _ = self.lookup(&key)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_default_slot(&self, project: &ProjectDir) -> Result<DefaultSlot> {
+        self.store().default_slot(&ProjectId::of(project))
+    }
+
+    pub(crate) fn observe_defaults(
+        &self,
+        project: Option<&ProjectDir>,
+    ) -> Result<ObservedDefaults> {
+        self.store()
+            .observe_defaults(project.map(ProjectId::of).as_ref())
+    }
+
+    pub(crate) async fn acquire_for_project_default(
+        &self,
+        reference: &ImageRef,
+        project: &ProjectDir,
+    ) -> Result<PreparedNativeImage> {
+        acquire_for_project_default_in(self, reference, project).await
+    }
 }
 
 /// `image set-default`: acquire and validate the typed target and hand the caller
@@ -336,7 +364,8 @@ pub(crate) fn preflight_project_default(reference: &ImageRef, project: &ProjectD
 ///
 /// No cache/OCI lock is taken from inside `config.lock` and the pin lock is not
 /// held across it: this function returns before the caller's write begins.
-pub(crate) async fn acquire_for_project_default(
+async fn acquire_for_project_default_in(
+    authority: &ImageAuthority,
     reference: &ImageRef,
     project: &ProjectDir,
 ) -> Result<PreparedNativeImage> {
@@ -344,6 +373,7 @@ pub(crate) async fn acquire_for_project_default(
     let key = PinKey::new(&ProjectId::of(project), &target)?;
     let label = ImageLabel::for_default_upgrade();
     let prepared = acquire_or_render(
+        authority,
         &target,
         &label,
         Rendering::Explicit,
@@ -351,12 +381,13 @@ pub(crate) async fn acquire_for_project_default(
     )
     .await?;
     store::candidate_ready()?;
-    if let Some(existing) = super::lookup(&key)?
+    if let Some(existing) = authority.lookup(&key)?
         && existing.digest != *prepared.image().acquired_digest()
     {
         // Advice only: an unreadable scope says nothing about eligibility, so the
         // refusal then names the explicit digest instead of a refusing command.
-        let pull_eligible = super::observe_refresh_scope(project)
+        let pull_eligible = authority
+            .observe_refresh_scope(project)
             .map(|scope| scope.has_held_target(&target))
             .unwrap_or(false);
         return Err(anyhow!(if pull_eligible {
@@ -366,16 +397,6 @@ pub(crate) async fn acquire_for_project_default(
         }));
     }
     Ok(prepared)
-}
-
-/// The default slot as one project's selection reads it.
-pub(crate) fn load_default_slot(project: &ProjectDir) -> Result<DefaultSlot> {
-    Store::host()?.default_slot(&ProjectId::of(project))
-}
-
-/// Both default records from one shared-lock read.
-pub(crate) fn observe_defaults(project: Option<&ProjectDir>) -> Result<ObservedDefaults> {
-    Store::host()?.observe_defaults(project.map(ProjectId::of).as_ref())
 }
 
 /// The default tier's reference as the immutable type every record needs, with

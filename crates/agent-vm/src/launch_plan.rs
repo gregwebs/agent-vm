@@ -538,6 +538,18 @@ impl PreparedImage {
 /// shared image cache publication barrier once `Sandbox::create_*` returns.
 pub(crate) struct ImageBarrier(#[allow(dead_code)] PreparedImage);
 
+/// Ordered pre-boot resource owner used while `prepare` is still fallible.
+///
+/// Field declaration order IS the drop order: image barrier -> credential
+/// resources -> live session/socket, whether the launch aborts before or after
+/// boot transfers the live session into it. `live` is `None` only until boot
+/// installs it.
+struct PendingResources {
+    prepared_image: PreparedImage,
+    credentials: LaunchCredentialsSession,
+    live: Option<LiveSession>,
+}
+
 /// Pre-boot host resources owned by [`LaunchPlan`] until `boot(plan)` consumes
 /// them or `Drop` releases them cleanly on abort.
 ///
@@ -694,7 +706,7 @@ impl LaunchPlan {
         // reach only the refusal feed. Taking them from the same grant is what makes
         // "the tool that declared it" the label a row prints.
         let ignores = grant.ignored().clone();
-        let mut network_plan = crate::network::Plan::from_args(
+        let network_plan = crate::network::Plan::from_args(
             inputs.args.network,
             inputs.user_network,
             Some(inputs.set_scopes),
@@ -773,18 +785,6 @@ impl LaunchPlan {
             }
         };
 
-        // ADR-0064: LiveSession starts before allowances::for_launch.
-        let live = LiveSession::start(
-            &session,
-            crate::session_control::LiveSetup {
-                project: inputs.project,
-                store: crate::allowances::host_store_handle(),
-                plan: network_plan.live_policy_plan(None),
-                ignores,
-            },
-        )
-        .await;
-
         session.migrate_legacy_pi_home()?;
         notices.emit(launch_banner(&session))?;
         notices.emit(boot_notice(&label, &inputs.resources))?;
@@ -860,10 +860,15 @@ impl LaunchPlan {
             #[cfg(test)]
             ImageSource::TestStub(stub) => PreparedImage::Stub(stub),
         };
+        let mut resources = PendingResources {
+            prepared_image: prepared,
+            credentials,
+            live: None,
+        };
 
-        let sdk_image = prepared.sdk_reference().to_owned();
+        let sdk_image = resources.prepared_image.sdk_reference().to_owned();
         let acquisition_reference = sdk_image.clone();
-        let is_local_registry = prepared.registry_is_insecure(&sdk_image);
+        let is_local_registry = resources.prepared_image.registry_is_insecure(&sdk_image);
         let krun_workdir = if guest_path_is_cmdline_safe(&project_guest_path) {
             project_guest_path.clone()
         } else {
@@ -873,7 +878,7 @@ impl LaunchPlan {
             .image(sdk_image.as_str())
             .root_disk(crate::defaults::root_disk_mib(inputs.args.root_disk))
             .registry(|r| if is_local_registry { r.insecure() } else { r })
-            .pull_policy(prepared.pull_policy())
+            .pull_policy(resources.prepared_image.pull_policy())
             .workdir(krun_workdir);
         builder = inputs.resources.apply_to(builder);
         let BuilderParts {
@@ -935,35 +940,44 @@ impl LaunchPlan {
             patch
         });
 
-        for line in credentials.warning_notices() {
+        for line in resources.credentials.warning_notices() {
             notices.emit(line.as_str())?;
         }
 
-        let recorded = crate::allowances::for_launch(inputs.project);
-        if let Some(notice) = recorded.notice() {
-            notices.emit(format!("warning: {notice}"))?;
-        }
-        let adopted = match recorded.file() {
-            Some(file) => {
-                let (adopted, notice) = network_plan.adopt_recorded(file, recorded.allowances());
-                if let Some(notice) = notice {
-                    notices.emit(format!("warning: {notice}"))?;
-                }
-                adopted
-            }
-            None => Vec::new(),
-        };
-        for warning in live.adopt_boot_allowances(
-            &recorded,
-            &adopted,
-            network_plan.live_policy_plan(recorded.file()),
-        ) {
-            notices.emit(format!("warning: {warning}"))?;
+        let executable =
+            std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
+        let declares_antigravity_web =
+            tool_egress_declares_antigravity_web(grant.authorized_tool_egress());
+        let overlay = resources.credentials.overlay(OverlayInputs {
+            executable: &executable,
+            allowed_repos: &allowed_repos,
+            declares_antigravity_web,
+        })?;
+
+        // One synchronous, infallible boot call: socket publish before store
+        // read/adoption, controller from the post-adoption baseline, and the
+        // credential narrowing fixed before policy application (ADR-0064 AC9).
+        // Install the live session in the ordered owner before any fallible
+        // notice output, so a deferred notice write failure aborts the launch
+        // with image -> credentials -> socket drop order.
+        let egress = crate::session_egress::SessionEgress::boot(
+            crate::session_egress::SessionEgressInputs {
+                session: &session,
+                project: inputs.project,
+                plan: network_plan,
+                ignores,
+                credential_narrowing: overlay.narrowing(),
+            },
+        );
+        let (live, network_plan, warnings) = egress.into_parts();
+        resources.live = Some(live);
+        for warning in warnings {
+            notices.emit(warning)?;
         }
         network_plan
             .emit_launch_notices_to(&mut notices.raw_writer())
             .context("writing launch networking notices")?;
-        if let Some(source) = prepared.request_labels() {
+        if let Some(source) = resources.prepared_image.request_labels() {
             crate::image_requests::report_before_boot(
                 source,
                 &label,
@@ -971,32 +985,22 @@ impl LaunchPlan {
                 |line| notices.emit(line),
             )?;
         }
-
-        let executable =
-            std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
-        let declares_antigravity_web =
-            tool_egress_declares_antigravity_web(grant.authorized_tool_egress());
-        let overlay = credentials.overlay(OverlayInputs {
-            executable: &executable,
-            allowed_repos: &allowed_repos,
-            declares_antigravity_web,
-        })?;
-
-        live.record_narrowing(overlay.narrowing());
-
         builder = network_plan.apply_to(builder);
         builder = overlay.apply_to(builder)?;
 
-        if credentials.needs_image_env_check() {
-            let image_env = prepared.resolve_image_env(&sdk_image).await;
-            credentials.validate_image_env(&image_display, image_env.as_deref())?;
+        if resources.credentials.needs_image_env_check() {
+            let image_env = resources.prepared_image.resolve_image_env(&sdk_image).await;
+            resources
+                .credentials
+                .validate_image_env(&image_display, image_env.as_deref())?;
         }
 
         let identity: Vec<(&'static str, String)> = match &guest_identity {
             Some(gi) => user::guest_identity_env(gi).into_iter().collect(),
             None => user::root_identity_env().into_iter().collect(),
         };
-        let assembled = credentials
+        let assembled = resources
+            .credentials
             .assemble_guest_env(GuestEnvInputs {
                 tool_env: grant.guest_env(),
                 path: None,
@@ -1042,13 +1046,20 @@ impl LaunchPlan {
         #[cfg(test)]
         let recorded_notices = notices.finish();
 
+        let PendingResources {
+            prepared_image,
+            credentials,
+            live,
+        } = resources;
+        let live = live.expect("boot installed live");
+
         Ok(Self {
             config,
             execution,
             #[cfg(test)]
             notices: recorded_notices,
             resources: PreparedResources {
-                prepared_image: prepared,
+                prepared_image,
                 credentials,
                 live,
             },
@@ -1834,6 +1845,32 @@ mod tests {
         std::os::unix::fs::symlink(&outside, guest_home.join(".config")).unwrap();
     }
 
+    /// Write `allowances.json` into this TestEnv's host configuration directory
+    /// at the trusted mode the reader requires.
+    fn write_allowances_file(env: &TestEnv, contents: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = env.home.join(crate::config::USER_CONFIG_DIR_RELATIVE);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join(crate::allowances::FILE);
+        std::fs::write(&file, contents).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn allowance_record_json(
+        project: &ProjectDir,
+        destination: &str,
+        recorded_ms: i64,
+    ) -> serde_json::Value {
+        let id = crate::image_pin::ProjectId::of(project);
+        serde_json::json!({
+            "project": id.as_str(),
+            "path": project.path().to_str().unwrap(),
+            "destination": destination,
+            "recorded_ms": recorded_ms,
+        })
+    }
+
     fn assert_no_post_provision_notices(streamed: &str) {
         for prefix in [
             "==> Project path ",
@@ -2106,6 +2143,14 @@ mod tests {
      {
         let mut env = TestEnv::new();
         let preflight = env.write_alpha_credential("ALPHA_OVERLAY_ENV", true);
+        let store = serde_json::json!({
+            "v": 1,
+            "records": [
+                allowance_record_json(&env.project, "api.recorded.example", 1_000),
+                allowance_record_json(&env.project, "not a valid host!!!", 2_000),
+            ],
+        });
+        write_allowances_file(&env, &serde_json::to_string(&store).unwrap());
 
         let mut stub = stub_image();
         let mut labels = HashMap::new();
@@ -2150,20 +2195,47 @@ mod tests {
             .iter()
             .position(|l| l.starts_with("==> Git author identity:"))
             .expect("git_identity_notice");
+        let deferred_pos = notices
+            .iter()
+            .position(|l| l.starts_with("warning:") && l.contains("not applied"))
+            .expect("deferred adoption warning");
         let net_pos = notices
             .iter()
             .position(|l| l.contains("Publishing host") && l.contains(":8080"))
-            .expect("network_plan notice");
+            .expect("network_plan published-port notice");
+        let header_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> Egress authority: 1 project allowance(s) from"))
+            .expect("recorded-allowance header");
+        let hostname_pos = notices
+            .iter()
+            .position(|l| l.starts_with("==> Egress policy: allowing TLS to api.recorded.example"))
+            .expect("recorded-allowance network line after the header");
         let req_pos = notices
             .iter()
-            .position(|l| l.contains("api.example.com"))
-            .expect("image_requests notice");
+            .position(|l| l.starts_with("==> Image network requests"))
+            .expect("image_requests report");
         assert!(banner_pos < boot_pos);
         assert!(boot_pos < repo_pos);
         assert!(repo_pos < creds_pos);
         assert!(creds_pos < git_id_pos);
-        assert!(git_id_pos < net_pos);
-        assert!(net_pos < req_pos);
+        assert!(git_id_pos < deferred_pos);
+        assert!(
+            deferred_pos < net_pos,
+            "deferred warnings precede network output: {notices:?}"
+        );
+        assert!(
+            net_pos < header_pos,
+            "published-port notice precedes the recorded-allowance header: {notices:?}"
+        );
+        assert!(
+            header_pos < hostname_pos,
+            "post-header network lines follow the header: {notices:?}"
+        );
+        assert!(
+            hostname_pos < req_pos,
+            "the last expected network line precedes image-request reporting: {notices:?}"
+        );
 
         let network_str = serde_json::to_value(&plan.config().spec.network)
             .unwrap()
@@ -2185,6 +2257,631 @@ mod tests {
             "authorized credential sentinel env missing from SandboxConfig env: {:?}",
             plan.config().spec.env
         );
+    }
+
+    /// R9: credential-plan construction happens before boot and preempts later
+    /// store, network, and image-request notices, and leaves no session/refusal
+    /// artifact because the session is not created until boot.
+    #[tokio::test]
+    async fn prepare_credential_plan_failure_preempts_later_notices() {
+        let env = TestEnv::new();
+        let store = serde_json::json!({"v": 2, "records": []});
+        write_allowances_file(&env, &serde_json::to_string(&store).unwrap());
+        let mut stub = stub_image();
+        let mut labels = HashMap::new();
+        labels.insert(
+            format!(
+                "{}image.example",
+                crate::image_requests::REQUEST_LABEL_PREFIX
+            ),
+            "api.example.com".to_string(),
+        );
+        stub.request_labels = Some(("example/app:dev".to_string(), labels));
+        let _fault = crate::launch_credentials::fail_plan_for_tests();
+
+        let (result, sink) = prepare_with_sink(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git", "--publish", "8080:80"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("the injected credential-plan failure aborts prepare");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("injected credential plan failure"),
+            "unexpected credential-plan error: {rendered}"
+        );
+        let streamed = String::from_utf8_lossy(&sink);
+        assert!(
+            streamed.contains("==> agent-vm-"),
+            "pre-boot notices streamed before the credential-plan failure: {streamed}"
+        );
+        for later in [
+            "project allowances not applied",
+            "Publishing host",
+            "Egress authority",
+            "Egress policy",
+            "Image network requests",
+        ] {
+            assert!(
+                !streamed.contains(later),
+                "credential-plan failure preempts {later:?}: {streamed}"
+            );
+        }
+        let session = ProjectSession::for_project(&env.project).unwrap();
+        assert!(
+            !session.sessions_dir().exists(),
+            "credential-plan failure occurs before the session exists: {}",
+            session.sessions_dir().display()
+        );
+    }
+
+    /// R8: a deferred launch-notice write error after boot aborts the launch and
+    /// drops image barrier -> credential resources -> live session/socket. The
+    /// injected credential source's only owning `Arc` is transferred into the
+    /// preflight; destructors only record observations and never panic.
+    #[tokio::test]
+    async fn prepare_notice_write_failure_after_boot_drops_image_then_credentials_then_socket() {
+        struct FailingNoticeSink {
+            sessions_dir: PathBuf,
+            captured: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        impl std::io::Write for FailingNoticeSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let text = String::from_utf8_lossy(buf);
+                if text.contains("project allowances not applied") {
+                    if let Ok(entries) = std::fs::read_dir(&self.sessions_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.ends_with(".sock"))
+                            {
+                                *self.captured.lock().unwrap() = Some(path);
+                                break;
+                            }
+                        }
+                    }
+                    return Err(std::io::Error::other(
+                        "injected deferred notice write failure",
+                    ));
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct RecordingCredentialSource {
+            events: Arc<Mutex<Vec<(&'static str, bool)>>>,
+            socket_path: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        impl CredentialSource for RecordingCredentialSource {
+            fn resolve(&self, _service: &ServiceName) -> Resolved {
+                Resolved::Missing
+            }
+        }
+
+        impl Drop for RecordingCredentialSource {
+            fn drop(&mut self) {
+                let present = self
+                    .socket_path
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|path| path.exists());
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(("credential_source", present));
+            }
+        }
+
+        let env = TestEnv::new();
+        let newer = serde_json::json!({"v": 2, "records": []});
+        write_allowances_file(&env, &serde_json::to_string(&newer).unwrap());
+
+        let events: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let events_image = Arc::clone(&events);
+        let socket_image = Arc::clone(&socket_path);
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            let present = socket_image
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_image
+                .lock()
+                .unwrap()
+                .push(("prepared_image", present));
+        }));
+
+        let source: Arc<dyn CredentialSource> = Arc::new(RecordingCredentialSource {
+            events: Arc::clone(&events),
+            socket_path: Arc::clone(&socket_path),
+        });
+        let preflight =
+            CredentialPreflight::for_launch_test_with_source(RequestedServices::new(), source);
+
+        let sessions_dir = ProjectSession::for_project(&env.project)
+            .unwrap()
+            .sessions_dir();
+        let mut sink = FailingNoticeSink {
+            sessions_dir,
+            captured: Arc::clone(&socket_path),
+        };
+        let mut notices = LaunchNotices::new(&mut sink);
+        let args = env.args(&["--no-git"]);
+        let resources = args.resource_ceiling().unwrap();
+        let set_scopes = SetScopes::empty();
+        let result = LaunchPlan::prepare(
+            LaunchInputs {
+                target: direct_target(DirectIo::Stream),
+                image: ImageAcquisition::TestStub(Box::new(stub)),
+                user_network: None,
+                user_mounts: None,
+                set_scopes: &set_scopes,
+                credential_preflight: preflight,
+                resources,
+                trusted_sources: Vec::new(),
+                args,
+                project: &env.project,
+                stdin_is_terminal: false,
+            },
+            &mut notices,
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("the injected deferred notice write failure aborts prepare");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("injected deferred notice write failure"),
+            "the injected error marker reaches the returned error chain: {rendered}"
+        );
+        let observed = events.lock().unwrap().clone();
+        assert_eq!(
+            observed
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_source"],
+            "image barrier drops before credential resources: {observed:?}"
+        );
+        assert!(
+            observed.iter().all(|(_, present)| *present),
+            "the socket was still present at both destructors: {observed:?}"
+        );
+        let path = socket_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the failing sink captured the published socket path");
+        assert!(
+            !path.exists(),
+            "the socket is unlinked after prepare returns: {}",
+            path.display()
+        );
+    }
+
+    /// R8: a SDK create failure (including a join error) releases the image
+    /// barrier before closing credential sessions, with no await between them,
+    /// and drops the live session/socket last. The injected create failure goes
+    /// through `run::boot`'s production handoff.
+    #[tokio::test]
+    async fn boot_failed_create_releases_image_barrier_before_credential_close_and_socket() {
+        struct RecordingCredentialSource;
+
+        impl CredentialSource for RecordingCredentialSource {
+            fn resolve(&self, _service: &ServiceName) -> Resolved {
+                Resolved::Missing
+            }
+        }
+
+        let env = TestEnv::new();
+        let events: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let events_image = Arc::clone(&events);
+        let socket_image = Arc::clone(&socket_path);
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            let present = socket_image
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_image
+                .lock()
+                .unwrap()
+                .push(("prepared_image", present));
+        }));
+
+        let events_close = Arc::clone(&events);
+        let socket_close = Arc::clone(&socket_path);
+        let close_observer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let present = socket_close
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_close
+                .lock()
+                .unwrap()
+                .push(("credential_sessions", present));
+        });
+        let source: Arc<dyn CredentialSource> = Arc::new(RecordingCredentialSource);
+        let preflight = CredentialPreflight::for_launch_test_with_source_and_close_observer(
+            RequestedServices::new(),
+            source,
+            close_observer,
+        );
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await
+        .unwrap();
+        let path = plan
+            .session()
+            .sessions_dir()
+            .join(format!("{}.sock", plan.session_id().as_str()));
+        *socket_path.lock().unwrap() = Some(path.clone());
+        assert!(path.exists(), "prepare published the live socket");
+
+        let _fault = crate::run::fail_create_for_tests("injected create failure");
+        let error = crate::run::boot_for_tests(plan)
+            .await
+            .expect_err("the injected create failure aborts the launch");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("injected create failure"),
+            "the expected create error propagates: {rendered}"
+        );
+
+        let observed = events.lock().unwrap().clone();
+        assert_eq!(
+            observed
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "image barrier releases before credential sessions close: {observed:?}"
+        );
+        assert!(
+            observed.iter().all(|(_, present)| *present),
+            "the socket was still present at both earlier observations: {observed:?}"
+        );
+        assert!(
+            !path.exists(),
+            "the socket is unlinked on return: {}",
+            path.display()
+        );
+    }
+
+    /// R8: the common SDK-return boundary releases the image barrier and closes
+    /// credential sessions before the fallible `CreateReturned` checkpoint. A
+    /// checkpoint error therefore returns after both cleanups, with the socket
+    /// still present at each observation and absent on return.
+    #[tokio::test]
+    async fn boot_create_returned_checkpoint_failure_returns_after_cleanup() {
+        struct RecordingCredentialSource;
+
+        impl CredentialSource for RecordingCredentialSource {
+            fn resolve(&self, _service: &ServiceName) -> Resolved {
+                Resolved::Missing
+            }
+        }
+
+        let env = TestEnv::new();
+        let events: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let events_image = Arc::clone(&events);
+        let socket_image = Arc::clone(&socket_path);
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            let present = socket_image
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_image
+                .lock()
+                .unwrap()
+                .push(("prepared_image", present));
+        }));
+
+        let events_close = Arc::clone(&events);
+        let socket_close = Arc::clone(&socket_path);
+        let close_observer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let present = socket_close
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_close
+                .lock()
+                .unwrap()
+                .push(("credential_sessions", present));
+        });
+        let source: Arc<dyn CredentialSource> = Arc::new(RecordingCredentialSource);
+        let preflight = CredentialPreflight::for_launch_test_with_source_and_close_observer(
+            RequestedServices::new(),
+            source,
+            close_observer,
+        );
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await
+        .unwrap();
+        let path = plan
+            .session()
+            .sessions_dir()
+            .join(format!("{}.sock", plan.session_id().as_str()));
+        *socket_path.lock().unwrap() = Some(path.clone());
+        assert!(path.exists(), "prepare published the live socket");
+
+        let entry_events = Arc::new(Mutex::new(None));
+        let entry_events_observer = Arc::clone(&entry_events);
+        let events_entry = Arc::clone(&events);
+        let _entry_observer = crate::run::observe_checkpoint_entry_for_tests(move || {
+            *entry_events_observer.lock().unwrap() = Some(events_entry.lock().unwrap().clone());
+        });
+        let _fault = crate::run::fail_create_for_tests("injected create failure");
+        let _checkpoint_fault = crate::run::fail_create_returned_for_tests(
+            "injected create-returned checkpoint failure",
+        );
+        let mut render = crate::run::hold_render_completion_for_tests();
+        let mut boot = Box::pin(crate::run::boot_for_tests(plan));
+        let mut waits = 0;
+        loop {
+            assert!(
+                futures::poll!(boot.as_mut()).is_pending(),
+                "boot stays pending while the renderer is gated"
+            );
+            if events.lock().unwrap().len() == 2 {
+                break;
+            }
+            waits += 1;
+            assert!(
+                waits < 10_000,
+                "the CreateReturned checkpoint error returns after image barrier and credential cleanup before the renderer wait"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            futures::poll!(boot.as_mut()).is_pending(),
+            "the boundary waits for the gated renderer"
+        );
+        let before_render_release = events.lock().unwrap().clone();
+        assert_eq!(
+            before_render_release
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "the CreateReturned checkpoint error returns after image barrier and credential cleanup before the renderer wait: {before_render_release:?}"
+        );
+        assert!(
+            before_render_release.iter().all(|(_, present)| *present),
+            "the socket was still present at both cleanup observations before releasing the renderer: {before_render_release:?}"
+        );
+        render.release();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), boot)
+            .await
+            .expect("boot completes after releasing the renderer")
+            .expect_err("the injected checkpoint failure aborts the launch");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("injected create-returned checkpoint failure"),
+            "the expected checkpoint error propagates: {rendered}"
+        );
+
+        let at_entry = entry_events
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the checkpoint entry observer ran");
+        assert_eq!(
+            at_entry
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "the CreateReturned checkpoint error returns after image barrier and credential cleanup: {at_entry:?}"
+        );
+        let observed = events.lock().unwrap().clone();
+        assert_eq!(
+            observed
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "the CreateReturned checkpoint error returns after image barrier and credential cleanup: {observed:?}"
+        );
+        assert!(
+            observed.iter().all(|(_, present)| *present),
+            "the socket was still present at both cleanup observations: {observed:?}"
+        );
+        assert!(
+            !path.exists(),
+            "the socket is unlinked on return: {}",
+            path.display()
+        );
+    }
+
+    /// R8: an `Ok` create result goes through the result-generic SDK-return
+    /// boundary; at the fallible `CreateReturned` checkpoint entry, both the
+    /// image barrier release and credential close are already observed.
+    #[tokio::test]
+    async fn ok_create_returned_boundary_observes_cleanup_at_checkpoint_entry() {
+        struct RecordingCredentialSource;
+
+        impl CredentialSource for RecordingCredentialSource {
+            fn resolve(&self, _service: &ServiceName) -> Resolved {
+                Resolved::Missing
+            }
+        }
+
+        let env = TestEnv::new();
+        let events: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let socket_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+        let events_image = Arc::clone(&events);
+        let socket_image = Arc::clone(&socket_path);
+        let mut stub = stub_image();
+        stub.on_drop = Some(Box::new(move || {
+            let present = socket_image
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_image
+                .lock()
+                .unwrap()
+                .push(("prepared_image", present));
+        }));
+
+        let events_close = Arc::clone(&events);
+        let socket_close = Arc::clone(&socket_path);
+        let close_observer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let present = socket_close
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            events_close
+                .lock()
+                .unwrap()
+                .push(("credential_sessions", present));
+        });
+        let source: Arc<dyn CredentialSource> = Arc::new(RecordingCredentialSource);
+        let preflight = CredentialPreflight::for_launch_test_with_source_and_close_observer(
+            RequestedServices::new(),
+            source,
+            close_observer,
+        );
+
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub,
+            env.args(&["--no-git"]),
+            preflight,
+            false,
+        )
+        .await
+        .unwrap();
+        let path = plan
+            .session()
+            .sessions_dir()
+            .join(format!("{}.sock", plan.session_id().as_str()));
+        *socket_path.lock().unwrap() = Some(path.clone());
+        assert!(path.exists(), "prepare published the live socket");
+
+        let parts = plan.into_boot_parts();
+        let crate::launch_plan::BootResources {
+            mut credentials,
+            image_barrier,
+            live,
+        } = parts.resources;
+        type EventLog = Vec<(&'static str, bool)>;
+        let entry_events: Arc<Mutex<Option<EventLog>>> = Arc::new(Mutex::new(None));
+        let recorded_entry = Arc::clone(&entry_events);
+        let events_entry = Arc::clone(&events);
+        let checkpoint = move || -> anyhow::Result<()> {
+            *recorded_entry.lock().unwrap() = Some(events_entry.lock().unwrap().clone());
+            Err(anyhow::anyhow!(
+                "injected create-returned checkpoint failure"
+            ))
+        };
+        let (render_release, mut render_release_rx) = tokio::sync::watch::channel(false);
+        let render_task = tokio::spawn(async move {
+            let _ = render_release_rx.wait_for(|released| *released).await;
+        });
+        let mut boundary = Box::pin(crate::run::finish_sdk_return_for_tests(
+            Ok::<(), anyhow::Error>(()),
+            image_barrier,
+            &mut credentials,
+            render_task,
+            checkpoint,
+        ));
+        assert!(
+            futures::poll!(boundary.as_mut()).is_pending(),
+            "the boundary waits for the gated renderer"
+        );
+        let before_render_release = events.lock().unwrap().clone();
+        assert_eq!(
+            before_render_release
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "both cleanups happen before the CreateReturned checkpoint entry (before the renderer completes): {before_render_release:?}"
+        );
+        assert!(
+            before_render_release.iter().all(|(_, present)| *present),
+            "the socket was still present at both cleanup observations before releasing the renderer: {before_render_release:?}"
+        );
+        assert!(
+            entry_events.lock().unwrap().is_none(),
+            "the checkpoint has not run while the renderer is still pending"
+        );
+        let _ = render_release.send(true);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), boundary)
+            .await
+            .expect("the boundary completes after the renderer finishes");
+        let error = outcome.expect_err("the injected checkpoint failure is returned");
+        assert!(
+            format!("{error:#}").contains("injected create-returned checkpoint failure"),
+            "{error:#}"
+        );
+
+        let at_entry = entry_events
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the checkpoint closure ran");
+        assert_eq!(
+            at_entry
+                .iter()
+                .map(|(resource, _)| *resource)
+                .collect::<Vec<_>>(),
+            vec!["prepared_image", "credential_sessions"],
+            "both cleanups happen before the CreateReturned checkpoint entry: {at_entry:?}"
+        );
+        assert!(
+            at_entry.iter().all(|(_, present)| *present),
+            "the socket was still present at both checkpoint-entry observations: {at_entry:?}"
+        );
+        assert!(path.exists(), "the live session still owns the socket");
+        drop(live);
     }
 
     #[tokio::test]
@@ -2678,6 +3375,12 @@ mod tests {
                 "boot notice must precede the provisioning refusal: {streamed}"
             );
             assert_no_post_provision_notices(&streamed);
+            let session = ProjectSession::for_project(&env.project).unwrap();
+            assert!(
+                !session.sessions_dir().exists(),
+                "a pre-boot provisioning failure leaves no .sessions artifact: {}",
+                session.sessions_dir().display()
+            );
         }
     }
 
@@ -3187,9 +3890,10 @@ mod tests {
                 store: crate::allowances::host_store_handle(),
                 plan: network_plan.live_policy_plan(None),
                 ignores: crate::ignores::DeclaredIgnores::default(),
+                adopted: &[],
+                narrowing: crate::effective_egress::EgressNarrowing::default(),
             },
-        )
-        .await;
+        );
         let socket_path = session
             .sessions_dir()
             .join(format!("{}.sock", live.session_id().as_str()));
