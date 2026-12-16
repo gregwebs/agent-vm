@@ -158,6 +158,7 @@ impl ImageTarget {
     ///
     /// The preflight lives here because both verbs must refuse a
     /// forward-migrated database identically: one place, one message.
+    #[cfg(test)]
     pub(crate) async fn resolve() -> Result<Self> {
         crate::msb_preflight::ensure_db_not_ahead().await?;
         let backend = microsandbox::backend::default_backend();
@@ -171,6 +172,15 @@ impl ImageTarget {
             cache_dir,
             msb_home,
         })
+    }
+
+    /// Explicit roots for in-process callers: the cache and the private staging
+    /// root (`MSB_HOME` in production). No ambient variable is read.
+    pub(crate) fn at(cache_dir: PathBuf, staging_root: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            msb_home: staging_root,
+        }
     }
 
     #[cfg(test)]

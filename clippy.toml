@@ -24,15 +24,15 @@
 # command just published. Only `ApprovedPublication::publish_and_approve` may
 # call it; the two explicit verbs (`image build --tag`, `image import`) choose
 # that workflow, and a future caller of the raw publication helper inherits
-# publication but never approval. `image_pin::unpinned::read_back_unpinned` and
-# `cached_unpinned` stay gated to the launch-build workflow/tests for the same
-# reason (ADR-0061, ADR-0071).
+# publication but never approval. `image_pin::unpinned::read_back_unpinned_in`
+# and `ImageAuthority::cached_unpinned` stay gated to the launch-build
+# workflow/tests for the same reason (ADR-0061, ADR-0071).
 disallowed-methods = [
   { path = "agent_vm::project::ProjectDir::capture", reason = "one capture per command: pass the entry point's ProjectDir to every consumer" },
   { path = "agent_vm::mount::Spelling::stored_str", reason = "identity only (fork manifest); render a spelling with Spelling::render(Declaration)" },
   { path = "agent_vm::mount::Spelling::stored_bytes", reason = "identity only (fork hash); render a spelling with Spelling::render(Declaration)" },
   { path = "agent_vm::mount::Spelling::as_source_path", reason = "filesystem calls and quoted_path only; render a spelling with Spelling::render(Declaration)" },
   { path = "agent_vm::image_pin::publication::approve_published", reason = "approval of published bytes is a per-verb decision (#391); only ApprovedPublication::publish_and_approve may call it" },
-  { path = "agent_vm::image_pin::unpinned::read_back_unpinned", reason = "booting published bytes unpinned is the launch build's decision (ADR-0061); only UnpinnedPublication::publish_unpinned may call it" },
-  { path = "agent_vm::image_pin::unpinned::cached_unpinned", reason = "booting cached bytes unpinned is the launch build's decision (ADR-0061, ADR-0071); only launch_build may call it" },
+  { path = "agent_vm::image_pin::unpinned::read_back_unpinned_in", reason = "booting published bytes unpinned is the launch build's decision (ADR-0061); only UnpinnedPublication::publish_unpinned may call it" },
+  { path = "agent_vm::image_pin::ImageAuthority::cached_unpinned", reason = "booting cached bytes unpinned is the launch build's decision (ADR-0061, ADR-0071); only launch_build may call it" },
 ]

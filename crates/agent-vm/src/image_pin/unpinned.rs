@@ -55,15 +55,16 @@ impl BuiltImage {
 /// owns the exclusive-to-shared barrier handoff and the cache-only read-back in
 /// one call.
 pub(crate) struct UnpinnedPublication {
+    authority: ImageAuthority,
     target: ImageTarget,
 }
 
 impl UnpinnedPublication {
-    /// Resolve the cache target the build will publish into.
-    pub(crate) async fn begin() -> Result<Self> {
-        Ok(Self {
-            target: ImageTarget::resolve().await?,
-        })
+    /// The rooted form for in-process callers. No ambient `$HOME`/`$MSB_HOME`
+    /// is read and no database preflight runs.
+    pub(crate) fn begin_with(authority: ImageAuthority) -> Result<Self> {
+        let target = authority.image_target()?;
+        Ok(Self { authority, target })
     }
 
     /// The typed route's staging leaf. The project route has its own admitted
@@ -97,18 +98,29 @@ impl UnpinnedPublication {
             .with_context(|| format!("publishing the {origin} build result"))?;
         #[allow(clippy::disallowed_methods)]
         // this workflow is the launch build's read-back decision (ADR-0061).
-        let built = read_back_unpinned(&published, label)
+        let built = read_back_unpinned_in(&self.authority, &published, label)
             .await
             .with_context(|| format!("verifying the {origin} build result in the image cache"))?;
         Ok(built)
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // test-facing alias of the launch-build decision
 pub(crate) async fn read_back_unpinned(
     published: &Published,
     label: &ImageLabel,
 ) -> Result<BuiltImage> {
+    read_back_unpinned_in(&ImageAuthority::host()?, published, label).await
+}
+
+pub(crate) async fn read_back_unpinned_in(
+    authority: &ImageAuthority,
+    published: &Published,
+    label: &ImageLabel,
+) -> Result<BuiltImage> {
     let prepared = acquire_or_render(
+        authority,
         published.target(),
         label,
         Rendering::Publication,
@@ -143,7 +155,39 @@ pub(crate) enum ProbedCache {
 /// [`ProbedCache::Miss`] only for [`AcquireError::NotCached`]; any other failure is
 /// an error the caller falls back on. The internal tag is never read and never
 /// moved.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // test-facing alias of the launch-build decision
 pub(crate) async fn cached_unpinned(
+    result: &ResultReference,
+    probed: &ManifestDigest,
+    label: &ImageLabel,
+) -> Result<ProbedCache> {
+    ImageAuthority::host()?
+        .cached_unpinned(result, probed, label)
+        .await
+}
+
+impl ImageAuthority {
+    pub(crate) async fn cached_unpinned(
+        &self,
+        result: &ResultReference,
+        probed: &ManifestDigest,
+        label: &ImageLabel,
+    ) -> Result<ProbedCache> {
+        cached_unpinned_in(self, result, probed, label).await
+    }
+
+    pub(crate) async fn prepare_unpinned(
+        &self,
+        built: &BuiltImage,
+        label: &ImageLabel,
+    ) -> Result<PreparedSelection> {
+        prepare_unpinned_in(self, built, label).await
+    }
+}
+
+async fn cached_unpinned_in(
+    authority: &ImageAuthority,
     result: &ResultReference,
     probed: &ManifestDigest,
     label: &ImageLabel,
@@ -155,7 +199,11 @@ pub(crate) async fn cached_unpinned(
     let target = OciTarget::parse(built.immutable.as_str()).map_err(|_| {
         anyhow!("internal error: the launch build result is not a usable OCI target")
     })?;
-    match image_acquire::acquire(&target, label, AcquireMode::CachedOnly).await {
+    match authority
+        .acquisition()
+        .acquire(&target, label, AcquireMode::CachedOnly)
+        .await
+    {
         Ok(prepared) => {
             // Defence in depth, not a reachable case: `acquire` of `repo@D` in
             // `CachedOnly` validates the entry's identity before returning, so
@@ -206,10 +254,19 @@ pub(crate) async fn prepare_unpinned(
     built: &BuiltImage,
     label: &ImageLabel,
 ) -> Result<PreparedSelection> {
+    ImageAuthority::host()?.prepare_unpinned(built, label).await
+}
+
+async fn prepare_unpinned_in(
+    authority: &ImageAuthority,
+    built: &BuiltImage,
+    label: &ImageLabel,
+) -> Result<PreparedSelection> {
     let target = OciTarget::parse(built.immutable.as_str()).map_err(|_| {
         anyhow!("internal error: the launch build result is not a usable OCI target")
     })?;
     let prepared = acquire_or_render(
+        authority,
         &target,
         label,
         Rendering::Publication,
