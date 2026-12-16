@@ -1,9 +1,10 @@
 //! `agent-vm config …` — this project's configuration (#739).
 //!
-//! A **pre-runtime built-in**, dispatched beside `tools` (see `main`): the moment
-//! a user needs it is the moment the config will not load, so it ignores the
-//! catalog the ordinary entry path carried and re-reads only what its verb needs.
-//! It never calls `msb_install`, credential preflight or the runtime.
+//! A **pre-runtime built-in**, dispatched beside `tools` (see `main`): the
+//! non-`show` verbs are config-free and resolve before the resolution load; the
+//! moment a user needs them is the moment the config will not load. They never
+//! call `msb_install`, credential preflight or the runtime. `show` consumes the
+//! one resolution state and the header observation captured before its load.
 //!
 //! This release ships `show`, `diff`, `approve`, `edit`, `rm` and `repos`.
 //! The enum names only what this binary runs: a registered verb it could not run
@@ -174,15 +175,87 @@ fn parse_expect(raw: &str) -> Result<Expectation, String> {
     Ok(Expectation { alias, digest })
 }
 
-pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
-    match args.cmd {
-        ConfigCmd::Diff { sources } => diff::run(project, sources),
-        ConfigCmd::Approve { expect } => approve::run(project, expect),
-        ConfigCmd::Show => show::run(project),
-        ConfigCmd::Rm => rm::run(project),
-        ConfigCmd::Edit => edit::run(project),
-        ConfigCmd::Repos(repos_args) => repos::run(project, repos_args),
+/// One config verb after clap has selected it. `Show` is split out because it
+/// is the only config verb whose report comes from the resolution load; every
+/// other verb is config-free (#879).
+pub(crate) enum ConfigInvocation {
+    Show,
+    Verb(ConfigVerb),
+}
+
+pub(crate) enum ConfigVerb {
+    Diff { sources: Vec<PinAlias> },
+    Approve { expect: Vec<Expectation> },
+    Edit,
+    Rm,
+    Repos(repos::ReposArgs),
+}
+
+impl From<ConfigCmd> for ConfigInvocation {
+    fn from(cmd: ConfigCmd) -> Self {
+        match cmd {
+            ConfigCmd::Show => Self::Show,
+            ConfigCmd::Diff { sources } => Self::Verb(ConfigVerb::Diff { sources }),
+            ConfigCmd::Approve { expect } => Self::Verb(ConfigVerb::Approve { expect }),
+            ConfigCmd::Edit => Self::Verb(ConfigVerb::Edit),
+            ConfigCmd::Rm => Self::Verb(ConfigVerb::Rm),
+            ConfigCmd::Repos(repos_args) => Self::Verb(ConfigVerb::Repos(repos_args)),
+        }
     }
+}
+
+pub(crate) fn run(verb: ConfigVerb, project: Result<crate::project::ProjectDir>) -> Result<i32> {
+    match verb {
+        ConfigVerb::Diff { sources } => diff::run(project, sources),
+        ConfigVerb::Approve { expect } => approve::run(project, expect),
+        ConfigVerb::Edit => edit::run(project),
+        ConfigVerb::Rm => rm::run(project),
+        ConfigVerb::Repos(repos_args) => repos::run(project, repos_args),
+    }
+}
+
+/// The `config show` header facts, observed from the resolution paths pass
+/// immediately before the load so a later deletion cannot make the header
+/// disagree with the carried body.
+#[derive(Debug)]
+pub(crate) struct ConfigShowHeader {
+    pub(crate) config_path: std::path::PathBuf,
+    pub(crate) found: bool,
+}
+
+pub(crate) enum ConfigShowRoute {
+    Observed {
+        header: ConfigShowHeader,
+        config: crate::config::ConfigState,
+    },
+    Refused(anyhow::Error),
+    #[cfg(test)]
+    Unobserved,
+}
+
+/// Capture the header observation from the same paths pass that precedes the
+/// load. `paths` is the raw discovery result (including a project-capture
+/// failure) so its error keeps the exact `config show: …` text.
+pub(crate) fn capture_show_header(
+    paths: &std::result::Result<crate::config::ConfigPaths, anyhow::Error>,
+) -> std::result::Result<ConfigShowHeader, anyhow::Error> {
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(error) => return Err(anyhow!("config show: {error:#}")),
+    };
+    let Some(tier) = paths.project.as_ref() else {
+        return Err(anyhow!(
+            "config show: this project has no project config path without $HOME"
+        ));
+    };
+    Ok(ConfigShowHeader {
+        found: std::fs::symlink_metadata(&tier.config).is_ok(),
+        config_path: tier.config.clone(),
+    })
+}
+
+pub(crate) fn run_show(route: ConfigShowRoute) -> Result<i32> {
+    show::run(route)
 }
 
 /// The one project capture `main` took, plus the paths every verb re-derives.

@@ -65,16 +65,17 @@ async fn read_rows_with(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = crate::access_cmd::run_in(
-        Some(&dir),
-        project,
-        &args,
-        &crate::allowances::ProjectView::empty(),
-        crate::refusal::feed::now_ms(),
-        &mut out,
-        &mut err,
-    )
-    .await
+    let status = tokio::task::block_in_place(|| {
+        crate::access_cmd::run_in(
+            Some(&dir),
+            project,
+            &args,
+            &crate::allowances::ProjectView::empty(),
+            crate::refusal::feed::now_ms(),
+            &mut out,
+            &mut err,
+        )
+    })
     .expect("access succeeds");
     (
         status,
@@ -87,7 +88,7 @@ async fn read_rows_with(
 /// nothing; the first refusal that is not ignored is the one the hint names, and
 /// both the live and the ended `access` rows mark the four and keep their allow
 /// commands.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -100,15 +101,14 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
     )
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user),
         dir.path().join("absent-project.toml"),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("agy").expect("`agy` is a verb")),
+        entry: Box::new(report.take_entry("agy").expect("`agy` is a verb")),
         tool_args: Vec::new(),
     };
     let (plan, sink) = prepare_with(
@@ -294,10 +294,10 @@ async fn assemble(
     let body = format!(
         "[[tools]]\nname = \"g\"\ncommand = \"g\"\nnetwork_requests = [\"api.example.com\"]\n{ignores}"
     );
-    let mut catalog = catalog_from_user(&body);
+    let mut report = report_from_user(&body);
     let (plan, sink) = prepare_with_user_network(
         env,
-        target_of(&mut catalog, "g"),
+        target_of(&mut report, "g"),
         env.args(&["--allow-egress", "cdn.example.net"]),
         user_network,
     )
@@ -345,7 +345,7 @@ async fn assemble(
 /// is granted by the user table (an implementation that let an ignore narrow
 /// egress would drop it) and `ungranted.example` is granted by nothing (one that
 /// let it widen egress would add it).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -442,7 +442,7 @@ async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
 /// The shell affordance is the entry that carries the `default_tools` closure, so
 /// launching it makes the folded set one that includes an **inherited** name: the
 /// row's label is the tool that declared it, not the entry that launched.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_launch_lists_folded_ignores_before_ingest() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -457,15 +457,14 @@ async fn prepared_launch_lists_folded_ignores_before_ingest() {
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
     let project_config = dir.path().join("absent-project.toml");
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user.clone()),
         project_config.clone(),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        entry: Box::new(report.take_entry("shell").expect("the shell affordance")),
         tool_args: Vec::new(),
     };
     let (plan, _sink) = prepare_with(
@@ -533,7 +532,7 @@ async fn prepared_launch_lists_folded_ignores_before_ingest() {
 /// `default_tools` closure, through the real prepared launch to the rendered
 /// table. Under a last-wins fold the row would say `tool other`, and under a fold
 /// that kept both it would appear twice.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_launch_lists_one_row_for_a_name_two_tools_declare() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -549,15 +548,14 @@ async fn prepared_launch_lists_one_row_for_a_name_two_tools_declare() {
     )
     .unwrap();
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
         Some(user),
         dir.path().join("absent-project.toml"),
     ))
-    .expect("the fixture config parses")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config parses");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     let target = LaunchTarget::Tool {
-        entry: Box::new(catalog.take_entry("shell").expect("the shell affordance")),
+        entry: Box::new(report.take_entry("shell").expect("the shell affordance")),
         tool_args: Vec::new(),
     };
     let (plan, _sink) = prepare_with(

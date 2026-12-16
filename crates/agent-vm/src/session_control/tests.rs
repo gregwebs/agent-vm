@@ -14,6 +14,74 @@ use microsandbox_types::Protocol;
 use tokio::sync::watch;
 
 use super::*;
+
+// Synchronous client wrappers for the async tests: the production client is
+// Tokio-free (#879), so each call runs on a blocking thread while the test's
+// server task keeps polling.
+async fn list(path: &std::path::Path) -> anyhow::Result<crate::refusal::SessionSnapshot> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::session_control::list(&path))
+        .await
+        .unwrap()
+}
+
+async fn discover(dir: &SessionsDir, now_ms: i64) -> crate::session_control::Discovery {
+    let dir = dir.clone();
+    tokio::task::spawn_blocking(move || crate::session_control::discover(&dir, now_ms))
+        .await
+        .unwrap()
+}
+
+async fn discover_ignores(dir: &SessionsDir, now_ms: i64) -> crate::session_control::Discovery {
+    let dir = dir.clone();
+    tokio::task::spawn_blocking(move || crate::session_control::discover_ignores(&dir, now_ms))
+        .await
+        .unwrap()
+}
+
+async fn egress(path: &std::path::Path) -> anyhow::Result<crate::session_control::EgressAnswer> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::session_control::egress(&path))
+        .await
+        .unwrap()
+}
+
+async fn ignores(
+    path: &std::path::Path,
+    expected: &SessionId,
+) -> anyhow::Result<crate::session_control::IgnoresAnswer> {
+    let path = path.to_path_buf();
+    let expected = expected.clone();
+    tokio::task::spawn_blocking(move || crate::session_control::ignores(&path, &expected))
+        .await
+        .unwrap()
+}
+
+async fn grant(
+    path: &std::path::Path,
+    destination: Option<&str>,
+    scope: crate::allowances::AllowanceScope,
+) -> anyhow::Result<crate::allowances::GrantResult> {
+    let path = path.to_path_buf();
+    let destination = destination.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        crate::session_control::grant(&path, destination.as_deref(), scope)
+    })
+    .await
+    .unwrap()
+}
+
+async fn revoke(
+    path: &std::path::Path,
+    destination: &str,
+    scope: crate::allowances::AllowanceScope,
+) -> anyhow::Result<crate::allowances::RevokeResult> {
+    let path = path.to_path_buf();
+    let destination = destination.to_owned();
+    tokio::task::spawn_blocking(move || crate::session_control::revoke(&path, &destination, scope))
+        .await
+        .unwrap()
+}
 use crate::refusal::SessionRefusals;
 use crate::refusal::feed::LiveRefusals;
 use crate::refusal::log::SessionsDir;
@@ -1630,7 +1698,7 @@ async fn a_grant_that_still_sends_a_refusal_id_is_refused_before_any_mutation() 
 async fn grant_before_follow_is_queued_for_boot_and_applied_or_dropped_with_notice_on_follow() {
     // Part A: a queued grant is promoted by the flush.
     let harness = Harness::new().await;
-    let queued = crate::session_control::grant(
+    let queued = grant(
         &harness.socket,
         Some("tcp://[203.0.113.10/32]:443"),
         crate::allowances::AllowanceScope::Session,
@@ -1655,14 +1723,14 @@ async fn grant_before_follow_is_queued_for_boot_and_applied_or_dropped_with_noti
 
     // Part B: a failing flush drops both queued tables and names each.
     let harness = Harness::new().await;
-    crate::session_control::grant(
+    grant(
         &harness.socket,
         Some("tcp://[198.51.100.0/24]:443"),
         crate::allowances::AllowanceScope::Project,
     )
     .await
     .unwrap();
-    crate::session_control::grant(
+    grant(
         &harness.socket,
         Some("tcp://[203.0.113.0/24]:443"),
         crate::allowances::AllowanceScope::Session,
@@ -1703,7 +1771,7 @@ async fn concurrent_grants_on_socket_are_idempotent_first_writer_wins() {
         .attach_updater(counting_updater(Arc::clone(&calls)));
     let socket = harness.socket.clone();
     let first = tokio::spawn(async move {
-        crate::session_control::grant(
+        grant(
             &socket,
             Some("tcp://[203.0.113.10/32]:443"),
             crate::allowances::AllowanceScope::Session,
@@ -1712,7 +1780,7 @@ async fn concurrent_grants_on_socket_are_idempotent_first_writer_wins() {
     });
     let socket = harness.socket.clone();
     let second = tokio::spawn(async move {
-        crate::session_control::grant(
+        grant(
             &socket,
             Some("tcp://[203.0.113.10/32]:443"),
             crate::allowances::AllowanceScope::Session,
@@ -2244,7 +2312,7 @@ async fn a_grant_during_the_final_persist_is_refused_and_changes_nothing() {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let result = crate::session_control::grant(
+        let result = grant(
             &socket,
             Some(destination),
             crate::allowances::AllowanceScope::Session,
@@ -3503,9 +3571,7 @@ async fn queue_grant(
     destination: &str,
     scope: crate::allowances::AllowanceScope,
 ) {
-    let queued = crate::session_control::grant(socket, Some(destination), scope)
-        .await
-        .unwrap();
+    let queued = grant(socket, Some(destination), scope).await.unwrap();
     assert!(
         matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
         "{queued:?}"
@@ -3928,7 +3994,7 @@ async fn cancelled_finish_fences_late_attach_failure_notice() {
     );
 
     let fresh = "tcp://[203.0.113.44/32]:443";
-    let refused = crate::session_control::grant(
+    let refused = grant(
         &socket,
         Some(fresh),
         crate::allowances::AllowanceScope::Session,
@@ -4005,7 +4071,7 @@ async fn cancelled_finish_abandons_before_updater_install_and_refuses_fresh_muta
     );
 
     let fresh = "tcp://[203.0.113.45/32]:443";
-    let refused = crate::session_control::grant(
+    let refused = grant(
         &socket,
         Some(fresh),
         crate::allowances::AllowanceScope::Session,
@@ -4576,7 +4642,7 @@ async fn socket_revoke_during_finish_persist_is_refused_without_updater_call() {
     live.allowances()
         .attach_updater(counting_updater(Arc::clone(&calls)));
     let destination = "tcp://[203.0.113.75/32]:443";
-    let applied = crate::session_control::grant(
+    let applied = grant(
         &socket,
         Some(destination),
         crate::allowances::AllowanceScope::Session,
@@ -4611,13 +4677,9 @@ async fn socket_revoke_during_finish_persist_is_refused_without_updater_call() {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let result = crate::session_control::revoke(
-            &socket,
-            destination,
-            crate::allowances::AllowanceScope::All,
-        )
-        .await
-        .expect("the control socket still answers");
+        let result = revoke(&socket, destination, crate::allowances::AllowanceScope::All)
+            .await
+            .expect("the control socket still answers");
         writer.release_writer();
         result
     };

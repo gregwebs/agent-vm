@@ -300,8 +300,8 @@ impl ImageSource {
 #[derive(Clone, Copy)]
 pub(crate) enum ConfiguredTiers<'a> {
     Read(&'a ConfiguredImages),
-    /// Tiers read from a report whose tool configuration could not be built
-    /// (`Catalog::Broken`). Selection is unchanged; it establishes nothing.
+    /// Tiers read from a report whose catalog fold failed. Selection is
+    /// unchanged; it establishes nothing.
     ReadFromBrokenCatalog(&'a ConfiguredImages),
     Unreadable,
 }
@@ -316,8 +316,8 @@ impl<'a> ConfiguredTiers<'a> {
     }
 
     /// Whether a selection made from these tiers may establish a project
-    /// default. R3 keys on `Catalog::Broken`: readable image tiers inside a
-    /// configuration that could not be built are still a provisional selection.
+    /// default. R3 keys on a failed catalog fold: readable image tiers inside a
+    /// configuration whose catalog failed are still a provisional selection.
     fn configuration(self) -> ConfigurationRead {
         match self {
             Self::Read(_) => ConfigurationRead::Read,

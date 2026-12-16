@@ -138,7 +138,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indicatif = "0.18"
 console = "0.16"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# `_intercept-hook` forwards `api.github.com` requests from a config-free route that must
+# construct no Tokio runtime. `ureq` is a blocking HTTP client with no Tokio dependency;
+# `platform-verifier` preserves the OS trust store that `reqwest`'s rustls client used.
+ureq = { version = "3.4", default-features = false, features = ["rustls", "platform-verifier"] }
+# Matches hyper-util's percent-decoding of proxy userinfo so escaped credentials
+# reach the proxy exactly as the previous client sent them. Already in the graph
+# through `url`; declaring it adds no package.
+percent-encoding = "2"
 libc = "0.2"
 # Self-pipe + signal registry for the hidden `secret set` reader (#160): a raw
 # read clears ISIG, so a typed Ctrl-C is a byte the reader handles itself, while
@@ -185,6 +192,10 @@ agent-vm-harness = { path = "../harness" }
 # path), which is what the spec names on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+# Reads the system HTTPS/HTTP proxy settings for the hook's upstream client,
+# preserving reqwest's `Matcher::from_system` policy. Already in the macOS
+# graph through `hyper-util`/`reqwest`; declaring it adds no package.
+system-configuration = "0.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["crypto-rust", "linux-native-sync-persistent"] }
@@ -254,3 +265,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 # microsandbox-migration, rather than adding a second, incompatible 2.x
 # resolution. Test-only: no runtime/production code needs this.
 sea-orm-migration = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
+# Test-only: `intercept_hook` TLS fixtures generate a local CA/leaf certificate
+# and serve TLS/HTTPS origins and proxies. Both crates are already in the build
+# graph through the vendored network crate and the same versions are already
+# locked, so these declarations add no package or compilation.
+rcgen = { version = "0.14", features = ["x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }

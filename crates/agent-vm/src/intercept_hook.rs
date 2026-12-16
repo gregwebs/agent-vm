@@ -7,14 +7,21 @@
 //! credential parsing, bearer installation, and placeholder synthesis are kept
 //! behind `oauth_refresh::handle`. That module completes validation before any
 //! refresh side effect and returns only a response that contains guest-safe data.
+//!
+//! The `api.github.com` forwarder uses a blocking `ureq` transport with no Tokio
+//! dependency, so this config-free route constructs no runtime (#879).
 
 use std::{
     io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
+use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::transport::{Buffers as _, Connector as _};
 
 use crate::{host_credential, secret_bytes::SecretBytes, secrets};
 
@@ -42,7 +49,7 @@ pub struct Args {
     sni: String,
 }
 
-pub async fn run(args: Args) -> Result<()> {
+pub fn run(args: Args) -> Result<()> {
     let mut request = Vec::new();
     std::io::stdin()
         .read_to_end(&mut request)
@@ -52,7 +59,6 @@ pub async fn run(args: Args) -> Result<()> {
     // after path-based allow-listing, not synthesized.
     if args.sni.eq_ignore_ascii_case(secrets::GITHUB_API_HOST) {
         let response = forward_github_api(&request, &args.allowed_repos, &args.state_dir)
-            .await
             .unwrap_or_else(|_| {
                 http::Response::error(502, "agent-vm github forwarder failed")
                     .expect("fixed response")
@@ -115,31 +121,1048 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Forward an `api.github.com` request to the real upstream after
-/// allow-list filtering. Workflow:
+/// The request the hook sends upstream, transport-neutral so tests inspect our
+/// own values and the offline stub can stand in without a network.
+pub(super) struct UpstreamRequest {
+    pub(super) method: String,
+    pub(super) url: String,
+    pub(super) headers: Vec<(String, Vec<u8>)>,
+    pub(super) body: Vec<u8>,
+}
+
+pub(super) struct UpstreamResponse {
+    pub(super) status: u16,
+    pub(super) reason: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
+}
+
+pub(super) trait UpstreamTransport {
+    fn send(&self, request: &UpstreamRequest) -> Result<UpstreamResponse>;
+}
+
+struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+/// One environment value, first matching name (even if empty, matching the
+/// previous `hyper-util` matcher).
+fn first_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| std::env::var(name).ok())
+}
+
+/// System proxy settings, filled on macOS from System Configuration the way
+/// `hyper-util`'s `client-proxy-system` did for the previous `reqwest` client.
+#[derive(Clone, Debug, Default)]
+struct SystemProxySettings {
+    http: Option<String>,
+    https: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy_settings() -> SystemProxySettings {
+    use system_configuration::core_foundation::base::CFType;
+    use system_configuration::core_foundation::dictionary::CFDictionary;
+    use system_configuration::core_foundation::number::CFNumber;
+    use system_configuration::core_foundation::string::{CFString, CFStringRef};
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+    use system_configuration::sys::schema_definitions::{
+        kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPPort, kSCPropNetProxiesHTTPProxy,
+        kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSPort, kSCPropNetProxiesHTTPSProxy,
+    };
+
+    fn setting(
+        proxies_map: &CFDictionary<CFString, CFType>,
+        enabled_key: CFStringRef,
+        host_key: CFStringRef,
+        port_key: CFStringRef,
+    ) -> Option<String> {
+        let enabled = proxies_map
+            .find(enabled_key)
+            .and_then(|flag| flag.downcast::<CFNumber>())
+            .and_then(|flag| flag.to_i32())
+            .unwrap_or(0)
+            == 1;
+        if !enabled {
+            return None;
+        }
+        let host = proxies_map
+            .find(host_key)
+            .and_then(|host| host.downcast::<CFString>())
+            .map(|host| host.to_string());
+        let port = proxies_map
+            .find(port_key)
+            .and_then(|port| port.downcast::<CFNumber>())
+            .and_then(|port| port.to_i32());
+        match (host, port) {
+            (Some(host), Some(port)) => Some(format!("{host}:{port}")),
+            (Some(host), None) => Some(host),
+            _ => None,
+        }
+    }
+
+    let Some(store) = SCDynamicStoreBuilder::new("agent-vm-intercept-hook").build() else {
+        return SystemProxySettings::default();
+    };
+    let Some(proxies_map) = store.get_proxies() else {
+        return SystemProxySettings::default();
+    };
+    SystemProxySettings {
+        http: setting(
+            &proxies_map,
+            unsafe { kSCPropNetProxiesHTTPEnable },
+            unsafe { kSCPropNetProxiesHTTPProxy },
+            unsafe { kSCPropNetProxiesHTTPPort },
+        ),
+        https: setting(
+            &proxies_map,
+            unsafe { kSCPropNetProxiesHTTPSEnable },
+            unsafe { kSCPropNetProxiesHTTPSProxy },
+            unsafe { kSCPropNetProxiesHTTPSPort },
+        ),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_proxy_settings() -> SystemProxySettings {
+    SystemProxySettings::default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HttpProxyTarget {
+    uri: ureq::http::Uri,
+    authorization: Option<String>,
+}
+
+enum NormalizedProxy {
+    Http(HttpProxyTarget),
+    Socks,
+}
+
+/// Normalize a proxy value the way `hyper-util` parsed it: an allowed scheme
+/// (defaulting to `http`), percent-decoded credentials kept separate from the
+/// parsed proxy URI, and no path.
+fn normalize_proxy_setting(value: &str) -> Option<NormalizedProxy> {
+    let uri: ureq::http::Uri = value.parse().ok()?;
+    let scheme = match uri.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => "http",
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => "https",
+        Some(scheme)
+            if matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "socks4" | "socks4a" | "socks5" | "socks5h"
+            ) =>
+        {
+            return Some(NormalizedProxy::Socks);
+        }
+        Some(_) => return None,
+        None => "http",
+    };
+    let authority = uri.authority()?.as_str();
+    let (host_port, authorization) = match authority.split_once('@') {
+        Some((userinfo, host_port)) => {
+            let (user, pass) = match userinfo.split_once(':') {
+                Some((user, pass)) => (user, Some(pass)),
+                None => (userinfo, None),
+            };
+            let user = percent_encoding::percent_decode_str(user).decode_utf8_lossy();
+            let pass =
+                pass.map(|pass| percent_encoding::percent_decode_str(pass).decode_utf8_lossy());
+            let mut decoded = user.into_owned();
+            decoded.push(':');
+            if let Some(pass) = pass {
+                decoded.push_str(&pass);
+            }
+            use base64::Engine as _;
+            let encoded = base64::prelude::BASE64_STANDARD.encode(decoded.as_bytes());
+            (host_port, Some(format!("Basic {encoded}")))
+        }
+        None => (authority, None),
+    };
+    let uri = format!("{scheme}://{host_port}").parse().ok()?;
+    Some(NormalizedProxy::Http(HttpProxyTarget {
+        uri,
+        authorization,
+    }))
+}
+
+fn selected_proxy_candidate(value: &str, all: Option<&str>) -> Result<Option<HttpProxyTarget>> {
+    let normalize = |value: &str| match normalize_proxy_setting(value) {
+        Some(NormalizedProxy::Http(proxy)) => Ok(Some(proxy)),
+        Some(NormalizedProxy::Socks) => {
+            anyhow::bail!("SOCKS proxy settings are not supported by this build")
+        }
+        None => Ok(None),
+    };
+    match normalize(value)? {
+        Some(proxy) => Ok(Some(proxy)),
+        None => match all {
+            Some(all) => normalize(all),
+            None => Ok(None),
+        },
+    }
+}
+
+/// `NO_PROXY` rules with the same matching surface `hyper-util` used: exact
+/// and subdomain names, IP addresses, CIDR networks, and `*`.
+struct NoProxyRules {
+    networks: Vec<ipnetwork::IpNetwork>,
+    addresses: Vec<std::net::IpAddr>,
+    domains: Vec<String>,
+}
+
+impl NoProxyRules {
+    fn from_env() -> Self {
+        let Some(raw) = first_env(&["NO_PROXY", "no_proxy"]) else {
+            return Self {
+                networks: Vec::new(),
+                addresses: Vec::new(),
+                domains: Vec::new(),
+            };
+        };
+        let mut rules = Self {
+            networks: Vec::new(),
+            addresses: Vec::new(),
+            domains: Vec::new(),
+        };
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if let Ok(network) = entry.parse::<ipnetwork::IpNetwork>() {
+                rules.networks.push(network);
+            } else if let Ok(address) = entry.parse::<std::net::IpAddr>() {
+                rules.addresses.push(address);
+            } else {
+                rules.domains.push(entry.to_ascii_lowercase());
+            }
+        }
+        rules
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(address) = bare.parse::<std::net::IpAddr>() {
+            return self.addresses.contains(&address)
+                || self
+                    .networks
+                    .iter()
+                    .any(|network| network.contains(address));
+        }
+        let host = bare.to_ascii_lowercase();
+        self.domains.iter().any(|pattern| {
+            if pattern == "*" {
+                return true;
+            }
+            let suffix = pattern.trim_start_matches('.');
+            !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")))
+        })
+    }
+}
+
+/// Select the HTTPS proxy with the previous client's precedence and bypass
+/// rules: scheme-specific env first, macOS system settings only when that
+/// setting is empty, `ALL_PROXY` as fallback, no `HTTP_PROXY` fallback for
+/// HTTPS, and `NO_PROXY`/CGI suppression honored.
+fn selected_proxy_with(
+    scheme: &str,
+    host: &str,
+    system: &SystemProxySettings,
+) -> Result<Option<HttpProxyTarget>> {
+    // `hyper-util` disables environment proxies in CGI requests; preserve that.
+    if std::env::var_os("REQUEST_METHOD").is_some() {
+        return Ok(None);
+    }
+    if NoProxyRules::from_env().matches(host) {
+        return Ok(None);
+    }
+    let all = first_env(&["ALL_PROXY", "all_proxy"]);
+    let (environment, system_setting) = match scheme.to_ascii_lowercase().as_str() {
+        "https" => (
+            first_env(&["HTTPS_PROXY", "https_proxy"]),
+            system.https.as_deref(),
+        ),
+        "http" => (
+            first_env(&["HTTP_PROXY", "http_proxy"]),
+            system.http.as_deref(),
+        ),
+        _ => return Ok(None),
+    };
+    let value = match environment.as_deref() {
+        Some(value) if !value.is_empty() => value,
+        _ => system_setting.unwrap_or(""),
+    };
+    selected_proxy_candidate(value, all.as_deref())
+}
+
+/// The absolute deadline for one ureq connection attempt, derived from the
+/// request's selected timeout. Every underlying socket read and write is capped
+/// to the remaining time so a TLS handshake or partial record cannot reset the
+/// budget on each syscall.
+fn connection_deadline(
+    details: &ureq::unversioned::transport::ConnectionDetails,
+) -> Option<Instant> {
+    use ureq::unversioned::transport::time::{
+        Duration as TransportDuration, Instant as TransportInstant,
+    };
+    match (details.now, details.timeout.after) {
+        (TransportInstant::Exact(now), TransportDuration::Exact(after)) => Some(now + after),
+        _ => None,
+    }
+}
+
+/// Remaining time before `deadline`, or `Timeout` once it has passed.
+fn remaining_until(
+    deadline: Option<Instant>,
+    reason: ureq::Timeout,
+) -> std::result::Result<Option<Duration>, ureq::Error> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ureq::Error::Timeout(reason));
+    }
+    Ok(Some(deadline.saturating_duration_since(now)))
+}
+
+/// Minimum timeout accepted by the std socket setters without rounding to
+/// zero. Anything shorter is treated as already expired.
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
+
+fn bounded_timeout(
+    deadline: Option<Instant>,
+    timeout: ureq::unversioned::transport::NextTimeout,
+) -> std::result::Result<Option<Duration>, ureq::Error> {
+    let configured = timeout.not_zero().map(|duration| *duration);
+    let remaining = remaining_until(deadline, timeout.reason)?;
+    let effective = match (configured, remaining) {
+        (Some(configured), Some(remaining)) => Some(configured.min(remaining)),
+        (Some(configured), None) => Some(configured),
+        (None, Some(remaining)) => Some(remaining),
+        (None, None) => None,
+    };
+    match effective {
+        Some(limit) if limit < MIN_SOCKET_TIMEOUT => Err(ureq::Error::Timeout(timeout.reason)),
+        _ => Ok(effective),
+    }
+}
+
+/// A TCP transport that re-applies the remaining absolute deadline before every
+/// read/write syscall. ureq's own `TcpTransport` is given one relative timeout
+/// per outer call, which a TLS handshake or partial record can stretch across
+/// many underlying syscalls.
+struct DeadlineTcpTransport {
+    stream: TcpStream,
+    buffers: ureq::unversioned::transport::LazyBuffers,
+    deadline: Option<Instant>,
+}
+
+impl std::fmt::Debug for DeadlineTcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeadlineTcpTransport")
+            .field("addr", &self.stream.peer_addr().ok())
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
+impl DeadlineTcpTransport {
+    fn new(
+        stream: TcpStream,
+        buffers: ureq::unversioned::transport::LazyBuffers,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            stream,
+            buffers,
+            deadline,
+        }
+    }
+
+    fn apply_socket_timeout(
+        &self,
+        timeout: std::result::Result<Option<Duration>, ureq::Error>,
+        set: impl FnOnce(&TcpStream, Option<Duration>) -> std::io::Result<()>,
+    ) -> std::result::Result<(), ureq::Error> {
+        let timeout = timeout?;
+        set(&self.stream, timeout).map_err(ureq::Error::Io)
+    }
+}
+
+impl ureq::unversioned::transport::Transport for DeadlineTcpTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        let mut written = 0;
+        while written < amount {
+            self.apply_socket_timeout(bounded_timeout(self.deadline, timeout), |stream, limit| {
+                stream.set_write_timeout(limit)
+            })?;
+            let output = self.buffers.output();
+            let slice = &output[written..amount];
+            match self.stream.write(slice) {
+                Ok(0) => {
+                    return Err(ureq::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write to upstream socket",
+                    )));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                Err(error) => return Err(ureq::Error::Io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<bool, ureq::Error> {
+        loop {
+            self.apply_socket_timeout(bounded_timeout(self.deadline, timeout), |stream, limit| {
+                stream.set_read_timeout(limit)
+            })?;
+            let input = self.buffers.input_append_buf();
+            match self.stream.read(input) {
+                Ok(0) => {
+                    self.buffers.input_appended(0);
+                    return Ok(false);
+                }
+                Ok(count) => {
+                    self.buffers.input_appended(count);
+                    return Ok(true);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                Err(error) => return Err(ureq::Error::Io(error)),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let open = matches!(
+            self.stream.read(&mut byte),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        );
+        let _ = self.stream.set_nonblocking(false);
+        open
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeadlineTcpConnector {
+    deadline: Option<Instant>,
+}
+
+impl ureq::unversioned::transport::Connector<()> for DeadlineTcpConnector {
+    type Out = DeadlineTcpTransport;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        _chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        let deadline = self.deadline.or_else(|| connection_deadline(details));
+        let stream =
+            connect_deadline_tcp(&details.addrs, deadline, details.timeout, details.config)?;
+        let buffers = ureq::unversioned::transport::LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(DeadlineTcpTransport::new(stream, buffers, deadline)))
+    }
+}
+
+fn connect_deadline_tcp(
+    addrs: &ureq::unversioned::resolver::ResolvedSocketAddrs,
+    deadline: Option<Instant>,
+    timeout: ureq::unversioned::transport::NextTimeout,
+    config: &ureq::config::Config,
+) -> std::result::Result<TcpStream, ureq::Error> {
+    let num_addrs = addrs.len();
+    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
+    let base_budget = timeout.not_zero().map(|duration| *duration);
+    let mut weight = 1.0_f64;
+    let mut attempted_timeout = false;
+
+    for addr in addrs {
+        let remaining = remaining_until(deadline, timeout.reason)?;
+        let per_addr = base_budget.map(|budget| {
+            let seconds = budget.as_secs_f64() * weight / total_weight;
+            Duration::from_millis((seconds * 1000.0) as u64).max(Duration::from_millis(10))
+        });
+        let effective = match (per_addr, remaining) {
+            (Some(per_addr), Some(remaining)) => Some(per_addr.min(remaining)),
+            (Some(per_addr), None) => Some(per_addr),
+            (None, Some(remaining)) => Some(remaining),
+            (None, None) => None,
+        };
+        if matches!(effective, Some(timeout) if timeout < MIN_SOCKET_TIMEOUT) {
+            return Err(ureq::Error::Timeout(timeout.reason));
+        }
+        let result = match effective {
+            Some(timeout) => TcpStream::connect_timeout(addr, timeout),
+            None => TcpStream::connect(addr),
+        };
+        match result {
+            Ok(stream) => {
+                if remaining_until(deadline, timeout.reason).is_err() {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                if config.no_delay() {
+                    stream.set_nodelay(true).map_err(ureq::Error::Io)?;
+                }
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                weight /= 2.0;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                attempted_timeout = true;
+                weight /= 2.0;
+                if remaining_until(deadline, timeout.reason).is_err() {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+            }
+            Err(error) => return Err(ureq::Error::Io(error)),
+        }
+    }
+
+    if attempted_timeout {
+        Err(ureq::Error::Timeout(timeout.reason))
+    } else {
+        Err(ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "Connection refused",
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct TunnelTransport(Box<dyn ureq::unversioned::transport::Transport>);
+
+impl ureq::unversioned::transport::Transport for TunnelTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+}
+
+/// Establishes the proxy tunnel itself so decoded credentials become the
+/// `Proxy-Authorization` Basic value directly instead of being reparsed as URI
+/// userinfo (which cannot carry spaces, slashes, `?`, or non-ASCII bytes).
+#[derive(Debug)]
+struct ProxyConnector {
+    proxy: HttpProxyTarget,
+}
+
+impl ProxyConnector {
+    fn remaining_timeout(
+        deadline: Option<std::time::Instant>,
+        reason: ureq::Timeout,
+    ) -> std::result::Result<ureq::unversioned::transport::NextTimeout, ureq::Error> {
+        use ureq::unversioned::transport::NextTimeout;
+        use ureq::unversioned::transport::time::Duration as TransportDuration;
+        let Some(deadline) = deadline else {
+            return Ok(NextTimeout {
+                after: TransportDuration::NotHappening,
+                reason,
+            });
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(ureq::Error::Timeout(reason));
+        }
+        Ok(NextTimeout {
+            after: TransportDuration::Exact(deadline.saturating_duration_since(now)),
+            reason,
+        })
+    }
+
+    fn write_all_with_deadline<T: ureq::unversioned::transport::Transport>(
+        adapter: &mut ureq::unversioned::transport::TransportAdapter<T>,
+        mut bytes: &[u8],
+        deadline: Option<std::time::Instant>,
+        reason: ureq::Timeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        while !bytes.is_empty() {
+            adapter.set_timeout(Self::remaining_timeout(deadline, reason)?);
+            let written = adapter.write(bytes).map_err(ureq::Error::from)?;
+            if written == 0 {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write proxy CONNECT request",
+                )));
+            }
+            bytes = &bytes[written..];
+        }
+        Ok(())
+    }
+}
+
+impl ureq::unversioned::transport::Connector<()> for ProxyConnector {
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        _chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        use std::fmt::Write as _;
+        use ureq::unversioned::transport::{RustlsConnector, TransportAdapter};
+
+        let deadline = connection_deadline(details);
+        let reason = details.timeout.reason;
+        let resolve_timeout = Self::remaining_timeout(deadline, reason)?;
+        let proxy_addrs =
+            details
+                .resolver
+                .resolve(&self.proxy.uri, details.config, resolve_timeout)?;
+        let proxy_details = ureq::unversioned::transport::ConnectionDetails {
+            uri: &self.proxy.uri,
+            addrs: proxy_addrs,
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: Self::remaining_timeout(deadline, reason)?,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+        };
+        let transport =
+            ().chain(DeadlineTcpConnector { deadline })
+                .chain(RustlsConnector::default());
+        let transport = transport.connect(&proxy_details, None)?.ok_or_else(|| {
+            ureq::Error::ConnectProxyFailed("no proxy transport available".to_string())
+        })?;
+
+        let mut adapter = TransportAdapter::new(transport);
+        let target = details.uri;
+        let target_host = target
+            .host()
+            .ok_or_else(|| ureq::Error::BadUri("missing proxy target host".to_string()))?;
+        let target_port = target.port_u16().unwrap_or_else(|| {
+            if target.scheme_str() == Some("http") {
+                80
+            } else {
+                443
+            }
+        });
+        let mut connect_request = String::new();
+        write!(
+            connect_request,
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
+        )
+        .expect("writing to a string");
+        if let Some(authorization) = &self.proxy.authorization {
+            write!(connect_request, "Proxy-Authorization: {authorization}\r\n")
+                .expect("writing to a string");
+        }
+        connect_request.push_str("\r\n");
+        Self::write_all_with_deadline(&mut adapter, connect_request.as_bytes(), deadline, reason)?;
+
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let head_end = loop {
+            if let Some(position) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            if response.len() > 64 * 1024 {
+                return Err(ureq::Error::ConnectProxyFailed(
+                    "proxy response headers too large".to_string(),
+                ));
+            }
+            adapter.set_timeout(Self::remaining_timeout(deadline, reason)?);
+            let read = adapter.read(&mut chunk).map_err(ureq::Error::from)?;
+            if read == 0 {
+                return Err(ureq::Error::ConnectProxyFailed(
+                    "proxy server did not respond".to_string(),
+                ));
+            }
+            response.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8_lossy(&response[..head_end]);
+        let status_line = head.lines().next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status != 200 {
+            let reason = status_line
+                .split_once(' ')
+                .map(|(_, rest)| rest)
+                .unwrap_or(status_line);
+            return Err(ureq::Error::ConnectProxyFailed(format!(
+                "proxy server responded {status}/{reason}"
+            )));
+        }
+
+        let tunnel: Box<dyn ureq::unversioned::transport::Transport> =
+            Box::new(TunnelTransport(Box::new(adapter.into_inner())));
+        let wrapped = RustlsConnector::default().connect(details, Some(tunnel))?;
+        Ok(wrapped.map(|transport| Box::new(transport) as Self::Out))
+    }
+}
+
+impl UreqTransport {
+    fn new(scheme: &str, host: &str) -> Result<Self> {
+        Self::new_with_system(scheme, host, &system_proxy_settings())
+    }
+
+    fn new_with_system(scheme: &str, host: &str, system: &SystemProxySettings) -> Result<Self> {
+        let proxy = selected_proxy_with(scheme, host, system)?;
+        Self::with_proxy(proxy)
+    }
+
+    fn with_proxy(proxy: Option<HttpProxyTarget>) -> Result<Self> {
+        Self::with_proxy_timeout(proxy, std::time::Duration::from_secs(60))
+    }
+
+    fn with_proxy_timeout(
+        proxy: Option<HttpProxyTarget>,
+        global_timeout: std::time::Duration,
+    ) -> Result<Self> {
+        Self::with_proxy_timeout_and_roots(proxy, global_timeout, RootCerts::PlatformVerifier)
+    }
+
+    fn with_proxy_timeout_and_roots(
+        proxy: Option<HttpProxyTarget>,
+        global_timeout: std::time::Duration,
+        roots: RootCerts,
+    ) -> Result<Self> {
+        let tls = TlsConfig::builder().root_certs(roots).build();
+        // ureq only skips local origin resolution when its config names a
+        // proxy. `ProxyConnector` performs the connection itself; this setting
+        // just keeps ureq from resolving the destination before calling it.
+        let config_proxy = proxy
+            .as_ref()
+            .map(|proxy| {
+                ureq::Proxy::new(&proxy.uri.to_string())
+                    .map_err(|error| anyhow::anyhow!("invalid proxy URI: {error}"))
+            })
+            .transpose()?;
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(global_timeout))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            // The transport binds one absolute deadline per connection, so
+            // pooled connections must not outlive the request that made them.
+            .max_idle_connections(0)
+            .proxy(config_proxy)
+            .tls_config(tls)
+            .build();
+        let agent = match proxy {
+            Some(proxy) => ureq::Agent::with_parts(
+                config,
+                ProxyConnector { proxy },
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            ),
+            None => ureq::Agent::with_parts(
+                config,
+                ().chain(DeadlineTcpConnector::default())
+                    .chain(ureq::unversioned::transport::RustlsConnector::default()),
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            ),
+        };
+        Ok(Self { agent })
+    }
+}
+
+impl UpstreamTransport for UreqTransport {
+    fn send(&self, request: &UpstreamRequest) -> Result<UpstreamResponse> {
+        let method = ureq::http::Method::from_bytes(request.method.as_bytes())
+            .context("invalid HTTP method")?;
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(&request.url);
+        for (name, value) in &request.headers {
+            let mut header = ureq::http::HeaderValue::from_bytes(value)
+                .context("upstream request header value")?;
+            if name.eq_ignore_ascii_case("authorization") {
+                header.set_sensitive(true);
+            }
+            builder = builder.header(name.as_str(), header);
+        }
+        let response = if request.body.is_empty() {
+            let req = builder.body(()).context("building upstream request")?;
+            self.agent
+                .run(req)
+                .context("upstream send to api.github.com")?
+        } else {
+            let req = builder
+                .body(request.body.clone())
+                .context("building upstream request")?;
+            self.agent
+                .run(req)
+                .context("upstream send to api.github.com")?
+        };
+        let (parts, body) = response.into_parts();
+        let status = parts.status;
+        let reason = status.canonical_reason().unwrap_or("").to_string();
+        let headers: Vec<(String, String)> = parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let mut body_bytes = Vec::new();
+        body.into_reader()
+            .read_to_end(&mut body_bytes)
+            .context("reading upstream response body")?;
+        Ok(UpstreamResponse {
+            status: status.as_u16(),
+            reason,
+            headers,
+            body: body_bytes,
+        })
+    }
+}
+
+/// Debug-only offline stub for the real hook subprocess test (#879 V2):
+/// `AGENT_VM_TEST_HOOK_RESPONSE` names a file holding one HTTP/1.1 response;
+/// `AGENT_VM_TEST_HOOK_REQUEST` names a file the transport records controlled
+/// request metadata and a substitution witness to (never credential bytes,
+/// header values, or the body). Release builds ignore all of them.
+#[cfg(debug_assertions)]
+struct StaticTransport {
+    response: UpstreamResponse,
+    record: Option<PathBuf>,
+}
+
+#[cfg(debug_assertions)]
+fn debug_static_transport() -> Option<StaticTransport> {
+    let response_path = std::env::var_os("AGENT_VM_TEST_HOOK_RESPONSE")?;
+    let raw = std::fs::read(&response_path).unwrap_or_else(|error| {
+        panic!(
+            "reading AGENT_VM_TEST_HOOK_RESPONSE {}: {error}",
+            crate::one_line::path(Path::new(&response_path))
+        )
+    });
+    let response = parse_stub_response(&raw).unwrap_or_else(|error| {
+        panic!(
+            "parsing AGENT_VM_TEST_HOOK_RESPONSE {}: {error:#}",
+            crate::one_line::path(Path::new(&response_path))
+        )
+    });
+    Some(StaticTransport {
+        response,
+        record: std::env::var_os("AGENT_VM_TEST_HOOK_REQUEST").map(PathBuf::from),
+    })
+}
+
+#[cfg(debug_assertions)]
+fn parse_stub_response(raw: &[u8]) -> Result<UpstreamResponse> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .context("no header/body separator in stub response")?;
+    let header_text = std::str::from_utf8(&raw[..split]).context("stub headers not UTF-8")?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().context("empty stub response")?;
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().context("missing HTTP version")?;
+    if version != "HTTP/1.1" {
+        anyhow::bail!("stub response is not HTTP/1.1");
+    }
+    let status = parts
+        .next()
+        .context("missing stub status")?
+        .parse::<u16>()
+        .context("invalid stub status")?;
+    let reason = parts.next().unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line.split_once(':').context("malformed stub header")?;
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+    Ok(UpstreamResponse {
+        status,
+        reason,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    })
+}
+
+#[cfg(debug_assertions)]
+impl UpstreamTransport for StaticTransport {
+    fn send(&self, request: &UpstreamRequest) -> Result<UpstreamResponse> {
+        if let Some(path) = &self.record {
+            record_static_request(path, request);
+        }
+        Ok(UpstreamResponse {
+            status: self.response.status,
+            reason: self.response.reason.clone(),
+            headers: self.response.headers.clone(),
+            body: self.response.body.clone(),
+        })
+    }
+}
+
+/// Record only controlled request metadata and a fixture-comparison witness.
+/// The request URL and query, every header value, and the body stay out of the
+/// file. The output is always a newly created 0600 file: any pre-existing entry
+/// (including a loose-mode file) is removed first so it cannot receive
+/// request-derived data.
+#[cfg(debug_assertions)]
+fn record_static_request(path: &Path, request: &UpstreamRequest) {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let authorization = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.as_slice());
+    let mut record = String::new();
+    record.push_str("upstream api.github.com\n");
+    record.push_str(&format!("method {}\n", request.method));
+    record.push_str(&format!("header_count {}\n", request.headers.len()));
+    record.push_str(&format!(
+        "authorization_present {}\n",
+        authorization.is_some()
+    ));
+    if let Some(expected) = std::env::var_os("AGENT_VM_TEST_HOOK_EXPECT_AUTHORIZATION") {
+        let expected = expected.to_string_lossy();
+        let matches = authorization.is_some_and(|value| value == expected.as_bytes());
+        record.push_str(&format!("authorization_matches_fixture {matches}\n"));
+    }
+    record.push_str(&format!("body_bytes {}\n", request.body.len()));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_dir() {
+                panic!(
+                    "AGENT_VM_TEST_HOOK_REQUEST {} is a directory",
+                    crate::one_line::path(path)
+                );
+            }
+            std::fs::remove_file(path).unwrap_or_else(|error| {
+                panic!(
+                    "removing existing AGENT_VM_TEST_HOOK_REQUEST {}: {error}",
+                    crate::one_line::path(path)
+                )
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            panic!(
+                "examining AGENT_VM_TEST_HOOK_REQUEST {}: {error}",
+                crate::one_line::path(path)
+            );
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "creating AGENT_VM_TEST_HOOK_REQUEST {}: {error}",
+                crate::one_line::path(path)
+            )
+        });
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|error| {
+            panic!(
+                "making AGENT_VM_TEST_HOOK_REQUEST {} private: {error}",
+                crate::one_line::path(path)
+            )
+        });
+    file.write_all(record.as_bytes()).unwrap_or_else(|error| {
+        panic!(
+            "writing AGENT_VM_TEST_HOOK_REQUEST {}: {error}",
+            crate::one_line::path(path)
+        )
+    });
+}
+
+/// Forward an `api.github.com` request to the real upstream after allow-list
+/// filtering. Workflow:
 ///
-/// 1. Parse the buffered HTTP/1.1 request bytes (method + path +
-///    headers + body).
-/// 2. Extract the `owner/repo` slug from the path and check against
-///    `allowed_repos`. Paths that don't fit the
-///    `/repos/<owner>/<repo>/...` shape are still allowed if they're
-///    user-scoped (`/user`, `/user/repos`) since gh CLI needs those
-///    to function — those don't expose other-repo state.
-/// 3. Read the real gh token from `<state>.secrets/gh` (written by
-///    the launcher) and replace `GH_TOKEN_PLACEHOLDER` in the
-///    `Authorization` header with it before forwarding.
-/// 4. Make the upstream HTTPS request via `reqwest`, then format the
-///    response as HTTP/1.1 bytes for the proxy to encrypt back to
-///    the guest.
+/// 1. Parse the buffered HTTP/1.1 request bytes (method + path + headers + body).
+/// 2. Extract the `owner/repo` slug and check it against `allowed_repos`;
+///    user-scoped paths (`/user`, `/user/repos`) stay authenticated.
+/// 3. Read the gh token from `<state>.secrets/gh` and substitute
+///    `GH_TOKEN_PLACEHOLDER` in `Authorization` (or use the bearer fallback).
+/// 4. Send the request through the blocking `ureq` transport (explicit proxy
+///    policy, no redirects) and format the response for the proxy to encrypt
+///    back to the guest. Raw-wire transport logging is suppressed by
+///    [`crate::wire_log_guard`].
 ///
-/// Bodies (request + response) are buffered in memory; OK for the gh
-/// CLI / API use cases (JSON, tens of KB at most). Not suitable for
-/// pack streams or large file uploads — those require streaming hook
-/// support upstream (deferred).
-async fn forward_github_api(
+/// Bodies are buffered in memory; large pack streams are not supported here.
+fn forward_github_api(
     request: &[u8],
     allowed_repos: &[String],
     state_dir: &Path,
+) -> Result<http::Response> {
+    #[cfg(debug_assertions)]
+    if let Some(transport) = debug_static_transport() {
+        return forward_github_api_with(request, allowed_repos, state_dir, &transport);
+    }
+    let transport = UreqTransport::new("https", secrets::GITHUB_API_HOST)?;
+    forward_github_api_with(request, allowed_repos, state_dir, &transport)
+}
+
+fn forward_github_api_with(
+    request: &[u8],
+    allowed_repos: &[String],
+    state_dir: &Path,
+    transport: &dyn UpstreamTransport,
 ) -> Result<http::Response> {
     let request = http::Request::parse(request).context("parsing intercepted github request")?;
     let method = request.method();
@@ -194,21 +1217,16 @@ async fn forward_github_api(
         return http::Response::error(403, reason);
     }
     let url = format!("https://{}{}", secrets::GITHUB_API_HOST, path);
-    let client = upstream_client()?;
     // Everything that can fail about the request itself happens here, before
     // the one network step: no token read, substitution, header conversion or
-    // sizing error can reach `execute`.
-    let req = build_upstream_request(&client, &request, &url, state_dir)?;
+    // sizing error can reach `send`.
+    let req = build_upstream_request(&request, &url, state_dir)?;
 
-    let resp = client
-        .execute(req)
-        .await
-        .context("upstream send to api.github.com")?;
+    let resp = transport.send(&req)?;
 
-    let status = resp.status();
     let mut out_headers: Vec<(String, String)> = Vec::new();
-    for (k, v) in resp.headers() {
-        let k_lower = k.as_str().to_ascii_lowercase();
+    for (k, v) in &resp.headers {
+        let k_lower = k.to_ascii_lowercase();
         // Strip hop-by-hop headers (we set Content-Length below) AND
         // anything that lets the guest re-authenticate as the host
         // user without going through the substitution proxy. Review
@@ -228,59 +1246,33 @@ async fn forward_github_api(
         ) {
             continue;
         }
-        out_headers.push((k.as_str().to_string(), v.to_str().unwrap_or("").to_string()));
+        out_headers.push((k.clone(), v.clone()));
     }
-    let body_bytes = resp
-        .bytes()
-        .await
-        .context("reading upstream response body")?;
 
     let headers: Vec<_> = out_headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    http::Response::from_parts(
-        status.as_u16(),
-        status.canonical_reason().unwrap_or(""),
-        &headers,
-        &body_bytes,
-    )
-}
-
-/// The upstream client, with the bounded timeout and no redirect following.
-fn upstream_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        // Bounded upstream timeout so a hung api.github.com call
-        // doesn't freeze the in-VM agent indefinitely (review #7).
-        .timeout(std::time::Duration::from_secs(60))
-        // Reflect 3xx back to the guest verbatim rather than
-        // following — protects against unexpected redirect targets
-        // and lets the agent decide (review #7).
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building reqwest client")
+    http::Response::from_parts(resp.status, &resp.reason, &headers, &resp.body)
 }
 
 /// Assemble the upstream request: everything that happens before the network.
 ///
 /// Reading the `gh` token, substituting it into the guest's Authorization, and
 /// marking and sizing the header all live on this side of the boundary, so a
-/// failure returns `Err` with no request to send. [`forward_github_api`] has one
-/// step after it — `Client::execute` — and no fallible assembly before it.
+/// failure returns `Err` with no request to send.
 fn build_upstream_request(
-    client: &reqwest::Client,
     request: &http::Request,
     url: &str,
     state_dir: &Path,
-) -> Result<reqwest::Request> {
+) -> Result<UpstreamRequest> {
     let token = read_gh_token(state_dir).context("reading <state>.secrets/gh")?;
     let real_token = token.trimmed()?;
-    let method_obj =
-        reqwest::Method::from_bytes(request.method().as_bytes()).context("invalid HTTP method")?;
-    let mut req = client.request(method_obj, url);
+    ureq::http::Method::from_bytes(request.method().as_bytes()).context("invalid HTTP method")?;
+    let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     let mut had_authorization = false;
     for (name, value) in request.headers() {
-        // Strip hop-by-hop + protocol-level headers; reqwest will
+        // Strip hop-by-hop + protocol-level headers; the HTTP client will
         // re-emit appropriate ones. `Host` is required to point at
         // api.github.com (overrides whatever the guest sent).
         let lower = name.to_ascii_lowercase();
@@ -309,21 +1301,27 @@ fn build_upstream_request(
             //     replace finds nothing. Decode, substitute, re-
             //     encode.
             let v = substitute_authorization_header(value, real_token)?;
-            req = req.header("Authorization", sensitive_header(&v)?);
+            let header = sensitive_header(&v)?;
+            headers.push(("Authorization".to_string(), header.as_bytes().to_vec()));
             continue;
         }
-        req = req.header(name, value);
+        let header = ureq::http::HeaderValue::from_bytes(value.as_bytes())
+            .context("upstream request header value")?;
+        headers.push((name.clone(), header.as_bytes().to_vec()));
     }
     if !had_authorization {
         // An authenticated route with no guest Authorization still gets
         // the bearer rather than a misleading anonymous upstream 401.
         let bearer = bearer_value(real_token)?;
-        req = req.header("Authorization", sensitive_header(&bearer)?);
+        let header = sensitive_header(&bearer)?;
+        headers.push(("Authorization".to_string(), header.as_bytes().to_vec()));
     }
-    if !request.body().is_empty() {
-        req = req.body(request.body().to_vec());
-    }
-    req.build().context("building upstream request")
+    Ok(UpstreamRequest {
+        method: request.method().to_string(),
+        url: url.to_string(),
+        headers,
+        body: request.body().to_vec(),
+    })
 }
 
 fn is_single_json_content_type(headers: &[(String, String)]) -> bool {
@@ -870,8 +1868,8 @@ fn bearer_value(token: &str) -> Result<SecretBytes> {
 /// A header value marked sensitive, so `Debug` redacts it and HTTP/2 avoids
 /// indexing it. Storage inside `HeaderValue` and below it is a dependency
 /// residual; this only prevents the value from being *printed*.
-fn sensitive_header(value: &SecretBytes) -> Result<reqwest::header::HeaderValue> {
-    let mut header = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+fn sensitive_header(value: &SecretBytes) -> Result<ureq::http::HeaderValue> {
+    let mut header = ureq::http::HeaderValue::from_bytes(value.as_bytes())
         .context("Authorization header value")?;
     header.set_sensitive(true);
     Ok(header)
@@ -2001,7 +2999,7 @@ mod tests {
         assert!(read_gh_token(&state_dir).is_err());
     }
 
-    fn header_bytes(value: reqwest::header::HeaderValue) -> Vec<u8> {
+    fn header_bytes(value: ureq::http::HeaderValue) -> Vec<u8> {
         value.as_bytes().to_vec()
     }
 
@@ -2162,7 +3160,6 @@ mod tests {
         let token = "GH-TOKEN-809";
         let dir = tempfile::tempdir().unwrap();
         let state_dir = state_dir_with_gh(dir.path(), Some(format!("  {token}\n").as_bytes()));
-        let client = upstream_client().unwrap();
         let url = "https://api.github.com/repos/allowed/repo";
         let build = |authorization: Option<&str>| {
             let header = authorization
@@ -2171,15 +3168,15 @@ mod tests {
             let raw =
                 format!("GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n{header}\r\n");
             let request = http::Request::parse(raw.as_bytes()).unwrap();
-            build_upstream_request(&client, &request, url, &state_dir).unwrap()
+            build_upstream_request(&request, url, &state_dir).unwrap()
         };
-        let authorization = |request: &reqwest::Request| {
-            let header = request
-                .headers()
-                .get(reqwest::header::AUTHORIZATION)
+        let authorization = |request: &UpstreamRequest| {
+            let (_, value) = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                 .expect("the upstream request carries Authorization");
-            assert!(header.is_sensitive(), "the hand-off must be sensitive");
-            header.as_bytes().to_vec()
+            value.clone()
         };
 
         // Literal substitution inside a recognized scheme.
@@ -2215,11 +3212,10 @@ mod tests {
     fn no_upstream_request_is_built_when_the_token_or_header_fails() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = state_dir_with_gh(dir.path(), Some(b"GH-TOKEN-809\n"));
-        let client = upstream_client().unwrap();
         let url = "https://api.github.com/repos/allowed/repo";
         let build = |state_dir: &Path, raw: &str| {
             let request = http::Request::parse(raw.as_bytes()).unwrap();
-            build_upstream_request(&client, &request, url, state_dir)
+            build_upstream_request(&request, url, state_dir)
         };
         let good_request = "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n\r\n";
 
@@ -2230,7 +3226,8 @@ mod tests {
             "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n\
              Authorization: token GH-TOKEN-809\u{7f}\r\n\r\n",
         )
-        .expect_err("a DEL in the value is not a representable header");
+        .err()
+        .expect("a DEL in the value is not a representable header");
         assert_eq!(error.to_string(), "Authorization header value");
 
         // A hostile `gh` file fails inside the same builder, with the read
@@ -2326,5 +3323,1029 @@ mod tests {
             let expected = hay.replace(needle, "T");
             proptest::prop_assert_eq!(actual.as_bytes(), expected.as_bytes());
         }
+    }
+
+    // ── #879 review: wire-log suppression and explicit proxy selection ──
+
+    #[derive(Clone, Default)]
+    struct CaptureBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureBuffer {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    fn spawn_http_endpoint(response: &'static [u8]) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(separator) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..separator]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= separator + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            stream.write_all(response).unwrap();
+            request
+        });
+        (port, handle)
+    }
+
+    fn run_traced_request(request: &UpstreamRequest, guard_wire: bool) -> String {
+        use tracing_subscriber::{
+            EnvFilter, Layer as _, filter::FilterFn, fmt, layer::SubscriberExt as _,
+            util::SubscriberInitExt as _,
+        };
+        let buffer = CaptureBuffer::default();
+        let wire_guard_enabled = guard_wire;
+        let filter = EnvFilter::new("trace");
+        let image_guard = FilterFn::new(crate::image_log_guard::dependency_event_allowed);
+        let wire_guard = FilterFn::new(move |metadata: &tracing::Metadata<'_>| {
+            !wire_guard_enabled || crate::wire_log_guard::wire_event_allowed(metadata)
+        });
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .with_writer(buffer.clone())
+                .with_target(true)
+                .compact()
+                .with_filter(filter)
+                .with_filter(image_guard)
+                .with_filter(wire_guard),
+        );
+        let _guard = subscriber.set_default();
+        let transport = UreqTransport::with_proxy(None).unwrap();
+        transport.send(request).unwrap();
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    const WIRE_TRACE_CHILD: &str = "intercept_hook::tests::ureq_transport_trace_child";
+
+    #[test]
+    fn ureq_transport_trace_never_records_the_substituted_credential() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("locate the test executable"),
+        )
+        .args(["--exact", WIRE_TRACE_CHILD, "--test-threads=1", "-q"])
+        .env("AGENT_VM_WIRE_TRACE_CHILD", "1")
+        .output()
+        .expect("run the isolated wire-trace child");
+        assert!(
+            output.status.success(),
+            "isolated wire-trace child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn ureq_transport_trace_child() {
+        if std::env::var_os("AGENT_VM_WIRE_TRACE_CHILD").is_none() {
+            return;
+        }
+        const SECRET: &str = "WIRE-SECRET-879";
+        const BODY_SECRET: &str = "BODY-SECRET-879";
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Response-Marker: response-879\r\n\r\nok";
+        let (port, endpoint) = spawn_http_endpoint(response);
+        let request = UpstreamRequest {
+            method: "POST".to_string(),
+            url: format!("http://127.0.0.1:{port}/repos/o/r"),
+            headers: vec![
+                (
+                    "Authorization".to_string(),
+                    format!("token {SECRET}").into_bytes(),
+                ),
+                ("Content-Type".to_string(), b"application/json".to_vec()),
+            ],
+            body: format!("{{\"body\":\"{BODY_SECRET}\"}}").into_bytes(),
+        };
+
+        // Positive control: without the guard, the real transport's trace output
+        // contains the serialized request bytes (the leak being fixed).
+        let control = run_traced_request(&request, false);
+        let sent = endpoint.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&sent).contains(SECRET),
+            "the fixture reached the offline endpoint"
+        );
+        assert!(
+            control.contains("ureq_proto::util") && control.contains("IRE-SECRET-879"),
+            "trace must dump the raw request without the guard: {control}"
+        );
+
+        // The production guard keeps the credential, request body, and wire
+        // dumps out of captured output even with trace enabled.
+        let (port, endpoint) = spawn_http_endpoint(response);
+        let guarded_request = UpstreamRequest {
+            url: format!("http://127.0.0.1:{port}/repos/o/r"),
+            ..request
+        };
+        let captured = run_traced_request(&guarded_request, true);
+        let _ = endpoint.join().unwrap();
+        assert!(
+            !captured.contains(SECRET) && !captured.contains("IRE-SECRET-879"),
+            "wire trace leaked the credential: {captured}"
+        );
+        assert!(
+            !captured.contains("ureq_proto::util"),
+            "the raw-wire transport target reached the subscriber: {captured}"
+        );
+        assert!(
+            !captured.contains(BODY_SECRET),
+            "wire trace leaked the request body: {captured}"
+        );
+    }
+
+    struct LoopbackProxy {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        request: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackProxy {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let request = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let accepted_thread = std::sync::Arc::clone(&accepted);
+            let request_thread = std::sync::Arc::clone(&request);
+            let stop_thread = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                use std::io::Read as _;
+                while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            accepted_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let mut buf = [0u8; 4096];
+                            let mut collected = Vec::new();
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        collected.extend_from_slice(&buf[..read]);
+                                        if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            *request_thread.lock().unwrap() = collected;
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+                            );
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                accepted,
+                request,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn accepted(&self) -> bool {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn request_text(&self) -> String {
+            String::from_utf8_lossy(&self.request.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Drop for LoopbackProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct ScriptedProxy {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedProxy {
+        fn start(
+            handler: impl FnOnce(std::net::TcpStream, &std::sync::atomic::AtomicBool) + Send + 'static,
+        ) -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            handler(stream, &stop_thread);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn transport(&self, global_timeout: std::time::Duration) -> UreqTransport {
+            self.transport_with_scheme("http", global_timeout)
+        }
+
+        fn transport_with_scheme(
+            &self,
+            scheme: &str,
+            global_timeout: std::time::Duration,
+        ) -> UreqTransport {
+            let proxy = HttpProxyTarget {
+                uri: format!("{scheme}://127.0.0.1:{}", self.port)
+                    .parse()
+                    .unwrap(),
+                authorization: None,
+            };
+            UreqTransport::with_proxy_timeout(Some(proxy), global_timeout).unwrap()
+        }
+
+        fn transport_with_scheme_and_roots(
+            &self,
+            scheme: &str,
+            host: &str,
+            global_timeout: std::time::Duration,
+            roots: RootCerts,
+        ) -> UreqTransport {
+            let proxy = HttpProxyTarget {
+                uri: format!("{scheme}://{host}:{}", self.port).parse().unwrap(),
+                authorization: None,
+            };
+            UreqTransport::with_proxy_timeout_and_roots(Some(proxy), global_timeout, roots).unwrap()
+        }
+    }
+
+    impl Drop for ScriptedProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct TestTls {
+        root: ureq::tls::Certificate<'static>,
+        server_config: std::sync::Arc<rustls::ServerConfig>,
+    }
+
+    fn test_tls() -> &'static TestTls {
+        static TLS: std::sync::OnceLock<TestTls> = std::sync::OnceLock::new();
+        TLS.get_or_init(|| {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DistinguishedName, DnType,
+                ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+            };
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+            let mut ca_params = CertificateParams::default();
+            let mut ca_name = DistinguishedName::new();
+            ca_name.push(DnType::CommonName, "agent-vm test CA");
+            ca_params.distinguished_name = ca_name;
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let ca_key = KeyPair::generate().unwrap();
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let ca_pem = ca_cert.pem();
+            let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+            let issuer = Issuer::new(ca_params, ca_key);
+
+            let mut leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let mut leaf_name = DistinguishedName::new();
+            leaf_name.push(DnType::CommonName, "localhost");
+            leaf_params.distinguished_name = leaf_name;
+            leaf_params.is_ca = IsCa::ExplicitNoCa;
+            leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+            let chain = vec![CertificateDer::from(leaf_cert.der().to_vec()), ca_der];
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let server_config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(rustls::ALL_VERSIONS)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            TestTls {
+                root: ureq::tls::Certificate::from_pem(ca_pem.as_bytes()).unwrap(),
+                server_config: std::sync::Arc::new(server_config),
+            }
+        })
+    }
+
+    fn test_roots() -> RootCerts {
+        RootCerts::new_with_certs(&[test_tls().root.clone()])
+    }
+
+    fn tls_server_connection() -> rustls::ServerConnection {
+        rustls::ServerConnection::new(std::sync::Arc::clone(&test_tls().server_config)).unwrap()
+    }
+
+    fn tls_server_stream(
+        stream: std::net::TcpStream,
+    ) -> rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+        rustls::StreamOwned::new(tls_server_connection(), stream)
+    }
+
+    fn trickle_tls_record(mut stream: std::net::TcpStream, stop: &std::sync::atomic::AtomicBool) {
+        // A valid TLS handshake record header claiming the maximum 16 KiB
+        // length, followed by one body byte every 25 ms. rustls waits for the
+        // whole record, so a per-call relative timeout lets each byte arrive
+        // in time while the handshake runs past the global deadline.
+        if stream.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+        for _ in 0..64 {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if stream.write_all(&[0]).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    fn read_proxy_head(stream: &mut impl Read) -> Vec<u8> {
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            collected.extend_from_slice(&chunk[..read]);
+            if collected.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        collected
+    }
+
+    fn clear_proxy_env(env: &mut crate::test_env::EnvGuard) {
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ] {
+            env.remove_var(name);
+        }
+    }
+
+    #[test]
+    fn https_proxy_selection_matches_the_previous_client() {
+        let mut env = crate::test_env::guard();
+        clear_proxy_env(&mut env);
+        let all_proxy = LoopbackProxy::start();
+        let https_proxy = LoopbackProxy::start();
+        let no_system = SystemProxySettings::default();
+
+        env.set_var("ALL_PROXY", all_proxy.url());
+        env.set_var("HTTPS_PROXY", https_proxy.url());
+
+        // Precedence: scheme-specific HTTPS_PROXY wins over ALL_PROXY.
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system)
+                .unwrap()
+                .map(|proxy| proxy.uri.to_string().trim_end_matches('/').to_string()),
+            Some(https_proxy.url())
+        );
+        let transport =
+            UreqTransport::new_with_system("https", secrets::GITHUB_API_HOST, &no_system).unwrap();
+        // Real transport sends CONNECT to the selected listener, never the other.
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: format!("https://{}/repos/o/r", secrets::GITHUB_API_HOST),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert!(transport.send(&request).is_err(), "the 502 proxy rejects");
+        assert!(https_proxy.accepted(), "HTTPS_PROXY received the CONNECT");
+        assert!(!all_proxy.accepted(), "ALL_PROXY was not contacted");
+
+        // ALL_PROXY is the fallback only when HTTPS_PROXY and the system setting
+        // are absent or unusable.
+        env.remove_var("HTTPS_PROXY");
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system)
+                .unwrap()
+                .map(|proxy| proxy.uri.to_string().trim_end_matches('/').to_string()),
+            Some(all_proxy.url())
+        );
+
+        // System Configuration fills an empty HTTPS setting and outranks
+        // ALL_PROXY, matching `Matcher::from_system`.
+        let system = SystemProxySettings {
+            http: None,
+            https: Some("http://127.0.0.1:1".to_string()),
+        };
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &system)
+                .unwrap()
+                .map(|proxy| proxy.uri.to_string().trim_end_matches('/').to_string()),
+            system.https.clone()
+        );
+        env.set_var("HTTPS_PROXY", https_proxy.url());
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &system)
+                .unwrap()
+                .map(|proxy| proxy.uri.to_string().trim_end_matches('/').to_string()),
+            Some(https_proxy.url()),
+            "a nonempty HTTPS_PROXY outranks the system setting"
+        );
+        env.remove_var("HTTPS_PROXY");
+
+        // HTTP_PROXY is never used for an HTTPS destination.
+        env.remove_var("ALL_PROXY");
+        env.set_var("HTTP_PROXY", all_proxy.url());
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system).unwrap(),
+            None
+        );
+        let transport =
+            UreqTransport::new_with_system("https", secrets::GITHUB_API_HOST, &no_system).unwrap();
+        assert!(transport.agent.config().proxy().is_none());
+
+        // NO_PROXY bypasses the selected proxy.
+        env.set_var("HTTPS_PROXY", https_proxy.url());
+        env.set_var("NO_PROXY", secrets::GITHUB_API_HOST);
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system).unwrap(),
+            None
+        );
+        env.set_var("NO_PROXY", ".github.com,127.0.0.1");
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system).unwrap(),
+            None
+        );
+        env.set_var("NO_PROXY", "example.invalid");
+        assert_eq!(
+            selected_proxy_with("https", secrets::GITHUB_API_HOST, &no_system)
+                .unwrap()
+                .map(|proxy| proxy.uri.to_string().trim_end_matches('/').to_string()),
+            Some(https_proxy.url())
+        );
+    }
+
+    #[test]
+    fn proxy_userinfo_is_percent_decoded_for_basic_auth() {
+        use base64::Engine as _;
+        let mut env = crate::test_env::guard();
+        clear_proxy_env(&mut env);
+        for (encoded_user, encoded_pass, user, pass) in [
+            ("us%65r", "p%40ss", "user", "p@ss"),
+            ("user", "p%20ss", "user", "p ss"),
+            ("user", "p%2Fss", "user", "p/ss"),
+            ("user", "p%3Fss", "user", "p?ss"),
+            ("user", "p%C3%A9ss", "user", "p\u{e9}ss"),
+        ] {
+            let proxy = LoopbackProxy::start();
+            env.set_var(
+                "HTTPS_PROXY",
+                format!(
+                    "http://{encoded_user}:{encoded_pass}@127.0.0.1:{}",
+                    proxy.port
+                ),
+            );
+            let transport = UreqTransport::new_with_system(
+                "https",
+                secrets::GITHUB_API_HOST,
+                &SystemProxySettings::default(),
+            )
+            .unwrap();
+            let request = UpstreamRequest {
+                method: "GET".to_string(),
+                url: format!("https://{}/repos/o/r", secrets::GITHUB_API_HOST),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            assert!(transport.send(&request).is_err(), "the 502 proxy rejects");
+            let expected =
+                base64::prelude::BASE64_STANDARD.encode(format!("{user}:{pass}").as_bytes());
+            let received = proxy.request_text();
+            assert!(
+                received.starts_with("CONNECT api.github.com:443 HTTP/1.1\r\n"),
+                "the proxy must receive a CONNECT: {received:?}"
+            );
+            assert!(
+                received.contains(&format!("Proxy-Authorization: Basic {expected}\r\n")),
+                "the proxy must receive the decoded credentials {user}:{pass}: {received:?}"
+            );
+            assert!(!received.contains('%'), "{received}");
+        }
+    }
+
+    #[test]
+    fn unsupported_socks_proxy_is_a_normal_failure() {
+        let mut env = crate::test_env::guard();
+        clear_proxy_env(&mut env);
+        env.set_var("HTTPS_PROXY", "socks5h://127.0.0.1:9");
+        let error = UreqTransport::new_with_system(
+            "https",
+            secrets::GITHUB_API_HOST,
+            &SystemProxySettings::default(),
+        )
+        .err()
+        .expect("SOCKS is not supported without the feature");
+        assert!(
+            format!("{error:#}").contains("SOCKS proxy settings are not supported"),
+            "{error:#}"
+        );
+        env.remove_var("HTTPS_PROXY");
+        env.set_var("ALL_PROXY", "socks5://127.0.0.1:9");
+        assert!(
+            selected_proxy_with(
+                "https",
+                secrets::GITHUB_API_HOST,
+                &SystemProxySettings::default(),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("SOCKS proxy settings are not supported")
+        );
+    }
+
+    #[test]
+    fn trickling_connect_response_respects_the_global_deadline() {
+        let proxy = ScriptedProxy::start(|mut stream, stop| {
+            let _ = read_proxy_head(&mut stream);
+            for _ in 0..32 {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if stream.write_all(b"H").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        let transport = proxy.transport(std::time::Duration::from_millis(300));
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://127.0.0.1:9/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("the trickling proxy must hit the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "a trickling CONNECT response must not extend the global deadline: {elapsed:?}"
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("timeout"),
+            "expected the global timeout, got: {text}"
+        );
+    }
+
+    #[test]
+    fn trickling_https_proxy_tls_handshake_respects_the_global_deadline() {
+        let proxy = ScriptedProxy::start(trickle_tls_record);
+        let transport = proxy.transport_with_scheme("https", std::time::Duration::from_millis(300));
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://127.0.0.1:9/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("the trickling TLS proxy must hit the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "the handshake must wait for the global deadline, not fail early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "a trickling HTTPS proxy TLS handshake must not extend the global deadline: {elapsed:?}"
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("timeout"),
+            "expected the global timeout, got: {text}"
+        );
+    }
+
+    #[test]
+    fn trickling_direct_origin_tls_handshake_respects_the_global_deadline() {
+        let origin = ScriptedProxy::start(trickle_tls_record);
+        let transport =
+            UreqTransport::with_proxy_timeout(None, std::time::Duration::from_millis(300)).unwrap();
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: format!("https://127.0.0.1:{}/repos/o/r", origin.port),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("the trickling origin must hit the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "the handshake must wait for the global deadline, not fail early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "a trickling direct origin TLS handshake must not extend the global deadline: {elapsed:?}"
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("timeout"),
+            "expected the global timeout, got: {text}"
+        );
+    }
+
+    #[test]
+    fn successful_connect_tunnel_forwards_the_request() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_thread = std::sync::Arc::clone(&seen);
+        let proxy = ScriptedProxy::start(move |mut stream, _stop| {
+            let connect = read_proxy_head(&mut stream);
+            seen_thread.lock().unwrap().extend_from_slice(&connect);
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            let request = read_proxy_head(&mut stream);
+            seen_thread.lock().unwrap().extend_from_slice(&request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nX-Proxy-Marker: tunnel-879\r\n\r\ntunnel-879",
+                )
+                .unwrap();
+        });
+        let transport = proxy.transport(std::time::Duration::from_secs(5));
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:9/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = transport.send(&request).expect("the proxy tunnel succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"tunnel-879");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-proxy-marker" && value == "tunnel-879"),
+            "{:?}",
+            response.headers
+        );
+        let recorded = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(
+            recorded.starts_with("CONNECT 127.0.0.1:9 HTTP/1.1\r\n"),
+            "proxy did not receive CONNECT: {recorded:?}"
+        );
+        assert!(
+            recorded.contains("GET /repos/o/r HTTP/1.1\r\n"),
+            "tunnel did not carry the forwarded request: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn proxy_delegates_origin_resolution_to_the_proxy() {
+        let proxy = LoopbackProxy::start();
+        let transport = UreqTransport::with_proxy_timeout(
+            Some(HttpProxyTarget {
+                uri: format!("http://127.0.0.1:{}", proxy.port).parse().unwrap(),
+                authorization: None,
+            }),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://api.github.invalid/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("the loopback proxy rejects the tunnel with 502");
+        assert!(
+            transport.agent.config().proxy().is_some(),
+            "ureq must see a configured proxy to skip local origin resolution"
+        );
+        assert!(
+            proxy.accepted(),
+            "the proxy must be contacted without a local origin DNS lookup"
+        );
+        let recorded = proxy.request_text();
+        assert!(
+            recorded.starts_with("CONNECT api.github.invalid:443 HTTP/1.1\r\n"),
+            "proxy did not receive the unresolved CONNECT target: {recorded:?}"
+        );
+        assert!(
+            format!("{error:#}").contains("502"),
+            "expected the proxy's 502 failure, got: {error:#}"
+        );
+    }
+
+    #[test]
+    fn successful_direct_https_origin_returns_the_response() {
+        let origin = ScriptedProxy::start(|stream, _stop| {
+            let mut tls = tls_server_stream(stream);
+            let request = read_proxy_head(&mut tls);
+            assert!(
+                String::from_utf8_lossy(&request).starts_with("GET /repos/o/r HTTP/1.1\r\n"),
+                "origin did not receive the HTTPS request: {:?}",
+                String::from_utf8_lossy(&request)
+            );
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nX-Tls-Origin: direct-879\r\n\r\ndirect-879",
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        let transport = UreqTransport::with_proxy_timeout_and_roots(
+            None,
+            std::time::Duration::from_secs(5),
+            test_roots(),
+        )
+        .unwrap();
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: format!("https://localhost:{}/repos/o/r", origin.port),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = transport.send(&request).expect("direct HTTPS succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"direct-879");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-tls-origin" && value == "direct-879"),
+            "{:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn successful_http_proxy_tunnels_https_origin() {
+        let proxy = ScriptedProxy::start(|mut stream, _stop| {
+            let connect = read_proxy_head(&mut stream);
+            assert!(
+                String::from_utf8_lossy(&connect).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"),
+                "proxy did not receive CONNECT localhost:443: {:?}",
+                String::from_utf8_lossy(&connect)
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let mut tls = tls_server_stream(stream);
+            let request = read_proxy_head(&mut tls);
+            assert!(
+                String::from_utf8_lossy(&request).starts_with("GET /repos/o/r HTTP/1.1\r\n"),
+                "tunnel did not carry the HTTPS request: {:?}",
+                String::from_utf8_lossy(&request)
+            );
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nX-Tls-Origin: proxy-http-879\r\n\r\nproxy-http-879",
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        let transport = proxy.transport_with_scheme_and_roots(
+            "http",
+            "localhost",
+            std::time::Duration::from_secs(5),
+            test_roots(),
+        );
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://localhost/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = transport
+            .send(&request)
+            .expect("HTTP proxy HTTPS tunnel succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"proxy-http-879");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-tls-origin" && value == "proxy-http-879"),
+            "{:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn successful_https_proxy_tunnels_https_origin() {
+        let proxy = ScriptedProxy::start(|stream, _stop| {
+            let mut proxy_tls = tls_server_stream(stream);
+            let connect = read_proxy_head(&mut proxy_tls);
+            assert!(
+                String::from_utf8_lossy(&connect).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"),
+                "HTTPS proxy did not receive CONNECT localhost:443: {:?}",
+                String::from_utf8_lossy(&connect)
+            );
+            proxy_tls
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            proxy_tls.flush().unwrap();
+            // The origin TLS session is nested inside the proxy TLS session.
+            let mut origin_tls = rustls::StreamOwned::new(tls_server_connection(), &mut proxy_tls);
+            let request = read_proxy_head(&mut origin_tls);
+            assert!(
+                String::from_utf8_lossy(&request).starts_with("GET /repos/o/r HTTP/1.1\r\n"),
+                "nested tunnel did not carry the HTTPS request: {:?}",
+                String::from_utf8_lossy(&request)
+            );
+            origin_tls
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nX-Tls-Origin: proxy-https-879\r\n\r\nproxy-https-879",
+                )
+                .unwrap();
+            origin_tls.flush().unwrap();
+        });
+        let transport = proxy.transport_with_scheme_and_roots(
+            "https",
+            "localhost",
+            std::time::Duration::from_secs(5),
+            test_roots(),
+        );
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://localhost/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = transport
+            .send(&request)
+            .expect("HTTPS proxy nested TLS succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"proxy-https-879");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-tls-origin" && value == "proxy-https-879"),
+            "{:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn trickling_https_proxy_connect_response_after_tls_handshake_respects_the_global_deadline() {
+        let proxy = ScriptedProxy::start(|stream, stop| {
+            let mut proxy_tls = tls_server_stream(stream);
+            let connect = read_proxy_head(&mut proxy_tls);
+            assert!(
+                String::from_utf8_lossy(&connect).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"),
+                "HTTPS proxy did not receive CONNECT localhost:443: {:?}",
+                String::from_utf8_lossy(&connect)
+            );
+            let (proxy_connection, mut stream) = proxy_tls.into_parts();
+            drop(proxy_connection);
+            // A valid TLS application-data record header claiming the maximum
+            // 16 KiB length, followed by one body byte every 25 ms.
+            if stream.write_all(&[0x17, 0x03, 0x03, 0x40, 0x00]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            for _ in 0..64 {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if stream.write_all(&[0]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        let transport = proxy.transport_with_scheme_and_roots(
+            "https",
+            "localhost",
+            std::time::Duration::from_millis(300),
+            test_roots(),
+        );
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: "https://localhost/repos/o/r".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("the trickling proxy must hit the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "the CONNECT response must wait for the global deadline, not fail early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "a trickling CONNECT response must not extend the global deadline: {elapsed:?}"
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("timeout"),
+            "expected the global timeout, got: {text}"
+        );
     }
 }

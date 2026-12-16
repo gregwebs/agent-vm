@@ -23,7 +23,7 @@ Until #82 the set of agents was a **compile-time fact**: `main.rs` had one clap 
 ## Decision
 
 - **Launch verbs are generated from the resolved catalog.** `config::ConfigReport::into_launch_catalog` yields a `LaunchCatalog`: the merge result plus the built-in `shell` appended when no declared tool claims that name. `cli::build_command` registers one clap subcommand per entry, each backed by the existing shared `run::Args`. `run::launch` takes a resolved `config::Tool`; `run::Agent` and the five `Cmd` launch variants are deleted.
-- **Config is loaded before parsing, but its failure is deferred.** `main` calls `config::load` before `cli::parse_from`, because the catalog decides which subcommands exist. A *broken* config is carried as data, not `?`-propagated: on the failure path `cli` registers no tool subcommands and enables `allow_external_subcommands`, so `doctor`/`clipboard`/`_intercept-hook` keep working, `--help` still exits 0 on stdout with the built-ins plus a "run `agent-vm doctor`" note, and any launch verb reports the config error rather than clap's "unrecognized subcommand". A near-miss on a *built-in* (`agent-vm doctro`) keeps the config error primary and *appends* clap's did-you-mean as a hint, so the message points at the verb typo without displacing the real error; `help <verb>` (which clap validates before dispatch) is intercepted via clap's `InvalidSubcommand` context and routed the same way.
+- **Config is loaded once per resolution pass before parsing of catalog-consuming routes, but its failure is deferred.** Route resolution (`cli::resolve`) classifies validated config-free fixed built-ins first (no bootstrap `load`/`load_for_dispatch`; `config edit` still performs its own revision-bound `load_expecting` validation read as verb behavior); every catalog-consuming route/launch discovers paths once, loads `ConfigReport` once, and passes that state into parsing, `doctor`, `config show`, and launches. A *broken* config is carried as data, not `?`-propagated: on the failure path `cli` registers no tool subcommands and enables `allow_external_subcommands`, so `doctor`/`clipboard`/`_intercept-hook` keep working, `--help` still exits 0 on stdout with the built-ins plus a "run `agent-vm doctor`" note, and any launch verb reports the config error rather than clap's "unrecognized subcommand". A near-miss on a *built-in* (`agent-vm doctro`) keeps the config error primary and *appends* clap's did-you-mean as a hint, so the message points at the verb typo without displacing the real error; `help <verb>` (which clap validates before dispatch) is intercepted via clap's `InvalidSubcommand` context and routed the same way.
 - **The `shell` fallback is conditional and lives in the launch catalog, not the merge result.** `ResolvedTools` stays the pure merge result (every merge test and proptest is defined against it). The fallback is a config that omits — or typos — `shell`; it does **not** fire when a config *declares* `shell`, and it does **not** fire on an unparseable config (see D4 below).
 - **The union / user-wins rule from #80 is now load-bearing for the CLI.** The user tier is authoritative for any name it declares; the project tier may only add names the user did not write. A differing project declaration is a `doctor` warning, and the *whole* user definition wins — never a field overlay.
 - **The credential-provider indirection from #81 carries the tool's provider set.** A tool names providers in config (`anthropic`, `openai`, `opencode-static`, `copilot`); `Tool::credential_providers` turns that into the `ProviderSet` `secrets::refresh` threads through launch. Providers (not tools) own capture, guest-HOME links, state dirs, bypass configs, and proxy wiring. Capture follows the launch's **provisioning set** ([ADR-0017](0017-tool-declared-provisioning.md)); there is no per-facet scope.
@@ -51,12 +51,30 @@ configuration.
 
 ## Consequences
 
-- **Config is read on every invocation**, before parsing: `--help` depends on the resolved catalog, so two users with the same version can see different verb lists. `--help` and `agent-vm doctor` render the same catalog, so they cannot disagree.
+- **Catalog-consuming routes and launches read config once per resolution pass**, before parsing: `--help` depends on the resolved catalog, so two users with the same version can see different verb lists. `--help`, `agent-vm doctor`, `config show` and a launch render the same carried catalog within a pass. Config-free fixed built-ins resolve before the bootstrap load and perform no bootstrap read; `config edit` has only its verb-local validation read (`load_expecting`). Separately invoked commands can see changed files (see the #878/#879 amendments). A herdr re-exec starts a new resolution pass with its own capture and load, so "once" is per pass rather than per process.
 - **A config error cannot be reported by clap directly.** That is why the failure is deferred and `allow_external_subcommands` is enabled on the broken path: every unknown verb reaches the deferred config error, with a did-you-mean hint appended when the verb is a near-miss on a built-in. clap's `help <verb>` validates its positional before dispatch, so that path intercepts `ErrorKind::InvalidSubcommand` and applies the same rule — nothing degrades into "unrecognized subcommand".
 - **Shell completions generated from a static `Cli` would be wrong.** None exist in-tree; generating correct ones needs the user's config and is not implemented.
 - **The verb list is the merge result, in chain order**, matching what `doctor` numbers. The fallback `shell` row is labelled so the user knows it was not declared.
 - **`ToolName` is validated** (no whitespace/control characters, no leading `-`, no `/`, not reserved), so it is safe to interpolate into help. A tool's `command` is **not** equally validated and is therefore never rendered in help.
 - **A tool also carries its own guest `env`** (for example `CODEX_HOME`); the generic `GENERIC_GUEST_ENV` slot and `GuestEnvSlot` no longer exist. The precedence rule that makes a user-declarable `env` safe is [ADR-0016](0016-tool-declared-guest-env.md).
+
+## Amendment: #878 retains the launch catalog on `ConfigReport`
+
+`ConfigReport` computes and retains `catalog: Result<LaunchCatalog>` during
+`config::load`. `ConfigReport::into_launch_catalog(self)` is replaced by
+`ConfigReport::catalog(&self)` (with `ConfigState` carrying a loaded report or
+its `LoadFailure` through dispatch). Deferred catalog errors remain as described
+above; tool launch selection still moves the chosen entry out of the launch
+report (`take_entry`), so a tool launch report's catalog is post-selection while
+a direct launch (`run`/`--`) and a built-in keep the intact catalog. #879 removes those diagnostic reloads: `doctor` and `config show` render the
+state carried from the one resolution load (with `config show`'s header captured
+before the load). So within one launch invocation, CLI parsing (including
+`--help`), `doctor`, `config show`, and `run::launch` share one carried catalog.
+The documented second `load_for_dispatch` in a launch pass is the pin gate's
+reload after an interactive outcome: a fresh approval (`Approved`) and a
+concurrent approval that committed the reviewed bytes (`NothingLeft`). Separately
+invoked commands can still observe changed files, and `config edit` uses its own
+`load_expecting` validation read rather than `load_for_dispatch`.
 
 ## Amendment: #83 consumes `persist`, and `setup` verifies configured tools
 

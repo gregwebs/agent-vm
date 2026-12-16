@@ -1257,7 +1257,7 @@ mod tests {
 
     use super::*;
     use crate::boot_image::{ConfiguredTiers, ImageRef};
-    use crate::config::{USER_CONFIG_DIR_RELATIVE, starter_launch_catalog};
+    use crate::config::{USER_CONFIG_DIR_RELATIVE, starter_report};
     use crate::credential_resolver::{CredentialSource, RequestProvenance, RequestedServices};
     use crate::credential_yaml::CREDENTIALS_FILE_NAME;
     use crate::direct_terminal::DirectIo;
@@ -1657,23 +1657,18 @@ mod tests {
             let paths = crate::config::ConfigPaths::for_test_captured(home.to_path_buf(), project);
             // The `Result` passes through unchanged: a broken catalog keeps its
             // deferred-error path rather than becoming a dispatch panic.
-            let config = crate::config::load(&paths);
+            let config = crate::config::load_for_dispatch(&paths);
             let dispatch = match crate::cli::parse_from_refusing_exit(argv.iter().copied(), config)
             {
                 Ok(dispatch) => dispatch,
                 Err(error) => return (Err(error), sink, None),
             };
-            let crate::cli::Dispatch::Launch {
+            let crate::cli::Dispatch::AsyncRuntime(crate::cli::AsyncRuntimeDispatch::Launch {
                 target,
-                images,
-                user_network,
-                user_mounts,
-                set_scopes,
+                report,
                 resources,
-                trusted_sources,
                 args,
-                ..
-            } = dispatch
+            }) = dispatch
             else {
                 panic!("the fixture argv is not a launch: {argv:?}");
             };
@@ -1683,7 +1678,7 @@ mod tests {
                     let selected = match args.image.requested().and_then(|requested| {
                         crate::image_pin::select_boot_image(
                             requested,
-                            ConfiguredTiers::Read(&images),
+                            ConfiguredTiers::Read(report.images()),
                             project,
                         )
                     }) {
@@ -1707,12 +1702,12 @@ mod tests {
                     LaunchInputs {
                         target,
                         image: ImageAcquisition::TestStub(Box::new(stub)),
-                        user_network: user_network.as_deref(),
-                        user_mounts: user_mounts.as_ref(),
-                        set_scopes: &set_scopes,
+                        user_network: report.user_network(),
+                        user_mounts: report.user_mounts(),
+                        set_scopes: report.set_scopes(),
                         credential_preflight: preflight,
                         resources,
-                        trusted_sources: trusted_sources.to_vec(),
+                        trusted_sources: report.trusted_source_files(),
                         args: *args,
                         project,
                         // Deterministic: no case depends on the harness's tty.
@@ -1824,8 +1819,8 @@ mod tests {
     }
 
     fn tool_target() -> LaunchTarget {
-        let mut catalog = starter_launch_catalog().unwrap();
-        let entry = catalog.take_entry("shell").unwrap();
+        let mut report = starter_report().unwrap();
+        let entry = report.take_entry("shell").unwrap();
         LaunchTarget::Tool {
             entry: Box::new(entry),
             tool_args: Vec::new(),
@@ -2048,23 +2043,23 @@ mod tests {
 
     /// A catalog from one throwaway user config, resolved without touching the
     /// developer's `$HOME` or cwd (the pattern `setup.rs`'s tests use).
-    fn catalog_from_user(body: &str) -> crate::config::LaunchCatalog {
+    fn report_from_user(body: &str) -> crate::config::ConfigReport {
         let dir = tempfile::tempdir().unwrap();
         let user = dir.path().join("config.toml");
         std::fs::write(&user, body).unwrap();
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-        crate::config::load(&crate::config::ConfigPaths::for_test(
+        let report = crate::config::load(&crate::config::ConfigPaths::for_test(
             Some(user),
             dir.path().join("absent-project.toml"),
         ))
-        .expect("the fixture config parses")
-        .into_launch_catalog()
-        .expect("the fixture catalog resolves")
+        .expect("the fixture config parses");
+        assert!(report.catalog().is_ok(), "the fixture catalog resolves");
+        report
     }
 
-    fn target_of(catalog: &mut crate::config::LaunchCatalog, name: &str) -> LaunchTarget {
+    fn target_of(report: &mut crate::config::ConfigReport, name: &str) -> LaunchTarget {
         LaunchTarget::Tool {
-            entry: Box::new(catalog.take_entry(name).expect("a declared verb")),
+            entry: Box::new(report.take_entry(name).expect("a declared verb")),
             tool_args: Vec::new(),
         }
     }
@@ -2087,7 +2082,7 @@ mod tests {
         };
         let ignore_line = "ignore_egress = [\"cdn.example.net\", \"other.example\"]\n";
 
-        let mut without = catalog_from_user(&body(""));
+        let mut without = report_from_user(&body(""));
         let (plan, sink) = prepare_with(
             &env,
             target_of(&mut without, "g"),
@@ -2104,7 +2099,7 @@ mod tests {
         let without_policy = format!("{:?}", parts.network_plan.live_policy_plan(None).policy());
         drop(parts);
 
-        let mut with = catalog_from_user(&body(ignore_line));
+        let mut with = report_from_user(&body(ignore_line));
         let (plan, sink) = prepare_with(
             &env,
             target_of(&mut with, "g"),

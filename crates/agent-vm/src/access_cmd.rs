@@ -1,10 +1,10 @@
 //! `agent-vm access` — what the sandbox refused, live and after the session.
 //!
-//! A thin client of the launcher's control socket plus a reader of the project's
-//! refusal log: the launcher owns the feed (agent-vm#301), and this command asks
-//! it. The command is deliberately offline — no msb, no image, no user config —
-//! because the moment a user needs it is the moment something else is broken
-//! (AC13).
+//! A thin synchronous client of the launcher's control socket plus a reader of
+//! the project's refusal log: the launcher owns the feed (agent-vm#301), and this
+//! command asks it. The command is deliberately offline — no msb, no image, no
+//! user config, and no Tokio runtime (#879) — because the moment a user needs it
+//! is the moment something else is broken (AC13).
 //!
 //! A row's ACTION is the command that would change that row's own session's
 //! decision, or the allowance that already names its destination, or why no
@@ -109,10 +109,9 @@ pub(crate) struct RevokeArgs {
 
 /// Run the command, returning the process status.
 ///
-/// This is the only place a runtime is built: `run_in` is async so a test can
-/// drive the whole command — selection, rendering and exit status — in-process,
-/// against a real server and a real log, without a second `run_with_timeout`
-/// copy (#514).
+/// `run_in` is synchronous, so this config-free route constructs no Tokio
+/// runtime (#879); tests drive the same function in-process, against a real
+/// server and a real log, without a second copy (#514).
 pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
     // Before anything reads this project: only the launcher can answer, and a
     // guest's copy of this binary would otherwise read the guest's own state.
@@ -148,13 +147,9 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         Some(AccessSubcommand::Ignores(_)) => crate::allowances::ProjectView::empty(),
         _ => crate::allowances::host_view(&crate::image_pin::ProjectId::of(&project)),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("starting the access runtime")?;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
-    runtime.block_on(run_in(
+    run_in(
         dir.as_ref(),
         &project,
         &args,
@@ -162,7 +157,7 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         crate::refusal::feed::now_ms(),
         &mut out,
         &mut err,
-    ))
+    )
 }
 
 /// A subcommand's `--session`, parsed.
@@ -201,7 +196,7 @@ fn unknown_session(err: &mut impl std::io::Write, id: &SessionId) -> Result<i32>
 }
 
 /// The command's whole decision, with its clock and its sinks injected.
-pub(crate) async fn run_in(
+pub(crate) fn run_in(
     dir: Option<&SessionsDir>,
     project: &crate::project::ProjectDir,
     args: &Args,
@@ -226,9 +221,9 @@ pub(crate) async fn run_in(
         // every other command keeps its own wire calls and acceptance rules.
         Some(dir) => match args.command {
             Some(AccessSubcommand::Ignores(_)) => {
-                crate::session_control::discover_ignores(dir, now_ms).await
+                crate::session_control::discover_ignores(dir, now_ms)
             }
-            _ => crate::session_control::discover(dir, now_ms).await,
+            _ => crate::session_control::discover(dir, now_ms),
         },
         None => crate::session_control::Discovery::absent(),
     };
@@ -283,19 +278,19 @@ pub(crate) async fn run_in(
     }
     match &args.command {
         Some(AccessSubcommand::Allow(allow)) => {
-            return run_allow(dir, project, allowances, &sessions, allow, out, err).await;
+            return run_allow(dir, project, allowances, &sessions, allow, out, err);
         }
         Some(AccessSubcommand::Allowances(list)) => {
             return run_allowances(allowances, &discovery, &sessions, list, out, err);
         }
         Some(AccessSubcommand::Egress(egress)) => {
-            return egress::run_egress(dir, &sessions, &discovery, egress, out, err).await;
+            return egress::run_egress(dir, &sessions, &discovery, egress, out, err);
         }
         Some(AccessSubcommand::Ignores(ignores)) => {
-            return ignores::run_ignores(dir, &sessions, &discovery, ignores, out, err).await;
+            return ignores::run_ignores(dir, &sessions, &discovery, ignores, out, err);
         }
         Some(AccessSubcommand::Revoke(revoke)) => {
-            return run_revoke(dir, project, allowances, &sessions, revoke, out, err).await;
+            return run_revoke(dir, project, allowances, &sessions, revoke, out, err);
         }
         None => {}
     }
@@ -973,7 +968,7 @@ fn revision_clause(revision: Option<u64>) -> String {
 }
 
 /// `agent-vm access allow <ID> [--project] [--session <SID>]`.
-async fn run_allow(
+fn run_allow(
     dir: Option<&SessionsDir>,
     project: &crate::project::ProjectDir,
     allowances: &crate::allowances::ProjectView,
@@ -1123,7 +1118,7 @@ async fn run_allow(
             AllowOffer::SessionOrProject,
             crate::allowances::AllowanceScope::Session | crate::allowances::AllowanceScope::Project,
         ) => match socket_of(dir, &id) {
-            Some(path) => match crate::session_control::grant(&path, Some(&spelled), scope).await {
+            Some(path) => match crate::session_control::grant(&path, Some(&spelled), scope) {
                 Ok(result) => report_grant(out, err, &id, scope, result)?,
                 Err(error) => {
                     writeln!(
@@ -1151,7 +1146,7 @@ async fn run_allow(
         // session.
         (AllowOffer::ProjectOnly, crate::allowances::AllowanceScope::Project) => {
             let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
-            match record.record(&destination, now_ms).await {
+            match record.record_blocking(&destination, now_ms) {
                 Ok(record) => {
                     writeln!(
                         out,
@@ -1403,7 +1398,7 @@ fn run_allowances(
 }
 
 /// `agent-vm access revoke <DEST> [--project | --session-only] [--session <SID>]`.
-async fn run_revoke(
+fn run_revoke(
     dir: Option<&SessionsDir>,
     project: &crate::project::ProjectDir,
     allowances: &crate::allowances::ProjectView,
@@ -1445,7 +1440,7 @@ async fn run_revoke(
     let mut removed = false;
     if matches!(scope, AllowanceScope::Project | AllowanceScope::All) {
         let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
-        match record.forget(&destination).await {
+        match record.forget_blocking(&destination) {
             Ok(was_removed) => removed = was_removed,
             Err(error) => {
                 writeln!(
@@ -1546,7 +1541,7 @@ async fn run_revoke(
     match target.state {
         SessionState::Running => match socket_of(dir, &id) {
             Some(path) => {
-                match crate::session_control::revoke(&path, &destination.to_string(), scope).await {
+                match crate::session_control::revoke(&path, &destination.to_string(), scope) {
                     Ok(result) => code = report_revoke(out, err, &id, removed, result)?,
                     Err(error) => {
                         let record = if removed {

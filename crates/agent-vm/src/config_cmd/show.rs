@@ -1,4 +1,6 @@
-//! `agent-vm config show`: the effective configuration, rendered from one load.
+//! `agent-vm config show`: the effective configuration, rendered from the
+//! resolution state carried by CLI dispatch. It never discovers, stats, or loads
+//! config itself; its header presence fact was captured before that load.
 //!
 //! Read-only. `show` never prints a CLI or environment override; it describes the
 //! project's config files only. The renderers are `doctor`'s, so the two surfaces
@@ -6,59 +8,66 @@
 //! resolved allowance while `doctor`'s bounded reference block stays supplemental
 //! provenance (#739 findings 10 and C2).
 
-use std::io::Write as _;
-
 use anyhow::{Context as _, Result};
 
 use crate::config::ConfigReport;
 
-pub(crate) fn run(project: Result<crate::project::ProjectDir>) -> Result<i32> {
-    let paths = super::paths(&project, "show")?;
-    let config_path = paths.project.as_ref().map(|project| project.config.clone());
+pub(super) fn run(route: super::ConfigShowRoute) -> Result<i32> {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
+    run_with(route, &mut out, &mut err)
+}
 
-    let Some(config_path) = config_path else {
-        return Err(anyhow::anyhow!(
-            "config show: this project has no project config path without $HOME"
-        ));
+pub(super) fn run_with(
+    route: super::ConfigShowRoute,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let (header, config) = match route {
+        super::ConfigShowRoute::Observed { header, config } => (header, config),
+        super::ConfigShowRoute::Refused(error) => return Err(error),
+        #[cfg(test)]
+        super::ConfigShowRoute::Unobserved => {
+            return Err(anyhow::anyhow!(
+                "internal: config show route was not observed"
+            ));
+        }
     };
-    let found = std::fs::symlink_metadata(&config_path).is_ok();
-    // The header precedes the load so a refusal still says which file it read.
-    let header = if found {
+    // The header precedes the body/error so a refusal still says which file it
+    // describes, from the observation captured before the resolution load.
+    let header = if header.found {
         format!(
             "project config: {} (found)\n",
-            crate::one_line::path(&config_path)
+            crate::one_line::path(&header.config_path)
         )
     } else {
         format!(
             "project config: {} (absent; the implicit home source applies)\n",
-            crate::one_line::path(&config_path)
+            crate::one_line::path(&header.config_path)
         )
     };
     out.write_all(header.as_bytes())
         .context("writing the project config header")?;
 
-    let report = match crate::config::load(&paths) {
-        Ok(report) => report,
-        Err(error) => {
+    match &config {
+        crate::config::ConfigState::Loaded(report) => render(report, out, err),
+        crate::config::ConfigState::LoadFailed { failure, .. } => {
             out.flush().context("writing `config show` output")?;
-            let _ = writeln!(err, "error: {error:#}");
-            return Ok(1);
+            let _ = writeln!(err, "error: {:#}", failure.error());
+            Ok(1)
         }
-    };
-
-    render(report, &mut out, &mut err)
+    }
 }
 
 fn render(
-    report: ConfigReport,
+    report: &ConfigReport,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
     use crate::doctor::{describe_image_tiers, describe_sources, describe_tier};
 
-    // Every borrow is rendered before `into_launch_catalog` consumes the report.
+    // `show` borrows one loaded report throughout; its catalog failure exits 1
+    // after the image rows.
     let sources = describe_sources(report.sources());
     let sources = if sources.is_empty() {
         format!(
@@ -74,8 +83,8 @@ fn render(
         report.images(),
         &crate::boot_image::TierPinObservation::NoUsableSelection,
     );
-    let choices = report.project_choices().clone();
-    let mounts = render_mounts(&report);
+    let choices = report.project_choices();
+    let mounts = render_mounts(report);
     let network = report
         .user_network()
         .map(render_network)
@@ -93,7 +102,7 @@ fn render(
         writeln!(out, "  {line}").context("writing `config show` image")?;
     }
 
-    let catalog = match report.into_launch_catalog() {
+    let catalog = match report.catalog() {
         Ok(catalog) => catalog,
         Err(error) => {
             out.flush().context("writing `config show` output")?;
@@ -104,7 +113,7 @@ fn render(
     let default_tools = if catalog.direct_defaults().is_empty() {
         "default_tools: none\n".to_owned()
     } else {
-        crate::doctor::describe_default_tools(&catalog)
+        crate::doctor::describe_default_tools(catalog)
     };
     out.write_all(default_tools.as_bytes())
         .context("writing `config show` default_tools")?;

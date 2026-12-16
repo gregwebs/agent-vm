@@ -826,3 +826,124 @@ fn a_reviewed_config_replaced_by_identical_bytes_refuses_and_writes_nothing() {
         "a refused batch writes no manifest bytes"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #879 config show consumes the carried resolution state and captured header
+// ---------------------------------------------------------------------------
+
+#[test]
+fn show_renders_carried_state_after_the_config_file_is_deleted() {
+    let fixture = Fixture::new();
+    fixture.write_project(
+        "image = \"localhost:1/p:latest\"\n[[tools]]\nname = \"sentinel\"\ncommand = \"true\"\n",
+    );
+    let paths = fixture.paths();
+    let header = super::capture_show_header(&Ok::<_, anyhow::Error>(fixture.paths())).unwrap();
+    let config = crate::config::ConfigState::from_result(crate::config::load_for_dispatch(&paths));
+    fs::remove_file(&fixture.config).unwrap();
+    let route = super::ConfigShowRoute::Observed { header, config };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = super::show::run_with(route, &mut out, &mut err).unwrap();
+    assert_eq!(status, 0);
+    let out = String::from_utf8(out).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        out.starts_with(&format!(
+            "project config: {} (found)\n",
+            crate::one_line::path(&fixture.config)
+        )),
+        "{out}"
+    );
+    assert!(out.contains("localhost:1/p:latest"), "{out}");
+}
+
+#[test]
+fn show_headers_an_absent_config_and_renders_the_implicit_home_source() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let header = super::capture_show_header(&Ok::<_, anyhow::Error>(fixture.paths())).unwrap();
+    let config = crate::config::ConfigState::from_result(crate::config::load_for_dispatch(&paths));
+    let route = super::ConfigShowRoute::Observed { header, config };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = super::show::run_with(route, &mut out, &mut err).unwrap();
+    assert_eq!(status, 0);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("(absent; the implicit home source applies)"),
+        "{out}"
+    );
+    assert!(out.contains("sources: implicit"), "{out}");
+    assert!(String::from_utf8(err).unwrap().is_empty());
+}
+
+#[test]
+fn show_refusals_keep_exact_discovery_and_missing_home_text() {
+    let discovery_error = anyhow::anyhow!("discovery failed");
+    let error = super::capture_show_header(&Err::<ConfigPaths, _>(discovery_error)).unwrap_err();
+    assert!(
+        format!("{error:#}").starts_with("config show: discovery failed"),
+        "{error:#}"
+    );
+
+    let no_home = ConfigPaths {
+        user: None,
+        project: None,
+        home: None,
+        project_root: None,
+    };
+    let error = super::capture_show_header(&Ok::<_, anyhow::Error>(no_home)).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "config show: this project has no project config path without $HOME"
+    );
+}
+
+#[test]
+fn show_writes_header_then_load_failure_error_and_returns_one() {
+    let fixture = Fixture::new();
+    let header = super::capture_show_header(&Ok::<_, anyhow::Error>(fixture.paths())).unwrap();
+    let config = crate::config::ConfigState::load_failed(anyhow::anyhow!("sentinel failure"));
+    let route = super::ConfigShowRoute::Observed { header, config };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = super::show::run_with(route, &mut out, &mut err).unwrap();
+    assert_eq!(status, 1);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("(absent; the implicit home source applies)")
+    );
+    assert!(
+        String::from_utf8(err)
+            .unwrap()
+            .contains("error: sentinel failure")
+    );
+}
+
+#[test]
+fn show_catalog_fold_failure_retains_image_rows_and_returns_one() {
+    let fixture = Fixture::new();
+    fixture.write_project(
+        "image = \"localhost:1/p:latest\"\n[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"missing\"]\n",
+    );
+    let paths = fixture.paths();
+    let header = super::capture_show_header(&Ok::<_, anyhow::Error>(fixture.paths())).unwrap();
+    let report = crate::config::load(&paths)
+        .unwrap()
+        .with_catalog_error_for_test(anyhow::anyhow!("fold sentinel"));
+    assert!(report.catalog().is_err());
+    let route = super::ConfigShowRoute::Observed {
+        header,
+        config: crate::config::ConfigState::Loaded(Box::new(report)),
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = super::show::run_with(route, &mut out, &mut err).unwrap();
+    assert_eq!(status, 1);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("localhost:1/p:latest"), "{out}");
+    assert!(String::from_utf8(err).unwrap().contains("fold sentinel"));
+}
