@@ -33,8 +33,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::boot_image::BootImage;
 use crate::boot_image::ImageLabel;
 use crate::image_build::{self, BuildOptions, DockerBuild, ProbeRun, ProbeUnreported};
-use crate::image_pin::{BuiltImage, ManifestDigest, ProbedCache};
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_pin::{
+    BuiltImage, ImageAuthority, ManifestDigest, ProbedCache, UnpinnedPublication,
+};
+use crate::image_publish::{PublishPurpose, ResultReference};
 use crate::one_line;
 use std::os::fd::AsFd as _;
 
@@ -263,6 +265,19 @@ impl LaunchBuild {
         runtime: &BuildRuntime,
         label: &ImageLabel,
     ) -> Result<BuiltImage> {
+        crate::msb_preflight::ensure_db_not_ahead().await?;
+        let authority = ImageAuthority::host()?;
+        self.build_with_authority(&authority, runtime, label).await
+    }
+
+    /// [`Self::build`] over an injected authority, so in-process tests can
+    /// supply tempdir roots and an in-memory archive-exporter adapter.
+    pub(crate) async fn build_with_authority(
+        &self,
+        authority: &ImageAuthority,
+        runtime: &BuildRuntime,
+        label: &ImageLabel,
+    ) -> Result<BuiltImage> {
         match (&self.recipe, runtime) {
             (
                 Recipe::Typed {
@@ -270,7 +285,10 @@ impl LaunchBuild {
                     context,
                 },
                 BuildRuntime::Ordinary,
-            ) => self.build_typed(dockerfile, context, label).await,
+            ) => {
+                self.build_typed(authority, dockerfile, context, label)
+                    .await
+            }
             (
                 Recipe::Approved {
                     dockerfile,
@@ -279,7 +297,7 @@ impl LaunchBuild {
                 },
                 BuildRuntime::Project(runtime),
             ) => {
-                self.build_approved(dockerfile, context, runtime, label)
+                self.build_approved(authority, dockerfile, context, runtime, label)
                     .await
             }
             (Recipe::Typed { .. }, BuildRuntime::Project(_)) => Err(anyhow!(
@@ -294,48 +312,60 @@ impl LaunchBuild {
     /// ADR-0061's unchanged body: by-name staging, the ordinary client.
     async fn build_typed(
         &self,
+        authority: &ImageAuthority,
         dockerfile: &Path,
         context: &Path,
         label: &ImageLabel,
     ) -> Result<BuiltImage> {
-        let target = ImageTarget::resolve().await?;
-        let staging = target.stage()?;
+        let publication = UnpinnedPublication::begin_with(authority.clone())?;
+        let adapter = authority.acquisition().adapter().clone();
+        let staging = publication.stage()?;
         let options = BuildOptions::default();
         let docker = DockerBuild {
             dockerfile: Some(dockerfile.as_os_str()),
             context: context.as_os_str(),
             options: &options,
         };
-        let reported = match image_build::probe(&docker, &staging.probe_metadata_path())
-            .await
-            .with_context(|| self.running_docker())?
+        let reported = match image_build::probe_with(
+            adapter.as_ref(),
+            &docker,
+            &staging.probe_metadata_path(),
+        )
+        .await
+        .with_context(|| self.running_docker())?
         {
             // Docker's verdict is final: a failing step is never re-run (ADR-0071 §5).
             ProbeRun::Failed(exit) => return Err(self.build_failed(exit)),
             ProbeRun::Built(reported) => reported,
         };
-        let probed = match reuse(&self.result, reported, label).await {
+        let probed = match reuse(authority, &self.result, reported, label).await {
             Reuse::Cached(built) => return Ok(built), // `staging` drops here too (R18)
             Reuse::Export { probed } => probed,
         };
-        let exit = image_build::export_archive(&docker, staging.writer()?, Stdio::null())
-            .await
-            .with_context(|| self.running_docker())?;
+        let exit = image_build::export_archive_with(
+            adapter.as_ref(),
+            &docker,
+            staging.writer()?,
+            Stdio::null(),
+        )
+        .await
+        .with_context(|| self.running_docker())?;
         if exit != 0 {
             // Never import from a command that reported failure (same rule as `image build`).
             return Err(self.build_failed(exit));
         }
-        let published = target
-            .publish(
+        let built = publication
+            .publish_unpinned(
                 staging.path(),
                 &self.result,
                 PublishPurpose::LaunchBuild {
                     origin: &self.origin,
                 },
+                label,
             )
-            .await
-            .with_context(|| format!("publishing the {} build result", self.origin))?;
-        self.verify_published(published, probed, label).await
+            .await?;
+        self.log_probe_disagreement(probed.as_ref(), built.digest());
+        Ok(built)
     }
 
     /// ADR-0087 §5: agent-vm hands Docker only the approved buffer and the held
@@ -346,12 +376,14 @@ impl LaunchBuild {
     /// mismatch refuses the build and its output is never used (R19 (a)-(c)).
     async fn build_approved(
         &self,
+        authority: &ImageAuthority,
         dockerfile: &crate::config_pins::ApprovedDockerfile,
         context: &crate::config_pins::HeldContext,
         runtime: &crate::image_staging::MaterializedRuntime,
         label: &ImageLabel,
     ) -> Result<BuiltImage> {
-        let target = ImageTarget::resolve().await?;
+        let publication = UnpinnedPublication::begin_with(authority.clone())?;
+        let adapter = authority.acquisition().adapter().clone();
         // Read-only admission ran before consent; materialization is the one
         // creation point, and it has already happened.
         let staging = runtime.stage()?;
@@ -360,7 +392,7 @@ impl LaunchBuild {
         let options = BuildOptions::default();
         let context_fd = context.duplicate()?;
         let docker = image_build::HeldBuild::new(&staged, context_fd.as_fd(), &options);
-        let exit = image_build::probe_held(&docker, &metadata)
+        let exit = image_build::probe_held_with(adapter.as_ref(), &docker, &metadata)
             .await
             .with_context(|| self.running_docker())?;
         // The chain is checked again now that the child is gone, before its output
@@ -377,12 +409,12 @@ impl LaunchBuild {
                 Err(reason) => Err(reason),
             }
         };
-        let probed = match reuse(&self.result, reported, label).await {
+        let probed = match reuse(authority, &self.result, reported, label).await {
             Reuse::Cached(built) => return Ok(built),
             Reuse::Export { probed } => probed,
         };
         let writer = staging.export_writer()?;
-        let exit = image_build::export_held(&docker, writer)
+        let exit = image_build::export_held_with(adapter.as_ref(), &docker, writer)
             .await
             .with_context(|| self.running_docker())?;
         if exit != 0 {
@@ -390,48 +422,32 @@ impl LaunchBuild {
             return Err(self.build_failed(exit));
         }
         let archive = staging.archive_for_publish()?;
-        let published = target
-            .publish(
+        let built = publication
+            .publish_unpinned(
                 &archive,
                 &self.result,
                 PublishPurpose::LaunchBuild {
                     origin: &self.origin,
                 },
+                label,
             )
-            .await
-            .with_context(|| format!("publishing the {} build result", self.origin))?;
-        self.verify_published(published, probed, label).await
+            .await?;
+        self.log_probe_disagreement(probed.as_ref(), built.digest());
+        Ok(built)
     }
 
-    /// The write-once read-back every route shares: the result must be the digest
-    /// this launch built, cache-only, never acquired from a registry.
-    async fn verify_published(
-        &self,
-        published: crate::image_publish::Published,
-        probed: Option<ManifestDigest>,
-        label: &ImageLabel,
-    ) -> Result<BuiltImage> {
-        if let Some(probed) = &probed
-            && probed != published.digest()
+    /// Keep the probe/export disagreement debug line in this module's tracing
+    /// target. The publication workflow already verified the published digest.
+    fn log_probe_disagreement(&self, probed: Option<&ManifestDigest>, published: &ManifestDigest) {
+        if let Some(probed) = probed
+            && probed != published
         {
             tracing::debug!(
                 %probed,
-                published = %published.digest(),
+                published = %published,
                 "launch-build probe and export digests differ"
             );
         }
-        #[allow(clippy::disallowed_methods)]
-        // A launch build boots its own result unpinned; the approval is the
-        // Dockerfile pin, not the result (ADR-0061 §6, ADR-0087 D8).
-        let built = crate::image_pin::read_back_unpinned(&published, label)
-            .await
-            .with_context(|| {
-                format!(
-                    "verifying the {} build result in the image cache",
-                    self.origin
-                )
-            })?;
-        Ok(built)
     }
 }
 
@@ -449,6 +465,7 @@ enum Reuse {
 /// probe problem, handled by exporting (ADR-0071 §5). Docker's own verdict was
 /// already taken in `LaunchBuild::build`.
 async fn reuse(
+    authority: &ImageAuthority,
     result: &ResultReference,
     reported: Result<ManifestDigest, ProbeUnreported>,
     label: &ImageLabel,
@@ -462,7 +479,7 @@ async fn reuse(
     };
     #[allow(clippy::disallowed_methods)]
     // A launch build boots its own probed result unpinned, as it boots its export (ADR-0061 §6, ADR-0071).
-    let cached = crate::image_pin::cached_unpinned(result, &probed, label).await;
+    let cached = authority.cached_unpinned(result, &probed, label).await;
     match cached {
         Ok(ProbedCache::Cached(built)) => {
             tracing::debug!(digest = %probed, "launch-build probe result is cached; skipping the export");
@@ -764,7 +781,8 @@ mod tests {
         let label = ImageLabel::for_result_reference(result.as_str());
         let probed = ManifestDigest::parse(&digest).unwrap();
 
-        let reused = reuse(&result, Ok(probed.clone()), &label).await;
+        let authority = ImageAuthority::host().unwrap();
+        let reused = reuse(&authority, &result, Ok(probed.clone()), &label).await;
         let Reuse::Cached(built) = reused else {
             panic!("a cached probe digest must be reused, got {reused:?}");
         };
@@ -798,7 +816,8 @@ mod tests {
         let label = ImageLabel::for_result_reference(result.as_str());
         let probed = ManifestDigest::parse(&format!("sha256:{}", "b".repeat(64))).unwrap();
 
-        match reuse(&result, Ok(probed.clone()), &label).await {
+        let authority = ImageAuthority::host().unwrap();
+        match reuse(&authority, &result, Ok(probed.clone()), &label).await {
             Reuse::Export {
                 probed: Some(carried),
             } => assert_eq!(carried, probed),
@@ -821,7 +840,8 @@ mod tests {
         let result = result_reference(&dockerfile).unwrap();
         let label = ImageLabel::for_result_reference(result.as_str());
 
-        match reuse(&result, Err(ProbeUnreported::NoDigest), &label).await {
+        let authority = ImageAuthority::host().unwrap();
+        match reuse(&authority, &result, Err(ProbeUnreported::NoDigest), &label).await {
             Reuse::Export { probed: None } => {}
             other => panic!("an unreported digest must export, got {other:?}"),
         }
@@ -848,7 +868,8 @@ mod tests {
         let label = ImageLabel::for_result_reference(result.as_str());
         let probed = ManifestDigest::parse(&format!("sha256:{}", "c".repeat(64))).unwrap();
 
-        match reuse(&result, Ok(probed.clone()), &label).await {
+        let authority = ImageAuthority::host().unwrap();
+        match reuse(&authority, &result, Ok(probed.clone()), &label).await {
             Reuse::Export {
                 probed: Some(carried),
             } => assert_eq!(carried, probed),
@@ -873,5 +894,43 @@ mod tests {
 
         let notice = resolved.notice();
         assert!(notice.starts_with("==> Building --dockerfile Dockerfile (context "));
+    }
+
+    /// The launch-build probe/export path through the archive-exporter adapter
+    /// and explicit tempdir roots, with no Docker child process.
+    #[tokio::test]
+    async fn in_memory_archive_exporter_builds_a_launch_image_in_process() {
+        use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cache = root.path().join("cache");
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let dockerfile = work.join("Dockerfile");
+        std::fs::write(&dockerfile, b"FROM scratch\n").unwrap();
+        let build = LaunchBuild::resolve_from(Path::new("Dockerfile"), &work).unwrap();
+        let adapter = MemoryImageAdapter::new();
+        let fixture = FixtureImage::from_marker("adapter-launch");
+        adapter.set_probe_digest(&fixture.manifest_digest);
+        adapter.set_tool_archive(&fixture);
+        let authority = ImageAuthority::rooted(home.clone(), cache.clone(), adapter.clone());
+        let built = build
+            .build_with_authority(
+                &authority,
+                &BuildRuntime::Ordinary,
+                &build.boot_image().unwrap().label(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(built.digest().as_str(), fixture.manifest_digest);
+        let calls = adapter.tool_log();
+        assert_eq!(calls.len(), 2, "one probe then one export: {calls:?}");
+        assert!(calls[0].argv.iter().any(|arg| arg.contains("type=image")));
+        assert!(calls[1].argv.iter().any(|arg| arg.contains("type=oci")));
+        assert!(
+            !home.join(".config/agent-vm/image-pins.json").exists(),
+            "a launch build writes no approval"
+        );
     }
 }

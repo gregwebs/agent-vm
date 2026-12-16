@@ -72,19 +72,22 @@ crates/agent-vm/src/
 ├── project_config_writer.rs# the project config store: walks, snapshot, splice, publish, config.lock, rm (ADR-0078, #863)
 │   └── route.rs            #   the readers' one descriptor walk to the store and their fence (#863)
 ├── project.rs              # the one project capture (canonical cwd → session + approval scope)
-├── image_pin.rs            # project-scoped OCI approval: prepare before create, explicit pull
+├── image_pin.rs            # project-scoped OCI approval: ImageAuthority over (home_dir, cache_dir)
+│                           #   + injected registry/archive adapter; host() is the CLI entry point
 │   ├── default_selection.rs#   default-image.json byte schema and initial recommendation
 │   ├── selection.rs        #   default-slot observation fed to boot_image::select
 │   ├── project_default.rs  #   a project's own default and the host starting choice
-│   ├── store.rs            #   strict HOME pin store, CAS kernel, roles/scopes, sequence, defaults, S1 recovery
+│   ├── store.rs            #   strict rooted pin store, CAS kernel, roles/scopes, sequence, defaults, S1 recovery
 │   ├── active.rs           #   held roles, scope resolution, the knowledge/retirement and allocation kernels
 │   ├── completion.rs       #   typed committed-success reports and the fixed post-commit warnings
 │   ├── publication.rs      #   build/import result approval and its Output claim
 │   └── approval.rs         #   renders and mints explicit-command consent (nothing is asked)
-├── image_acquire.rs        # shared boot-free acquisition: canonical target, validated token, barrier
+├── image_acquire.rs        # shared boot-free acquisition: ImageAcquisition over (home_dir, cache_dir)
+│                           #   + ImageAdapter (production vs in-memory test adapter); canonical token, barrier
 │   ├── reference.rs        #   the one canonical OCI target (cache/acquisition key)
 │   ├── receipt.rs          #   cache-only validated-content receipt (never approval)
-│   └── barrier.rs          #   shared/exclusive cache publication flock
+│   ├── barrier.rs          #   shared/exclusive cache publication flock
+│   └── test_adapter.rs     #   in-process archive-serving registry/exporter for async tests
 ├── image_build.rs          # explicit user Dockerfile export
 ├── image_cmd.rs            # image verb group: read-only `show`, `pull`, `set-default`, build/import
 ├── image_import.rs         # daemon/archive import
@@ -1668,9 +1671,10 @@ publication from import/build takes the exclusive barrier and rolls back only th
 requested reference; the archive aliases it also publishes can never create or
 replace a HOME pin, and neither verb adopts or moves the fallback (the store's
 journal recovery of an interrupted run is the one write that may, and it adopts
-nothing). The one approval a publication does cause is separate from it: after
-the exclusive barrier is released, `image_pin::approve_published` reads the
-result reference back from the cache and commits exactly that record (#391).
+nothing). The one approval a publication does cause stays inside the
+publication workflow: after the exclusive barrier is released,
+`image_pin::ApprovedPublication::publish_and_approve` reads the result reference
+back from the cache and commits exactly that record (#391).
 Local rootfs/disk launches never enter this module. A **launch build**
 (`--dockerfile`, [ADR-0061](docs/adr/0061-explicit-launch-builds.md)) first runs
 the launch-build probe
@@ -1685,6 +1689,18 @@ Dockerfile path>:latest` — then reads that reference back cache-only and boots
 `repo@digest` under the shared barrier. A typed `--dockerfile` adds no lock edge
 and no approval, and the SDK create always uses `PullPolicy::Never`, so the
 internal name is never resolved as a registry.
+
+**Rooted seams and the test adapter.** `image_pin::ImageAuthority` and
+`image_acquire::ImageAcquisition` own explicit `(home_dir, cache_dir)` roots plus
+one injectable `ImageAdapter` (registry pull and Docker export/save/probe
+execution). `ImageAuthority::host()` / `ImageAcquisition::host()` are the thin
+ambient entry points CLI verbs use; `rooted` reads no `$HOME` or `$MSB_HOME`.
+The production adapter drives the native registry and real child processes; the
+in-memory test adapter serves prebuilt archive fixtures and scripts the exporter,
+so CAS, rollback, active-set retirement and publication-concurrency tests run as
+in-process async tasks over tempdirs. The `AGENT_VM_TEST_*_GATE` debug sockets
+remain only for the cross-process `flock` rows; non-lock observation stages were
+removed (#886).
 
 The **project config's `dockerfile`** (ADR-0087) is the second trigger and the
 one that is pinned. Its exact bytes are a Dockerfile pin in the same store, under
@@ -1729,8 +1745,10 @@ scope that amends it, and
   snapshot through the loader or its rollback;
 - the publication's read-back is a **shared** holder taken after the exclusive
   guard is dropped — never an upgrade. A second descriptor in the same process
-  would wait forever behind its own exclusive lock, which is why approval of the
-  published result is a separate call the verb makes after `publish` returns.
+  would wait forever behind its own exclusive lock, so the
+  `publish_and_approve` / `publish_unpinned` workflow methods own the handoff
+  internally: `publish` releases the exclusive guard before it returns, and only
+  the workflow then takes the shared read-back barrier.
 
 Lock order is one hierarchy, never host→cache: publication barrier → reference
 guards sorted by native metadata-key bytes → native per-reference pull lock →
@@ -1787,7 +1805,7 @@ not recompile the launcher. Users explicitly build/import through
 `image_publish`):
 
 ```text
-main input preflight → MSB prologue → ambient cache → pin-store preflight
+main input preflight → MSB prologue → ImageAuthority::host() (explicit roots) → pin-store preflight
   → completed export/save/archive
   → exclusive publication barrier
   → native materialization → sequential tag/alias publication

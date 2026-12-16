@@ -17,7 +17,9 @@
 
 use crate::boot_image::BootImage;
 use crate::config::ConfiguredImages;
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_acquire::{ImageAdapter, ToolInvocation, ToolOutput};
+use crate::image_pin::{ApprovedPublication, ImageAuthority};
+use crate::image_publish::ResultReference;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args as ClapArgs;
 use std::io::Write as _;
@@ -168,6 +170,19 @@ pub(crate) async fn run(
     configured: Result<&ConfiguredImages>,
     project: &crate::project::ProjectDir,
 ) -> Result<i32> {
+    crate::msb_preflight::ensure_db_not_ahead().await?;
+    let authority = ImageAuthority::host()?;
+    run_with_authority(authority, args, configured, project).await
+}
+
+/// [`run`] over an injected authority, so in-process tests can supply tempdir
+/// roots and an in-memory archive-exporter adapter.
+pub(crate) async fn run_with_authority(
+    authority: ImageAuthority,
+    args: Args,
+    configured: Result<&ConfiguredImages>,
+    project: &crate::project::ProjectDir,
+) -> Result<i32> {
     // `main`'s capture (ADR-0073 D2), taken before Docker: this command approves
     // its result under the project it started in, however Docker changes what
     // `getcwd` reports.
@@ -178,19 +193,27 @@ pub(crate) async fn run(
         // that keeps a path typo from creating state.
         require_regular_file(path)?;
     }
-    // Resolve before Docker: invalid shared config must fail first.
-    let target = ImageTarget::resolve().await?;
-    // HOME and a readable pin store are checked before Docker runs or the
-    // archive is published (R9): a damaged store must not cost a save.
-    let scope = crate::image_pin::publication_preflight(&tag, project)?;
-    let published = match source {
-        Source::Input(path) => target
-            .publish(&path, &tag, PublishPurpose::Approval)
-            .await
-            .context("importing image")?,
+    let adapter = authority.acquisition().adapter().clone();
+    let notice_authority = authority.clone();
+    // Resolve and preflight before Docker: invalid shared config and a damaged
+    // pin store must fail first (R9), before any save or publication.
+    let publication = ApprovedPublication::begin_with(authority, &tag, project).await?;
+    let code = match source {
+        Source::Input(path) => {
+            publication
+                .publish_and_approve(&path, "importing image", || {
+                    completion_notice_after_publication(
+                        &notice_authority,
+                        &tag,
+                        configured,
+                        project,
+                    )
+                })
+                .await?
+        }
         Source::Docker(source) => {
-            let staging = target.stage()?;
-            let exit = save_archive(&source, staging.path()).await?;
+            let staging = publication.stage()?;
+            let exit = save_archive(adapter.as_ref(), &source, staging.path()).await?;
             if exit != 0 {
                 // A nonzero save status is a failure even if complete bytes
                 // were written: never import an archive from a command that
@@ -201,30 +224,39 @@ pub(crate) async fn run(
                 );
                 return Ok(exit);
             }
-            target
-                .publish(staging.path(), &tag, PublishPurpose::Approval)
-                .await
-                .context("importing image")?
+            publication
+                .publish_and_approve(staging.path(), "importing image", || {
+                    completion_notice_after_publication(
+                        &notice_authority,
+                        &tag,
+                        configured,
+                        project,
+                    )
+                })
+                .await?
         }
     };
-    // The command that supplied the bytes is the consent (#391). The read-back
-    // runs only now, after `publish`'s exclusive barrier is released.
-    #[allow(clippy::disallowed_methods)] // `image import` names the result it approves (#391).
-    let report = crate::image_pin::approve_published(&published, &scope).await?;
-    // Observed only now, after publication: the selector's default tier arms a
-    // process-global dependency-log guard, so running it before the native
-    // work would change diagnostics this command already had. The observation
-    // is advisory — a broken configuration must not turn a committed
-    // publication into a failure, and this command changes no selection.
-    let selection = configured
-        .and_then(|configured| crate::image_pin::ambient_selection(configured, Ok(project)));
-    // The advisory selection above may itself fail; it is converted into the
-    // completion text and never into an operation error. A committed import
-    // exits 0 even when that notice cannot be written.
-    Ok(crate::image_pin::finish_publication(
-        report,
-        completion_notice(&tag, selection),
-    ))
+    Ok(code)
+}
+
+/// The completion notice for a committed import.
+///
+/// Observed only after approval: the selector's default tier arms a process-
+/// global dependency-log guard, so running it before the native work would
+/// change diagnostics this command already had. The observation is advisory — a
+/// broken configuration must not turn a committed publication into a failure,
+/// and this command changes no selection. The advisory selection may itself
+/// fail; it is converted into the completion text and never into an operation
+/// error. A committed import exits 0 even when that notice cannot be written.
+fn completion_notice_after_publication(
+    authority: &ImageAuthority,
+    tag: &ResultReference,
+    configured: Result<&ConfiguredImages>,
+    project: &crate::project::ProjectDir,
+) -> Option<String> {
+    let selection =
+        configured.and_then(|configured| authority.ambient_selection(configured, Ok(project)));
+    completion_notice(tag, selection)
 }
 
 /// The completion sentence, or nothing when the configuration already selects
@@ -284,15 +316,21 @@ fn save_command(source: &DockerSource, output: &Path) -> tokio::process::Command
 }
 
 /// Inherits stdio so Docker's progress and errors reach the user unchanged.
-async fn save_archive(source: &DockerSource, output: &Path) -> Result<i32> {
-    let status = save_command(source, output)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+async fn save_archive(
+    adapter: &dyn ImageAdapter,
+    source: &DockerSource,
+    output: &Path,
+) -> Result<i32> {
+    let exit = adapter
+        .run_tool(ToolInvocation {
+            command: save_command(source, output),
+            stdin: Stdio::inherit(),
+            stdout: ToolOutput::Inherit,
+            stderr: Stdio::inherit(),
+        })
         .await
         .context("running `docker image save`; this needs a working Docker CLI on PATH")?;
-    Ok(crate::msb_cmd::exit_code_from_status(status))
+    Ok(exit)
 }
 
 #[cfg(test)]
@@ -484,5 +522,48 @@ mod tests {
         };
         let error = args.result_reference().err().unwrap().to_string();
         assert!(error.contains("internal error"), "{error}");
+    }
+
+    /// The archive-exporter adapter seam for `image import --docker`: the
+    /// adapter answers `docker image save` with an in-memory archive, and the
+    /// command publishes and approves it over tempdir roots in-process.
+    #[tokio::test]
+    async fn in_memory_archive_exporter_imports_docker_source_in_process() {
+        use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cache = root.path().join("cache");
+        let project_dir = root.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(&project_dir).unwrap();
+        let adapter = MemoryImageAdapter::new();
+        let fixture = FixtureImage::from_marker("adapter-import");
+        adapter.set_tool_archive(&fixture);
+        let authority = ImageAuthority::rooted(home.clone(), cache.clone(), adapter.clone());
+        let args = Args {
+            tag: Some("app:imported".parse().unwrap()),
+            source: SourceArgs {
+                docker: Some("docker-source:latest".parse().unwrap()),
+                input: None,
+            },
+        };
+        let configured: Result<&crate::config::ConfiguredImages> =
+            Err(anyhow::anyhow!("unused in this row"));
+        let code = run_with_authority(authority, args, configured, &project)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let calls = adapter.tool_log();
+        assert_eq!(calls.len(), 1, "one docker image save: {calls:?}");
+        assert_eq!(calls[0].argv.first().map(String::as_str), Some("image"));
+        let store: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".config/agent-vm/image-pins.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store["pins"][0]["manifest_digest"],
+            serde_json::json!(fixture.manifest_digest)
+        );
     }
 }

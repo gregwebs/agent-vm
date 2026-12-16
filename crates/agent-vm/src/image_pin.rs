@@ -7,9 +7,10 @@
 //! cached bytes stay shared. Everything a launch or a
 //! setup boots from a registry goes through [`prepare_selected`], every
 //! deliberate re-resolution goes through [`refresh`], and an explicit
-//! build/import approves its own published result through [`approve_published`]
-//! (#391): there is one ordinary preparation and one explicit approval path, so
-//! no consumer can quietly acquire content the others would refuse.
+//! build/import approves its own published result through
+//! [`ApprovedPublication::publish_and_approve`] (#391): there is one ordinary
+//! preparation and one explicit approval path, so no consumer can quietly
+//! acquire content the others would refuse.
 //!
 //! # Approval normally precedes create
 //!
@@ -45,6 +46,8 @@
 //! publication, and the tag is left as is (ADR-0071).
 
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use microsandbox_image::Platform;
@@ -52,9 +55,10 @@ use serde::{Deserialize, Serialize};
 use vstd::prelude::*;
 
 use crate::boot_image::{BootImage, ImageLabel, ImageRef, ImageSource, ImmutableImageRef};
+use crate::config;
 use crate::image_acquire::{
-    self, AcquireError, AcquireMode, ContentIdentity, OciTarget, OciTargetError,
-    PreparedNativeImage, ValidatedImage,
+    self, AcquireError, AcquireMode, ContentIdentity, ImageAcquisition, ImageAdapter, ImageRoots,
+    OciTarget, OciTargetError, PreparedNativeImage, ValidatedImage,
 };
 pub(crate) use crate::image_acquire::{CanonicalOciReference, ValidatedDigest as ManifestDigest};
 use crate::project::ProjectDir;
@@ -63,6 +67,8 @@ mod active;
 mod approval;
 mod completion;
 mod default_selection;
+#[cfg(test)]
+mod in_process_tests;
 mod presentation;
 mod project_default;
 mod publication;
@@ -72,7 +78,6 @@ mod store;
 mod unpinned;
 
 use active::{Role, RoleClaim, ScopeKey};
-pub(crate) use completion::{CommitReport, finish_publication};
 pub(crate) use presentation::{ActiveImagesObservation, observe_active_images, pins_report};
 // Only `doctor`'s unit tests name the count type directly: the production row
 // reads it through `ActiveImagesObservation`, so an unconditional re-export
@@ -83,22 +88,21 @@ pub(crate) use presentation::ActiveImages;
 /// image sources may record a project default (ADR-0067 R3, ADR-0074).
 #[cfg(test)]
 pub(crate) use project_default::establishment as establishment_for_tests;
-pub(crate) use project_default::{
-    DefaultSlot, ObservedDefaults, ProjectDefaultChange, acquire_for_project_default,
-    observe_defaults, preflight_project_default,
-};
-pub(crate) use publication::{approve_published, publication_preflight};
+pub(crate) use project_default::{DefaultSlot, ObservedDefaults, ProjectDefaultChange};
+pub(crate) use publication::ApprovedPublication;
 pub(crate) use refresh::{
     AmbientRefresh, ApprovalDelta, NOT_A_MEMBER_REASON, RefreshRequest, RefreshSuccess,
     plan_refresh, refresh_target,
 };
 pub(crate) use selection::{
-    adoption_offer, ambient_selection, inspect_selection, observe_boot_image, select_boot_image,
+    adoption_offer, inspect_selection, observe_boot_image, select_boot_image,
 };
 pub(crate) use store::RefreshScopeSnapshot;
-pub(crate) use unpinned::{
-    BuiltImage, ProbedCache, cached_unpinned, prepare_unpinned, read_back_unpinned,
-};
+pub(crate) use unpinned::{BuiltImage, ProbedCache, UnpinnedPublication, prepare_unpinned};
+// Kept reachable for the launch-build tests that construct a verified cache
+// entry directly. Production reaches it only through `UnpinnedPublication`.
+#[cfg(test)]
+pub(crate) use unpinned::read_back_unpinned;
 
 // `Option` normally accepts missing fields in serde. Version 1 requires the
 // field even when its value is null; deserialize_with disables that default.
@@ -511,6 +515,114 @@ impl PreparedSelection {
     }
 }
 
+/// One root-bound image authority: the approval store under an explicit
+/// `home_dir`, the acquisition over an explicit `cache_dir`, and the injected
+/// registry/archive-exporter adapter.
+///
+/// The `host` constructor is the one ambient entry point used by CLI verbs; it
+/// resolves `$HOME`, the local cache and `MSB_HOME`. `rooted` takes every root
+/// from its caller and reads no ambient variable, so in-process tests can run
+/// two concurrent flows over tempdirs without a process boundary.
+#[derive(Clone)]
+pub(crate) struct ImageAuthority {
+    roots: ImageRoots,
+    acquisition: Arc<ImageAcquisition>,
+    /// The private staging root (`MSB_HOME` on the host, if it was resolved).
+    staging_root: Option<PathBuf>,
+}
+
+impl ImageAuthority {
+    /// The ambient authority for CLI verbs. `$HOME` is validated through the
+    /// store's existing message so a missing home is reported identically.
+    pub(crate) fn host() -> Result<Self> {
+        let _ = config_home()?;
+        let acquisition = ImageAcquisition::host()?;
+        let roots = acquisition.roots().clone();
+        Ok(Self {
+            acquisition: Arc::new(acquisition),
+            roots,
+            staging_root: std::env::var_os("MSB_HOME").map(PathBuf::from),
+        })
+    }
+
+    /// An authority over explicit roots and an injected adapter. No ambient
+    /// `$HOME` or `$MSB_HOME` is read.
+    #[cfg_attr(not(test), allow(dead_code))] // rooted seam used by in-process tests
+    pub(crate) fn rooted(
+        home_dir: PathBuf,
+        cache_dir: PathBuf,
+        adapter: Arc<dyn ImageAdapter>,
+    ) -> Self {
+        let staging_root = cache_dir.join(".agent-vm-staging");
+        let roots = ImageRoots::rooted(home_dir, cache_dir);
+        Self {
+            acquisition: Arc::new(ImageAcquisition::rooted(roots.clone(), adapter)),
+            roots,
+            staging_root: Some(staging_root),
+        }
+    }
+
+    pub(crate) fn home_dir(&self) -> &std::path::Path {
+        self.roots.home_dir()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_dir(&self) -> PathBuf {
+        self.roots
+            .cache_dir()
+            .expect("a rooted authority has an explicit cache directory")
+    }
+
+    pub(crate) fn acquisition(&self) -> &ImageAcquisition {
+        &self.acquisition
+    }
+
+    fn store(&self) -> store::Store {
+        store::Store::at(self.roots.home_dir())
+    }
+
+    /// The cache target this authority publishes into.
+    pub(crate) fn image_target(&self) -> Result<crate::image_publish::ImageTarget> {
+        let msb_home = self.staging_root.clone().ok_or_else(|| {
+            anyhow!(
+                "MSB_HOME is not set; agent-vm's msb setup did not run before dispatch (this is an internal invariant — `image` is not in the needs_msb_setup exclusion list in main.rs)"
+            )
+        })?;
+        let cache_dir = self.roots.cache_dir().map_err(|error| anyhow!("{error}"))?;
+        Ok(crate::image_publish::ImageTarget::at(cache_dir, msb_home))
+    }
+
+    pub(crate) fn lookup(&self, key: &PinKey) -> Result<Option<ApprovedPin>> {
+        self.store().lookup(key)
+    }
+
+    pub(crate) fn observe_refresh_scope(
+        &self,
+        project: &ProjectDir,
+    ) -> Result<RefreshScopeSnapshot> {
+        let scope = ScopeKey::of(ProjectId::of(project), HostLinuxPlatform::host());
+        self.store().refresh_scope(&scope)
+    }
+
+    pub(crate) fn load_default(&self) -> Result<Option<ImmutableImageRef>> {
+        self.store().load_default()
+    }
+
+    pub(crate) async fn prepare_selected(
+        &self,
+        boot: &BootImage,
+        project: &ProjectDir,
+    ) -> Result<PreparedSelection> {
+        prepare_selected_in(self, boot, project).await
+    }
+}
+
+fn config_home() -> Result<PathBuf> {
+    config::host_home_dir()
+        .map_err(|_| store::failure())?
+        .ok_or_else(store::failure)
+}
+
 /// The one ordinary preparation for a launch and a setup, scoped to `project`.
 ///
 /// A local path short-circuits with its original text. An existing approval is
@@ -521,6 +633,16 @@ impl PreparedSelection {
 /// preparation revalidates the winner's frozen digest and uses it, or fails
 /// before create.
 pub(crate) async fn prepare_selected(
+    boot: &BootImage,
+    project: &ProjectDir,
+) -> Result<PreparedSelection> {
+    ImageAuthority::host()?
+        .prepare_selected(boot, project)
+        .await
+}
+
+async fn prepare_selected_in(
+    authority: &ImageAuthority,
     boot: &BootImage,
     project: &ProjectDir,
 ) -> Result<PreparedSelection> {
@@ -562,15 +684,15 @@ pub(crate) async fn prepare_selected(
     // After the local-path return: a local rootfs/disk never derives a project
     // identifier, and its launch never touches the store (R11).
     let key = PinKey::new(&ProjectId::of(project), &target)?;
-    let current = lookup(&key)?;
+    let current = authority.lookup(&key)?;
     let Some(current) = current else {
-        return prepare_first_pin(boot, &target, &key, &selection, &label).await;
+        return prepare_first_pin(authority, boot, &target, &key, &selection, &label).await;
     };
-    let prepared = approved_preparation(&current, &label, Rendering::Selection).await?;
+    let prepared = approved_preparation(authority, &current, &label, Rendering::Selection).await?;
     // Acquisition and validation succeeded, so this warm use is an affirmative
     // Boot claim (plus any eligible S2 default work). Reporting issues after the
     // commit are consumed here, not returned as a failed preparation.
-    record_prepared(boot, &current)?;
+    record_prepared(authority, boot, &current)?;
     let approved = current.immutable_reference()?;
     Ok(PreparedSelection::immutable_content(
         &approved, selection, prepared,
@@ -585,6 +707,7 @@ pub(crate) async fn prepare_selected(
 /// writes the receipt a later repair reads, which keeps the new approval
 /// launchable offline even if an archive overwrites the digest-spelled key.
 async fn prepare_first_pin(
+    authority: &ImageAuthority,
     boot: &BootImage,
     target: &OciTarget,
     key: &PinKey,
@@ -592,6 +715,7 @@ async fn prepare_first_pin(
     label: &ImageLabel,
 ) -> Result<PreparedSelection> {
     let prepared = acquire_or_render(
+        authority,
         target,
         label,
         Rendering::Selection,
@@ -602,6 +726,7 @@ async fn prepare_first_pin(
     store::candidate_ready()?;
     let action = project_default::establishment(boot)?;
     match commit(
+        authority,
         &candidate,
         &Approval::initial(&candidate),
         action,
@@ -620,12 +745,13 @@ async fn prepare_first_pin(
             // A peer may have committed a different candidate while this
             // preparation was acquiring. Only a typed conflict may re-read a
             // winner; an I/O, full or exhausted error never does.
-            let winner = lookup(key)?;
+            let winner = authority.lookup(key)?;
             match winner {
                 Some(pin) if pin.digest != candidate.digest => {
                     drop(prepared);
-                    let prepared = approved_preparation(&pin, label, Rendering::Selection).await?;
-                    record_prepared(boot, &pin)?;
+                    let prepared =
+                        approved_preparation(authority, &pin, label, Rendering::Selection).await?;
+                    record_prepared(authority, boot, &pin)?;
                     let approved = pin.immutable_reference()?;
                     Ok(PreparedSelection::immutable_content(
                         &approved,
@@ -647,20 +773,27 @@ async fn prepare_first_pin(
 /// A missing approved digest is an availability failure, never a reason to
 /// fall back to the mutable source: that would silently change guest content.
 async fn approved_preparation(
+    authority: &ImageAuthority,
     pin: &ApprovedPin,
     label: &ImageLabel,
     rendering: Rendering,
 ) -> Result<PreparedNativeImage> {
     let approved = pin.immutable_reference()?;
     let target = OciTarget::parse(approved.as_str()).map_err(|_| approval_unusable())?;
-    let prepared = acquire_or_render(&target, label, rendering, AcquireMode::CachedOrAcquire)
-        .await
-        .map_err(|error| {
-            error.context(
-                "the approved image content is not available; acquire it from its registry \
+    let prepared = acquire_or_render(
+        authority,
+        &target,
+        label,
+        rendering,
+        AcquireMode::CachedOrAcquire,
+    )
+    .await
+    .map_err(|error| {
+        error.context(
+            "the approved image content is not available; acquire it from its registry \
                  (it is requested by digest, never by tag) or restore the image cache",
-            )
-        })?;
+        )
+    })?;
     if prepared.image().acquired_digest() != &pin.digest {
         return Err(anyhow!(
             "the approved image content could not be validated: the acquired manifest is not the \
@@ -678,8 +811,7 @@ async fn approved_preparation(
 /// whole file is still decoded and validated, so a damaged foreign role join is
 /// refused here rather than filtered away.
 pub(crate) fn observe_refresh_scope(project: &ProjectDir) -> Result<RefreshScopeSnapshot> {
-    let scope = ScopeKey::of(ProjectId::of(project), HostLinuxPlatform::host());
-    store::Store::host()?.refresh_scope(&scope)
+    ImageAuthority::host()?.observe_refresh_scope(project)
 }
 
 fn oci_target(text: &str) -> Result<OciTarget> {
@@ -700,12 +832,13 @@ fn oci_target(text: &str) -> Result<OciTarget> {
 /// Missing evidence fails closed: an approved digest that cannot be prepared is
 /// an integrity/availability failure, not permission to approve a replacement.
 async fn same_guest_content(
+    authority: &ImageAuthority,
     pin: &ApprovedPin,
     candidate: &ValidatedCandidate,
     label: &ImageLabel,
     rendering: Rendering,
 ) -> Result<bool> {
-    let prepared = approved_preparation(pin, label, rendering)
+    let prepared = approved_preparation(authority, pin, label, rendering)
         .await
         .map_err(|error| {
             error.context(
@@ -724,20 +857,27 @@ async fn same_guest_content(
 /// barrier, so the host transaction cannot record a digest whose content is no
 /// longer present and valid.
 async fn revalidate_frozen(
+    authority: &ImageAuthority,
     candidate: &ValidatedCandidate,
     label: &ImageLabel,
     rendering: Rendering,
 ) -> Result<()> {
     let pinned = immutable_reference(&candidate.key.reference, &candidate.digest)?;
     let target = OciTarget::parse(pinned.as_str()).map_err(|_| approval_unusable())?;
-    let prepared = acquire_or_render(&target, label, rendering, AcquireMode::CachedOrAcquire)
-        .await
-        .map_err(|error| {
-            error.context(
-                "the resolved image content is no longer available, so the approval was not \
+    let prepared = acquire_or_render(
+        authority,
+        &target,
+        label,
+        rendering,
+        AcquireMode::CachedOrAcquire,
+    )
+    .await
+    .map_err(|error| {
+        error.context(
+            "the resolved image content is no longer available, so the approval was not \
                  committed; re-run the explicit command",
-            )
-        })?;
+        )
+    })?;
     if prepared.image().acquired_digest() != &candidate.digest
         || prepared.image().content_identity() != candidate.identity
     {
@@ -752,12 +892,15 @@ async fn revalidate_frozen(
 /// Acquire through the one native seam, rendering a failure with this
 /// selection's output policy.
 async fn acquire_or_render(
+    authority: &ImageAuthority,
     target: &OciTarget,
     label: &ImageLabel,
     rendering: Rendering,
     mode: AcquireMode,
 ) -> Result<PreparedNativeImage> {
-    image_acquire::acquire(target, label, mode)
+    authority
+        .acquisition()
+        .acquire(target, label, mode)
         .await
         .map_err(|error| render_failure(label, rendering, target.source_text(), error))
 }
@@ -826,23 +969,28 @@ fn immutable_integrity_failure() -> anyhow::Error {
 }
 
 pub(crate) fn lookup(key: &PinKey) -> Result<Option<ApprovedPin>> {
-    store::Store::host()?.lookup(key)
+    ImageAuthority::host()?.lookup(key)
 }
 
 fn commit(
+    authority: &ImageAuthority,
     candidate: &ValidatedCandidate,
     approval: &Approval,
     action: DefaultAction,
     claim: RoleClaim,
 ) -> Result<store::CommitOutcome> {
-    store::Store::host()?.commit(candidate, approval, action, claim)
+    authority.store().commit(candidate, approval, action, claim)
 }
 
 /// Record a successful warm preparation: claim Boot for exactly the approval
 /// this preparation consumed, and do any eligible default work in the same save.
-fn record_prepared(boot: &BootImage, consumed: &ApprovedPin) -> Result<()> {
+fn record_prepared(
+    authority: &ImageAuthority,
+    boot: &BootImage,
+    consumed: &ApprovedPin,
+) -> Result<()> {
     let action = project_default::establishment(boot)?;
-    let completion = store::Store::host()?.claim_selected(consumed, &action)?;
+    let completion = authority.store().claim_selected(consumed, &action)?;
     completion::finish_preparation(completion.report);
     Ok(())
 }
@@ -905,11 +1053,6 @@ pub(crate) fn cached_request_labels(
         Err(OciTargetError::LocalPath) => CachedLabels::LocalPath,
         Err(OciTargetError::InvalidReference) => CachedLabels::Unreadable,
     }
-}
-
-/// Logical fallback read: bounded, shared, journal-aware and strictly read-only.
-pub(crate) fn load_default() -> Result<Option<ImmutableImageRef>> {
-    store::Store::host()?.load_default()
 }
 
 macro_rules! redacted_debug {

@@ -52,7 +52,8 @@ Docker daemon / archive → image import ─────────────
   (e.g. a digest-pinned reference or local path). Such rejection is a value-free
   usage error before any state exists. Bare hexadecimal IDs may parse as mutable
   names. An explicit `--tag` always wins.
-- One publication module, `image_publish`, resolves the ambient SDK cache,
+- One publication module, `image_publish`, receives the rooted cache target
+  from `ImageAuthority` (the ambient SDK cache when the CLI uses `host()`),
   stages privately and calls native `load_archive`.
 - No `build` alias (ADR-0035's no-shim decision and ADR-0042's single surface).
   `image` is reserved; `build` is available to configured tools.
@@ -83,7 +84,8 @@ Docker daemon / archive → image import ─────────────
   explicit image write performs — is the one write that may, and it adopts
   nothing). The approval runs after the
   exclusive publication barrier is released, because its cache-only read-back
-  takes the shared barrier: approving inside `publish` would self-deadlock. A
+  takes the shared barrier: approving while still holding the exclusive guard
+  would self-deadlock. One publication workflow owns that handoff internally. A
   published result that cannot be validated for this host is not approved, and
   the command exits nonzero saying the image was published but not approved.
 

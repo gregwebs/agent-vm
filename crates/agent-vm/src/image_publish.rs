@@ -29,10 +29,12 @@
 //! shared preparation is reading metadata while aliases move and two
 //! publications cannot interleave their rollbacks.
 //!
-//! `publish` returns what it published — canonical result reference and manifest
-//! digest — and holds no barrier afterwards; approval is the caller's separate,
-//! explicit step (#391), because the read-back takes the shared barrier and would
-//! deadlock under this exclusive one.
+//! [`ImageTarget::publish`] returns what it published (canonical result
+//! reference and manifest digest) and holds no barrier afterwards. The
+//! publication workflows in `image_pin` own the `EX → drop → SH` handoff:
+//! `ApprovedPublication::publish_and_approve` for explicit build/import approval
+//! (#391), and `UnpinnedPublication::publish_unpinned` for a launch build. Both
+//! call this method and take the shared read-back barrier only after it returns.
 
 use crate::boot_image::ImageRef;
 use crate::config::escape_str;
@@ -156,6 +158,7 @@ impl ImageTarget {
     ///
     /// The preflight lives here because both verbs must refuse a
     /// forward-migrated database identically: one place, one message.
+    #[cfg(test)]
     pub(crate) async fn resolve() -> Result<Self> {
         crate::msb_preflight::ensure_db_not_ahead().await?;
         let backend = microsandbox::backend::default_backend();
@@ -169,6 +172,15 @@ impl ImageTarget {
             cache_dir,
             msb_home,
         })
+    }
+
+    /// Explicit roots for in-process callers: the cache and the private staging
+    /// root (`MSB_HOME` in production). No ambient variable is read.
+    pub(crate) fn at(cache_dir: PathBuf, staging_root: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            msb_home: staging_root,
+        }
     }
 
     #[cfg(test)]
@@ -321,8 +333,8 @@ impl std::fmt::Debug for Published {
 }
 
 /// The published-but-not-approved sentence (#391, G4), defined once: the
-/// identity hand-off below and every post-read-back failure in
-/// `image_pin::publication::approve_published` attach it. `reference` is already
+/// identity hand-off below and every post-read-back failure in the
+/// `image_pin::publication` approval step attach it. `reference` is already
 /// escaped (`escape_str`, the spelling `ImageLabel::for_result_reference` shows).
 pub(crate) fn approval_not_updated(reference: &str) -> String {
     format!(

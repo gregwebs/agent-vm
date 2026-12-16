@@ -5442,10 +5442,10 @@ fn ledger() -> Vec<Row> {
             // reference whose next launch would consume the approved content.
             name: r#"set-default-post-acquire-pin-recheck-skipped"#,
             path: r#"crates/agent-vm/src/image_pin/project_default.rs"#,
-            old: r#"    if let Some(existing) = super::lookup(&key)?
+            old: r#"    if let Some(existing) = authority.lookup(&key)?
         && existing.digest != *prepared.image().acquired_digest()
     {"#,
-            new: r#"    if let Some(existing) = super::lookup(&key)?
+            new: r#"    if let Some(existing) = authority.lookup(&key)?
         && false
         && existing.digest != *prepared.image().acquired_digest()
     {"#,
