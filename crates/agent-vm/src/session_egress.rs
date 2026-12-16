@@ -10,7 +10,7 @@
 //! session to the launch plan.
 
 use crate::allowances::{LiveAllowances, ProjectView};
-use crate::credential_injection::Plan as CredentialInjectionPlan;
+use crate::effective_egress::EgressNarrowing;
 use crate::ignores::DeclaredIgnores;
 use crate::network::Plan;
 use crate::project::ProjectDir;
@@ -29,7 +29,7 @@ pub(crate) struct SessionEgressInputs<'a> {
     pub(crate) project: &'a ProjectDir,
     pub(crate) plan: Plan,
     pub(crate) ignores: DeclaredIgnores,
-    pub(crate) credential_plan: &'a CredentialInjectionPlan,
+    pub(crate) credential_narrowing: EgressNarrowing,
 }
 
 impl SessionEgress {
@@ -48,7 +48,7 @@ impl SessionEgress {
             project,
             mut plan,
             ignores,
-            credential_plan,
+            credential_narrowing,
         } = inputs;
         let mut warnings = Vec::new();
         let live = LiveSession::start_with(session, ignores, || {
@@ -69,7 +69,7 @@ impl SessionEgress {
             let baseline = plan.live_policy_plan(recorded.file());
             let allowances =
                 LiveAllowances::new(project, recorded.store_handle(), baseline, &adopted);
-            (allowances, credential_plan.narrowing())
+            (allowances, credential_narrowing)
         });
         Self {
             live,
@@ -108,12 +108,8 @@ mod tests {
         AllowanceNoticeSubmitter, AllowanceScope, GrantResult, LiveAllowances, PolicyUpdater,
         ProjectRecord, ProjectView, StoreHandle,
     };
-    use crate::credential_injection;
-    use crate::credential_provider::ProviderSet;
-    use crate::credential_resolver::LaunchCredentials;
     use crate::egress_policy::Allowance;
     use crate::image_pin::ProjectId;
-    use crate::secrets::CredsState;
     use crate::session_control::Reply;
 
     fn short_root() -> tempfile::TempDir {
@@ -163,24 +159,11 @@ mod tests {
         ProjectView::at_dir_for_tests(store, &ProjectId::of(project))
     }
 
-    fn credential_plan() -> credential_injection::Plan {
-        let creds = CredsState {
-            gh_token_file: Some(PathBuf::from("/nonexistent/gh-token")),
-            ..CredsState::default()
-        };
-        let allowed_repos = vec!["owner/repo".to_owned()];
-        credential_injection::Plan::new(
-            PathBuf::from("/nonexistent/agent-vm"),
-            credential_injection::Inputs {
-                creds: &creds,
-                state_dir: Path::new("/nonexistent/state"),
-                allowed_repos: &allowed_repos,
-                provisioned: ProviderSet::default(),
-                launch: &LaunchCredentials::default(),
-                declares_antigravity_web: false,
-            },
-        )
-        .unwrap()
+    fn credential_narrowing() -> EgressNarrowing {
+        EgressNarrowing {
+            credential_rules: true,
+            github_repos: vec!["owner/repo".to_owned()],
+        }
     }
 
     fn published_socket_path(sessions_dir: &Path) -> Option<PathBuf> {
@@ -222,8 +205,7 @@ mod tests {
         seed_allowance(&store, &project, "adopted.example").await;
         let session = session_for(root.path(), &project, "ab12cd34ef56");
         let plan = crate::network::plan_for_tests(&[], false);
-        let credential_plan = credential_plan();
-        let expected_narrowing = credential_plan.narrowing();
+        let expected_narrowing = credential_narrowing();
         assert_ne!(
             expected_narrowing,
             crate::effective_egress::EgressNarrowing::default()
@@ -263,7 +245,7 @@ mod tests {
                 project: &project,
                 plan,
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: expected_narrowing.clone(),
             },
             move |project_arg| {
                 let _ = started_tx.send(true);
@@ -363,14 +345,13 @@ mod tests {
             serde_json::from_str::<Reply>(&line).expect("a decodable grant reply")
         });
 
-        let credential_plan = credential_plan();
         let egress = SessionEgress::boot_with(
             SessionEgressInputs {
                 session: &session,
                 project: &project,
                 plan: crate::network::plan_for_tests(&["tcp://configured.example:443"], false),
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: credential_narrowing(),
             },
             move |project_arg| {
                 let _ = started_tx.send(true);
@@ -561,14 +542,13 @@ mod tests {
                 .expect("reply readable");
             serde_json::from_str::<Reply>(&line).expect("decodable reply")
         });
-        let credential_plan = credential_plan();
         let egress = SessionEgress::boot_with(
             SessionEgressInputs {
                 session: &session,
                 project: &project,
                 plan: crate::network::plan_for_tests(&["tcp://configured.example:443"], false),
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: credential_narrowing(),
             },
             move |project_arg| {
                 let _ = started_tx.send(true);
@@ -618,14 +598,13 @@ mod tests {
         let sessions_dir = session.sessions_dir();
         std::fs::create_dir_all(sessions_dir.parent().unwrap()).unwrap();
         std::fs::write(&sessions_dir, b"blocking regular file").unwrap();
-        let credential_plan = credential_plan();
         let egress = SessionEgress::boot_with(
             SessionEgressInputs {
                 session: &session,
                 project: &project,
                 plan: crate::network::plan_for_tests(&[], false),
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: credential_narrowing(),
             },
             move |project_arg| view_at(&store, project_arg),
         );
@@ -659,14 +638,13 @@ mod tests {
         let root = short_root();
         let project = project_at(root.path(), "project");
         let session_1 = session_for(root.path(), &project, "111111111111");
-        let credential_plan = credential_plan();
         let egress = SessionEgress::boot_with(
             SessionEgressInputs {
                 session: &session_1,
                 project: &project,
                 plan: crate::network::plan_for_tests(&[], false),
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: credential_narrowing(),
             },
             |_project| ProjectView::empty(),
         );
@@ -695,7 +673,7 @@ mod tests {
                 project: &project,
                 plan: crate::network::plan_for_tests(&[], false),
                 ignores: DeclaredIgnores::default(),
-                credential_plan: &credential_plan,
+                credential_narrowing: credential_narrowing(),
             },
             move |project_arg| view_at(&store, project_arg),
         );

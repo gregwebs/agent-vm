@@ -73,7 +73,8 @@ an unsubstitutable placeholder.
 
 ### The placeholder is written into the Pi home the guest reads
 
-`secrets::refresh` takes the host directory the guest sees as its Pi home. The
+`secrets::refresh` (#872: `launch_credentials::provisioning::capture`) takes the
+host directory the guest sees as its Pi home. The
 launcher resolves it from the prepared mount plan: a writable bind at the guest
 `~/.pi` is a fork's data directory (a live bind there is refused by
 [ADR-0020](0020-protect-host-pi-credential-files.md)), so the placeholder lands

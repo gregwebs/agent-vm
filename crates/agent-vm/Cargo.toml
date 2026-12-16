@@ -46,7 +46,7 @@ microsandbox-image = { path = "../../vendor/microsandbox/crates/image" }
 microsandbox-migration = { path = "../../vendor/microsandbox/crates/migration" }
 # Direct dep because the vendored 0.7.x SDK does not re-export this crate
 # (the 0.5.7 gw fork's sdk/rust/lib/lib.rs did). network.rs uses policy types,
-# while credential_injection.rs and intercept_hook.rs actively configure and
+# while launch_credentials/injection.rs and intercept_hook.rs actively configure and
 # test NetworkBuilder, file-backed secrets, and request interception.
 # See agent-vm issues #40 and #51.
 microsandbox-network = { path = "../../vendor/microsandbox/crates/network" }
@@ -206,14 +206,14 @@ keyring = { version = "3.6.3", features = ["crypto-rust", "linux-native-sync-per
 # sleeping. Cargo adds features from a duplicate declaration for test targets
 # only; production builds and the lockfile are unchanged.
 tokio = { version = "1.42", features = ["test-util"] }
-# Names the durable/resolved credential types a `credential_injection` unit
+# Names the durable/resolved credential types a `launch_credentials::injection` unit
 # test constructs to drive the runtime's *config-level* fail-closed validation
 # (`SmoltcpNetwork::new_with_profile_and_credentials` via `microsandbox-network`,
 # already a direct dependency). That entry point takes `DeploymentProfile` and
 # the definition types from `microsandbox-types`, which `microsandbox-network`
 # uses in its public API but does not re-export. Already in the build graph
 # transitively via `microsandbox-network`; this only makes the types nameable
-# here and compiles nothing new. See src/credential_injection.rs.
+# here and compiles nothing new. See src/launch_credentials/injection.rs.
 microsandbox-types = { path = "../../vendor/microsandbox/packages/microsandbox-types/rust" }
 # Dev-dependency only so tests can name the platform-specific libkrunfw
 # filename the SDK's runtime resolver looks for. `microsandbox-utils` is

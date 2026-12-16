@@ -1129,7 +1129,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"overlay-equal-length"#,
-            path: r#"crates/agent-vm/src/credential_injection.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials/injection.rs"#,
             old: r#"let base_ports = intercepted_ports_of(&network)?;"#,
             new: r#"let base_ports = intercepted_ports_of(&network)?;
         network = network.policy(serde_json::from_value(serde_json::json!({"default_egress":"deny","default_ingress":"allow","rules": [
@@ -1235,7 +1235,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"valid-no-credential"#,
-            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials.rs"#,
             old: r#".context("snapshotting host credentials")?;"#,
             new: r#".context("snapshotting host credentials")?;
         if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,
@@ -3985,7 +3985,7 @@ fn ledger() -> Vec<Row> {
             name: r#"review2-create-returned-cleanup-deferred-on-success"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -3993,11 +3993,11 @@ fn ledger() -> Vec<Row> {
         crate::pull_progress::await_render(render_task).await;
         checkpoint()?;
         drop(image_barrier);
-        credential_sessions.close();
+        credentials.close_sessions();
         return Ok(result);
     }
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -4011,9 +4011,9 @@ fn ledger() -> Vec<Row> {
             name: r#"create-returned-cleanup-order-swapped"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;"#,
-            new: r#"    credential_sessions.close();
+            new: r#"    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);"#,
             run: Run::AgentBin(
@@ -4208,13 +4208,13 @@ fn ledger() -> Vec<Row> {
             name: r#"review3-create-returned-cleanup-after-renderer-wait"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
             new: r#"    crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     checkpoint()?;
     Ok(result)"#,
             run: Run::AgentBin(

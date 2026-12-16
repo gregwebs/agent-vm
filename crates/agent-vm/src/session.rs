@@ -292,7 +292,7 @@ impl ProjectSession {
     /// `.patch()` bakes into the rootfs's `upper.ext4` before the VM boots —
     /// the bind mount then shadows anything a patch wrote under that path.
     /// So the non-root HOME has to be materialized on the host, in
-    /// `state_dir`, exactly like `secrets::refresh` already does for the
+    /// `state_dir`, exactly like `launch_credentials::provisioning::capture` already does for the
     /// symlink *targets* (`state_dir/claude`, `state_dir/gitconfig`, …).
     ///
     /// Every link target is written as the guest-absolute string

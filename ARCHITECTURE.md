@@ -37,12 +37,15 @@ crates/agent-vm/src/
 ├── host_signals.rs         # SIGINT/SIGTERM supervision: handlers, arrival queue, grace rules (#401)
 ├── launch_target.rs        # lower a selected target once: catalog Tool or Direct command
 ├── session.rs              # project hash, state dirs, sandbox name, guest home
-├── secrets.rs              # capture host credentials; write guest placeholders
+├── secrets.rs              # shared host credential paths/locks, placeholder kernels, low-level capture primitives
+├── credential_provider.rs  # pure provider metadata, config names, constants, ProviderSet (#872)
+├── launch_credentials.rs   # LaunchCredentialsSession: one launch credential transaction (#872)
+│   ├── provisioning.rs     #   capture ordering, bypass writers, notices, SnapshotGuard (private)
+│   └── injection.rs        #   network overlay Plan (private; moved from credential_injection.rs)
 ├── host_credential.rs      # Anthropic host credential locations; freshest wins (#492)
 │   └── host_credential/
 │       └── mac_keychain.rs #   Claude Code's keychain item, read through `security`
 ├── host_cli.rs             # bounded host CLI children: env allow-list, group kill
-├── credential_injection.rs # overlay host mappings + file-backed sources on the network plan
 ├── intercept_hook.rs       # hidden `_intercept-hook` subcommand: OAuth + GitHub policy
 │   └── intercept_hook/
 │       ├── http.rs         #   shared request parsing / response framing
@@ -1978,8 +1981,9 @@ placeholder, proxy injection, OAuth capture/refresh — with no fallback. Its
 **configuration and persistence** (onboarding bypass files, `$HOME` links, state
 dirs, Copilot's `trusted_folders`) are untouched. The decision is one fact, a
 `ProviderSet` of replaced providers computed in `credential_resolver` and
-consumed by one capture predicate in `secrets`; everything downstream follows
-from `CredsState::wired()` being derived from the captured token files.
+consumed by one capture predicate in `launch_credentials::provisioning` (kernel
+`secrets::capture_decision`); downstream `CredsState::wired()` is private
+session state derived from the captured token files.
 
 ```text
   requested name N ──▶ authorized in credentials.yaml?
@@ -2070,9 +2074,9 @@ verb whose provisioning set is wider than its requirement set, through the
    `~/.codex/auth.json`, `~/.local/share/opencode/auth.json`, `gh auth token`),
    and writes the real
    bearer to a host-only file with 0600 perms via atomic-write-then-rename.
-   Placeholder *constants* live in `secrets.rs`
-   (`ANTHROPIC_ACCESS_PLACEHOLDER` and friends) — always prefer the constant
-   over the literal so a rename cannot drift.
+   Placeholder *constants* live in `credential_provider.rs`
+   (`ANTHROPIC_ACCESS_PLACEHOLDER` and friends), re-exported by `secrets.rs` —
+   always prefer the constant over the literal so a rename cannot drift.
 2. **Guest side.** A placeholder credentials JSON goes into the per-project
    state dir. Other fields (`expiresAt`, `scopes`, `account_id`, …) are copied
    from the host file so the in-VM agent sees a plausible shape.
@@ -2229,16 +2233,19 @@ replacements all use descriptor-relative no-follow opens anchored under the
 opened state root, portably across Linux and Darwin.
 
 A launch whose Claude credential could not be captured **fails closed before
-boot** rather than starting a signed-out agent — and `secrets::refresh` removes
-any guest Claude placeholder left from an earlier successful launch, since a
+boot** rather than starting a signed-out agent — and the
+`LaunchCredentialsSession` provisioning capture
+(`launch_credentials::provisioning::capture`) removes any guest Claude
+placeholder left from an earlier successful launch, since a
 stale placeholder would be sent verbatim as a bearer and the agent would look
 signed in until every request 401'd.
 
 ### Host-credential security snapshot
 
 At launch, `snapshot_host_creds` SHA-256s the three host credential files;
-`verify_snapshot` re-hashes them on exit through a `SnapshotGuard` `Drop` and
-prints one line naming any that changed.
+`verify_snapshot` re-hashes them on exit through the session-private
+`SnapshotGuard` `Drop` in `launch_credentials/provisioning.rs` and prints one
+line naming any that changed.
 
 **Non-fatal by design.** The refresh hook legitimately rewrites these files
 mid-session, so a change is not proof of tampering — the value is that an

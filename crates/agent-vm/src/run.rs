@@ -162,67 +162,6 @@ pub(crate) fn repo_scope_notice(allowed: &[String]) -> String {
     }
 }
 
-/// `==> Agent credentials: claude, codex, gh` /
-/// `==> Agent credentials: <none> (no host logins found)`
-///
-/// Names the providers whose host credential was captured into
-/// `<hash>.secrets/` and registered for proxy substitution. Without this
-/// the only signal that a capture failed is a `tracing::warn!` buried in
-/// the boot output, and the resulting symptom — an in-VM agent that comes
-/// up signed out — points nowhere near the host login that fixes it.
-/// Order is fixed (not `CredsState` field order) so the line is stable
-/// across launches. OpenCode's static provider keys are summarised as a
-/// count because there are seven of them.
-pub(crate) fn creds_notice(creds: &crate::secrets::CredsState) -> String {
-    let mut found: Vec<String> = Vec::new();
-    for (present, label) in [
-        (creds.anthropic_token_file.is_some(), "claude"),
-        (creds.openai_token_file.is_some(), "codex"),
-        (
-            creds.opencode_openai_access_token_file.is_some(),
-            "opencode",
-        ),
-        (creds.gh_token_file.is_some(), "gh"),
-        (creds.copilot_token_file.is_some(), "copilot"),
-        (creds.antigravity_token_file.is_some(), "antigravity"),
-    ] {
-        if present {
-            found.push(label.to_string());
-        }
-    }
-    if !creds.opencode_api_token_files.is_empty() {
-        found.push(format!(
-            "opencode-api x{}",
-            creds.opencode_api_token_files.len()
-        ));
-    }
-    if found.is_empty() {
-        "==> Agent credentials: <none> (no host logins found)".to_string()
-    } else {
-        format!("==> Agent credentials: {}", found.join(", "))
-    }
-}
-
-/// `==> Git author identity: Ada <ada@x> (gh:ada)` /
-/// `==> Git author identity: Ada <ada@x>` /
-/// `==> Git author identity: <none> (gh not logged in and …)`
-pub(crate) fn git_identity_notice(identity: Option<&crate::secrets::HostGitIdentity>) -> String {
-    match identity {
-        Some(id) => format!(
-            "==> Git author identity: {} <{}>{}",
-            id.name,
-            id.email,
-            id.gh_login
-                .as_deref()
-                .map(|l| format!(" (gh:{l})"))
-                .unwrap_or_default(),
-        ),
-        None => "==> Git author identity: <none> (gh not logged in and no host gitconfig \
-                  user.name/email; in-VM `git commit` will refuse until you set one)"
-            .to_string(),
-    }
-}
-
 /// Whether `s` is safe to place on the guest **kernel command line**.
 ///
 /// libkrun packs the guest workdir (`KRUN_WORKDIR=<path>`) into the kernel
@@ -878,29 +817,18 @@ pub(crate) async fn boot_for_tests(plan: crate::launch_plan::LaunchPlan) -> Resu
     boot(plan, &mut notices).await
 }
 
-/// Start the SDK create task, choosing the resolver variant only when this
-/// launch has a ready authorized credential.
+/// Start the SDK create task, choosing the resolver variant only when the
+/// credential session handed one to this launch.
 fn start_sandbox_create(
     config: microsandbox::sandbox::SandboxConfig,
-    credential_source: Option<std::sync::Arc<dyn crate::credential_resolver::CredentialSource>>,
-    launch_credentials: &crate::credential_resolver::LaunchCredentials,
+    resolver: Option<std::sync::Arc<dyn microsandbox::CredentialResolver>>,
 ) -> (
     microsandbox::sandbox::PullProgressHandle,
     tokio::task::JoinHandle<microsandbox::MicrosandboxResult<Sandbox>>,
 ) {
-    match credential_source {
-        Some(source) if !launch_credentials.ready().is_empty() => {
-            Sandbox::create_with_pull_progress_and_resolver(
-                config,
-                launch_credentials.resolver(source),
-            )
-        }
-        // Bound (not `_`) so an unused source is dropped here rather than held
-        // to the end of the session.
-        unused => {
-            drop(unused);
-            Sandbox::create_with_pull_progress(config)
-        }
+    match resolver {
+        Some(resolver) => Sandbox::create_with_pull_progress_and_resolver(config, resolver),
+        None => Sandbox::create_with_pull_progress(config),
     }
 }
 
@@ -948,12 +876,12 @@ pub(crate) async fn launch(
 async fn finish_sdk_return<T>(
     result: Result<T, anyhow::Error>,
     image_barrier: crate::launch_plan::ImageBarrier,
-    credential_sessions: crate::credential_resolver::CredentialSessions,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
     render_task: tokio::task::JoinHandle<()>,
     checkpoint: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)
@@ -964,18 +892,11 @@ async fn finish_sdk_return<T>(
 pub(crate) async fn finish_sdk_return_for_tests<T>(
     result: Result<T, anyhow::Error>,
     image_barrier: crate::launch_plan::ImageBarrier,
-    credential_sessions: crate::credential_resolver::CredentialSessions,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
     render_task: tokio::task::JoinHandle<()>,
     checkpoint: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
-    finish_sdk_return(
-        result,
-        image_barrier,
-        credential_sessions,
-        render_task,
-        checkpoint,
-    )
-    .await
+    finish_sdk_return(result, image_barrier, credentials, render_task, checkpoint).await
 }
 
 async fn boot(
@@ -1002,13 +923,10 @@ async fn boot(
         project_path,
     } = plan.into_boot_parts();
     // Explicit local binding order preserves reverse-stack drop order on any
-    // early `?` below (`image_barrier` first, then `_snap_guard`, then
-    // credential handles, and `live` last), matching `PreparedResources`.
+    // early `?` below (`image_barrier` first, then `credentials`, and `live`
+    // last), matching `PreparedResources`.
     let live = boot_resources.live;
-    let credential_sessions = boot_resources.credential_sessions;
-    let credential_source = boot_resources.credential_source;
-    let launch_credentials = boot_resources.launch_credentials;
-    let _snap_guard = boot_resources._snap_guard;
+    let mut credentials = boot_resources.credentials;
     let image_barrier = boot_resources.image_barrier;
     let profile = env::var("AGENT_VM_PROFILE").is_ok().then(Instant::now);
     // The resolver variant is used exactly when this launch has a ready,
@@ -1016,6 +934,7 @@ async fn boot(
     // unchanged: the two create entry points share the same
     // `(PullProgressHandle, JoinHandle)` shape.
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
+    let resolver = credentials.take_sdk_resolver();
     #[cfg(test)]
     let (progress, task) = match take_create_failure_for_tests() {
         Some(message) => {
@@ -1025,10 +944,10 @@ async fn boot(
             });
             (progress, task)
         }
-        None => start_sandbox_create(config, credential_source, &launch_credentials),
+        None => start_sandbox_create(config, resolver),
     };
     #[cfg(not(test))]
-    let (progress, task) = start_sandbox_create(config, credential_source, &launch_credentials);
+    let (progress, task) = start_sandbox_create(config, resolver);
     let reference_label = label.is_redacted().then(|| label.text().to_string());
     #[cfg(test)]
     let render_completion_gate = take_render_completion_gate_for_tests();
@@ -1060,7 +979,7 @@ async fn boot(
     let result = finish_sdk_return(
         result,
         image_barrier,
-        credential_sessions,
+        &mut credentials,
         render_task,
         checkpoint,
     )
@@ -1667,52 +1586,6 @@ mod tests {
         assert_eq!(
             repo_scope_notice(&["a/b".to_string(), "c/d".to_string()]),
             "==> GitHub repo scope (2): a/b, c/d"
-        );
-    }
-
-    #[test]
-    fn notice_git_identity_renders_login_suffix_or_none() {
-        assert_eq!(
-            git_identity_notice(Some(&crate::secrets::HostGitIdentity {
-                name: "Ada".to_string(),
-                email: "ada@x".to_string(),
-                gh_login: Some("ada".to_string()),
-            })),
-            "==> Git author identity: Ada <ada@x> (gh:ada)"
-        );
-        assert_eq!(
-            git_identity_notice(Some(&crate::secrets::HostGitIdentity {
-                name: "Ada".to_string(),
-                email: "ada@x".to_string(),
-                gh_login: None,
-            })),
-            "==> Git author identity: Ada <ada@x>"
-        );
-        assert_eq!(
-            git_identity_notice(None),
-            "==> Git author identity: <none> (gh not logged in and no host gitconfig \
-             user.name/email; in-VM `git commit` will refuse until you set one)"
-        );
-    }
-
-    #[test]
-    fn notice_creds_lists_captured_providers_or_reports_none() {
-        use crate::secrets::CredsState;
-        use std::path::PathBuf;
-
-        assert_eq!(
-            creds_notice(&CredsState::default()),
-            "==> Agent credentials: <none> (no host logins found)"
-        );
-        // Order is the fixed display order, not the order the fields were
-        // populated in, so the line reads the same launch to launch.
-        assert_eq!(
-            creds_notice(&CredsState {
-                gh_token_file: Some(PathBuf::from("/s/gh")),
-                anthropic_token_file: Some(PathBuf::from("/s/anthropic")),
-                ..CredsState::default()
-            }),
-            "==> Agent credentials: claude, gh"
         );
     }
 

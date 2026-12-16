@@ -17,6 +17,11 @@ half. The spec of record is
 
 ## Decision
 
+*#872 cross-reference:* `CredsState` is private to
+`launch_credentials::provisioning`; `secrets::refresh` is
+`launch_credentials::provisioning::capture`; the overlay plan is
+`launch_credentials::injection::Plan`.
+
 ### Two authorities, neither of which can grow
 
 The user's `~/.config/agent-vm/credentials.yaml` **authorizes**: it names a
@@ -171,7 +176,8 @@ handled explicitly:
   from `token_file(provider).is_some()`, `clear_unwired_placeholders` then
   removes a stale guest placeholder (ADR-0017), `Plan::new` registers neither a
   secret nor an OAuth route without a token file, and `provider_guest_env`
-  conjoins wiring. That is why `credential_injection.rs` deliberately holds **no
+  conjoins wiring. That is why `launch_credentials::injection::Plan`
+  (historically `credential_injection.rs`) deliberately holds **no
   second `replaced` gate**: both gates would read the same `replaced` set, so a
   wrong `replaced` would defeat both, while the `token_file` gate already covers
   a wrong *capture*; a redundant gate would only mask a capture-gate regression.
@@ -179,7 +185,8 @@ handled explicitly:
   depth* ("consider how to add security at different boundaries and
   interfaces"). The second boundary the standard asks for is already here and it
   is a *different* fact: `Plan::new`
-  (`crates/agent-vm/src/credential_injection.rs:99-118`) gates on
+  (`crates/agent-vm/src/launch_credentials/injection.rs`, historically
+  `credential_injection.rs:99-118`) gates on
   `token_file(provider)`, not on `replaced`, so the decision is
   single-fact-*derived* from the captured token rather than unguarded. A second
   `replaced` read would add no boundary — it reads the same bit — only the blind
@@ -189,7 +196,8 @@ handled explicitly:
   configuration. Neither half may be written for *every* provisioned launch, so
   the writer was split into `write_copilot_bypass` (`trusted_folders`) and
   `write_copilot_guest_token` (the placeholder). Both run post-capture in
-  `secrets::refresh`, with the gate each fact deserves: the placeholder only
+  `launch_credentials::provisioning::capture` (historically `secrets::refresh`),
+  with the gate each fact deserves: the placeholder only
   when the proxy captured a token to substitute, the trust config when the token
   was captured **or** a same-named authorization replaced the provider. Writing
   `trusted_folders` unconditionally — e.g. from the pre-capture
@@ -202,7 +210,7 @@ handled explicitly:
   keeps its `provisioned` gate so a stale pin from an earlier un-replaced launch
   is still retired, but its argument now conjoins capture. The reason is scope,
   stated honestly: agent-vm's capture gate has no visibility into the guest
-  credentials a *YAML* authorization wires (`secrets::refresh` is handed only
+  credentials a *YAML* authorization wires (the provisioning capture is handed only
   `provisioned`/`replaced`/`github_egress`, not the phase-1 `owned_env`
   dispositions), so a launch that replaced `opencode-static` is treated as
   having no OpenAI credential and the pin is retired. That is exact for a

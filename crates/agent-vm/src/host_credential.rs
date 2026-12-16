@@ -32,7 +32,8 @@
 //! owner takes over the allocation of a `String` serde had already made — the
 //! selected field is adopted from the parsed `String` without a copy, so earlier
 //! parser allocations are residuals and nothing was initialised in advance for it.
-//! Other host credential reads in this crate (the launcher's, `src/secrets.rs`) are
+//! Other host credential reads in this crate (the launcher's, `src/secrets.rs` and
+//! `src/launch_credentials/provisioning.rs`) are
 //! outside this boundary entirely.
 //!
 //! What this boundary owns, by name:
@@ -91,10 +92,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
-use crate::{
-    credential_provider::CredentialProvider,
-    host_paths::{MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_secret_file},
-};
+use crate::host_paths::{MAX_HOST_CREDENTIAL_FILE_BYTES, read_bounded_secret_file};
 
 #[cfg(test)]
 use crate::host_paths::read_bounded_regular_file;
@@ -113,6 +111,21 @@ mod fields;
 /// reads the default item only, the same limitation its hard-coded
 /// `~/.claude/.credentials.json` already has.
 pub(crate) const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+
+/// `$HOME`-relative locations of the host credential files shared by launch
+/// capture, snapshots, and the provider table.
+pub(crate) const ANTHROPIC_HOST_CREDENTIAL_FILE: &str = ".claude/.credentials.json";
+pub(crate) const OPENAI_HOST_CREDENTIAL_FILE: &str = ".codex/auth.json";
+pub(crate) const OPENCODE_HOST_CREDENTIAL_FILE: &str = ".local/share/opencode/auth.json";
+pub(crate) const COPILOT_HOST_CREDENTIAL_FILE: &str = ".cache/claude-vm/copilot-token.json";
+pub(crate) const ANTIGRAVITY_HOST_CREDENTIAL_FILE: &str = ".pi/agent/auth.json";
+
+/// Shared `$HOME` join for host credential files; exact existing `$HOME`
+/// behaviour (`std::env::var_os("HOME")?`, then join).
+pub(crate) fn host_home_credential_path(relative: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(relative))
+}
 
 #[cfg(any(target_os = "macos", test))]
 mod mac_keychain;
@@ -314,11 +327,34 @@ impl Candidate {
 /// there is deliberately no file-only variant, because a caller that read the
 /// file alone would answer with a credential the fresher location contradicts.
 pub(crate) fn read_anthropic(budget: ReadBudget) -> AnthropicHostRead {
-    let provider = CredentialProvider::Anthropic;
-    let keychain = provider
-        .host_keychain_service()
-        .and_then(|service| keychain_candidate(service, budget));
-    select(file_candidate(provider.host_credential_path()), keychain)
+    let keychain = keychain_candidate(CLAUDE_KEYCHAIN_SERVICE, budget);
+    select(
+        file_candidate(host_home_credential_path(ANTHROPIC_HOST_CREDENTIAL_FILE)),
+        keychain,
+    )
+}
+
+/// Build a two-location Anthropic read from borrowed fixture bytes.
+///
+/// Test seam for `host_environment::InMemoryHost`; production's only reader is
+/// [`read_anthropic`]. It applies the same parser and `select` rule.
+#[cfg(test)]
+pub(crate) fn anthropic_read_from_parts(
+    file: Result<&[u8], Unusable>,
+    keychain: Option<Result<&[u8], Unusable>>,
+) -> AnthropicHostRead {
+    let file_candidate = Candidate {
+        location: Location::File(PathBuf::from("<in-memory>/.claude/.credentials.json")),
+        outcome: file.and_then(parse_anthropic),
+    };
+    let keychain_candidate = keychain.map(|outcome| Candidate {
+        location: Location::MacKeychain {
+            service: CLAUDE_KEYCHAIN_SERVICE,
+            account: None,
+        },
+        outcome: outcome.and_then(parse_anthropic),
+    });
+    select(file_candidate, keychain_candidate)
 }
 
 #[cfg(target_os = "macos")]
@@ -791,6 +827,29 @@ mod tests {
         assert_eq!(expires_at_ms(Some(&serde_json::json!("99"))), None);
         assert_eq!(expires_at_ms(None), None);
         assert_eq!(expires_at_ms(Some(&serde_json::json!(u64::MAX))), None);
+    }
+
+    #[test]
+    fn in_memory_anthropic_read_applies_freshness_and_tie_rules() {
+        let file_stale = br#"{"claudeAiOauth":{"accessToken":"FILE-STALE","expiresAt":1000}}"#;
+        let file_fresh =
+            br#"{"claudeAiOauth":{"accessToken":"FILE-FRESH","expiresAt":9999999999000}}"#;
+        let keychain_stale =
+            br#"{"claudeAiOauth":{"accessToken":"KEYCHAIN-STALE","expiresAt":1000}}"#;
+        let keychain_fresh =
+            br#"{"claudeAiOauth":{"accessToken":"KEYCHAIN-FRESH","expiresAt":9999999999000}}"#;
+
+        let read = anthropic_read_from_parts(Ok(file_stale), Some(Ok(keychain_fresh)));
+        assert_eq!(chosen_token(&read), "KEYCHAIN-FRESH");
+        assert!(!read.chosen().unwrap().location.is_file());
+
+        let read = anthropic_read_from_parts(Ok(file_fresh), Some(Ok(keychain_stale)));
+        assert_eq!(chosen_token(&read), "FILE-FRESH");
+        assert!(read.chosen().unwrap().location.is_file());
+
+        let read = anthropic_read_from_parts(Ok(file_stale), Some(Ok(keychain_stale)));
+        assert_eq!(chosen_token(&read), "FILE-STALE");
+        assert!(read.chosen().unwrap().location.is_file());
     }
 
     /// T8: neither a bearer nor a refresh token may reach a log.

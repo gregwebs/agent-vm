@@ -1676,7 +1676,7 @@ impl Tool {
     }
 
     /// The credential subsystems this tool depends on, as the bitset
-    /// `run::launch` threads into `secrets::refresh`.
+    /// `run::launch` threads into `LaunchCredentialsSession`.
     pub(crate) fn credential_providers(&self) -> ProviderSet {
         ProviderSet::new(self.credentials.iter().copied())
     }
