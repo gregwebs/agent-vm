@@ -110,6 +110,7 @@ mod test_env;
 #[cfg(test)]
 mod test_fixtures;
 mod tools_cmd;
+mod upgrade;
 mod user;
 mod user_network;
 mod utc;

@@ -62,10 +62,12 @@ use crate::project::ProjectDir;
 mod active;
 mod approval;
 mod completion;
+mod default_selection;
 mod presentation;
 mod project_default;
 mod publication;
 mod refresh;
+mod selection;
 mod store;
 mod unpinned;
 
@@ -83,12 +85,15 @@ pub(crate) use presentation::ActiveImages;
 pub(crate) use project_default::establishment as establishment_for_tests;
 pub(crate) use project_default::{
     DefaultSlot, ObservedDefaults, ProjectDefaultChange, acquire_for_project_default,
-    load_default_slot, observe_defaults, preflight_project_default,
+    observe_defaults, preflight_project_default,
 };
 pub(crate) use publication::{approve_published, publication_preflight};
 pub(crate) use refresh::{
     AmbientRefresh, ApprovalDelta, NOT_A_MEMBER_REASON, RefreshRequest, RefreshSuccess,
     plan_refresh, refresh_target,
+};
+pub(crate) use selection::{
+    adoption_offer, ambient_selection, inspect_selection, observe_boot_image, select_boot_image,
 };
 pub(crate) use store::RefreshScopeSnapshot;
 pub(crate) use unpinned::{
@@ -477,7 +482,7 @@ impl PreparedSelection {
     /// of it: a launch build's `agent-vm.invalid/...` name is a cache key, never
     /// a registry, and `PullPolicy::Never` forbids the fetch anyway.
     pub(crate) fn registry_is_insecure(&self, sdk_image: &str) -> bool {
-        crate::pull::registry_is_insecure(self.cache_only, sdk_image)
+        crate::image_acquire::registry_is_insecure(self.cache_only, sdk_image)
     }
 
     /// The reference handed to the SDK's `.image(...)`: an approved

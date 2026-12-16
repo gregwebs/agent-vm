@@ -1,20 +1,18 @@
 //! Private strict schema and short, bounded HOME transactions.
 //!
-//! # Why the retained-default module is both a dependency and a caller
+//! # Why the retained-default schema is its own module
 //!
-//! `boot_image::default_selection` owns the host record's v1 bytes
-//! (`SELECTION_FILE`, `decode_snapshot`, `encode_snapshot`, `snapshot_at`) and
-//! consults this module for the *logical* record, so the two modules name each
-//! other. The cycle is acyclic where it matters: this module calls only the pure
-//! byte-level helpers, never `load`, and `boot_image` reaches this module through
-//! three **observations** — `default_selection::load` → [`Store::load_default`],
-//! `image_pin::load_default_slot` → [`Store::default_slot`], and
+//! `super::default_selection` owns the host record's v1 bytes
+//! (`SELECTION_FILE`, `decode_snapshot`, `encode_snapshot`, `snapshot_at`), and
+//! this module calls those pure byte-level helpers from its transactions. The
+//! logical record is read through three **observations** —
+//! `default_selection::load` → [`Store::load_default`],
+//! `project_default::load_default_slot` → [`Store::default_slot`], and
 //! `image_pin::observe_defaults` → [`Store::observe_defaults`]. None is a
-//! transaction, and `image_pin` never calls `boot_image`'s selection, so no lock
-//! is taken twice. Putting the schema here instead would duplicate the host
-//! record's format in the module that must preserve a user's own bytes; putting
-//! the transaction there would move approval into a module that knows only one
-//! tier.
+//! transaction, and no lock is taken twice. Putting the schema here instead
+//! would duplicate the host record's format in the module that must preserve a
+//! user's own bytes; putting the transaction there would move approval into a
+//! module that knows only one tier.
 //!
 //! # Why a project default is stored here
 //!
@@ -36,10 +34,10 @@ use super::active::{
     after_role, checked_next_sequence, claim_knowledge, knowledge, may_retire,
 };
 use super::completion::{CommitReport, Completion};
+use super::default_selection::{self as default, SELECTION_FILE};
 use super::presentation::{ObservedPin, ProjectPinsSnapshot};
 use super::project_default::{DefaultAdoption, ProjectDefault};
 use super::*;
-use crate::boot_image::default_selection::{self as default, SELECTION_FILE};
 use crate::config;
 use crate::host_paths::{self, FlockMode, FlockWait};
 

@@ -1572,7 +1572,7 @@ mod tests {
         /// [`Self::attempt`] with the real boot-image selection instead of a
         /// fixed stub.
         ///
-        /// The selection runs through `boot_image::select` on the dispatch's
+        /// The selection runs through `image_pin::select_boot_image` on the dispatch's
         /// own configured tiers and parsed `Args` (the same call
         /// `boot_plan::for_launch_with` makes), and the returned image is both
         /// the plan's `stub.boot` and a value the case asserts against.
@@ -1662,7 +1662,7 @@ mod tests {
                 Some(stub) => (stub, None),
                 None => {
                     let selected = match args.image.requested().and_then(|requested| {
-                        crate::boot_image::select(
+                        crate::image_pin::select_boot_image(
                             requested,
                             ConfiguredTiers::Read(&images),
                             project,
@@ -3099,7 +3099,8 @@ mod tests {
         // 2. Empty argv (direct command with no args) + redacted default-tier image.
         let mut redacted_stub = stub_image();
         redacted_stub.boot =
-            crate::boot_image::select(None, ConfiguredTiers::Unreadable, &env.project).unwrap();
+            crate::image_pin::select_boot_image(None, ConfiguredTiers::Unreadable, &env.project)
+                .unwrap();
         assert!(redacted_stub.boot.label().is_redacted());
         let bare_direct = LaunchTarget::Direct {
             command: DirectCommand::from_os_args(vec!["true".into()]).unwrap(),

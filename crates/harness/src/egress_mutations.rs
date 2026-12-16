@@ -5462,7 +5462,7 @@ fn ledger() -> Vec<Row> {
             // the planner's `Unchanged` answer the command directly prints success
             // over a file a peer already replaced.
             name: r#"set-default-unchanged-path-skips-cas"#,
-            path: r#"crates/agent-vm/src/boot_image/upgrade.rs"#,
+            path: r#"crates/agent-vm/src/upgrade.rs"#,
             old: r#"    store.save(snapshot, bytes)
 }"#,
             new: r#"    if plan.bytes().is_none() {
@@ -5485,7 +5485,7 @@ fn ledger() -> Vec<Row> {
             // command refuses it with its own value-free advice instead of the OCI
             // grammar's. A generic refusal keeps the exit status and loses the reason.
             name: r#"set-default-source-delegation-generic-refusal"#,
-            path: r#"crates/agent-vm/src/boot_image/upgrade.rs"#,
+            path: r#"crates/agent-vm/src/upgrade.rs"#,
             old: r#"        if is_source_delegation(raw) {
             return Err(SOURCE_DELEGATION_REASON);
         }"#,
@@ -5508,7 +5508,7 @@ fn ledger() -> Vec<Row> {
             // operator is told a ref could not be pulled rather than that every
             // approval in the store is unreadable.
             name: r#"set-default-pending-marker-check-ignored"#,
-            path: r#"crates/agent-vm/src/boot_image/upgrade.rs"#,
+            path: r#"crates/agent-vm/src/upgrade.rs"#,
             old: r#"    if store.removal_pending()? {
         bail!(
             "config: {}: {}",
