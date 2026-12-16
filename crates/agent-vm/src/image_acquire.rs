@@ -2045,8 +2045,9 @@ pub(crate) fn gate_before_sdk_consume() -> anyhow::Result<()> {
     gate::checkpoint(gate::Stage::BeforeSdkConsume)
 }
 
-/// Debug-seam checkpoint after the SDK create call returned, before the barrier
-/// is released.
+/// Debug-seam checkpoint after the SDK create call returned; the image barrier
+/// and credential sessions are already released at the common SDK-return
+/// boundary, before this checkpoint.
 pub(crate) fn gate_create_returned() -> anyhow::Result<()> {
     gate::checkpoint(gate::Stage::CreateReturned)
 }

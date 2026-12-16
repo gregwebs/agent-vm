@@ -311,7 +311,7 @@ impl Fixture {
             .expect("a project directory");
         let store = StoreHandle::at_for_tests(&root.path().join("store"));
         let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-        let allowances = LiveAllowances::new(&project, store, plan);
+        let allowances = LiveAllowances::new(&project, store, plan, &[]);
         let refusals = LiveRefusals::new(
             SessionRefusals::new(SessionInfo {
                 id: session(),

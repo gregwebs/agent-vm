@@ -151,19 +151,23 @@ launcher, entries are removed from memory only when the runtime confirms
 
 * Confirmed: new connections are refused at the new revision; connections already
   open keep running, which is what a policy replacement does.
-* Unconfirmed (`SandboxStarting`, `RuntimeUnsupported`, `RuntimeFailed`,
-  `PolicyNotDerivable`, `BootPending`, or a socket that does not answer): the
-  record is still deleted, memory is unchanged, the session is named with its
-  state, the command says that stopping the session is the guaranteed hard cut,
-  and it exits `1`.
+* Queued: removing a queued (`revision: None`) entry needs no swap and reports
+  `Revoked { revision: None }` (subject to the derived policy still being
+  expressible, otherwise `PolicyNotDerivable`).
+* Unconfirmed (`SandboxStarting` for a confirmed revoke before attachment,
+  subject to derivability; `RuntimeUnsupported`, `RuntimeFailed`,
+  `PolicyNotDerivable`, or a socket that does not answer): the record is still
+  deleted, memory is unchanged, the session is named with its state, the command
+  says that stopping the session is the guaranteed hard cut, and it exits `1`.
 * `still_effective` is a fact about the **derived policy**, so a launch's own
   `--allow-egress` (or the user `[network]`) grant is never claimed revoked: a
   destination no allowance names, and that nothing else admits, is reported as
   *not an allowance of this session* — never as "not in force" — and with no
   revision, because no swap was made.
-* A revoke that needs a swap is refused while the boot queue is still pending
-  (`BootPending`): a swap then would carry entries the flush has not confirmed,
-  and the flush is the only writer of that policy.
+* `Unconfirmed { BootPending }` is retained only as a split-seam defensive case
+  (the test-only `attach_updater` can construct `updater: Some, queued_for_boot:
+  true`), not an admitted production outcome: the single-lock `attach_and_flush`
+  leaves no `op_lock` window in an attached-but-pending state.
 
 ### 8. An older runtime gets a next-launch record
 
@@ -181,16 +185,84 @@ their state (`running`, `running (no control socket)`, `not responding`, `ended`
 `ended (unclean)`) before and after the change, and told that only a relaunch
 changes them. There is no `--all-sessions` and no broadcast; that is #558.
 
-A grant that arrives between `LiveSession::start` and `follow(&sandbox)` — and any
-grant or revoke that needs a swap while the queue is still pending — is
-**queued or deferred** (`revision: None`) and reported with wording that promises
-nothing before the flush runs. `follow` attaches the runtime synchronously and
-flushes the queue: success promotes the entries to the runtime's revision; failure
-drops every queued entry and restores the plan the runtime last **accepted** (not
-the boot plan, which an intervening accepted swap would make a lie), and prints one
-notice per destination saying it was not applied and whether a project record still
-carries it to the next launch. Because no swap may carry an unconfirmed entry, a
-failed flush can never leave memory denying an allowance the sandbox enforces.
+Publication permits connection but does not itself decide the grant outcome.
+Admission is cut at the single `op_lock` acquisition in `attach_and_flush`: it
+checks `ending`, installs the updater, and runs the private locked flush body,
+which rechecks the queue and makes no updater call when it is empty. `follow`
+schedules that transition without waiting for the drain. A fresh derivable grant
+that acquires `op_lock` before the cutover queues (`QueuedForBoot`, `revision:
+None`) subject to the existing preconditions, and one admitted after the cutover
+uses the live path. A project grant writes its durable record before queueing
+and refuses `Store` if the write fails, while a post-cutover project grant
+writes its record after runtime confirmation or reports `AppliedNotRecorded`;
+`Unsupported` returns `NextLaunch` only if the follow-up record write succeeds;
+a failed live swap returns `RuntimeFailed` and writes no record. Duplicates go
+through `settle_existing` with no swap promise. A queued (`revision: None`)
+revoke needs no swap and reports `Revoked { revision: None }`; a confirmed
+revoke before attachment reports `SandboxStarting` (subject to derivability);
+after cutover it performs the live swap or returns the existing unconfirmed or
+runtime-failure result. `Unconfirmed { BootPending }` remains only as a
+split-seam defensive case (the test-only `attach_updater` can create `updater:
+Some, queued_for_boot: true`), not an admitted production outcome.
+
+Both `attach_and_flush` and `end_mutations_and_settle` submit controller
+warnings through one shared nonblocking `submit_warnings` seam while `op_lock`
+is held and after the state mutex is released; production detaches stderr and
+tests observe submission at that seam. Abandonment, updater installation, and
+irrevocable admission of an updater dispatch, a no-dispatch project store write,
+a post-write live-table commit or metadata change, or one notice batch share one
+ordering point: abandonment never takes `op_lock` or waits on SDK/stderr I/O, an
+admitted SDK call may complete, and an admitted notice batch submits all its
+entries. A socket request that loses to abandonment at a no-dispatch project
+write is refused without writing, while an authorized prompt answer may still
+record once for the next launch; a confirmed live swap keeps its session-side
+commit, but a later promotion or metadata change is fenced and reports the
+original receipt, the confirmed `AppliedNotRecorded` result, or the duplicate
+store failure instead. An attach-wins failed flush submits one
+notice per dropped entry before releasing `op_lock`, so teardown cannot pass
+settlement before submission. Ordinary teardown (`finish`) calls
+`end_mutations_and_settle`, which sets `ending` and runs the same idempotent
+locked ended-drop helper under one `op_lock` acquisition: when it wins the lock
+before the scheduled task it drops every pending entry with one notice submitted
+per entry at that seam (reporting that a project grant was recorded when
+queued and future launches use the current store),
+restores `plan`/`policy` to the immutable boot baseline, installs no updater and
+makes no updater call; the delayed task later sees `ending` and an empty queue
+and no-ops. Ended discard restores baseline/policy only when it discarded an
+actual queue; adopted/confirmed entries stay and an empty-queue call leaves the
+current plan unchanged. An ended attachment makes no updater call. A late
+authorized prompt grant (`grant_unless_answered`, which bypasses the ending gate)
+never requeues a session entry: project scope writes the durable record and
+returns `NextLaunch` with a session-ending reason; session scope returns
+`Refused { SessionEnding }`.
+
+While a queue is pending `queued_for_boot` blocks every accepted swap, so a
+failed still-pending flush can only restore the boot baseline (revision 1) and a
+flush that finds no queue makes no updater call and cannot roll back an accepted
+swap. A failed flush drops every queued entry with one notice per destination
+saying it was not applied; for a project entry the notice reports the proven
+fact that the grant was recorded when queued and that future launches use the
+current store. Settlement and notice *submission* are guaranteed only when
+`finish` executes settlement to completion before teardown cancellation or
+timeout (the teardown backstop is a warning, not a cleanup failure); stderr
+delivery through the detached notice writer remains best-effort and may be lost
+at exit. Cancelling `finish` before settlement completes signals attachment
+abandonment immediately, without waiting on `op_lock` or later in
+`LiveSession::Drop`: abandonment is terminal for new session-local mutations
+(grants refuse `SessionEnding`, revokes report `SessionEnding`), updater
+installation, further updater dispatch, and notice batches, while normal
+lock-winner settlement and late authorized project-only prompt recording remain
+unchanged. Launches that bypass teardown (abort before `follow`, legacy post-
+`follow` errors returning without `finish`, or `finish` cancelled/timed out
+before settlement) fall back to `LiveSession::Drop`, which never awaits
+`op_lock`, does not settle the queue, and emits no per-entry notice: queued
+session entries disappear with the session, durable project records remain for
+the next launch, and a success exit does not imply settlement. A launch whose
+`finish` completes settlement leaves no silently stranded queue entry. `finish`
+retains its bounded awaited final persistence wait and status-gated notifier;
+only `Drop` performs the unawaited best-effort final post. Because no swap may
+carry an unconfirmed entry, a failed flush can never leave memory denying an
+allowance the sandbox enforces.
 
 ## Alternatives rejected
 

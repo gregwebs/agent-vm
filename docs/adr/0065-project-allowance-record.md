@@ -114,9 +114,10 @@ Three things had to be settled together, because each constrains the others:
    refusals this feature adds; `mount::prepare` runs before the reader, so they
    pre-empt any notice.
 
-7. **The record joins one computation, at boot.** `run::launch` reads the store
-   **after** `LiveSession::start` (ADR-0064 AC9) and **before** the egress
-   notices, and hands the set to `EgressAuthority::set_recorded`, which replaces
+7. **The record joins one computation, at boot.** `SessionEgress::boot` reads the
+   store through `LiveSession::start_with` **after** the control socket is
+   published (ADR-0064 AC9) and **before** the egress notices, and hands the set
+   to `EgressAuthority::set_recorded`, which replaces
    the recorded set and recomputes `effective = configured ∪ recorded`. Every
    derived view — rules, intercepted ports, the TLS on/off decision, request
    coverage, notices — reads `effective`, so a recorded entry contributes
@@ -126,7 +127,9 @@ Three things had to be settled together, because each constrains the others:
    exception, below: a **recorded hostname** under a host HTTP proxy is skipped
    with one notice where a *configured* hostname refuses the launch (decision 5
    requires the launch to survive), and `hostname_authority` reads the configured
-   tiers on purpose.
+   tiers on purpose. Provenance is `Option<PathBuf>`: `None` means no store path
+   is available for this launch (for example `$HOME` unset), not "no allowance
+   file"; an absent file can still carry `Some(path)` and emits no notice.
 
 ## The guarantee
 

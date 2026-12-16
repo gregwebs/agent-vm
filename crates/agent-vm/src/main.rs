@@ -99,6 +99,7 @@ mod secret_store;
 mod secrets;
 mod session;
 mod session_control;
+mod session_egress;
 mod session_runner;
 mod setup;
 mod shell;

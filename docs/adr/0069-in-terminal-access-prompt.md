@@ -131,9 +131,13 @@ The prompt calls `LiveAllowances::grant_unless_answered`: the same handler the
 control socket uses, under the same operation lock, with one extra precondition —
 a destination this session already holds or has recorded for the next launch is
 reported as answered elsewhere instead of granted again. That is what stops a
-queued `p` from promoting a CLI `s`. The grant is spawned and waited for at most
-40 s; it is never cancelled, so an authorised project record can appear late, and
-if it does the prompt says the change was not confirmed (R29).
+queued `p` from promoting a CLI `s`. Attachment and boot-queue flushing share
+that same operation lock, serialized with grants/revokes and socket requests. The
+grant is spawned and waited for at most 40 s; it is never cancelled, so an
+authorised project record can appear late, and if it does the prompt says the
+change was not confirmed (R29). A late authorized prompt grant after ended
+attachment writes its project record for the next launch without requeueing a
+session entry (session scope is refused with `SessionEnding`).
 
 ### The setting
 

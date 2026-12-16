@@ -36,10 +36,35 @@ pub(crate) async fn start_live(session: &ProjectSession) -> LiveSession {
             store,
             plan,
             ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
         },
     )
-    .await
 }
+/// Like [`start_live`], but exposes a clone of the store handle's write counter.
+fn start_live_with_store(
+    session: &ProjectSession,
+) -> (LiveSession, crate::allowances::StoreHandle) {
+    let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir)
+        .expect("a captured project");
+    let store =
+        crate::allowances::StoreHandle::at_for_tests(&session.project_dir.join("allowances-store"));
+    let handle = store.clone();
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    let live = LiveSession::start(
+        session,
+        LiveSetup {
+            project: &project,
+            store,
+            plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    );
+    (live, handle)
+}
+
 const BASE_MS: i64 = 1_760_000_000_000;
 
 /// A refused `tls-sni` record for `port`, one second after the last.
@@ -79,9 +104,6 @@ struct Harness {
     _root: tempfile::TempDir,
     live: Arc<LiveRefusals>,
     allowances: Arc<crate::allowances::LiveAllowances>,
-    /// The cell `record_narrowing` would fill, so a test can set it and read the
-    /// answer change.
-    narrowing: Arc<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>,
     socket: PathBuf,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -105,22 +127,23 @@ impl Harness {
         let store =
             crate::allowances::StoreHandle::at_for_tests(&root.path().join("allowances-store"));
         let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-        let allowances = crate::allowances::LiveAllowances::new(&project, store, plan);
-        let narrowing =
-            Arc::<std::sync::OnceLock<crate::effective_egress::EgressNarrowing>>::default();
+        let allowances = crate::allowances::LiveAllowances::new(&project, store, plan, &[]);
+        let narrowing = Arc::new(crate::effective_egress::EgressNarrowing {
+            credential_rules: true,
+            github_repos: vec!["owner/repo".to_owned()],
+        });
         let (stop, receiver) = watch::channel(false);
         let task = tokio::spawn(serve(
             listener,
             Arc::clone(&live),
             Arc::clone(&allowances),
-            Arc::clone(&narrowing),
+            narrowing,
             receiver,
         ));
         Self {
             _root: root,
             live,
             allowances,
-            narrowing,
             socket,
             stop,
             task,
@@ -936,15 +959,89 @@ async fn a_failed_publish_leaves_no_hidden_name() {
     let hidden = Hidden::bind(&dir, &id).unwrap();
     // The rename cannot land on a directory.
     std::fs::create_dir(dir.socket_path(&id)).unwrap();
-    let error = hidden
-        .publish()
-        .expect_err("the rename cannot land")
-        .to_string();
+    let error = match hidden.publish() {
+        Ok(_) => panic!("the rename cannot land"),
+        Err(error) => error.to_string(),
+    };
     assert!(error.contains("deadbeef.sock"), "{error}");
     assert!(
         !Hidden::tmp_path(&dir, &id).exists(),
         "the hidden name is gone"
     );
+}
+
+/// The staged bind arms its path guard immediately after our own `bind(2)`
+/// succeeds: a later failure unlinks only our hidden tmp, a colliding name
+/// belonging to another process is never unlinked, and the reservation redraws
+/// away from that occupied candidate deterministically.
+#[tokio::test]
+async fn post_bind_failure_after_arm_and_addrinuse_collision() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
+
+    // A forced post-bind failure after the guard is armed drops the guard and
+    // unlinks the hidden tmp this process created.
+    let failed_id = SessionId::parse("deadbeef").unwrap();
+    let error = match Hidden::bind_staged(
+        &dir,
+        &failed_id,
+        Some(std::io::Error::other("injected post-bind failure")),
+    ) {
+        Ok(_) => panic!("the injected post-bind failure must fail the bind"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("injected post-bind failure"),
+        "{error}"
+    );
+    assert!(
+        !Hidden::tmp_path(&dir, &failed_id).exists(),
+        "the armed guard unlinked the hidden tmp"
+    );
+
+    // A successful bind has close-on-exec and nonblocking set on both the
+    // creation and listener-conversion paths.
+    let live_id = SessionId::parse("0badf00d").unwrap();
+    let hidden = Hidden::bind(&dir, &live_id).unwrap();
+    super::verify_socket_flags(&hidden.listener).expect("CLOEXEC and NONBLOCK are set");
+    assert!(Hidden::tmp_path(&dir, &live_id).exists());
+    drop(hidden);
+    assert!(!Hidden::tmp_path(&dir, &live_id).exists());
+
+    // An occupied hidden name makes bind fail with AddrInUse and is left intact:
+    // no guard armed, nothing unlinked.
+    let occupied_id = SessionId::parse("cafebabe").unwrap();
+    let occupied_path = Hidden::tmp_path(&dir, &occupied_id);
+    std::fs::write(&occupied_path, b"occupied").unwrap();
+    let error = match Hidden::bind(&dir, &occupied_id) {
+        Ok(_) => panic!("binding an occupied hidden name must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+    assert_eq!(std::fs::read(&occupied_path).unwrap(), b"occupied");
+
+    // The reservation redraws from the forced occupied candidate to the next ID.
+    let free_id = SessionId::parse("abc12345").unwrap();
+    let mut draws = vec![occupied_id.clone(), free_id.clone()].into_iter();
+    let reserved = dir
+        .reserve_drawn_for_tests(
+            0,
+            1,
+            true,
+            || draws.next().unwrap(),
+            |id| Hidden::bind(&dir, id),
+        )
+        .unwrap()
+        .expect("a reservation after the redraw");
+    assert_eq!(reserved.snapshot.info.id, free_id);
+    assert_eq!(
+        std::fs::read(&occupied_path).unwrap(),
+        b"occupied",
+        "the colliding name still belongs to its owner"
+    );
+    assert!(Hidden::tmp_path(&dir, &free_id).exists());
+    drop(reserved);
+    assert!(!Hidden::tmp_path(&dir, &free_id).exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,11 +1393,19 @@ async fn a_mismatched_error_reply_reports_a_bounded_code() {
     served.await.unwrap();
 }
 
-/// #631: the reply carries what the credential overlay narrowed, and nothing
-/// until the launch records it.
+/// #631: the reply carries the narrowing fixed when the session started, and
+/// never mutates afterward.
 #[tokio::test]
-async fn egress_carries_the_recorded_narrowing() {
+async fn egress_carries_the_narrowing_fixed_at_session_start() {
     let harness = Harness::new().await;
+    let expected = crate::effective_egress::EgressNarrowing {
+        credential_rules: true,
+        github_repos: vec!["owner/repo".to_owned()],
+    };
+    assert_ne!(
+        expected,
+        crate::effective_egress::EgressNarrowing::default()
+    );
     let ask = || async {
         match egress(&harness.socket).await.expect("an egress answer") {
             EgressAnswer::Egress(egress) => egress.narrowing,
@@ -1309,24 +1414,8 @@ async fn egress_carries_the_recorded_narrowing() {
             }
         }
     };
-    assert_eq!(
-        ask().await,
-        crate::effective_egress::EgressNarrowing::default()
-    );
-    harness
-        .narrowing
-        .set(crate::effective_egress::EgressNarrowing {
-            credential_rules: true,
-            github_repos: vec!["owner/repo".to_owned()],
-        })
-        .expect("nothing set it yet");
-    assert_eq!(
-        ask().await,
-        crate::effective_egress::EgressNarrowing {
-            credential_rules: true,
-            github_repos: vec!["owner/repo".to_owned()],
-        }
-    );
+    assert_eq!(ask().await, expected);
+    assert_eq!(ask().await, expected, "the narrowing does not change");
     harness.shutdown().await;
 }
 
@@ -1587,9 +1676,10 @@ async fn grant_before_follow_is_queued_for_boot_and_applied_or_dropped_with_noti
     let warnings = harness.allowances.flush_queued().await;
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(
-        warnings
-            .iter()
-            .any(|line| line.contains("still carries it to the next launch")),
+        warnings.iter().any(
+            |line| line.contains("project grant was recorded when queued")
+                && line.contains("future launches use the current store")
+        ),
         "{warnings:?}"
     );
     assert!(
@@ -2222,7 +2312,8 @@ async fn the_session_s_own_answer_is_not_refused_by_its_own_ending() {
             .is_some()
     );
     let entry_id = refusals.snapshot().entries[0].id.clone();
-    live.allowances().end_mutations().await;
+    let submit: crate::allowances::AllowanceNoticeSubmitter = Arc::new(|_: &str| {});
+    live.allowances().end_mutations_and_settle(&submit).await;
     let grant = live
         .allowances()
         .grant_unless_answered(
@@ -3326,4 +3417,1780 @@ async fn ignores_probe_completion_order_cannot_change_the_answer() {
             assert_eq!(discovery.log, LogObservation::InitiallyAbsent);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// #874 checkpoint 1: boot-to-runtime cutover lifecycle tests
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct SubmittedNotice {
+    warning: String,
+    op_lock_held: bool,
+    state_mutex_available: bool,
+}
+
+fn notice_observer(
+    allowances: &Arc<crate::allowances::LiveAllowances>,
+) -> (Arc<std::sync::Mutex<Vec<SubmittedNotice>>>, SessionObserver) {
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    let controller = Arc::clone(allowances);
+    let observer: SessionObserver = Box::new(move |observation| {
+        if let Observation::AllowanceNotice(warning) = observation {
+            let (op_lock_held, state_mutex_available) =
+                controller.notice_submission_lock_state_for_tests();
+            seen.lock().unwrap().push(SubmittedNotice {
+                warning: warning.to_owned(),
+                op_lock_held,
+                state_mutex_available,
+            });
+        }
+    });
+    (observed, observer)
+}
+
+fn notice_warnings(submitted: &[SubmittedNotice]) -> Vec<String> {
+    submitted
+        .iter()
+        .map(|entry| entry.warning.clone())
+        .collect()
+}
+
+fn assert_submission_lock_boundary(submitted: &[SubmittedNotice]) {
+    for notice in submitted {
+        assert!(
+            notice.op_lock_held,
+            "the allowance notice {:?} was submitted after op_lock was released: op_lock must remain held when each allowance notice is submitted",
+            notice.warning
+        );
+        assert!(
+            notice.state_mutex_available,
+            "the allowance notice {:?} was submitted while the state mutex was held: the state mutex must be released before each allowance notice is submitted",
+            notice.warning
+        );
+    }
+}
+
+fn project_store_dir(session: &ProjectSession) -> PathBuf {
+    session.project_dir.join("allowances-store")
+}
+
+fn project_record_destinations(session: &ProjectSession) -> Vec<String> {
+    let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir).unwrap();
+    let view = crate::allowances::ProjectView::at_dir_for_tests(
+        &project_store_dir(session),
+        &crate::image_pin::ProjectId::of(&project),
+    );
+    view.allowances()
+        .destinations()
+        .map(|destination| destination.to_string())
+        .collect()
+}
+
+async fn delete_project_record(session: &ProjectSession, destination: &str) -> bool {
+    let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir).unwrap();
+    let record = crate::allowances::ProjectRecord::new(
+        crate::allowances::StoreHandle::at_for_tests(&project_store_dir(session)),
+        &project,
+    );
+    let destination = crate::egress_policy::Allowance::parse(destination).unwrap();
+    record.forget(&destination).await.unwrap()
+}
+
+async fn queue_grant(
+    socket: &std::path::Path,
+    destination: &str,
+    scope: crate::allowances::AllowanceScope,
+) {
+    let queued = crate::session_control::grant(socket, Some(destination), scope)
+        .await
+        .unwrap();
+    assert!(
+        matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+}
+
+fn no_dropped_rows(egress: &crate::effective_egress::EffectiveEgress, dropped: &[&str]) {
+    for row in &egress.rows {
+        let cell = row.destination.cell();
+        for destination in dropped {
+            assert!(!cell.contains(destination), "{cell} in {egress:?}");
+        }
+    }
+}
+
+/// Teardown wins `op_lock` before the scheduled attach task runs: `finish` drops
+/// the pending queue with one submitted notice per entry, restores the baseline,
+/// and the delayed task later no-ops without duplicate submissions.
+#[tokio::test]
+async fn teardown_wins_op_lock_settles_pending_queue_and_submits_notices() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.30/32]:443";
+    let project_dest = "tcp://[198.51.100.31/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+
+    let mut gate = live.arm_scheduled_attach_gate();
+    let calls = Arc::new(AtomicUsize::new(0));
+    live.schedule_allowance_attach_for_tests(counting_updater(Arc::clone(&calls)));
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+
+    tokio::time::timeout(Duration::from_secs(10), live.finish())
+        .await
+        .expect("finish does not wait for the scheduled attach task");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the updater was never called"
+    );
+    let snapshot = live.allowances().snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    let egress = live.allowances().effective_egress(Default::default());
+    no_dropped_rows(&egress, &["203.0.113.30", "198.51.100.31"]);
+
+    let submitted = observed.lock().unwrap().clone();
+    assert_eq!(
+        submitted.len(),
+        2,
+        "one submission per entry: {submitted:?}"
+    );
+    assert_submission_lock_boundary(&submitted);
+    let warnings = notice_warnings(&submitted);
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("203.0.113.30") && line.contains("no project record")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|line| line.contains("198.51.100.31")
+            && line.contains("project grant was recorded when queued")
+            && line.contains("future launches use the current store")),
+        "{warnings:?}"
+    );
+
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the delayed attach task completes after release");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the delayed attach task made no updater call"
+    );
+    assert_eq!(
+        observed.lock().unwrap().len(),
+        2,
+        "the delayed attach task submitted no duplicate notice"
+    );
+}
+
+/// Attach wins `op_lock` and its updater fails: the attach task submits one
+/// notice per dropped entry at the shared seam before releasing the lock, so
+/// `finish` cannot pass settlement before submission and submits no duplicate.
+#[tokio::test]
+async fn attach_wins_failed_flush_submits_notices_before_finish_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.32/32]:443";
+    let project_dest = "tcp://[198.51.100.33/32]:443";
+    for (dest, scope) in [
+        (session_dest, crate::allowances::AllowanceScope::Session),
+        (project_dest, crate::allowances::AllowanceScope::Project),
+    ] {
+        queue_grant(&socket, dest, scope).await;
+    }
+
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_updater = Arc::clone(&calls);
+    let updater: crate::allowances::PolicyUpdater = Arc::new(move |_policy| {
+        let entered_tx = entered_tx.clone();
+        let mut release_rx = release_rx.clone();
+        let calls = Arc::clone(&calls_in_updater);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = entered_tx.send(true);
+            let _ = release_rx.wait_for(|released| *released).await;
+            Err(microsandbox::MicrosandboxError::ControlStateChanged)
+        })
+    });
+
+    let mut gate = live.arm_scheduled_attach_gate();
+    live.schedule_allowance_attach_for_tests(updater);
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+    gate.release();
+    let _ = tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("the updater is running while holding op_lock");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish was polled and is waiting on op_lock while the flush runs"
+    );
+    let _ = release_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .expect("finish completes after the failed flush releases op_lock");
+
+    let submitted = observed.lock().unwrap().clone();
+    assert_eq!(
+        submitted.len(),
+        2,
+        "one submission per entry: {submitted:?}"
+    );
+    assert_submission_lock_boundary(&submitted);
+    let warnings = notice_warnings(&submitted);
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("203.0.113.32") && line.contains("no project record")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|line| line.contains("198.51.100.33")
+            && line.contains("project grant was recorded when queued")
+            && line.contains("future launches use the current store")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the updater ran exactly once"
+    );
+    let snapshot = live.allowances().snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    let egress = live.allowances().effective_egress(Default::default());
+    no_dropped_rows(&egress, &["203.0.113.32", "198.51.100.33"]);
+
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the scheduled attach task completes");
+    assert_eq!(
+        observed.lock().unwrap().len(),
+        2,
+        "finish submitted no duplicate notice"
+    );
+}
+
+/// Attach-failure notices observed with no competing `finish` waiter: a
+/// `try_lock` probe must see `op_lock` still held, so an unlock-before-submit
+/// regression cannot hide behind a queued waiter acquiring the permit.
+#[tokio::test]
+async fn attach_failed_flush_notices_hold_op_lock_without_a_finish_waiter() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.34/32]:443";
+    let project_dest = "tcp://[198.51.100.35/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_updater = Arc::clone(&calls);
+    let updater: crate::allowances::PolicyUpdater = Arc::new(move |_policy| {
+        let entered_tx = entered_tx.clone();
+        let mut release_rx = release_rx.clone();
+        let calls = Arc::clone(&calls_in_updater);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = entered_tx.send(true);
+            let _ = release_rx.wait_for(|released| *released).await;
+            Err(microsandbox::MicrosandboxError::ControlStateChanged)
+        })
+    });
+
+    let mut gate = live.arm_scheduled_attach_gate();
+    live.schedule_allowance_attach_for_tests(updater);
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+    gate.release();
+    let _ = tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("the updater is running while holding op_lock");
+    let _ = release_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the scheduled attach task completes without teardown");
+
+    let submitted = observed.lock().unwrap().clone();
+    assert_eq!(
+        submitted.len(),
+        2,
+        "one submission per entry: {submitted:?}"
+    );
+    assert_submission_lock_boundary(&submitted);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let snapshot = live.allowances().snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+/// Dropping the owner without `finish` abandons the gated scheduled attach
+/// without waiting on `op_lock`: the task stops with no updater call or notice,
+/// the socket is unlinked, and the durable project record remains.
+#[tokio::test]
+async fn dropped_session_abandons_scheduled_attach_without_updater_call_or_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let socket_path = socket.clone();
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.36/32]:443";
+    let project_dest = "tcp://[198.51.100.37/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()]
+    );
+
+    let mut gate = live.arm_scheduled_attach_gate();
+    let calls = Arc::new(AtomicUsize::new(0));
+    live.schedule_allowance_attach_for_tests(counting_updater(Arc::clone(&calls)));
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+    assert!(socket_path.exists());
+
+    drop(live);
+    assert!(!socket_path.exists(), "drop unlinks the published socket");
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the abandoned attach task stops after release");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the abandoned task made no updater call"
+    );
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "the abandoned task submitted no notice: {:?}",
+        observed.lock().unwrap()
+    );
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()],
+        "the durable project record remains"
+    );
+}
+
+/// Cancelling `finish` while it waits on an in-flight attach's `op_lock`
+/// abandons late submission: releasing the updater with a failure makes no
+/// second call and submits no notice, while the durable project record remains.
+#[tokio::test]
+async fn cancelled_finish_fences_late_attach_failure_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.38/32]:443";
+    let project_dest = "tcp://[198.51.100.39/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()]
+    );
+
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+    let (returned_tx, mut returned_rx) = watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_updater = Arc::clone(&calls);
+    let updater: crate::allowances::PolicyUpdater = Arc::new(move |_policy| {
+        let entered_tx = entered_tx.clone();
+        let mut release_rx = release_rx.clone();
+        let returned_tx = returned_tx.clone();
+        let calls = Arc::clone(&calls_in_updater);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = entered_tx.send(true);
+            let _ = release_rx.wait_for(|released| *released).await;
+            let _ = returned_tx.send(true);
+            Err(microsandbox::MicrosandboxError::ControlStateChanged)
+        })
+    });
+
+    let mut gate = live.arm_scheduled_attach_gate();
+    live.schedule_allowance_attach_for_tests(updater);
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+    gate.release();
+    let _ = tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("the updater is running while holding op_lock");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish was polled and is waiting on op_lock while the flush runs"
+    );
+    drop(finish);
+    let _ = release_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), returned_rx.wait_for(|v| *v))
+        .await
+        .expect("the in-flight updater returned its failure");
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the attach task completes after cancellation");
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the updater ran exactly once"
+    );
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "no late notice is submitted after cancellation: {:?}",
+        observed.lock().unwrap()
+    );
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()],
+        "the durable project record remains"
+    );
+
+    let fresh = "tcp://[203.0.113.44/32]:443";
+    let refused = crate::session_control::grant(
+        &socket,
+        Some(fresh),
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await
+    .expect("the still-open socket answers");
+    assert_eq!(
+        refused,
+        crate::allowances::GrantResult::Refused {
+            reason: crate::allowances::GrantRefusalReason::SessionEnding
+        },
+        "a cancelled finish refuses a fresh session mutation"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the in-flight flush was the only updater call"
+    );
+    let snapshot = live.allowances().snapshot();
+    assert!(
+        snapshot.session.iter().all(
+            |entry| entry.destination != crate::egress_policy::Allowance::parse(fresh).unwrap()
+        ),
+        "the refused fresh mutation was not queued: {snapshot:?}"
+    );
+}
+
+/// Cancelling `finish` before the scheduled attach installs its updater leaves
+/// the session alive but terminal for mutations: releasing the attach install
+/// gate installs no updater, and a fresh socket grant is refused without a
+/// queued reply or updater call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_abandons_before_updater_install_and_refuses_fresh_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_attach = Arc::clone(&calls);
+    let mut install = live.allowances().arm_install_gate_for_tests();
+    let allowances = Arc::clone(live.allowances());
+    let submit = live.allowance_notice_submitter();
+    let attach = tokio::spawn(async move {
+        allowances
+            .attach_and_flush(counting_updater(calls_in_attach), &submit)
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), install.wait_entered())
+        .await
+        .expect("the attach reached updater installation");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused attach"
+    );
+    drop(finish);
+    install.release();
+    tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("the abandoned attach returns after the install gate")
+        .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an abandoned attach calls no updater"
+    );
+    assert!(
+        live.allowances()
+            .effective_egress(Default::default())
+            .policy_revision
+            .is_none(),
+        "an abandoned attach installs no updater"
+    );
+
+    let fresh = "tcp://[203.0.113.45/32]:443";
+    let refused = crate::session_control::grant(
+        &socket,
+        Some(fresh),
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await
+    .expect("the still-open socket answers");
+    assert_eq!(
+        refused,
+        crate::allowances::GrantResult::Refused {
+            reason: crate::allowances::GrantRefusalReason::SessionEnding
+        },
+        "a cancelled finish before attachment refuses a fresh session mutation"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the refused fresh mutation made no updater call"
+    );
+    let snapshot = live.allowances().snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+fn assert_deleted_project_notice(
+    submitted: &[SubmittedNotice],
+    session_dest: &str,
+    project_dest: &str,
+) {
+    assert_eq!(submitted.len(), 2, "one notice per entry: {submitted:?}");
+    let warnings = notice_warnings(submitted);
+    let recent_project: Vec<&String> = warnings
+        .iter()
+        .filter(|line| line.contains(project_dest))
+        .collect();
+    assert_eq!(recent_project.len(), 1, "{warnings:?}");
+    let project_line = recent_project[0];
+    assert!(
+        project_line.contains("project grant was recorded when queued")
+            && project_line.contains("future launches use the current store"),
+        "the notice reports the proven fact about the record: {project_line}"
+    );
+    assert!(
+        !project_line.contains("still carries") && !project_line.contains("next launch"),
+        "the notice makes no claim that the record is still present: {project_line}"
+    );
+    let recent_session: Vec<&String> = warnings
+        .iter()
+        .filter(|line| line.contains(session_dest))
+        .collect();
+    assert_eq!(recent_session.len(), 1, "{warnings:?}");
+    assert!(
+        recent_session[0].contains("no project record was written"),
+        "{}",
+        recent_session[0]
+    );
+}
+
+/// A record deleted between queueing and settlement is not claimed as present
+/// by a failed-flush notice and is not recreated by settlement.
+#[tokio::test]
+async fn deleted_project_record_is_not_claimed_or_recreated_by_failed_flush() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.40/32]:443";
+    let project_dest = "tcp://[198.51.100.41/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()]
+    );
+    assert!(
+        delete_project_record(&session, project_dest).await,
+        "the queued project record is deleted before settlement"
+    );
+    assert!(project_record_destinations(&session).is_empty());
+
+    let failing: crate::allowances::PolicyUpdater = Arc::new(|_policy| {
+        Box::pin(async move { Err(microsandbox::MicrosandboxError::ControlStateChanged) })
+    });
+    let mut gate = live.arm_scheduled_attach_gate();
+    live.schedule_allowance_attach_for_tests(failing);
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_started())
+        .await
+        .expect("the scheduled attach task reached the gate");
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_completed())
+        .await
+        .expect("the failed flush completes");
+
+    let submitted = observed.lock().unwrap().clone();
+    assert_deleted_project_notice(&submitted, session_dest, project_dest);
+    assert!(
+        project_record_destinations(&session).is_empty(),
+        "settlement did not recreate the deleted record"
+    );
+}
+
+/// Teardown discard after a delete reports the same proven fact and does not
+/// recreate the record.
+#[tokio::test]
+async fn deleted_project_record_is_not_claimed_or_recreated_by_teardown_discard() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let mut live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (observed, observer) = notice_observer(live.allowances());
+    live.observe_for_tests(observer);
+
+    let session_dest = "tcp://[203.0.113.42/32]:443";
+    let project_dest = "tcp://[198.51.100.43/32]:443";
+    queue_grant(
+        &socket,
+        session_dest,
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await;
+    queue_grant(
+        &socket,
+        project_dest,
+        crate::allowances::AllowanceScope::Project,
+    )
+    .await;
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![project_dest.to_owned()]
+    );
+    assert!(
+        delete_project_record(&session, project_dest).await,
+        "the queued project record is deleted before teardown"
+    );
+    assert!(project_record_destinations(&session).is_empty());
+
+    live.finish().await;
+
+    let submitted = observed.lock().unwrap().clone();
+    assert_deleted_project_notice(&submitted, session_dest, project_dest);
+    assert!(
+        project_record_destinations(&session).is_empty(),
+        "teardown did not recreate the deleted record"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #874 checkpoint 4: RAII socket owner abandonment and unwind cleanup
+// ---------------------------------------------------------------------------
+
+fn has_published_socket(dir: &SessionsDir) -> bool {
+    std::fs::read_dir(dir.path())
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".sock"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Dropping a hidden bind, a published socket, or `Running` unlinks exactly the
+/// path that stage owns; a panic inside a stage unwinds and unlinks too.
+#[tokio::test]
+async fn abandoned_hidden_bind_and_published_socket_are_unlinked() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = SessionsDir::open_or_create(&root.path().join("ab12cd34ef56.sessions")).unwrap();
+
+    let hidden_id = SessionId::parse("deadbeef").unwrap();
+    let hidden = Hidden::bind(&dir, &hidden_id).unwrap();
+    assert!(Hidden::tmp_path(&dir, &hidden_id).exists());
+    drop(hidden);
+    assert!(!Hidden::tmp_path(&dir, &hidden_id).exists());
+
+    let published_id = SessionId::parse("feedface").unwrap();
+    let published = Hidden::bind(&dir, &published_id)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert!(dir.socket_path(&published_id).exists());
+    drop(published);
+    assert!(!dir.socket_path(&published_id).exists());
+
+    let running_id = SessionId::parse("0badcafe").unwrap();
+    let published = Hidden::bind(&dir, &running_id).unwrap().publish().unwrap();
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = crate::project::ProjectDir::from_path_for_tests(&project_dir).unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+    let allowances = crate::allowances::LiveAllowances::new(
+        &project,
+        store,
+        crate::network::plan_for_tests(&[], false).live_policy_plan(None),
+        &[],
+    );
+    let running = published.into_running(
+        LiveRefusals::new(session(true)),
+        allowances,
+        Arc::new(crate::effective_egress::EgressNarrowing::default()),
+    );
+    assert!(dir.socket_path(&running_id).exists());
+    drop(running);
+    assert!(!dir.socket_path(&running_id).exists());
+
+    let unwind_id = SessionId::parse("cafed00d").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let hidden = Hidden::bind(&dir, &unwind_id).unwrap();
+        let _published = hidden.publish().unwrap();
+        panic!("stage unwind");
+    }));
+    assert!(result.is_err(), "the injected panic unwinds");
+    assert!(
+        !dir.socket_path(&unwind_id).exists(),
+        "the published path is unlinked on unwind"
+    );
+}
+
+/// A panic inside the synchronous `start_with` read closure unwinds through the
+/// published `SocketPath` guard and leaves no visible socket behind. This
+/// proves pre-handoff unlink only; post-transfer image -> credentials -> socket
+/// order is covered by the `prepare` drop-order tests.
+#[tokio::test]
+async fn pre_handoff_unwind_unlinks_published_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ =
+            LiveSession::start_with(&session, crate::ignores::DeclaredIgnores::default(), || {
+                panic!("pre-handoff prepare unwind");
+            });
+    }));
+    assert!(result.is_err(), "the prepare closure panic unwinds");
+    let dir = SessionsDir::open_or_create(&session.sessions_dir()).unwrap();
+    assert!(
+        !has_published_socket(&dir),
+        "no published socket survives the pre-handoff unwind"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #874 follow-up review 2: terminal mutation admission and wire compatibility
+// ---------------------------------------------------------------------------
+
+/// Finding 1 (queued): a project grant for an already-held queued entry pauses
+/// after its store write; cancelling `finish` wins admission, so the entry stays
+/// in the session table, no `QueuedForBoot`/`Applied` is reported, and the store
+/// was written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_leaves_queued_entry_unchanged_after_store_write() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store_writes) = start_live_with_store(&session);
+    let destination = "tcp://[203.0.113.70/32]:443";
+    let controller = Arc::clone(live.allowances());
+
+    let queued = controller
+        .grant(
+            Some(destination),
+            crate::allowances::AllowanceScope::Session,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(live.allowances());
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the project grant is paused after its store write");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        result,
+        crate::allowances::GrantResult::NextLaunch {
+            destination: destination.to_owned(),
+            recorded_ms: 1_000,
+            reason: crate::allowances::NextLaunchReason::SessionEnding,
+        },
+        "the abandoned grant reports only its durable result"
+    );
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.session[0].destination.to_string(), destination);
+    assert_eq!(snapshot.session[0].revision, None, "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    assert_eq!(
+        store_writes.record_writes_for_tests(),
+        1,
+        "one store write, no fallback rewrite"
+    );
+}
+
+/// Finding 1 (confirmed): the same post-write admission check on the confirmed
+/// retry branch leaves both tables unchanged and makes no updater call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_leaves_confirmed_entry_unchanged_after_store_write() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store_writes) = start_live_with_store(&session);
+    let destination = "tcp://[203.0.113.71/32]:443";
+    let controller = Arc::clone(live.allowances());
+    let calls = Arc::new(AtomicUsize::new(0));
+    controller.attach_updater(counting_updater(Arc::clone(&calls)));
+
+    let applied = controller
+        .grant(
+            Some(destination),
+            crate::allowances::AllowanceScope::Session,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(
+            applied,
+            crate::allowances::GrantResult::Applied { revision: 2, .. }
+        ),
+        "{applied:?}"
+    );
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(live.allowances());
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the confirmed-entry project grant is paused after its store write");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            crate::allowances::GrantResult::NextLaunch {
+                reason: crate::allowances::NextLaunchReason::SessionEnding,
+                ..
+            }
+        ),
+        "the abandoned confirmed-entry grant reports only its durable result: {result:?}"
+    );
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.session.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.session[0].revision, Some(2), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store_writes.record_writes_for_tests(), 1);
+}
+
+/// Finding 2: the pre-attach fresh project grant pauses after its only store
+/// write; abandonment wins, a concurrent delete removes the record, and the
+/// handler neither rewrites it nor changes the live tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_pre_attach_grant_does_not_rewrite_deleted_record() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let destination = "tcp://[203.0.113.72/32]:443";
+    let controller = Arc::clone(live.allowances());
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(live.allowances());
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the pre-attach project grant is paused after its store write");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir).unwrap();
+    let removed = crate::allowances::ProjectRecord::new(store.clone(), &project)
+        .forget(&crate::egress_policy::Allowance::parse(destination).unwrap())
+        .await
+        .unwrap();
+    assert!(removed, "the record was deleted before the handler resumed");
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            crate::allowances::GrantResult::NextLaunch {
+                reason: crate::allowances::NextLaunchReason::SessionEnding,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        store.record_writes_for_tests(),
+        1,
+        "the fallback reported the receipt instead of writing again"
+    );
+    assert!(
+        project_record_destinations(&session).is_empty(),
+        "the deleted record was not recreated"
+    );
+    let snapshot = controller.snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+/// Finding 2 (live branch): a socket grant refused at dispatch admission writes
+/// no record, while the authorized prompt answer still records once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_grant_dispatch_admission_separates_socket_refusal_from_prompt_recording() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let controller = Arc::clone(live.allowances());
+    let calls = Arc::new(AtomicUsize::new(0));
+    controller.attach_updater(counting_updater(Arc::clone(&calls)));
+    let destination = "tcp://[203.0.113.73/32]:443";
+    let refusals = live.refusals().expect("a session with a socket has a feed");
+
+    let mut gate = controller.arm_grant_dispatch_admission_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(live.allowances());
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the live grant is paused before dispatch admission");
+    controller.abandon_attachment();
+    gate.release();
+    let refused = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        refused,
+        crate::allowances::GrantResult::Refused {
+            reason: crate::allowances::GrantRefusalReason::SessionEnding,
+        },
+        "a socket request with no admitted dispatch is refused without a record"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.record_writes_for_tests(), 0);
+    assert!(project_record_destinations(&session).is_empty());
+
+    // The authorized prompt answer on an abandoned session still records once.
+    let mut refusal = record_now(443);
+    let NetworkLogEvent::Refusal(event) = &mut refusal.event else {
+        panic!("the helper builds a refusal");
+    };
+    event.site = microsandbox::logs::RefusalSite::TcpSyn;
+    event.dst_ip = Some("203.0.113.74".parse().unwrap());
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(&refusal, &mut dirty, crate::refusal::feed::now_ms())
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    let recorded = controller
+        .grant_unless_answered(
+            &refusals,
+            &id,
+            crate::allowances::AllowanceScope::Project,
+            3_000,
+        )
+        .await;
+    assert!(
+        matches!(
+            recorded,
+            crate::allowances::PromptGrant::Reached(crate::allowances::GrantResult::NextLaunch {
+                reason: crate::allowances::NextLaunchReason::SessionEnding,
+                ..
+            })
+        ),
+        "{recorded:?}"
+    );
+    assert_eq!(store.record_writes_for_tests(), 1);
+    assert_eq!(
+        project_record_destinations(&session),
+        vec!["tcp://[203.0.113.74/32]:443".to_owned()]
+    );
+}
+
+/// Finding 4: ordinary settlement sets `ending`, so a socket revoke of a
+/// confirmed entry is refused while `finish` is paused in its final persist and
+/// makes no updater call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socket_revoke_during_finish_persist_is_refused_without_updater_call() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let calls = Arc::new(AtomicUsize::new(0));
+    live.allowances()
+        .attach_updater(counting_updater(Arc::clone(&calls)));
+    let destination = "tcp://[203.0.113.75/32]:443";
+    let applied = crate::session_control::grant(
+        &socket,
+        Some(destination),
+        crate::allowances::AllowanceScope::Session,
+    )
+    .await
+    .expect("the grant answers");
+    assert!(
+        matches!(
+            applied,
+            crate::allowances::GrantResult::Applied { revision: 2, .. }
+        ),
+        "{applied:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let writer = live
+        .persister
+        .as_ref()
+        .expect("a session with a socket persists")
+        .handle();
+    assert!(
+        writer.hold_writer(crate::refusal::feed::FINAL_WAIT),
+        "the writer parks instead of taking the final job"
+    );
+    let revoke = async {
+        let refusals = live.refusals().expect("a session with a socket has a feed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while refusals.snapshot().ended_ms.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the teardown never reached its record"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let result = crate::session_control::revoke(
+            &socket,
+            destination,
+            crate::allowances::AllowanceScope::All,
+        )
+        .await
+        .expect("the control socket still answers");
+        writer.release_writer();
+        result
+    };
+    let ((), result) = tokio::join!(live.finish(), revoke);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused revoke made no updater call"
+    );
+    match result {
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: revoked,
+            reason,
+            ..
+        } => {
+            assert_eq!(revoked, destination);
+            assert!(
+                reason.line().contains("this session has ended"),
+                "the wire reply decodes to an existing reason carrying the ending sentence: {reason:?}"
+            );
+        }
+        other => panic!("expected an unconfirmed session-ending revoke, got {other:?}"),
+    }
+}
+
+#[allow(dead_code)]
+mod legacy {
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "reply", rename_all = "kebab-case")]
+    pub(super) enum Reply {
+        Grant { v: u32, result: GrantResult },
+        Revoke { v: u32, result: RevokeResult },
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum AllowanceScope {
+        Session,
+        Project,
+        All,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum GrantResult {
+        Applied {
+            destination: String,
+            revision: u64,
+            recorded_ms: i64,
+        },
+        AppliedNotRecorded {
+            destination: String,
+            revision: u64,
+            recorded_ms: i64,
+            message: String,
+        },
+        NextLaunch {
+            destination: String,
+            recorded_ms: i64,
+            reason: NextLaunchReason,
+        },
+        QueuedForBoot {
+            destination: String,
+            scope: AllowanceScope,
+            recorded_ms: i64,
+        },
+        Refused {
+            reason: GrantRefusalReason,
+        },
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum NextLaunchReason {
+        RuntimeUnsupported,
+        InterceptedPortsFixedAtLaunch,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum GrantRefusalReason {
+        HostProxyInUse,
+        InterceptedPortsFixedAtLaunch,
+        NotAllowable { message: String },
+        RuntimeFailed { message: String },
+        Store { message: String },
+        Full { limit: usize },
+        SessionEnding,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum RevokeResult {
+        Revoked {
+            destination: String,
+            scope: AllowanceScope,
+            revision: Option<u64>,
+            still_effective: bool,
+        },
+        NotInSession {
+            destination: String,
+            scope: AllowanceScope,
+            revision: Option<u64>,
+            still_effective: bool,
+        },
+        Unconfirmed {
+            destination: String,
+            scope: AllowanceScope,
+            reason: UnconfirmedReason,
+        },
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) enum UnconfirmedReason {
+        RuntimeUnsupported { message: String },
+        SandboxStarting,
+        RuntimeFailed { message: String },
+        PolicyNotDerivable { clause: String },
+        BootPending,
+    }
+}
+
+/// Finding 5: SessionEnding terminal mutation responses are serialized only in
+/// shapes the base closed decoder accepts, across every existing mutation
+/// version.
+#[tokio::test]
+async fn session_ending_mutation_replies_decode_with_legacy_closed_enums() {
+    let harness = Harness::new().await;
+    let submit: crate::allowances::AllowanceNoticeSubmitter = Arc::new(|_: &str| {});
+    harness.allowances.end_mutations_and_settle(&submit).await;
+    let destination = "tcp://[203.0.113.76/32]:443";
+    for version in 2..=4u32 {
+        // Socket grant after ending returns the existing SessionEnding refusal.
+        let grant_request = Request {
+            v: version,
+            op: "grant".to_owned(),
+            destination: Some(destination.to_owned()),
+            scope: Some("project".to_owned()),
+        };
+        let grant_reply =
+            super::mutations::handle_request(version, &grant_request, &harness.allowances).await;
+        let line = String::from_utf8(grant_reply.encode()).unwrap();
+        let decoded: legacy::Reply = serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!("v{version} grant reply not legacy-decodable: {line}: {error}")
+        });
+        assert!(
+            matches!(
+                decoded,
+                legacy::Reply::Grant {
+                    v,
+                    result: legacy::GrantResult::Refused {
+                        reason: legacy::GrantRefusalReason::SessionEnding
+                    }
+                } if v == version
+            ),
+            "{line}"
+        );
+
+        // Socket revoke after ending carries the existing RuntimeFailed reason.
+        let revoke_request = Request {
+            v: version,
+            op: "revoke".to_owned(),
+            destination: Some(destination.to_owned()),
+            scope: Some("all".to_owned()),
+        };
+        let revoke_reply =
+            super::mutations::handle_request(version, &revoke_request, &harness.allowances).await;
+        let line = String::from_utf8(revoke_reply.encode()).unwrap();
+        let decoded: legacy::Reply = serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!("v{version} revoke reply not legacy-decodable: {line}: {error}")
+        });
+        assert!(
+            matches!(
+                decoded,
+                legacy::Reply::Revoke {
+                    v,
+                    result: legacy::RevokeResult::Unconfirmed {
+                        reason: legacy::UnconfirmedReason::RuntimeFailed { message },
+                        ..
+                    }
+                } if v == version && message.contains("this session has ended")
+            ),
+            "{line}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+/// Finding 3: a paused post-write project grant that abandonment turns into a
+/// receipt is driven through the real mutation handler; its wire reply is
+/// legacy-decodable, so removing the handler's mapping call fails this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_write_project_grant_reply_decodes_with_legacy_closed_enums() {
+    let destination = "tcp://[203.0.113.77/32]:443";
+    for version in 2..=4u32 {
+        let harness = Harness::new().await;
+        let mut gate = harness.allowances.arm_store_post_write_gate_for_tests();
+        let request = Request {
+            v: version,
+            op: "grant".to_owned(),
+            destination: Some(destination.to_owned()),
+            scope: Some("project".to_owned()),
+        };
+        let allowances = Arc::clone(&harness.allowances);
+        let handling = tokio::spawn(async move {
+            super::mutations::handle_request(version, &request, &allowances).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .expect("the project grant is paused after its store write");
+        harness.allowances.abandon_attachment();
+        gate.release();
+        let reply = tokio::time::timeout(Duration::from_secs(5), handling)
+            .await
+            .expect("the handled grant completes")
+            .unwrap();
+        let line = String::from_utf8(reply.encode()).unwrap();
+        let decoded: legacy::Reply = serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!(
+                "v{version} post-write project grant reply not legacy-decodable: {line}: {error}"
+            )
+        });
+        assert!(
+            matches!(
+                decoded,
+                legacy::Reply::Grant {
+                    v,
+                    result: legacy::GrantResult::Refused {
+                        reason: legacy::GrantRefusalReason::SessionEnding
+                    }
+                } if v == version
+            ),
+            "{line}"
+        );
+        harness.shutdown().await;
+    }
+}
+
+/// Finding 1: a socket project grant parked at the pre-write admission gate is
+/// refused without a store write when cancelling `finish` wins abandonment; an
+/// authorized prompt answer parked at the same gate records once for the next
+/// launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_pre_write_gate_refuses_socket_write_and_allows_one_authorized_record() {
+    // Socket request: no write is admitted when abandonment wins first.
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let controller = Arc::clone(live.allowances());
+    let destination = "tcp://[203.0.113.80/32]:443";
+    let mut gate = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the socket project grant is paused before its store write");
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let refused = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert_eq!(
+        refused,
+        crate::allowances::GrantResult::Refused {
+            reason: crate::allowances::GrantRefusalReason::SessionEnding,
+        },
+        "the socket request loses write admission to abandonment"
+    );
+    assert_eq!(
+        store.record_writes_for_tests(),
+        0,
+        "the refused socket request wrote no project record"
+    );
+    assert!(project_record_destinations(&session).is_empty());
+    let snapshot = controller.snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+
+    // Authorized prompt answer: same pre-write gate schedule, one record.
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let refusals = live.refusals().expect("a session with a socket has a feed");
+    let controller = Arc::clone(live.allowances());
+    let mut refusal = record_now(443);
+    let NetworkLogEvent::Refusal(event) = &mut refusal.event else {
+        panic!("the helper builds a refusal");
+    };
+    event.site = microsandbox::logs::RefusalSite::TcpSyn;
+    event.dst_ip = Some("203.0.113.81".parse().unwrap());
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(&refusal, &mut dirty, crate::refusal::feed::now_ms())
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    let mut gate = controller.arm_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        let refusals = Arc::clone(&refusals);
+        let id = id.clone();
+        async move {
+            controller
+                .grant_unless_answered(
+                    &refusals,
+                    &id,
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the authorized prompt grant is paused before its store write");
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the authorized grant"
+    );
+    drop(finish);
+    gate.release();
+    let recorded = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the prompt grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            recorded,
+            crate::allowances::PromptGrant::Reached(crate::allowances::GrantResult::NextLaunch {
+                reason: crate::allowances::NextLaunchReason::SessionEnding,
+                ..
+            })
+        ),
+        "{recorded:?}"
+    );
+    assert_eq!(
+        store.record_writes_for_tests(),
+        1,
+        "the authorized project answer wrote exactly one project record"
+    );
+    assert_eq!(
+        project_record_destinations(&session),
+        vec!["tcp://[203.0.113.81/32]:443".to_owned()]
+    );
+    let snapshot = controller.snapshot();
+    assert!(snapshot.session.is_empty(), "{snapshot:?}");
+    assert!(snapshot.project.is_empty(), "{snapshot:?}");
+}
+
+/// Finding 2: a fresh live project grant commits its confirmed session entry
+/// before the store write; abandonment denies only the later promotion and
+/// reports the receipt as next-launch only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_denies_fresh_live_project_promotion_after_store_write() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let controller = Arc::clone(live.allowances());
+    let calls = Arc::new(AtomicUsize::new(0));
+    controller.attach_updater(counting_updater(Arc::clone(&calls)));
+    let destination = "tcp://[203.0.113.82/32]:443";
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the fresh live project grant is paused after its store write");
+    let before = controller.snapshot();
+    assert_eq!(before.session.len(), 1, "{before:?}");
+    assert_eq!(before.session[0].revision, Some(2), "{before:?}");
+    assert!(before.project.is_empty(), "{before:?}");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            crate::allowances::GrantResult::NextLaunch {
+                recorded_ms: 2_000,
+                reason: crate::allowances::NextLaunchReason::SessionEnding,
+                ..
+            }
+        ),
+        "the denied promotion reports the original receipt as next-launch only: {result:?}"
+    );
+    assert_eq!(
+        controller.snapshot(),
+        before,
+        "the denied promotion preserved the pre-completion live tables"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.record_writes_for_tests(), 1);
+    assert_eq!(
+        project_record_destinations(&session),
+        vec![destination.to_owned()]
+    );
+}
+
+/// Finding 2: a fresh live project grant whose store write fails does not mark
+/// the confirmed session entry as not recorded when abandonment wins before
+/// that metadata change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_preserves_fresh_live_entry_on_store_failure_after_abandonment() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let controller = Arc::clone(live.allowances());
+    let calls = Arc::new(AtomicUsize::new(0));
+    controller.attach_updater(counting_updater(Arc::clone(&calls)));
+    let destination = "tcp://[203.0.113.83/32]:443";
+    std::fs::write(project_store_dir(&session), b"not a directory").unwrap();
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the failed fresh live store write is paused before metadata changes");
+    let before = controller.snapshot();
+    assert_eq!(before.session.len(), 1, "{before:?}");
+    assert_eq!(before.session[0].revision, Some(2), "{before:?}");
+    assert!(before.session[0].not_recorded_error.is_none(), "{before:?}");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            &result,
+            crate::allowances::GrantResult::AppliedNotRecorded {
+                revision: 2,
+                recorded_ms: 2_000,
+                message,
+                ..
+            } if !message.is_empty()
+        ),
+        "the abandoned store failure still reports the confirmed revision and store error: {result:?}"
+    );
+    assert_eq!(
+        controller.snapshot(),
+        before,
+        "the abandoned failed grant preserved the pre-completion entry"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.record_writes_for_tests(), 1);
+}
+
+/// Finding 2: a failed duplicate project retry reports the store failure
+/// without changing the already-confirmed session entry when abandonment won.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_preserves_duplicate_retry_entry_on_store_failure_after_abandonment() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let (live, store) = start_live_with_store(&session);
+    let controller = Arc::clone(live.allowances());
+    let calls = Arc::new(AtomicUsize::new(0));
+    controller.attach_updater(counting_updater(Arc::clone(&calls)));
+    let destination = "tcp://[203.0.113.84/32]:443";
+    let applied = controller
+        .grant(
+            Some(destination),
+            crate::allowances::AllowanceScope::Session,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(
+            applied,
+            crate::allowances::GrantResult::Applied { revision: 2, .. }
+        ),
+        "{applied:?}"
+    );
+    std::fs::write(project_store_dir(&session), b"not a directory").unwrap();
+
+    let mut gate = controller.arm_store_post_write_gate_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move {
+            controller
+                .grant(
+                    Some(destination),
+                    crate::allowances::AllowanceScope::Project,
+                    2_000,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the failed duplicate retry is paused before metadata changes");
+    let before = controller.snapshot();
+    assert_eq!(before.session.len(), 1, "{before:?}");
+    assert_eq!(before.session[0].revision, Some(2), "{before:?}");
+    assert!(before.session[0].not_recorded_error.is_none(), "{before:?}");
+
+    let mut finish = Box::pin(live.finish());
+    assert!(
+        futures::poll!(finish.as_mut()).is_pending(),
+        "finish waits on op_lock held by the paused grant"
+    );
+    drop(finish);
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            crate::allowances::GrantResult::Refused {
+                reason: crate::allowances::GrantRefusalReason::Store { .. }
+            }
+        ),
+        "the failed duplicate retry reported the store failure: {result:?}"
+    );
+    assert_eq!(
+        controller.snapshot(),
+        before,
+        "the abandoned failed retry preserved the pre-completion entry"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.record_writes_for_tests(), 1);
 }

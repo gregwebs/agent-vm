@@ -61,7 +61,7 @@ fn effective_rows_match_the_ticket_table() {
     // As the launcher does: the recorded tier is exactly the live entries.
     let mut authority = authority;
     authority.set_recorded(
-        std::path::Path::new(RECORD_FILE),
+        Some(std::path::Path::new(RECORD_FILE)),
         vec![Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap()],
     );
     let rows = authority.effective_rows(&live, RowStatus::Applied);
@@ -347,7 +347,7 @@ fn rows_and_notice_agree_on_every_source() {
         &namespace,
     );
     authority.set_recorded(
-        std::path::Path::new(RECORD_FILE),
+        Some(std::path::Path::new(RECORD_FILE)),
         vec![Allowance::parse("recorded.example").unwrap()],
     );
 

@@ -155,7 +155,7 @@ libc = "0.2"
 # dependency edge and compiles nothing new. See `secret.rs`'s `SignalGuard`.
 signal-hook = { version = "0.3", default-features = false }
 ipnetwork = "0.21"
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "net"] }
 getrandom = "0.4"
 # A private, RAII-cleaned temp path. `oauth_refresh.rs`'s `isolated_work_dir`
 # uses `tempfile::Builder::tempdir_in` to keep an isolated OAuth work directory
@@ -254,9 +254,3 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 # microsandbox-migration, rather than adding a second, incompatible 2.x
 # resolution. Test-only: no runtime/production code needs this.
 sea-orm-migration = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
-# Test-only: `access_cmd/tests.rs`'s R1 fixture (#904) needs a Unix-domain
-# socket that is **bound but never listening**, so a connect to it is refused
-# while the file stays on disk. `tokio::net::UnixListener` cannot express that,
-# and the `rustix` already in the graph with `fs` gains only its `net` feature
-# here, in test targets. Production's `rustix` features are unchanged.
-rustix = { version = "1.1", features = ["net"] }

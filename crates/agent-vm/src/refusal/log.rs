@@ -369,6 +369,20 @@ impl SessionsDir {
         self.reserve_drawn(now_ms, pid, socket, SessionId::generate, bind)
     }
 
+    /// Test-only adapter to [`Self::reserve_drawn`], keeping the production
+    /// helper private while letting a deterministic collision test force draws.
+    #[cfg(test)]
+    pub(crate) fn reserve_drawn_for_tests<T>(
+        &self,
+        now_ms: i64,
+        pid: u32,
+        socket: bool,
+        draw: impl FnMut() -> SessionId,
+        bind: impl FnMut(&SessionId) -> std::io::Result<T>,
+    ) -> Result<Option<Reserved<T>>> {
+        self.reserve_drawn(now_ms, pid, socket, draw, bind)
+    }
+
     /// [`Self::reserve`] with the draw injected, so a test can force the two
     /// collision candidates — an ID the log already holds and an ID whose socket
     /// name is taken — that the draw is otherwise free to skip.
