@@ -17,7 +17,8 @@
 
 use crate::boot_image::BootImage;
 use crate::config::ConfiguredImages;
-use crate::image_publish::{ImageTarget, PublishPurpose, ResultReference};
+use crate::image_pin::ApprovedPublication;
+use crate::image_publish::ResultReference;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args as ClapArgs;
 use std::io::Write as _;
@@ -178,18 +179,19 @@ pub(crate) async fn run(
         // that keeps a path typo from creating state.
         require_regular_file(path)?;
     }
-    // Resolve before Docker: invalid shared config must fail first.
-    let target = ImageTarget::resolve().await?;
-    // HOME and a readable pin store are checked before Docker runs or the
-    // archive is published (R9): a damaged store must not cost a save.
-    let scope = crate::image_pin::publication_preflight(&tag, project)?;
-    let published = match source {
-        Source::Input(path) => target
-            .publish(&path, &tag, PublishPurpose::Approval)
-            .await
-            .context("importing image")?,
+    // Resolve and preflight before Docker: invalid shared config and a damaged
+    // pin store must fail first (R9), before any save or publication.
+    let publication = ApprovedPublication::begin(&tag, project).await?;
+    let code = match source {
+        Source::Input(path) => {
+            publication
+                .publish_and_approve(&path, "importing image", || {
+                    completion_notice_after_publication(&tag, configured, project)
+                })
+                .await?
+        }
         Source::Docker(source) => {
-            let staging = target.stage()?;
+            let staging = publication.stage()?;
             let exit = save_archive(&source, staging.path()).await?;
             if exit != 0 {
                 // A nonzero save status is a failure even if complete bytes
@@ -201,30 +203,33 @@ pub(crate) async fn run(
                 );
                 return Ok(exit);
             }
-            target
-                .publish(staging.path(), &tag, PublishPurpose::Approval)
-                .await
-                .context("importing image")?
+            publication
+                .publish_and_approve(staging.path(), "importing image", || {
+                    completion_notice_after_publication(&tag, configured, project)
+                })
+                .await?
         }
     };
-    // The command that supplied the bytes is the consent (#391). The read-back
-    // runs only now, after `publish`'s exclusive barrier is released.
-    #[allow(clippy::disallowed_methods)] // `image import` names the result it approves (#391).
-    let report = crate::image_pin::approve_published(&published, &scope).await?;
-    // Observed only now, after publication: the selector's default tier arms a
-    // process-global dependency-log guard, so running it before the native
-    // work would change diagnostics this command already had. The observation
-    // is advisory — a broken configuration must not turn a committed
-    // publication into a failure, and this command changes no selection.
+    Ok(code)
+}
+
+/// The completion notice for a committed import.
+///
+/// Observed only after approval: the selector's default tier arms a process-
+/// global dependency-log guard, so running it before the native work would
+/// change diagnostics this command already had. The observation is advisory — a
+/// broken configuration must not turn a committed publication into a failure,
+/// and this command changes no selection. The advisory selection may itself
+/// fail; it is converted into the completion text and never into an operation
+/// error. A committed import exits 0 even when that notice cannot be written.
+fn completion_notice_after_publication(
+    tag: &ResultReference,
+    configured: Result<&ConfiguredImages>,
+    project: &crate::project::ProjectDir,
+) -> Option<String> {
     let selection = configured
         .and_then(|configured| crate::image_pin::ambient_selection(configured, Ok(project)));
-    // The advisory selection above may itself fail; it is converted into the
-    // completion text and never into an operation error. A committed import
-    // exits 0 even when that notice cannot be written.
-    Ok(crate::image_pin::finish_publication(
-        report,
-        completion_notice(&tag, selection),
-    ))
+    completion_notice(tag, selection)
 }
 
 /// The completion sentence, or nothing when the configuration already selects

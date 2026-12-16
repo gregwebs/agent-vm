@@ -3,24 +3,82 @@
 //! the consent: nothing is asked, but the change is rendered before it is
 //! committed.
 //!
-//! # Why this runs after publication returns
+//! # One workflow owns the barrier handoff
 //!
-//! [`crate::image_publish::ImageTarget::publish`] holds the cache's exclusive
-//! barrier until it returns; this read-back takes the shared one on a new
-//! descriptor, which would wait forever under it. The [`Published`] token holds
-//! no barrier, and each verb calls this only after `publish` has returned; that
-//! call order (not the type system) is what keeps the read-back outside the
-//! exclusive guard.
+//! [`ApprovedPublication::publish_and_approve`] calls
+//! [`crate::image_publish::ImageTarget::publish`], which holds the cache's
+//! exclusive barrier and releases it before returning the barrier-free
+//! [`Published`] token. Only then does the workflow take the shared read-back
+//! barrier through `approve_published`. No caller orders these locks: the
+//! low-level approval is private to this module, and the workflow owns both
+//! phases in one method.
 //!
 //! # Why the read-back is cache-only
 //!
 //! A miss must never become a registry pull: that would replace the alias this
 //! command just published and approve bytes the operator never supplied.
 
+use std::path::Path;
+
 use anyhow::{Context as _, Result, anyhow};
 
+use super::completion::{CommitReport, finish_publication};
 use super::*;
-use crate::image_publish::{Published, ResultReference};
+use crate::image_publish::{ImageTarget, PublishPurpose, Published, ResultReference, Staging};
+
+/// One explicit `image build`/`image import` publication workflow.
+///
+/// [`Self::begin`] resolves the cache target and checks the approval store
+/// before any Docker work or staging. [`Self::publish_and_approve`] owns the
+/// `EX → drop → SH` barrier handoff, the result approval, and the completion
+/// report in one call.
+pub(crate) struct ApprovedPublication {
+    target: ImageTarget,
+    result: ResultReference,
+    scope: PublicationScope,
+}
+
+impl ApprovedPublication {
+    /// Resolve the cache target and run the bounded approval-store preflight.
+    pub(crate) async fn begin(result: &ResultReference, project: &ProjectDir) -> Result<Self> {
+        let target = ImageTarget::resolve().await?;
+        let scope = publication_preflight(result, project)?;
+        Ok(Self {
+            target,
+            result: result.clone(),
+            scope,
+        })
+    }
+
+    /// Stage an archive for this publication; only verbs that write one need it.
+    pub(crate) fn stage(&self) -> Result<Staging> {
+        self.target.stage()
+    }
+
+    /// Publish `archive`, release the exclusive barrier, read the result back
+    /// under the shared barrier, approve it, and finish the command.
+    ///
+    /// The `EX -> drop -> SH` transition stays inside this method:
+    /// `ImageTarget::publish` releases the exclusive guard before it returns,
+    /// and the shared read-back runs only afterwards. The notice closure runs
+    /// after the commit; its result is reporting, never part of the commit.
+    pub(crate) async fn publish_and_approve(
+        self,
+        archive: &Path,
+        publish_context: &'static str,
+        notice: impl FnOnce() -> Option<String>,
+    ) -> Result<i32> {
+        let published = self
+            .target
+            .publish(archive, &self.result, PublishPurpose::Approval)
+            .await
+            .context(publish_context)?;
+        #[allow(clippy::disallowed_methods)]
+        // this workflow is the explicit verbs' approval decision (#391).
+        let report = approve_published(&published, &self.scope).await?;
+        Ok(finish_publication(report, notice()))
+    }
+}
 
 /// The key a publication preflight checked, carried to the approval that
 /// follows the Docker run: a build/import approves under the project and
@@ -34,7 +92,7 @@ pub(crate) struct PublicationScope {
 /// not promise the later commit can be saved (write permission, capacity,
 /// revisions and concurrent writers are only known at commit). The observation
 /// is discarded: the predecessor is re-read after the read-back.
-pub(crate) fn publication_preflight(
+fn publication_preflight(
     result: &ResultReference,
     project: &ProjectDir,
 ) -> Result<PublicationScope> {
@@ -52,7 +110,7 @@ pub(crate) fn publication_preflight(
 /// The returned report covers only **post-rename** reporting; a `?` here is a
 /// precommit failure, which is why the ordinary "approval was not updated"
 /// context still wraps it.
-pub(crate) async fn approve_published(
+async fn approve_published(
     published: &Published,
     scope: &PublicationScope,
 ) -> Result<CommitReport> {
