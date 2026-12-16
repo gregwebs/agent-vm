@@ -65,16 +65,17 @@ async fn read_rows_with(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = crate::access_cmd::run_in(
-        Some(&dir),
-        project,
-        &args,
-        &crate::allowances::ProjectView::empty(),
-        crate::refusal::feed::now_ms(),
-        &mut out,
-        &mut err,
-    )
-    .await
+    let status = tokio::task::block_in_place(|| {
+        crate::access_cmd::run_in(
+            Some(&dir),
+            project,
+            &args,
+            &crate::allowances::ProjectView::empty(),
+            crate::refusal::feed::now_ms(),
+            &mut out,
+            &mut err,
+        )
+    })
     .expect("access succeeds");
     (
         status,
@@ -87,7 +88,7 @@ async fn read_rows_with(
 /// nothing; the first refusal that is not ignored is the one the hint names, and
 /// both the live and the ended `access` rows mark the four and keep their allow
 /// commands.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -344,7 +345,7 @@ async fn assemble(
 /// is granted by the user table (an implementation that let an ignore narrow
 /// egress would drop it) and `ungranted.example` is granted by nothing (one that
 /// let it widen egress would add it).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -441,7 +442,7 @@ async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
 /// The shell affordance is the entry that carries the `default_tools` closure, so
 /// launching it makes the folded set one that includes an **inherited** name: the
 /// row's label is the tool that declared it, not the entry that launched.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_launch_lists_folded_ignores_before_ingest() {
     let mut env = TestEnv::new();
     env.clear_proxies();
@@ -531,7 +532,7 @@ async fn prepared_launch_lists_folded_ignores_before_ingest() {
 /// `default_tools` closure, through the real prepared launch to the rendered
 /// table. Under a last-wins fold the row would say `tool other`, and under a fold
 /// that kept both it would appear twice.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_launch_lists_one_row_for_a_name_two_tools_declare() {
     let mut env = TestEnv::new();
     env.clear_proxies();

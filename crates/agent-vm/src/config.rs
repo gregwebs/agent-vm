@@ -128,15 +128,14 @@
 //!
 //! `config::load` computes the [`LaunchCatalog`] once and retains it on
 //! [`ConfigReport`]; [`ConfigReport::catalog`] borrows it as [`CatalogRef`]
-//! without rebuilding. `cli::parse_from` and `config edit` read their loaded
-//! report's catalog through `&self`; `doctor` and `config show` also borrow a
-//! report this way, but each performs its own diagnostic load (#879 owns
-//! replacing those reloads with the carried state). Only tool selection mutates
-//! the report ([`ConfigReport::take_entry`]), so a tool launch dispatch carries
-//! a **post-selection** catalog while a direct launch (`run`/`--`) and a
-//! built-in keep the intact one. [`ConfigState`] carries a loaded report or the
-//! original [`LoadFailure`] (error plus `dockerfile` classification) through
-//! dispatch.
+//! without rebuilding. `cli::resolve`/`parse_from_outcome` and `config edit`
+//! read their loaded report's catalog through `&self`; `doctor` and
+//! `config show` render the same resolution-carried report (#879). Only tool
+//! selection mutates the report ([`ConfigReport::take_entry`]), so a tool launch
+//! dispatch carries a **post-selection** catalog while a direct launch
+//! (`run`/`--`) and a built-in keep the intact one. [`ConfigState`] carries a
+//! loaded report or the original [`LoadFailure`] (error plus `dockerfile`
+//! classification) through resolution and dispatch.
 //! [`ConfigReport::images`] carries the two tiers' boot-image settings and stays
 //! readable even when `catalog()` is `Err`. Persisted-path overlap safety is defined here (#83):
 //! [`guest_paths_overlap`] backs the within-tool, cross-tool and reserved-link
@@ -659,7 +658,9 @@ pub(crate) type CatalogRef<'a> = std::result::Result<&'a LaunchCatalog, &'a anyh
 /// `LoadFailed` owns the same `LoadFailure` the loader produced so the
 /// Dockerfile classification and the error can never come from different
 /// loads. It stores the empty image tiers the old pre-consumption fallback
-/// supplied so consumers take `&ConfiguredImages` uniformly.
+/// supplied so consumers take `&ConfiguredImages` uniformly. Resolution loads
+/// once and carries this state (and the report) through parsing, `doctor`,
+/// `config show`, and launches (#879).
 #[derive(Debug)]
 pub(crate) enum ConfigState {
     Loaded(Box<ConfigReport>),
@@ -2304,9 +2305,41 @@ impl ConfigConflict {
 /// (ADR-0076). Omitting `sources` behaves exactly as the implicit
 /// `{ name = "home", path = "~/.config/agent-vm/config.toml", trust = true,
 /// allow = true }`, which is #733's shipped two-tier load.
+#[cfg(test)]
 pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
-    load_expecting(paths, None)
+    record_config_io_for_test("load");
+    load_expecting_impl(paths, None)
 }
+
+/// Debug-only load observation for the #879 dispatch tests. Release builds
+/// compile this to a no-op; a failed record write panics in debug builds so a
+/// test cannot mistake an unwritable record path for "no load happened".
+#[cfg(debug_assertions)]
+pub(crate) fn record_config_io_for_test(entry: &str) {
+    let Some(path) = std::env::var_os("AGENT_VM_TEST_CONFIG_LOAD_RECORD") else {
+        return;
+    };
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "config load record {}: {error}",
+                crate::one_line::path(std::path::Path::new(&path))
+            )
+        });
+    writeln!(file, "{entry}").unwrap_or_else(|error| {
+        panic!(
+            "config load record {}: {error}",
+            crate::one_line::path(std::path::Path::new(&path))
+        )
+    });
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn record_config_io_for_test(_entry: &str) {}
 
 /// [`load`] for the dispatch path, keeping the `dockerfile` classification the
 /// verified project read produced. The classification is carried beside the
@@ -2315,6 +2348,7 @@ pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
 pub(crate) fn load_for_dispatch(
     paths: &ConfigPaths,
 ) -> std::result::Result<ConfigReport, LoadFailure> {
+    record_config_io_for_test("load_for_dispatch");
     let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
     let mut declared = None;
     match load_capturing(paths, None, &mut policy, &mut declared) {
@@ -2339,14 +2373,32 @@ pub(crate) fn load_expecting(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
 ) -> Result<ConfigReport> {
+    record_config_io_for_test("load_expecting");
+    load_expecting_impl(paths, expected)
+}
+
+fn load_expecting_impl(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<ConfigReport> {
     let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
-    load_with_content_approval(paths, expected, &mut policy)
+    load_with_content_approval_impl(paths, expected, &mut policy)
 }
 
 /// [`load_expecting`] with the #736 pin policy supplied. Production passes
 /// [`crate::config_pins::PinsContentPolicy`]; tests use the same policy (a real
 /// `pins.json` is written and approved) or one with an observation hook.
+#[cfg(test)]
 pub(crate) fn load_with_content_approval(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+    approval: &mut dyn config_authority::ContentApprovalPolicy,
+) -> Result<ConfigReport> {
+    record_config_io_for_test("load_with_content_approval");
+    load_with_content_approval_impl(paths, expected, approval)
+}
+
+fn load_with_content_approval_impl(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
     approval: &mut dyn config_authority::ContentApprovalPolicy,

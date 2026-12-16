@@ -3,21 +3,22 @@
 //! Everything clap-shaped lives behind this module. The set of **launch
 //! verbs** is a *runtime* fact — read from the resolved tool catalog — while
 //! the fixed built-ins (`setup`, `secret`, `image`, `msb`, `clipboard`, `doctor`,
-//! `tools`, `_intercept-hook`) are static. [`parse_from`] is the seam: argv plus
-//! the *result* of `config::load` yields a [`Dispatch`] decision.
+//! `tools`, `_intercept-hook`) are static. Route resolution lives in
+//! [`resolve`]: a validated config-free fixed built-in is classified from one
+//! tool-less probe parse before any config load; every other route discovers and
+//! loads once, gates a typed pin refusal, and parses the carried state into a
+//! phase-partitioned [`Dispatch`] (`PreRuntime`, `MsbPassthrough`,
+//! `AsyncRuntime`).
 //!
 //! The deferred config failure is consumed differently per verb: diagnoses
 //! where it is diagnostic (`doctor`, `setup`), ignored where it is irrelevant
-//! (`clipboard`, `_intercept-hook`, `image build`/`import`, `tools print`), and
-//! fatal for `image show`, which reports a selection and so cannot use a fallback
-//! configuration.
+//! (config-free routes, `image build`/`import`), and fatal for `image show`,
+//! which reports a selection and so cannot use a fallback configuration.
 //!
-//! `parse_from` takes `argv` explicitly and returns `Result`; it never calls
-//! `get_matches()` and never exits on the success path, so the whole dispatch
-//! table is unit-testable without spawning a process. The one place it exits
-//! is clap's own `error.exit()`, which handles `--help`/`--version` (stdout,
-//! status 0) and usage errors, so a launch verb cannot report a config error
-//! where clap's help was asked for.
+//! [`parse_from_outcome`] takes `argv` explicitly and returns a captured
+//! `ParseOutcome` (dispatch or clap help/version/usage outcome) rather than
+//! exiting, so the whole dispatch table is unit-testable without spawning a
+//! process; production exits at the resolver edge.
 //!
 //! Launch options precede the tool verb at the top level. A tool verb has one
 //! raw positional and no help flag: every token after it is a **tool argument**.
@@ -25,16 +26,14 @@
 //!
 //! # A broken config is deferred, not fatal
 //!
-//! `config::load` runs before parsing, because the catalog decides which
-//! subcommands exist. But its *failure* is carried as data: `doctor`,
-//! `clipboard`, `_intercept-hook` and `tools print` must keep working
-//! (`clipboard`/`_intercept-hook` run inside the guest, where a project config is
-//! present; `tools print` renders the binary's own template definitions, which no
-//! file can change), and any unknown verb must be able to surface the config
-//! error rather than clap's "unrecognized subcommand", which would send the user
-//! hunting for a typo in the verb instead of in their TOML. On the broken path we
-//! therefore register no tool subcommands and enable
-//! `allow_external_subcommands`.
+//! Catalog-consuming routes load config before parsing, because the catalog
+//! decides which subcommands exist; config-free fixed built-ins are classified
+//! before that load. A load's *failure* is carried as data: `doctor`,
+//! configured built-ins and the config-free routes must keep working, and any
+//! unknown verb must be able to surface the config error rather than clap's
+//! "unrecognized subcommand", which would send the user hunting for a typo in
+//! the verb instead of in their TOML. On the broken path we therefore register
+//! no tool subcommands and enable `allow_external_subcommands`.
 //!
 //! # Security
 //!
@@ -58,6 +57,8 @@ use crate::config::{CatalogRef, ConfigReport, ConfigState, LoadFailure};
 use crate::launch_target::LaunchTarget;
 use crate::run;
 use crate::{clipboard, doctor, intercept_hook, msb_cmd, secret, setup};
+
+pub(crate) mod resolve;
 
 verus! {
 
@@ -230,6 +231,9 @@ pub(crate) enum Cmd {
     /// Forward arguments to the bundled `msb` with agent-vm's MSB_HOME/MSB_PATH
     /// pinned (e.g. `agent-vm msb ls`, `agent-vm msb status`). Relies on
     /// `needs_msb_setup` staying true for this variant — see main().
+    // `needs_msb_setup` was removed in #879: `msb` is its own `MsbPassthrough`
+    // phase. The doc sentence above is emitted help text pinned by fixtures;
+    // do not reword it.
     Msb(msb_cmd::Args),
 
     /// Exchange a string between the host and the sandbox.
@@ -283,42 +287,233 @@ pub(crate) enum Cmd {
 /// report about a selection cannot be trusted when the configuration that would
 /// have produced it is broken.
 pub(crate) enum Dispatch {
-    Builtin {
-        cmd: Cmd,
-        /// The load state this invocation carried, with the report **intact**:
-        /// a loaded report (whose catalog may be a deferred error, ADR-0015) or
-        /// the load failure (error + `dockerfile` classification). Images are
-        /// read through `ConfigState::images()`; a failed load carries empty
-        /// image tiers with `images_read() == false`.
+    PreRuntime(PreRuntimeDispatch),
+    MsbPassthrough(msb_cmd::Args),
+    AsyncRuntime(AsyncRuntimeDispatch),
+}
+
+/// The routes that must run before the MSB prologue and the shared Tokio
+/// runtime. The config-consuming variants carry the one resolution state; the
+/// config-free ones carry only their parsed arguments.
+pub(crate) enum PreRuntimeDispatch {
+    DoctorReset,
+    Secret(secret::Args),
+    Access(crate::access_cmd::Args),
+    NotifyClick(crate::notify::ClickArgs),
+    Tools(crate::tools_cmd::Args),
+    Clipboard(clipboard::Args),
+    InterceptHook(intercept_hook::Args),
+    ImagePins,
+    Config(crate::config_cmd::ConfigVerb),
+    Doctor {
         config: ConfigState,
     },
-    // Large launch-side values are boxed to keep dispatch compact.
-    Launch {
-        target: LaunchTarget,
-        /// The whole report the launch was parsed from, retained so the runtime
-        /// reads the same facets the parser saw and `ActiveUpdates` can be
-        /// derived after parsing. Boxed to keep dispatch compact.
-        ///
-        /// For a tool target this report's catalog is **post-selection**:
-        /// `parse_from` moved the selected entry into `target` via
-        /// `ConfigReport::take_entry`. A direct launch (`run`/`--`) removes no
-        /// entry, so its report — like a built-in's — keeps the intact catalog.
-        report: Box<ConfigReport>,
-        /// The validated resource ceiling. Refused while parsing, so an unbootable
-        /// shape costs no runtime prologue (#645).
-        resources: crate::resources::ResourceCeiling,
-        /// The launch options.
-        args: Box<run::Args>,
+    ConfigShow {
+        route: crate::config_cmd::ConfigShowRoute,
+    },
+    ImageShow {
+        config: ConfigState,
     },
 }
 
-impl Dispatch {
-    /// Whether this dispatch launches anything at all (a tool verb or a direct
-    /// command). The pin gate's `record_active` is the only consumer: only a
-    /// launch may mark the approvals it used as active.
-    pub(crate) fn is_launch(&self) -> bool {
-        matches!(self, Self::Launch { .. })
+/// The routes that use the shared multi-thread Tokio runtime. Closed payloads
+/// make a misrouted built-in (for example `image show` or `doctor --reset-msb-db`)
+/// a type error rather than a runtime `unreachable!`.
+pub(crate) enum AsyncRuntimeDispatch {
+    Launch {
+        target: LaunchTarget,
+        report: Box<ConfigReport>,
+        resources: crate::resources::ResourceCeiling,
+        args: Box<run::Args>,
+    },
+    Setup {
+        args: crate::setup::Args,
+        config: ConfigState,
+    },
+    Image {
+        verb: crate::image_cmd::ImageAsync,
+        config: ConfigState,
+    },
+}
+
+/// A route that needs no config load or discovery. Separate from [`Dispatch`]
+/// so a config-free classification cannot carry a configured or async phase.
+/// The [`ConfigFreeDispatch::PreRuntime`] subset constructs no Tokio runtime;
+/// [`ConfigFreeDispatch::MsbPassthrough`] keeps the DB guard's current-thread
+/// runtime when `msb.db` exists.
+pub(crate) enum ConfigFreeDispatch {
+    PreRuntime(PreRuntimeConfigFree),
+    MsbPassthrough(msb_cmd::Args),
+}
+
+/// The config-free subset of [`PreRuntimeDispatch`]; converting into the full
+/// dispatch is the only enlargement.
+pub(crate) enum PreRuntimeConfigFree {
+    DoctorReset,
+    Secret(secret::Args),
+    Access(crate::access_cmd::Args),
+    NotifyClick(crate::notify::ClickArgs),
+    Tools(crate::tools_cmd::Args),
+    Clipboard(clipboard::Args),
+    InterceptHook(intercept_hook::Args),
+    ImagePins,
+    Config(crate::config_cmd::ConfigVerb),
+}
+
+impl From<PreRuntimeConfigFree> for PreRuntimeDispatch {
+    fn from(dispatch: PreRuntimeConfigFree) -> Self {
+        match dispatch {
+            PreRuntimeConfigFree::DoctorReset => PreRuntimeDispatch::DoctorReset,
+            PreRuntimeConfigFree::Secret(args) => PreRuntimeDispatch::Secret(args),
+            PreRuntimeConfigFree::Access(args) => PreRuntimeDispatch::Access(args),
+            PreRuntimeConfigFree::NotifyClick(args) => PreRuntimeDispatch::NotifyClick(args),
+            PreRuntimeConfigFree::Tools(args) => PreRuntimeDispatch::Tools(args),
+            PreRuntimeConfigFree::Clipboard(args) => PreRuntimeDispatch::Clipboard(args),
+            PreRuntimeConfigFree::InterceptHook(args) => PreRuntimeDispatch::InterceptHook(args),
+            PreRuntimeConfigFree::ImagePins => PreRuntimeDispatch::ImagePins,
+            PreRuntimeConfigFree::Config(verb) => PreRuntimeDispatch::Config(verb),
+        }
     }
+}
+
+impl From<ConfigFreeDispatch> for Dispatch {
+    fn from(dispatch: ConfigFreeDispatch) -> Self {
+        match dispatch {
+            ConfigFreeDispatch::PreRuntime(dispatch) => {
+                Dispatch::PreRuntime(PreRuntimeDispatch::from(dispatch))
+            }
+            ConfigFreeDispatch::MsbPassthrough(args) => Dispatch::MsbPassthrough(args),
+        }
+    }
+}
+
+enum BuiltinRoute {
+    ConfigFree(ConfigFreeDispatch),
+    NeedsConfig(ConfiguredBuiltin),
+}
+
+enum ConfiguredBuiltin {
+    Doctor,
+    ConfigShow,
+    ImageShow,
+    Setup(crate::setup::Args),
+    Image(crate::image_cmd::ImageAsync),
+}
+
+impl Dispatch {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_launch(&self) -> bool {
+        matches!(
+            self,
+            Self::AsyncRuntime(AsyncRuntimeDispatch::Launch { .. })
+        )
+    }
+}
+
+/// The one exhaustive mapping from parsed built-ins to phase/config needs.
+fn classify_builtin(cmd: Cmd) -> BuiltinRoute {
+    use crate::config_cmd::ConfigInvocation;
+    use crate::image_cmd::ImageInvocation;
+    match cmd {
+        Cmd::Setup(args) => BuiltinRoute::NeedsConfig(ConfiguredBuiltin::Setup(args)),
+        Cmd::Msb(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::MsbPassthrough(args)),
+        Cmd::Clipboard(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::Clipboard(args),
+        )),
+        Cmd::Doctor(args) => match args.into_route() {
+            doctor::DoctorRoute::Reset => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+                PreRuntimeConfigFree::DoctorReset,
+            )),
+            doctor::DoctorRoute::Report => BuiltinRoute::NeedsConfig(ConfiguredBuiltin::Doctor),
+        },
+        Cmd::Secret(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::Secret(args),
+        )),
+        Cmd::Image(args) => match args.into_invocation() {
+            ImageInvocation::Show => BuiltinRoute::NeedsConfig(ConfiguredBuiltin::ImageShow),
+            ImageInvocation::Pins => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+                PreRuntimeConfigFree::ImagePins,
+            )),
+            ImageInvocation::Async(verb) => {
+                BuiltinRoute::NeedsConfig(ConfiguredBuiltin::Image(verb))
+            }
+        },
+        Cmd::Tools(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::Tools(args),
+        )),
+        Cmd::Access(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::Access(args),
+        )),
+        Cmd::Config(args) => match ConfigInvocation::from(args.cmd) {
+            ConfigInvocation::Show => BuiltinRoute::NeedsConfig(ConfiguredBuiltin::ConfigShow),
+            ConfigInvocation::Verb(verb) => BuiltinRoute::ConfigFree(
+                ConfigFreeDispatch::PreRuntime(PreRuntimeConfigFree::Config(verb)),
+            ),
+        },
+        Cmd::InterceptHook(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::InterceptHook(args),
+        )),
+        Cmd::NotifyClick(args) => BuiltinRoute::ConfigFree(ConfigFreeDispatch::PreRuntime(
+            PreRuntimeConfigFree::NotifyClick(args),
+        )),
+    }
+}
+
+pub(crate) struct BuiltinContext {
+    /// The `config show` header observation captured before the resolution
+    /// load. It is mandatory (no missing-wiring state); production only
+    /// constructs [`ConfigShowObservation::Observed`].
+    pub(crate) show: ConfigShowObservation,
+}
+
+pub(crate) enum ConfigShowObservation {
+    Observed(std::result::Result<crate::config_cmd::ConfigShowHeader, anyhow::Error>),
+    /// A configured route other than `config show`: no presence observation is
+    /// performed for it.
+    NotRequested,
+    #[cfg(test)]
+    Unobserved,
+}
+
+fn with_config(
+    kind: ConfiguredBuiltin,
+    config: ConfigState,
+    ctx: &BuiltinContext,
+) -> Result<Dispatch> {
+    Ok(match kind {
+        ConfiguredBuiltin::Doctor => Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { config }),
+        ConfiguredBuiltin::ConfigShow => {
+            let route = match &ctx.show {
+                ConfigShowObservation::Observed(Ok(header)) => {
+                    crate::config_cmd::ConfigShowRoute::Observed {
+                        header: crate::config_cmd::ConfigShowHeader {
+                            config_path: header.config_path.clone(),
+                            found: header.found,
+                        },
+                        config,
+                    }
+                }
+                ConfigShowObservation::Observed(Err(error)) => {
+                    crate::config_cmd::ConfigShowRoute::Refused(anyhow!("{}", error))
+                }
+                ConfigShowObservation::NotRequested => crate::config_cmd::ConfigShowRoute::Refused(
+                    anyhow!("config show: header observation was not captured"),
+                ),
+                #[cfg(test)]
+                ConfigShowObservation::Unobserved => crate::config_cmd::ConfigShowRoute::Unobserved,
+            };
+            Dispatch::PreRuntime(PreRuntimeDispatch::ConfigShow { route })
+        }
+        ConfiguredBuiltin::ImageShow => {
+            Dispatch::PreRuntime(PreRuntimeDispatch::ImageShow { config })
+        }
+        ConfiguredBuiltin::Setup(args) => {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { args, config })
+        }
+        ConfiguredBuiltin::Image(verb) => {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { verb, config })
+        }
+    })
 }
 
 /// Every subcommand name `build_command` registers that is not a tool,
@@ -364,67 +559,31 @@ because a secret value may have been among them. Supported forms:
   agent-vm secret rm SERVICE";
 
 /// Build the full command (built-ins + one subcommand per catalog entry) and
-/// parse `argv`.
+/// parse `argv` into a dispatch or a captured clap outcome.
 ///
-/// `config` is the *result* of `config::load`, keeping the failed load's
-/// classification attached to its error: a broken config must not stop
-/// `doctor`/`clipboard`/`_intercept-hook`, but must be the error any launch verb
-/// reports (never clap's "unrecognized subcommand"). A failed load and a
-/// deferred catalog failure are both carried as data, not `?`-propagated.
-///
-/// Never panics on user input: help/version/usage errors are handed to clap's
-/// `error.exit()`.
-pub(crate) fn parse_from<I, T>(
-    argv: I,
-    config: std::result::Result<ConfigReport, LoadFailure>,
-) -> Result<Dispatch>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    parse_from_with(argv, config, |error| error.exit())
+/// `config` is the *result* of `config::load`; a broken config must not stop
+/// config-free built-ins, but must be the error any launch verb or unknown verb
+/// reports. Help/version/usage outcomes are returned as [`ParseOutcome::Clap`]
+/// so the production edge can exit and tests can inspect them without ending the
+/// test binary.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ParseOutcome {
+    Dispatch(Dispatch),
+    Clap(clap::Error),
 }
 
-/// [`parse_from`] for tests: a clap outcome that would end the process fails the
-/// *case* instead.
-///
-/// `error.exit()` terminates the whole test binary with status 0 or 2, so a
-/// stray `--help`/`--version`/usage argv in an in-process launch test is not a
-/// red test, it is a green binary that stopped early. `driven` therefore parses
-/// through this entry and never through [`parse_from`].
-#[cfg(test)]
-pub(crate) fn parse_from_refusing_exit<I, T>(
+pub(crate) fn parse_from_outcome<I, T>(
     argv: I,
     config: std::result::Result<ConfigReport, LoadFailure>,
-) -> Result<Dispatch>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
-    parse_from_with(argv.iter().cloned(), config, |error| {
-        panic!(
-            "clap wanted to exit the test binary for argv {argv:?}: {:?}",
-            error.kind()
-        )
-    })
-}
-
-fn parse_from_with<I, T>(
-    argv: I,
-    config: std::result::Result<ConfigReport, LoadFailure>,
-    on_clap: impl FnOnce(clap::Error) -> Result<Dispatch>,
-) -> Result<Dispatch>
+    ctx: &BuiltinContext,
+) -> Result<ParseOutcome>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
     // A test must hold the environment guard before parsing: clap reads and
     // validates the launch bindings (`AGENT_VM_MEMORY_GIB`, …) from the process
-    // environment, so a sibling test's deliberately malformed value would turn
-    // into a clap error here. On a non-direct route that error reaches
-    // `error.exit()`, which ends the whole test binary with status 2 rather than
-    // failing one test. Cheap to check, and invisible until it is not.
+    // environment.
     #[cfg(test)]
     debug_assert!(
         crate::test_env::guard_held(),
@@ -436,40 +595,21 @@ where
     let RawParse { argv, matches } =
         match parse_raw_argv(argv.into_iter().map(Into::into).collect(), catalog) {
             RawArgv::Matches(parsed) => parsed,
-            // Help and version are not failures: clap's own `exit()` writes them to
-            // stdout with status 0. Propagating them as `anyhow::Error` through
-            // main's `?` would print help to *stderr* with status 2.
-            RawArgv::Clap(error) => return on_clap(error),
+            RawArgv::Clap(error) => return Ok(ParseOutcome::Clap(error)),
             RawArgv::Error(error) => return Err(error),
         };
-    // The dispatch arms below format a usage refusal with clap's own renderer.
     let mut command = build_command(catalog);
-    // End the immutable catalog borrow before `take_entry` mutates the report.
     let ready = catalog.is_ok();
 
     match (matches.subcommand(), ready) {
-        // Unreachable in practice: clap returns
-        // `DisplayHelpOnMissingArgumentOrSubcommand` for a bare `agent-vm`
-        // even with external subcommands enabled, so `error.exit()` above has
-        // already handled it. Kept as an explicit error rather than a panic.
         (None, _) => Err(anyhow!("no subcommand")),
-        // The direct runner is checked first: `run` is never a catalog entry, so
-        // it must not take one (not even shell's fallback) and must not consult
-        // the catalog for anything but its health.
-        (Some((name, sub)), _) if name == crate::launch_target::DIRECT_RUN_VERB => {
-            direct_dispatch(&argv, sub, config, &matches)
-        }
-        // The catalog is authoritative (checked first) so a future built-in
-        // added without updating `RESERVED_TOOL_NAMES` fails a test rather
-        // than silently shadowing a user's tool.
+        (Some((name, sub)), _) if name == crate::launch_target::DIRECT_RUN_VERB => Ok(
+            ParseOutcome::Dispatch(direct_dispatch(&argv, sub, config, &matches)?),
+        ),
         (Some((name, sub)), true) => {
-            match config.take_entry(name) {
+            let taken = config.take_entry(name);
+            match taken {
                 Some(entry) => {
-                    // A declaration is the authority, but the read that declared
-                    // it must still have passed. Only the default user config can
-                    // reach here with a failed verdict: it keeps ADR-0040's
-                    // tools-only compatibility at load, and the same read refuses
-                    // the launch (#749, E8).
                     if let Some(trust) = entry.launch_trust() {
                         trust.require_for_trusted_tool().map_err(|refusal| {
                             anyhow!(
@@ -483,59 +623,114 @@ where
                     let ConfigState::Loaded(report) = config else {
                         unreachable!("a ready catalog belongs to a loaded report")
                     };
-                    Ok(Dispatch::Launch {
-                        target: LaunchTarget::Tool {
-                            entry: Box::new(entry),
-                            tool_args: verb_payload(&argv, sub, VerbPayloadMode::ReadyTool)?,
+                    Ok(ParseOutcome::Dispatch(Dispatch::AsyncRuntime(
+                        AsyncRuntimeDispatch::Launch {
+                            target: LaunchTarget::Tool {
+                                entry: Box::new(entry),
+                                tool_args: verb_payload(&argv, sub, VerbPayloadMode::ReadyTool)?,
+                            },
+                            report,
+                            resources,
+                            args: Box::new(args),
                         },
-                        report,
-                        resources,
-                        args: Box::new(args),
-                    })
+                    )))
                 }
                 None => {
-                    // A bare name two sources claim: both candidates exist, so the
-                    // refusal is theirs, not clap's.
                     if let Ok(catalog) = config.catalog()
                         && let Some(conflict) = catalog.name_conflict(name)
                     {
                         return Err(conflict.refusal());
                     }
-                    // Not a tool, so a fixed built-in: the two name sets are disjoint
-                    // (`RESERVED_TOOL_NAMES`, asserted by a test) and external
-                    // subcommands are off on this path. The intact state is carried
-                    // to the built-in so `setup` and `image` read it.
-                    reject_launch_options(&mut command, &matches, name)?;
-                    let mut cmd = Cli::from_arg_matches(&matches)?.cmd;
-                    reconcile_image_args(sub, &mut cmd);
-                    validate_builtin_args(&command, &cmd)?;
-                    Ok(Dispatch::Builtin { cmd, config })
-                }
-            }
-        }
-        (Some((name, sub)), false) => {
-            // A registered built-in still works; anything else is an unknown
-            // verb clap accepted as an external subcommand, and carries the
-            // config error.
-            match Cli::from_arg_matches(&matches) {
-                Ok(mut cli) => {
-                    reject_launch_options(&mut command, &matches, name)?;
-                    reconcile_image_args(sub, &mut cli.cmd);
-                    validate_builtin_args(&command, &cli.cmd)?;
-                    Ok(Dispatch::Builtin {
-                        cmd: cli.cmd,
-                        config,
-                    })
-                }
-                Err(_) => {
-                    let Err(error) = config.catalog() else {
-                        unreachable!("a broken catalog has an error")
+                    let Some(cmd) = decode_fixed_builtin(&matches) else {
+                        return Err(anyhow!("internal: a ready built-in did not decode"));
                     };
-                    Err(config_error_with_hint(error, name))
+                    let cmd = validate_fixed_builtin(&mut command, &matches, sub, name, cmd)?;
+                    let dispatch = match classify_builtin(cmd) {
+                        BuiltinRoute::ConfigFree(dispatch) => dispatch.into(),
+                        BuiltinRoute::NeedsConfig(kind) => with_config(kind, config, ctx)?,
+                    };
+                    Ok(ParseOutcome::Dispatch(dispatch))
                 }
             }
         }
+        (Some((name, sub)), false) => match decode_fixed_builtin(&matches) {
+            Some(cmd) => {
+                let cmd = validate_fixed_builtin(&mut command, &matches, sub, name, cmd)?;
+                let dispatch = match classify_builtin(cmd) {
+                    BuiltinRoute::ConfigFree(dispatch) => dispatch.into(),
+                    BuiltinRoute::NeedsConfig(kind) => with_config(kind, config, ctx)?,
+                };
+                Ok(ParseOutcome::Dispatch(dispatch))
+            }
+            None => {
+                let Err(error) = config.catalog() else {
+                    unreachable!("a broken catalog has an error")
+                };
+                Err(config_error_with_hint(error, name))
+            }
+        },
     }
+}
+
+/// The fixed `Cli` decoder: `None` means the name is not a registered fixed
+/// built-in (`run`/`help`/unknown external verb), so the broken-catalog arm
+/// owns the deferred error.
+pub(crate) fn decode_fixed_builtin(matches: &clap::ArgMatches) -> Option<Cmd> {
+    Cli::from_arg_matches(matches).ok().map(|cli| cli.cmd)
+}
+
+/// Shared launch-option + argument validation for a decoded fixed built-in.
+/// Errors are clap usage errors and must propagate intact (status 2), never
+/// become the deferred config error.
+pub(crate) fn validate_fixed_builtin(
+    command: &mut clap::Command,
+    matches: &clap::ArgMatches,
+    sub: &clap::ArgMatches,
+    name: &str,
+    mut cmd: Cmd,
+) -> Result<Cmd> {
+    reject_launch_options(command, matches, name)?;
+    reconcile_image_args(sub, &mut cmd);
+    validate_builtin_args(command, &cmd)?;
+    Ok(cmd)
+}
+
+/// Test wrappers: keep the historical `parse_from` shape for existing tests,
+/// with a captured clap outcome panicking instead of exiting the test binary.
+#[cfg(test)]
+pub(crate) fn parse_from<I, T>(
+    argv: I,
+    config: std::result::Result<ConfigReport, LoadFailure>,
+) -> Result<Dispatch>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+    let ctx = BuiltinContext {
+        show: ConfigShowObservation::Unobserved,
+    };
+    match parse_from_outcome(argv.iter().cloned(), config, &ctx)? {
+        ParseOutcome::Dispatch(dispatch) => Ok(dispatch),
+        ParseOutcome::Clap(error) => panic!(
+            "clap wanted to exit the test binary for argv {argv:?}: {:?}",
+            error.kind()
+        ),
+    }
+}
+
+/// [`parse_from`] for tests: a clap outcome that would end the process fails the
+/// *case* instead.
+#[cfg(test)]
+pub(crate) fn parse_from_refusing_exit<I, T>(
+    argv: I,
+    config: std::result::Result<ConfigReport, LoadFailure>,
+) -> Result<Dispatch>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    parse_from(argv, config)
 }
 
 /// The direct runner's dispatch (issue #398).
@@ -585,7 +780,7 @@ fn direct_dispatch(
     let ConfigState::Loaded(report) = config else {
         unreachable!("a ready catalog belongs to a loaded report")
     };
-    Ok(Dispatch::Launch {
+    Ok(Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
         target: LaunchTarget::Direct {
             command: direct,
             terminal,
@@ -599,7 +794,7 @@ fn direct_dispatch(
         report,
         resources,
         args: Box::new(args),
-    })
+    }))
 }
 
 /// The argv as clap read it, or the reason it did not.
@@ -919,6 +1114,7 @@ pub(crate) enum VerbCandidates<'a> {
 ///
 /// Deliberately the lossy token scanner ([`launch_route_hint`]) is not used: it
 /// classifies errors, and this decides whether state may be written.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preflight_unapproved_route(
     argv: &[OsString],
     candidates: VerbCandidates<'_>,
@@ -935,8 +1131,18 @@ pub(crate) fn preflight_unapproved_route(
         RawArgv::Matches(parsed) => parsed,
         RawArgv::Clap(_) | RawArgv::Error(_) => return None,
     };
-    let (name, sub) = parsed.matches.subcommand()?;
     let mut command = build_command(probe);
+    preflight_unapproved_route_with(&parsed, candidates, &mut command)
+}
+
+/// The resolved half of [`preflight_unapproved_route`], reusing a probe parse
+/// and command the resolver already built.
+fn preflight_unapproved_route_with(
+    parsed: &RawParse,
+    candidates: VerbCandidates<'_>,
+    command: &mut clap::Command,
+) -> Option<LaunchRoute> {
+    let (name, sub) = parsed.matches.subcommand()?;
     match name {
         // The direct runner is a launch even though it is a fixed name.
         crate::launch_target::DIRECT_RUN_VERB => {
@@ -963,7 +1169,7 @@ pub(crate) fn preflight_unapproved_route(
                     VerbCandidates::Pending(_) => {}
                 }
             }
-            validate_verb_launch(&mut command, &parsed.matches).ok()?;
+            validate_verb_launch(command, &parsed.matches).ok()?;
             verb_payload(&parsed.argv, sub, VerbPayloadMode::BrokenExternal).ok()?;
             Some(LaunchRoute::Verb)
         }
@@ -1754,11 +1960,11 @@ mod tests {
 
     fn launch_of(dispatch: Dispatch) -> (Box<run::Args>, Vec<String>) {
         match dispatch {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 args,
                 target: LaunchTarget::Tool { tool_args, .. },
                 ..
-            } => (args, tool_args),
+            }) => (args, tool_args),
             _ => panic!("expected a tool launch"),
         }
     }
@@ -1907,7 +2113,10 @@ mod tests {
                 };
                 assert!(matches!(
                     parse_from(["agent-vm", verb], config).unwrap(),
-                    Dispatch::Builtin { .. }
+                    Dispatch::PreRuntime(_)
+                        | Dispatch::MsbPassthrough(_)
+                        | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { .. })
+                        | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. })
                 ));
             }
         }
@@ -1939,7 +2148,10 @@ mod tests {
 
             assert!(matches!(
                 parse_from(["agent-vm", "doctor"], Ok(report_from(SHELL_ONLY))).unwrap(),
-                Dispatch::Builtin { .. }
+                Dispatch::PreRuntime(_)
+                    | Dispatch::MsbPassthrough(_)
+                    | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { .. })
+                    | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. })
             ));
 
             env.remove_var(name);
@@ -2029,7 +2241,10 @@ mod tests {
         ] {
             assert!(matches!(
                 parse_from(argv, Ok(report_from(SHELL_ONLY))).unwrap(),
-                Dispatch::Builtin { .. }
+                Dispatch::PreRuntime(_)
+                    | Dispatch::MsbPassthrough(_)
+                    | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { .. })
+                    | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. })
             ));
         }
         let report = report_from(SHELL_ONLY);
@@ -2495,11 +2710,11 @@ mod tests {
         let dispatch = parse_from(["agent-vm", "t"], Ok(report)).expect("t parses");
         let expected = load();
         match dispatch {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: LaunchTarget::Tool { entry, .. },
                 report,
                 ..
-            } => {
+            }) => {
                 assert_eq!(entry.tool().name(), "t");
                 assert_eq!(report.images(), expected.images());
             }
@@ -2542,11 +2757,11 @@ mod tests {
         let dispatch = parse_from(["agent-vm", "t"], Ok(report)).expect("t parses");
         let expected = load();
         match dispatch {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: LaunchTarget::Tool { entry, .. },
                 report,
                 ..
-            } => {
+            }) => {
                 assert_eq!(entry.tool().name(), "t");
                 assert_eq!(report.images(), expected.images());
             }
@@ -2584,10 +2799,10 @@ mod tests {
         .unwrap();
         let report = crate::config::load(&ConfigPaths::for_test(Some(user), project)).unwrap();
         let dispatch = parse_from(["agent-vm", "helper"], Ok(report)).expect("helper parses");
-        let Dispatch::Launch {
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
             target: LaunchTarget::Tool { entry, .. },
             ..
-        } = dispatch
+        }) = dispatch
         else {
             panic!("helper is a tool launch verb");
         };
@@ -2629,10 +2844,10 @@ mod tests {
         ))
         .unwrap();
         let dispatch = parse_from(["agent-vm", "home:pi"], Ok(report)).expect("home:pi parses");
-        let Dispatch::Launch {
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
             target: LaunchTarget::Tool { entry, .. },
             ..
-        } = dispatch
+        }) = dispatch
         else {
             panic!("pi is a tool launch verb");
         };
@@ -2721,13 +2936,10 @@ mod tests {
             let dispatch = parse_from(argv, Ok(report_from("tools = []\n")))
                 .unwrap_or_else(|error| panic!("case {case:?} must parse: {error}"));
             let (filter, ambient) = match dispatch {
-                Dispatch::Builtin {
-                    cmd:
-                        Cmd::Image(crate::image_cmd::Args {
-                            cmd: crate::image_cmd::ImageCmd::Pull(args),
-                        }),
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image {
+                    verb: crate::image_cmd::ImageAsync::Pull(args),
                     ..
-                } => (
+                }) => (
                     args.filter().expect("a valid filter or none"),
                     args.ambient_override().expect("a usable ambient input"),
                 ),
@@ -2789,13 +3001,13 @@ mod tests {
         let dispatch = parse_from(["agent-vm", "shell"], Ok(report_from("tools = []\n")))
             .expect("shell parses");
         match dispatch {
-            Dispatch::Launch { args, .. } => {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, .. }) => {
                 assert_eq!(
                     source_of(args.image.requested().unwrap()),
                     Some(OverrideSource::Environment)
                 );
             }
-            Dispatch::Builtin { .. } => panic!("shell is a launch verb"),
+            _ => panic!("shell is a launch verb"),
         }
 
         // The launch arm with a typed flag beats the env.
@@ -2805,12 +3017,12 @@ mod tests {
         )
         .expect("shell parses");
         match dispatch {
-            Dispatch::Launch { args, .. } => {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, .. }) => {
                 let requested = args.image.requested().unwrap().expect("present");
                 assert_eq!(requested.reference().as_str(), "cli:1");
                 assert_eq!(requested.source(), OverrideSource::CommandLine);
             }
-            Dispatch::Builtin { .. } => panic!("shell is a launch verb"),
+            _ => panic!("shell is a launch verb"),
         }
 
         // The ready-catalog built-in arm, and the deferred-config-error arm.
@@ -2826,13 +3038,10 @@ mod tests {
                 let dispatch = parse_from(argv.clone(), catalog)
                     .unwrap_or_else(|error| panic!("{verb} must parse: {error}"));
                 match dispatch {
-                    Dispatch::Builtin {
-                        cmd:
-                            Cmd::Image(crate::image_cmd::Args {
-                                cmd: crate::image_cmd::ImageCmd::Pull(args),
-                            }),
+                    Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image {
+                        verb: crate::image_cmd::ImageAsync::Pull(args),
                         ..
-                    } => {
+                    }) => {
                         // The typed filter is the target ...
                         assert_eq!(
                             args.filter()
@@ -2849,10 +3058,7 @@ mod tests {
                         assert_eq!(ambient.reference().as_str(), "env:1", "{verb}");
                         assert_eq!(ambient.source(), OverrideSource::Environment, "{verb}");
                     }
-                    Dispatch::Builtin {
-                        cmd: Cmd::Setup(args),
-                        ..
-                    } => {
+                    Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { args, .. }) => {
                         let requested = args.image.requested().unwrap().expect("present");
                         assert_eq!(requested.reference().as_str(), "cli:1", "{verb}");
                         assert_eq!(requested.source(), OverrideSource::CommandLine, "{verb}");
@@ -2876,10 +3082,10 @@ mod tests {
         let dispatch = parse_from(["agent-vm", "mytool", "--resume"], Ok(report_from(body)))
             .expect("mytool parses");
         match dispatch {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: LaunchTarget::Tool { entry, tool_args },
                 ..
-            } => {
+            }) => {
                 assert_eq!(entry.tool().name(), "mytool");
                 assert_eq!(entry.tool().command(), "my-agent");
                 assert_eq!(tool_args, ["--resume"]);
@@ -2891,12 +3097,8 @@ mod tests {
         let dispatch =
             parse_from(["agent-vm", "doctor"], Ok(report_from(body))).expect("doctor parses");
         match dispatch {
-            Dispatch::Builtin {
-                cmd: Cmd::Doctor(_),
-                ..
-            } => {}
-            Dispatch::Builtin { .. } => panic!("expected the doctor built-in"),
-            Dispatch::Launch { .. } => panic!("doctor is not a launch verb"),
+            Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { .. }) => {}
+            _ => panic!("expected the doctor built-in"),
         }
     }
 
@@ -2912,7 +3114,7 @@ mod tests {
         assert!(report.catalog().is_err());
         let dispatch = parse_from_refusing_exit(["agent-vm", "doctor"], Ok(report))
             .expect("doctor dispatches on a deferred catalog error");
-        let Dispatch::Builtin { config, .. } = dispatch else {
+        let Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { config }) = dispatch else {
             panic!("doctor is a built-in");
         };
         assert!(config.images_read());
@@ -2934,7 +3136,7 @@ mod tests {
                     [[tools]]\nname = \"extra\"\ncommand = \"extra\"\n";
         let dispatch =
             parse_from_refusing_exit(["agent-vm", "solo"], Ok(report_from(body))).unwrap();
-        let Dispatch::Launch { report, .. } = dispatch else {
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) = dispatch else {
             panic!("solo is a launch");
         };
         let catalog = report.catalog().unwrap();
@@ -2958,7 +3160,7 @@ mod tests {
 
         let dispatch =
             parse_from_refusing_exit(["agent-vm", "shell"], Ok(report_from(body))).unwrap();
-        let Dispatch::Launch { report, .. } = dispatch else {
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) = dispatch else {
             panic!("shell is the fallback launch");
         };
         let catalog = report.catalog().unwrap();
@@ -2975,7 +3177,7 @@ mod tests {
 
         let dispatch =
             parse_from_refusing_exit(["agent-vm", "doctor"], Ok(report_from(body))).unwrap();
-        let Dispatch::Builtin { config, .. } = dispatch else {
+        let Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { config }) = dispatch else {
             panic!("doctor is a built-in");
         };
         let catalog = config.catalog().unwrap();
@@ -2996,11 +3198,11 @@ mod tests {
         ] {
             let dispatch = parse_from_refusing_exit(tokens, Ok(report_from(body)))
                 .expect("a direct launch parses");
-            let Dispatch::Launch {
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: LaunchTarget::Direct { .. },
                 report,
                 ..
-            } = dispatch
+            }) = dispatch
             else {
                 panic!("run/-- is a direct launch");
             };
@@ -3058,17 +3260,11 @@ mod tests {
             || crate::config::load(&crate::config::ConfigPaths::for_test(None, project.clone()));
         assert!(matches!(
             parse_from(["agent-vm", "doctor"], load_failure(load())).unwrap(),
-            Dispatch::Builtin {
-                cmd: Cmd::Doctor(_),
-                ..
-            }
+            Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { .. })
         ));
         assert!(matches!(
             parse_from(["agent-vm", "msb", "--version"], load_failure(load())).unwrap(),
-            Dispatch::Builtin {
-                cmd: Cmd::Msb(_),
-                ..
-            }
+            Dispatch::MsbPassthrough(_)
         ));
         let help = build_command(Err(&load().unwrap_err()))
             .try_get_matches_from(["agent-vm", "--help"])
@@ -3105,7 +3301,7 @@ mod tests {
         };
         let expected_report = load().unwrap();
         let expected = expected_report.user_network();
-        let Dispatch::Launch { report, .. } =
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) =
             parse_from(["agent-vm", "shell"], load_failure(load())).unwrap()
         else {
             panic!("launch")
@@ -3113,10 +3309,7 @@ mod tests {
         assert_eq!(report.user_network(), expected);
         assert!(matches!(
             parse_from(["agent-vm", "doctor"], load_failure(load())).unwrap(),
-            Dispatch::Builtin {
-                cmd: Cmd::Doctor(_),
-                ..
-            }
+            Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { .. })
         ));
     }
 
@@ -3146,7 +3339,7 @@ mod tests {
             vec!["agent-vm", "run", "probe"],
             vec!["agent-vm", "--", "probe"],
         ] {
-            let Dispatch::Launch { report, .. } = parse_from(
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) = parse_from(
                 argv_of(&tokens),
                 load_failure(crate::config::load(&paths())),
             )
@@ -3188,7 +3381,7 @@ mod tests {
             vec!["agent-vm", "run", "probe"],
             vec!["agent-vm", "--", "probe"],
         ] {
-            let Dispatch::Launch { report, .. } =
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) =
                 parse_from(argv_of(&tokens), load_failure(load())).unwrap()
             else {
                 panic!("expected a launch: {tokens:?}")
@@ -3202,7 +3395,7 @@ mod tests {
 
         // A file without `mounts` selects nothing: `None`, not an empty list.
         std::fs::write(&file, "image = \"localhost:1/only:latest\"\n").unwrap();
-        let Dispatch::Launch { report, .. } =
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) =
             parse_from(["agent-vm", "shell"], load_failure(load())).unwrap()
         else {
             panic!("launch")
@@ -3252,20 +3445,14 @@ mod tests {
                 vec!["agent-vm", "doctor"],
                 matches!(
                     parse_from(["agent-vm", "doctor"], load_failure(load())).unwrap(),
-                    Dispatch::Builtin {
-                        cmd: Cmd::Doctor(_),
-                        ..
-                    }
+                    Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { .. })
                 ),
             ),
             (
                 vec!["agent-vm", "msb", "--version"],
                 matches!(
                     parse_from(["agent-vm", "msb", "--version"], load_failure(load())).unwrap(),
-                    Dispatch::Builtin {
-                        cmd: Cmd::Msb(_),
-                        ..
-                    }
+                    Dispatch::MsbPassthrough(_)
                 ),
             ),
         ] {
@@ -3320,7 +3507,7 @@ mod tests {
             vec!["agent-vm", "--no-config-mounts", "t"],
             vec!["agent-vm", "--no-config-mounts", "--mount", "/x:/y:ro", "t"],
         ] {
-            let Dispatch::Launch { .. } =
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { .. }) =
                 parse_from(argv_of(&tokens), load_failure(load())).unwrap()
             else {
                 panic!("expected a launch: {tokens:?}")
@@ -3360,7 +3547,7 @@ mod tests {
             vec!["agent-vm", "--no-config-mounts", "run", "probe"],
             vec!["agent-vm", "--no-config-mounts", "--", "probe"],
         ] {
-            let Dispatch::Launch { args, target, .. } =
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, target, .. }) =
                 parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))).unwrap()
             else {
                 panic!("expected a launch: {tokens:?}")
@@ -3421,7 +3608,7 @@ mod tests {
             vec!["agent-vm", "--git-mount", "rw", "--", "probe"],
             vec!["agent-vm", "--git-mount", "rw", "mytool"],
         ] {
-            let Dispatch::Launch { args, target, .. } =
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, target, .. }) =
                 parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))).unwrap()
             else {
                 panic!("expected a launch: {tokens:?}")
@@ -3500,8 +3687,8 @@ mod tests {
     /// what the user asked for before the host's descriptors decide the mode.
     fn launch_args_of(dispatch: Dispatch) -> Box<run::Args> {
         match dispatch {
-            Dispatch::Launch { args, .. } => args,
-            Dispatch::Builtin { .. } => panic!("expected a launch"),
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, .. }) => args,
+            _ => panic!("expected a launch"),
         }
     }
 
@@ -3855,7 +4042,7 @@ mod tests {
         // And `shell` is the fallback, so it is not a refusal either.
         assert!(matches!(
             parse_from(["agent-vm", "shell"], Ok(report_from(""))),
-            Ok(Dispatch::Launch { .. })
+            Ok(Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { .. }))
         ));
     }
 
@@ -4066,13 +4253,9 @@ mod tests {
             env.remove_var(name);
         }
         let printed = |dispatch: Dispatch| match dispatch {
-            Dispatch::Builtin {
-                cmd:
-                    Cmd::Tools(crate::tools_cmd::Args {
-                        cmd: crate::tools_cmd::ToolsCmd::Print(print),
-                    }),
-                ..
-            } => print.names,
+            Dispatch::PreRuntime(PreRuntimeDispatch::Tools(crate::tools_cmd::Args {
+                cmd: crate::tools_cmd::ToolsCmd::Print(print),
+            })) => print.names,
             _ => panic!("tools print must dispatch as a built-in"),
         };
         for config in [
@@ -4562,9 +4745,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("build must parse: {error:#}"));
             match dispatch {
-                Dispatch::Builtin {
-                    cmd: Cmd::Image(_), ..
-                } => {}
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. }) => {}
                 _ => panic!("build must dispatch as a built-in"),
             }
         }
@@ -4587,10 +4768,7 @@ mod tests {
                     config
                 )
                 .unwrap(),
-                Dispatch::Builtin {
-                    cmd: Cmd::Image(_),
-                    ..
-                }
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. })
             ));
         }
 
@@ -4686,12 +4864,10 @@ mod tests {
                     config
                 )
                 .unwrap(),
-                Dispatch::Builtin {
-                    cmd: Cmd::Image(crate::image_cmd::Args {
-                        cmd: crate::image_cmd::ImageCmd::SetDefault(_),
-                    }),
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image {
+                    verb: crate::image_cmd::ImageAsync::SetDefault(_),
                     ..
-                }
+                })
             ));
         }
         for args in [
@@ -4873,10 +5049,7 @@ mod tests {
     /// same fields clap filled.
     fn secret_set_parts(dispatch: Dispatch) -> (String, Vec<String>, Option<String>) {
         match dispatch {
-            Dispatch::Builtin {
-                cmd: Cmd::Secret(secret::Args { op }),
-                ..
-            } => match op {
+            Dispatch::PreRuntime(PreRuntimeDispatch::Secret(secret::Args { op })) => match op {
                 secret::Op::Set {
                     service,
                     rejected_positional,
@@ -4890,10 +5063,7 @@ mod tests {
 
     fn secret_op(dispatch: &Dispatch) -> &'static str {
         match dispatch {
-            Dispatch::Builtin {
-                cmd: Cmd::Secret(secret::Args { op }),
-                ..
-            } => match op {
+            Dispatch::PreRuntime(PreRuntimeDispatch::Secret(secret::Args { op })) => match op {
                 secret::Op::Set { .. } => "set",
                 secret::Op::Ls => "ls",
                 secret::Op::Rm { .. } => "rm",
@@ -4948,10 +5118,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{argv:?} must parse: {error:#}"));
             match dispatch {
-                Dispatch::Builtin {
-                    cmd: Cmd::Secret(_),
-                    ..
-                } => {}
+                Dispatch::PreRuntime(PreRuntimeDispatch::Secret(_)) => {}
                 _ => panic!("{argv:?} must dispatch as a secret built-in"),
             }
         }
@@ -5150,7 +5317,7 @@ mod tests {
     /// The lowered invocation of a direct launch: program, literal argv and the
     /// guard the shared pipeline will render.
     fn direct_of(dispatch: Dispatch) -> (crate::launch_target::GuestInvocation, Vec<String>) {
-        let Dispatch::Launch { target, .. } = dispatch else {
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { target, .. }) = dispatch else {
             panic!("expected a launch");
         };
         assert!(target.is_direct(), "expected a direct launch");
@@ -5242,7 +5409,7 @@ mod tests {
                 .chain(route.iter().map(OsString::from))
                 .collect();
             match parse_from(argv, Ok(report_from(MYTOOL))).unwrap() {
-                Dispatch::Launch { target, args, .. } => {
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { target, args, .. }) => {
                     assert!(target.is_direct());
                     let (_, invocation) = target.into_parts(false);
                     // Only the launch side sees the option; the guest argv keeps
@@ -5356,10 +5523,10 @@ mod tests {
         let argv = argv_of(&["agent-vm", "--mount", "/x", "run", "p"]);
         assert!(matches!(
             parse_from(argv, Ok(report_from(MYTOOL))).unwrap(),
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: LaunchTarget::Direct { .. },
                 ..
-            }
+            })
         ));
     }
 
@@ -5546,10 +5713,7 @@ mod tests {
         // Built-ins keep working with that broken catalog.
         assert!(matches!(
             parse_from(argv_of(&["agent-vm", "doctor"]), load_failure(load())).unwrap(),
-            Dispatch::Builtin {
-                cmd: Cmd::Doctor(_),
-                ..
-            }
+            Dispatch::PreRuntime(PreRuntimeDispatch::Doctor { .. })
         ));
     }
 
@@ -5802,10 +5966,10 @@ mod tests {
             (vec!["agent-vm", "run", "--"], "--"),
         ] {
             match parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))).unwrap() {
-                Dispatch::Launch {
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                     target: LaunchTarget::Direct { command, .. },
                     ..
-                } => assert_eq!(command.program(), program, "{tokens:?}"),
+                }) => assert_eq!(command.program(), program, "{tokens:?}"),
                 _ => panic!("{tokens:?} should be a direct launch"),
             }
         }
@@ -5943,7 +6107,7 @@ mod tests {
             )
             .unwrap();
             match dispatch {
-                Dispatch::Launch { args, target, .. } => {
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, target, .. }) => {
                     assert_eq!(args.dockerfile, Some(PathBuf::from("D")));
                     match target {
                         LaunchTarget::Direct { command, .. } => {
@@ -5985,7 +6149,7 @@ mod tests {
 
     fn resources_of(dispatch: Dispatch) -> crate::resources::ResourceCeiling {
         match dispatch {
-            Dispatch::Launch { resources, .. } => resources,
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { resources, .. }) => resources,
             _ => panic!("expected a launch"),
         }
     }
@@ -6111,7 +6275,7 @@ mod tests {
     fn the_root_disk_is_bounded_and_carried_while_parsing() {
         let mut env = clear_launch_env();
         let root_disk_of = |dispatch: Dispatch| match dispatch {
-            Dispatch::Launch { args, .. } => args.root_disk,
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { args, .. }) => args.root_disk,
             _ => panic!("expected a launch"),
         };
 
@@ -6196,7 +6360,10 @@ mod tests {
             assert!(
                 matches!(
                     parse_from(argv_of(&tokens), Ok(report_from(MYTOOL))).unwrap(),
-                    Dispatch::Builtin { .. }
+                    Dispatch::PreRuntime(_)
+                        | Dispatch::MsbPassthrough(_)
+                        | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { .. })
+                        | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. })
                 ),
                 "{tokens:?} never reads the launch resource options"
             );
@@ -6258,10 +6425,9 @@ mod tests {
                     anyhow!("config: broken")
                 };
                 match parse_from(argv_of(&argv), load_error(error)).unwrap() {
-                    Dispatch::Builtin {
-                        cmd: Cmd::Config(_),
-                        ..
-                    } => {}
+                    Dispatch::PreRuntime(PreRuntimeDispatch::Config(_)) if argv[2] != "show" => {}
+                    Dispatch::PreRuntime(PreRuntimeDispatch::ConfigShow { .. })
+                        if argv[2] == "show" => {}
                     _ => panic!("{argv:?} must dispatch on a broken catalog"),
                 }
             }

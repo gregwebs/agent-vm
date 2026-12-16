@@ -11,6 +11,18 @@ use super::*;
 use crate::refusal::log::SessionsDir;
 use crate::refusal::{Destination, EntryKey, GuestName, Kind, RefusalEntry, SessionInfo};
 
+async fn run_in_blocking(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
+    tokio::task::block_in_place(|| run_in(dir, project, args, allowances, now_ms, out, err))
+}
+
 /// 2025-10-09T08:53:20Z.
 const NOW: i64 = 1_760_000_000_000;
 
@@ -69,7 +81,7 @@ fn empty_view() -> crate::allowances::ProjectView {
 async fn run_logged(dir: &SessionsDir, args: Args) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(dir),
         &test_project(),
         &args,
@@ -110,7 +122,7 @@ fn table_args() -> Args {
     DEFAULT
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn table_golden() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -203,7 +215,7 @@ fn credential_entry(
 
 /// What a reader with a hidden 403 needs: which credential was refused, where it
 /// was sent, and why its secret could not serve it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_refusal_rows_state_the_credential_the_location_and_the_reason() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -259,7 +271,7 @@ async fn credential_refusal_rows_state_the_credential_the_location_and_the_reaso
 /// A log written by a build before these fields existed: read and rendered, never
 /// reported as damaged. The row says what the record said, which is nothing about
 /// the credential.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_written_before_the_credential_fields_still_renders() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -299,7 +311,7 @@ async fn a_log_written_before_the_credential_fields_still_renders() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_names_are_escaped_and_marked() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -340,7 +352,7 @@ async fn guest_names_are_escaped_and_marked() {
 /// names. Under the guard only the host user writes these, but the documented
 /// upgrade path admits older launchers that leave `.sessions` writable to their
 /// guests (AC5).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_untrusted_cell_is_escaped() {
     const ESC: char = '\u{1b}';
     let root = tempfile::tempdir().unwrap();
@@ -435,7 +447,7 @@ async fn every_untrusted_cell_is_escaped() {
 /// table's layout or cost the viewer the whole table. 65 536 characters is where
 /// `{:<width$}` gives up with "Formatting argument out of range"; 162 is well
 /// before that and used to push every later column off the screen.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_id_cannot_widen_the_table_or_panic_it() {
     for forged in ["f".repeat(162), "e".repeat(200_000)] {
         let root = tempfile::tempdir().unwrap();
@@ -469,7 +481,7 @@ async fn a_forged_id_cannot_widen_the_table_or_panic_it() {
 /// cell must show the record's bytes alike. A backslash is the discriminating
 /// byte: escaping it again is visible, while a control byte's `\xNN` only gains a
 /// doubled backslash.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_reason_is_escaped_once_in_the_error_and_the_table() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -501,7 +513,7 @@ async fn a_forged_reason_is_escaped_once_in_the_error_and_the_table() {
     assert_eq!(in_table, r"can't be allowed: built-in rule a\\b");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_hides_older_than_24h_unless_all() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -541,7 +553,7 @@ async fn window_hides_older_than_24h_unless_all() {
 /// hide a refusal still happening now (first seen days ago) and show one that
 /// stopped a day ago (first seen minutes ago as an old log is re-read). Both rows
 /// below sit on opposite sides of the boundary, so the two rules disagree.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_window_selects_on_the_last_sighting_not_the_first() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -586,7 +598,7 @@ async fn the_window_selects_on_the_last_sighting_not_the_first() {
     assert!(out.contains("bbbbbbb2"), "--all shows it: {out}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_session_id_exits_1() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -622,7 +634,7 @@ async fn unknown_session_id_exits_1() {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert!(
-            run_in(
+            run_in_blocking(
                 Some(&dir),
                 &test_project(),
                 &args,
@@ -648,7 +660,7 @@ async fn unknown_session_id_exits_1() {
     assert!(out.contains("aaaaaaa1"), "{out}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_labels_match_the_table() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -736,7 +748,7 @@ async fn session_labels_match_the_table() {
     responding.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_id_is_flagged_not_renamed() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -780,7 +792,7 @@ async fn a_shared_id_is_flagged_not_renamed() {
 
 /// A state that cannot confirm a live change is offered no command at all: a
 /// table that offered one would be promising a mutation `allow` refuses.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_cannot_be_asked_offers_no_command() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -837,7 +849,7 @@ async fn a_session_that_cannot_be_asked_offers_no_command() {
 
 /// The two time columns are two fields: a destination refused again keeps its
 /// first sighting, so `FIRST-SEEN` cannot be `LAST-SEEN` rewritten.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_seen_is_its_own_column_and_keeps_the_evidence_markers() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -879,7 +891,7 @@ async fn first_seen_is_its_own_column_and_keeps_the_evidence_markers() {
 /// A refusal ID becomes a command word, so only the 8-hex spelling the feed
 /// assigns may reach the ACTION cell. A log the guest can write must not be able
 /// to make `access` print a command (AC5).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_refusal_id_never_becomes_a_command() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -920,7 +932,7 @@ async fn a_malformed_refusal_id_never_becomes_a_command() {
     assert_eq!(live_view(root.path()).allowances().len(), 0, "no record");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     let root = tempfile::tempdir().unwrap();
     // No `.sessions` directory at all: the command must not create one.
@@ -928,7 +940,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert!(!path.exists());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         None,
         &test_project(),
         &table_args(),
@@ -966,7 +978,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert!(SessionsDir::open(&loose).is_err());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_session_is_listed_before_it_has_ended() {
     let root = tempfile::tempdir().unwrap();
     let live = start_live(root.path()).await;
@@ -1023,7 +1035,7 @@ fn project(root: &Path) -> ProjectSession {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn footers_report_suppressed_lost_and_gap_never_as_rows() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1063,7 +1075,7 @@ async fn footers_report_suppressed_lost_and_gap_never_as_rows() {
 /// entry is older than the window, has nothing to put in the table — and used to
 /// be dropped before the footers and the "K older" count were computed, so its
 /// counters vanished and it was missing from the count.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_outside_the_window_still_reports_its_footers_and_its_old_entries() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1123,7 +1135,7 @@ async fn a_session_outside_the_window_still_reports_its_footers_and_its_old_entr
 
 /// The eviction footer needs a log that really evicted something: the count is the
 /// writer's, not the reader's guess.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_evicted_session_is_reported_in_the_footer() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1163,7 +1175,7 @@ async fn an_evicted_session_is_reported_in_the_footer() {
 /// wrote is read, and one warning says so — the reader is otherwise unable to
 /// tell rows this build decoded from records a later shape introduced and this
 /// one dropped.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_version_log_is_read_with_one_warning_and_never_replaced() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1214,7 +1226,7 @@ async fn run_with(
 ) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(dir),
         &test_project(),
         &DEFAULT,
@@ -1234,7 +1246,7 @@ async fn run_with(
 
 /// A covered row names the record and says application is *not* confirmed; an
 /// uncovered row keeps slice 1's text byte for byte.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn covered_row_says_recorded_not_confirmed() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1307,7 +1319,7 @@ async fn covered_row_says_recorded_not_confirmed() {
 /// from a live grant, so a session that can confirm one names it. A session that
 /// cannot keeps the sentence and no command: `--project` would only rewrite the
 /// record that already names the destination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_row_offers_the_live_command_to_a_running_session() {
     let root = tempfile::tempdir().unwrap();
     let live = start_fixture(root.path(), None).await;
@@ -1358,7 +1370,7 @@ async fn a_recorded_row_offers_the_live_command_to_a_running_session() {
 
 /// One store problem is one `warning:` line, and it changes no row: the table
 /// is what the log says either way.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_problem_is_one_warning() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1503,7 +1515,7 @@ async fn run_command(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(&dir),
         &live_project(root),
         &args,
@@ -1548,7 +1560,7 @@ fn revoke_in_session(destination: &str, session: &str) -> AccessSubcommand {
 
 /// C1: `allow` (session), `allow --project`, the table's applied row, the
 /// listing, and `revoke`, all in process against one live session.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_session_and_project_end_to_end_in_process() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1632,7 +1644,7 @@ async fn allow_session_and_project_end_to_end_in_process() {
 
 /// C2: an older runtime records the allowance for the next launch and exits 0;
 /// a store that cannot be written exits 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_runtime_without_policy_update_yields_next_launch_grant_and_never_fails() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1664,7 +1676,7 @@ async fn older_runtime_without_policy_update_yields_next_launch_grant_and_never_
 
 /// C3: a runtime failure writes no record; a store failure after the runtime
 /// confirmed demotes to session scope and every later render says so.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_grant_writes_no_record_when_live_session_cannot_confirm() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1699,7 +1711,7 @@ async fn project_grant_writes_no_record_when_live_session_cannot_confirm() {
 /// C3(d): the runtime applies it, the store cannot record it, and `access`,
 /// `access allowances` and `access egress` render the demoted session-only
 /// status afterwards.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn applied_not_recorded_demotes_to_session_scope_across_subsequent_access_allowances_and_egress_calls()
  {
     let root = tempfile::tempdir().unwrap();
@@ -1755,7 +1767,7 @@ DNS: denied\n"
 
 /// C4: an unconfirmed revoke deletes the project record, keeps memory, names the
 /// session and the hard cut, and exits 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1799,7 +1811,7 @@ async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
 
 /// C5: siblings are named with their exact states before and after, and are not
 /// changed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_are_named_before_and_after_with_exact_states() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1832,7 +1844,7 @@ async fn siblings_are_named_before_and_after_with_exact_states() {
 /// replaced by a literal `"running"` has to fail here — that is the mutant this
 /// test exists to kill. The offline half is the case the ticket names as the
 /// reason target-only is acceptable: a project whose sessions have all ended.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1960,7 +1972,7 @@ async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
 
 /// B01: a revoke of a destination that only the launch's own authority admits is
 /// reported as *still allowed*, never as "not in force", and claims no revision.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
     let root = tempfile::tempdir().unwrap();
     let session = project(root.path());
@@ -2018,7 +2030,7 @@ async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
 /// carries the same destination with a demotion. Collapsing the match to
 /// `(Some(_), None) => applied (rev N)` used to render it as a plain project
 /// allowance and nothing failed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
     let view = ProjectView::for_tests(&["tcp://[203.0.113.30/32]:443"], NOW - 60_000, None);
     let id = SessionId::parse("0000000c").unwrap();
@@ -2068,7 +2080,7 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
 }
 
 /// C6: a session allowance writes nothing anywhere.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_allowance_never_touches_disk_or_another_project() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2093,7 +2105,7 @@ async fn session_allowance_never_touches_disk_or_another_project() {
 
 /// AC9: the listing unions the store and every live session, one row per
 /// `(project allowance, active session)`, and names a session that cannot answer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_subcommand_unions_store_and_live_sessions_and_names_unresponsive() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2169,7 +2181,7 @@ async fn allowances_subcommand_unions_store_and_live_sessions_and_names_unrespon
 /// could not be asked gets its own row, the filter has to exclude *that row too*,
 /// or a listing scoped to X still names Y — and the row is where the leak is
 /// observable once the suffix is gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_session_filter_lists_only_the_named_session() {
     let root = tempfile::tempdir().unwrap();
     let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
@@ -2218,7 +2230,7 @@ async fn allowances_session_filter_lists_only_the_named_session() {
 
 /// The CLI's store failures are the writer's own `WriteError` line: both the
 /// offline record and the project delete name the same refused directory.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_record_and_forget_failures_use_the_writer_line() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
@@ -2268,7 +2280,7 @@ async fn cli_record_and_forget_failures_use_the_writer_line() {
 
 /// AC2 (offline half): an ended session records a `--project` grant for the next
 /// launch and refuses a session-only one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_on_ended_session_records_project_and_refuses_session_only() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2304,7 +2316,7 @@ async fn allow_on_ended_session_records_project_and_refuses_session_only() {
 /// An unqualified ID names both, so `allow` must refuse it rather than mutate the
 /// one the listing happened to reach first; a command qualified with the ended
 /// session must write the project record and must not touch the live session.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ambiguous_refusal_id_is_refused_and_never_targets_the_wrong_session() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2356,7 +2368,7 @@ async fn an_ambiguous_refusal_id_is_refused_and_never_targets_the_wrong_session(
 
 /// An ID copied from another session still says where it lives: filtering by
 /// `--session` first must not hide the answer the ID-only lookup gave.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_names_the_session_that_holds_a_qualified_id() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2392,7 +2404,7 @@ async fn allow_names_the_session_that_holds_a_qualified_id() {
 /// `allow`, `allowances`, `egress` and `revoke` share one `--session` rule
 /// ([`parse_session_flag`]), so all four answer a value that is not an ID with
 /// the same line, before they look anything up, and none of them acts on it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2443,7 +2455,7 @@ async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words(
 /// nothing — not the project record `revoke` used to delete before noticing. A
 /// well-formed ID that names no session still costs the record (R10/V7): that is
 /// a lookup miss, and the difference is the point.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_rejects_a_malformed_session_at_no_cost() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2489,7 +2501,7 @@ async fn revoke_rejects_a_malformed_session_at_no_cost() {
 
 /// Two entries of one ID cannot be resolved by any flag, so `allow` refuses
 /// them — and a user who already named a session is never told to name one again.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_damaged_log_is_refused_and_never_advises_a_named_session() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2568,7 +2580,7 @@ async fn a_damaged_log_is_refused_and_never_advises_a_named_session() {
 /// session recording one ID twice is the case only the entry list can answer — the
 /// renderer sees the row's own entry, while `run_allow` decides from the matched
 /// entries. Both rows say why; the ID that session recorded once keeps its command.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_doubly_recorded_id_names_no_command_and_says_why() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2625,7 +2637,7 @@ async fn a_doubly_recorded_id_names_no_command_and_says_why() {
 
 /// A refusal older than the window is still shown when `--session` names it, and
 /// a session that has ended is offered `--project` only.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_ended_session_is_shown_by_session_and_allows_project_only() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2748,7 +2760,7 @@ fn egress_request(session: Option<&str>) -> AccessSubcommand {
 /// revoke — byte for byte. A cell in the wrong column or a row out of order must
 /// fail here, because this is the only test of the real controller → socket →
 /// CLI path.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_end_to_end_allow_then_revoke() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2815,7 +2827,7 @@ DNS: allowed hostnames only\n"
 /// Finding 3: `access egress` prints no store warning. Its subject is not
 /// effective egress, and `access allowances` is where it belongs; the pointer
 /// line sends the reader there.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_prints_no_store_warning_with_no_session() {
     let root = tempfile::tempdir().unwrap();
     let view = crate::allowances::ProjectView::for_tests(
@@ -2836,7 +2848,7 @@ async fn egress_prints_no_store_warning_with_no_session() {
 
 /// Finding 3, the misleading case: beside a live table, whose boot-adopted rows
 /// say `applied`, a warning saying they were "not applied" contradicts it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_prints_no_store_warning_with_a_live_session() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2867,7 +2879,7 @@ async fn egress_prints_no_store_warning_with_a_live_session() {
 /// "No running session" includes a project whose only session has ended: the
 /// refusal log row is a candidate, but not an active one, so the pointer is the
 /// whole answer. Verified against a real launcher whose session had ended.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_with_no_session_points_and_exits_0() {
     let root = tempfile::tempdir().unwrap();
     let view = live_view(root.path());
@@ -2893,7 +2905,7 @@ async fn egress_with_no_session_points_and_exits_0() {
 }
 
 /// AC3: an ambiguous selection is a usage error naming every candidate.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_with_two_sessions_is_a_usage_error_naming_both() {
     let root = tempfile::tempdir().unwrap();
     let first = start_fixture_plan(root.path(), &[], None).await;
@@ -2911,7 +2923,7 @@ async fn egress_with_two_sessions_is_a_usage_error_naming_both() {
 
 /// AC3's `--session` cases: the ended and the unknown one are refused, the
 /// running one is selected.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_named_session_selects_it_and_rejects_ended_and_unknown() {
     let root = tempfile::tempdir().unwrap();
     let live = start_fixture_plan(root.path(), &["api.example.com"], None).await;
@@ -2954,7 +2966,7 @@ async fn egress_named_session_selects_it_and_rejects_ended_and_unknown() {
 
 /// Review finding 3: a socket that accepted and never answered, with no log
 /// record, is a candidate — reported, never silently skipped.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_counts_a_socket_only_unresponsive_session() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -3221,7 +3233,7 @@ fn ingest_named(
 /// T-access-1 (ADR-0088 A4): an ignored refusal is marked in the ACTION cell for
 /// a live session and for an ended one, with the allow command unchanged; a mixed
 /// row counts only what was announced; and a mark the log forged is not a mark.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignored_rows_are_marked_with_their_tool_on_running_and_ended_sessions() {
     use microsandbox::logs::{NameSource, RefusalSite};
 
@@ -3422,7 +3434,7 @@ async fn run_command_at(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         dir,
         &live_project(root),
         &args,
@@ -3458,7 +3470,7 @@ fn rows_for<'a>(out: &'a str, id: &str) -> Vec<&'a str> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_lists_each_live_source_before_any_refusal() {
     let root = tempfile::tempdir().unwrap();
     // Two launches adopt `x.example` from different tools, and `x.example` is also
@@ -4003,7 +4015,7 @@ async fn read_ignores(root: &Path, id: &str) -> (i32, String, String) {
     run_command_at(Some(&dir), root, ignores_request(Some(id))).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
     let root = tempfile::tempdir().unwrap();
     // Two names, one intercepted port each, in one launch: 443 and 8443 are both
@@ -4120,7 +4132,7 @@ fn file_facts(path: &Path) -> FileFacts {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_cannot_change_the_session_or_files() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -4196,7 +4208,7 @@ async fn ignores_cannot_change_the_session_or_files() {
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_retains_refused_socket_without_log() {
     // The endpoint is genuinely refused: a bound socket with no `listen`.
     let root = tempfile::tempdir().unwrap();
@@ -4312,7 +4324,7 @@ fn socketless_snapshot(id: &str) -> SessionSnapshot {
     snapshot
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_distinguishes_missing_log_from_loss_after_stat() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4420,7 +4432,7 @@ async fn ignores_distinguishes_missing_log_from_loss_after_stat() {
     healthy.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_sees_log_lost_between_enumeration_and_stat() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4499,7 +4511,7 @@ async fn ignores_sees_log_lost_between_enumeration_and_stat() {
     healthy.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_uncertain_log_keeps_verified_live_answers() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4583,7 +4595,7 @@ fn crowded(id: &str, started_ms: i64, entries: usize) -> SessionSnapshot {
     snapshot
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_qualifies_a_healthy_log_after_live_eviction() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4639,7 +4651,7 @@ async fn ignores_qualifies_a_healthy_log_after_live_eviction() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_detects_directory_loss_after_open() {
     // A directory that vanished after `SessionsDir::open` said it existed is not
     // an absent project.
@@ -4695,7 +4707,7 @@ async fn ignores_detects_directory_loss_after_open() {
 /// Two sessions, the same adopted name, one launch with authority for it and one
 /// without. A listing that joined on the name alone — or that asked the authority
 /// once and reused the answer — would make the second row moot.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_never_lends_one_launchs_grants_to_another() {
     let root = tempfile::tempdir().unwrap();
     // A runtime is attached to both: an unattached one has no applied authority

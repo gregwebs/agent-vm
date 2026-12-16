@@ -236,8 +236,33 @@ impl ProjectRecord {
         })
     }
 
+    /// Synchronous counterpart of [`Self::record`] for the Tokio-free
+    /// `access allow` command (#879).
+    pub(crate) fn record_blocking(
+        &self,
+        destination: &Allowance,
+        recorded_ms: i64,
+    ) -> Result<ProjectAllowance, WriteError> {
+        let id = self.id.as_str().to_owned();
+        let outcome = self
+            .store
+            .record_path(&id, &self.path, destination, recorded_ms)?;
+        Ok(ProjectAllowance {
+            destination: destination.clone(),
+            recorded_ms: outcome.recorded_ms(),
+        })
+    }
+
+    /// Synchronous counterpart of [`Self::forget`] for `access revoke` (#879).
+    pub(crate) fn forget_blocking(&self, destination: &Allowance) -> Result<bool, WriteError> {
+        let id = self.id.as_str().to_owned();
+        let outcome = self.store.forget(&id, destination)?;
+        Ok(matches!(outcome, store::ForgetOutcome::Removed))
+    }
+
     /// Delete one project allowance, off the runtime's worker threads.
     /// `Ok(true)` means a record was removed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn forget(&self, destination: &Allowance) -> Result<bool, WriteError> {
         let store = self.store.clone();
         let id = self.id.as_str().to_owned();

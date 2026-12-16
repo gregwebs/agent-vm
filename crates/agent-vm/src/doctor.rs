@@ -5,8 +5,9 @@
 //! ## Ordinary run
 //!
 //! With no flag, doctor prints the active `MSB_HOME`/schema, the host
-//! credential sources, the resolved tool configuration, and the selected boot
-//! image. The **verb list** this section renders is authoritative — it is the
+//! credential sources, the resolved tool configuration from the state carried by
+//! resolution, and the selected boot image. It never discovers or reloads
+//! config. The **verb list** this section renders is authoritative — it is the
 //! same [`crate::cli`] catalog `--help` shows. It shows argument *counts*
 //! rather than values (a user may have mistakenly put a secret in `args`). A
 //! broken config still exits nonzero, but its failure is reported *inside* the
@@ -165,13 +166,46 @@ enum ResetOutcome {
     NothingToMove { checked: PathBuf },
 }
 
-pub fn run(args: Args, project: Result<ProjectDir>) -> Result<()> {
+/// The two doctor routes, closed so the reset flag cannot leak into the
+/// config-consuming path after lowering.
+pub(crate) enum DoctorRoute {
+    Reset,
+    Report,
+}
+
+impl Args {
+    pub(crate) fn into_route(self) -> DoctorRoute {
+        if self.reset_msb_db {
+            DoctorRoute::Reset
+        } else {
+            DoctorRoute::Report
+        }
+    }
+}
+
+pub(crate) fn run_report(
+    project: Result<ProjectDir>,
+    config: crate::config::ConfigState,
+) -> Result<()> {
     run_to(
-        args,
         project,
+        config,
         &mut std::io::stdout(),
         gather_credential_store,
     )
+}
+
+pub(crate) fn run_reset(project: Result<ProjectDir>) -> Result<()> {
+    run_reset_to(project, &mut std::io::stdout())
+}
+
+fn run_reset_to(project: Result<ProjectDir>, out: &mut impl std::io::Write) -> Result<()> {
+    let _ = project;
+    let msb_home = crate::msb_install::msb_home_dir()?;
+    let ts = timestamp_suffix(SystemTime::now());
+    let outcome = reset_msb_db_in(&msb_home, &ts)?;
+    write_line(out, &render(&outcome))?;
+    out.flush().context("writing doctor output")
 }
 
 fn write_line(out: &mut impl std::io::Write, line: &str) -> Result<()> {
@@ -217,8 +251,8 @@ fn describe_credential_store(report: &Result<Availability>) -> (String, Option<a
 }
 
 fn run_to(
-    args: Args,
     project: Result<ProjectDir>,
+    config: crate::config::ConfigState,
     out: &mut impl std::io::Write,
     gather_store: impl FnOnce() -> Result<Availability>,
 ) -> Result<()> {
@@ -227,29 +261,17 @@ fn run_to(
     // run, so the capture is held as data rather than `?`-propagated.
     let msb_home = crate::msb_install::msb_home_dir()?;
 
-    if !args.reset_msb_db {
-        // Discover and load the read-only tool configuration with its Dockerfile
-        // classification attached, but hold the result as data instead of
-        // `?`-propagating it: a repo-supplied config must not blank out the
-        // state/credential sections `doctor` exists to show. A failure is
-        // rendered as the `==> tool configuration` section's own body, and the
-        // trailing `return Err(...)` still exits nonzero. The reset branch
-        // deliberately never reads config: a broken TOML must not block
-        // recovering a forward-migrated db.
-        // #878 preserves doctor's own diagnostic load instead of reusing the
-        // state `main` loaded to parse verbs (a second load #879 owns removing).
-        let config = project
-            .as_ref()
-            .map_err(|error| anyhow!("{error:#}"))
-            .and_then(crate::config::ConfigPaths::discover)
-            .map_err(crate::config::LoadFailure::from)
-            .and_then(|paths| crate::config::load_for_dispatch(&paths));
+    {
+        // The carried state is the resolution load, rendered as data: a failure
+        // is the section's own body and the trailing `return Err(...)` still
+        // exits nonzero. Reset has its own entry (`run_reset_to`) and never
+        // reads config.
         let config_failed = match &config {
-            Ok(report) => report.catalog().is_err(),
-            Err(_) => true,
+            crate::config::ConfigState::Loaded(report) => report.catalog().is_err(),
+            crate::config::ConfigState::LoadFailed { .. } => true,
         };
         let (config_section, listed) = match &config {
-            Ok(report) => (
+            crate::config::ConfigState::Loaded(report) => (
                 describe_config(report, |variable| std::env::var(variable).ok()),
                 report.sources().listed_files(),
             ),
@@ -257,7 +279,7 @@ fn run_to(
             // A project whose verified document declares `dockerfile` has no
             // fallback image, so the diagnosis says so beside the failure; every
             // other failure keeps the existing broken-config recovery.
-            Err(failure) => {
+            crate::config::ConfigState::LoadFailed { failure, .. } => {
                 let mut section = format!("==> tool configuration\nerror: {:#}\n", failure.error());
                 if failure
                     .slot()
@@ -293,8 +315,10 @@ fn run_to(
         let authorizations = credential_resolver::load_authorizations();
         let path_rows = PathRows::from_authorizations(&authorizations, roots);
         let (images, catalog) = match &config {
-            Ok(report) => (Some(report.images()), report.catalog().ok()),
-            Err(_) => (None, None),
+            crate::config::ConfigState::Loaded(report) => {
+                (Some(report.images()), report.catalog().ok())
+            }
+            crate::config::ConfigState::LoadFailed { .. } => (None, None),
         };
         let launch = gather_launch_view(&authorizations, catalog);
         // `doctor` has no `--image`; it reads the env through the same
@@ -397,10 +421,10 @@ fn run_to(
             // Return the original owned error: a load failure keeps its causes
             // and a retained catalog-fold error is moved out, not re-rendered.
             return Err(match config {
-                Ok(report) => report
+                crate::config::ConfigState::Loaded(report) => report
                     .into_catalog_error()
                     .expect("a reported catalog failure is owned by the report"),
-                Err(failure) => failure.into_error(),
+                crate::config::ConfigState::LoadFailed { failure, .. } => failure.into_error(),
             });
         }
         // A leftover of the rendered section is still a failure: `doctor` found
@@ -424,18 +448,8 @@ fn run_to(
         if let Some(error) = github_repos_failure {
             return Err(error);
         }
-        return Ok(());
+        Ok(())
     }
-
-    // `msb_home` is already absolute: either `state_root()/msb-home` or, on
-    // macOS's default root, the short `$HOME/.agent-vm-msb`. `state_root` refuses
-    // a relative value and validates `$HOME`, so both branches are absolute
-    // (#437). The undo line is pasted later, in a terminal whose cwd is not this
-    // one; that invariant is what makes the printed paths work there (#433).
-    let ts = timestamp_suffix(SystemTime::now());
-    let outcome = reset_msb_db_in(&msb_home, &ts)?;
-    write_line(out, &render(&outcome))?;
-    out.flush().context("writing doctor output")
 }
 
 fn describe_embedded_runtime(dir: Option<&Path>, exists: bool, rows: PathRows) -> String {
@@ -2493,11 +2507,6 @@ mod tests {
             std::env::set_current_dir(&self.old_cwd).unwrap();
         }
     }
-    fn ordinary() -> Args {
-        Args {
-            reset_msb_db: false,
-        }
-    }
     fn assert_tail(text: &str) {
         for heading in [
             "==> tool configuration",
@@ -2582,10 +2591,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        run_to(ordinary(), Ok(captured), &mut out, || {
-            Ok(Availability::NotProbed)
-        })
-        .unwrap();
+        run_to_ordinary(Ok(captured), &mut out, || Ok(Availability::NotProbed)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("from-a"), "{text}");
         assert!(!text.contains("from-b"), "{text}");
@@ -2602,7 +2608,7 @@ mod tests {
         let mut out = RecordingWriter::default();
         let flushed = out.flushed.clone();
         let submissions = out.submissions.clone();
-        run_to(ordinary(), captured(), &mut out, || {
+        run_to_ordinary(captured(), &mut out, || {
             assert_eq!(flushed.get(), 1);
             let submissions = submissions.borrow();
             let prefix = std::str::from_utf8(&submissions[0]).unwrap();
@@ -2639,10 +2645,8 @@ mod tests {
              [[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"missing\"]\n",
         );
         let mut out = Vec::new();
-        let error = run_to(ordinary(), Ok(captured), &mut out, || {
-            Ok(Availability::NotProbed)
-        })
-        .expect_err("a catalog failure makes doctor exit nonzero");
+        let error = run_to_ordinary(Ok(captured), &mut out, || Ok(Availability::NotProbed))
+            .expect_err("a catalog failure makes doctor exit nonzero");
         let rendered = format!("{error:#}");
         assert!(
             rendered.contains("names no tool in this configuration file"),
@@ -2661,10 +2665,7 @@ mod tests {
     fn run_to_keeps_tail_on_unavailable() {
         let _fixture = RunFixture::new();
         let mut successful = Vec::new();
-        run_to(ordinary(), captured(), &mut successful, || {
-            Ok(Availability::Reachable)
-        })
-        .unwrap();
+        run_to_ordinary(captured(), &mut successful, || Ok(Availability::Reachable)).unwrap();
         let successful = std::str::from_utf8(&successful).unwrap();
         let expected_tail = successful.split_once("==> tool configuration\n").unwrap().1;
         for failure in [
@@ -2672,7 +2673,7 @@ mod tests {
             crate::secret_store::KeychainFailure::Unresponsive,
         ] {
             let mut out = RecordingWriter::default();
-            let error = run_to(ordinary(), captured(), &mut out, || {
+            let error = run_to_ordinary(captured(), &mut out, || {
                 Ok(Availability::Unavailable(failure))
             })
             .unwrap_err();
@@ -2698,7 +2699,7 @@ mod tests {
                 fail_flush_at: Some(flush),
                 ..Default::default()
             };
-            let error = run_to(ordinary(), captured(), &mut out, || {
+            let error = run_to_ordinary(captured(), &mut out, || {
                 Ok(Availability::Unavailable(
                     crate::secret_store::KeychainFailure::AccessDenied,
                 ))
@@ -2717,7 +2718,7 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let error = run_to(ordinary(), captured(), &mut out, || {
+        let error = run_to_ordinary(captured(), &mut out, || {
             panic!("gather after failed output")
         })
         .unwrap_err();
@@ -2739,10 +2740,7 @@ mod tests {
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = RecordingWriter::default();
-            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
-                panic!("reset discovered inventory")
-            })
-            .unwrap();
+            run_reset_to(captured(), &mut out).unwrap();
             assert_eq!(out.flushed.get(), 1);
             assert!(
                 !std::str::from_utf8(&out.bytes)
@@ -2756,10 +2754,7 @@ mod tests {
     fn run_to_pins_ordinary_and_reset_bytes() {
         let fixture = RunFixture::new();
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), &mut out, || {
-            Ok(Availability::NotProbed)
-        })
-        .unwrap();
+        run_to_ordinary(captured(), &mut out, || Ok(Availability::NotProbed)).unwrap();
         let actual = fixture.normalize(std::str::from_utf8(&out).unwrap());
         let without_new_section = actual.replace(
             "==> credential store\ncredential store: not probed (0 tracked names)\n\n",
@@ -2866,10 +2861,7 @@ not cached; doctor does not acquire images
                 write_file(&fixture.root.path().join("state/msb-home/db/msb.db"), b"db");
             }
             let mut out = Vec::new();
-            run_to(Args { reset_msb_db: true }, captured(), &mut out, || {
-                panic!("reset gather")
-            })
-            .unwrap();
+            run_reset_to(captured(), &mut out).unwrap();
             let mut text = fixture.normalize(std::str::from_utf8(&out).unwrap());
             if has_db {
                 let home = fixture.root.path().join("state/msb-home");
@@ -2933,13 +2925,32 @@ credentials:
     fn captured() -> Result<ProjectDir> {
         ProjectDir::from_path_for_tests(&std::env::current_dir().unwrap())
     }
+    /// The carry the resolver hands `doctor` for a project capture.
+    fn carried(project: &Result<ProjectDir>) -> crate::config::ConfigState {
+        let paths = project
+            .as_ref()
+            .map_err(|error| anyhow!("{error:#}"))
+            .and_then(crate::config::ConfigPaths::discover);
+        match paths {
+            Ok(paths) => {
+                crate::config::ConfigState::from_result(crate::config::load_for_dispatch(&paths))
+            }
+            Err(error) => crate::config::ConfigState::load_failed(anyhow::anyhow!("{error:#}")),
+        }
+    }
+
+    fn run_to_ordinary(
+        project: Result<ProjectDir>,
+        out: &mut impl std::io::Write,
+        gather_store: impl FnOnce() -> Result<Availability>,
+    ) -> Result<()> {
+        let config = carried(&project);
+        run_to(project, config, out, gather_store)
+    }
 
     fn run_ordinary() -> String {
         let mut out = Vec::new();
-        run_to(ordinary(), captured(), &mut out, || {
-            Ok(Availability::NotProbed)
-        })
-        .unwrap();
+        run_to_ordinary(captured(), &mut out, || Ok(Availability::NotProbed)).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -6046,6 +6057,89 @@ credentials:
              source repo: localhost:1/team:latest [/w/app/repo.toml]  (allow = true; overridden by the project image)\n\
              source team: localhost:1/team:latest [/w/app/team.toml]  (allow = true; overridden by source home fallback image)\n\
              source legacy: localhost:1/team:latest [/w/app/legacy.toml]  (inert; allow = false — to select it, write image = \"legacy:image\" in the project config or set allow = true)\n"
+        );
+    }
+
+    #[test]
+    fn run_to_renders_the_carried_state_after_the_file_changes() {
+        let fixture = RunFixture::new();
+        let project = captured();
+        let path = crate::project_config::path(
+            &fixture.root.path().join("home"),
+            project.as_ref().unwrap(),
+        );
+        write_config(
+            &path,
+            "[[tools]]\nname = \"solo-sentinel\"\ncommand = \"solo-sentinel\"\n",
+        );
+        let config = carried(&project);
+        std::fs::remove_file(&path).unwrap();
+        write_config(
+            &path,
+            "[[tools]]\nname = \"rewritten\"\ncommand = \"rewritten\"\n",
+        );
+        let mut out = Vec::new();
+        run_to(project, config, &mut out, || Ok(Availability::NotProbed)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("solo-sentinel"), "{text}");
+        assert!(!text.contains("rewritten"), "{text}");
+    }
+
+    #[test]
+    fn run_to_renders_deferred_catalog_failure_from_carried_state() {
+        let fixture = RunFixture::new();
+        let project = captured();
+        let path = crate::project_config::path(
+            &fixture.root.path().join("home"),
+            project.as_ref().unwrap(),
+        );
+        write_config(
+            &path,
+            "image = \"localhost:1/p:latest\"\n[[tools]]\nname = \"solo-sentinel\"\ncommand = \"s\"\n",
+        );
+        let paths = crate::config::ConfigPaths::discover(project.as_ref().unwrap()).unwrap();
+        let report = crate::config::load(&paths)
+            .unwrap()
+            .with_catalog_error_for_test(anyhow::anyhow!("fold sentinel"));
+        let mut out = Vec::new();
+        let error = run_to(
+            project,
+            crate::config::ConfigState::Loaded(Box::new(report)),
+            &mut out,
+            || Ok(Availability::NotProbed),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("fold sentinel"), "{error:#}");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("==> tool configuration\n"), "{text}");
+        assert!(text.contains("error: fold sentinel"), "{text}");
+        assert!(text.contains("localhost:1/p:latest"), "{text}");
+    }
+
+    #[test]
+    fn run_to_config_failure_wins_over_trailing_health_failures() {
+        let _fixture = RunFixture::new();
+        let mut out = Vec::new();
+        let error = run_to(
+            captured(),
+            crate::config::ConfigState::load_failed(anyhow::anyhow!("config sentinel")),
+            &mut out,
+            || {
+                Ok(Availability::Unavailable(
+                    crate::secret_store::KeychainFailure::AccessDenied,
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("config sentinel"),
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains("credential store"));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("==> credential store")
         );
     }
 }

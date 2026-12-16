@@ -10,7 +10,7 @@
 //! * the real CLI preflight accepted the argv as a launch
 //!   ([`crate::cli::LaunchRoute`]) — never `doctor`, help, version, a built-in or
 //!   `config …`,
-//! * and [`crate::config_pins::prompt::StdTerminal::detect`] found this
+//! * and the resolver's lazy [`crate::cli::resolve::TerminalSource`] found this
 //!   process's own foreground terminal.
 //!
 //! `config approve` and `config edit` reach the same commit from a dispatched
@@ -65,8 +65,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 
 use crate::cli::LaunchRoute;
-use crate::config::{self, ConfigPaths, ConfigReport, DeclaredSlot, LoadFailure};
-use crate::config_pins::prompt::{ApprovalTerminal, Outcome, Reviewed, StdTerminal};
+#[cfg(test)]
+use crate::config;
+use crate::config::{ConfigPaths, ConfigReport, DeclaredSlot, LoadFailure};
+use crate::config_pins::prompt::{ApprovalTerminal, Outcome, Reviewed};
 use crate::config_pins::store::{
     ApprovalCandidate, CommitBatch, CommitOutcome, DiffRequest, ObservedStore, PinStore,
     ReceiptKind, WriteError,
@@ -141,54 +143,20 @@ pub(crate) fn verb_candidates(
     }
 }
 
-/// The gate between `config::load` and `cli::parse_from`.
-///
-/// A load that succeeded is returned untouched: no store is opened, no lock is
-/// created and no pin state is written. A load that failed with anything but a
-/// pending pinned source is returned untouched for the same reason, keeping its
-/// `dockerfile` classification. Only the full conjunction reaches a prompt.
-pub(crate) fn gate(
+/// The gate between the resolution load and parse, with the shared loader and a
+/// lazy terminal source. Only a typed `UnapprovedSources` refusal with an
+/// eligible route and project ever detects a terminal.
+pub(crate) fn gate_with_load(
     config: std::result::Result<ConfigReport, LoadFailure>,
     route: Option<LaunchRoute>,
     paths: Option<&ConfigPaths>,
-) -> std::result::Result<ConfigReport, LoadFailure> {
-    let mut terminal = StdTerminal::detect();
-    gate_with(
-        config,
-        route,
-        paths,
-        terminal
-            .as_mut()
-            .map(|terminal| terminal as &mut dyn ApprovalTerminal),
-        &mut std::io::stderr(),
-        now_ms(),
-    )
-}
-
-/// [`gate`] with the two ambient facts supplied: the terminal and the clock.
-///
-/// `terminal` is the result of [`StdTerminal::detect`] itself — `None` is "no
-/// eligible terminal", not "no terminal was checked" — so the eligibility
-/// conjunction is testable without a TTY and without any way for a test to
-/// prompt on the test harness's own terminal.
-///
-/// Every refusal this gate returns keeps the classification the load produced:
-/// a project that declares a Dockerfile and whose *source* consent was never
-/// obtained is still a project whose Dockerfile setup and bare `image pull` must
-/// not fall back from (R20/R21).
-pub(crate) fn gate_with(
-    config: std::result::Result<ConfigReport, LoadFailure>,
-    route: Option<LaunchRoute>,
-    paths: Option<&ConfigPaths>,
-    terminal: Option<&mut dyn ApprovalTerminal>,
+    terminals: &mut dyn crate::cli::resolve::TerminalSource,
     render: &mut dyn Write,
     now_ms: i64,
+    load: &dyn Fn(&ConfigPaths) -> std::result::Result<ConfigReport, LoadFailure>,
 ) -> std::result::Result<ConfigReport, LoadFailure> {
     let (unapproved, slot): (UnapprovedSources, Option<DeclaredSlot>) = match config {
         Ok(report) => return Ok(report),
-        // Anything that is not a pin refusal keeps its own text, its status and
-        // its classification: this re-raises the same error, still downcastable
-        // to what it was.
         Err(LoadFailure::Classified { error, slot }) => match error.downcast::<UnapprovedSources>()
         {
             Ok(unapproved) => (unapproved, Some(slot)),
@@ -203,15 +171,17 @@ pub(crate) fn gate_with(
         Some(slot) => LoadFailure::Classified { error, slot },
         None => LoadFailure::Unclassified(error),
     };
-    // The refusal is returned unchanged — byte for byte, exit code for exit
-    // code — whenever the conjunction does not hold: no launch route, no
-    // project to record in, or no eligible foreground terminal. Nothing below
-    // this point runs for `doctor`, help, help/version, a built-in, `config …`
-    // or an ordinary refusal.
-    let (Some(_route), Some(paths), Some(terminal)) = (route, paths, terminal) else {
+    // The refusal is returned unchanged whenever the conjunction does not hold:
+    // no launch route, no project to record in, or no eligible foreground
+    // terminal. Terminal detection is lazy: it runs only after route, paths and
+    // project all exist.
+    let (Some(_route), Some(paths)) = (route, paths) else {
         return Err(refused(anyhow::Error::new(unapproved)));
     };
     let Some(project) = paths.project.as_ref() else {
+        return Err(refused(anyhow::Error::new(unapproved)));
+    };
+    let Some(terminal) = terminals.detect() else {
         return Err(refused(anyhow::Error::new(unapproved)));
     };
 
@@ -221,17 +191,51 @@ pub(crate) fn gate_with(
     let project_config = unapproved.project_config().to_path_buf();
     match decided {
         // One reload, and only after the commit point: the bytes the launch will
-        // use are read from disk rather than taken from the approval.
-        Interactive::Approved | Interactive::NothingLeft => config::load_for_dispatch(paths),
-        // A source that changed again between the review and the reload is
-        // refused by that reload itself; prompting again in the same invocation
-        // would ask a second question for one launch.
+        // use are read from disk through the same loader seam.
+        Interactive::Approved | Interactive::NothingLeft => load(paths),
         declined => Err(refused(anyhow!(
             "{}",
             refusal_for(&project_config, &declined, unapproved.pending())
                 .expect("a non-approved outcome has a refusal")
         ))),
     }
+}
+
+/// Fixed-terminal adapter for the existing pins tests.
+#[cfg(test)]
+struct FixedTerminal<'a>(Option<&'a mut dyn ApprovalTerminal>);
+
+#[cfg(test)]
+impl crate::cli::resolve::TerminalSource for FixedTerminal<'_> {
+    fn detect(&mut self) -> Option<&mut dyn ApprovalTerminal> {
+        match &mut self.0 {
+            Some(terminal) => Some(&mut **terminal),
+            None => None,
+        }
+    }
+}
+
+/// [`gate_with_load`] with the terminal supplied directly, for existing pins
+/// tests (fixed terminal + real loader).
+#[cfg(test)]
+pub(crate) fn gate_with(
+    config: std::result::Result<ConfigReport, LoadFailure>,
+    route: Option<LaunchRoute>,
+    paths: Option<&ConfigPaths>,
+    terminal: Option<&mut dyn ApprovalTerminal>,
+    render: &mut dyn Write,
+    now_ms: i64,
+) -> std::result::Result<ConfigReport, LoadFailure> {
+    let mut terminals = FixedTerminal(terminal);
+    gate_with_load(
+        config,
+        route,
+        paths,
+        &mut terminals,
+        render,
+        now_ms,
+        &crate::config::load_for_dispatch,
+    )
 }
 
 /// The one sentence a non-approved review reports, so `config approve` and the

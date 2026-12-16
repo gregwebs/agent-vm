@@ -49,6 +49,11 @@ locates the verb.
   rest. Old-position flags are now forwarded to the tool silently; the minor
   bump and USAGE note carry the migration.
 
+> Amended by #879: the config-free fast path preserves this option boundary. A
+> misplaced launch option before a fixed built-in still fails as a clap usage
+> error; when the tool-less probe decode or validation fails, resolution falls
+> back to the full parser so the error text and status are unchanged.
+
 ## Consequences
 
 `agent-vm <tool> --help` reaches the tool, not `agent-vm`. Earlier ADRs keep
