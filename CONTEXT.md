@@ -578,11 +578,11 @@ The verbs a launch actually offers (`config::LaunchCatalog`): every **declared**
 definition in declaration order, plus the built-in `shell` appended when no
 project or built-in definition claims the bare `shell` route. The catalog
 resolves each entry's provisioning set once during `config::load`. Within one
-launch invocation, CLI parsing (including `--help`) and `run::launch` read the
-same carried catalog and cannot disagree. Separately invoked help or doctor can
-observe a different config state: `--help` exits during parsing, and `doctor`
-keeps its own diagnostic load in #878 (#879 replaces that reload with the
-carried state). The ready (`Ok`) arm of **Catalog**'s `CatalogRef`; a tool launch
+invocation, CLI parsing (including `--help`) and dispatch (`doctor`,
+`config show`, `run::launch`) read the same carried catalog and cannot
+disagree; config-free fixed built-ins do not load configuration. Separately
+invoked commands can observe a different config state. The ready (`Ok`) arm of
+**Catalog**'s `CatalogRef`; a tool launch
 report is post-selection while a direct launch (`run`/`--`) and a built-in keep
 the intact catalog.
 
@@ -637,9 +637,11 @@ launch. A definition always belongs to its own **tool reference scope**, so the
 rest of its file
 keeps resolving it.
 
-A load failure is **deferred**, not fatal at startup: `doctor`, the built-ins,
-and the in-guest `clipboard`/`_intercept-hook` keep working, and a launch verb
-reports the config error rather than clap's "unrecognized subcommand".
+A load failure is **deferred**, not fatal at startup: `doctor` and configured
+built-ins receive the carried failure, config-free fixed built-ins bypass the
+load entirely, and the in-guest `clipboard`/`_intercept-hook` keep working, while
+a launch verb reports the config error rather than clap's "unrecognized
+subcommand".
 
 ## Config source
 

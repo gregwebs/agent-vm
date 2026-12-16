@@ -33,7 +33,7 @@ pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
     Ok(1)
 }
 
-pub(super) async fn run_egress(
+pub(super) fn run_egress(
     dir: Option<&SessionsDir>,
     sessions: &[Row],
     discovery: &Discovery,
@@ -102,7 +102,7 @@ pub(super) async fn run_egress(
     // was unavailable.
     let reason = match selected.state {
         SessionState::Running => match socket_of(dir, &selected.id) {
-            Some(path) => match crate::session_control::egress(&path).await {
+            Some(path) => match crate::session_control::egress(&path) {
                 Ok(EgressAnswer::Egress(egress)) => {
                     for line in render(&selected.id, &egress)? {
                         writeln!(out, "{line}").context("writing the egress table")?;

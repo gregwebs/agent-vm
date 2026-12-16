@@ -101,7 +101,7 @@ definitions; this ADR decides the mechanism.
    refused, memory first, while parsing the launch: before the MSB prologue
    (runtime unpack, `msb --version`) and every later side effect. Status is 125
    on direct routes and 1 otherwise.
-7. The validated ceiling is carried in `Dispatch::Launch` and never recomputed.
+7. The validated ceiling is carried in `AsyncRuntimeDispatch::Launch` and never recomputed.
 
 ### D2. In-process 200 ms monitor and live-resize loop
 

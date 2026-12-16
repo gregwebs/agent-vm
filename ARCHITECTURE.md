@@ -90,8 +90,8 @@ crates/agent-vm/src/
 ├── image_staging.rs        # the project Dockerfile's admission, runtime state and staging leaf (#846)
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801)
-│   ├── show.rs             #   the effective configuration, read-only
+├── config_cmd.rs           # `config` verb group: pre-runtime `show` (carried state + captured header), `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801, #879)
+│   ├── show.rs             #   the effective configuration from the resolution state, read-only
 │   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
 │   ├── approve.rs          #   interactive review and `--expect`, one consent kernel
 │   ├── edit.rs             #   the operator's editor on a private copy, then save + review
@@ -112,9 +112,13 @@ crates/agent-vm/src/
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
 │   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
 ├── session_control.rs      # the per-session control socket, protocol v1–v4, discovery (ADR-0064, ADR-0066, ADR-0088)
+│   ├── client.rs           #   synchronous std Unix-socket client used by `access` (#879)
 ├── msb_install.rs          # locate + version-verify the bundled msb; MSB_HOME
 ├── msb_preflight.rs        # fail fast on a forward-migrated msb.db
 ├── doctor.rs               # operator diagnostics and db recovery
+├── runtime.rs              # the one production Tokio runtime constructor; debug observation seam (#879)
+├── cli/
+│   └── resolve.rs          # one probe parse, one discovery/load, lazy pin gate, phase-partitioned Dispatch (#879)
 ├── pi_credential_inspection.rs # read-only structural report of guest Pi state (#93)
 ├── config.rs               # read/merge config; pins before untrusted decoding
 │   └── builtin_print.rs    #   built-in definitions re-emitted as user-config TOML (#510)
@@ -145,8 +149,24 @@ policy ──> hostname ──> dns_name
 
 A launch is one pass, and the ordering is load-bearing:
 
-0. `main` discovers and loads the tool config, passes a pending content pin
-   through the pin gate, and then parses against the resolved catalog. The
+0. Route resolution (`cli::resolve`) classifies a validated config-free fixed
+   built-in from one tool-less probe parse before any discovery, load or
+   terminal probe: `_intercept-hook`, `_notify-click`, `clipboard`, `secret`,
+   `access`, `tools`, `image pins`, `config rm|edit|diff|approve|repos`, and
+   `doctor --reset-msb-db` execute with no bootstrap config load and no Tokio
+   runtime. Every catalog-consuming route (`doctor`, `config show`,
+   `image show|pull|set-default|build|import`, `setup`, top-level
+   `--help`/`--version`, unknown verbs, and launches) discovers paths once and
+   loads `ConfigReport` once; `doctor` and `config show` render that carried
+   state, with `config show`'s file-presence header observed in the same pass
+   before the load. A typed pending content pin passes through the pin gate
+   (lazy terminal probe, shared reload seam), and parse returns a
+   phase-partitioned `Dispatch`: `PreRuntime`, `MsbPassthrough` (skips catalog
+   bootstrap and the shared runtime; its DB guard keeps its module-local
+   runtime when `msb.db` exists), or `AsyncRuntime` (`Launch`, `Setup`, and the
+   four async image verbs). `access` uses the synchronous control-socket client
+   and `_intercept-hook` a blocking `ureq` transport, so neither constructs a
+   Tokio runtime. The
    catalog determines which subcommands exist; the pin-gate policy is
    [ADR-0077](docs/adr/0077-pinned-config-sources.md). `config::load` reads and
    verifies every tier, merges whole definitions (**one definition per
@@ -174,23 +194,24 @@ A launch is one pass, and the ordering is load-bearing:
    definition, referenced or not — while a CLI one is decided in
    `network::Plan::from_args`.)
    `ConfigReport::catalog()` borrows the retained catalog as `CatalogRef`
-   through `&self`: `cli::parse_from` reads the carried report that way, and
-   `config edit` validates its reload's report the same way. #878 deliberately
-   leaves `doctor` (`doctor.rs`) and `config show` (`config_cmd/show.rs`)
-   performing their own diagnostic reload rather than reusing the carried
-   state; #879 owns removing those double loads. `ConfigState` carries a loaded
-   report or the original `LoadFailure` through dispatch, and its `catalog()`
-   yields the fold error for a loaded report or the load failure for a failed
-   one. `cli::parse_from` then **selects** the launch target: a catalog `Tool {
+   through `&self`: `cli::resolve` and parse read the carried report that way,
+   and `config edit` validates its reload's report the same way. `ConfigState`
+   carries a loaded report or the original `LoadFailure` through resolution and
+   dispatch, and its `catalog()` yields the fold error for a loaded report or the
+   load failure for a failed one. `doctor` renders the carried state (keeping the
+   original owned error and its priority), and `config show` renders the carried
+   state with the header captured before the load; neither discovers or loads
+   again. Parse then **selects** the launch target: a catalog `Tool {
    entry, tool_args }` from that catalog, or a `Direct` command (`agent-vm …
    run PROGRAM`, or the equivalent top-level `--`). Selection removes the chosen
    entry only on a tool route through `take_entry`; a direct launch removes no
-   entry. So a finished tool `Dispatch::Launch` carries a **post-selection**
-   catalog while a direct launch and a built-in keep the intact report.
-   Selection is parse time: argv and catalog reads only, no side effect.
-   Separately, before `cli::parse_from`, a typed pending-pin refusal passes
-   through `pins_cmd::gate`: only a real foreground launch route can review and
-   approve it, and that gate is the launch half of
+   entry. So a finished tool
+   `AsyncRuntimeDispatch::Launch` carries a **post-selection** catalog while a
+   direct launch and a built-in keep the intact report. Selection is parse time:
+   argv and catalog reads only, no side effect. Separately, before parse, a
+   typed pending-pin refusal passes through `pins_cmd::gate_with_load`: only a
+   real foreground launch route can review and approve it (terminal detection is
+   lazy), and that gate is the launch half of
    `pins_cmd::commit_reviewed`, the one commit `config approve`
    (interactive or `--expect`) and `config edit` also use. Every
    entry point hands `commit_fenced_pins` the `(key, digest)` set the review
@@ -316,8 +337,8 @@ CLI builds its launch verbs from (#82), and `run::launch` reads back each
 entry's provisioning set — the credential providers *and*, since #83, the
 `persist` paths that become guest-HOME links (`guest_home.rs`) — so the verb
 list and the guest state it provisions share one source of truth.
-`agent-vm doctor` renders the same catalog read-only from its own diagnostic
-load (a second load #879 will replace with the carried state):
+`agent-vm doctor` renders the same catalog read-only from the single state
+carried by resolution:
 
 ```
 user file --------> parse + validate --+--> retained definitions ---> launch
@@ -2298,8 +2319,12 @@ with the launch notice).
 Ordinary `doctor` is dispatched **before** microsandbox bootstrap (`main.rs`),
 so it performs no initialization: it neither spawns `msb --version` nor creates
 or rewrites `MSB_HOME`. It therefore works on a missing or unpatched `msb`, and
-it reports computed paths rather than validating that binary. The only mutating
-operation remains `--reset-msb-db`, below.
+it reports computed paths rather than validating that binary. It renders the
+`ConfigState` carried by resolution without discovering or loading a second time;
+a carried failure is returned after all renderable sections, before trailing
+health failures. `doctor --reset-msb-db` is a config-free pre-runtime route that
+never reads configuration. The only mutating operation remains
+`--reset-msb-db`, below.
 
 `--reset-msb-db` moves `MSB_HOME/db` aside to a timestamped sibling rather than
 deleting it: reversible by construction, and the undo command is printed. That

@@ -1644,13 +1644,12 @@ mod tests {
                 Ok(dispatch) => dispatch,
                 Err(error) => return (Err(error), sink, None),
             };
-            let crate::cli::Dispatch::Launch {
+            let crate::cli::Dispatch::AsyncRuntime(crate::cli::AsyncRuntimeDispatch::Launch {
                 target,
                 report,
                 resources,
                 args,
-                ..
-            } = dispatch
+            }) = dispatch
             else {
                 panic!("the fixture argv is not a launch: {argv:?}");
             };

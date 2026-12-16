@@ -1,15 +1,13 @@
 //! The `v: 2` mutation operations and the session's live allowance controller glue.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
 use microsandbox::Sandbox;
 
 use crate::refusal::feed::{self, LiveRefusals};
 
-use super::{EXCHANGE_TIMEOUT, LiveSession, Reply, Request, error, exchange, notice};
+use super::{LiveSession, Reply, Request, error, notice};
 
 /// The version this build's mutations and `allowances` ask for, and the `v` on
 /// every error reply. Deliberately **not** bumped by `egress` (#631): a CLI
@@ -119,64 +117,5 @@ pub(super) async fn handle_request(
             allowances: allowances.snapshot(),
         },
         _ => error("bad-request"),
-    }
-}
-
-/// Ask one session to apply a live grant.
-pub(crate) async fn grant(
-    path: &Path,
-    destination: Option<&str>,
-    scope: crate::allowances::AllowanceScope,
-) -> Result<crate::allowances::GrantResult> {
-    let request = serde_json::json!({
-        "v": PROTOCOL_VERSION,
-        "op": "grant",
-        "destination": destination,
-        "scope": scope.to_string(),
-    });
-    match exchange(path, request, MUTATION_TIMEOUT).await? {
-        Reply::Grant { result, .. } => Ok(result),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of a grant",
-            crate::one_line::path(path),
-            other.kind()
-        )),
-    }
-}
-
-/// Ask one session to revoke a destination.
-pub(crate) async fn revoke(
-    path: &Path,
-    destination: &str,
-    scope: crate::allowances::AllowanceScope,
-) -> Result<crate::allowances::RevokeResult> {
-    let request = serde_json::json!({
-        "v": PROTOCOL_VERSION,
-        "op": "revoke",
-        "destination": destination,
-        "scope": scope.to_string(),
-    });
-    match exchange(path, request, MUTATION_TIMEOUT).await? {
-        Reply::Revoke { result, .. } => Ok(result),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of a revoke",
-            crate::one_line::path(path),
-            other.kind()
-        )),
-    }
-}
-
-/// Ask one session for its active allowances.
-pub(crate) async fn allowances(
-    path: &Path,
-) -> Result<crate::allowances::SessionAllowancesSnapshot> {
-    let request = serde_json::json!({"v": PROTOCOL_VERSION, "op": "allowances"});
-    match exchange(path, request, EXCHANGE_TIMEOUT).await? {
-        Reply::Allowances { allowances, .. } => Ok(allowances),
-        other => Err(anyhow::anyhow!(
-            "{} answered {} instead of its allowances",
-            crate::one_line::path(path),
-            other.kind()
-        )),
     }
 }
