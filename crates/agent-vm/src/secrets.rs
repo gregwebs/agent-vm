@@ -2653,27 +2653,22 @@ mod tests {
             ] {
                 let path = openai_path.display().to_string();
                 match fixture {
-                    HostFileFixture::Missing => assert!(
-                        text.contains(&format!("opening {path}")),
-                        "{name} {label}: {text}"
-                    ),
-                    HostFileFixture::Bytes(bytes) if std::str::from_utf8(bytes).is_err() => {
-                        assert!(
-                            text.contains(&format!("reading {path}")),
-                            "{name} {label}: {text}"
-                        )
+                    HostFileFixture::Missing => {
+                        assert!(text.contains(&format!("opening {path}")), "{name} {label}")
                     }
-                    HostFileFixture::Bytes(_) => assert!(
-                        text.contains(&format!("parsing {path}")),
-                        "{name} {label}: {text}"
-                    ),
+                    HostFileFixture::Bytes(bytes) if std::str::from_utf8(bytes).is_err() => {
+                        assert!(text.contains(&format!("reading {path}")), "{name} {label}")
+                    }
+                    HostFileFixture::Bytes(_) => {
+                        assert!(text.contains(&format!("parsing {path}")), "{name} {label}")
+                    }
                     HostFileFixture::Directory => assert!(
                         text.contains("not a regular file") && text.contains(&path),
-                        "{name} {label}: {text}"
+                        "{name} {label}"
                     ),
                     HostFileFixture::Oversized => assert!(
                         text.contains("exceeds its size limit") && text.contains(&path),
-                        "{name} {label}: {text}"
+                        "{name} {label}"
                     ),
                 }
             }
