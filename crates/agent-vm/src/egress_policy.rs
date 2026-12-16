@@ -387,9 +387,13 @@ impl Destinations {
 /// The project's recorded allowances in force for this launch, and the file they
 /// came from (ADR-0065). Absent until [`EgressAuthority::set_recorded`], and
 /// absent again if that is called with an empty set.
+///
+/// `file` is `None` when no store path is available for this launch (for example
+/// `$HOME` unset); that is distinct from an absent file, which can still carry a
+/// `Some(path)` and emits no notice.
 #[derive(Clone, Debug)]
 struct Recorded {
-    file: std::path::PathBuf,
+    file: Option<std::path::PathBuf>,
     destinations: Vec<Allowance>,
 }
 
@@ -579,12 +583,16 @@ impl EgressAuthority {
     /// one from `configured` (ADR-0065). Never accumulates: a second call is the
     /// same as calling once with the second set, and an empty set is the same as
     /// never calling at all.
-    pub(crate) fn set_recorded(&mut self, file: &std::path::Path, recorded: Vec<Allowance>) {
+    pub(crate) fn set_recorded(
+        &mut self,
+        file: Option<&std::path::Path>,
+        recorded: Vec<Allowance>,
+    ) {
         let mut effective = self.configured.clone();
         effective.extend_with(&recorded);
         self.effective = effective;
         self.recorded = Some(Recorded {
-            file: file.to_owned(),
+            file: file.map(std::path::Path::to_owned),
             destinations: recorded,
         });
     }
@@ -773,14 +781,17 @@ impl EgressAuthority {
                 writeln!(output, "==> Egress authority: persisted grants from {file}")?;
             }
         }
-        if let Some(recorded) = self.recorded_entries() {
+        if let Some(recorded) = self.recorded_entries()
+            && let Some(file) = &recorded.file
+        {
             // One line, before the entries it explains: the file, and how many
-            // of its records are in force for this launch.
+            // of its records are in force for this launch. No known store path
+            // means no header; an absent file with a known path is silent too.
             writeln!(
                 output,
                 "==> Egress authority: {} project allowance(s) from \"{}\"",
                 recorded.destinations.len(),
-                crate::one_line::path(&recorded.file)
+                crate::one_line::path(file)
             )?;
         }
         if self.effective.addresses.is_empty()
@@ -1980,7 +1991,10 @@ mod tests {
 
     /// One authority's merged recorded set.
     fn with_recorded(mut authority: EgressAuthority, spellings: &[&str]) -> EgressAuthority {
-        authority.set_recorded(std::path::Path::new(RECORD_FILE), allowances(spellings));
+        authority.set_recorded(
+            Some(std::path::Path::new(RECORD_FILE)),
+            allowances(spellings),
+        );
         authority
     }
 
@@ -2161,7 +2175,7 @@ mod tests {
                 .any(|rule| rule["destination"]["domain"] == "api.example.com")
         );
         let mut cleared = authority;
-        cleared.set_recorded(std::path::Path::new(RECORD_FILE), Vec::new());
+        cleared.set_recorded(Some(std::path::Path::new(RECORD_FILE)), Vec::new());
         assert!(cleared.intercepted_ports().is_none());
         assert!(!cleared.has_hostnames());
         assert!(
@@ -2188,6 +2202,35 @@ mod tests {
                 assert_eq!(actual, expected, "{bits} {specs:?}");
             }
         }
+    }
+
+    /// `None` provenance means no store path is available for this launch: the
+    /// rules still apply (and carry the recorded tag), but no file header is
+    /// printed.
+    #[test]
+    fn set_recorded_without_a_store_path_keeps_rules_and_omits_the_header() {
+        let mut authority = EgressAuthority::from_cli(empty_cli()).unwrap();
+        authority.set_recorded(None, allowances(&["10.0.0.5"]));
+        let mut out = Vec::new();
+        authority.write_notices(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("project allowance(s) from"),
+            "no file header without a store path: {text}"
+        );
+        assert!(
+            text.contains("==> Egress policy: allowing 10.0.0.5/32 (project allowance)"),
+            "the record's rule still applies: {text}"
+        );
+        assert!(
+            serde_json::to_value(authority.policy()).unwrap()["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["destination"]["cidr"] == "10.0.0.5/32"),
+            "{:?}",
+            authority.policy()
+        );
     }
 
     /// The notice bytes with a recorded set in force: recorded only, recorded

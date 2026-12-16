@@ -60,6 +60,20 @@ be a second policy — a bug.
 _Avoid_: calling it the launcher (the launcher is the whole process), or using
 it for pre-boot work (`LaunchPlan::prepare` and `run::boot`).
 
+## Session egress
+
+One launch's pre-boot egress assembly, performed by one synchronous,
+infallible `SessionEgress::boot` call: publish the session control socket,
+read the project allowance store, adopt recorded allowances into the launch
+network plan, construct the live allowance controller from the post-adoption
+baseline, and fix the credential narrowing before policy application and
+`Sandbox::create_*`. A degraded bind still reads and adopts; a pre-handoff
+unwind unlinks the socket, and post-transfer cleanup keeps image barrier ->
+credential resources -> socket order.
+
+_Avoid_: using it for the live controller (`LiveAllowances`), for post-boot
+policy swaps, or for the refusal feed alone.
+
 ## Launch option
 
 An `agent-vm` flag that configures a launch (`--mount`, `--image`, `-p`,

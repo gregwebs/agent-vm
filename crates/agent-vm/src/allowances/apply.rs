@@ -17,8 +17,9 @@
 //!
 //! # Three states of one entry
 //!
-//! * `revision: None` — accepted before `follow` attached the runtime. The CLI
-//!   says so, and `flush_queued` either promotes it or drops it with a notice.
+//! * `revision: None` — accepted before the runtime attached. The CLI says so,
+//!   and the locked attach/flush transition either promotes it or drops it with
+//!   a notice.
 //! * `revision: Some(1)` — adopted from the project record at boot.
 //! * `revision: Some(rev >= 2)` — confirmed by a live swap.
 
@@ -36,8 +37,7 @@ use crate::refusal::feed::LiveRefusals;
 
 use super::store::StoreHandle;
 use super::{
-    AllowanceScope, ProjectAllowance, ProjectRecord, ProjectView, SessionAllowance,
-    grantable_destination,
+    AllowanceScope, ProjectAllowance, ProjectRecord, SessionAllowance, grantable_destination,
 };
 
 /// The runtime's policy-replacement call, as the launcher holds it.
@@ -46,6 +46,11 @@ pub(crate) type PolicyUpdater = Arc<
         + Send
         + Sync,
 >;
+
+/// One nonblocking sink for controller-generated allowance warnings. Production
+/// detaches stderr through [`crate::session_control::notice`]; tests record the
+/// submission at the same seam.
+pub(crate) type AllowanceNoticeSubmitter = Arc<dyn Fn(&str) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -68,6 +73,9 @@ pub(crate) enum NextLaunchReason {
     RuntimeUnsupported,
     /// The destination would add a TLS-intercepted port the launch did not fix.
     InterceptedPortsFixedAtLaunch,
+    /// The session has ended, so a late authorized prompt answer records the
+    /// project allowance for the next launch and cannot change this session.
+    SessionEnding,
 }
 
 /// Why a grant was refused.
@@ -162,7 +170,7 @@ pub(crate) enum PromptGrant {
 pub(crate) enum UnconfirmedReason {
     /// The runtime is older than `network_policy_update`.
     RuntimeUnsupported { message: String },
-    /// The sandbox does not exist yet (`LiveSession::start < create`).
+    /// The sandbox does not exist yet (`SessionEgress::boot < create`).
     SandboxStarting,
     /// The runtime failed operationally.
     RuntimeFailed { message: String },
@@ -171,6 +179,32 @@ pub(crate) enum UnconfirmedReason {
     /// The session is still applying its queued boot grants, so a swap now would
     /// carry allowances the queue has not confirmed (ADR-0066 B03).
     BootPending,
+    /// The session has ended (ordinary settlement closed the mutation gate) or
+    /// its scheduled attach was abandoned, so this session no longer admits
+    /// live mutations.
+    SessionEnding,
+}
+
+impl RevokeResult {
+    /// The v2-v4 wire form of this result. Older launchers use a closed
+    /// `UnconfirmedReason` decoder, so a session-ending refusal carries its
+    /// precise sentence in the existing generic runtime-failure variant.
+    pub(crate) fn for_wire(self) -> Self {
+        match self {
+            Self::Unconfirmed {
+                destination,
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            } => Self::Unconfirmed {
+                destination,
+                scope,
+                reason: UnconfirmedReason::RuntimeFailed {
+                    message: UnconfirmedReason::SessionEnding.line(),
+                },
+            },
+            other => other,
+        }
+    }
 }
 
 impl UnconfirmedReason {
@@ -191,6 +225,10 @@ impl UnconfirmedReason {
             }
             Self::BootPending => {
                 "the session is still applying its queued allowances; nothing changed — retry in a moment"
+                    .to_owned()
+            }
+            Self::SessionEnding => {
+                "this session has ended, so it can no longer change its policy; relaunch it and revoke the destination again"
                     .to_owned()
             }
         };
@@ -297,22 +335,18 @@ impl ActiveEntry {
 
 struct State {
     record: ProjectRecord,
-    /// The launch's base plan (updated once at `adopt_boot_allowances`).
-    base_plan: LivePolicyPlan,
-    /// The policy that plan derives with no live additions.
-    base_policy: microsandbox::NetworkPolicy,
+    /// Immutable boot baseline: configured ∪ adopted, built once in
+    /// [`LiveAllowances::new`]. While a boot queue is pending no accepted swap
+    /// can exist (`queued_for_boot` blocks every swap), so a failed or ended
+    /// flush can only restore this revision-1 plan.
+    baseline: LivePolicyPlan,
     /// Current derived plan, including active `session ∪ project` entries.
     plan: LivePolicyPlan,
-    /// The policy `plan` derived. Kept beside the plan so `flush_queued` can hand
-    /// it to the runtime without recomputing under a lock.
+    /// The policy `plan` derived. Kept beside the plan so the locked flush body
+    /// can hand it to the runtime without recomputing under a lock.
     policy: microsandbox::NetworkPolicy,
-    /// The plan and policy the runtime last *accepted*. A failed flush restores
-    /// these, not the boot plan: an intervening accepted swap would otherwise be
-    /// forgotten while the sandbox still enforces it (B03).
-    attached_plan: LivePolicyPlan,
-    attached_policy: microsandbox::NetworkPolicy,
     updater: Option<PolicyUpdater>,
-    /// `Some(1)` once `follow` attached the runtime; `Some(rev)` after a swap.
+    /// `Some(1)` once the runtime attached; `Some(rev)` after a swap.
     policy_revision: Option<u64>,
     queued_for_boot: bool,
     session: Vec<ActiveEntry>,
@@ -357,6 +391,14 @@ impl State {
     }
 }
 
+/// The shared ordering state: abandonment is serialized with irrevocable
+/// admission of an updater dispatch, a new mutation, updater installation, or
+/// one notice batch. The lock is never held across `op_lock`, SDK calls, or
+/// notice delivery.
+struct Admission {
+    abandoned: bool,
+}
+
 /// The live allowance controller one session owns behind an `Arc`.
 pub(crate) struct LiveAllowances {
     /// Serializes this launcher's own `grant`, `revoke` and boot flush, so two
@@ -373,12 +415,43 @@ pub(crate) struct LiveAllowances {
     /// every grant: the one gate that makes "no mutation commits after the final
     /// record" true rather than likely (B5, F1).
     ending: std::sync::atomic::AtomicBool,
+    /// Wake signal for abandonment. The authoritative fence is `admission`;
+    /// this only wakes attach work still waiting on a gate or `op_lock`.
+    abandoned: tokio::sync::watch::Sender<bool>,
+    /// The one ordering point serializing abandonment with admission of an
+    /// updater dispatch, a new session-local mutation, updater installation, or
+    /// one notice batch.
+    admission: Mutex<Admission>,
     state: Mutex<State>,
     /// A wakeup only: every grant that left an allowance behind sends its
     /// canonical destination, so the prompt can drop the question it belongs to
     /// without polling. Correctness is [`LiveAllowances::answered`] and the
     /// conditional grant, never this channel.
     answers: tokio::sync::broadcast::Sender<String>,
+    /// Test-only pause before a no-dispatch project store write, so a test can
+    /// abandon the session while the write is still unadmitted.
+    #[cfg(test)]
+    write_gate: Mutex<Option<WriteGate>>,
+    /// Test-only pause before an external `grant` acquires `op_lock`, to prove
+    /// admission on the two sides of the attach cutover.
+    #[cfg(test)]
+    admission_gate: Mutex<Option<AdmissionGate>>,
+    /// Test-only pause before an updater dispatch is admitted.
+    #[cfg(test)]
+    dispatch_gate: Mutex<Option<PauseGate>>,
+    /// Test-only pause before a notice batch is admitted.
+    #[cfg(test)]
+    submission_gate: Mutex<Option<PauseGate>>,
+    /// Test-only pause before the scheduled attach installs its updater.
+    #[cfg(test)]
+    install_gate: Mutex<Option<PauseGate>>,
+    /// Test-only pause after a project store write completes, before the
+    /// post-write admission check and live-table commit.
+    #[cfg(test)]
+    store_gate: Mutex<Option<PauseGate>>,
+    /// Test-only pause before live-branch updater dispatch admission.
+    #[cfg(test)]
+    grant_dispatch_gate: Mutex<Option<PauseGate>>,
 }
 
 /// How many answer wakeups a subscriber may fall behind before it is told it
@@ -386,145 +459,107 @@ pub(crate) struct LiveAllowances {
 const ANSWER_BUFFER: usize = 16;
 
 impl LiveAllowances {
-    pub(crate) fn new(project: &ProjectDir, store: StoreHandle, plan: LivePolicyPlan) -> Arc<Self> {
-        let base_policy = plan.policy();
+    pub(crate) fn new(
+        project: &ProjectDir,
+        store: StoreHandle,
+        baseline: LivePolicyPlan,
+        adopted: &[ProjectAllowance],
+    ) -> Arc<Self> {
+        let policy = baseline.policy();
         let (answers, _) = tokio::sync::broadcast::channel(ANSWER_BUFFER);
+        let (abandoned, _) = tokio::sync::watch::channel(false);
+        let project_entries = adopted
+            .iter()
+            .map(|allowance| ActiveEntry {
+                allowance: SessionAllowance::new(
+                    allowance.destination().clone(),
+                    allowance.recorded_ms(),
+                ),
+                revision: Some(1),
+                not_recorded_error: None,
+            })
+            .collect();
         Arc::new(Self {
             op_lock: AsyncMutex::new(()),
             ending: std::sync::atomic::AtomicBool::new(false),
+            abandoned,
+            admission: Mutex::new(Admission { abandoned: false }),
             answers,
             state: Mutex::new(State {
                 record: ProjectRecord::new(store, project),
-                base_policy: base_policy.clone(),
-                base_plan: plan.clone(),
-                plan: plan.clone(),
-                policy: base_policy.clone(),
-                attached_plan: plan,
-                attached_policy: base_policy,
+                baseline: baseline.clone(),
+                plan: baseline,
+                policy,
                 updater: None,
                 policy_revision: None,
                 queued_for_boot: false,
                 session: Vec::new(),
-                project: Vec::new(),
+                project: project_entries,
                 next_launch: Vec::new(),
             }),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
+            #[cfg(test)]
+            admission_gate: Mutex::new(None),
+            #[cfg(test)]
+            dispatch_gate: Mutex::new(None),
+            #[cfg(test)]
+            submission_gate: Mutex::new(None),
+            #[cfg(test)]
+            install_gate: Mutex::new(None),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
+            #[cfg(test)]
+            grant_dispatch_gate: Mutex::new(None),
         })
     }
 
-    /// Adopt the project records the launch actually applied.
+    /// Attach the runtime under the state lock, for split-seam tests only.
     ///
-    /// Runs after `for_launch` read the store and before `follow` attaches the
-    /// runtime. Any grant that arrived in between is queued (`revision: None`):
-    /// the post-adoption plan re-derives over `configured ∪ adopted ∪ queued`, so
-    /// the queued grant is not lost and does not sit on the configured-only plan.
-    pub(crate) fn adopt_boot_allowances(
-        &self,
-        recorded: &ProjectView,
-        adopted: &[ProjectAllowance],
-        post_adoption_plan: LivePolicyPlan,
-    ) -> Vec<String> {
-        let mut warnings = Vec::new();
-        let mut state = lock(&self.state);
-        state.record.store = recorded.store_handle();
-        state.base_plan = post_adoption_plan.clone();
-        state.base_policy = post_adoption_plan.policy();
-        for allowance in adopted {
-            if let Some(entry) = state
-                .project
-                .iter_mut()
-                .find(|entry| entry.destination() == allowance.destination())
-            {
-                // A pre-adoption `--project` grant that the store read back: it
-                // was in the boot policy after all, so it is `rev 1`, not queued.
-                entry.revision = Some(1);
-            } else {
-                state.project.push(ActiveEntry {
-                    allowance: SessionAllowance::new(
-                        allowance.destination().clone(),
-                        allowance.recorded_ms(),
-                    ),
-                    revision: Some(1),
-                    not_recorded_error: None,
-                });
-            }
-        }
-        state.queued_for_boot = state.any_queued();
-        if state.queued_for_boot {
-            match post_adoption_plan.derive_for(state.combined()) {
-                Ok((plan, policy)) => {
-                    state.plan = plan;
-                    state.policy = policy;
-                }
-                Err(precondition) => {
-                    // Two invariants make this arm unreachable: adoption only
-                    // *adds* hostnames, so the subset test can only get easier, and
-                    // `host_proxy_used` is constant for the whole launch, so a set
-                    // that derived before adoption derives after it. If it is ever
-                    // reached anyway, memory must not keep an entry the policy in
-                    // hand does not contain: drop the queue here, exactly as a
-                    // failed flush would, and say why in debug builds.
-                    debug_assert!(
-                        false,
-                        "post-adoption re-derivation cannot fail: {precondition:?}"
-                    );
-                    for entry in state
-                        .entries()
-                        .filter(|entry| entry.revision.is_none())
-                        .collect::<Vec<_>>()
-                    {
-                        let destination =
-                            crate::config::escape_str(&entry.destination().to_string());
-                        warnings.push(format!(
-                            "queued allowance {destination} was not applied to this session: the policy after boot could not express it"
-                        ));
-                    }
-                    state.session.retain(|entry| entry.revision.is_some());
-                    state.project.retain(|entry| entry.revision.is_some());
-                    state.plan = post_adoption_plan.clone();
-                    state.policy = post_adoption_plan.policy();
-                    state.queued_for_boot = false;
-                }
-            }
-        } else {
-            state.plan = post_adoption_plan.clone();
-            state.policy = post_adoption_plan.policy();
-        }
-        warnings
-    }
-
-    /// Attach the runtime, synchronously under the state lock. Returns whether a
-    /// queued grant is waiting for `flush_queued`.
+    /// Production attaches through [`Self::attach_and_flush`], which takes
+    /// `op_lock` once. This seam lets a test construct the pending window
+    /// (`updater: Some, queued_for_boot: true`) deterministically. Returns whether
+    /// a queued grant is waiting for the locked flush body.
+    #[cfg(test)]
     pub(crate) fn attach_updater(&self, updater: PolicyUpdater) -> bool {
         let mut state = lock(&self.state);
         state.policy_revision = Some(state.policy_revision.unwrap_or(1));
-        // The policy the runtime is known to accept: the boot plan this session
-        // was created with. Every accepted swap updates it.
-        state.attached_plan = state.base_plan.clone();
-        state.attached_policy = state.base_policy.clone();
         state.updater = Some(updater);
         state.queued_for_boot
     }
 
-    /// Apply every queued grant, or drop it with a notice.
+    /// Apply every queued grant or drop it with warnings, assuming `op_lock` is
+    /// held.
     ///
-    /// On failure memory must match the runtime: every `revision: None` entry is
-    /// removed, the plan returns to the boot plan, and each dropped destination is
-    /// named with whether a project record still carries it forward.
-    pub(crate) async fn flush_queued(&self) -> Vec<String> {
-        let _op = self.op_lock.lock().await;
+    /// The queue recheck is load-bearing: a delayed flush whose queued entries
+    /// were revoked or settled leaves a no-op, so it cannot call the updater
+    /// again or roll back an accepted swap. While a queue is pending
+    /// `queued_for_boot` blocks every accepted swap, so a failed still-pending
+    /// flush can only restore the immutable boot baseline (revision 1).
+    async fn flush_queued_locked(&self) -> Vec<String> {
+        if self.attachment_abandoned() {
+            return Vec::new();
+        }
         let (updater, policy) = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
+            if !state.any_queued() {
+                state.queued_for_boot = false;
+                return Vec::new();
+            }
             (state.updater.clone(), state.policy.clone())
         };
         let Some(updater) = updater else {
             return Vec::new();
         };
+        #[cfg(test)]
+        self.pause_at_dispatch_gate().await;
+        if !self.admit_irrevocable() {
+            return Vec::new();
+        }
         match updater(policy).await {
             Ok(revision) => {
                 let mut state = lock(&self.state);
                 state.policy_revision = Some(revision);
-                state.attached_plan = state.plan.clone();
-                state.attached_policy = state.policy.clone();
                 state.queued_for_boot = false;
                 for entry in state.session.iter_mut() {
                     if entry.revision.is_none() {
@@ -553,7 +588,7 @@ impl LiveAllowances {
                     let destination = crate::config::escape_str(&entry.destination().to_string());
                     warnings.push(if in_project {
                         format!(
-                            "warning: queued allowance {destination} was not applied to this session ({reason}); the project allowance record still carries it to the next launch"
+                            "warning: queued allowance {destination} was not applied to this session ({reason}); the project grant was recorded when queued; future launches use the current store"
                         )
                     } else {
                         format!(
@@ -563,23 +598,193 @@ impl LiveAllowances {
                 }
                 state.session.retain(|entry| entry.revision.is_some());
                 state.project.retain(|entry| entry.revision.is_some());
-                // The runtime keeps what it last accepted, which need not be the
-                // boot plan. Restoring the boot plan here was the half of B03 that
-                // could outlive the guard in `grant`/`revoke`.
-                state.plan = state.attached_plan.clone();
-                state.policy = state.attached_policy.clone();
+                state.plan = state.baseline.clone();
+                state.policy = state.baseline.policy();
                 state.queued_for_boot = false;
                 warnings
             }
         }
     }
 
+    /// Test-only unlocked wrapper around the locked flush body, so split-seam
+    /// tests and mutation controls can drive a delayed flush.
+    #[cfg(test)]
+    pub(crate) async fn flush_queued(&self) -> Vec<String> {
+        let _op = self.op_lock.lock().await;
+        self.flush_queued_locked().await
+    }
+
+    /// Attach the runtime and drain any boot queue as one controller-owned
+    /// transition serialized with grants/revokes by `op_lock`.
+    ///
+    /// `ending`, abandonment and updater installation are checked at the shared
+    /// ordering point, so an abandoned attach installs no updater and an in-flight
+    /// grant queues before this sees the queue while a fresh derivable grant after
+    /// this swaps live. Warnings are submitted through the shared nonblocking seam
+    /// after the state mutex is released and before `op_lock` is released, so
+    /// teardown cannot pass settlement before them.
+    pub(crate) async fn attach_and_flush(
+        &self,
+        updater: PolicyUpdater,
+        submit: &AllowanceNoticeSubmitter,
+    ) {
+        let _op = tokio::select! {
+            biased;
+            _ = self.wait_attachment_abandoned() => return,
+            op = self.op_lock.lock() => op,
+        };
+        if self.attachment_abandoned() {
+            return;
+        }
+        if self.ending() {
+            let warnings = self.drop_queued_for_ended_locked();
+            self.submit_warnings(submit, warnings).await;
+            return;
+        }
+        #[cfg(test)]
+        self.pause_at_install_gate().await;
+        let installed = {
+            let admission = lock(&self.admission);
+            if admission.abandoned {
+                false
+            } else {
+                let mut state = lock(&self.state);
+                state.policy_revision = Some(state.policy_revision.unwrap_or(1));
+                state.updater = Some(updater);
+                true
+            }
+        };
+        if !installed {
+            return;
+        }
+        let warnings = self.flush_queued_locked().await;
+        self.submit_warnings(submit, warnings).await;
+    }
+
+    /// Abandon the scheduled attach transition without waiting on `op_lock`.
+    ///
+    /// Serialized at `admission` with updater installation/dispatch, new
+    /// session-local mutations, and notice batches. Cancels attach work still
+    /// waiting on a gate or `op_lock`, fences a new updater dispatch, and
+    /// suppresses late warning submission. A swap already admitted to the runtime
+    /// is left to return; this cannot undo it.
+    pub(crate) fn abandon_attachment(&self) {
+        let changed = {
+            let mut admission = lock(&self.admission);
+            if admission.abandoned {
+                false
+            } else {
+                admission.abandoned = true;
+                true
+            }
+        };
+        if changed {
+            self.abandoned.send_replace(true);
+        }
+    }
+
+    pub(crate) fn attachment_abandoned(&self) -> bool {
+        lock(&self.admission).abandoned
+    }
+
+    /// Admit one irrevocable side effect (updater dispatch, mutation commit, or
+    /// notice batch) at the shared ordering point. The caller releases the
+    /// admission lock before awaiting SDK work or invoking notice callbacks.
+    fn admit_irrevocable(&self) -> bool {
+        !lock(&self.admission).abandoned
+    }
+
+    /// Admit a project store write that has no prior admitted SDK dispatch,
+    /// under the shared ordering point and separately from the later live-table
+    /// commit. A socket request that loses to abandonment is refused without
+    /// writing; an authorized prompt answer may still record once for the next
+    /// launch.
+    fn admit_undispatched_write(&self, authorized: bool) -> bool {
+        let abandoned = lock(&self.admission).abandoned;
+        authorized || !abandoned
+    }
+
+    /// Submit one warning batch if it is admitted before abandonment. Once
+    /// admitted, the whole batch is submitted even if abandonment happens during
+    /// the nonblocking delivery callbacks.
+    async fn submit_warnings(&self, submit: &AllowanceNoticeSubmitter, warnings: Vec<String>) {
+        if warnings.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.pause_at_submission_gate().await;
+        if !self.admit_irrevocable() {
+            return;
+        }
+        for warning in warnings {
+            submit(&warning);
+        }
+    }
+
+    /// Resolve once this session's scheduled attach has been abandoned.
+    pub(crate) async fn wait_attachment_abandoned(&self) {
+        let mut receiver = self.abandoned.subscribe();
+        let _ = receiver.wait_for(|abandoned| *abandoned).await;
+    }
+
+    /// Close the mutation gate and settle any pending boot queue under one
+    /// `op_lock` acquisition, so ordinary teardown owns settlement when it wins
+    /// the lock before the scheduled attach task runs.
+    pub(crate) async fn end_mutations_and_settle(&self, submit: &AllowanceNoticeSubmitter) {
+        let _op = self.op_lock.lock().await;
+        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let warnings = self.drop_queued_for_ended_locked();
+        self.submit_warnings(submit, warnings).await;
+    }
+
+    /// Drop every queued entry with one ended-before-application warning each,
+    /// assuming `op_lock` is held. Idempotent: the second caller finds an empty
+    /// queue and does nothing.
+    ///
+    /// Restores `plan`/`policy` to the boot baseline only when it actually
+    /// discarded a queue; otherwise a successful live swap's current plan is
+    /// left unchanged. Adopted and confirmed entries are untouched, so unattached
+    /// egress rows stay coherent without entries that no longer exist.
+    fn drop_queued_for_ended_locked(&self) -> Vec<String> {
+        let mut state = lock(&self.state);
+        let had_queue = state.any_queued();
+        if !had_queue {
+            return Vec::new();
+        }
+        let mut warnings = Vec::new();
+        for (in_project, entry) in state
+            .session
+            .iter()
+            .map(|entry| (false, entry))
+            .chain(state.project.iter().map(|entry| (true, entry)))
+            .filter(|(_, entry)| entry.revision.is_none())
+        {
+            let destination = crate::config::escape_str(&entry.destination().to_string());
+            warnings.push(if in_project {
+                format!(
+                    "warning: queued allowance {destination} was not applied to this session: the session ended before it could be applied; the project grant was recorded when queued; future launches use the current store"
+                )
+            } else {
+                format!(
+                    "warning: queued session allowance {destination} was not applied to this session: the session ended before it could be applied; no project record was written"
+                )
+            });
+        }
+        state.session.retain(|entry| entry.revision.is_some());
+        state.project.retain(|entry| entry.revision.is_some());
+        state.plan = state.baseline.clone();
+        state.policy = state.baseline.policy();
+        state.queued_for_boot = false;
+        warnings
+    }
+
     /// Grant one destination, to this session and optionally the project.
     ///
-    /// This is the socket's entry point, so it is where the ending gate is read
-    /// (B5, F1): a mutation arriving from *outside* after the teardown began must not
-    /// commit, or a record that says the session ended could be followed by a change
-    /// it never described. [`LiveAllowances::grant_unless_answered`] deliberately
+    /// This is one of the socket entry points, so it reads the ending gate under
+    /// `op_lock` (B5, F1): a mutation arriving from *outside* after the teardown
+    /// began must not commit, or a record that says the session ended could be
+    /// followed by a change it never described. [`LiveAllowances::revoke`] reads the
+    /// same gate, while [`LiveAllowances::grant_unless_answered`] deliberately
     /// skips it — that is the session's own answer, given while its question was up.
     pub(crate) async fn grant(
         &self,
@@ -587,8 +792,10 @@ impl LiveAllowances {
         scope: AllowanceScope,
         now_ms: i64,
     ) -> GrantResult {
+        #[cfg(test)]
+        self.pause_before_grant_admission().await;
         let _op = self.op_lock.lock().await;
-        if self.ending() {
+        if self.ending() || self.attachment_abandoned() {
             return self.ended_refusal();
         }
         let Some(text) = destination else {
@@ -608,22 +815,12 @@ impl LiveAllowances {
                 };
             }
         };
-        self.grant_locked(&destination, scope, now_ms).await
+        self.grant_locked(&destination, scope, now_ms, false).await
     }
 
-    /// Close the gate: no grant may commit from here on (B5).
-    ///
-    /// Takes the operation lock, so it is ordered against a grant already in flight:
-    /// that grant either finished committing before this returns, or it is refused.
-    /// `LiveSession::finish` calls this *before* it writes the final record, which is
-    /// what makes the record and the session's own acceptances agree.
-    pub(crate) async fn end_mutations(&self) {
-        let _op = self.op_lock.lock().await;
-        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Whether the gate is closed. Read under `op_lock` by [`Self::grant`], the one
-    /// entry point that is gated.
+    /// Whether the gate is closed. Read under `op_lock` by the two socket entry
+    /// points, [`Self::grant`] and [`Self::revoke`]; [`Self::grant_unless_answered`]
+    /// (the authorized prompt answer) deliberately bypasses it.
     fn ending(&self) -> bool {
         self.ending.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -642,7 +839,7 @@ impl LiveAllowances {
     /// promoting it to a project record, and it needs no ordering between the two
     /// because both pass through this lock.
     ///
-    /// Not gated by [`LiveAllowances::end_mutations`], unlike [`Self::grant`]: this
+    /// Not gated by [`LiveAllowances::end_mutations_and_settle`], unlike [`Self::grant`]: this
     /// answer was given while the question was up, and R29 says a grant the operator
     /// authorised is not cancelled by the session's end — a project record may land
     /// late, and the session's own record never claimed it was applied.
@@ -661,7 +858,7 @@ impl LiveAllowances {
         if self.answered(&destination) {
             return PromptGrant::AnsweredElsewhere;
         }
-        PromptGrant::Reached(self.grant_locked(&destination, scope, now_ms).await)
+        PromptGrant::Reached(self.grant_locked(&destination, scope, now_ms, true).await)
     }
 
     /// Whether this session's live tables hold `destination`, at any scope and
@@ -715,6 +912,7 @@ impl LiveAllowances {
         destination: &Allowance,
         scope: AllowanceScope,
         now_ms: i64,
+        authorized: bool,
     ) -> GrantResult {
         if scope == AllowanceScope::All {
             return GrantResult::Refused {
@@ -723,7 +921,9 @@ impl LiveAllowances {
                 },
             };
         }
-        let result = self.grant_resolved(destination, scope, now_ms).await;
+        let result = self
+            .grant_resolved(destination, scope, now_ms, authorized)
+            .await;
         self.announce(&result);
         result
     }
@@ -750,12 +950,50 @@ impl LiveAllowances {
         let _ = self.answers.send(destination.to_owned());
     }
 
+    /// Report the durable result of a project record write that already
+    /// succeeded, without writing it again.
+    fn next_launch_from_receipt(destination: &Allowance, outcome: ProjectAllowance) -> GrantResult {
+        GrantResult::NextLaunch {
+            destination: destination.to_string(),
+            recorded_ms: outcome.recorded_ms(),
+            reason: NextLaunchReason::SessionEnding,
+        }
+    }
+
+    /// Settle a grant that finds the session's mutation gate closed: nothing may
+    /// change this session, and only an authorized prompt answer may still write a
+    /// project record for the next launch. A socket request with no admitted write
+    /// or dispatch is refused without touching the store.
+    async fn ended_grant(
+        &self,
+        destination: &Allowance,
+        scope: AllowanceScope,
+        now_ms: i64,
+        record: &ProjectRecord,
+        authorized: bool,
+    ) -> GrantResult {
+        if scope != AllowanceScope::Project || !authorized {
+            return GrantResult::Refused {
+                reason: GrantRefusalReason::SessionEnding,
+            };
+        }
+        match record.record(destination, now_ms).await {
+            Ok(outcome) => Self::next_launch_from_receipt(destination, outcome),
+            Err(error) => GrantResult::Refused {
+                reason: GrantRefusalReason::Store {
+                    message: error.to_string(),
+                },
+            },
+        }
+    }
+
     /// The grant proper.
     async fn grant_resolved(
         &self,
         destination: &Allowance,
         scope: AllowanceScope,
         now_ms: i64,
+        authorized: bool,
     ) -> GrantResult {
         let destination = destination.clone();
         let (record, already, held) = {
@@ -775,7 +1013,17 @@ impl LiveAllowances {
         // re-applied, so a duplicate `grant` costs no runtime call (R7, M4).
         if let Some(entry) = already {
             return self
-                .settle_existing(entry, &destination, scope, &record)
+                .settle_existing(entry, &destination, scope, &record, authorized)
+                .await;
+        }
+
+        // The prompt's own answer bypasses the ending gate, but an ended or
+        // abandoned session cannot drain a queue or swap its policy. A project
+        // answer still records the durable allowance for the next launch; a
+        // session answer is refused.
+        if self.ending() || self.attachment_abandoned() {
+            return self
+                .ended_grant(&destination, scope, now_ms, &record, authorized)
                 .await;
         }
 
@@ -825,6 +1073,7 @@ impl LiveAllowances {
                         NextLaunchReason::InterceptedPortsFixedAtLaunch,
                         now_ms,
                         &record,
+                        authorized,
                     )
                     .await;
             }
@@ -832,11 +1081,21 @@ impl LiveAllowances {
 
         let Some(updater) = updater else {
             // Pre-`follow` (or with the boot queue still pending): record first if
-            // the grant is a project one, then queue it. `flush_queued` either
-            // promotes it or drops it with a notice.
+            // the grant is a project one, then queue it. The attach transition
+            // either promotes it or drops it with a notice.
             if scope == AllowanceScope::Project {
+                #[cfg(test)]
+                self.pause_before_write_admission().await;
+                if !self.admit_undispatched_write(authorized) {
+                    return self.ended_refusal();
+                }
                 match record.record(&destination, now_ms).await {
                     Ok(outcome) => {
+                        #[cfg(test)]
+                        self.pause_after_store_write().await;
+                        if !self.admit_irrevocable() {
+                            return Self::next_launch_from_receipt(&destination, outcome);
+                        }
                         self.queue_grant(
                             destination.clone(),
                             AllowanceScope::Project,
@@ -859,6 +1118,11 @@ impl LiveAllowances {
                     }
                 }
             }
+            if !self.admit_irrevocable() {
+                return self
+                    .ended_grant(&destination, scope, now_ms, &record, authorized)
+                    .await;
+            }
             self.queue_grant(
                 destination.clone(),
                 AllowanceScope::Session,
@@ -873,6 +1137,13 @@ impl LiveAllowances {
             };
         };
 
+        #[cfg(test)]
+        self.pause_at_grant_dispatch_admission_gate().await;
+        if !self.admit_irrevocable() {
+            return self
+                .ended_grant(&destination, scope, now_ms, &record, authorized)
+                .await;
+        }
         match updater(policy.clone()).await {
             Ok(revision) => {
                 if scope == AllowanceScope::Project {
@@ -893,6 +1164,11 @@ impl LiveAllowances {
                     );
                     match record.record(&destination, now_ms).await {
                         Ok(outcome) => {
+                            #[cfg(test)]
+                            self.pause_after_store_write().await;
+                            if !self.admit_irrevocable() {
+                                return Self::next_launch_from_receipt(&destination, outcome);
+                            }
                             self.promote_to_project(&destination, outcome.recorded_ms(), revision);
                             GrantResult::Applied {
                                 destination: destination.to_string(),
@@ -901,10 +1177,17 @@ impl LiveAllowances {
                             }
                         }
                         Err(error) => {
+                            #[cfg(test)]
+                            self.pause_after_store_write().await;
                             // Demote in place: the sandbox has it, the project
-                            // does not, and every later render must say so.
+                            // does not, and every later render must say so. The
+                            // runtime already confirmed this grant, so the reply
+                            // reports that revision and the store error even
+                            // when abandonment denies the metadata change.
                             let message = error.to_string();
-                            self.mark_not_recorded(&destination, &message);
+                            if self.admit_irrevocable() {
+                                self.mark_not_recorded(&destination, &message);
+                            }
                             GrantResult::AppliedNotRecorded {
                                 destination: destination.to_string(),
                                 revision,
@@ -974,6 +1257,13 @@ impl LiveAllowances {
         scope: AllowanceScope,
     ) -> RevokeResult {
         let _op = self.op_lock.lock().await;
+        if self.ending() || self.attachment_abandoned() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
         let snapshot = {
             let state = lock(&self.state);
             Snapshot {
@@ -1046,6 +1336,13 @@ impl LiveAllowances {
             }
         };
         if only_queued {
+            if !self.admit_irrevocable() {
+                return RevokeResult::Unconfirmed {
+                    destination: destination.to_string(),
+                    scope,
+                    reason: UnconfirmedReason::SessionEnding,
+                };
+            }
             // Dropping an entry that was never in force needs no runtime call: the
             // plan narrows, and whichever writer owns the policy next (the boot
             // flush, or the next swap) sends the narrowed set. Nothing was in
@@ -1082,6 +1379,13 @@ impl LiveAllowances {
                 reason: UnconfirmedReason::BootPending,
             };
         }
+        if !self.admit_irrevocable() {
+            return RevokeResult::Unconfirmed {
+                destination: destination.to_string(),
+                scope,
+                reason: UnconfirmedReason::SessionEnding,
+            };
+        }
         match updater(derived.1.clone()).await {
             Ok(revision) => {
                 // What remains in force is a fact about the derived policy, not
@@ -1097,8 +1401,6 @@ impl LiveAllowances {
                 state.project = next_project;
                 state.plan = derived.0.clone();
                 state.policy = derived.1.clone();
-                state.attached_plan = derived.0;
-                state.attached_policy = derived.1;
                 state.policy_revision = Some(revision);
                 state.queued_for_boot = state.any_queued();
                 RevokeResult::Revoked {
@@ -1175,18 +1477,21 @@ impl LiveAllowances {
             let (queued, confirmed): (Vec<LiveEntry>, Vec<LiveEntry>) = live
                 .into_iter()
                 .partition(|entry| entry.status == RowStatus::Queued);
-            let mut rows = state
-                .attached_plan
-                .egress_rows(&confirmed, RowStatus::Applied);
+            let applied = if state.queued_for_boot {
+                &state.baseline
+            } else {
+                &state.plan
+            };
+            let mut rows = applied.egress_rows(&confirmed, RowStatus::Applied);
             rows.extend(state.plan.live_egress_rows(&queued));
             // Stable: each section keeps its applied rows' order, with the
             // section's queued rows after them.
             rows.sort_by_key(|row| row.destination.section());
-            (rows, state.attached_plan.dns_authorization())
+            (rows, applied.dns_authorization())
         } else {
             (
                 state.plan.egress_rows(&live, RowStatus::Queued),
-                state.base_plan.dns_authorization(),
+                state.baseline.dns_authorization(),
             )
         };
         EffectiveEgress {
@@ -1212,6 +1517,7 @@ impl LiveAllowances {
         destination: &Allowance,
         scope: AllowanceScope,
         record: &ProjectRecord,
+        authorized: bool,
     ) -> GrantResult {
         let in_project = {
             let state = lock(&self.state);
@@ -1223,7 +1529,7 @@ impl LiveAllowances {
         if entry.revision.is_none() {
             return match (scope, in_project) {
                 (AllowanceScope::Project, false) => {
-                    self.record_queued_as_project(entry, destination, record)
+                    self.record_queued_as_project(entry, destination, record, authorized)
                         .await
                 }
                 _ => GrantResult::QueuedForBoot {
@@ -1251,7 +1557,10 @@ impl LiveAllowances {
             }
             // A demoted session grant (or a session-only one) asked for as a
             // project grant: try the store, keeping the session entry.
-            AllowanceScope::Project => self.retry_project_record(entry, destination, record).await,
+            AllowanceScope::Project => {
+                self.retry_project_record(entry, destination, record, authorized)
+                    .await
+            }
         }
     }
 
@@ -1266,12 +1575,23 @@ impl LiveAllowances {
         entry: ActiveEntry,
         destination: &Allowance,
         record: &ProjectRecord,
+        authorized: bool,
     ) -> GrantResult {
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }
         match record
             .record(destination, entry.allowance.granted_ms())
             .await
         {
             Ok(outcome) => {
+                #[cfg(test)]
+                self.pause_after_store_write().await;
+                if !self.admit_irrevocable() {
+                    return Self::next_launch_from_receipt(destination, outcome);
+                }
                 let mut state = lock(&self.state);
                 state
                     .session
@@ -1310,13 +1630,24 @@ impl LiveAllowances {
         entry: ActiveEntry,
         destination: &Allowance,
         record: &ProjectRecord,
+        authorized: bool,
     ) -> GrantResult {
         let revision = entry.revision.unwrap_or(1);
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }
         match record
             .record(destination, entry.allowance.granted_ms())
             .await
         {
             Ok(outcome) => {
+                #[cfg(test)]
+                self.pause_after_store_write().await;
+                if !self.admit_irrevocable() {
+                    return Self::next_launch_from_receipt(destination, outcome);
+                }
                 let mut state = lock(&self.state);
                 if !state
                     .project
@@ -1337,10 +1668,17 @@ impl LiveAllowances {
                 }
             }
             Err(error) => {
+                #[cfg(test)]
+                self.pause_after_store_write().await;
                 // The demotion must outlive the reply: R9/AC13 require *every*
                 // later `access` / `access allowances` render to keep saying the
                 // session holds it and no record does (A-M02).
                 let message = error.to_string();
+                if !self.admit_irrevocable() {
+                    return GrantResult::Refused {
+                        reason: GrantRefusalReason::Store { message },
+                    };
+                }
                 self.mark_not_recorded(destination, &message);
                 GrantResult::AppliedNotRecorded {
                     destination: destination.to_string(),
@@ -1359,18 +1697,31 @@ impl LiveAllowances {
         reason: NextLaunchReason,
         now_ms: i64,
         record: &ProjectRecord,
+        authorized: bool,
     ) -> GrantResult {
         if scope == AllowanceScope::Session {
             return GrantResult::Refused {
                 reason: GrantRefusalReason::InterceptedPortsFixedAtLaunch,
             };
         }
+        #[cfg(test)]
+        self.pause_before_write_admission().await;
+        if !self.admit_undispatched_write(authorized) {
+            return self.ended_refusal();
+        }
         match record.record(destination, now_ms).await {
-            Ok(outcome) => GrantResult::NextLaunch {
-                destination: destination.to_string(),
-                recorded_ms: outcome.recorded_ms(),
-                reason,
-            },
+            Ok(outcome) => {
+                let reason = if self.admit_irrevocable() {
+                    reason
+                } else {
+                    NextLaunchReason::SessionEnding
+                };
+                GrantResult::NextLaunch {
+                    destination: destination.to_string(),
+                    recorded_ms: outcome.recorded_ms(),
+                    reason,
+                }
+            }
             Err(error) => GrantResult::Refused {
                 reason: GrantRefusalReason::Store {
                     message: error.to_string(),
@@ -1379,10 +1730,8 @@ impl LiveAllowances {
         }
     }
 
-    /// Commit one confirmed entry, and the policy that carries it.
-    ///
-    /// The accepted policy is recorded here as well, so a later flush failure
-    /// restores what the runtime actually holds rather than the boot plan (B03).
+    /// Commit one confirmed entry, and the accepted plan, policy and revision so
+    /// rendering and later revokes agree with what the runtime confirmed.
     fn commit_grant(
         &self,
         scope: AllowanceScope,
@@ -1396,10 +1745,8 @@ impl LiveAllowances {
             AllowanceScope::Session | AllowanceScope::All => state.session.push(entry),
             AllowanceScope::Project => state.project.push(entry),
         }
-        state.plan = next_plan.clone();
-        state.policy = policy.clone();
-        state.attached_plan = next_plan;
-        state.attached_policy = policy;
+        state.plan = next_plan;
+        state.policy = policy;
         if revision.is_some() {
             state.policy_revision = revision;
         }
@@ -1458,6 +1805,236 @@ impl LiveAllowances {
         state.plan = next_plan;
         state.policy = policy;
         state.queued_for_boot = true;
+    }
+}
+
+#[cfg(test)]
+struct AdmissionGate {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Test handle for [`LiveAllowances::arm_grant_admission_gate_for_tests`].
+#[cfg(test)]
+pub(crate) struct AdmissionHandle {
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl AdmissionHandle {
+    pub(crate) async fn wait_entered(&mut self) {
+        let _ = self.entered_rx.wait_for(|entered| *entered).await;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for AdmissionHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+struct PauseGate {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Shared test handle for the dispatch, submission and install pause gates.
+#[cfg(test)]
+pub(crate) struct PauseHandle {
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl PauseHandle {
+    pub(crate) async fn wait_entered(&mut self) {
+        let _ = self.entered_rx.wait_for(|entered| *entered).await;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PauseHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+fn arm_pause_gate(slot: &Mutex<Option<PauseGate>>) -> PauseHandle {
+    let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    *lock(slot) = Some(PauseGate {
+        entered_tx,
+        release_rx,
+    });
+    PauseHandle {
+        entered_rx,
+        release_tx: Some(release_tx),
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_pause_gate(slot: &Mutex<Option<PauseGate>>) {
+    let gate = lock(slot).take();
+    let Some(gate) = gate else {
+        return;
+    };
+    let _ = gate.entered_tx.send(true);
+    let mut release = gate.release_rx;
+    let _ = release.wait_for(|released| *released).await;
+}
+
+#[cfg(test)]
+struct WriteGate {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Test handle for [`LiveAllowances::arm_write_gate_for_tests`]: observes the
+/// grant entering the pre-write pause and releases it (also on drop).
+#[cfg(test)]
+pub(crate) struct WriteGateHandle {
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl WriteGateHandle {
+    pub(crate) async fn wait_entered(&mut self) {
+        let _ = self.entered_rx.wait_for(|entered| *entered).await;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WriteGateHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+impl LiveAllowances {
+    /// The submission lock boundary observed by lifecycle tests: whether
+    /// `op_lock` is still held and whether the state mutex is available. Both
+    /// probes are nonblocking; callers must run them from the shared submit seam.
+    pub(crate) fn notice_submission_lock_state_for_tests(&self) -> (bool, bool) {
+        let op_lock_held = self.op_lock.try_lock().is_err();
+        let state_mutex_available = self.state.try_lock().is_ok();
+        (op_lock_held, state_mutex_available)
+    }
+
+    /// Arm a one-shot pause before a no-dispatch project store write.
+    pub(crate) fn arm_write_gate_for_tests(&self) -> WriteGateHandle {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        *lock(&self.write_gate) = Some(WriteGate {
+            entered_tx,
+            release_rx,
+        });
+        WriteGateHandle {
+            entered_rx,
+            release_tx: Some(release_tx),
+        }
+    }
+
+    async fn pause_before_write_admission(&self) {
+        let gate = lock(&self.write_gate).take();
+        let Some(gate) = gate else {
+            return;
+        };
+        let _ = gate.entered_tx.send(true);
+        let mut release = gate.release_rx;
+        let _ = release.wait_for(|released| *released).await;
+    }
+
+    /// Arm a one-shot pause before `grant` acquires `op_lock`.
+    pub(crate) fn arm_grant_admission_gate_for_tests(&self) -> AdmissionHandle {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        *lock(&self.admission_gate) = Some(AdmissionGate {
+            entered_tx,
+            release_rx,
+        });
+        AdmissionHandle {
+            entered_rx,
+            release_tx: Some(release_tx),
+        }
+    }
+
+    async fn pause_before_grant_admission(&self) {
+        let gate = lock(&self.admission_gate).take();
+        let Some(gate) = gate else {
+            return;
+        };
+        let _ = gate.entered_tx.send(true);
+        let mut release = gate.release_rx;
+        let _ = release.wait_for(|released| *released).await;
+    }
+
+    /// Arm a one-shot pause before an updater dispatch is admitted.
+    pub(crate) fn arm_dispatch_gate_for_tests(&self) -> PauseHandle {
+        arm_pause_gate(&self.dispatch_gate)
+    }
+
+    async fn pause_at_dispatch_gate(&self) {
+        wait_for_pause_gate(&self.dispatch_gate).await;
+    }
+
+    /// Arm a one-shot pause before a notice batch is admitted.
+    pub(crate) fn arm_submission_gate_for_tests(&self) -> PauseHandle {
+        arm_pause_gate(&self.submission_gate)
+    }
+
+    async fn pause_at_submission_gate(&self) {
+        wait_for_pause_gate(&self.submission_gate).await;
+    }
+
+    /// Arm a one-shot pause before the scheduled attach installs its updater.
+    pub(crate) fn arm_install_gate_for_tests(&self) -> PauseHandle {
+        arm_pause_gate(&self.install_gate)
+    }
+
+    async fn pause_at_install_gate(&self) {
+        wait_for_pause_gate(&self.install_gate).await;
+    }
+
+    /// Arm a one-shot pause after a project store write completes.
+    pub(crate) fn arm_store_post_write_gate_for_tests(&self) -> PauseHandle {
+        arm_pause_gate(&self.store_gate)
+    }
+
+    async fn pause_after_store_write(&self) {
+        wait_for_pause_gate(&self.store_gate).await;
+    }
+
+    /// Arm a one-shot pause before live-branch updater dispatch admission.
+    pub(crate) fn arm_grant_dispatch_admission_gate_for_tests(&self) -> PauseHandle {
+        arm_pause_gate(&self.grant_dispatch_gate)
+    }
+
+    async fn pause_at_grant_dispatch_admission_gate(&self) {
+        wait_for_pause_gate(&self.grant_dispatch_gate).await;
     }
 }
 
@@ -1528,6 +2105,21 @@ pub(crate) fn demoted_sentence(
 }
 
 impl GrantResult {
+    /// The v2-v4 wire form of this result. Older launchers run a closed decoder,
+    /// so the internal `SessionEnding` next-launch outcome is reported as the
+    /// existing decodable session-ending refusal rather than a new enum tag.
+    pub(crate) fn for_wire(self) -> Self {
+        match self {
+            Self::NextLaunch {
+                reason: NextLaunchReason::SessionEnding,
+                ..
+            } => Self::Refused {
+                reason: GrantRefusalReason::SessionEnding,
+            },
+            other => other,
+        }
+    }
+
     /// The sentence the user reads, in one place for both callers: `agent-vm
     /// access allow` prints it and the in-terminal prompt draws it, so the two
     /// surfaces cannot describe one result differently (#501 slice 3 §7.4).
@@ -1579,6 +2171,9 @@ impl GrantResult {
                     }
                     NextLaunchReason::InterceptedPortsFixedAtLaunch => {
                         "TLS-intercepted ports are fixed at launch, so this allowance applies at the next launch"
+                    }
+                    NextLaunchReason::SessionEnding => {
+                        "this session has ended, so the allowance applies at the next launch"
                     }
                 };
                 GrantReport {

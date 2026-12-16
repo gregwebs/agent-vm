@@ -86,9 +86,10 @@ async fn start(root: &Path, allow_egress: &[&str], store: StoreHandle) -> LiveSe
             store,
             plan,
             ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
         },
     )
-    .await
 }
 
 fn allowance(text: &str) -> crate::egress_policy::Allowance {
@@ -413,15 +414,8 @@ async fn verifier_blocker3_a_swap_while_the_boot_queue_is_pending_makes_no_call(
 #[tokio::test]
 async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
     let root = tempfile::tempdir().unwrap();
-    let live = start(
-        root.path(),
-        &[],
-        StoreHandle::at_for_tests(&store_dir(root.path())),
-    )
-    .await;
-    let controller = live.allowances();
-    // A boot-adopted record (rev 1) is what the runtime accepted at boot. It goes
-    // through the launch's own adoption path, so the record is a real one.
+    // A boot-adopted record (rev 1) is seeded into the controller at construction,
+    // as `SessionEgress::boot` does after `adopt_recorded`.
     let project = project_dir(root.path());
     let view = ProjectView::for_tests(&[SESSION_ONLY], 500, None);
     let mut launch = crate::network::plan_for_tests(&[], false);
@@ -429,10 +423,18 @@ async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
     let (adopted, notice) = launch.adopt_recorded(file, view.allowances());
     assert!(notice.is_none(), "{notice:?}");
     assert_eq!(adopted.len(), 1);
-    let warnings =
-        controller.adopt_boot_allowances(&view, &adopted, launch.live_policy_plan(Some(file)));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let _ = &project;
+    let live = LiveSession::start(
+        &project_session(root.path()),
+        LiveSetup {
+            project: &project,
+            store: StoreHandle::at_for_tests(&store_dir(root.path())),
+            plan: launch.live_policy_plan(Some(file)),
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &adopted,
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    );
+    let controller = live.allowances();
     // And a grant that cannot be in the boot policy.
     controller
         .grant(Some(DESTINATION), AllowanceScope::Session, 1_000)

@@ -88,8 +88,35 @@ struct Route {
     dispatch_on_headers: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only fault injected at credential-plan construction to prove its
+    /// failure preempts later store/network/image-request notices.
+    static FORCE_PLAN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct PlanFailureGuard;
+
+#[cfg(test)]
+impl Drop for PlanFailureGuard {
+    fn drop(&mut self) {
+        FORCE_PLAN_FAILURE.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_plan_for_tests() -> PlanFailureGuard {
+    FORCE_PLAN_FAILURE.with(|flag| flag.set(true));
+    PlanFailureGuard
+}
+
 impl Plan {
     pub(crate) fn new(executable: PathBuf, inputs: Inputs<'_>) -> Result<Self> {
+        #[cfg(test)]
+        if FORCE_PLAN_FAILURE.with(std::cell::Cell::get) {
+            anyhow::bail!("injected credential plan failure");
+        }
         let executable = utf8_path(&executable, "agent-vm executable")?;
         let state_dir = utf8_path(inputs.state_dir, "credential hook state directory")?;
         let mut hook_argv = vec![

@@ -114,6 +114,7 @@ crates/agent-vm/src/
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
 │   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
 ├── session_control.rs      # the per-session control socket, protocol v1–v4, discovery (ADR-0064, ADR-0066, ADR-0088)
+├── session_egress.rs       # SessionEgress::boot: one synchronous socket publish + store read/adoption + controller + narrowing
 ├── msb_install.rs          # locate + version-verify the bundled msb; MSB_HOME
 ├── msb_preflight.rs        # fail fast on a forward-migrated msb.db
 ├── doctor.rs               # operator diagnostics and db recovery
@@ -244,22 +245,30 @@ A launch is one pass, and the ordering is load-bearing:
    `mount::prepare`: side-effect-free topology rejection and the persisted
    guest-HOME collision, then fork publication; `verify_prepared`; and the
    Pi-home lookup); then the `github_repos` gate, runtime preflight and
-   launch-build, `LiveSession::start`, the legacy Pi-home migration, banner and
-   boot notice, `ensure_dirs` and guest-HOME provisioning, and
+   launch-build, the legacy Pi-home migration, banner and boot notice,
+   `ensure_dirs` and guest-HOME provisioning, and
    `PreparedMounts::finalize_for_session` (core host-path canonicalization,
    ordered Git + mount notice rendering, and rootfs patch lowering). The remap
    notice then the rendered Git/mount notices are emitted after the remap point,
    before repo warnings/scope and credential refresh; late image acquisition
-   stays later.
+   stays later. No session or refusal record exists until boot.
 5. `main`'s deferred credential preflight resolves the requirements, then
    `secrets` captures the target's requested host credentials into host-only
    files and writes placeholder credentials into the guest state dir. A `Direct`
    target requests nothing, so nothing is captured or written for it. After
    credential refresh and gh/git config, late image acquisition
    (`image_pin::prepare_unpinned`/`prepare_selected`) prepares the selected or
-   built image before the builder runs.
-6. The sandbox is built and created — image, mounts, guest user, PATH, network
-   plan, then the credential-injection overlay.
+   built image before the builder runs. The ordered `PendingResources` owner
+   then holds the image barrier, credential resources, and (after boot) the live
+   session, so a pre-boot failure drops image -> credentials -> socket.
+   `credential_injection::Plan::new` runs before egress, and the synchronous
+   `SessionEgress::boot` publishes the control socket (with an RAII pathname
+   guard from bind through `Running`), reads and adopts recorded allowances,
+   builds `LiveAllowances` from the post-adoption baseline, and fixes the
+   credential narrowing. The live session is installed in the ordered owner
+   before any fallible notice output; only a pre-handoff unwind is unlink-only.
+6. The sandbox is built and created — image, mounts, guest user, PATH, then
+   network plan and credential-injection policy application.
 7. The agent runs, attached to a PTY or through a streaming exec.
 8. Teardown stops the sandbox, removes it, and re-checks the credential
    snapshot.

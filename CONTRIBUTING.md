@@ -1177,8 +1177,8 @@ seams make the coordination behaviour orderable without sleeps:
   `before-lock`, `lock-contended`, `snapshot`, `native-ok`, `before-restore`,
   `after-restore`, and — whichever consumer is running — `before-sdk-consume`
   (a launch has validated its cache entry and is about to hand it to the SDK)
-  and `create-returned` (the create call returned, so the shared barrier is
-  about to be released). `publication-contended` is emitted once, only after
+  and `create-returned` (the create call returned; the shared image barrier has
+  already been released and credential sessions closed before this checkpoint). `publication-contended` is emitted once, only after
   a real shared/exclusive publication-lock attempt contends; it blocks for the
   same reply before resuming the lock wait. `AGENT_VM_TEST_ACQUIRE_GATE_DETAIL`
   additionally enables the observation-only `cache-hit`, `cache-validated` (a

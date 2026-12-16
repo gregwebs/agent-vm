@@ -191,7 +191,7 @@ impl Harness {
         let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
         let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
         let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
-        let allowances = crate::allowances::LiveAllowances::new(&project, store, plan);
+        let allowances = crate::allowances::LiveAllowances::new(&project, store, plan, &[]);
         access_prompt::Source::from_feed(access_prompt::Feed {
             refusals: Arc::clone(&self.refusals),
             allowances,
