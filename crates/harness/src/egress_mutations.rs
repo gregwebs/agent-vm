@@ -1129,7 +1129,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"overlay-equal-length"#,
-            path: r#"crates/agent-vm/src/credential_injection.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials/injection.rs"#,
             old: r#"let base_ports = intercepted_ports_of(&network)?;"#,
             new: r#"let base_ports = intercepted_ports_of(&network)?;
         network = network.policy(serde_json::from_value(serde_json::json!({"default_egress":"deny","default_ingress":"allow","rules": [
@@ -1235,7 +1235,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"valid-no-credential"#,
-            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials.rs"#,
             old: r#".context("snapshotting host credentials")?;"#,
             new: r#".context("snapshotting host credentials")?;
         if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,

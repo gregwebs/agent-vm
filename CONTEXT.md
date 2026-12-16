@@ -425,7 +425,7 @@ Every provider-owned facet is gated on one predicate: the launch's
 
 **GitHub egress is not a provider.** The `gh` token is gated by `--no-git` /
 detected and host-approved repos (**GitHub repository approval**), orthogonal to
-the launched tool; `credential_injection` keeps its own block and does not feed
+the launched tool; `launch_credentials::injection` keeps its own block and does not feed
 any provider's capture.
 
 ### GitHub repository approval

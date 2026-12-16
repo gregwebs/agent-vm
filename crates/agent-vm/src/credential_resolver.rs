@@ -82,13 +82,19 @@
 //! resolver holds behind a `dyn`. It and its production OS-store adapter live
 //! in [`crate::host_credential_source`] and are re-exported here for existing
 //! callers; [`CredentialPreflight::resolve_with`] accepts a
-//! [`crate::host_environment::HostEnvironment`], while [`CredentialPreflight::resolve`]
-//! keeps the production [`crate::host_environment::SystemHost`] default.
+//! [`crate::host_environment::HostEnvironment`] and is the one entry called by
+//! `LaunchCredentialsSession::start`. `CredentialPreflight::resolve` is a
+//! test-only convenience over `SystemHost`.
+//!
+//! Accepted boundaries (#872): `resolve_with` stays in this module,
+//! `LaunchCredentials::assemble_guest_env` stays its implementation called by
+//! the session, and the overlay `Plan` is a private child
+//! (`launch_credentials::injection`) consumed only through the session.
 //!
 //! # No plaintext anywhere durable
 //!
 //! Phase 1 drops the value; phase 2 hands it to the runtime's private fd. The
-//! built `SandboxConfig` carries only the reference (`credential_injection`).
+//! built `SandboxConfig` carries only the reference (`launch_credentials::injection`).
 //! Nothing here writes a file, and no resolved value is formatted into an
 //! error, a warning or a notice: the messages name a service and a closed
 //! failure class only.
@@ -104,7 +110,9 @@ use crate::config::USER_CONFIG_DIR_RELATIVE;
 use crate::credential_env::EnvCapture;
 use crate::credential_provider::{CredentialProvider, ProviderSet};
 use crate::credential_yaml::{self, AuthorizationSet, GuestEnvName, SourceKind, SourceSelection};
-use crate::host_environment::{HostEnvironment, SystemHost};
+use crate::host_environment::HostEnvironment;
+#[cfg(test)]
+use crate::host_environment::SystemHost;
 use crate::secret_store::{KeychainFailure, Resolved, ServiceName};
 
 pub(crate) use crate::host_credential_source::CredentialSource;
@@ -406,11 +414,15 @@ impl CredentialPreflight {
     /// A keychain backend is built only when some requested authorization is
     /// keychain-sourced, and a SecretSpec pool only when one selects
     /// `source: secretspec`, so a launch that names neither constructs neither.
+    ///
+    /// Test-only convenience: production's one entry is `Self::resolve_with`
+    /// through `LaunchCredentialsSession::start`.
+    #[cfg(test)]
     pub(crate) fn resolve(self, policy: MissingCredentialPolicy) -> Result<ResolvedLaunch> {
         self.resolve_with(policy, &SystemHost)
     }
 
-    /// [`Self::resolve`] with the host facts supplied by `host`.
+    /// `Self::resolve` with the host facts supplied by `host`.
     pub(crate) fn resolve_with(
         self,
         policy: MissingCredentialPolicy,
@@ -796,7 +808,7 @@ impl LaunchCredentials {
     /// triple and the `MSB_` prefix via `GuestEnvName::parse`), so a credential
     /// can never own one and a filter would be dead code. The legacy wire-slot
     /// variables are a *separate* guest-env route (`network.secret(..).env(..)`)
-    /// that is safe for the same `MSB_`-prefix reason; `credential_injection`
+    /// that is safe for the same `MSB_`-prefix reason; `launch_credentials::injection`
     /// asserts that invariant.
     ///
     /// The tool's own `env` declaring an owned name is refused here rather than
@@ -1890,23 +1902,7 @@ credentials:
         launch: &LaunchCredentials,
         state_dir: &std::path::Path,
     ) -> microsandbox_network::config::NetworkConfig {
-        let creds = crate::secrets::CredsState::default();
-        let plan = crate::credential_injection::Plan::new(
-            PathBuf::from("/agent-vm"),
-            crate::credential_injection::Inputs {
-                creds: &creds,
-                state_dir,
-                allowed_repos: &[],
-                provisioned: crate::credential_provider::ProviderSet::default(),
-                launch,
-                declares_antigravity_web: false,
-            },
-        )
-        .expect("a proxy plan");
-        plan.apply_to_network(microsandbox_network::builder::NetworkBuilder::new())
-            .expect("a valid base network")
-            .build()
-            .expect("a durable network config")
+        crate::launch_credentials::durable_network_config_for_test(launch, state_dir)
     }
 
     /// The Decision-2 application-level guarantee, proved by seeding a canary
@@ -2022,7 +2018,7 @@ credentials:
     fn sentinel_env_true_puts_only_the_non_secret_sentinel_in_the_owned_variable() {
         // AC2: `sentinelEnv: true` publishes the sentinel and *only* it, last of
         // every writer. Injection is independent (covered in
-        // `credential_injection`).
+        // `launch_credentials::injection`).
         let source = TestSource::new().script("alpha", Scripted::Value("sk-REAL".into()));
         let launch = one(ALPHA, &["alpha"], &*source).unwrap();
         let env = assemble(&launch, &BTreeMap::new());

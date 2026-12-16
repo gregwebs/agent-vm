@@ -5,7 +5,7 @@
 //! signed in".
 //! The set of variants is a *code* fact (each needs Rust to capture / rotate /
 //! inject); which tool uses which is configuration (#80/#82). Do not confuse
-//! this with [`crate::secrets::OpencodeApiProvider`] — that is a *dynamic*,
+//! this with [`OpencodeApiProvider`] — that is a *dynamic*,
 //! user-populated BYO-API-key row inside OpenCode's `auth.json`, a different
 //! concept that deliberately stays untouched.
 //!
@@ -29,9 +29,8 @@
 //! are placed independently, and the provider is wired only while at least one
 //! placement succeeds). Copilot is the exception (its placeholder lives in
 //! `copilot/config.json`, a *config* file), which is why the placeholder is
-//! written by [`write_copilot_guest_token`] **after** `secrets::refresh_copilot`
-//! and its non-secret `trusted_folders` by [`write_copilot_bypass`], both called
-//! from [`crate::secrets::refresh`] once capture is known — and why
+//! written **after** capture and its non-secret `trusted_folders` once capture
+//! is known — and why
 //! `COPILOT_GITHUB_TOKEN` is gated on wiring as well as membership. See
 //! ADR-0017.
 //!
@@ -40,7 +39,7 @@
 //! A tool's `credentials = [...]` name that matches a `credentials.yaml`
 //! authorization **replaces** the same-named built-in's credential handling for
 //! that launch ([`crate::credential_resolver`]). The suppression is applied at
-//! the *capture* gate in [`crate::secrets`], not here: everything on this page
+//! the *capture* gate in launch-credential provisioning, not here: everything on this page
 //! is the provider's *configuration and persistence*, which a credential
 //! authorization does not speak for (AC2). So a replaced provider keeps its
 //! bypass files, its guest-HOME links, its eager state dirs and Copilot's
@@ -56,7 +55,7 @@
 //! | missing-credential hard bail | yes | no | no | yes | no |
 //!
 //! Antigravity owns two guest placeholder documents: Pi's `auth.json`, whose Pi
-//! home a `:fork` mount of `~/.pi` can move (so `secrets::refresh` takes that
+//! home a `:fork` mount of `~/.pi` can move (so provisioning takes that
 //! root as an argument), and agy's token file under `<state>/home/.gemini`,
 //! written at its template's `--gemini_dir` path. Placement and clearing are
 //! independent per client.
@@ -75,13 +74,198 @@
 //! `opencode` out of `agent-vm doctor` and writes `credentials = ["opencode"]`
 //! will be rejected by #80's validator — the config name is `opencode-static`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use serde_json::Value;
+// ---------------------------------------------------------------------------
+// Placeholder strings the guest sees instead of real tokens. Substituted
+// for the real value at the network layer on the way out, and forged
+// into OAuth refresh responses by `intercept_hook`.
 
-use crate::host_paths::GuestStateDir;
-use crate::secrets;
+pub const ANTHROPIC_ACCESS_PLACEHOLDER: &str = "msb-anthropic-placeholder-a-v2";
+pub const ANTHROPIC_REFRESH_PLACEHOLDER: &str = "msb-anthropic-placeholder-r-v2";
+// The image-owned `agent-vm-codex` Pi extension (agent-vm-images) matches these
+// two values literally to decide whether to register its provider, so renaming
+// either needs a coordinated image release (ADR-0044).
+pub const OPENAI_ACCESS_PLACEHOLDER: &str = "msb-openai-placeholder-a-v2";
+pub const OPENAI_REFRESH_PLACEHOLDER: &str = "msb-openai-placeholder-r-v2";
+/// Synthetic JWT (alg:none) carrying only placeholder fields. Codex
+/// parses `tokens.id_token` client-side at startup, so the placeholder
+/// has to be structurally a JWT or codex refuses to load — but it has
+/// no real PII. `email`, `chatgpt_account_id`, `chatgpt_plan_type`,
+/// `chatgpt_subscription_active_until`, `chatgpt_user_id` are the
+/// fields codex reads from the payload; values here are clearly-fake
+/// so they're obvious in logs.
+///
+/// header  = base64url('{"alg":"none","typ":"JWT"}')
+/// payload = base64url('{"email":"placeholder@msb.local","exp":9999999999,"iat":1700000000,
+///                       "https://api.openai.com/auth":{"chatgpt_account_id":"00000000-0000-0000-0000-000000000000",
+///                       "chatgpt_plan_type":"placeholder","chatgpt_subscription_active_until":"9999-12-31T00:00:00+00:00",
+///                       "chatgpt_user_id":"user-placeholder"},"sub":"placeholder|0"}')
+/// sig     = "msb-openai-placeholder-id-v2". Keep this marker
+///           non-token-shaped: Claude/Anthropic may reset requests that
+///           contain token-looking sentinel values copied from shell output
+///           into a transcript.
+pub const OPENAI_ID_PLACEHOLDER: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJlbWFpbCI6InBsYWNlaG9sZGVyQG1zYi5sb2NhbCIsImV4cCI6OTk5OTk5OTk5OSwiaWF0IjoxNzAwMDAwMDAwLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAwIiwiY2hhdGdwdF9wbGFuX3R5cGUiOiJwbGFjZWhvbGRlciIsImNoYXRncHRfc3Vic2NyaXB0aW9uX2FjdGl2ZV91bnRpbCI6Ijk5OTktMTItMzFUMDA6MDA6MDArMDA6MDAiLCJjaGF0Z3B0X3VzZXJfaWQiOiJ1c2VyLXBsYWNlaG9sZGVyIn0sInN1YiI6InBsYWNlaG9sZGVyfDAifQ.msb-openai-placeholder-id-v2";
+/// Synthetic JWT used as the placeholder for OpenCode's OAuth `access`
+/// field. OpenCode sends `Authorization: Bearer <access>` to
+/// api.openai.com, so this string is the exact byte sequence the proxy
+/// scans for and substitutes with the real OpenAI access token (kept
+/// in the same host-only token file as Codex uses). Must be distinct
+/// from `OPENAI_ID_PLACEHOLDER` so that substituting one doesn't
+/// accidentally substitute the other in unrelated request bytes.
+///
+/// header  = base64url('{"alg":"none","typ":"JWT"}')
+/// payload = base64url('{"exp":9999999999,
+///                       "chatgpt_account_id":"00000000-0000-0000-0000-000000000000"}')
+/// sig     = "msb-opencode-placeholder-av2"  (28 chars; non-token-
+///           shaped to match the rest of the placeholder family; see
+///           the warning on `OPENAI_ID_PLACEHOLDER`). Length is
+///           deliberately ≡ 0 mod 4 so the segment is still a valid
+///           unpadded base64url string — strict JWT parsers
+///           (`jose` v6 in strict mode, `jsonwebtoken`) reject the
+///           29-char `…-a-v2` form with "invalid base64" because
+///           `len % 4 == 1` is structurally impossible. OpenCode's
+///           current parser is lax and tolerates that, but the
+///           defensive length is one char away.
+///
+/// **Kept short on purpose:** an earlier ~480-char payload (with
+/// iss/aud/scp/email/sub claims) triggered upstream issue #8 — long
+/// placeholders fail sandbox boot with `handshake read id_offset:
+/// timed out before relay sent bytes`. Add fields here only if
+/// OpenCode actually parses them and chokes on absence.
+pub const OPENCODE_OPENAI_ACCESS_PLACEHOLDER: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjk5OTk5OTk5OTksImNoYXRncHRfYWNjb3VudF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMCJ9.msb-opencode-placeholder-av2";
+pub const OPENCODE_OPENAI_REFRESH_PLACEHOLDER: &str = "msb-opencode-placeholder-r-v2";
+/// Placeholder for the host's `gh auth token`. The in-guest `gh` /
+/// git credential helper sees this string; the proxy substitutes the
+/// real bearer on outbound traffic to GitHub.
+pub const GH_TOKEN_PLACEHOLDER: &str = "msb-gh-placeholder-v2";
+/// Placeholder for the host's GitHub Copilot token. The in-guest
+/// Copilot CLI sees this string (exported as `COPILOT_GITHUB_TOKEN`
+/// via `/etc/profile.d` and stored in `~/.copilot/config.json`); the
+/// proxy substitutes the real GitHub OAuth token on outbound traffic
+/// to the Copilot API. Kept distinct from `GH_TOKEN_PLACEHOLDER` so
+/// substituting one can't accidentally rewrite the other in unrelated
+/// request bytes — even though both happen to resolve to the same
+/// host gh token, they're registered against different allow-host
+/// sets (GitHub API vs Copilot API). Mirrors the original Bash
+/// agent-vm's `placeholder-copilot-token-injected-by-proxy`.
+pub const COPILOT_TOKEN_PLACEHOLDER: &str = "msb-copilot-placeholder-v2";
+
+/// Antigravity (Google Cloud Code Assist) placeholders. The image-owned
+/// `pi-antigravity` provider extension reads both values back out of
+/// `~/.pi/agent/auth.json` and posts the access one as a bearer, so they are
+/// shaped like the Google tokens they stand in for (`ya29.…`-style opaque
+/// strings) and kept distinct from every other provider's, exactly as the
+/// substitution entries require.
+pub const ANTIGRAVITY_ACCESS_PLACEHOLDER: &str = "msb-antigravity-placeholder-a-v1";
+pub const ANTIGRAVITY_REFRESH_PLACEHOLDER: &str = "msb-antigravity-placeholder-r-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpencodeApiProvider {
+    pub id: &'static str,
+    pub placeholder: &'static str,
+    pub host: &'static str,
+}
+
+impl OpencodeApiProvider {
+    pub fn env_var(self) -> String {
+        format!(
+            "MSB_AGENT_VM_OPENCODE_{}_UNUSED",
+            self.id.to_ascii_uppercase().replace('-', "_")
+        )
+    }
+}
+
+pub const OPENCODE_API_PROVIDERS: [OpencodeApiProvider; 7] = [
+    OpencodeApiProvider {
+        id: "zai",
+        placeholder: "msb-zai-placeholder-k-v1",
+        host: "api.z.ai",
+    },
+    OpencodeApiProvider {
+        id: "zai-coding-plan",
+        placeholder: "msb-zai-coding-placeholder-k-v1",
+        host: "api.z.ai",
+    },
+    OpencodeApiProvider {
+        id: "zhipuai",
+        placeholder: "msb-zhipuai-placeholder-k-v1",
+        host: "open.bigmodel.cn",
+    },
+    OpencodeApiProvider {
+        id: "zhipuai-coding-plan",
+        placeholder: "msb-zhipuai-coding-placeholder-k-v1",
+        host: "open.bigmodel.cn",
+    },
+    OpencodeApiProvider {
+        id: "kimi-for-coding",
+        placeholder: "msb-kimi-coding-placeholder-k-v1",
+        host: "api.kimi.com",
+    },
+    OpencodeApiProvider {
+        id: "moonshotai",
+        placeholder: "msb-moonshot-placeholder-k-v1",
+        host: "api.moonshot.ai",
+    },
+    OpencodeApiProvider {
+        id: "moonshotai-cn",
+        placeholder: "msb-moonshot-cn-placeholder-k-v1",
+        host: "api.moonshot.cn",
+    },
+];
+
+pub const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
+pub const ANTHROPIC_OAUTH_HOST: &str = "platform.claude.com";
+/// Claude Code's MCP relay endpoint. Claude Code's HTTP client sends
+/// the same Anthropic access token here, so the secret substitution
+/// has to allow this destination too — otherwise the placeholder
+/// trips the violation scan and the conn gets dropped, breaking MCP.
+pub const ANTHROPIC_MCP_PROXY_HOST: &str = "mcp-proxy.anthropic.com";
+pub const OPENAI_API_HOST: &str = "api.openai.com";
+pub const OPENAI_CHATGPT_HOST: &str = "chatgpt.com";
+pub const OPENAI_OAUTH_HOST: &str = "auth.openai.com";
+
+/// Antigravity reaches Google Cloud Code Assist. The provider prefers
+/// `daily-cloudcode-pa` and falls back to these, so every candidate is a
+/// substitution host: a placeholder bearer arriving on an unlisted one is a
+/// violation, and the guest's own `ANTIGRAVITY_BASE_URL` may name any of them.
+pub const ANTIGRAVITY_API_HOST: &str = "cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_DAILY_API_HOST: &str = "daily-cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_SANDBOX_API_HOST: &str = "daily-cloudcode-pa.sandbox.googleapis.com";
+/// Google's token endpoint: the guest's refresh request lands here and
+/// `intercept_hook::oauth_refresh` answers it with placeholders after rotating
+/// the host credential.
+pub const ANTIGRAVITY_OAUTH_HOST: &str = "oauth2.googleapis.com";
+/// Google userinfo host. Not a static provider host: `launch_credentials::injection`
+/// appends it per launch only when that launch's declared tool requests include
+/// `www.googleapis.com:443`, because agy asks userinfo for the substituted
+/// bearer while Pi never does.
+pub const ANTIGRAVITY_WEB_HOST: &str = "www.googleapis.com";
+
+pub const GITHUB_API_HOST: &str = "api.github.com";
+pub const GITHUB_HOST: &str = "github.com";
+pub const GITHUB_CODELOAD_HOST: &str = "codeload.github.com";
+pub const GITHUB_RAW_HOST: &str = "raw.githubusercontent.com";
+pub const GITHUB_OBJECTS_HOST: &str = "objects.githubusercontent.com";
+
+/// GitHub Copilot API endpoints. The Copilot CLI sends
+/// `Authorization: Bearer <token>` to these; the proxy substitutes
+/// [`COPILOT_TOKEN_PLACEHOLDER`] for the real GitHub OAuth token.
+/// Both are needed: `api.githubcopilot.com` for business/enterprise
+/// seats and `api.individual.githubcopilot.com` for individual ones.
+/// Mirrors the original Bash agent-vm's credential-proxy domains.
+#[allow(dead_code)] // see the Phase 6 note above ANTHROPIC_API_HOST
+pub const COPILOT_API_HOST: &str = "api.githubcopilot.com";
+#[allow(dead_code)] // see the Phase 6 note above ANTHROPIC_API_HOST
+pub const COPILOT_API_INDIVIDUAL_HOST: &str = "api.individual.githubcopilot.com";
+
+#[allow(dead_code)] // see the Phase 6 note above ANTHROPIC_API_HOST
+pub const ANTIGRAVITY_OAUTH_TOKEN_PATH: &str = "/token";
+
+#[allow(dead_code)] // see the Phase 6 note above ANTHROPIC_API_HOST
+pub const ANTHROPIC_OAUTH_TOKEN_PATH: &str = "/v1/oauth/token";
+#[allow(dead_code)] // see the Phase 6 note above ANTHROPIC_API_HOST
+pub const OPENAI_OAUTH_TOKEN_PATH: &str = "/oauth/token";
 
 /// A compiled-in credential subsystem a tool can depend on. The set of
 /// variants is a *code* fact (each needs Rust to capture/rotate/inject);
@@ -206,7 +390,7 @@ pub struct HomeLink {
 /// [`crate::session::ProjectSession::migrate_legacy_pi_home`] for the one-shot
 /// upgrade from the pre-#96 real directory.
 pub const GENERIC_HOME_LINKS: &[HomeLink] = &[
-    // gh/git config: [`secrets::write_guest_gh_config`] writes both into the
+    // gh/git config: launch-credential provisioning writes both into the
     // state dir; these symlinks expose them at the standard paths. The
     // `gh-config` link dangles when no gh token was captured — nothing
     // references it in that case.
@@ -218,9 +402,9 @@ pub const GENERIC_HOME_LINKS: &[HomeLink] = &[
         home_relative: ".config/gh",
         state_relative: "gh-config",
     },
-    // Persistent per-project bash history. [`secrets::refresh`] touches
-    // `<state>/bash_history` so the symlink target exists on first launch
-    // (see `write_bypass_configs`'s unconditional `bash_history` create).
+    // Persistent per-project bash history. Launch-credential provisioning
+    // touches `<state>/bash_history` so the symlink target exists on first
+    // launch.
     HomeLink {
         home_relative: ".bash_history",
         state_relative: "bash_history",
@@ -320,184 +504,9 @@ pub(crate) fn proxy_secret(provider: CredentialProvider) -> Option<ProxySecret> 
 
 /// Whether an OAuth-rotatable provider accepts a refresh placeholder, plus the
 /// host-side facts the interception hook needs. Sourced from the shared table
-/// so [`crate::intercept_hook::oauth_refresh`] holds no second copy.
+/// so `intercept_hook::oauth_refresh` holds no second copy.
 pub(crate) fn oauth_rotation(provider: CredentialProvider) -> Option<&'static OAuthRotation> {
     provider.oauth_rotation()
-}
-
-/// Write the first-run bypass configs for the **provisioned** providers, then
-/// the generic `bash_history` seed. Idempotent across launches; merges instead
-/// of overwriting so user tweaks survive.
-///
-/// This is the provider **configuration** path (AC2): it is gated on
-/// `provisioned`, never on capture, so a provider whose credential handling a
-/// same-named authorization replaced still gets its onboarding files. Copilot
-/// is deliberately absent: its `copilot/config.json` carries both the
-/// `github_token` placeholder and `trusted_folders`, and *neither* may be
-/// written for every provisioned launch — the placeholder would provision a
-/// substitution the launch may never register, and writing `trusted_folders`
-/// unconditionally breaches AC2's "without a YAML match, built-in behavior
-/// remains unchanged" (a launch with no `credentials.yaml` whose Copilot
-/// capture fails would create the file where it previously wrote nothing).
-/// Both halves are written post-capture by [`crate::secrets::refresh`] via
-/// [`write_copilot_bypass`] / [`write_copilot_guest_token`]. Do **not**
-/// "fix" this by reordering the whole function: `secrets::write_opencode_model_default`
-/// (post-capture) deliberately disagrees with `write_opencode_bypass`
-/// (pre-capture) about `opencode-config/opencode.json`.
-pub(crate) fn write_bypass_configs(
-    guest: &GuestStateDir,
-    ctx: &BypassContext<'_>,
-    provisioned: ProviderSet,
-) -> Result<()> {
-    for provider in CredentialProvider::ALL {
-        if !provisioned.contains(provider) {
-            continue;
-        }
-        match provider {
-            CredentialProvider::Anthropic => write_anthropic_bypass(guest, ctx)?,
-            CredentialProvider::OpenAi => write_openai_bypass(guest)?,
-            CredentialProvider::OpencodeStatic => write_opencode_bypass(guest)?,
-            CredentialProvider::Copilot => {}
-            // Antigravity has no first-run bypass: the `pi-antigravity` provider
-            // registers its catalog offline and only needs the credential, which
-            // is written post-capture (see the module doc table).
-            CredentialProvider::Antigravity => {}
-        }
-    }
-    // Generic: pairs with the `.bash_history` link in `GENERIC_HOME_LINKS`.
-    // Run last, matching the historical relative position.
-    let _ = guest.create(Path::new("bash_history"), b"", 0o600)?;
-    Ok(())
-}
-
-/// Inputs the bypass writers need that are neither provider- nor selection-
-/// specific.
-pub(crate) struct BypassContext<'a> {
-    pub(crate) project_guest_path: &'a str,
-}
-
-fn write_anthropic_bypass(guest: &GuestStateDir, ctx: &BypassContext<'_>) -> Result<()> {
-    let mut settings = secrets::read_guest_json_object(guest, Path::new("claude/settings.json"));
-    settings
-        .entry("theme")
-        .or_insert(Value::String("dark".into()));
-    settings.insert("hasCompletedOnboarding".into(), Value::Bool(true));
-    settings.insert(
-        "skipDangerousModePermissionPrompt".into(),
-        Value::Bool(true),
-    );
-    settings
-        .entry("effortLevel")
-        .or_insert(Value::String("xhigh".into()));
-    guest.atomic_write(
-        Path::new("claude/settings.json"),
-        &serde_json::to_vec(&Value::Object(settings))?,
-        0o644,
-    )?;
-
-    let mut root = secrets::read_guest_json_object(guest, Path::new("claude.json"));
-    root.insert("hasCompletedOnboarding".into(), Value::Bool(true));
-    root.insert("bypassPermissionsModeAccepted".into(), Value::Bool(true));
-    let projects = root
-        .entry("projects")
-        .or_insert_with(|| serde_json::json!({}));
-    let projects = projects
-        .as_object_mut()
-        .context("guest claude projects is not an object")?;
-    let project = projects
-        .entry(ctx.project_guest_path.to_owned())
-        .or_insert_with(|| serde_json::json!({}));
-    let project = project
-        .as_object_mut()
-        .context("guest claude project is not an object")?;
-    project.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
-    project.insert("hasCompletedProjectOnboarding".into(), Value::Bool(true));
-    project
-        .entry("history")
-        .or_insert_with(|| serde_json::json!([]));
-    guest.atomic_write(
-        Path::new("claude.json"),
-        &serde_json::to_vec(&Value::Object(root))?,
-        0o644,
-    )?;
-    Ok(())
-}
-
-fn write_openai_bypass(guest: &GuestStateDir) -> Result<()> {
-    let codex = b"sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n";
-    let _ = guest.create(Path::new("codex/config.toml"), codex, 0o644)?;
-    Ok(())
-}
-
-fn write_opencode_bypass(guest: &GuestStateDir) -> Result<()> {
-    let mut opencode =
-        secrets::read_guest_json_object(guest, Path::new("opencode-config/opencode.json"));
-    opencode
-        .entry("$schema")
-        .or_insert(Value::String("https://opencode.ai/config.json".into()));
-    opencode
-        .entry("model")
-        .or_insert(Value::String("openai/gpt-5.5".into()));
-    opencode.entry("autoupdate").or_insert(Value::Bool(false));
-    guest.atomic_write(
-        Path::new("opencode-config/opencode.json"),
-        &serde_json::to_vec(&Value::Object(opencode))?,
-        0o644,
-    )?;
-    Ok(())
-}
-
-/// Write the GitHub Copilot CLI's non-secret first-run trust configuration:
-/// `trusted_folders = ["/"]` so the CLI never prompts "do you trust this
-/// folder?" — the microVM is the sandbox, so trusting every path inside it is
-/// correct regardless of credentials. Mirrors the original Bash agent-vm's
-/// `_copilot_vm_setup_home`.
-///
-/// Carries no placeholder, so it is written for a *provisioned* Copilot even
-/// when a same-named credential authorization replaced it (#162, AC2). It is
-/// called from [`crate::secrets::refresh`] **after** capture, but only when the
-/// token was captured *or* the provider was replaced — never for an un-replaced
-/// launch whose capture failed, whose pre-#162 behaviour was to write nothing at
-/// all (`a_shell_launch_with_no_host_credentials_wires_nothing`).
-/// Merge-on-existing so a user's own keys survive.
-pub(crate) fn write_copilot_bypass(guest: &GuestStateDir) -> Result<()> {
-    let mut copilot = secrets::read_guest_json_object(guest, Path::new("copilot/config.json"));
-    copilot.insert("trusted_folders".into(), serde_json::json!(["/"]));
-    guest.atomic_write(
-        Path::new("copilot/config.json"),
-        &serde_json::to_vec(&Value::Object(copilot))?,
-        0o600,
-    )?;
-    Ok(())
-}
-
-/// Write the GitHub Copilot CLI's `github_token` field into
-/// `~/.copilot/config.json`.
-///
-/// Called by [`crate::secrets::refresh`] **only when the Copilot token was
-/// captured this launch**, because `github_token` holds
-/// [`crate::secrets::COPILOT_TOKEN_PLACEHOLDER`] — the proxy substitutes the
-/// real token for it on outbound traffic, so it is only safe once the proxy has
-/// something to substitute it with (ADR-0017). The CLI also honours the
-/// `COPILOT_GITHUB_TOKEN` env var (set by the launcher); writing it here too
-/// covers config-first reads.
-///
-/// Split from [`write_copilot_bypass`] along exactly the credential /
-/// configuration seam the rest of the design uses: the trust configuration is
-/// provisioned, the placeholder is captured.
-/// Merge-on-existing so a user's own settings survive across launches.
-pub(crate) fn write_copilot_guest_token(guest: &GuestStateDir) -> Result<()> {
-    let mut copilot = secrets::read_guest_json_object(guest, Path::new("copilot/config.json"));
-    copilot.insert(
-        "github_token".into(),
-        Value::String(secrets::COPILOT_TOKEN_PLACEHOLDER.into()),
-    );
-    guest.atomic_write(
-        Path::new("copilot/config.json"),
-        &serde_json::to_vec(&Value::Object(copilot))?,
-        0o600,
-    )?;
-    Ok(())
 }
 
 /// A proxy-substitution entry: the env var it is registered under, the
@@ -602,22 +611,19 @@ const SPECS: [ProviderSpec; 5] = [
         guest_env: &[],
         proxy: Some(ProxySecret {
             env_var: "MSB_AGENT_VM_ANTHROPIC_UNUSED",
-            placeholder: secrets::ANTHROPIC_ACCESS_PLACEHOLDER,
+            placeholder: ANTHROPIC_ACCESS_PLACEHOLDER,
             hosts: &[
-                secrets::ANTHROPIC_API_HOST,
-                secrets::ANTHROPIC_OAUTH_HOST,
-                secrets::ANTHROPIC_MCP_PROXY_HOST,
+                ANTHROPIC_API_HOST,
+                ANTHROPIC_OAUTH_HOST,
+                ANTHROPIC_MCP_PROXY_HOST,
             ],
-            oauth_token_route: Some((
-                secrets::ANTHROPIC_OAUTH_HOST,
-                secrets::ANTHROPIC_OAUTH_TOKEN_PATH,
-            )),
+            oauth_token_route: Some((ANTHROPIC_OAUTH_HOST, ANTHROPIC_OAUTH_TOKEN_PATH)),
         }),
         missing_credential_error: Some(ANTHROPIC_MISSING),
         oauth_rotation: Some(OAuthRotation {
-            sni_host: secrets::ANTHROPIC_OAUTH_HOST,
-            token_path: secrets::ANTHROPIC_OAUTH_TOKEN_PATH,
-            accepted_refresh_placeholders: &[secrets::ANTHROPIC_REFRESH_PLACEHOLDER],
+            sni_host: ANTHROPIC_OAUTH_HOST,
+            token_path: ANTHROPIC_OAUTH_TOKEN_PATH,
+            accepted_refresh_placeholders: &[ANTHROPIC_REFRESH_PLACEHOLDER],
             host_login_hint: "claude login",
         }),
     },
@@ -637,21 +643,17 @@ const SPECS: [ProviderSpec; 5] = [
         guest_env: &[],
         proxy: Some(ProxySecret {
             env_var: "MSB_AGENT_VM_OPENAI_UNUSED",
-            placeholder: secrets::OPENAI_ACCESS_PLACEHOLDER,
-            hosts: &[
-                secrets::OPENAI_API_HOST,
-                secrets::OPENAI_CHATGPT_HOST,
-                secrets::OPENAI_OAUTH_HOST,
-            ],
-            oauth_token_route: Some((secrets::OPENAI_OAUTH_HOST, secrets::OPENAI_OAUTH_TOKEN_PATH)),
+            placeholder: OPENAI_ACCESS_PLACEHOLDER,
+            hosts: &[OPENAI_API_HOST, OPENAI_CHATGPT_HOST, OPENAI_OAUTH_HOST],
+            oauth_token_route: Some((OPENAI_OAUTH_HOST, OPENAI_OAUTH_TOKEN_PATH)),
         }),
         missing_credential_error: None,
         oauth_rotation: Some(OAuthRotation {
-            sni_host: secrets::OPENAI_OAUTH_HOST,
-            token_path: secrets::OPENAI_OAUTH_TOKEN_PATH,
+            sni_host: OPENAI_OAUTH_HOST,
+            token_path: OPENAI_OAUTH_TOKEN_PATH,
             accepted_refresh_placeholders: &[
-                secrets::OPENAI_REFRESH_PLACEHOLDER,
-                secrets::OPENCODE_OPENAI_REFRESH_PLACEHOLDER,
+                OPENAI_REFRESH_PLACEHOLDER,
+                OPENCODE_OPENAI_REFRESH_PLACEHOLDER,
             ],
             host_login_hint: "codex login",
         }),
@@ -681,8 +683,8 @@ const SPECS: [ProviderSpec; 5] = [
         guest_env: &[],
         proxy: Some(ProxySecret {
             env_var: "MSB_AGENT_VM_OPENCODE_OPENAI_UNUSED",
-            placeholder: secrets::OPENCODE_OPENAI_ACCESS_PLACEHOLDER,
-            hosts: &[secrets::OPENAI_API_HOST, secrets::OPENAI_CHATGPT_HOST],
+            placeholder: OPENCODE_OPENAI_ACCESS_PLACEHOLDER,
+            hosts: &[OPENAI_API_HOST, OPENAI_CHATGPT_HOST],
             oauth_token_route: None,
         }),
         missing_credential_error: None,
@@ -715,14 +717,11 @@ const SPECS: [ProviderSpec; 5] = [
         // (`provider_guest_env`, published after `GUEST_ALWAYS_ENV`); see the
         // module doc for why exporting it to a non-Copilot guest would be a
         // proxy/substitution violation.
-        guest_env: &[("COPILOT_GITHUB_TOKEN", secrets::COPILOT_TOKEN_PLACEHOLDER)],
+        guest_env: &[("COPILOT_GITHUB_TOKEN", COPILOT_TOKEN_PLACEHOLDER)],
         proxy: Some(ProxySecret {
             env_var: "MSB_AGENT_VM_COPILOT_UNUSED",
-            placeholder: secrets::COPILOT_TOKEN_PLACEHOLDER,
-            hosts: &[
-                secrets::COPILOT_API_HOST,
-                secrets::COPILOT_API_INDIVIDUAL_HOST,
-            ],
+            placeholder: COPILOT_TOKEN_PLACEHOLDER,
+            hosts: &[COPILOT_API_HOST, COPILOT_API_INDIVIDUAL_HOST],
             oauth_token_route: None,
         }),
         missing_credential_error: Some(COPILOT_MISSING),
@@ -730,7 +729,7 @@ const SPECS: [ProviderSpec; 5] = [
     },
     // Antigravity (Google Cloud Code Assist): the host source and rotation are
     // Pi's `antigravity` login; the provider writes placeholders for both Pi and
-    // agy. The static hosts are the four Pi uses; `credential_injection` appends
+    // agy. The static hosts are the four Pi uses; `launch_credentials::injection` appends
     // www.googleapis.com per launch only when declared tool requests include it.
     ProviderSpec {
         config_name: "antigravity",
@@ -738,7 +737,7 @@ const SPECS: [ProviderSpec; 5] = [
         doctor_label: "pi",
         host_credential: HostCredentialSpec {
             // Pi's provider credential document. Capture reads only the
-            // `antigravity` entry out of it (see `secrets::refresh_antigravity`).
+            // `antigravity` entry out of it (see the capture helpers).
             file: crate::host_credential::ANTIGRAVITY_HOST_CREDENTIAL_FILE,
             mac_keychain: None,
         },
@@ -752,26 +751,23 @@ const SPECS: [ProviderSpec; 5] = [
         guest_env: &[],
         proxy: Some(ProxySecret {
             env_var: "MSB_AGENT_VM_ANTIGRAVITY_UNUSED",
-            placeholder: secrets::ANTIGRAVITY_ACCESS_PLACEHOLDER,
+            placeholder: ANTIGRAVITY_ACCESS_PLACEHOLDER,
             hosts: &[
-                secrets::ANTIGRAVITY_API_HOST,
-                secrets::ANTIGRAVITY_DAILY_API_HOST,
-                secrets::ANTIGRAVITY_SANDBOX_API_HOST,
-                secrets::ANTIGRAVITY_OAUTH_HOST,
+                ANTIGRAVITY_API_HOST,
+                ANTIGRAVITY_DAILY_API_HOST,
+                ANTIGRAVITY_SANDBOX_API_HOST,
+                ANTIGRAVITY_OAUTH_HOST,
             ],
-            oauth_token_route: Some((
-                secrets::ANTIGRAVITY_OAUTH_HOST,
-                secrets::ANTIGRAVITY_OAUTH_TOKEN_PATH,
-            )),
+            oauth_token_route: Some((ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_OAUTH_TOKEN_PATH)),
         }),
         // No Google login is a normal state (not every user has one), and the
         // tool degrades to "no Antigravity models" rather than a signed-out
         // provider holding an unsubstituted placeholder.
         missing_credential_error: None,
         oauth_rotation: Some(OAuthRotation {
-            sni_host: secrets::ANTIGRAVITY_OAUTH_HOST,
-            token_path: secrets::ANTIGRAVITY_OAUTH_TOKEN_PATH,
-            accepted_refresh_placeholders: &[secrets::ANTIGRAVITY_REFRESH_PLACEHOLDER],
+            sni_host: ANTIGRAVITY_OAUTH_HOST,
+            token_path: ANTIGRAVITY_OAUTH_TOKEN_PATH,
+            accepted_refresh_placeholders: &[ANTIGRAVITY_REFRESH_PLACEHOLDER],
             // There is no Antigravity CLI: the host rotation re-runs Pi itself,
             // the same one-shot the interception hook runs.
             host_login_hint: "pi -p hi --model antigravity/gemini-3.8-flash",
@@ -781,29 +777,9 @@ const SPECS: [ProviderSpec; 5] = [
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
 
     use super::*;
-
-    fn guest() -> (tempfile::TempDir, GuestStateDir) {
-        let state = tempfile::tempdir().unwrap();
-        let guest = GuestStateDir::open(state.path()).unwrap();
-        (state, guest)
-    }
-
-    /// Count regular files under `root`, recursively.
-    fn count_files(root: &Path) -> usize {
-        let mut total = 0;
-        for entry in std::fs::read_dir(root).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                total += count_files(&entry.path());
-            } else {
-                total += 1;
-            }
-        }
-        total
-    }
 
     /// V2: the exact guest-HOME link set, in order. Reordering or dropping a
     /// link silently loses a user's session state on the next launch. Golden
@@ -1016,166 +992,6 @@ mod tests {
         );
     }
 
-    /// **U1.** `write_bypass_configs` writes exactly the bypass configs for
-    /// the **provisioned** providers (plus the generic `bash_history`), and
-    /// nothing else. The empty row proves the gate closes; the Copilot-owning
-    /// row proves Copilot is deliberately absent: *both* halves of
-    /// `copilot/config.json` (the `github_token` placeholder and the non-secret
-    /// `trusted_folders`) are post-capture in [`crate::secrets::refresh`], so
-    /// this pre-capture pass writes that file for no provisioning set.
-    #[test]
-    fn write_bypass_configs_follows_the_provisioning_set() {
-        use CredentialProvider::*;
-        let ctx = BypassContext {
-            project_guest_path: "/workspace/p",
-        };
-        let claude_settings: (&str, Vec<u8>, u32) = (
-            "claude/settings.json",
-            br#"{"theme":"dark","hasCompletedOnboarding":true,"skipDangerousModePermissionPrompt":true,"effortLevel":"xhigh"}"#.to_vec(),
-            0o644,
-        );
-        let claude_json: (&str, Vec<u8>, u32) = (
-            "claude.json",
-            br#"{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true,"projects":{"/workspace/p":{"hasTrustDialogAccepted":true,"hasCompletedProjectOnboarding":true,"history":[]}}}"#.to_vec(),
-            0o644,
-        );
-        let codex_config: (&str, Vec<u8>, u32) = (
-            "codex/config.toml",
-            b"sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n".to_vec(),
-            0o644,
-        );
-        let opencode_config: (&str, Vec<u8>, u32) = (
-            "opencode-config/opencode.json",
-            br#"{"$schema":"https://opencode.ai/config.json","model":"openai/gpt-5.5","autoupdate":false}"#.to_vec(),
-            0o644,
-        );
-        // Type alias keeps the nested tuple out of clippy's `type_complexity`
-        // lint, which the `--all-targets -D warnings` gate turns into an error.
-        type GoldenFile = (&'static str, Vec<u8>, u32);
-        let cases: [(Vec<CredentialProvider>, Vec<GoldenFile>); 5] = [
-            (vec![], vec![]),
-            (vec![OpenAi], vec![codex_config.clone()]),
-            (
-                vec![Anthropic],
-                vec![claude_settings.clone(), claude_json.clone()],
-            ),
-            (vec![OpencodeStatic], vec![opencode_config.clone()]),
-            (
-                vec![Anthropic, OpenAi, OpencodeStatic, Copilot],
-                vec![
-                    claude_settings.clone(),
-                    claude_json.clone(),
-                    codex_config.clone(),
-                    opencode_config.clone(),
-                ],
-            ),
-        ];
-        for (provisioned, files) in cases {
-            let (state, guest) = guest();
-            write_bypass_configs(&guest, &ctx, ProviderSet::new(provisioned.clone())).unwrap();
-            let mut expected = files;
-            expected.push(("bash_history", b"".to_vec(), 0o600));
-            for (relative, bytes, mode) in &expected {
-                let actual = guest
-                    .read(Path::new(relative))
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{relative} must be written for {provisioned:?}"));
-                assert_eq!(
-                    &actual, bytes,
-                    "bytes for {relative} changed ({provisioned:?})"
-                );
-                assert_eq!(
-                    std::fs::metadata(state.path().join(relative))
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    *mode,
-                    "mode for {relative} changed ({provisioned:?})"
-                );
-            }
-            assert_eq!(
-                count_files(state.path()),
-                expected.len(),
-                "an unexpected file was written for {provisioned:?}"
-            );
-            // Copilot is deliberately absent from the pre-capture pass for
-            // every provisioning set: neither half of `copilot/config.json` may
-            // appear before capture is known, so a provisioned-but-uncaptured
-            // (and unreplaced) Copilot writes nothing at all.
-            assert!(
-                !state.path().join("copilot/config.json").exists(),
-                "write_bypass_configs must not write copilot/config.json for {provisioned:?}"
-            );
-        }
-    }
-
-    /// **U2.** Copilot's guest config is written by the trust-config writer
-    /// ([`write_copilot_bypass`]) plus the placeholder writer
-    /// ([`write_copilot_guest_token`]), carries the placeholder at 0600, and
-    /// its placeholder is removed again when a later launch does not wire
-    /// Copilot — without disturbing keys we do not own.
-    #[test]
-    fn copilot_guest_config_round_trips_and_clears_only_our_placeholder() {
-        let (state, guest) = guest();
-        write_copilot_bypass(&guest).unwrap();
-        write_copilot_guest_token(&guest).unwrap();
-        let bytes = guest
-            .read(Path::new("copilot/config.json"))
-            .unwrap()
-            .expect("copilot/config.json must be written");
-        assert_eq!(
-            bytes,
-            br#"{"trusted_folders":["/"],"github_token":"msb-copilot-placeholder-v2"}"#
-        );
-        assert_eq!(
-            std::fs::metadata(state.path().join("copilot/config.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-
-        crate::secrets::clear_copilot_guest_token(&guest).unwrap();
-        let config: serde_json::Value = serde_json::from_slice(
-            &guest
-                .read(Path::new("copilot/config.json"))
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(config.get("github_token").is_none(), "{config}");
-        assert_eq!(config["trusted_folders"], serde_json::json!(["/"]));
-
-        // Idempotent.
-        crate::secrets::clear_copilot_guest_token(&guest).unwrap();
-
-        // A fresh guest creates nothing.
-        let (fresh_state, fresh_guest) = self::guest();
-        crate::secrets::clear_copilot_guest_token(&fresh_guest).unwrap();
-        assert!(!fresh_state.path().join("copilot").exists());
-
-        // Asymmetric boundary: a real user value is left untouched.
-        let (_seed_state, seeded) = self::guest();
-        seeded
-            .atomic_write(
-                Path::new("copilot/config.json"),
-                br#"{"github_token":"ghu_real_user_value"}"#,
-                0o600,
-            )
-            .unwrap();
-        crate::secrets::clear_copilot_guest_token(&seeded).unwrap();
-        let config: serde_json::Value = serde_json::from_slice(
-            &seeded
-                .read(Path::new("copilot/config.json"))
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(config["github_token"], "ghu_real_user_value");
-    }
-
     /// **U3.** `provider_guest_env` is membership in the **provisioning set**
     /// **times** wiring: only Copilot contributes a pair, and only when this
     /// launch both provisions it and captured its token. Exporting the Copilot
@@ -1325,7 +1141,7 @@ mod tests {
             "proxy env vars must be unique"
         );
         // Placeholders must be pairwise non-substring (see
-        // `secrets::placeholders_are_pairwise_distinct` for the full set).
+        // `placeholders_are_pairwise_distinct` for the full set).
         for (a_name, a) in &placeholders {
             for (b_name, b) in &placeholders {
                 if a_name == b_name {

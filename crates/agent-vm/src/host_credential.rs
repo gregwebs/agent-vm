@@ -32,7 +32,8 @@
 //! owner takes over the allocation of a `String` serde had already made — the
 //! selected field is adopted from the parsed `String` without a copy, so earlier
 //! parser allocations are residuals and nothing was initialised in advance for it.
-//! Other host credential reads in this crate (the launcher's, `src/secrets.rs`) are
+//! Other host credential reads in this crate (the launcher's, `src/secrets.rs` and
+//! `src/launch_credentials/provisioning.rs`) are
 //! outside this boundary entirely.
 //!
 //! What this boundary owns, by name:
