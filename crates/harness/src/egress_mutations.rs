@@ -3984,7 +3984,7 @@ fn ledger() -> Vec<Row> {
             name: r#"review2-create-returned-cleanup-deferred-on-success"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -3992,11 +3992,11 @@ fn ledger() -> Vec<Row> {
         crate::pull_progress::await_render(render_task).await;
         checkpoint()?;
         drop(image_barrier);
-        credential_sessions.close();
+        credentials.close_sessions();
         return Ok(result);
     }
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -4010,9 +4010,9 @@ fn ledger() -> Vec<Row> {
             name: r#"create-returned-cleanup-order-swapped"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;"#,
-            new: r#"    credential_sessions.close();
+            new: r#"    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);"#,
             run: Run::AgentBin(
@@ -4207,13 +4207,13 @@ fn ledger() -> Vec<Row> {
             name: r#"review3-create-returned-cleanup-after-renderer-wait"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
             new: r#"    crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     checkpoint()?;
     Ok(result)"#,
             run: Run::AgentBin(
