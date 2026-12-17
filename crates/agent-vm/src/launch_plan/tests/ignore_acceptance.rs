@@ -65,18 +65,19 @@ async fn read_rows_with(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = tokio::task::block_in_place(|| {
-        crate::access_cmd::run_in(
-            Some(&dir),
-            project,
-            &args,
-            &crate::allowances::ProjectView::empty(),
-            crate::refusal::feed::now_ms(),
-            &mut out,
-            &mut err,
-        )
-    })
-    .expect("access succeeds");
+    let route = crate::access_cmd::command_route(&args);
+    let view = crate::allowances::ProjectView::empty();
+    let ctx = crate::access_cmd::CommandContext::with_directory(
+        project,
+        Some(&dir),
+        &view,
+        crate::refusal::feed::now_ms(),
+        route,
+    )
+    .expect("a context over the caller's directory");
+    let status =
+        tokio::task::block_in_place(|| crate::access_cmd::run_in(ctx, &args, &mut out, &mut err))
+            .expect("access succeeds");
     (
         status,
         String::from_utf8(out).unwrap(),

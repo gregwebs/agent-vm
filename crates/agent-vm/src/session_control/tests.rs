@@ -71,17 +71,6 @@ async fn grant(
     .unwrap()
 }
 
-async fn revoke(
-    path: &std::path::Path,
-    destination: &str,
-    scope: crate::allowances::AllowanceScope,
-) -> anyhow::Result<crate::allowances::RevokeResult> {
-    let path = path.to_path_buf();
-    let destination = destination.to_owned();
-    tokio::task::spawn_blocking(move || crate::session_control::revoke(&path, &destination, scope))
-        .await
-        .unwrap()
-}
 use crate::refusal::SessionRefusals;
 use crate::refusal::feed::LiveRefusals;
 use crate::refusal::log::SessionsDir;
@@ -207,6 +196,7 @@ impl Harness {
             Arc::clone(&allowances),
             narrowing,
             receiver,
+            None,
         ));
         Self {
             _root: root,
@@ -471,7 +461,7 @@ async fn unknown_version_gets_unsupported_version() {
             code, supported, ..
         } => {
             assert_eq!(code, "unsupported-version");
-            assert_eq!(supported, Some(vec![1, 2, 3, 4]));
+            assert_eq!(supported, Some(vec![1, 2, 3, 4, 5]));
         }
         other => panic!("{other:?}"),
     }
@@ -1551,7 +1541,7 @@ async fn protocol_v1_and_v2_coexist_and_reject_unknown_versions() {
             code, supported, ..
         } => {
             assert_eq!(code, "unsupported-version");
-            assert_eq!(supported, Some(vec![1, 2, 3, 4]));
+            assert_eq!(supported, Some(vec![1, 2, 3, 4, 5]));
         }
         other => panic!("{other:?}"),
     }
@@ -4285,6 +4275,7 @@ async fn abandoned_hidden_bind_and_published_socket_are_unlinked() {
         LiveRefusals::new(session(true)),
         allowances,
         Arc::new(crate::effective_egress::EgressNarrowing::default()),
+        None,
     );
     assert!(dir.socket_path(&running_id).exists());
     drop(running);
@@ -4677,17 +4668,28 @@ async fn socket_revoke_during_finish_persist_is_refused_without_updater_call() {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let result = revoke(&socket, destination, crate::allowances::AllowanceScope::All)
-            .await
-            .expect("the control socket still answers");
+        let destination = crate::egress_policy::Allowance::parse(destination).unwrap();
+        let socket = socket.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            crate::session_control::revoke_classified(
+                &socket,
+                &destination,
+                crate::allowances::AllowanceScope::All,
+            )
+        })
+        .await
+        .expect("the classified revoke task completes");
         writer.release_writer();
-        result
+        match answer {
+            crate::session_control::RevokeAnswer::Outcome(result) => result,
+            other => panic!("expected an outcome, got {other:?}"),
+        }
     };
     let ((), result) = tokio::join!(live.finish(), revoke);
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "the refused revoke made no updater call"
+        "row:ending-ignored-by-socket-revoke the refused revoke made no updater call"
     );
     match result {
         crate::allowances::RevokeResult::Unconfirmed {
@@ -4846,7 +4848,9 @@ async fn session_ending_mutation_replies_decode_with_legacy_closed_enums() {
             super::mutations::handle_request(version, &revoke_request, &harness.allowances).await;
         let line = String::from_utf8(revoke_reply.encode()).unwrap();
         let decoded: legacy::Reply = serde_json::from_str(&line).unwrap_or_else(|error| {
-            panic!("v{version} revoke reply not legacy-decodable: {line}: {error}")
+            panic!(
+                "row:review3-revoke-handler-omits-wire-mapping v{version} revoke reply not legacy-decodable: {line}: {error}"
+            )
         });
         assert!(
             matches!(
@@ -5255,4 +5259,622 @@ async fn cancelled_finish_preserves_duplicate_retry_entry_on_store_failure_after
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(store.record_writes_for_tests(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// #875: protocol v5 and classified revoke clients
+// ---------------------------------------------------------------------------
+
+fn v5_store(harness: &Harness) -> String {
+    harness
+        .allowances
+        .store_identity()
+        .expect("the harness has a ready store")
+        .as_str()
+        .to_owned()
+}
+
+async fn v5_send(harness: &Harness, line: serde_json::Value) -> Reply {
+    let mut client = Client::connect(&harness.socket).await;
+    client.send(&line.to_string()).await;
+    client.reply().await
+}
+
+#[tokio::test]
+async fn revoke_record_round_trips_and_maps_wire() {
+    let harness = Harness::new().await;
+    let store = v5_store(&harness);
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let _ = &destination;
+    harness
+        .allowances
+        .arm_stopped_forget_for_tests("injected stop");
+    let stopped = v5_send(
+        &harness,
+        serde_json::json!({
+            "v": 5, "op": "revoke-record", "session": SID, "store": store,
+            "destination": destination.to_string(), "scope": "project",
+        }),
+    )
+    .await;
+    match stopped {
+        Reply::RevokeRecord {
+            v: 5,
+            outcome: crate::allowances::RevokeRecordOutcome::Stopped { message },
+        } => {
+            assert!(message.contains("injected stop"), "{message}");
+        }
+        other => panic!("expected a raw-wire Stopped outcome, got {other:?}"),
+    }
+
+    let submitter: crate::allowances::AllowanceNoticeSubmitter = Arc::new(|_| {});
+    harness
+        .allowances
+        .end_mutations_and_settle(&submitter)
+        .await;
+    let harness = Harness::new().await;
+    let store = v5_store(&harness);
+    let submitter: crate::allowances::AllowanceNoticeSubmitter = Arc::new(|_| {});
+    harness
+        .allowances
+        .end_mutations_and_settle(&submitter)
+        .await;
+    let ended = v5_send(
+        &harness,
+        serde_json::json!({
+            "v": 5, "op": "revoke-record", "session": SID, "store": store,
+            "destination": destination.to_string(), "scope": "project",
+        }),
+    )
+    .await;
+    match ended {
+        Reply::RevokeRecord {
+            v: 5,
+            outcome: crate::allowances::RevokeRecordOutcome::Completed { removed, result },
+        } => {
+            assert_eq!(removed, crate::allowances::RemovedRecord::Absent);
+            match result {
+                crate::allowances::RevokeResult::Unconfirmed {
+                    reason: crate::allowances::UnconfirmedReason::RuntimeFailed { message },
+                    ..
+                } => assert!(
+                    message.contains("this session has ended"),
+                    "row:revoke-record-handler-omits-wire-mapping the ending reason is wire-mapped: {message}"
+                ),
+                other => panic!(
+                    "row:revoke-record-handler-omits-wire-mapping expected RuntimeFailed, got {other:?}"
+                ),
+            }
+        }
+        other => {
+            panic!("row:revoke-record-handler-omits-wire-mapping expected Completed, got {other:?}")
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoke_record_server_binds_session_and_store() {
+    let harness = Harness::new().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    harness
+        .allowances
+        .attach_updater(counting_updater(Arc::clone(&calls)));
+    let store = v5_store(&harness);
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.63/32]:443").unwrap();
+    let destination_text = destination.to_string();
+    let project = crate::project::ProjectDir::from_path_for_tests(harness._root.path()).unwrap();
+    let store_dir = harness._root.path().join("allowances-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = crate::allowances::ProjectRecord::new(
+        crate::allowances::StoreHandle::at_for_tests(&store_dir),
+        &project,
+    );
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[203.0.113.62/32]:443").unwrap();
+    record
+        .record(&unrelated, 1_000)
+        .await
+        .expect("unrelated record");
+    // Seed the requested destination in both live scopes and on disk so an
+    // erroneous mutation before refusal would be observable everywhere.
+    for scope in ["session", "project"] {
+        let grant = v5_send(
+            &harness,
+            serde_json::json!({"v":5,"op":"grant","destination":destination_text,"scope":scope}),
+        )
+        .await;
+        assert!(matches!(grant, Reply::Grant { .. }), "{grant:?}");
+    }
+    let before = harness.allowances.snapshot();
+    assert!(
+        !before.session.is_empty() && !before.project.is_empty(),
+        "{before:?}"
+    );
+    let store_file = store_dir.join("allowances.json");
+    let before_bytes = std::fs::read(&store_file).unwrap();
+    let view = crate::allowances::ProjectView::at_dir_for_tests(
+        &store_dir,
+        &crate::image_pin::ProjectId::of(&project),
+    );
+    let before_destinations: Vec<String> = view
+        .allowances()
+        .entries()
+        .iter()
+        .map(|entry| entry.destination().to_string())
+        .collect();
+    assert_eq!(before_destinations.len(), 2, "{before_destinations:?}");
+
+    let cases = [
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":"deadbeef","store":store,
+                "destination":destination_text,"scope":"project"}),
+            "wrong-session",
+            "row:revoke-record-session-check-inverted wrong-session",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":"v1:deadbeef",
+                "destination":destination_text,"scope":"project"}),
+            "store-mismatch",
+            "row:revoke-record-store-check-inverted store-mismatch",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,
+                "destination":destination_text,"scope":"project"}),
+            "bad-request",
+            "missing store",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":null,
+                "destination":destination_text,"scope":"project"}),
+            "store-mismatch",
+            "explicit null store against a ready launcher",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+                "scope":"project"}),
+            "bad-request",
+            "missing destination",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+                "destination":destination_text,"scope":serde_json::Value::Null}),
+            "bad-request",
+            "explicit null scope",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+                "destination":destination_text,"scope":"bogus"}),
+            "bad-request",
+            "invalid scope",
+        ),
+        (
+            serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+                "destination":"tcp://[203.0.113.10/32]:99999","scope":"project"}),
+            "bad-request",
+            "invalid destination",
+        ),
+    ];
+    for (line, expected_code, context) in cases {
+        match v5_send(&harness, line).await {
+            Reply::Error { v, code, supported } => {
+                assert_eq!(v, 5, "{context}");
+                assert_eq!(code, expected_code, "{context}");
+                assert_eq!(supported, None, "{context}");
+            }
+            other => panic!("{context}: expected a v5 error frame, got {other:?}"),
+        }
+        assert_eq!(
+            harness.allowances.snapshot(),
+            before,
+            "refusal changed nothing live: {context}"
+        );
+        assert_eq!(
+            std::fs::read(&store_file).unwrap(),
+            before_bytes,
+            "refusal kept persisted bytes: {context}"
+        );
+        let after_view = crate::allowances::ProjectView::at_dir_for_tests(
+            &store_dir,
+            &crate::image_pin::ProjectId::of(&project),
+        );
+        let after_destinations: Vec<String> = after_view
+            .allowances()
+            .entries()
+            .iter()
+            .map(|entry| entry.destination().to_string())
+            .collect();
+        assert_eq!(
+            after_destinations, before_destinations,
+            "refusal changed nothing on disk, including the unrelated record: {context}"
+        );
+    }
+
+    // Omitted scope defaults All; explicit project selects Project.
+    let all = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+            "destination":"tcp://[203.0.113.55/32]:443"}),
+    )
+    .await;
+    match all {
+        Reply::RevokeRecord {
+            outcome:
+                crate::allowances::RevokeRecordOutcome::Completed {
+                    removed: crate::allowances::RemovedRecord::Absent,
+                    result:
+                        crate::allowances::RevokeResult::NotInSession {
+                            scope: crate::allowances::AllowanceScope::All,
+                            ..
+                        },
+                },
+            ..
+        } => {}
+        other => panic!("omitted scope must default All: {other:?}"),
+    }
+    let project_scope = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+            "destination":"tcp://[203.0.113.56/32]:443","scope":"project"}),
+    )
+    .await;
+    match project_scope {
+        Reply::RevokeRecord {
+            outcome:
+                crate::allowances::RevokeRecordOutcome::Completed {
+                    removed: crate::allowances::RemovedRecord::Absent,
+                    result:
+                        crate::allowances::RevokeResult::NotInSession {
+                            scope: crate::allowances::AllowanceScope::Project,
+                            ..
+                        },
+                },
+            ..
+        } => {}
+        other => panic!("explicit project scope: {other:?}"),
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn protocol_v5_serves_inherited_ops_and_revoke_record() {
+    let harness = Harness::new().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    harness
+        .allowances
+        .attach_updater(counting_updater(Arc::clone(&calls)));
+    let store = v5_store(&harness);
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let destination_text = destination.to_string();
+    let project = crate::project::ProjectDir::from_path_for_tests(harness._root.path()).unwrap();
+    let store_dir = harness._root.path().join("allowances-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = crate::allowances::ProjectRecord::new(
+        crate::allowances::StoreHandle::at_for_tests(&store_dir),
+        &project,
+    );
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[203.0.113.62/32]:443").unwrap();
+    record
+        .record(&unrelated, 1_000)
+        .await
+        .expect("unrelated record");
+    let old_destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.64/32]:443").unwrap();
+    let old_destination_text = old_destination.to_string();
+    record
+        .record(&old_destination, 1_000)
+        .await
+        .expect("old-version target record");
+    for scope in ["session", "project"] {
+        let reply = v5_send(
+            &harness,
+            serde_json::json!({"v":5,"op":"grant","destination":old_destination_text,"scope":scope}),
+        )
+        .await;
+        assert!(matches!(reply, Reply::Grant { .. }), "{reply:?}");
+    }
+    let before = harness.live.snapshot();
+    let before_allowances = harness.allowances.snapshot();
+    assert!(
+        !before_allowances.session.is_empty() && !before_allowances.project.is_empty(),
+        "{before_allowances:?}"
+    );
+    let store_file = store_dir.join("allowances.json");
+    let before_bytes = std::fs::read(&store_file).unwrap();
+    let before_view = crate::allowances::ProjectView::at_dir_for_tests(
+        &store_dir,
+        &crate::image_pin::ProjectId::of(&project),
+    );
+    let before_disk: Vec<String> = before_view
+        .allowances()
+        .entries()
+        .iter()
+        .map(|entry| entry.destination().to_string())
+        .collect();
+    assert_eq!(before_disk.len(), 2, "{before_disk:?}");
+    for version in 1..=4 {
+        let reply = v5_send(
+            &harness,
+            serde_json::json!({
+                "v": version, "op": "revoke-record", "session": SID,
+                "store": store, "destination": old_destination_text, "scope": "all",
+            }),
+        )
+        .await;
+        match reply {
+            Reply::Error { v, code, .. } => {
+                assert_eq!(v, 2, "old-version envelope");
+                assert_eq!(
+                    code, "bad-request",
+                    "row:revoke-record-reachable-at-old-version v{version} must reject the private shape: {code}"
+                );
+            }
+            other => panic!("row:revoke-record-reachable-at-old-version v{version}: {other:?}"),
+        }
+        assert_eq!(
+            harness.live.snapshot(),
+            before,
+            "v{version} changed nothing in the refusal feed"
+        );
+        assert_eq!(
+            harness.allowances.snapshot(),
+            before_allowances,
+            "v{version} changed neither live allowance table"
+        );
+        assert_eq!(
+            std::fs::read(&store_file).unwrap(),
+            before_bytes,
+            "v{version} changed nothing on disk"
+        );
+    }
+    assert_eq!(
+        harness.live.snapshot(),
+        before,
+        "old versions changed nothing live"
+    );
+    assert_eq!(
+        harness.allowances.snapshot(),
+        before_allowances,
+        "old versions changed neither live allowance table"
+    );
+    let after_view = crate::allowances::ProjectView::at_dir_for_tests(
+        &store_dir,
+        &crate::image_pin::ProjectId::of(&project),
+    );
+    let after_disk: Vec<String> = after_view
+        .allowances()
+        .entries()
+        .iter()
+        .map(|entry| entry.destination().to_string())
+        .collect();
+    assert_eq!(
+        after_disk, before_disk,
+        "old versions changed nothing on disk"
+    );
+
+    let list = v5_send(&harness, serde_json::json!({"v":5,"op":"list"})).await;
+    match list {
+        Reply::Session { v: 5, session } => assert_eq!(session.info.id.as_str(), SID),
+        other => panic!("row:v5-drops-inherited-op v5 list: {other:?}"),
+    }
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":5,\"op\":\"subscribe\"}").await;
+    match client.reply().await {
+        Reply::Snapshot { v: 5, .. } => {}
+        other => panic!("v5 subscribe: {other:?}"),
+    }
+    let allowances = v5_send(&harness, serde_json::json!({"v":5,"op":"allowances"})).await;
+    match allowances {
+        Reply::Allowances { v: 5, .. } => {}
+        other => panic!("v5 allowances: {other:?}"),
+    }
+    let grant = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"grant","destination":destination_text,"scope":"session"}),
+    )
+    .await;
+    match grant {
+        Reply::Grant {
+            v: 5,
+            result: crate::allowances::GrantResult::Applied { revision: 3, .. },
+        } => {}
+        other => panic!("v5 grant: {other:?}"),
+    }
+    let revoke = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"revoke","destination":destination_text,"scope":"session"}),
+    )
+    .await;
+    match revoke {
+        Reply::Revoke {
+            v: 5,
+            result: crate::allowances::RevokeResult::Revoked { .. },
+        } => {}
+        other => panic!("v5 revoke: {other:?}"),
+    }
+    let egress = v5_send(&harness, serde_json::json!({"v":5,"op":"egress"})).await;
+    match egress {
+        Reply::Egress { v: 5, .. } => {}
+        other => panic!("v5 egress: {other:?}"),
+    }
+    let ignores = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"ignores","after":"a.example"}),
+    )
+    .await;
+    match ignores {
+        Reply::Ignores { v: 5, .. } => {}
+        other => panic!("v5 ignores with after: {other:?}"),
+    }
+
+    // v5 revoke-record round trip deletes a seeded project record.
+    record
+        .record(&destination, 1_000)
+        .await
+        .expect("record seeded");
+    let grant = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"grant","destination":destination_text,"scope":"session"}),
+    )
+    .await;
+    assert!(matches!(grant, Reply::Grant { .. }), "{grant:?}");
+    let revoked = v5_send(
+        &harness,
+        serde_json::json!({"v":5,"op":"revoke-record","session":SID,"store":store,
+            "destination":destination_text,"scope":"all"}),
+    )
+    .await;
+    match revoked {
+        Reply::RevokeRecord {
+            v: 5,
+            outcome:
+                crate::allowances::RevokeRecordOutcome::Completed {
+                    removed: crate::allowances::RemovedRecord::Removed,
+                    result:
+                        crate::allowances::RevokeResult::Revoked {
+                            scope: crate::allowances::AllowanceScope::All,
+                            ..
+                        },
+                },
+        } => {}
+        other => panic!("v5 revoke-record: {other:?}"),
+    }
+    let view = crate::allowances::ProjectView::at_dir_for_tests(
+        &store_dir,
+        &crate::image_pin::ProjectId::of(&project),
+    );
+    assert!(
+        view.allowances()
+            .entries()
+            .iter()
+            .all(|entry| entry.destination() != &destination),
+        "the v5 record delete landed while unrelated records survived"
+    );
+    harness.shutdown().await;
+}
+
+async fn classify_v5_reply(
+    reply: &str,
+    scope: crate::allowances::RevokeRecordScope,
+) -> RevokeRecordAnswer {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("0000abcd.sock");
+    let served = answer_once(&socket, format!("{reply}\n").into_bytes()).await;
+    let expected = SessionId::parse("0000abcd").unwrap();
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let answer = tokio::task::spawn_blocking(move || {
+        revoke_record(&socket, &expected, None, &destination, scope)
+    })
+    .await
+    .expect("the classified revoke task completes");
+    served.await.unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn completed_receipt_mismatch_is_indeterminate() {
+    let reply = "{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{\"Completed\":{\"removed\":\"Removed\",\"result\":{\"Revoked\":{\"destination\":\"tcp://[203.0.113.99/32]:443\",\"scope\":\"Project\",\"revision\":2,\"still_effective\":false}}}}}";
+    let answer = classify_v5_reply(reply, crate::allowances::RevokeRecordScope::Project).await;
+    assert!(
+        matches!(answer, RevokeRecordAnswer::Indeterminate(_)),
+        "row:revoke-record-receipt-mismatch-accepted a mismatched receipt must be indeterminate: {answer:?}"
+    );
+    let wrong_scope = "{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{\"Completed\":{\"removed\":\"Removed\",\"result\":{\"Revoked\":{\"destination\":\"tcp://[203.0.113.10/32]:443\",\"scope\":\"All\",\"revision\":2,\"still_effective\":false}}}}}";
+    let answer =
+        classify_v5_reply(wrong_scope, crate::allowances::RevokeRecordScope::Project).await;
+    assert!(
+        matches!(answer, RevokeRecordAnswer::Indeterminate(_)),
+        "{answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn wrong_envelope_classified_indeterminate() {
+    let reply =
+        "{\"reply\":\"error\",\"v\":1,\"code\":\"unsupported-version\",\"supported\":[1,2]}";
+    let answer = classify_v5_reply(reply, crate::allowances::RevokeRecordScope::Project).await;
+    assert!(
+        matches!(answer, RevokeRecordAnswer::Indeterminate(_)),
+        "row:revoke-record-wrong-envelope-legacy a v1 unsupported-version with a non-[1] list is indeterminate: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_supported_list_indeterminate() {
+    let reply = "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\"}";
+    let answer = classify_v5_reply(reply, crate::allowances::RevokeRecordScope::Project).await;
+    assert!(
+        matches!(answer, RevokeRecordAnswer::Indeterminate(_)),
+        "row:revoke-record-missing-list-legacy a missing supported list is indeterminate: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn revoke_record_client_classifies_supported_lists() {
+    use crate::allowances::RevokeRecordScope;
+    use crate::session_control::access::RevokeRefusal;
+    for (reply, expected) in [
+        (
+            "{\"reply\":\"error\",\"v\":1,\"code\":\"unsupported-version\",\"supported\":[1]}",
+            RevokeRecordAnswer::Legacy { v2_capable: false },
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2]}",
+            RevokeRecordAnswer::Legacy { v2_capable: true },
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3]}",
+            RevokeRecordAnswer::Legacy { v2_capable: true },
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4]}",
+            RevokeRecordAnswer::Legacy { v2_capable: true },
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":5,\"code\":\"wrong-session\"}",
+            RevokeRecordAnswer::Refused(RevokeRefusal::WrongSession),
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":5,\"code\":\"store-mismatch\"}",
+            RevokeRecordAnswer::Refused(RevokeRefusal::StoreMismatch),
+        ),
+        (
+            "{\"reply\":\"error\",\"v\":5,\"code\":\"bad-request\"}",
+            RevokeRecordAnswer::Refused(RevokeRefusal::BadRequest),
+        ),
+    ] {
+        let answer = classify_v5_reply(reply, RevokeRecordScope::Project).await;
+        assert_eq!(answer, expected, "{reply}");
+    }
+    let newer =
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4,6]}";
+    let answer = classify_v5_reply(newer, RevokeRecordScope::Project).await;
+    assert_eq!(
+        answer,
+        RevokeRecordAnswer::Refused(RevokeRefusal::NewerLauncher),
+        "row:revoke-record-newer-classified-unsupported the v2 newer list is NewerLauncher"
+    );
+    for reply in [
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1]}",
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[0]}",
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[3,4]}",
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[]}",
+        "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4,5]}",
+        "{\"reply\":\"error\",\"v\":5,\"code\":\"wrong-session\",\"supported\":[5]}",
+        "{\"reply\":\"error\",\"v\":5,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4,5]}",
+        "{\"reply\":\"revoke-record\",\"v\":4,\"outcome\":{\"RecordRefused\":{\"message\":\"x\"}}}",
+    ] {
+        let answer = classify_v5_reply(reply, RevokeRecordScope::Project).await;
+        assert!(
+            matches!(answer, RevokeRecordAnswer::Indeterminate(_)),
+            "expected indeterminate for {reply}, got {answer:?}"
+        );
+    }
 }

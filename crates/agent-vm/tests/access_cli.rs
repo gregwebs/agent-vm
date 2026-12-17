@@ -327,6 +327,28 @@ fn write_allowances(dir: &Path, project: &Path, destination: &str) -> PathBuf {
     file
 }
 
+fn write_store_records(dir: &Path, records: &[(&Path, &str)]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = dir.join("allowances.json");
+    let records: Vec<serde_json::Value> = records
+        .iter()
+        .map(|(project, destination)| {
+            serde_json::json!({
+                "project": digest_of(project),
+                "path": project.canonicalize().unwrap().display().to_string(),
+                "destination": destination,
+                "recorded_ms": RECORDED_MS,
+            })
+        })
+        .collect();
+    std::fs::write(
+        &file,
+        serde_json::to_string(&serde_json::json!({"v": 1, "records": records})).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 /// One logged session whose single entry is an address denial of
 /// `203.0.113.10:443`.
 fn logged_address_session(id: &str, now: i64) -> String {
@@ -626,6 +648,15 @@ mod control_socket {
         pub ignores: String,
         pub grant: String,
         pub revoke: String,
+        /// The `v: 5` `revoke-record` answer.
+        pub revoke_record: String,
+        /// The store the fake launcher deletes from when it answers
+        /// `Completed Removed`; `Some` requires the reply to say `Removed`, and
+        /// the reply may not say `Removed` without it.
+        pub revoke_record_deletes: Option<PathBuf>,
+        /// The project digest the deletion side effect applies to; the fake
+        /// removes only this project's requested destination record.
+        pub revoke_record_project: Option<String>,
         /// A project grant's *other* half. The launcher, not the CLI, writes the
         /// record — the CLI sent a project-scoped grant and the launcher answers
         /// `Applied` only after recording it — so a fake launcher that answered
@@ -747,6 +778,43 @@ mod control_socket {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
             }
             &replies.grant
+        } else if line.contains("\"op\":\"revoke-record\"") {
+            if let Some(file) = &replies.revoke_record_deletes {
+                assert!(
+                    replies.revoke_record.contains("\"Removed\""),
+                    "a deletion side effect requires a Removed receipt"
+                );
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let destination = request["destination"].as_str().expect("a destination");
+                let project = replies
+                    .revoke_record_project
+                    .as_deref()
+                    .expect("a deletion side effect requires the project identity");
+                let mut value: serde_json::Value = std::fs::read_to_string(file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                let records = value["records"]
+                    .as_array_mut()
+                    .expect("the store's records");
+                let before = records.len();
+                records.retain(|record| {
+                    !(record["project"] == project && record["destination"] == destination)
+                });
+                assert!(
+                    records.len() < before,
+                    "the fake launcher was told Removed for a destination with no seeded record: {line}"
+                );
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::write(file, serde_json::to_string(&value).unwrap())?;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+            } else {
+                assert!(
+                    !replies.revoke_record.contains("\"Removed\""),
+                    "a Removed receipt requires an explicit disk deletion side effect"
+                );
+            }
+            &replies.revoke_record
         } else {
             &replies.revoke
         };
@@ -771,6 +839,16 @@ mod control_socket {
 }
 
 use control_socket::{FakeSession, Replies};
+
+fn request_ops(peer: &FakeSession) -> Vec<String> {
+    peer.requests()
+        .iter()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["op"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
 
 /// 2025-10-09T08:53:20Z, the instant `write_allowances` records.
 const RECORDED_MS: i64 = 1_760_000_000_000;
@@ -834,6 +912,9 @@ fn replies(now: i64, socket: bool, ended: bool, grant: &str, revoke: &str) -> Re
         ignores: String::new(),
         grant: grant.to_owned(),
         revoke: revoke.to_owned(),
+        revoke_record: String::new(),
+        revoke_record_deletes: None,
+        revoke_record_project: None,
         grant_records: None,
     }
 }
@@ -1065,9 +1146,9 @@ fn store_carries(authority: &Path, project: &Path, destination: &str) -> bool {
         .any(|row| row["project"] == digest_of(project) && row["destination"] == destination)
 }
 
-/// AC6/R10 through the process boundary: the record goes even when the session
-/// cannot confirm, and the command says which session, why, and what the
-/// guaranteed cut is — exiting non-zero.
+/// Binding scope through the process boundary: a live socketless writer blocks
+/// direct deletion, while a healthy ended-only log still deletes the record and
+/// says which session, why, and what the guaranteed cut is.
 #[test]
 fn revoke_deletes_project_record_even_when_session_cannot_confirm() {
     let root = tempfile::tempdir().unwrap();
@@ -1077,8 +1158,6 @@ fn revoke_deletes_project_record_even_when_session_cannot_confirm() {
     std::fs::create_dir_all(&project).unwrap();
     let now = now_ms();
     let dir = sessions_dir(&state, &project);
-    // A live session that bound no control socket, and one that has ended: the
-    // two unconfirmed targets this host can produce without a runtime.
     write_session_log(
         &dir,
         &format!(
@@ -1093,24 +1172,18 @@ fn revoke_deletes_project_record_even_when_session_cannot_confirm() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let text = stderr(&out);
     assert!(
-        text.contains(&format!(
-            "session {SESSION_ID} (running (no control socket)) cannot confirm a live revoke"
-        )),
-        "{text}"
-    );
-    assert!(text.contains("the project record was deleted"), "{text}");
-    assert!(
-        text.contains("Stopping the session is the guaranteed hard cut"),
+        text.contains("session selection is uncertain")
+            && text.contains(&format!(
+                "session {SESSION_ID} (running (no control socket))"
+            )),
         "{text}"
     );
     assert!(
-        !store_carries(&authority, &project, DESTINATION),
-        "the record survived an unconfirmed revoke"
+        store_carries(&authority, &project, DESTINATION),
+        "a live socketless writer must block direct deletion"
     );
 
-    // The same claim for an explicitly named session that ended.
-    seeded_store(&authority, &project);
-    assert!(store_carries(&authority, &project, DESTINATION));
+    // Named ended session while the socketless writer is still live.
     let out = run(
         &home,
         &state,
@@ -1120,18 +1193,50 @@ fn revoke_deletes_project_record_even_when_session_cannot_confirm() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let text = stderr(&out);
     assert!(
-        text.contains("session bbbbbbbb (ended) cannot confirm a live revoke"),
+        text.contains("session selection is uncertain")
+            && text.contains(&format!(
+                "session {SESSION_ID} (running (no control socket))"
+            )),
+        "{text}"
+    );
+    assert!(
+        store_carries(&authority, &project, DESTINATION),
+        "a named ended session must not delete while a live writer exists"
+    );
+
+    // Healthy ended-only log: direct deletion is allowed, and the ended target
+    // still cannot confirm its live memory.
+    let healthy = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(healthy.path());
+    let state = healthy.path().join("state");
+    let project = healthy.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line("bbbbbbbb", now, true, true));
+    seeded_store(&authority, &project);
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "revoke", DESTINATION, "--session", "bbbbbbbb"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("session bbbbbbbb (ended) cannot confirm a live revoke")
+            && text.contains("the project record was deleted"),
         "{text}"
     );
     assert!(
         !store_carries(&authority, &project, DESTINATION),
-        "the record survived a revoke targeting an ended session"
+        "a healthy ended-only log allows direct deletion"
     );
 }
 
-/// AC5 through the process boundary: `--project` removes the record and asks the
-/// session for the project scope only, so a session allowance for the same
-/// destination stays in force.
+/// AC5 through the process boundary: `--project` asks the live peer once at v5
+/// `revoke-record` with project scope, with no v2 `revoke`, and renders the
+/// still-effective clause.
 #[test]
 fn revoke_project_deletes_the_record_and_renders_the_still_effective_clause() {
     let root = tempfile::tempdir().unwrap();
@@ -1142,7 +1247,17 @@ fn revoke_project_deletes_the_record_and_renders_the_still_effective_clause() {
     let now = now_ms();
     let dir = sessions_dir(&state, &project);
     write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
-    seeded_store(&authority, &project);
+    let unrelated = "tcp://[198.51.100.44/32]:443";
+    let other_project = root.path().join("other-project");
+    std::fs::create_dir_all(&other_project).unwrap();
+    write_store_records(
+        &authority,
+        &[
+            (&project, DESTINATION),
+            (&project, unrelated),
+            (&other_project, DESTINATION),
+        ],
+    );
     let held = format!(
         "{{\"destination\":\"{DESTINATION}\",\"granted_ms\":{RECORDED_MS},\"revision\":2,\
          \"not_recorded_error\":null}}"
@@ -1152,10 +1267,13 @@ fn revoke_project_deletes_the_record_and_renders_the_still_effective_clause() {
         "{{\"reply\":\"allowances\",\"v\":2,\"allowances\":{{\"session\":[{held}],\
          \"project\":[{held}]}}}}"
     );
-    answers.revoke = format!(
-        "{{\"reply\":\"revoke\",\"v\":2,\"result\":{{\"Revoked\":{{\"destination\":\"{DESTINATION}\",\
-         \"scope\":\"Project\",\"revision\":3,\"still_effective\":true}}}}}}"
+    answers.revoke_record = format!(
+        "{{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{{\"Completed\":{{\"removed\":\"Removed\",\
+         \"result\":{{\"Revoked\":{{\"destination\":\"{DESTINATION}\",\
+         \"scope\":\"Project\",\"revision\":3,\"still_effective\":true}}}}}}}}}}"
     );
+    answers.revoke_record_deletes = Some(authority.join("allowances.json"));
+    answers.revoke_record_project = Some(digest_of(&project));
     let fake = FakeSession::start(&dir, SESSION_ID, answers);
 
     let out = run(
@@ -1176,10 +1294,26 @@ fn revoke_project_deletes_the_record_and_renders_the_still_effective_clause() {
         text.contains("is still in force from this launch's own --allow-egress or the other scope"),
         "the session allowance must be named as still in force: {text}"
     );
-    assert!(fake.request("revoke").contains("\"scope\":\"project\""));
+    let request = fake.request_at("revoke-record", 5);
+    assert!(request.contains("\"scope\":\"project\""), "{request}");
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|line| !line.contains("\"op\":\"revoke\"")),
+        "no v2 revoke was sent: {:?}",
+        fake.requests()
+    );
     assert!(
         !store_carries(&authority, &project, DESTINATION),
         "the project record survived"
+    );
+    assert!(
+        store_carries(&authority, &project, unrelated),
+        "the fake launcher deleted only the requested record; an unrelated record survived"
+    );
+    assert!(
+        store_carries(&authority, &other_project, DESTINATION),
+        "the same destination under another project survived"
     );
 }
 
@@ -1664,6 +1798,9 @@ fn the_action_column_command_runs_as_printed_and_the_next_table_reports_it() {
             // visible both in `requests()` and in the CLI's own failure.
             grant: "{\"reply\":\"error\",\"v\":2,\"code\":\"probe-refuses-grant\"}".to_owned(),
             revoke: "{\"reply\":\"error\",\"v\":2,\"code\":\"probe-refuses-revoke\"}".to_owned(),
+            revoke_record: String::new(),
+            revoke_record_deletes: None,
+            revoke_record_project: None,
             grant_records: None,
             ignores: String::new(),
         },
@@ -2319,4 +2456,605 @@ fn ignores_rejects_cross_sid_and_wrong_version_before_dedup() {
             drop(a);
         }
     }
+}
+
+/// Default scope `All` sends one v5 `revoke-record` with `scope":"all"`, never a
+/// v2 `revoke`, and the fake launcher deletes the seeded record.
+#[test]
+fn default_all_live_revoke_uses_v5_and_deletes_the_record() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    seeded_store(&authority, &project);
+    let mut answers = replies(now, true, false, "", "");
+    answers.revoke_record = format!(
+        "{{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{{\"Completed\":{{\"removed\":\"Removed\",\
+         \"result\":{{\"Revoked\":{{\"destination\":\"{DESTINATION}\",\
+         \"scope\":\"All\",\"revision\":3,\"still_effective\":false}}}}}}}}}}"
+    );
+    answers.revoke_record_deletes = Some(authority.join("allowances.json"));
+    answers.revoke_record_project = Some(digest_of(&project));
+    let fake = FakeSession::start(&dir, SESSION_ID, answers);
+    let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let request = fake.request_at("revoke-record", 5);
+    assert!(request.contains("\"scope\":\"all\""), "{request}");
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|line| !line.contains("\"op\":\"revoke\"")),
+        "no v2 revoke: {:?}",
+        fake.requests()
+    );
+    assert!(!store_carries(&authority, &project, DESTINATION));
+}
+
+/// `--session-only` keeps the existing unbound v2 revoke exchange and never
+/// deletes the project record.
+#[test]
+fn session_only_uses_v2_revoke_and_keeps_the_record() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    seeded_store(&authority, &project);
+    let mut answers = replies(now, true, false, "", "");
+    answers.revoke = format!(
+        "{{\"reply\":\"revoke\",\"v\":2,\"result\":{{\"Revoked\":{{\"destination\":\"{DESTINATION}\",\
+         \"scope\":\"Session\",\"revision\":3,\"still_effective\":false}}}}}}"
+    );
+    let fake = FakeSession::start(&dir, SESSION_ID, answers);
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "revoke", DESTINATION, "--session-only"],
+    );
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let request = fake.request_at("revoke", 2);
+    assert!(request.contains("\"scope\":\"session\""), "{request}");
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|line| !line.contains("\"op\":\"revoke-record\"")),
+        "no v5 request: {:?}",
+        fake.requests()
+    );
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+/// The selected peer alone receives v5 and its sibling is named in neutral
+/// before/after lines; the same matrix also pins the unqualified one-peer case.
+#[test]
+fn legacy_durable_refusal_with_live_sibling_keeps_selected_session_guidance() {
+    for (reply_v, supported, v2_capable) in [
+        (1u32, "[1]", false),
+        (2, "[1,2]", true),
+        (2, "[1,2,3,4]", true),
+    ] {
+        // Named two-peer case.
+        let root = tempfile::tempdir().unwrap();
+        let (home, authority) = home_with_authority_dir(root.path());
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = now_ms();
+        let dir = sessions_dir(&state, &project);
+        seeded_store(&authority, &project);
+        let other = "bbbbbbbb";
+        let mut target_answers = replies(now, true, false, "", "");
+        target_answers.list = format!(
+            "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+            session_line(SESSION_ID, now, true, false)
+        );
+        target_answers.revoke_record = format!(
+            "{{\"reply\":\"error\",\"v\":{reply_v},\"code\":\"unsupported-version\",\"supported\":{supported}}}"
+        );
+        let mut sibling_answers = replies(now, true, false, "", "");
+        sibling_answers.list = format!(
+            "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+            session_line(other, now, true, false)
+        );
+        sibling_answers.revoke_record = target_answers.revoke_record.clone();
+        let target = FakeSession::start(&dir, SESSION_ID, target_answers);
+        let sibling = FakeSession::start(&dir, other, sibling_answers);
+        let out = run(
+            &home,
+            &state,
+            &project,
+            &["access", "revoke", DESTINATION, "--session", SESSION_ID],
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let text = stderr(&out);
+        assert!(
+            text.contains("this command sent no v2 revoke and made no direct delete"),
+            "{text}"
+        );
+        if v2_capable {
+            assert!(
+                text.contains(&format!("--session {SESSION_ID}"))
+                    && text.contains("--session-only"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("speaks only protocol v1")
+                    && text.contains("A --session-only retry is not offered"),
+                "{text}"
+            );
+            assert!(!text.contains(&format!("--session {SESSION_ID}")), "{text}");
+        }
+        assert!(store_carries(&authority, &project, DESTINATION));
+        assert_eq!(
+            request_ops(&target),
+            ["list", "revoke-record"],
+            "target exact trace"
+        );
+        assert_eq!(
+            request_ops(&sibling),
+            ["list"],
+            "one discovery probe per candidate and no sibling mutation"
+        );
+        let stdout_text = stdout(&out);
+        let neutral = format!("sibling sessions (not targeted): {other} (running)");
+        assert_eq!(
+            stdout_text.lines().filter(|line| *line == neutral).count(),
+            2,
+            "neutral before and after sibling lines: {stdout_text}"
+        );
+        assert!(!stdout_text.contains("until relaunch"), "{stdout_text}");
+        assert!(!stdout_text.contains("relaunched"), "{stdout_text}");
+
+        // Unqualified one validated peer plus an ended sibling.
+        let root = tempfile::tempdir().unwrap();
+        let (home, authority) = home_with_authority_dir(root.path());
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = now_ms();
+        let dir = sessions_dir(&state, &project);
+        seeded_store(&authority, &project);
+        write_session_log(&dir, &session_line(other, now, true, true));
+        let mut answers = replies(now, true, false, "", "");
+        answers.list = format!(
+            "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+            session_line(SESSION_ID, now, true, false)
+        );
+        answers.revoke_record = format!(
+            "{{\"reply\":\"error\",\"v\":{reply_v},\"code\":\"unsupported-version\",\"supported\":{supported}}}"
+        );
+        let fake = FakeSession::start(&dir, SESSION_ID, answers);
+        let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        assert_eq!(request_ops(&fake), ["list", "revoke-record"]);
+        let text = stderr(&out);
+        assert!(
+            text.contains("this command sent no v2 revoke and made no direct delete"),
+            "{text}"
+        );
+        if v2_capable {
+            assert!(
+                text.contains(&format!("--session {SESSION_ID}"))
+                    && text.contains("--session-only"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("speaks only protocol v1")
+                    && text.contains("A --session-only retry is not offered"),
+                "{text}"
+            );
+            assert!(!text.contains(&format!("--session {SESSION_ID}")), "{text}");
+        }
+        let stdout_text = stdout(&out);
+        let neutral = format!("sibling sessions (not targeted): {other} (ended)");
+        assert_eq!(
+            stdout_text.lines().filter(|line| *line == neutral).count(),
+            2,
+            "{stdout_text}"
+        );
+        assert!(!stdout_text.contains("until relaunch"), "{stdout_text}");
+        assert!(!stdout_text.contains("relaunched"), "{stdout_text}");
+        assert!(store_carries(&authority, &project, DESTINATION));
+    }
+}
+
+/// Shipped legacy launchers refuse durable scope per capability, keep both store
+/// and live state intact, and receive no v2 revoke.
+#[test]
+fn durable_legacy_answer_refuses_per_capability_without_deleting() {
+    for (reply_v, supported, v2_capable) in [
+        (1u32, "[1]", false),
+        (2, "[1,2]", true),
+        (2, "[1,2,3,4]", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (home, authority) = home_with_authority_dir(root.path());
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = now_ms();
+        let dir = sessions_dir(&state, &project);
+        write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+        seeded_store(&authority, &project);
+        let mut answers = replies(now, true, false, "", "");
+        answers.revoke_record = format!(
+            "{{\"reply\":\"error\",\"v\":{reply_v},\"code\":\"unsupported-version\",\"supported\":{supported}}}"
+        );
+        let fake = FakeSession::start(&dir, SESSION_ID, answers);
+        let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let text = stderr(&out);
+        if v2_capable {
+            assert!(
+                text.contains("predates serialized project-record revoke (v5)")
+                    && text.contains(&format!("--session {SESSION_ID}"))
+                    && text.contains("--session-only"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("speaks only protocol v1")
+                    && text.contains("A --session-only retry is not offered"),
+                "{text}"
+            );
+            assert!(!text.contains(&format!("--session {SESSION_ID}")), "{text}");
+        }
+        assert!(
+            text.contains("this command sent no v2 revoke and made no direct delete"),
+            "{text}"
+        );
+        assert!(store_carries(&authority, &project, DESTINATION));
+        assert_eq!(request_ops(&fake), ["list", "revoke-record"]);
+    }
+}
+
+/// Durable ambiguity prints no sibling lines and neither peer receives a
+/// mutation; session-only ambiguity keeps its legacy sibling-before line.
+#[test]
+fn two_live_ambiguity_durable_and_session_only_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    seeded_store(&authority, &project);
+    let other = "bbbbbbbb";
+    let mut a_answers = replies(now, true, false, "", "");
+    a_answers.list = format!(
+        "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+        session_line(SESSION_ID, now, true, false)
+    );
+    let mut b_answers = replies(now, true, false, "", "");
+    b_answers.list = format!(
+        "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+        session_line(other, now, true, false)
+    );
+    let a = FakeSession::start(&dir, SESSION_ID, a_answers);
+    let b = FakeSession::start(&dir, other, b_answers);
+
+    let durable = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+    assert_eq!(durable.status.code(), Some(1), "{}", stdout(&durable));
+    assert!(
+        stderr(&durable).contains("more than one session is active"),
+        "{}",
+        stderr(&durable)
+    );
+    assert!(
+        !stdout(&durable).contains("sibling sessions"),
+        "{}",
+        stdout(&durable)
+    );
+    assert_eq!(request_ops(&a), ["list"]);
+    assert_eq!(request_ops(&b), ["list"]);
+    assert!(store_carries(&authority, &project, DESTINATION));
+
+    let session_only = run(
+        &home,
+        &state,
+        &project,
+        &["access", "revoke", DESTINATION, "--session-only"],
+    );
+    assert_eq!(
+        session_only.status.code(),
+        Some(1),
+        "{}",
+        stdout(&session_only)
+    );
+    let out = stdout(&session_only);
+    assert!(
+        out.contains("sibling sessions (not targeted; unchanged until relaunch):"),
+        "{out}"
+    );
+    assert_eq!(request_ops(&a), ["list", "list", "allowances"]);
+    assert_eq!(request_ops(&b), ["list", "list", "allowances"]);
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+/// Losing the selected pathname between a successful strict list reply and the
+/// mutation dial is a pre-send `NotFound`, never a direct delete.
+#[test]
+fn not_found_after_selected_live_never_deletes_process() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    seeded_store(&authority, &project);
+    std::fs::create_dir_all(&dir).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.join(format!("{SESSION_ID}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured = std::sync::Arc::clone(&requests);
+    let thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        captured.lock().unwrap().push(line.trim_end().to_owned());
+        std::fs::remove_file(&socket).unwrap();
+        let reply = format!(
+            "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}\n",
+            session_line(SESSION_ID, now, true, false)
+        );
+        let mut writer = &stream;
+        let _ = writer.write_all(reply.as_bytes());
+        let _ = writer.flush();
+    });
+    let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+    thread.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("could not reach session aaaaaaaa (running):")
+            && text.contains("No such file or directory"),
+        "actual pathname-gone diagnostic: {text}"
+    );
+    assert!(
+        text.contains("this command sent no revoke and made no direct delete"),
+        "{text}"
+    );
+    assert!(!text.contains("unchanged"), "{text}");
+    assert!(!text.contains("not changed"), "{text}");
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains("\"op\":\"list\""), "{requests:?}");
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+/// A remote controller `Stopped` outcome renders as durable `Unknown`
+/// indeterminate, not as a store refusal or lost peer.
+#[test]
+fn remote_stopped_is_indeterminate_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    seeded_store(&authority, &project);
+    let mut answers = replies(now, true, false, "", "");
+    answers.revoke_record = "{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{\"Stopped\":{\"message\":\"controller task stopped\"}}}".to_owned();
+    let _fake = FakeSession::start(&dir, SESSION_ID, answers);
+    let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("could not confirm the outcome of revoking")
+            && text.contains("may still be queued or may have completed")
+            && text.contains("Stopping the session is the guaranteed hard cut"),
+        "{text}"
+    );
+    assert!(text.contains("controller task stopped"), "{text}");
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+#[test]
+fn oversized_control_and_multibyte_diagnostics_are_bounded_and_escaped() {
+    let marker = "TAIL-MARKER-875";
+    let long = format!("head\u{1b}[31m{}{marker}", "é".repeat(3000));
+    for reply in [
+        serde_json::json!({"reply":"revoke-record","v":5,"outcome":{"Stopped":{"message":long}}}).to_string(),
+        serde_json::json!({"reply":"revoke-record","v":5,"outcome":{"RecordRefused":{"message":long}}}).to_string(),
+        serde_json::json!({"reply":"revoke-record","v":5,"outcome":{"Completed":{"removed":"Removed","result":{"Unconfirmed":{"destination":DESTINATION,"scope":"Project","reason":{"RuntimeFailed":{"message":long}}}}}}}).to_string(),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (home, authority) = home_with_authority_dir(root.path());
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = now_ms();
+        let dir = sessions_dir(&state, &project);
+        write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+        seeded_store(&authority, &project);
+        let mut answers = replies(now, true, false, "", "");
+        answers.revoke_record = reply.clone();
+        if reply.contains("\"Removed\"") {
+            answers.revoke_record_deletes = Some(authority.join("allowances.json"));
+            answers.revoke_record_project = Some(digest_of(&project));
+        }
+        let _fake = FakeSession::start(&dir, SESSION_ID, answers);
+        let out = run(&home, &state, &project, &["access", "revoke", DESTINATION, "--project"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let text = stderr(&out);
+        assert!(
+            text.len() < 10_000,
+            "the diagnostic is bounded: {} bytes",
+            text.len()
+        );
+        assert!(
+            !text.contains(marker),
+            "the oversized tail was cut: {text}"
+        );
+        assert!(
+            !text.contains('\u{1b}'),
+            "the raw terminal control byte was escaped: {text:?}"
+        );
+        assert!(
+            text.contains("\\x1b"),
+            "the escaped control spelling is visible: {text}"
+        );
+    }
+}
+
+/// A remote `RecordRefused` prints the store-error line and no sibling lines even
+/// with a live sibling; the intended named peer received the one v5 request.
+#[test]
+fn remote_store_refusal_with_sibling_prints_no_sibling_line() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(
+        &dir,
+        &format!(
+            "{},{}",
+            session_line(SESSION_ID, now, true, false),
+            session_line("bbbbbbbb", now, true, false)
+        ),
+    );
+    seeded_store(&authority, &project);
+    let other = "bbbbbbbb";
+    let mut target_answers = replies(now, true, false, "", "");
+    target_answers.list = format!(
+        "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+        session_line(SESSION_ID, now, true, false)
+    );
+    target_answers.revoke_record = "{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{\"RecordRefused\":{\"message\":\"the store is busy\"}}}".to_owned();
+    let target = FakeSession::start(&dir, SESSION_ID, target_answers);
+    let mut other_answers = replies(now, true, false, "", "");
+    other_answers.list = format!(
+        "{{\"reply\":\"session\",\"v\":1,\"session\":{}}}",
+        session_line(other, now, true, false)
+    );
+    let sibling = FakeSession::start(&dir, other, other_answers);
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "revoke", DESTINATION, "--session", SESSION_ID],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("could not delete the project record: the store is busy"),
+        "{text}"
+    );
+    assert!(
+        !stdout(&out).contains("sibling sessions"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(request_ops(&target), ["list", "revoke-record"]);
+    assert_eq!(request_ops(&sibling), ["list"]);
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+/// Post-send loss reports an indeterminate outcome, keeps the record, and names
+/// the snapshot-not-barrier limit.
+#[test]
+fn post_send_loss_is_indeterminate_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    seeded_store(&authority, &project);
+    let mut answers = replies(now, true, false, "", "");
+    answers.revoke_record = String::new();
+    let fake = FakeSession::start(&dir, SESSION_ID, answers);
+    let out = run(&home, &state, &project, &["access", "revoke", DESTINATION]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("could not confirm the outcome of revoking"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shows only a snapshot, not proof the operation finished"),
+        "{text}"
+    );
+    assert_eq!(request_ops(&fake), ["list", "revoke-record"]);
+    assert!(store_carries(&authority, &project, DESTINATION));
+}
+
+/// A durable `BootPending` receipt renders the live-only clause plus the record
+/// receipt and never says nothing changed.
+#[test]
+fn boot_pending_with_removed_record_says_live_revoke_not_applied() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, authority) = home_with_authority_dir(root.path());
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    seeded_store(&authority, &project);
+    let mut answers = replies(now, true, false, "", "");
+    answers.revoke_record = format!(
+        "{{\"reply\":\"revoke-record\",\"v\":5,\"outcome\":{{\"Completed\":{{\"removed\":\"Removed\",\
+         \"result\":{{\"Unconfirmed\":{{\"destination\":\"{DESTINATION}\",\"scope\":\"Project\",\
+         \"reason\":\"BootPending\"}}}}}}}}}}"
+    );
+    answers.revoke_record_deletes = Some(authority.join("allowances.json"));
+    answers.revoke_record_project = Some(digest_of(&project));
+    let fake = FakeSession::start(&dir, SESSION_ID, answers);
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "revoke", DESTINATION, "--project"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stderr(&out);
+    assert!(
+        text.contains("the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment"),
+        "{text}"
+    );
+    assert!(text.contains("(the project record was deleted)"), "{text}");
+    assert!(!text.contains("nothing changed"), "{text}");
+    assert_eq!(request_ops(&fake), ["list", "revoke-record"]);
+    assert!(!store_carries(&authority, &project, DESTINATION));
 }

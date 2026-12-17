@@ -37,20 +37,27 @@
 
 mod apply;
 mod coverage;
+mod listing;
 mod store;
 
-/// The live allowance controller: one policy computation, one confirmed swap.
 pub(crate) use apply::{
     AllowanceNoticeSubmitter, GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant,
-    ReportStream, RevokeResult, SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
+    RemovedRecord, ReportStream, RevokeRecordOutcome, RevokeRecordScope, RevokeResult,
+    SessionAllowancesSnapshot, UnconfirmedReason, WireAllowance, demoted_sentence,
 };
 #[cfg(test)]
 pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};
+#[cfg(test)]
+pub(crate) use apply::{RevokeEvent, WriterKind};
 #[cfg(test)]
 use coverage::wire_protocol;
 pub(crate) use coverage::{
     AllowanceScope, CannotAllow, Coverage, Grantable, GrantableAttempt, grantable_attempt,
     grantable_destination,
+};
+/// The live allowance controller: one policy computation, one confirmed swap.
+pub(crate) use listing::{
+    AllowanceRow, AllowanceStatus, SessionAnswer, SilentReason, SilentSession,
 };
 
 /// The store's file name, spelled once: the guard measures the same file this
@@ -59,11 +66,11 @@ pub(crate) use coverage::{
 pub(crate) use store::FILE;
 /// The store's record bound, shared with the live next-launch answer set.
 pub(crate) use store::MAX_RECORDS;
-/// The writer's handle, opaque outside this facade: no caller can name a path
-/// into the host configuration directory or inspect a [`store::Store`].
-pub(crate) use store::StoreHandle;
 /// The writer's refusal, displayed as the same one-line text on every write path.
 pub(crate) use store::WriteError;
+/// The writer's handle, opaque outside this facade: no caller can name a path
+/// into the host configuration directory or inspect a [`store::Store`].
+pub(crate) use store::{StoreHandle, StoreIdentity};
 
 use std::path::{Path, PathBuf};
 
@@ -191,6 +198,17 @@ pub(crate) fn host_store_handle() -> StoreHandle {
     StoreHandle::host()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORGET_STOP_HOOK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_forget_stopped_for_tests(message: Option<&str>) {
+    FORGET_STOP_HOOK.with(|slot| *slot.borrow_mut() = message.map(str::to_owned));
+}
+
 /// The project's write handle: identity, path and store in one value.
 ///
 /// The launcher and the CLI share this so both write through the same resolved
@@ -200,6 +218,10 @@ pub(crate) struct ProjectRecord {
     store: StoreHandle,
     id: ProjectId,
     path: PathBuf,
+    #[cfg(test)]
+    writer_gate: Option<std::sync::Arc<apply::WriterGate>>,
+    #[cfg(test)]
+    stop_forget: Option<String>,
 }
 
 impl ProjectRecord {
@@ -208,7 +230,15 @@ impl ProjectRecord {
             store,
             id: ProjectId::of(project),
             path: project.path().to_owned(),
+            #[cfg(test)]
+            writer_gate: None,
+            #[cfg(test)]
+            stop_forget: None,
         }
+    }
+
+    pub(crate) fn store_identity(&self) -> Option<StoreIdentity> {
+        self.store.identity()
     }
 
     /// Store one project allowance, off the runtime's worker threads.
@@ -226,8 +256,19 @@ impl ProjectRecord {
         let id = self.id.as_str().to_owned();
         let path = self.path.clone();
         let written = destination.clone();
+        #[cfg(test)]
+        let gate = self.writer_gate.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            store.record_path(&id, &path, &written, recorded_ms)
+            #[cfg(test)]
+            let gated = gate
+                .as_ref()
+                .is_some_and(|gate| gate.enter(apply::WriterKind::Record));
+            let result = store.record_path(&id, &path, &written, recorded_ms);
+            #[cfg(test)]
+            if gated && let Some(gate) = &gate {
+                gate.finish(apply::WriterKind::Record);
+            }
+            result
         })
         .await
         .map_err(|error| WriteError::Stopped(error.to_string()))??;
@@ -256,6 +297,14 @@ impl ProjectRecord {
 
     /// Synchronous counterpart of [`Self::forget`] for `access revoke` (#879).
     pub(crate) fn forget_blocking(&self, destination: &Allowance) -> Result<bool, WriteError> {
+        #[cfg(test)]
+        if let Some(message) = &self.stop_forget {
+            return Err(WriteError::Stopped(message.clone()));
+        }
+        #[cfg(test)]
+        if let Some(message) = FORGET_STOP_HOOK.with(|slot| slot.borrow().clone()) {
+            return Err(WriteError::Stopped(message));
+        }
         let id = self.id.as_str().to_owned();
         let outcome = self.store.forget(&id, destination)?;
         Ok(matches!(outcome, store::ForgetOutcome::Removed))
@@ -265,12 +314,33 @@ impl ProjectRecord {
     /// `Ok(true)` means a record was removed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn forget(&self, destination: &Allowance) -> Result<bool, WriteError> {
+        #[cfg(test)]
+        if let Some(message) = &self.stop_forget {
+            return Err(WriteError::Stopped(message.clone()));
+        }
+        #[cfg(test)]
+        if let Some(message) = FORGET_STOP_HOOK.with(|slot| slot.borrow().clone()) {
+            return Err(WriteError::Stopped(message));
+        }
         let store = self.store.clone();
         let id = self.id.as_str().to_owned();
         let destination = destination.clone();
-        let outcome = tokio::task::spawn_blocking(move || store.forget(&id, &destination))
-            .await
-            .map_err(|error| WriteError::Stopped(error.to_string()))??;
+        #[cfg(test)]
+        let gate = self.writer_gate.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let gated = gate
+                .as_ref()
+                .is_some_and(|gate| gate.enter(apply::WriterKind::Forget));
+            let result = store.forget(&id, &destination);
+            #[cfg(test)]
+            if gated && let Some(gate) = &gate {
+                gate.finish(apply::WriterKind::Forget);
+            }
+            result
+        })
+        .await
+        .map_err(|error| WriteError::Stopped(error.to_string()))??;
         Ok(matches!(outcome, store::ForgetOutcome::Removed))
     }
 }
@@ -278,6 +348,10 @@ impl ProjectRecord {
 impl ProjectView {
     pub(crate) fn store_handle(&self) -> StoreHandle {
         self.store.clone()
+    }
+
+    pub(crate) fn store_identity(&self) -> Option<StoreIdentity> {
+        self.store.identity()
     }
 
     pub(crate) fn file(&self) -> Option<&Path> {

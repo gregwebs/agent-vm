@@ -21,12 +21,12 @@ const MAX_PROBE_WORKERS: usize = 8;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connecting has its own cap, separate from the reply or receipt budget.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Which budget a deadline represents, so timeout diagnostics do not depend on
 /// observing the clock again after the wait returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimeoutKind {
+pub(super) enum TimeoutKind {
     Connect,
     Exchange,
     Write,
@@ -35,33 +35,33 @@ enum TimeoutKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Deadline {
+pub(super) struct Deadline {
     at: Instant,
     kind: TimeoutKind,
 }
 
 impl Deadline {
-    fn after(duration: Duration, kind: TimeoutKind) -> Self {
+    pub(super) fn after(duration: Duration, kind: TimeoutKind) -> Self {
         Self {
             at: Instant::now() + duration,
             kind,
         }
     }
 
-    fn at(at: Instant, kind: TimeoutKind) -> Self {
+    pub(super) fn at(at: Instant, kind: TimeoutKind) -> Self {
         Self { at, kind }
     }
 
-    fn earlier(self, other: Self) -> Self {
+    pub(super) fn earlier(self, other: Self) -> Self {
         if self.at <= other.at { self } else { other }
     }
 
-    fn remaining(self) -> Option<Duration> {
+    pub(super) fn remaining(self) -> Option<Duration> {
         let remaining = self.at.saturating_duration_since(Instant::now());
         (!remaining.is_zero()).then_some(remaining)
     }
 
-    fn timeout_error(self, path: &Path) -> anyhow::Error {
+    pub(super) fn timeout_error(self, path: &Path) -> anyhow::Error {
         let path = crate::one_line::path(path);
         match self.kind {
             TimeoutKind::Connect => anyhow::anyhow!("connecting to {path} timed out"),
@@ -116,7 +116,7 @@ fn unsupported_answer(supported: Option<&[u32]>) -> IgnoresAnswer {
 /// Connect with a bounded deadline without constructing a Tokio runtime. The
 /// socket stays nonblocking after connecting so every write and read also
 /// enforces its remaining absolute budget.
-fn connect(path: &Path, deadline: Deadline) -> Result<UnixStream> {
+pub(super) fn connect(path: &Path, deadline: Deadline) -> Result<UnixStream> {
     if deadline.remaining().is_none() {
         return Err(deadline.timeout_error(path));
     }
@@ -230,7 +230,7 @@ fn wait_fd(path: &Path, fd: libc::c_int, events: libc::c_short, deadline: Deadli
 /// Read one `\n`-terminated reply bounded by [`MAX_REPLY_BYTES`] and one
 /// absolute deadline. Every wait uses the remaining budget, so a peer trickling
 /// bytes cannot extend the exchange.
-fn read_reply_line_sync(
+pub(super) fn read_reply_line_sync(
     path: &Path,
     stream: &mut UnixStream,
     deadline: Deadline,
@@ -283,7 +283,12 @@ fn read_answer_sync(path: &Path, stream: &mut UnixStream, deadline: Deadline) ->
     reply.ok_or_else(|| anyhow::anyhow!("{} closed without answering", crate::one_line::path(path)))
 }
 
-fn send_line(path: &Path, stream: &mut UnixStream, line: &[u8], deadline: Deadline) -> Result<()> {
+pub(super) fn send_line(
+    path: &Path,
+    stream: &mut UnixStream,
+    line: &[u8],
+    deadline: Deadline,
+) -> Result<()> {
     let mut offset = 0usize;
     while offset < line.len() {
         wait_fd(path, stream.as_raw_fd(), libc::POLLOUT, deadline)?;
@@ -577,6 +582,7 @@ pub(crate) fn grant(
 }
 
 /// Ask one session to revoke a destination.
+#[allow(dead_code)]
 pub(crate) fn revoke(
     path: &Path,
     destination: &str,
@@ -704,7 +710,11 @@ pub(crate) fn discover_ignores(dir: &super::SessionsDir, now_ms: i64) -> Discove
     discover_with(dir, now_ms, DiscoveryMode::Ignores)
 }
 
-fn discover_with(dir: &super::SessionsDir, now_ms: i64, mode: DiscoveryMode) -> Discovery {
+pub(super) fn discover_with(
+    dir: &super::SessionsDir,
+    now_ms: i64,
+    mode: DiscoveryMode,
+) -> Discovery {
     discover_with_pool(
         dir,
         now_ms,
@@ -758,6 +768,12 @@ fn discover_with_pool(
                 let Some(id) = super::SessionId::parse(stem) else {
                     continue;
                 };
+                #[cfg(test)]
+                super::DISCOVER_BEFORE_METADATA_HOOK.with(|slot| {
+                    if let Some(hook) = *slot.borrow() {
+                        hook(&entry.path());
+                    }
+                });
                 let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
                     if strict {
                         directory = super::DirectoryObservation::Partial;

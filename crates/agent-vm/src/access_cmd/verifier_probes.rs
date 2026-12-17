@@ -15,17 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
-async fn run_in_blocking(
-    dir: Option<&SessionsDir>,
-    project: &crate::project::ProjectDir,
-    args: &Args,
-    allowances: &crate::allowances::ProjectView,
-    now_ms: i64,
-    out: &mut impl std::io::Write,
-    err: &mut impl std::io::Write,
-) -> anyhow::Result<i32> {
-    tokio::task::block_in_place(|| run_in(dir, project, args, allowances, now_ms, out, err))
-}
 use crate::allowances::{AllowanceScope, GrantResult, ProjectView, RevokeResult, StoreHandle};
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
@@ -65,16 +54,14 @@ impl Recorder {
 }
 
 fn sessions(root: &Path) -> SessionsDir {
-    SessionsDir::open_or_create(&root.join("ab12cd34ef56.sessions")).unwrap()
+    let project = project_dir(root);
+    SessionsDir::open_or_create(&ProjectSession::at_state_root(&project, root).sessions_dir())
+        .unwrap()
 }
 
 fn project_session(root: &Path) -> ProjectSession {
-    ProjectSession {
-        project_dir: root.to_path_buf(),
-        project_hash: "ab12cd34ef56".to_owned(),
-        state_dir: root.join("ab12cd34ef56"),
-        sandbox_name: "agent-vm-ab12cd34ef56-1".to_owned(),
-    }
+    let project = project_dir(root);
+    ProjectSession::at_state_root(&project, root)
 }
 
 fn project_dir(root: &Path) -> crate::project::ProjectDir {
@@ -124,6 +111,39 @@ fn stored(root: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn run_ctx(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let route = command_route(args);
+    if matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_))) {
+        let root = project.path();
+        let state_root = dir.and_then(|dir| dir.path().parent()).unwrap_or(root);
+        let ctx = CommandContext::with_directory(project, None, allowances, now_ms, route)?
+            .with_state_root(state_root);
+        return run_in(ctx, args, out, err);
+    }
+    let ctx = CommandContext::with_directory(project, dir, allowances, now_ms, route)?;
+    run_in(ctx, args, out, err)
+}
+
+async fn run_in_blocking(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
+    tokio::task::block_in_place(|| run_ctx(dir, project, args, allowances, now_ms, out, err))
 }
 
 /// `agent-vm access` with no subcommand: the refusal table.
@@ -896,7 +916,7 @@ async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
     let sentence = format!("{out}{err}");
     assert!(
         !sentence.contains("no record for"),
-        "the record is still there; --session-only never deletes it: {sentence}"
+        "row:offline-session-only-claims-the-record the record is still there; --session-only never deletes it: {sentence}"
     );
     assert!(
         !sentence.contains("the next launch starts without it"),

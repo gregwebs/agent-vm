@@ -34,14 +34,16 @@ use crate::refusal::log::SessionsDir;
 use crate::refusal::{SessionId, SessionInfo, SessionRefusals, SessionSnapshot, Update};
 use crate::session::ProjectSession;
 
+pub(crate) mod access;
 mod client;
 mod mutations;
 #[cfg(test)]
 pub(crate) use client::list;
 pub(crate) use client::{
     EgressAnswer, IgnoresAnswer, discover, discover_ignores, egress, grant, ignore_coverage,
-    ignores, revoke,
+    ignores,
 };
+pub(crate) use mutations::{RevokeAnswer, RevokeRecordAnswer, revoke_classified, revoke_record};
 
 /// The most pages one session may cost.
 pub(super) const MAX_IGNORE_PAGES: usize = 256;
@@ -65,9 +67,15 @@ pub(crate) const EGRESS_VERSION: u32 = 3;
 /// The version `access ignores` asks for (#904 PR 1). Read-only: the page
 /// advertises no capability and the client must never infer one from `v: 4`.
 pub(crate) const IGNORES_VERSION: u32 = 4;
+/// The version of the private `revoke-record` operation: serialized project
+/// record deletion and live revoke under the controller's `op_lock`.
+pub(crate) const REVOKE_RECORD_VERSION: u32 = 5;
+/// Client deadline for one v5 durable revoke.
+pub(crate) const REVOKE_RECORD_TIMEOUT: Duration = Duration::from_secs(75);
 /// Every version this build serves. `v: 2` adds `grant`, `revoke`, `allowances`;
-/// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page.
-const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4];
+/// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page; `v: 5` adds
+/// the private `revoke-record` operation.
+const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4, 5];
 
 /// A request is one short JSON line. Anything longer is not a request.
 pub(super) const MAX_REQUEST_BYTES: usize = 4 * 1024;
@@ -291,6 +299,34 @@ impl LiveSession {
             crate::effective_egress::EgressNarrowing,
         ),
     ) -> Self {
+        Self::start_with_probe(session, ignores, prepare, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_drop_probe(
+        session: &ProjectSession,
+        ignores: crate::ignores::DeclaredIgnores,
+        prepare: impl FnOnce() -> (
+            Arc<crate::allowances::LiveAllowances>,
+            crate::effective_egress::EgressNarrowing,
+        ),
+    ) -> (Self, ConnectionDropObserver) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self::start_with_probe(session, ignores, prepare, Some(sender)),
+            ConnectionDropObserver { receiver },
+        )
+    }
+
+    fn start_with_probe(
+        session: &ProjectSession,
+        ignores: crate::ignores::DeclaredIgnores,
+        prepare: impl FnOnce() -> (
+            Arc<crate::allowances::LiveAllowances>,
+            crate::effective_egress::EgressNarrowing,
+        ),
+        probe: Option<ConnectionDropProbe>,
+    ) -> Self {
         let path = session.sessions_dir();
         let info = SessionInfo {
             id: SessionId::generate(),
@@ -314,6 +350,7 @@ impl LiveSession {
                     Arc::clone(&listening),
                     Arc::clone(&allowances),
                     Arc::new(narrowing),
+                    probe,
                 );
                 Self {
                     info: snapshot.info,
@@ -836,10 +873,13 @@ impl PublishedSocket {
         live: Arc<LiveRefusals>,
         allowances: Arc<crate::allowances::LiveAllowances>,
         narrowing: Arc<crate::effective_egress::EgressNarrowing>,
+        probe: Option<ConnectionDropProbe>,
     ) -> Running {
         let Self { listener, path } = self;
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(serve(listener, live, allowances, narrowing, receiver));
+        let task = tokio::spawn(serve(
+            listener, live, allowances, narrowing, receiver, probe,
+        ));
         Running {
             stop,
             task,
@@ -1082,6 +1122,50 @@ struct Request {
     scope: Option<String>,
 }
 
+fn deserialize_store_presence<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_scope_presence<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// One `v: 5` private `revoke-record` request.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeRecordRequest {
+    v: u32,
+    op: String,
+    session: String,
+    #[serde(default, deserialize_with = "deserialize_store_presence")]
+    store: Option<Option<String>>,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_scope_presence")]
+    scope: Option<Option<String>>,
+}
+
+fn matches_expected_session(expected: &SessionId, actual: &SessionId) -> bool {
+    expected == actual
+}
+
+fn store_identity_matches(
+    requested: Option<&str>,
+    launcher: Option<&crate::allowances::StoreIdentity>,
+) -> bool {
+    requested == launcher.map(crate::allowances::StoreIdentity::as_str)
+}
+
 /// One `v: 4` `ignores` request (#904 PR 1).
 ///
 /// A private shape rather than another optional field on [`Request`]: the cursor
@@ -1141,6 +1225,11 @@ pub(crate) enum Reply {
         v: u32,
         page: crate::ignores::IgnorePage,
     },
+    /// A `v: 5` private `revoke-record` answer.
+    RevokeRecord {
+        v: u32,
+        outcome: crate::allowances::RevokeRecordOutcome,
+    },
     /// A request this server cannot answer.
     Error {
         v: u32,
@@ -1175,6 +1264,7 @@ impl Reply {
             Reply::Allowances { .. } => "an allowances reply".to_owned(),
             Reply::Egress { .. } => "an egress reply".to_owned(),
             Reply::Ignores { .. } => "an ignores reply".to_owned(),
+            Reply::RevokeRecord { .. } => "a revoke-record reply".to_owned(),
             Reply::Error { code, .. } => {
                 format!("an error reply (code {})", truncated(code, MAX_CAUSE_BYTES))
             }
@@ -1190,6 +1280,68 @@ fn error(code: &str) -> Reply {
     }
 }
 
+fn error_at(version: u32, code: &str) -> Reply {
+    Reply::Error {
+        v: version,
+        code: code.to_owned(),
+        supported: None,
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandlerOp {
+    Grant,
+    RevokeRecord,
+    Revoke,
+    Other,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct HandlerDrop {
+    pub(crate) op: HandlerOp,
+}
+
+#[cfg(test)]
+pub(crate) type ConnectionDropProbe = tokio::sync::mpsc::UnboundedSender<HandlerDrop>;
+
+#[cfg(not(test))]
+#[derive(Clone)]
+struct ConnectionDropProbe;
+
+#[cfg(test)]
+pub(crate) struct ConnectionDropObserver {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<HandlerDrop>,
+}
+
+#[cfg(test)]
+impl ConnectionDropObserver {
+    pub(crate) async fn wait_for(&mut self, op: HandlerOp) -> bool {
+        while let Some(drop) = self.receiver.recv().await {
+            if drop.op == op {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+struct HandlerGuard {
+    probe: ConnectionDropProbe,
+    op: Option<HandlerOp>,
+}
+
+#[cfg(test)]
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        if let Some(op) = self.op {
+            let _ = self.probe.send(HandlerDrop { op });
+        }
+    }
+}
+
 /// Serve `list` and `subscribe` until `stop` is set.
 ///
 /// Connections run in a `JoinSet` off the accept loop, so one client that stops
@@ -1200,6 +1352,7 @@ async fn serve(
     allowances: Arc<crate::allowances::LiveAllowances>,
     narrowing: Arc<crate::effective_egress::EgressNarrowing>,
     mut stop: watch::Receiver<bool>,
+    probe: Option<ConnectionDropProbe>,
 ) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let subscribers = Arc::new(Semaphore::new(MAX_SUBSCRIBERS));
@@ -1232,9 +1385,11 @@ async fn serve(
                 // channel: `LiveState` holds the sender and every connection holds
                 // an `Arc` to it, so `RecvError::Closed` can never fire.
                 let stop = stop.clone();
+                let probe = probe.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    handle_connection(stream, live, allowances, narrowing, subscribers, stop).await;
+                    handle_connection(stream, live, allowances, narrowing, subscribers, stop, probe)
+                        .await;
                 });
             }
             // Reap finished connections so the set does not grow forever.
@@ -1261,7 +1416,12 @@ async fn handle_connection(
     narrowing: Arc<crate::effective_egress::EgressNarrowing>,
     subscribers: Arc<Semaphore>,
     mut stop: watch::Receiver<bool>,
+    probe: Option<ConnectionDropProbe>,
 ) {
+    #[cfg(not(test))]
+    let _ = probe;
+    #[cfg(test)]
+    let mut drop_guard = probe.map(|probe| HandlerGuard { probe, op: None });
     // The peer must be this user. A socket in a 0700 directory is already
     // unreachable by another user; this is the check the kernel can make, not a
     // promise about the filesystem's mode.
@@ -1302,10 +1462,29 @@ async fn handle_connection(
         return;
     }
     let version = probe.v;
+    #[cfg(test)]
+    if let Some(guard) = drop_guard.as_mut()
+        && let Ok(probe) = serde_json::from_slice::<OpProbe>(&request)
+    {
+        guard.op = Some(match probe.op.as_str() {
+            "grant" => HandlerOp::Grant,
+            "revoke-record" => HandlerOp::RevokeRecord,
+            "revoke" => HandlerOp::Revoke,
+            _ => HandlerOp::Other,
+        });
+    }
+    if version == REVOKE_RECORD_VERSION
+        && serde_json::from_slice::<OpProbe>(&request)
+            .is_ok_and(|probe| probe.op == "revoke-record")
+    {
+        let reply = serve_revoke_record(&live, &allowances, version, &request).await;
+        let _ = write_reply(&mut writer, &reply).await;
+        return;
+    }
     // `v: 4`'s `ignores` line has its own field set, so it is routed by a small
     // `op` peek and decoded strictly on its own. Every other operation, including
     // every inherited one at `v: 4`, still uses the shared `Request`.
-    if version == IGNORES_VERSION
+    if version >= IGNORES_VERSION
         && serde_json::from_slice::<OpProbe>(&request).is_ok_and(|probe| probe.op == "ignores")
     {
         serve_ignores(&mut writer, &live, version, &request).await;
@@ -1320,14 +1499,14 @@ async fn handle_connection(
         return;
     }
     match (version, request.op.as_str()) {
-        (1..=4, "list") => {
+        (1..=5, "list") => {
             let reply = Reply::Session {
                 v: version,
                 session: live.snapshot(),
             };
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (1..=4, "subscribe") => {
+        (1..=5, "subscribe") => {
             let Ok(_slot) = Arc::clone(&subscribers).try_acquire_owned() else {
                 let _ = write_reply(&mut writer, &error("too-many-subscribers")).await;
                 return;
@@ -1340,11 +1519,11 @@ async fn handle_connection(
         (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") | (3, "ignores") => {
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
-        (2..=4, "grant" | "revoke" | "allowances") => {
+        (2..=5, "grant" | "revoke" | "allowances") => {
             let reply = mutations::handle_request(version, &request, &allowances).await;
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (3..=4, "egress") => {
+        (3..=5, "egress") => {
             // Computed per request from memory: session allowances are never
             // written down (ADR-0066).
             let reply = Reply::Egress {
@@ -1357,6 +1536,49 @@ async fn handle_connection(
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
     }
+}
+
+async fn serve_revoke_record(
+    live: &LiveRefusals,
+    allowances: &Arc<crate::allowances::LiveAllowances>,
+    version: u32,
+    raw: &[u8],
+) -> Reply {
+    let Ok(request) = serde_json::from_slice::<RevokeRecordRequest>(raw) else {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    };
+    if request.v != version || request.op != "revoke-record" {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    }
+    let Some(session) = SessionId::parse(&request.session) else {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    };
+    let expected = live.snapshot().info.id;
+    if !matches_expected_session(&expected, &session) {
+        return error_at(REVOKE_RECORD_VERSION, "wrong-session");
+    }
+    let Some(store) = request.store else {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    };
+    if !store_identity_matches(store.as_deref(), allowances.store_identity().as_ref()) {
+        return error_at(REVOKE_RECORD_VERSION, "store-mismatch");
+    }
+    let scope = match request.scope {
+        None => Some(crate::allowances::RevokeRecordScope::All),
+        Some(None) => None,
+        Some(Some(text)) => crate::allowances::RevokeRecordScope::parse(Some(&text)),
+    };
+    let Some(scope) = scope else {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    };
+    let Some(destination) = request
+        .destination
+        .as_deref()
+        .and_then(|text| crate::egress_policy::Allowance::parse(text).ok())
+    else {
+        return error_at(REVOKE_RECORD_VERSION, "bad-request");
+    };
+    mutations::handle_revoke_record(version, &destination, scope, allowances).await
 }
 
 /// Serve one `v: 4` `ignores` request: the page strictly after the cursor it
@@ -1726,7 +1948,29 @@ impl Discovery {
             directory_notice: None,
         }
     }
+}
 
+/// A strict, non-destructive observation for durable revoke selection. The field
+/// is private so a legacy `Discovery` cannot construct one.
+pub(crate) struct StrictDiscovery {
+    discovery: Discovery,
+}
+
+impl StrictDiscovery {
+    pub(crate) fn into_discovery(self) -> Discovery {
+        self.discovery
+    }
+}
+
+impl std::ops::Deref for StrictDiscovery {
+    type Target = Discovery;
+
+    fn deref(&self) -> &Self::Target {
+        &self.discovery
+    }
+}
+
+impl Discovery {
     /// Whether anything observed could hide a running session.
     ///
     /// True for a partial or failed scan, a log that vanished, was written by a
@@ -1758,6 +2002,31 @@ impl Discovery {
 enum DiscoveryMode {
     Legacy,
     Ignores,
+}
+
+pub(crate) use access::prepare_durable_revoke;
+#[cfg(test)]
+pub(crate) use access::{
+    prepare_durable_revoke_at_state_root, set_prepare_after_open_hook_for_tests,
+};
+
+#[cfg(test)]
+thread_local! {
+    static DISCOVER_BEFORE_METADATA_HOOK: std::cell::RefCell<Option<fn(&Path)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_discover_before_metadata_hook_for_tests(hook: Option<fn(&Path)>) {
+    DISCOVER_BEFORE_METADATA_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// One strict, non-destructive observation for durable revoke selection: no
+/// legacy scan, no socket unlink, version and filename SID validated.
+pub(crate) fn discover_revoke(dir: &SessionsDir, now_ms: i64) -> StrictDiscovery {
+    StrictDiscovery {
+        discovery: client::discover_with(dir, now_ms, DiscoveryMode::Ignores),
+    }
 }
 
 /// The filename SIDs that must read as `not responding`, in listing order.

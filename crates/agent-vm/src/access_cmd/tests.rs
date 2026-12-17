@@ -9,7 +9,9 @@ use std::path::Path;
 
 use super::*;
 use crate::refusal::log::SessionsDir;
-use crate::refusal::{Destination, EntryKey, GuestName, Kind, RefusalEntry, SessionInfo};
+use crate::refusal::{
+    Destination, EntryKey, GuestName, Kind, RefusalEntry, SessionInfo, SessionSnapshot,
+};
 
 async fn run_in_blocking(
     dir: Option<&SessionsDir>,
@@ -20,14 +22,28 @@ async fn run_in_blocking(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> anyhow::Result<i32> {
-    tokio::task::block_in_place(|| run_in(dir, project, args, allowances, now_ms, out, err))
+    let route = command_route(args);
+    let durable = matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)));
+    let state_root = dir.and_then(|dir| dir.path().parent().map(Path::to_path_buf));
+    tokio::task::block_in_place(|| {
+        let ctx = if durable {
+            let root = state_root.as_deref().unwrap_or(project.path());
+            CommandContext::with_directory(project, None, allowances, now_ms, route)?
+                .with_state_root(root)
+        } else {
+            CommandContext::with_directory(project, dir, allowances, now_ms, route)?
+        };
+        run_in(ctx, args, out, err)
+    })
 }
 
 /// 2025-10-09T08:53:20Z.
 const NOW: i64 = 1_760_000_000_000;
 
 fn session_dir(root: &Path) -> SessionsDir {
-    SessionsDir::open_or_create(&root.join("ab12cd34ef56.sessions")).unwrap()
+    let project = live_project(root);
+    SessionsDir::open_or_create(&ProjectSession::at_state_root(&project, root).sessions_dir())
+        .unwrap()
 }
 
 fn snapshot(id: &str, started_ms: i64, entries: Vec<RefusalEntry>) -> SessionSnapshot {
@@ -965,7 +981,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert_eq!(status, 0);
     assert_eq!(out, "No refusals in the last 24 hours.\n");
     assert_eq!(
-        std::fs::read_dir(&path).unwrap().count(),
+        std::fs::read_dir(dir.path()).unwrap().count(),
         0,
         "reading an empty log writes nothing at all"
     );
@@ -1028,12 +1044,7 @@ async fn start_live_ignoring(
 }
 
 fn project(root: &Path) -> ProjectSession {
-    ProjectSession {
-        project_dir: root.to_path_buf(),
-        project_hash: "ab12cd34ef56".to_owned(),
-        state_dir: root.join("ab12cd34ef56"),
-        sandbox_name: "agent-vm-ab12cd34ef56-1".to_owned(),
-    }
+    ProjectSession::at_state_root(&live_project(root), root)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1514,19 +1525,20 @@ async fn run_command(
         session: None,
         all: false,
     };
+    let project = live_project(root);
+    let route = command_route(&args);
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in_blocking(
-        Some(&dir),
-        &live_project(root),
-        &args,
-        view,
-        NOW,
-        &mut out,
-        &mut err,
-    )
-    .await
-    .expect("the command succeeds");
+    let durable = matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)));
+    let ctx = if durable {
+        CommandContext::with_directory(&project, None, view, NOW, route)
+            .unwrap()
+            .with_state_root(root)
+    } else {
+        CommandContext::with_directory(&project, Some(&dir), view, NOW, route).unwrap()
+    };
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+        .expect("the command succeeds");
     (
         status,
         String::from_utf8(out).unwrap(),
@@ -1791,7 +1803,7 @@ async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
         &view,
     )
     .await;
-    assert_eq!(status, 1, "{err}");
+    assert_eq!(status, 1, "row:revoke-unconfirmed-succeeds {err}");
     assert!(err.contains("could not confirm revoking"), "{err}");
     assert!(
         err.contains("Stopping the session is the guaranteed hard cut"),
@@ -1924,7 +1936,7 @@ async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
         }
         assert!(
             before.contains(&format!("{id} ({label})")),
-            "{label}: {before}"
+            "row:sibling-label-hardcoded {label}: {before}"
         );
     }
     hung.abort();
@@ -2060,10 +2072,11 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let roster = SessionRoster::of(&discovery, NOW);
     let status = run_allowances(
         &view,
         &discovery,
-        &[],
+        &roster,
         &AllowancesArgs { session: None },
         &mut out,
         &mut err,
@@ -2077,7 +2090,7 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
         .unwrap_or_else(|| panic!("a project row: {listing}"));
     assert!(
         row.contains("applied to this session only (rev 2), not recorded for the project: the store is not trusted"),
-        "{row}"
+        "row:demoted-status-collapsed {row}"
     );
 }
 
@@ -2096,8 +2109,7 @@ async fn session_allowance_never_touches_disk_or_another_project() {
         "a session grant creates no authority directory"
     );
     assert!(view.allowances().len() == 0);
-    let refusals = std::fs::read_to_string(root.path().join("ab12cd34ef56.sessions/refusals.json"))
-        .unwrap_or_default();
+    let refusals = std::fs::read_to_string(session_dir(root.path()).record()).unwrap_or_default();
     assert!(
         !refusals.contains("203.0.113.10/32"),
         "the in-memory grant is not persisted in the refusal log"
@@ -2217,7 +2229,7 @@ async fn allowances_session_filter_lists_only_the_named_session() {
     assert!(listing.contains(&target_id), "{listing}");
     assert!(
         !listing.contains("00000009"),
-        "a session the filter excluded must not appear in the listing: {listing}"
+        "row:allowances-silence-not-per-session a session the filter excluded must not appear in the listing: {listing}"
     );
     // The warning still names it: the filter narrows the table, not the report of
     // what could not be asked.
@@ -4755,4 +4767,1245 @@ async fn ignores_never_lends_one_launchs_grants_to_another() {
     );
     granted.finish().await;
     bare.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// #875: thin CLI, durable v5 routing, and whole-session doubled rendering
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_all_live_revoke_sends_one_v5_intended_scope_no_v2() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[198.51.100.44/32]:443").unwrap();
+    let other_project_path = root.path().join("other-project");
+    std::fs::create_dir_all(&other_project_path).unwrap();
+    let other_project =
+        crate::project::ProjectDir::from_path_for_tests(&other_project_path).unwrap();
+    let store_file = root.path().join("allowances-store/allowances.json");
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record
+        .record(&destination, 1_000)
+        .await
+        .expect("seeded record");
+    record
+        .record(&unrelated, 1_000)
+        .await
+        .expect("unrelated record");
+    let other_record = crate::allowances::ProjectRecord::new(view.store_handle(), &other_project);
+    other_record
+        .record(&destination, 1_000)
+        .await
+        .expect("second-project record");
+    let other_project_id = crate::image_pin::ProjectId::of(&other_project)
+        .as_str()
+        .to_owned();
+    let project_id = crate::image_pin::ProjectId::of(&project)
+        .as_str()
+        .to_owned();
+    let id = SessionId::parse("aaaaaaaa").unwrap();
+    let socket = dir.socket_path(&id);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = Arc::clone(&requests);
+    let store_file_for_server = store_file.clone();
+    let responder = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            let store_file = store_file_for_server.clone();
+            let project_id = project_id.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                let mut line = String::new();
+                {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                }
+                captured.lock().unwrap().push(line.trim_end().to_owned());
+                let reply = if line.contains("\"op\":\"list\"") {
+                    let snapshot = serde_json::to_value(snapshot(
+                        "aaaaaaaa",
+                        NOW - 10_000,
+                        vec![entry("deadbeef", address("203.0.113.10", 443), NOW - 1_000)],
+                    ))
+                    .unwrap();
+                    serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                } else if line.contains("\"op\":\"allowances\"") {
+                    "{\"reply\":\"allowances\",\"v\":2,\"allowances\":{\"session\":[],\"project\":[]}}"
+                        .to_owned()
+                } else if line.contains("\"op\":\"revoke-record\"") {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let destination = request["destination"].as_str().unwrap();
+                    let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                        .ok()
+                        .and_then(|text| serde_json::from_str(&text).ok())
+                        .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                    if let Some(records) = value["records"].as_array_mut() {
+                        records.retain(|record| {
+                            !(record["project"] == project_id
+                                && record["destination"] == destination)
+                        });
+                    }
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::write(&store_file, serde_json::to_string(&value).unwrap()).unwrap();
+                    std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    serde_json::json!({
+                        "reply": "revoke-record",
+                        "v": 5,
+                        "outcome": {
+                            "Completed": {
+                                "removed": "Removed",
+                                "result": {
+                                    "Revoked": {
+                                        "destination": "tcp://[203.0.113.10/32]:443",
+                                        "scope": "All",
+                                        "revision": 3,
+                                        "still_effective": false
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let eager =
+        open_sessions_for_route_at_state_root(&project, &route, root.path()).expect("eager open");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view, NOW, route)
+        .expect("the production context")
+        .with_state_root(root.path());
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err)).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|line| line.contains("\"op\":\"list\"")),
+        "the fixture peer was probed by discovery: {requests:?}"
+    );
+    let revoke_records: Vec<&String> = requests
+        .iter()
+        .filter(|line| line.contains("\"op\":\"revoke-record\""))
+        .collect();
+    assert_eq!(
+        revoke_records.len(),
+        1,
+        "row:revoke-record-orchestration-bypasses-serialized exactly one v5 revoke-record request: {requests:?}"
+    );
+    let line = revoke_records[0];
+    assert!(
+        line.contains("\"v\":5") && line.contains("\"scope\":\"all\""),
+        "row:revoke-record-orchestration-bypasses-serialized v5 all request: {line}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|line| !line.contains("\"op\":\"revoke\"")),
+        "row:revoke-record-orchestration-bypasses-serialized no v2 revoke request: {requests:?}"
+    );
+    let fresh = live_view(root.path());
+    assert!(
+        fresh
+            .allowances()
+            .entries()
+            .iter()
+            .all(|entry| entry.destination() != &destination),
+        "row:revoke-record-orchestration-bypasses-serialized the seeded record was deleted"
+    );
+    let fresh_destinations: Vec<String> = fresh
+        .allowances()
+        .entries()
+        .iter()
+        .map(|entry| entry.destination().to_string())
+        .collect();
+    assert!(
+        fresh
+            .allowances()
+            .entries()
+            .iter()
+            .any(|entry| entry.destination() == &unrelated),
+        "unrelated record preserved: {fresh_destinations:?} notice={:?} raw={}",
+        fresh.notice(),
+        std::fs::read_to_string(&store_file).unwrap()
+    );
+    let fresh_store: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&store_file).unwrap()).unwrap();
+    assert!(
+        fresh_store["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["project"] == other_project_id
+                && record["destination"] == destination.to_string()),
+        "the same destination under the second project survived the fake delete"
+    );
+    assert_eq!(
+        status, 0,
+        "row:revoke-record-orchestration-bypasses-serialized {out}{err}"
+    );
+    assert!(out.contains("revoked tcp://[203.0.113.10/32]:443"), "{out}");
+    responder.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doubled_entry_outside_the_window_still_names_no_command() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut row = snapshot(
+        "0a1b2c3d",
+        NOW - 5 * 24 * 60 * 60 * 1000,
+        vec![
+            entry("deadbeef", address("203.0.113.10", 443), NOW - 1_000),
+            entry(
+                "deadbeef",
+                address("203.0.113.10", 443),
+                NOW - 3 * 24 * 60 * 60 * 1000,
+            ),
+        ],
+    );
+    row.ended_ms = Some(NOW - 2 * 24 * 60 * 60 * 1000);
+    dir.write(&row, NOW).unwrap();
+    let (status, out, _) = run_logged(&dir, table_args()).await;
+    assert_eq!(status, 0, "{out}");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("deadbeef"))
+        .unwrap_or_else(|| panic!("a visible row: {out}"));
+    assert!(
+        line.contains("recorded twice in this session, so no command can name it"),
+        "the duplicate outside the window still disables the visible row's command: {line}"
+    );
+    let args = Args {
+        command: None,
+        session: Some("0a1b2c3d".to_owned()),
+        all: false,
+    };
+    let (status, named, _) = run_logged(&dir, args).await;
+    assert_eq!(status, 0, "{named}");
+    assert_eq!(
+        named
+            .lines()
+            .filter(|line| line.starts_with("deadbeef"))
+            .count(),
+        2,
+        "the named report shows both entries: {named}"
+    );
+    for line in named.lines().filter(|line| line.starts_with("deadbeef")) {
+        assert!(
+            line.contains("recorded twice in this session, so no command can name it"),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_project_revoke_deletes_the_launcher_store_record_through_op_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture(root.path(), Some(updater.handle())).await;
+    let id = ingest_denial(&live);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, true), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(live_view(root.path()).allowances().len(), 1);
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("the project record was deleted"), "{out}");
+    assert_eq!(live_view(root.path()).allowances().len(), 0);
+    assert!(live.allowances().snapshot().project.is_empty());
+    live.finish().await;
+}
+
+fn remove_sessions_after_open(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disappearance_after_open_before_enumeration_refuses_and_keeps_seeded_record() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record
+        .record(
+            &crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap(),
+            1_000,
+        )
+        .await
+        .expect("a seeded record");
+    let dir = session_dir(root.path());
+    assert!(dir.path().exists());
+    crate::session_control::set_prepare_after_open_hook_for_tests(Some(remove_sessions_after_open));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_prepare_after_open_hook_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("session selection is uncertain"),
+        "a directory lost after open is not offline: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().len(),
+        1,
+        "the seeded record must remain"
+    );
+}
+
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("sink closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("sink closed"))
+    }
+}
+
+fn durable_revoke_args(destination: &str, project: bool, session_only: bool) -> Args {
+    Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: destination.to_owned(),
+            project,
+            session_only,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warning_write_failure_aborts_before_v5_mutation() {
+    for failing_sink in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let project = live_project(root.path());
+        let view = live_view(root.path());
+        let destination =
+            crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+        crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+            .record(&destination, 1_000)
+            .await
+            .expect("a seeded record");
+        let dir = session_dir(root.path());
+        let record = dir.record();
+        std::fs::write(&record, "{\"v\":99,\"evicted_sessions\":0,\"sessions\":[]}").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let id = SessionId::parse("aaaaaaaa").unwrap();
+        let socket = dir.socket_path(&id);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&requests);
+        let project_id = crate::image_pin::ProjectId::of(&project)
+            .as_str()
+            .to_owned();
+        let store_file = root.path().join("allowances-store/allowances.json");
+        let responder = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured);
+                let project_id = project_id.clone();
+                let store_file = store_file.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let mut line = String::new();
+                    {
+                        let mut reader = tokio::io::BufReader::new(&mut stream);
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                    }
+                    captured.lock().unwrap().push(line.trim_end().to_owned());
+                    let reply = if line.contains("\"op\":\"list\"") {
+                        let snapshot =
+                            serde_json::to_value(snapshot("aaaaaaaa", NOW - 10_000, vec![]))
+                                .unwrap();
+                        serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                    } else if line.contains("\"op\":\"revoke-record\"") {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let destination = request["destination"].as_str().unwrap();
+                        let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                            .ok()
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                        if let Some(records) = value["records"].as_array_mut() {
+                            records.retain(|record| {
+                                !(record["project"] == project_id
+                                    && record["destination"] == destination)
+                            });
+                        }
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::write(&store_file, serde_json::to_string(&value).unwrap())
+                            .unwrap();
+                        std::fs::set_permissions(
+                            &store_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .unwrap();
+                        serde_json::json!({
+                            "reply": "revoke-record",
+                            "v": 5,
+                            "outcome": {
+                                "Completed": {
+                                    "removed": "Removed",
+                                    "result": {
+                                        "Revoked": {
+                                            "destination": "tcp://[203.0.113.10/32]:443",
+                                            "scope": "All",
+                                            "revision": 3,
+                                            "still_effective": false
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        let args = Args {
+            command: Some(AccessSubcommand::Revoke(RevokeArgs {
+                destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+                project: false,
+                session_only: false,
+                session: Some("aaaaaaaa".to_owned()),
+            })),
+            session: None,
+            all: false,
+        };
+        let route = command_route(&args);
+        let eager = open_sessions_for_route(&project, &route).expect("the eager open decision");
+        assert!(eager.is_none());
+        let view_after = live_view(root.path());
+        let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+            .unwrap()
+            .with_state_root(root.path());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        if failing_sink {
+            let mut failing = FailingWriter;
+            let error = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut failing))
+                .expect_err("the warning write failure aborts");
+            assert!(
+                format!("{error:#}").contains("writing a warning"),
+                "warning-specific error: {error:#}"
+            );
+            assert_eq!(
+                request_ops_from(&requests.lock().unwrap()),
+                ["list"],
+                "discovery only; zero mutation requests"
+            );
+            assert_eq!(
+                live_view(root.path()).allowances().entries().len(),
+                1,
+                "the seeded record remains intact"
+            );
+        } else {
+            let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+                .expect("the writable sink reaches v5");
+            assert_eq!(
+                status,
+                0,
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            assert!(
+                String::from_utf8_lossy(&err).contains("newer agent-vm"),
+                "the same warning was written before v5: {}",
+                String::from_utf8_lossy(&err)
+            );
+            assert_eq!(
+                request_ops_from(&requests.lock().unwrap()),
+                ["list", "revoke-record"],
+                "the writable control reaches v5"
+            );
+            assert!(
+                live_view(root.path()).allowances().entries().is_empty(),
+                "the control's seeded record was deleted by v5"
+            );
+        }
+        responder.abort();
+    }
+}
+
+fn request_ops_from(requests: &[String]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["op"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_preflight_failure_aborts_before_socket_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&target);
+    let view = live_view(root.path());
+    let dir = session_dir(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Allow(AllowArgs {
+            id,
+            project: false,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = project_dir_for(root.path());
+    let ctx =
+        CommandContext::with_directory(&context_project, Some(&dir), &view, NOW, route).unwrap();
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling preflight aborted the grant"
+    );
+    assert!(
+        target.allowances().snapshot().session.is_empty(),
+        "no socket grant was made after the preflight write failed"
+    );
+    assert!(view.allowances().entries().is_empty());
+    target.finish().await;
+    sibling.finish().await;
+}
+
+fn project_dir_for(root: &Path) -> crate::project::ProjectDir {
+    live_project(root)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_only_preflight_failure_aborts_before_v2_revoke() {
+    let root = tempfile::tempdir().unwrap();
+    let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&target);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, false), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    let before = target.allowances().snapshot();
+    assert!(!before.session.is_empty());
+    let dir = session_dir(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(target.id().as_str().to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = project_dir_for(root.path());
+    let ctx =
+        CommandContext::with_directory(&context_project, Some(&dir), &view, NOW, route).unwrap();
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling preflight aborted the v2 revoke"
+    );
+    assert_eq!(
+        target.allowances().snapshot(),
+        before,
+        "no v2 revoke was sent after the preflight write failed"
+    );
+    target.finish().await;
+    sibling.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5_output_failure_happens_after_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture(root.path(), Some(updater.handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&live);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, true), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(live_view(root.path()).allowances().entries().len(), 1);
+    let sibling_before = sibling.allowances().snapshot();
+    let view = live_view(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: Some(live.id().as_str().to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = live_project(root.path());
+    let dir = open_sessions_for_route(&context_project, &route).unwrap();
+    let ctx = CommandContext::with_directory(&context_project, dir.as_ref(), &view, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(result.is_err(), "the failed output after the v5 attempt");
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the v5 deletion had already happened"
+    );
+    assert!(
+        live.allowances().snapshot().project.is_empty(),
+        "the target's live project entry was revoked"
+    );
+    assert_eq!(
+        sibling.allowances().snapshot(),
+        sibling_before,
+        "the live sibling policy is unchanged"
+    );
+    live.finish().await;
+    sibling.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5_stdout_ordering_with_live_sibling_traces_requests_and_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[198.51.100.44/32]:443").unwrap();
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record.record(&destination, 1_000).await.unwrap();
+    record.record(&unrelated, 1_000).await.unwrap();
+    let dir = session_dir(root.path());
+    let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let project_id = crate::image_pin::ProjectId::of(&project)
+        .as_str()
+        .to_owned();
+    let store_file = root.path().join("allowances-store/allowances.json");
+    let mut handles = Vec::new();
+    for (id, mutation) in [("aaaaaaaa", true), ("bbbbbbbb", false)] {
+        let socket = dir.socket_path(&SessionId::parse(id).unwrap());
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let captured = Arc::clone(&requests);
+        let peer_id = id.to_owned();
+        let project_id = project_id.clone();
+        let store_file = store_file.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured);
+                let peer_id = peer_id.clone();
+                let project_id = project_id.clone();
+                let store_file = store_file.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let mut line = String::new();
+                    {
+                        let mut reader = tokio::io::BufReader::new(&mut stream);
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                    }
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((peer_id.clone(), line.trim_end().to_owned()));
+                    let reply = if line.contains("\"op\":\"list\"") {
+                        let snapshot =
+                            serde_json::to_value(snapshot(id, NOW - 10_000, vec![])).unwrap();
+                        serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                    } else if mutation && line.contains("\"op\":\"revoke-record\"") {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let destination = request["destination"].as_str().unwrap();
+                        let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                            .ok()
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                        if let Some(records) = value["records"].as_array_mut() {
+                            records.retain(|record| {
+                                !(record["project"] == project_id
+                                    && record["destination"] == destination)
+                            });
+                        }
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::write(&store_file, serde_json::to_string(&value).unwrap())
+                            .unwrap();
+                        std::fs::set_permissions(
+                            &store_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .unwrap();
+                        serde_json::json!({
+                            "reply": "revoke-record",
+                            "v": 5,
+                            "outcome": {
+                                "Completed": {
+                                    "removed": "Removed",
+                                    "result": {
+                                        "Revoked": {
+                                            "destination": "tcp://[203.0.113.10/32]:443",
+                                            "scope": "Project",
+                                            "revision": 3,
+                                            "still_effective": false
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        }));
+    }
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: Some("aaaaaaaa".to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let eager = open_sessions_for_route(&project, &route).unwrap();
+    let view_after = live_view(root.path());
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(result.is_err(), "the failed sibling write happens after v5");
+    let requests = requests.lock().unwrap().clone();
+    let target: Vec<String> = requests
+        .iter()
+        .filter(|(id, _)| id == "aaaaaaaa")
+        .map(|(_, line)| line.clone())
+        .collect();
+    let sibling: Vec<String> = requests
+        .iter()
+        .filter(|(id, _)| id == "bbbbbbbb")
+        .map(|(_, line)| line.clone())
+        .collect();
+    assert_eq!(
+        request_ops_from(&target),
+        ["list", "revoke-record"],
+        "target list then one v5: {target:?}"
+    );
+    assert_eq!(
+        request_ops_from(&sibling),
+        ["list"],
+        "sibling list only: {sibling:?}"
+    );
+    let remaining = live_view(root.path());
+    assert!(
+        remaining
+            .allowances()
+            .entries()
+            .iter()
+            .all(|entry| entry.destination() != &destination),
+        "target record deleted before render"
+    );
+    assert!(
+        remaining
+            .allowances()
+            .entries()
+            .iter()
+            .any(|entry| entry.destination() == &unrelated),
+        "unrelated record preserved"
+    );
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_fallback_delete_happens_before_render() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let dir = session_dir(root.path());
+    for id in ["aaaaaaaa", "bbbbbbbb"] {
+        let mut ended = snapshot(id, NOW - 10_000, vec![]);
+        ended.ended_ms = Some(NOW - 1_000);
+        dir.write(&ended, NOW).unwrap();
+    }
+    let args = durable_revoke_args("tcp://[203.0.113.10/32]:443", false, false);
+    let route = command_route(&args);
+    let eager = open_sessions_for_route(&project, &route).unwrap();
+    assert!(eager.is_none());
+    let view_after = live_view(root.path());
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling output happens after delete"
+    );
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the direct delete happened before rendering the ended siblings"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_stopped_writer_renders_bounded_store_only_message() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let huge = format!("{}{}", "é".repeat(3_000), "a".repeat(3_000));
+    crate::allowances::set_forget_stopped_for_tests(Some(&huge));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::allowances::set_forget_stopped_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains(
+            "could not confirm deleting the project record for tcp://[203.0.113.10/32]:443"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "no live session was contacted, so the project record may or may not have been deleted"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("Stopping the session"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(
+        err.len() < 12_000,
+        "the local cause was bounded: {} bytes",
+        err.len()
+    );
+    assert!(
+        err.contains("..."),
+        "the bounded cause is marked cut: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().entries().len(),
+        1,
+        "the stopped delete left the record unconfirmed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_pending_durable_receipt_uses_real_launcher_split_seam() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let view = live_view(root.path());
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let view = live_view(root.path());
+    let adopted = view.allowances().entries().to_vec();
+    let session = ProjectSession::at_state_root(&project, root.path());
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    let live = crate::session_control::LiveSession::start(
+        &session,
+        crate::session_control::LiveSetup {
+            project: &project,
+            store: view.store_handle(),
+            plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &adopted,
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    );
+    let queued = live
+        .allowances()
+        .grant(
+            Some("udp://[203.0.113.9/32]:53"),
+            crate::allowances::AllowanceScope::Session,
+            2_000,
+        )
+        .await;
+    assert!(
+        matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+    let updater = Arc::new(|_policy: microsandbox::NetworkPolicy| {
+        Box::pin(async move { Ok(2u64) })
+            as futures::future::BoxFuture<'static, microsandbox::MicrosandboxResult<u64>>
+    });
+    assert!(
+        live.allowances().attach_updater(updater),
+        "the split seam has queued boot work"
+    );
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment"),
+        "{err}"
+    );
+    assert!(err.contains("(the project record was deleted)"), "{err}");
+    assert!(!err.contains("nothing changed"), "{err}");
+    assert!(live_view(root.path()).allowances().entries().is_empty());
+    live.finish().await;
+}
+
+fn remove_discover_placeholder(path: &Path) {
+    if path.file_name().and_then(|name| name.to_str()) == Some("deadbeef.sock") {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_scan_with_responsive_peer_warns_and_refuses_unqualified() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let dir = session_dir(root.path());
+    std::fs::write(dir.path().join("deadbeef.sock"), b"placeholder").unwrap();
+    crate::session_control::set_discover_before_metadata_hook_for_tests(Some(
+        remove_discover_placeholder,
+    ));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_discover_before_metadata_hook_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("warning: could not examine an entry"),
+        "the strict directory notice is emitted before dispatch: {err}"
+    );
+    assert!(
+        err.contains("sessions directory only partially enumerated"),
+        "the refusal names the unhealthy observation even with a validated peer: {err}"
+    );
+    assert!(
+        err.contains(&format!("session {} (running)", live.id().as_str())),
+        "the validated peer is still named: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().entries().len(),
+        1,
+        "the partial-scan refusal deleted nothing"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_validated_peer_targets_on_partial_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let dir = session_dir(root.path());
+    std::fs::write(dir.path().join("deadbeef.sock"), b"placeholder").unwrap();
+    crate::session_control::set_discover_before_metadata_hook_for_tests(Some(
+        remove_discover_placeholder,
+    ));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: Some(live.id().as_str().to_owned()),
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_discover_before_metadata_hook_for_tests(None);
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        err.contains("warning: could not examine an entry"),
+        "a named validated peer still emits the partial scan warning: {err}"
+    );
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the named validated peer's v5 delete proceeded"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn genuine_lock_unopenable_remedy_survives_v5_remote_refusal() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("allowances-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = store_dir.join("allowances.lock");
+    std::fs::create_dir(&lock).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let destination = "tcp://[203.0.113.10/32]:443";
+    let granted = live
+        .allowances()
+        .grant(
+            Some(destination),
+            crate::allowances::AllowanceScope::Session,
+            NOW,
+        )
+        .await;
+    assert!(
+        matches!(granted, crate::allowances::GrantResult::Applied { .. }),
+        "{granted:?}"
+    );
+    let before = live.allowances().snapshot();
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: destination.to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.starts_with("could not delete the project record: "),
+        "{err}"
+    );
+    assert!(
+        err.contains("waiting will not help, so check that directory's permissions"),
+        "the genuine full remedy was preserved: {err}"
+    );
+    assert!(
+        err.len() > 200,
+        "the full LockUnopenable remedy is longer than the nested cause budget: {} bytes",
+        err.len()
+    );
+    assert_eq!(
+        live.allowances().snapshot(),
+        before,
+        "no live change after store refusal"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_rendering_keeps_v2_bytes_and_scopes_the_absent_suffix() {
+    let id = SessionId::parse("aaaaaaaa").unwrap();
+    let destination = "tcp://[203.0.113.10/32]:443";
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        false,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Session,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "v2 unconfirmed writes no stdout");
+    let v2 = String::from_utf8(err).unwrap();
+    assert_eq!(
+        v2,
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances; nothing changed \\xe2\\x80\\x94 retry in a moment. Stopping the session is the guaranteed hard cut\n"
+        ),
+        "complete v2 stderr bytes"
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        true,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment (the project record was deleted). Stopping the session is the guaranteed hard cut\n"
+        )
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment (no project record named it). Stopping the session is the guaranteed hard cut\n"
+        )
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::RuntimeFailed {
+                message: "boom".to_owned(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the runtime could not apply the change (boom). Stopping the session is the guaranteed hard cut\n"
+        ),
+        "non-BootPending absent receipt keeps the historical suffix"
+    );
 }
