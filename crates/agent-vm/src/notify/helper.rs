@@ -868,6 +868,7 @@ struct ReconciledRow {
     surface: Surface,
     attempts: BTreeMap<Ordinal, ReconciledAttempt>,
     cut_floors: RowLaneFloors,
+    ignore_floors: RowLaneFloors,
 }
 
 struct ReconciledFinal {
@@ -890,6 +891,10 @@ fn coverage_ordinals(lanes: &LaneSet) -> Vec<Ordinal> {
 }
 
 fn attempt_cut_excluded(lane: &LaneKey, ordinal: Ordinal, floors: &RowLaneFloors) -> bool {
+    matches!(lane, LaneKey::Name(_)) && floors.name.is_some_and(|floor| ordinal <= floor)
+}
+
+fn attempt_ignore_excluded(lane: &LaneKey, ordinal: Ordinal, floors: &RowLaneFloors) -> bool {
     matches!(lane, LaneKey::Name(_)) && floors.name.is_some_and(|floor| ordinal <= floor)
 }
 
@@ -928,6 +933,7 @@ fn apply_final_journal(
             surface: row.surface,
             attempts,
             cut_floors: row.cut_floors,
+            ignore_floors: row.ignore_floors,
         });
     }
     let mut suppressed: Vec<Allowance> = Vec::new();
@@ -1001,6 +1007,10 @@ fn apply_final_journal(
                                         &attempt.lane,
                                         *ordinal,
                                         &row.cut_floors,
+                                    ) || attempt_ignore_excluded(
+                                        &attempt.lane,
+                                        *ordinal,
+                                        &row.ignore_floors,
                                     ) {
                                         attempt.state = FrozenState::Excluded;
                                     } else {
@@ -1499,8 +1509,21 @@ impl Driver {
     fn retire_affected_row(&mut self, id: &str, reason: Option<QuietReason>) {
         self.seen.remove(id);
         self.destinations.remove(id);
+        let reason = reason.unwrap_or(QuietReason::Cut);
+        if reason == QuietReason::Ignored {
+            self.retire_affected_row_ignored(id);
+            return;
+        }
+        self.coalescer.on_affected_quiet(id, reason, std_now());
+    }
+
+    fn retire_affected_row_ignored(&mut self, id: &str) {
+        let handed_off_post = self.pending.as_ref().is_some_and(|pending| {
+            pending.kind == OpKind::Post && pending.coverage.iter().any(|row| row.id == id)
+        });
+        let keep_context = handed_off_post || self.coalescer.entry_alerted(id);
         self.coalescer
-            .on_affected_quiet(id, reason.unwrap_or(QuietReason::Cut), std_now());
+            .on_affected_quiet_ignored(id, keep_context, std_now());
     }
 
     fn mark_affected_incomplete(&mut self, id: &str, reason: IncompleteReason) {
@@ -1942,6 +1965,7 @@ impl Driver {
                     EventPayload::Update { raw, .. } => raw.rev,
                     EventPayload::CutBatch { rev, .. } => rev.get(),
                     EventPayload::Withdraw { rev, .. } => rev.get(),
+                    EventPayload::IgnoreBatch { rev, .. } => rev.get(),
                 };
                 self.reader_rev = self.reader_rev.max(Revision(rev));
                 self.reader_pub_seq = self.reader_pub_seq.max(published.pub_seq);
@@ -1972,6 +1996,11 @@ impl Driver {
                             for change in changes {
                                 self.apply_row_change(change);
                             }
+                        }
+                    }
+                    EventPayload::IgnoreBatch { changes, .. } => {
+                        for change in changes {
+                            self.apply_row_change(change);
                         }
                     }
                 }
@@ -2654,20 +2683,21 @@ impl Driver {
             payload.id, self.banner_id,
             "one banner per session: the remove path names the same ID"
         );
+        #[cfg(test)]
+        helper_test_gates::hit(helper_test_gates::Point::AfterStagingBeforeHandoff).await;
 
         // Recheck every included row's current presentation via O(1) lookup
         // after the spawn await (including a row staged Legacy that became
         // affected during the wait). Unaffected Legacy rows pass unchanged.
         let mut candidates: Vec<(String, LaneSet, Option<Allowance>, Option<Allowance>)> =
             Vec::new();
-        let mut rechecked: Vec<(String, Option<PresentedEntry>)> = Vec::new();
+        let mut legacy_ids: Vec<String> = Vec::new();
         let mut invalid = false;
         let now_std = std_now();
         self.refusals.with_live(|session| {
             for row in &coverage {
                 if row.lanes.is_empty() {
                     // Passive delivered context is not a handoff subject.
-                    rechecked.push((row.id.clone(), None));
                     continue;
                 }
                 let mut entry = session
@@ -2694,11 +2724,15 @@ impl Driver {
                     None => {
                         if self.coalescer.entry_is_affected(&row.id) {
                             invalid = true;
+                        } else {
+                            legacy_ids.push(row.id.clone());
                         }
                     }
                     Some(RowPresentation::Legacy(_)) => {
                         if self.coalescer.entry_is_affected(&row.id) {
                             invalid = true;
+                        } else {
+                            legacy_ids.push(row.id.clone());
                         }
                     }
                     Some(RowPresentation::Presented(presented)) => {
@@ -2720,7 +2754,6 @@ impl Driver {
                         invalid = true;
                     }
                 }
-                rechecked.push((row.id.clone(), entry));
             }
         });
         // Evaluate the locking `LiveAllowances::offer` outside the live lock:
@@ -2741,92 +2774,121 @@ impl Driver {
             }
         }
         if invalid {
+            let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
             self.refusals.with_live(|session| {
                 if let Some(book) = session.book_mut() {
                     book.release_op(Surface::Desktop, op);
                 }
+                for id in &ids {
+                    let _ = session.refresh_affected_presentation(
+                        Surface::Desktop,
+                        id,
+                        now_std,
+                        crate::notify::coalesce::CUT_BACKSTOP,
+                    );
+                }
             });
             self.coalescer.on_post_failed(op, &coverage);
-            for (id, entry) in rechecked {
-                if entry.is_some() {
-                    self.apply_presentation_entry(&id, entry);
-                }
-            }
+            self.consume_live_presentations(&ids);
             self.record_cold_desktop();
             return PostOutcome::Retry;
         }
 
-        // Affected rows: authoritative-answer fence (allowances state -> live
-        // lock) plus cut-vs-answer try_begin_handoff before seq/send. Legacy
-        // unaffected rows bypass this entirely (T12 Post->Remove window).
-        if !handoff.is_empty() {
-            let destinations: Vec<Allowance> = handoff
-                .iter()
-                .filter_map(|(_, _, destination)| destination.clone())
-                .collect();
-            let handoff_commit = handoff.clone();
-            match fence_affected_handoff(
-                &self.allowances,
-                &self.refusals,
-                &destinations,
-                |session| {
-                    if let Some(book) = session.book_mut() {
-                        for (id, lanes, _) in &handoff_commit {
-                            if !matches!(
-                                book.try_begin_handoff(Surface::Desktop, id, op, lanes),
-                                crate::refusal::announcement::HandoffOutcome::Committed { .. }
-                            ) {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                },
-            ) {
-                FenceOutcome::Answered => {
-                    self.refusals.with_live(|session| {
-                        if let Some(book) = session.book_mut() {
-                            book.release_op(Surface::Desktop, op);
-                        }
-                    });
-                    self.coalescer.on_post_failed(op, &coverage);
-                    for destination in &destinations {
-                        let ids: Vec<String> = self
-                            .coalescer
-                            .destination_snapshot()
-                            .into_iter()
-                            .filter(|(_, d)| d == destination)
-                            .map(|(id, _)| id)
-                            .collect();
-                        for id in &ids {
-                            self.record_answer_receipt_for(
-                                id,
-                                Some(destination.clone()),
-                                AllowanceScope::Session,
-                                AnswerKind::AlreadyAnswered,
-                                Some(destination.clone()),
-                                false,
-                            );
-                        }
-                        self.coalescer.on_answered_destination(destination);
-                    }
-                    let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
-                    self.refresh_affected_rows(&ids);
-                    return PostOutcome::Retry;
+        #[cfg(test)]
+        helper_test_gates::hit(helper_test_gates::Point::BeforeHandoffCommit).await;
+
+        // One locked handoff for every included row: authoritative-answer fence,
+        // row validation and the atomic batch commit happen under the same live
+        // lock before seq/send. Legacy-only posts take the same fence, so an
+        // ignore cannot land between recheck and send.
+        let destinations: Vec<Allowance> = handoff
+            .iter()
+            .filter_map(|(_, _, destination)| destination.clone())
+            .collect();
+        let handoff_commit = handoff.clone();
+        let legacy_commit = legacy_ids.clone();
+        let expected_lanes: Vec<(String, LaneSet)> = coverage
+            .iter()
+            .map(|row| (row.id.clone(), row.lanes.clone()))
+            .collect();
+        match fence_affected_handoff(&self.allowances, &self.refusals, &destinations, |session| {
+            for (id, lanes) in &expected_lanes {
+                if lanes.is_empty() {
+                    continue;
                 }
-                FenceOutcome::Committed(false) => {
-                    self.refusals.with_live(|session| {
-                        if let Some(book) = session.book_mut() {
-                            book.release_op(Surface::Desktop, op);
-                        }
-                    });
-                    self.coalescer.on_post_failed(op, &coverage);
-                    let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
-                    self.refresh_affected_rows(&ids);
-                    return PostOutcome::Retry;
+                let entry = session.surface_presentation(Surface::Desktop, id);
+                if legacy_commit.iter().any(|legacy| legacy == id) {
+                    if entry.is_some_and(|entry| {
+                        !matches!(entry.presentation, RowPresentation::Legacy(_))
+                    }) {
+                        return false;
+                    }
+                    continue;
                 }
-                FenceOutcome::Committed(true) => {}
+                let Some(entry) = entry else {
+                    return false;
+                };
+                let RowPresentation::Presented(presented) = &entry.presentation else {
+                    return false;
+                };
+                if presented.lanes != *lanes
+                    || !session.raw_offer_agrees(id, presented.authority.raw.as_ref())
+                {
+                    return false;
+                }
             }
+            let Some(book) = session.book_mut() else {
+                return true;
+            };
+            let rows: Vec<(String, LaneSet)> = handoff_commit
+                .iter()
+                .map(|(id, lanes, _)| (id.clone(), lanes.clone()))
+                .collect();
+            book.try_begin_handoff_rows(Surface::Desktop, op, &rows)
+        }) {
+            FenceOutcome::Answered => {
+                self.refusals.with_live(|session| {
+                    if let Some(book) = session.book_mut() {
+                        book.release_op(Surface::Desktop, op);
+                    }
+                });
+                self.coalescer.on_post_failed(op, &coverage);
+                for destination in &destinations {
+                    let ids: Vec<String> = self
+                        .coalescer
+                        .destination_snapshot()
+                        .into_iter()
+                        .filter(|(_, d)| d == destination)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for id in &ids {
+                        self.record_answer_receipt_for(
+                            id,
+                            Some(destination.clone()),
+                            AllowanceScope::Session,
+                            AnswerKind::AlreadyAnswered,
+                            Some(destination.clone()),
+                            false,
+                        );
+                    }
+                    self.coalescer.on_answered_destination(destination);
+                }
+                let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+                self.refresh_affected_rows(&ids);
+                return PostOutcome::Retry;
+            }
+            FenceOutcome::Committed(false) => {
+                self.refusals.with_live(|session| {
+                    if let Some(book) = session.book_mut() {
+                        book.release_op(Surface::Desktop, op);
+                    }
+                });
+                self.coalescer.on_post_failed(op, &coverage);
+                let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+                self.refresh_affected_rows(&ids);
+                return PostOutcome::Retry;
+            }
+            FenceOutcome::Committed(true) => {}
         }
         #[cfg(test)]
         helper_test_gates::hit(helper_test_gates::Point::AfterHandoffBeforeSend).await;
@@ -3643,17 +3705,27 @@ pub(crate) mod helper_test_gates {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Point {
+        AfterStagingBeforeHandoff,
+        BeforeHandoffCommit,
         AfterHandoffBeforeSend,
     }
 
     static GATES: AsyncRegistry<Point> = Mutex::new(Vec::new());
 
+    // Keyed by the test thread: #[tokio::test] driver tasks run on the same
+    // current-thread runtime, so parallel tests arming the same point never block
+    // each other's driver.
+    fn thread_target() -> String {
+        format!("{:?}", std::thread::current().id())
+    }
+
     pub(crate) fn arm(point: Point) -> Arc<AsyncGate> {
-        arm_async(&GATES, point, None)
+        arm_async(&GATES, point, Some(&thread_target()))
     }
 
     pub(crate) async fn hit(point: Point) {
-        hit_async(&GATES, point, None).await;
+        let target = thread_target();
+        hit_async(&GATES, point, Some(&target)).await;
     }
 }
 

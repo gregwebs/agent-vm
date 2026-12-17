@@ -2210,6 +2210,50 @@ mod tests {
         }
     }
 
+    /// Ignore/unignore are session-only: store and record-id flags are refused.
+    #[test]
+    fn access_ignore_and_unignore_reject_project_session_only_and_record_id() {
+        let _env = crate::test_env::guard();
+        use clap::Parser as _;
+        for argv in [
+            vec!["agent-vm", "access", "ignore", "abcdef01", "--project"],
+            vec!["agent-vm", "access", "ignore", "abcdef01", "--session-only"],
+            vec![
+                "agent-vm",
+                "access",
+                "ignore",
+                "abcdef01",
+                "--record-id",
+                "aa",
+            ],
+            vec!["agent-vm", "access", "unignore", "x.example", "--project"],
+            vec![
+                "agent-vm",
+                "access",
+                "unignore",
+                "x.example",
+                "--session-only",
+            ],
+            vec![
+                "agent-vm",
+                "access",
+                "unignore",
+                "x.example",
+                "--record-id",
+                "aa",
+            ],
+        ] {
+            let error = Cli::try_parse_from(argv.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{argv:?} must be refused"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{argv:?}: {error}"
+            );
+        }
+    }
+
     /// The published reference is the only place a new flag becomes findable.
     ///
     /// Every long option clap accepts, on any command and at any depth, must be

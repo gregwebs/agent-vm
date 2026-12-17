@@ -24,10 +24,16 @@ notification helper and connection listing are **not** decided here.
 > with its own text: `Hint` carries the line and `HintRelay::bytes()` frames that
 > line rather than one fixed frame. The refusal hint's text and rule are unchanged.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** The hint still
-> fires once per session, but an **ignored destination**'s refusal does not fire it
-> and does not use it up: the line goes to the first refusal that is not ignored.
-> The row is still recorded and still listed.
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #916).** The hint
+> still fires once per session, but an **ignored destination**'s refusal does not
+> fire it and does not use it up: the line goes to the first refusal that is not
+> ignored. The row is still recorded and still listed. A session-only ignore
+> (`access ignore`) cancels an owed, uncommitted hint ticket and leaves the hint
+> unspent; a `Committed`/`Claimed` hint is terminal and untouched. A routed hint
+> whose generation was cancelled before the writer takes it writes no bytes and
+> the epilogue prints nothing. No new hint is armed until a non-ignored refusal;
+> the hint line text is unchanged and excluded attempts never supply count,
+> witness, site or name facts.
 
 
 The runtime records every refused egress decision in

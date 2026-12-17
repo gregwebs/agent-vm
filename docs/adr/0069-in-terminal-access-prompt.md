@@ -20,10 +20,18 @@ of the grant path, `grant_unless_answered`, and the answers wakeup).
 > rule is what decides whether a banner is owed at all. Nothing in this ADR's own
 > behaviour changes.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
-> destination**'s refusal never becomes a question, and a question's count is the
-> announced attempts only. An all-ignored entry is never even baselined, so nothing
-> about it reaches the notifier through this prompt's signals.
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #916).** An
+> **ignored destination**'s refusal never becomes a question, and a question's
+> count is the announced attempts only. An all-ignored entry is never even
+> baselined, so nothing about it reaches the notifier through this prompt's
+> signals. A session-only ignore cancels a queued or pre-Enter solely-named
+> question before its Enter frame is accepted by the writer: covered attempts
+> become `Excluded{Ignore}` (never `Withdrawn`/`Owed`), held bytes are released in
+> order, no `Declined`/`Shown` signal is emitted and the hint is not claimed. A
+> mixed-coverage question stays alive and recomposes to unnamed attempts. Once the
+> writer accepts the Enter frame the question is past the commit boundary and
+> stays visible/answerable; a later close without an answer maps ignored attempts
+> to `Excluded{Ignore}`. No new answer key is added.
 
 ## Context
 

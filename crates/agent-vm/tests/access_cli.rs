@@ -692,17 +692,13 @@ mod control_socket {
         /// at: an op belongs to the version that introduced it (#631).
         pub fn request_at(&self, op: &str, version: u32) -> String {
             let wanted = format!("\"op\":\"{op}\"");
+            let version_wanted = format!("\"v\":{version}");
             let matches: Vec<String> = self
                 .requests()
                 .into_iter()
-                .filter(|line| line.contains(&wanted))
+                .filter(|line| line.contains(&wanted) && line.contains(&version_wanted))
                 .collect();
-            assert_eq!(matches.len(), 1, "{op} requests: {matches:?}");
-            assert!(
-                matches[0].contains(&format!("\"v\":{version}")),
-                "a v{version} request: {}",
-                matches[0]
-            );
+            assert_eq!(matches.len(), 1, "{op} v{version} requests: {matches:?}");
             matches[0].clone()
         }
     }
@@ -728,6 +724,19 @@ mod control_socket {
         let mut line = String::new();
         reader.read_line(&mut line)?;
         requests.lock().unwrap().push(line.trim_end().to_owned());
+        // The fixture scripts v4-only launchers: a v5 ignores request meets the
+        // real pre-v5 answer, then the client falls back to v4.
+        if line.contains("\"op\":\"ignores\"")
+            && line.contains("\"v\":5")
+            && replies.ignores.contains("\"v\":4")
+        {
+            let mut writer = &stream;
+            writer.write_all(
+                b"{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,4]}\n",
+            )?;
+            writer.flush()?;
+            return Ok(());
+        }
         let reply = if line.contains("\"op\":\"list\"") {
             &replies.list
         } else if line.contains("\"op\":\"allowances\"") {
@@ -2105,14 +2114,14 @@ fn ignores_reports_unknown_without_guessing_from_the_log() {
                 .to_owned(),
             "predates",
         ),
-        // A maximum above `v: 4` and no `v: 4` in the list: this launcher only
+        // A maximum above `v: 5` and no `v: 5` in the list: this launcher only
         // speaks newer versions, so upgrading this agent-vm is the right advice.
         (
-            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,5]}"
+            "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2,3,6]}"
                 .to_owned(),
             "newer",
         ),
-        // A list that includes `v: 4` while refusing it contradicts itself: that
+        // A list that includes `v: 5` while refusing it contradicts itself: that
         // is neither an older nor a newer launcher, and telling the reader to
         // upgrade would be a guess.
         (
@@ -2151,7 +2160,7 @@ fn ignores_reports_unknown_without_guessing_from_the_log() {
             !text.contains("x.example"),
             "{expected}: no rows are guessed: {text}"
         );
-        fake.request_at("ignores", 4);
+        fake.request_at("ignores", if expected == "predates" { 4 } else { 5 });
         drop(fake);
     }
 
@@ -2280,8 +2289,8 @@ fn ignores_rejects_cross_sid_and_wrong_version_before_dedup() {
             };
             assert_eq!(
                 ops(&b),
-                vec!["list", "ignores", "egress"],
-                "B's three reads, in order"
+                vec!["list", "ignores", "ignores", "egress"],
+                "B's reads: list, v5 ignores fallback, v4 ignores, egress"
             );
 
             // Naming A is 1 with its exact reason; naming B is 0.

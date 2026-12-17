@@ -95,8 +95,11 @@ Built-in commands:
 `access` subcommands: `allow <ID> [--project] [--session ID]` allows one refused
 destination; `allowances [--session ID]` lists project and session allowances;
 `egress [--session ID]` shows what a running session may reach now; `ignores
-[--session ID]` lists the destinations running sessions ignore; `revoke
-<DESTINATION> [--project] [--session-only] [--session ID]` removes an allowance.
+[--session ID]` lists the destinations running sessions ignore; `ignore <ID>
+[--session ID]` stops announcing one refused destination for this session only
+(in memory, no `--project` or store); `unignore <DESTINATION> [--session ID]`
+removes a session ignore; `revoke <DESTINATION> [--project] [--session-only]
+[--session ID]` removes an allowance.
 
 `config` subcommands: `show` prints the effective configuration; `diff
 [SOURCE...]` prints how pinned files changed (a source name, or `:dockerfile`
@@ -1226,9 +1229,12 @@ access allowances` lists the records. Details:
 ### Seeing what a session ignores
 
 `agent-vm access ignores [--session ID]` lists the destinations a running
-launch **adopted** from `ignore_egress`: one row per session, source and name,
-with the ports an applied grant already covers marked `moot`. It reads adoption,
-not inference — a name is listed even before anything refused it — and it is
+launch **adopted** from `ignore_egress` or `access ignore` (`SOURCE=session`,
+`ADOPTION=session`): one row per session, source and name, with the ports an
+applied grant already covers marked `moot`. `agent-vm access ignore <ID>` adds a
+session-only mark in memory, and `agent-vm access unignore <DESTINATION>` removes
+it; neither changes effective egress or writes a store. It reads adoption, not
+inference — a name is listed even before anything refused it — and it is
 read-only: it opens no allowance store, writes no ignore record and changes
 nothing. Without `--session` it reports the sessions it can observe, and says so:
 a launch with neither a control socket nor a retained heartbeat is invisible, and
@@ -1321,7 +1327,12 @@ and from the project log (`--session ID` narrows to one session; `--all`
 includes entries older than 24 hours). `access allow <ID> [--project]` allows
 one destination for that session, and for the project from then on with
 `--project`; `access revoke <DESTINATION>` removes an allowance. `access ignores`
-lists what running sessions ignore, before any refusal exists.
+lists what running sessions ignore, before any refusal exists. `access ignore
+<ID>` suppresses one refused destination's announcements for this session only
+(in memory; no `--project`); `access unignore <DESTINATION>` removes that session
+mark. Declared ignores report their config file path; an ignore never changes
+effective egress, and an outcome that could not be confirmed says so and advises
+a fresh re-run.
 
 A direct command launched on a terminal is asked about each refusal in place;
 elsewhere the launch prints the refusal and exits. On macOS a refusal can also

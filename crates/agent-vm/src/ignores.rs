@@ -36,16 +36,15 @@ use std::fmt;
 /// launcher unbounded memory or an unbounded doctor row.
 pub(crate) const MAX_IGNORES: usize = 64;
 
-/// The most bytes a mark adds to a row's compact encoding.
+/// The most bytes a declared mark adds to a row's compact encoding.
 ///
 /// `,"ignored":{"tool":"` (20) + a 64-byte label of escaped quote/backslash bytes
 /// (128) + `","count":` (10) + 20 digits + `}` (1). A marked row has no
 /// credential fields, so this is the whole difference between a row with a mark
-/// and the same row without one — which is why the guard in
-/// `refusal::ingest_refusal` can bound a row by its encoded length alone. The
-/// tests assert the number against a real encode rather than trusting the
-/// arithmetic. Production measures nothing in terms of it — the guard bounds the
-/// whole entry — so it exists for the tests that keep the accounting honest.
+/// and the same row without one. Session marks are never encoded in a raw row, so
+/// no production guard measures in terms of this constant: path 3 bounds the raw
+/// candidate by `MAX_ENCODED_ENTRY_BYTES` alone. The tests assert the number
+/// against a real encode rather than trusting the arithmetic.
 #[cfg(test)]
 pub(crate) const MAX_ENCODED_MARK_BYTES: usize = 179;
 
@@ -98,6 +97,10 @@ impl IgnoredName {
     /// The canonical spelling: lowercase, no trailing dot.
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    pub(crate) fn canonical(&self) -> &CanonicalHostname {
+        &self.0
     }
 }
 
@@ -216,36 +219,102 @@ pub(crate) fn first_conflict(
     })
 }
 
-/// A launch's ignored destinations, each with the tool that declared it.
+/// Where a declared ignore came from, carried so the CLI can point at the
+/// config file without loading config itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclaredSource(crate::config::ToolOrigin);
+
+impl DeclaredSource {
+    pub(crate) fn from_origin(origin: &crate::config::ToolOrigin) -> Self {
+        Self(origin.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn built_in() -> Self {
+        Self(crate::config::ToolOrigin::BuiltIn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn user(file: std::path::PathBuf) -> Self {
+        Self(crate::config::ToolOrigin::User(file))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn project(file: std::path::PathBuf) -> Self {
+        Self(crate::config::ToolOrigin::Project(file))
+    }
+
+    /// The literal source label doctor prints.
+    pub(crate) fn label(&self) -> String {
+        self.0.label()
+    }
+}
+
+/// One declared ignore: the declaring tool and where its declaration lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclaredIgnore {
+    pub(crate) tool: String,
+    pub(crate) source: DeclaredSource,
+}
+
+/// A launch's ignored destinations, each with the tool that declared it and its
+/// declaring file.
 ///
 /// The label is the *first* declaring tool in fold order, which is what `access`
 /// prints as `ignored (tool <name>)`: a name two tools ignore is still one
 /// destination with one row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DeclaredIgnores(BTreeMap<IgnoredName, String>);
+pub(crate) struct DeclaredIgnores(BTreeMap<IgnoredName, DeclaredIgnore>);
 
 impl DeclaredIgnores {
     /// Record `name` as ignored by `tool`, keeping an earlier declarer: the fold
     /// visits a root before any member, so the root's own label wins.
-    pub(crate) fn insert_first(&mut self, name: &IgnoredName, tool: &str) {
+    pub(crate) fn insert_first_with_source(
+        &mut self,
+        name: &IgnoredName,
+        tool: &str,
+        source: DeclaredSource,
+    ) {
         self.0
             .entry(name.clone())
-            .or_insert_with(|| tool.to_owned());
+            .or_insert_with(|| DeclaredIgnore {
+                tool: tool.to_owned(),
+                source,
+            });
+    }
+
+    pub(crate) fn insert_first(
+        &mut self,
+        name: &IgnoredName,
+        tool: &str,
+        origin: &crate::config::ToolOrigin,
+    ) {
+        self.insert_first_with_source(name, tool, DeclaredSource::from_origin(origin));
+    }
+
+    pub(crate) fn get(&self, name: &IgnoredName) -> Option<&DeclaredIgnore> {
+        self.0.get(name)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&IgnoredName, &DeclaredIgnore)> {
+        self.0.iter()
     }
 
     /// The tool that declared `name`, if this set ignores it. The one lookup the
     /// "is this attempt ignorable" question needs: a match returns the label
     /// `access` prints for the row.
     fn tool_for(&self, name: &CanonicalHostname) -> Option<&str> {
-        self.0.get(&IgnoredName(name.clone())).map(String::as_str)
+        self.0
+            .get(&IgnoredName(name.clone()))
+            .map(|ignore| ignore.tool.as_str())
     }
 
     /// This set then `other`: a carried `default_tools` closure adds destinations
     /// and never relabels one this launch's own closure already names.
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut merged = self.0.clone();
-        for (name, tool) in &other.0 {
-            merged.entry(name.clone()).or_insert_with(|| tool.clone());
+        for (name, ignore) in &other.0 {
+            merged.entry(name.clone()).or_insert_with(|| ignore.clone());
         }
         Self(merged)
     }
@@ -265,9 +334,10 @@ impl DeclaredIgnores {
     pub(crate) fn for_tests(pairs: &[(&str, &str)]) -> Self {
         let mut declared = Self::default();
         for (name, tool) in pairs {
-            declared.insert_first(
+            declared.insert_first_with_source(
                 &IgnoredName::parse(name).expect("a fixture ignore name"),
                 tool,
+                DeclaredSource::built_in(),
             );
         }
         declared
@@ -337,15 +407,21 @@ fn moot_suffix(ports: &[u16]) -> String {
 }
 
 mod listing;
+pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[allow(unused_imports)]
+pub(crate) use session::{
+    MAX_SESSION_IGNORES, RecordId, SessionIgnoreResult, SessionIgnoreTable, SessionUnignoreResult,
+};
 
 // The read side of #904 PR 1 — everything a client needs to ask a session what it
 // adopted and to refuse a page it cannot use — is part of this module's public
 // surface, and only these names.
 pub(crate) use listing::{AdoptedIgnore, IgnorePage};
 #[cfg(test)]
-pub(crate) use listing::{PAGE_NAMES, WireSource};
+pub(crate) use listing::{PAGE_NAMES, WireIgnore, WireSource};
 
 /// One row's mark: how many of its attempts were ignored, and which tool declared
 /// the ignore.
@@ -659,6 +735,56 @@ fn displayable_label(label: &str) -> bool {
             .any(|character| character.is_whitespace() || character.is_control())
 }
 
+/// Why a row cannot be ignored, either structurally or because the live server
+/// found no eligible Name-lane attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CannotIgnore(String);
+
+impl CannotIgnore {
+    pub(crate) fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+
+    pub(crate) fn reason(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CannotIgnore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotIgnore {}
+
+/// Offline structural precheck: derive the canonical ignore name from a row's
+/// destination when its shape can ever be a Name-lane attempt. Plain-HTTP-only
+/// rows are not rejected here because a mixed row may carry an eligible SNI
+/// attempt; the live server is authoritative.
+pub(crate) fn ignorable_name_precheck(entry: &RefusalEntry) -> Result<IgnoredName, CannotIgnore> {
+    if entry.key.kind != crate::refusal::Kind::NetworkDenial {
+        return Err(CannotIgnore::new(match entry.key.kind {
+            crate::refusal::Kind::CredentialRefusal => {
+                "a credential refusal is not an egress decision an ignore can cover"
+            }
+            crate::refusal::Kind::PolicyLock => "a policy lock cannot be ignored",
+            crate::refusal::Kind::NetworkDenial => unreachable!(),
+        }));
+    }
+    if entry.layer == "platform" {
+        return Err(CannotIgnore::new(
+            "a platform-layer refusal cannot be ignored",
+        ));
+    }
+    match &entry.key.destination {
+        Destination::Address { .. } => Err(CannotIgnore::new(IgnoreNameError::Address.to_string())),
+        Destination::Host { name, .. } | Destination::DnsName { name } => {
+            IgnoredName::parse(name).map_err(|error| CannotIgnore::new(error.to_string()))
+        }
+    }
+}
+
 /// What this attempt would be granted, if anything, asked of the very predicate
 /// `access allow` and the access prompt use.
 ///
@@ -669,6 +795,9 @@ fn displayable_label(label: &str) -> bool {
 /// so ports, sites, name sources, the platform layer, a policy lock, a credential
 /// refusal, an address and a `dns-resolver` site all get the same answer "not
 /// grantable" and therefore "not ignorable", with no second rule to drift.
+///
+/// Returns the declaring tool label when this attempt's canonical hostname is
+/// ignored by a declaration.
 pub(crate) fn ignored_by<'a>(
     set: &'a DeclaredIgnores,
     key: &EntryKey,

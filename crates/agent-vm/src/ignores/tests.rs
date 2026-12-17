@@ -305,7 +305,7 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
         for (spelling, tool) in &declarations {
             let name = IgnoredName::parse(spelling).unwrap();
             if keep.contains(name.as_str()) {
-                declared.insert_first(&name, tool);
+                declared.insert_first_with_source(&name, tool, super::DeclaredSource::built_in());
             }
         }
         declared
@@ -342,7 +342,7 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
             }
             let (page_rows, more) = page
                 .clone()
-                .checked(&session, after.as_ref())
+                .checked(&session, after.as_ref(), 4)
                 .expect("a page this build wrote is one it reads");
             assert_eq!(more, page.more);
             if let Some(last) = page_rows.last() {
@@ -382,6 +382,9 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
                     };
                     assert_eq!(label, cut, "{size}: the first declarer's label");
                     assert_eq!(*clipped, tool.len() != cut.len(), "{size}: clipping");
+                }
+                WireSource::Session { .. } => {
+                    unreachable!("v4 page carries tool sources only")
                 }
             }
         }

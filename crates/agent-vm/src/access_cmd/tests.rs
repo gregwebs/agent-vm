@@ -3462,6 +3462,61 @@ fn rows_for<'a>(out: &'a str, id: &str) -> Vec<&'a str> {
 }
 
 #[tokio::test]
+async fn ignores_renders_session_source_and_keeps_declared_source_distinct() {
+    use crate::ignores::{DeclaredIgnores, IgnoredName, RecordId};
+    let root = tempfile::tempdir().unwrap();
+    let live = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        DeclaredIgnores::for_tests(&[("declared.example", "build")]),
+    )
+    .await;
+    let id = live.id().as_str().to_owned();
+    let feed = live.refusals().expect("the live feed exists");
+    let record = RecordId::for_tests(&"ab".repeat(16));
+    let result = feed.apply_session_ignore(
+        &IgnoredName::parse("session.example").unwrap(),
+        &record,
+        None,
+    );
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let (status, out, err) = run_command_at(
+        Some(&session_dir(root.path())),
+        root.path(),
+        ignores_request(Some(&id)),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    let cells = |name: &str| -> Vec<Vec<String>> {
+        rows_for(&out, &id)
+            .into_iter()
+            .filter(|row| row.trim_end().ends_with(name))
+            .map(|row| {
+                row.split("  ")
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    };
+    let session = cells("session.example");
+    assert_eq!(session.len(), 1, "{out}");
+    assert_eq!(session[0][1], "session", "{out}");
+    assert_eq!(session[0][2], "session", "{out}");
+    let declared = cells("declared.example");
+    assert_eq!(declared.len(), 1, "{out}");
+    assert_eq!(declared[0][1], "tool build", "{out}");
+    assert_eq!(declared[0][2], "adopted", "{out}");
+    assert!(!root.path().join("ignores.json").exists());
+    live.finish().await;
+}
+
+#[tokio::test]
 async fn ignores_lists_each_live_source_before_any_refusal() {
     let root = tempfile::tempdir().unwrap();
     // Two launches adopt `x.example` from different tools, and `x.example` is also
@@ -4859,7 +4914,7 @@ impl EmptyAdoptionPeer {
         });
         let list = format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}");
         let ignores = format!(
-            "{{\"reply\":\"ignores\",\"v\":4,\"page\":{{\"session\":\"{id}\",\"generation\":0,\"capabilities\":[],\"rows\":[],\"more\":false}}}}"
+            "{{\"reply\":\"ignores\",\"v\":5,\"page\":{{\"session\":\"{id}\",\"generation\":0,\"capabilities\":[],\"rows\":[],\"more\":false}}}}"
         );
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -4935,4 +4990,842 @@ async fn empty_adoption_transcript_bytes() {
     let _ = crate::test_fixtures::capture_bytes("B3/selected.stdout", out.as_bytes());
     let _ = crate::test_fixtures::capture_bytes("B3/selected.stderr", err.as_bytes());
     drop(peer);
+}
+
+// ---------------------------------------------------------------------------
+// #916: access ignore / access unignore through run_in against a real socket
+// ---------------------------------------------------------------------------
+
+fn ignore_command(id: &str, session: Option<&str>) -> AccessSubcommand {
+    AccessSubcommand::Ignore(IgnoreArgs {
+        id: id.to_owned(),
+        session: session.map(str::to_owned),
+    })
+}
+
+fn unignore_command(destination: &str, session: Option<&str>) -> AccessSubcommand {
+    AccessSubcommand::Unignore(UnignoreArgs {
+        destination: destination.to_owned(),
+        session: session.map(str::to_owned),
+    })
+}
+
+fn live_row_id(live: &crate::session_control::LiveSession, name: &str) -> String {
+    live.refusals()
+        .unwrap()
+        .snapshot()
+        .entries
+        .iter()
+        .find(|entry| entry.destination_cell().contains(name))
+        .expect("the row exists")
+        .id
+        .clone()
+}
+
+#[tokio::test]
+async fn c13_in_process_cli_against_real_live_session_ignore_and_unignore() {
+    use crate::refusal::announcement::{AttemptState, Surface};
+    use microsandbox::logs::{NameSource, RefusalSite};
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture(root.path(), Some(updater.handle())).await;
+    let sid = live.id().as_str().to_owned();
+    ingest_named(
+        &live,
+        RefusalSite::TlsSni,
+        "c13.example",
+        443,
+        NameSource::Sni,
+    );
+    let id = live_row_id(&live, "c13.example");
+    let raw_before = serde_json::to_vec(&live.refusals().unwrap().snapshot()).unwrap();
+    let allowances_before = format!("{:?}", live.allowances().snapshot());
+    let egress_before = serde_json::to_vec(
+        &live
+            .allowances()
+            .effective_egress(crate::effective_egress::EgressNarrowing::default()),
+    )
+    .unwrap();
+    let calls_before = updater.calls.load(Ordering::SeqCst);
+    let dir = session_dir(root.path());
+
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignore_command(&id, None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains(&format!("ignored c13.example for session {sid} (record ")),
+        "{out}"
+    );
+    assert!(
+        out.contains("announcements stop now; egress is unchanged"),
+        "{out}"
+    );
+    let feed = live.refusals().unwrap();
+    feed.with_session(|session| {
+        assert_eq!(
+            session
+                .session_ignores()
+                .active_record(&crate::ignores::IgnoredName::parse("c13.example").unwrap())
+                .map(|record| record.as_str().len()),
+            Some(32)
+        );
+    });
+    assert_eq!(
+        serde_json::to_vec(&feed.snapshot()).unwrap(),
+        raw_before,
+        "raw snapshot and log bytes unchanged"
+    );
+    assert_eq!(
+        format!("{:?}", live.allowances().snapshot()),
+        allowances_before
+    );
+    assert_eq!(
+        serde_json::to_vec(
+            &live
+                .allowances()
+                .effective_egress(crate::effective_egress::EgressNarrowing::default()),
+        )
+        .unwrap(),
+        egress_before,
+        "effective egress is byte-identical"
+    );
+    assert_eq!(updater.calls.load(Ordering::SeqCst), calls_before);
+
+    // A fresh record on an already active name reports AlreadyPresent.
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignore_command(&id, None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("is already ignored for session"), "{out}");
+    assert!(out.contains("nothing changed"), "{out}");
+
+    let (status, out, err) = run_command_at(
+        Some(&dir),
+        root.path(),
+        unignore_command("c13.example", None),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("unignored c13.example for session"), "{out}");
+    assert!(
+        out.contains("the next refusal of that name is announced normally"),
+        "{out}"
+    );
+    feed.with_session(|session| {
+        assert!(
+            !session
+                .session_ignores()
+                .is_active(&crate::ignores::IgnoredName::parse("c13.example").unwrap())
+        );
+    });
+    // Next refusal is announced normally (new Owed attempt; old ignored stays so).
+    ingest_named(
+        &live,
+        RefusalSite::TlsSni,
+        "c13.example",
+        443,
+        NameSource::Sni,
+    );
+    let id2 = live_row_id(&live, "c13.example");
+    assert_eq!(id2, id);
+    feed.with_session(|session| {
+        let book = session.book().expect("projection active");
+        assert!(matches!(
+            book.states.get(&(
+                Surface::Desktop,
+                id.clone(),
+                crate::refusal::announcement::Ordinal(2)
+            )),
+            Some(AttemptState::Owed { .. })
+        ));
+    });
+    let (status, out, err) = run_command_at(
+        Some(&dir),
+        root.path(),
+        unignore_command("c13.example", None),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("is not ignored in session"), "{out}");
+    assert!(!root.path().join("ignores.json").exists());
+    assert!(!root.path().join("allowances.json").exists());
+    live.finish().await;
+}
+
+#[tokio::test]
+async fn c4_declared_cli_ignore_and_unignore_print_literal_config_path_and_exit_codes() {
+    use microsandbox::logs::{NameSource, RefusalSite};
+    let root = tempfile::tempdir().unwrap();
+    let config_path = "/home/me/agent-vm.toml";
+    let mut declared = crate::ignores::DeclaredIgnores::default();
+    declared.insert_first_with_source(
+        &crate::ignores::IgnoredName::parse("declared.example").unwrap(),
+        "build",
+        crate::ignores::DeclaredSource::user(std::path::PathBuf::from(config_path)),
+    );
+    let live = start_fixture_with_ignores(root.path(), &[], None, declared).await;
+    ingest_named(
+        &live,
+        RefusalSite::TlsSni,
+        "declared.example",
+        443,
+        NameSource::Sni,
+    );
+    let id = live_row_id(&live, "declared.example");
+    let dir = session_dir(root.path());
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignore_command(&id, None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains(&format!(
+            "declared.example is already ignored by tool build in user:{config_path}; nothing changed"
+        )),
+        "{out}"
+    );
+    let (status, out, err) = run_command_at(
+        Some(&dir),
+        root.path(),
+        unignore_command("declared.example", None),
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "declared.example is declared by tool build in user:{config_path}; remove it from that tool's ignore_egress there; nothing changed"
+        )),
+        "{err}"
+    );
+    live.finish().await;
+}
+
+#[tokio::test]
+async fn c2_structural_invalid_and_plain_http_only_rows_are_refused_before_change() {
+    use microsandbox::logs::{NameSource, RefusalSite};
+    let root = tempfile::tempdir().unwrap();
+    let live = start_fixture(root.path(), None).await;
+    // Address row: rejected by the offline structural precheck.
+    let address_id = ingest_denial(&live);
+    let dir = session_dir(root.path());
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignore_command(&address_id, None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(err.contains("cannot ignore"), "{err}");
+    assert!(err.contains("nothing changed"), "{err}");
+    // Plain-HTTP-only row passes the structural precheck and is refused by the
+    // live server as NotIgnorable.
+    ingest_named(
+        &live,
+        RefusalSite::HttpAuthority,
+        "http-only.example",
+        443,
+        NameSource::HttpHost,
+    );
+    let http_id = live_row_id(&live, "http-only.example");
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignore_command(&http_id, None)).await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(err.contains(&format!("cannot ignore {http_id}:")), "{err}");
+    assert!(err.contains("nothing changed"), "{err}");
+    live.refusals().unwrap().with_session(|session| {
+        assert!(
+            !session
+                .session_ignores()
+                .is_active(&crate::ignores::IgnoredName::parse("http-only.example").unwrap())
+        );
+    });
+    live.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// #916 scripted CLI matrix: launcher states, v5 outcomes, transport failures
+// ---------------------------------------------------------------------------
+
+const MATRIX_SESSION: &str = "12345678";
+const MATRIX_ROW: &str = "12345678";
+
+fn matrix_snapshot(declared: bool) -> SessionSnapshot {
+    let mut entry = entry(
+        MATRIX_ROW,
+        Destination::Host {
+            protocol: "tcp".into(),
+            name: "matrix.example".into(),
+            port: Some(443),
+        },
+        NOW - 2_000,
+    );
+    entry.last_site = "tls-sni".into();
+    entry.name = Some(GuestName {
+        name: "matrix.example".into(),
+        source: "sni".into(),
+        truncated: false,
+    });
+    if declared {
+        entry.ignored = Some(crate::ignores::Ignored {
+            tool: "agy".into(),
+            count: 1,
+        });
+    }
+    let mut snap = snapshot(MATRIX_SESSION, NOW - 60_000, vec![entry]);
+    snap.info.socket = true;
+    snap.heartbeat_ms = Some(NOW - 1_000);
+    snap
+}
+
+async fn run_scripted_mutation(
+    declared: bool,
+    reply: Option<String>,
+    drop_before_mutation: bool,
+    command: AccessSubcommand,
+) -> (i32, String, String) {
+    use crate::session_control::Reply;
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let id = SessionId::parse(MATRIX_SESSION).unwrap();
+    let snap = matrix_snapshot(declared);
+    let list_reply = serde_json::to_string(&Reply::Session {
+        v: 1,
+        session: snap,
+    })
+    .unwrap()
+        + "\n";
+    let listener = tokio::net::UnixListener::bind(dir.socket_path(&id)).unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let mut stream = reader.into_inner();
+            if line.contains("\"op\":\"list\"") {
+                let _ =
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, list_reply.as_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            } else if line.contains("\"op\":\"allowances\"") {
+                let reply = "{\"reply\":\"allowances\",\"v\":2,\"allowances\":{\"session\":[],\"project\":[]}}\n";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                if drop_before_mutation {
+                    break;
+                }
+            } else {
+                if let Some(reply) = reply.clone() {
+                    let _ =
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes()).await;
+                }
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            }
+        }
+    });
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), command).await;
+    task.abort();
+    (status, out, err)
+}
+
+fn reply_line<T: serde::Serialize>(reply: &T) -> String {
+    serde_json::to_string(reply).unwrap() + "\n"
+}
+
+#[tokio::test]
+async fn c_ignore_unignore_scripted_launcher_state_and_outcome_matrix() {
+    use crate::ignores::{SessionIgnoreResult as IR, SessionUnignoreResult as UR};
+    use crate::session_control::Reply;
+    let id = MATRIX_SESSION;
+    let error = |v: u32, code: &str, supported: Option<Vec<u32>>| {
+        reply_line(&Reply::Error {
+            v,
+            code: code.to_owned(),
+            supported,
+        })
+    };
+    let record = "ab".repeat(16);
+    let ignore_cases: Vec<(Option<String>, i32, &str)> = vec![
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::Applied {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 1,
+                },
+            })),
+            0,
+            "ignored matrix.example for session 12345678",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::AlreadyApplied {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 1,
+                },
+            })),
+            0,
+            "was already applied by this request",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::AlreadyPresent {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 1,
+                },
+            })),
+            0,
+            "is already ignored for session 12345678",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::Superseded {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 1,
+                },
+            })),
+            1,
+            "is no longer current in session 12345678",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::Declared {
+                    destination: "matrix.example".into(),
+                    tool: "build".into(),
+                    source: "user:/tmp/agent-vm.toml".into(),
+                },
+            })),
+            0,
+            "is already ignored by tool build in user:/tmp/agent-vm.toml",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::NotIgnorable {
+                    destination: "matrix.example".into(),
+                    reason: "no eligible hostname attempt".into(),
+                },
+            })),
+            1,
+            "cannot ignore 12345678: no eligible hostname attempt",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::Full {
+                    destination: "matrix.example".into(),
+                    max: 64,
+                },
+            })),
+            1,
+            "already holds 64 session ignores",
+        ),
+        (
+            Some(reply_line(&Reply::Ignore {
+                v: 5,
+                result: IR::Ending {
+                    destination: "matrix.example".into(),
+                },
+            })),
+            1,
+            "is ending and cannot change its ignores",
+        ),
+        (
+            Some(error(5, "bad-request", None)),
+            1,
+            "newer or incompatible",
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            1,
+            "running an older agent-vm",
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4, 6]))),
+            1,
+            "newer or incompatible",
+        ),
+        (Some(error(5, "other", None)), 1, "may have been applied"),
+        (
+            Some(error(4, "bad-request", None)),
+            1,
+            "may have been applied",
+        ),
+        (None, 1, "may have been applied"),
+        (Some("garbage\n".into()), 1, "may have been applied"),
+    ];
+    for (reply, status, needle) in ignore_cases {
+        let (code, out, err) = run_scripted_mutation(
+            false,
+            reply.clone(),
+            false,
+            ignore_command(MATRIX_ROW, None),
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(code, status, "{reply:?}: {text}");
+        assert!(text.contains(needle), "{reply:?}: {text}");
+    }
+    // A launcher that answered discovery and then vanished before the mutation
+    // is Unreachable with "nothing changed".
+    let (code, out, err) =
+        run_scripted_mutation(false, None, true, ignore_command(MATRIX_ROW, None)).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("could not reach session"), "{err}");
+    assert!(err.contains("nothing changed"), "{err}");
+    // Declared raw mark falls back to config ownership for every non-v5 outcome.
+    for reply in [
+        error(5, "unsupported-version", Some(vec![1, 2, 3, 4])),
+        reply_line(&Reply::Ignore {
+            v: 5,
+            result: IR::Ending {
+                destination: "matrix.example".into(),
+            },
+        }),
+        error(4, "bad-request", None),
+        "garbage\n".into(),
+    ] {
+        let (code, out, err) = run_scripted_mutation(
+            true,
+            Some(reply.clone()),
+            false,
+            ignore_command(MATRIX_ROW, None),
+        )
+        .await;
+        assert_eq!(code, 0, "{reply:?}: {out}{err}");
+        assert!(
+            out.contains("already ignored by tool agy (declared in its tool config"),
+            "{reply:?}: {out}"
+        );
+    }
+    assert_eq!(id, MATRIX_SESSION);
+
+    let unignore_cases: Vec<(Option<String>, i32, &str)> = vec![
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::Removed {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    removed_record_id: "cd".repeat(16),
+                    generation: 2,
+                },
+            })),
+            0,
+            "unignored matrix.example for session 12345678",
+        ),
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::AlreadyRemoved {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 2,
+                },
+            })),
+            0,
+            "was already applied by this request",
+        ),
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::NotIgnored {
+                    destination: "matrix.example".into(),
+                    generation: 1,
+                },
+            })),
+            0,
+            "is not ignored in session 12345678",
+        ),
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::Declared {
+                    destination: "matrix.example".into(),
+                    tool: "build".into(),
+                    source: "project:/work/config.toml".into(),
+                },
+            })),
+            1,
+            "remove it from that tool's ignore_egress there",
+        ),
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::Superseded {
+                    destination: "matrix.example".into(),
+                    record_id: record.clone(),
+                    generation: 1,
+                },
+            })),
+            1,
+            "is no longer current",
+        ),
+        (
+            Some(reply_line(&Reply::Unignore {
+                v: 5,
+                result: UR::Ending {
+                    destination: "matrix.example".into(),
+                },
+            })),
+            1,
+            "is ending and cannot change its ignores",
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            1,
+            "running an older agent-vm",
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4, 6]))),
+            1,
+            "newer or incompatible",
+        ),
+        (
+            Some(error(4, "bad-request", None)),
+            1,
+            "may have been applied",
+        ),
+        (None, 1, "may have been applied"),
+    ];
+    for (reply, status, needle) in unignore_cases {
+        let (code, out, err) = run_scripted_mutation(
+            false,
+            reply.clone(),
+            false,
+            unignore_command("matrix.example", None),
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(code, status, "{reply:?}: {text}");
+        assert!(text.contains(needle), "{reply:?}: {text}");
+    }
+    // Declared unignore requires the live v5 answer; Older does not fall back.
+    let (code, _out, err) = run_scripted_mutation(
+        true,
+        Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+        false,
+        unignore_command("matrix.example", None),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("running an older agent-vm"), "{err}");
+}
+
+#[tokio::test]
+async fn c_ignore_and_unignore_classify_older_launcher_error_reply_as_older() {
+    // A real older launcher answers `unsupported-version` with its protocol
+    // error version (`v: 2`), not the requested `v: 5`. That pre-apply refusal
+    // is definitive: it must report Older/Newer/Unsupported and never "may have
+    // been applied".
+    use crate::session_control::Reply;
+    for (supported, needle) in [
+        (vec![1, 2, 3, 4], "running an older agent-vm"),
+        (vec![1, 2, 3, 4, 6], "newer or incompatible"),
+        (vec![1, 2, 3, 4, 5], "newer or incompatible"),
+    ] {
+        let reply = reply_line(&Reply::Error {
+            v: 2,
+            code: "unsupported-version".to_owned(),
+            supported: Some(supported),
+        });
+        let (code, out, err) = run_scripted_mutation(
+            false,
+            Some(reply.clone()),
+            false,
+            ignore_command(MATRIX_ROW, None),
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(code, 1, "ignore {reply}: {text}");
+        assert!(err.contains(needle), "ignore {reply}: {text}");
+        assert!(err.contains("nothing changed"), "ignore {reply}: {text}");
+        assert!(
+            !err.contains("may have been applied"),
+            "ignore {reply}: {text}"
+        );
+        let (code, out, err) = run_scripted_mutation(
+            false,
+            Some(reply.clone()),
+            false,
+            unignore_command("matrix.example", None),
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(code, 1, "unignore {reply}: {text}");
+        assert!(err.contains(needle), "unignore {reply}: {text}");
+        assert!(err.contains("nothing changed"), "unignore {reply}: {text}");
+        assert!(
+            !err.contains("may have been applied"),
+            "unignore {reply}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn c_ignore_unignore_state_matrix_ended_socketless_and_no_active_session() {
+    // Ended, ended (unclean), and running-without-socket rows never reach a
+    // socket and report the state refusal.
+    for (label, socket, ended_ms, heartbeat, expected) in [
+        ("ended", true, Some(NOW - 1_000), Some(NOW), "has ended"),
+        ("ended unclean", false, None, None, "has ended"),
+        (
+            "running no socket",
+            false,
+            None,
+            Some(NOW),
+            "cannot confirm a live change",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session_dir(root.path());
+        let mut snap = matrix_snapshot(false);
+        snap.info.socket = socket;
+        snap.ended_ms = ended_ms;
+        snap.heartbeat_ms = heartbeat;
+        dir.write(&snap, NOW).unwrap();
+        let (code, out, err) =
+            run_command_at(Some(&dir), root.path(), ignore_command(MATRIX_ROW, None)).await;
+        assert_eq!(code, 1, "{label}: {out}{err}");
+        assert!(err.contains(expected), "{label}: {err}");
+        let (code, _out, err) = run_command_at(
+            Some(&dir),
+            root.path(),
+            unignore_command("matrix.example", Some(MATRIX_SESSION)),
+        )
+        .await;
+        assert_eq!(code, 1, "{label}: {err}");
+        if label == "ended" {
+            assert!(err.contains("cannot confirm a live change"), "{err}");
+        }
+    }
+    // Unignore with no active session: postcondition holds trivially, exit 0.
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut ended = matrix_snapshot(false);
+    ended.info.socket = false;
+    ended.ended_ms = Some(NOW - 1_000);
+    dir.write(&ended, NOW).unwrap();
+    let (code, out, err) = run_command_at(
+        Some(&dir),
+        root.path(),
+        unignore_command("matrix.example", None),
+    )
+    .await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("no session is active"), "{out}");
+    assert!(out.contains("nothing changed"), "{out}");
+}
+
+#[tokio::test]
+async fn c_ignore_rejects_invalid_rows_and_unignore_bad_grammar_before_change() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let valid_destination = Destination::Host {
+        protocol: "tcp".into(),
+        name: "matrix.example".into(),
+        port: Some(443),
+    };
+    let mut policy_lock = entry("11111111", address("10.0.0.7", 53), NOW - 1000);
+    policy_lock.key.kind = Kind::PolicyLock;
+    policy_lock.layer = "platform".into();
+    let credential = credential_entry(
+        "22222222",
+        valid_destination.clone(),
+        NOW - 1000,
+        Some("SECRET"),
+        Some("header"),
+        Some("rejected"),
+    );
+    let mut platform = entry("33333333", valid_destination.clone(), NOW - 1000);
+    platform.layer = "platform".into();
+    platform.last_site = "tls-sni".into();
+    let malformed = entry(
+        "44444444",
+        Destination::Host {
+            protocol: "tcp".into(),
+            name: "not a host".into(),
+            port: Some(443),
+        },
+        NOW - 1000,
+    );
+    let doubled = entry("55555555", valid_destination.clone(), NOW - 1000);
+    let doubled_again = entry("55555555", valid_destination, NOW - 1000);
+    let snap = snapshot(
+        "00000001",
+        NOW - 10_000,
+        vec![
+            policy_lock,
+            credential,
+            platform,
+            malformed,
+            doubled,
+            doubled_again,
+        ],
+    );
+    dir.write(&snap, NOW).unwrap();
+    for id in ["11111111", "22222222", "33333333", "44444444", "55555555"] {
+        let args = Args {
+            command: Some(ignore_command(id, None)),
+            session: None,
+            all: false,
+        };
+        let (code, out, err) = run_logged(&dir, args).await;
+        assert_eq!(code, 1, "{id}: {out}{err}");
+        assert!(
+            err.contains("cannot ignore") || err.contains("appears in more than one entry"),
+            "{id}: {err}"
+        );
+    }
+    for id in ["nothex", "deadbeef"] {
+        let args = Args {
+            command: Some(ignore_command(id, None)),
+            session: None,
+            all: false,
+        };
+        let (code, _out, err) = run_logged(&dir, args).await;
+        assert_eq!(code, 1, "{id}: {err}");
+        assert!(
+            err.contains("`<ID>` takes an 8-hex refusal ID") || err.contains("no refusal"),
+            "{id}: {err}"
+        );
+    }
+    let args = Args {
+        command: Some(unignore_command("tcp://matrix.example:443", None)),
+        session: None,
+        all: false,
+    };
+    let (code, _out, err) = run_logged(&dir, args).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("`<DESTINATION>` takes a hostname"), "{err}");
+    // Same refusal ID across two sessions without --session is ambiguous.
+    let two = tempfile::tempdir().unwrap();
+    let two_dir = session_dir(two.path());
+    let first = snapshot(
+        "00000002",
+        NOW - 10_000,
+        vec![entry("66666666", address("203.0.113.10", 443), NOW - 1000)],
+    );
+    let second = snapshot(
+        "00000003",
+        NOW - 10_000,
+        vec![entry("66666666", address("203.0.113.10", 443), NOW - 1000)],
+    );
+    two_dir.write(&first, NOW).unwrap();
+    two_dir.write(&second, NOW).unwrap();
+    let args = Args {
+        command: Some(ignore_command("66666666", None)),
+        session: None,
+        all: false,
+    };
+    let (code, _out, err) = run_logged(&two_dir, args).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("is in more than one session"), "{err}");
 }

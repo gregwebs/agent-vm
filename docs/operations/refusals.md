@@ -223,6 +223,55 @@ What that changes, and what it does not:
   sessions lose their marks; the rows and their counts survive, and a running new
   build's live view is unaffected.
 
+#### Session-only ignore and unignore
+
+For a refusal already recorded, ignore its destination for this session only,
+without editing config:
+
+```text
+agent-vm access ignore <ID> [--session ID]
+agent-vm access unignore <DESTINATION> [--session ID]
+```
+
+Both are in memory and effective at once; neither changes effective egress,
+the assembled network policy, `allowances.json`, or any project store, and there
+is no `--project` or `ignores.json` in this release. `ignore` accepts a refusal
+ID (the same ID/`--session` disambiguation as `access allow`) and derives the
+canonical hostname from the row; invalid rows and plain-HTTP-only rows are
+refused (`NotIgnorable`, exit 1). A mixed HTTP-first/later-SNI row resolves to
+its eligible hostname attempt; only Name-lane attempts are excluded and plain
+HTTP stays announced.
+
+A declared ignore (`[[tools]] ignore_egress`) is owned by its config file:
+`ignore` prints `already ignored by tool <tool> in <source>; nothing changed`
+(exit 0), and `unignore` exits 1 pointing at that tool's `ignore_egress` in that
+literal source path. The CLI stays offline; the source path comes from the
+launcher. `unignore` removes only a session mark; old excluded attempts stay
+excluded and the next refusal of that name is announced normally.
+
+A session ignore cancels only queued, not-yet-visible work made solely of named
+attempts. Commit boundaries: Hint — an owed ticket is cancelled unspent, a
+committed/claimed line is untouched. Prompt — a queued or pre-Enter question is
+cancelled (held bytes released, no decline signal); once the writer accepts the
+Enter frame the visible question stays answerable, and a close without answer
+maps ignored attempts to `Excluded{Ignore}`. Desktop — a staged pre-handoff post
+is cancelled with no `Post`; a sent Post is never cancelled, and on ack failure or
+timeout named attempts become `Excluded{Ignore}` without retry. A sent but
+unacknowledged Post therefore may already be showing: an acknowledged banner is
+kept as context with no `Remove`, excluded from later banners until a new refusal.
+
+Retry identity is a fresh `RecordId` per invocation; retrying an observed old
+record id after unignore/re-add is `Superseded` and never re-applies or removes a
+newer mark. Client transport outcomes: failure before any request byte is
+`Unreachable` (nothing changed); any post-write EOF/timeout/malformed or
+unrecognized reply is `Unknown` (`may have been applied`; re-running with a
+fresh record is safe). Only well-formed pre-apply errors are definitive
+refusals: `unsupported-version` is classified by its `supported` list regardless
+of the reply's `v` (older launchers answer at their own protocol version), and a
+v5 `bad-request` is `Unsupported`; a wrong-version `bad-request` is `Unknown`.
+Live mutations are refused while a session is ending. `--project`,
+`--session-only` and `--record-id` are rejected by clap as unknown arguments.
+
 See [ADR-0088](../adr/0088-ignored-destinations.md), and
 [`ignore_egress`](../../USAGE.md#tools) for the field.
 
@@ -258,13 +307,17 @@ declaration (ignore_egress, folded at launch)   applied authority (the runtime)
                      ADOPTION + COVERAGE
 ```
 
-- **Adoption** is what the launch fixed before its first refusal. The tool label
-  is the **first declaring tool in fold order**, clipped visibly
-  (`tool agy (label clipped)`) when it has to be shortened, and a name two tools
-  ignore is still one destination under the first declarer. A config edit made
-  after the launch prepared changes nothing here: relaunch to change it. Two
-  launches can therefore give different answers, and naming one never imports the
-  other's sources.
+- **Adoption** is what a launch declared plus its active session marks. A session
+  mark prints `SOURCE=session`, `ADOPTION=session`; a name with both a declared
+  tool source and an active session mark prints two rows (one `tool <label>` /
+  `adopted`, one `session` / `session`). The record id travels on the wire for
+  fence validation but is not displayed. Older v4 launchers fall back to the
+  tool-only page. The tool label is the **first declaring tool in fold order**,
+  clipped visibly (`tool agy (label clipped)`) when it has to be shortened, and a
+  name two tools ignore is still one destination under the first declarer. A
+  config edit made after the launch prepared changes nothing here: relaunch to
+  change it. Two launches can therefore give different answers, and naming one
+  never imports the other's sources.
 - **Coverage** is that session's **applied** authority, per port. `moot: TLS port
   443` means the runtime holds an applied **hostname grant** for that name on TLS
   port 443, so an ignore has nothing of its own to act on there. `no applied name
@@ -308,10 +361,10 @@ launcher is still running. So:
 
 **Read-only.** Listing an ignore creates and changes nothing: no
 `allowances.json`, no `ignores.json`, no refusal snapshot, no assembled policy,
-and no VM, image, valid tool config or credential lookup is needed to run it. This
-release ships only the read; stopping announcements from a refusal ID, and
-remembering that choice per project, remain
-[#904](https://github.com/gregwebs/agent-vm/issues/904) itself.
+and no VM, image, valid tool config or credential lookup is needed to run it.
+Session-only `access ignore`/`access unignore` (above) change only the live
+session's in-memory marks; remembering a choice per project (`--project`,
+`ignores.json`) remains [#917](https://github.com/gregwebs/agent-vm/issues/917).
 
 ### Answering a refusal in the terminal
 

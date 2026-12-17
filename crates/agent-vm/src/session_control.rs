@@ -49,12 +49,16 @@ pub(crate) const CLIENT_READ_VERSION: u32 = 1;
 /// answers `unsupported-version`, which is how `access egress` reports a session
 /// it cannot ask.
 pub(crate) const EGRESS_VERSION: u32 = 3;
-/// The version `access ignores` asks for (#904 PR 1). Read-only: the page
-/// advertises no capability and the client must never infer one from `v: 4`.
+/// The version `access ignores` asks for at the old read-only contract
+/// (#904 PR 1). v4 pages carry tool sources only.
 pub(crate) const IGNORES_VERSION: u32 = 4;
+/// Session-only mutable ignore/unignore and the v5 `ignores` page with session
+/// sources (#916).
+pub(crate) const SESSION_IGNORE_VERSION: u32 = 5;
 /// Every version this build serves. `v: 2` adds `grant`, `revoke`, `allowances`;
-/// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page.
-const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4];
+/// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page; `v: 5` adds
+/// session-only `ignore`/`unignore` and the session-source `ignores` page.
+const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4, 5];
 
 /// A request is one short JSON line. Anything longer is not a request.
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
@@ -648,7 +652,11 @@ impl LiveSession {
         // refused after it — and the final record below can then only describe
         // acceptances the session actually made. The cost of taking the lock is
         // bounded by an in-flight runtime swap, which is the wait the operator's own
-        // `access allow` already has.
+        // `access allow` already has. The synchronous live lock closes session
+        // ignore mutations in the same step, before followers/drain/persist.
+        if let Some(live) = &self.live {
+            live.close_mutations();
+        }
         let mut settlement = SettlementAbandon {
             live: self,
             settled: false,
@@ -1011,6 +1019,9 @@ impl Drop for LiveSession {
     fn drop(&mut self) {
         self.finished.store(true, Ordering::SeqCst);
         self.abandon_attachment();
+        if let Some(live) = &self.live {
+            live.close_mutations();
+        }
         if let (Some(live), Some(persister)) = (&self.live, &self.persister) {
             // The final record, so a launch that never reaches a teardown still
             // leaves one that says the session ended. Not waited for: `Drop` may
@@ -1089,7 +1100,30 @@ struct PageRequest {
     after: Option<String>,
 }
 
-/// The lenient `op` peek that routes a `v: 4` line before [`Request`] sees it.
+/// A `v: 5` session ignore request (#916). Strict: a malformed line is
+/// `bad-request` rather than a relaxed shared decode.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IgnoreRequest {
+    v: u32,
+    op: String,
+    id: String,
+    destination: String,
+    record_id: String,
+}
+
+/// A `v: 5` session unignore request (#916).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnignoreRequest {
+    v: u32,
+    op: String,
+    destination: String,
+    record_id: String,
+}
+
+/// The lenient `op` peek that routes a `v: 4`/`v: 5` line before [`Request`]
+/// sees it.
 #[derive(Debug, Deserialize)]
 struct OpProbe {
     op: String,
@@ -1128,10 +1162,20 @@ pub(crate) enum Reply {
         v: u32,
         egress: crate::effective_egress::EffectiveEgress,
     },
-    /// An `ignores` answer (`v: 4`): one bounded page of adopted ignores.
+    /// An `ignores` answer (`v: 4` tool-only or `v: 5` with session sources).
     Ignores {
         v: u32,
         page: crate::ignores::IgnorePage,
+    },
+    /// A `v: 5` session ignore answer.
+    Ignore {
+        v: u32,
+        result: crate::ignores::SessionIgnoreResult,
+    },
+    /// A `v: 5` session unignore answer.
+    Unignore {
+        v: u32,
+        result: crate::ignores::SessionUnignoreResult,
     },
     /// A request this server cannot answer.
     Error {
@@ -1167,6 +1211,8 @@ impl Reply {
             Reply::Allowances { .. } => "an allowances reply".to_owned(),
             Reply::Egress { .. } => "an egress reply".to_owned(),
             Reply::Ignores { .. } => "an ignores reply".to_owned(),
+            Reply::Ignore { .. } => "an ignore reply".to_owned(),
+            Reply::Unignore { .. } => "an unignore reply".to_owned(),
             Reply::Error { code, .. } => {
                 format!("an error reply (code {})", truncated(code, MAX_CAUSE_BYTES))
             }
@@ -1294,14 +1340,23 @@ async fn handle_connection(
         return;
     }
     let version = probe.v;
-    // `v: 4`'s `ignores` line has its own field set, so it is routed by a small
-    // `op` peek and decoded strictly on its own. Every other operation, including
-    // every inherited one at `v: 4`, still uses the shared `Request`.
-    if version == IGNORES_VERSION
-        && serde_json::from_slice::<OpProbe>(&request).is_ok_and(|probe| probe.op == "ignores")
-    {
-        serve_ignores(&mut writer, &live, version, &request).await;
-        return;
+    // `ignores`, `ignore` and `unignore` have their own strict field sets and
+    // are routed by a small `op` peek before the shared `Request` decoder.
+    if let Ok(op_probe) = serde_json::from_slice::<OpProbe>(&request) {
+        if (version == IGNORES_VERSION || version == SESSION_IGNORE_VERSION)
+            && op_probe.op == "ignores"
+        {
+            serve_ignores(&mut writer, &live, version, &request).await;
+            return;
+        }
+        if version == SESSION_IGNORE_VERSION && op_probe.op == "ignore" {
+            serve_ignore(&mut writer, &live, &request).await;
+            return;
+        }
+        if version == SESSION_IGNORE_VERSION && op_probe.op == "unignore" {
+            serve_unignore(&mut writer, &live, &request).await;
+            return;
+        }
     }
     let Ok(request) = serde_json::from_slice::<Request>(&request) else {
         let _ = write_reply(&mut writer, &error("bad-request")).await;
@@ -1312,14 +1367,14 @@ async fn handle_connection(
         return;
     }
     match (version, request.op.as_str()) {
-        (1..=4, "list") => {
+        (1..=5, "list") => {
             let reply = Reply::Session {
                 v: version,
                 session: live.snapshot(),
             };
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (1..=4, "subscribe") => {
+        (1..=5, "subscribe") => {
             let Ok(_slot) = Arc::clone(&subscribers).try_acquire_owned() else {
                 let _ = write_reply(&mut writer, &error("too-many-subscribers")).await;
                 return;
@@ -1328,15 +1383,19 @@ async fn handle_connection(
         }
         // An operation is part of the version that introduced it and of every
         // later one, so `v: 1` cannot reach a `v: 2` operation, `v: 2` cannot
-        // reach the `v: 3` one and `v: 3` cannot reach the `v: 4` one.
-        (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") | (3, "ignores") => {
+        // reach the `v: 3` one, `v: 3` cannot reach the `v: 4` one, and
+        // `v: 1..=4` cannot reach the `v: 5` session-ignore operations.
+        (1, "grant" | "revoke" | "allowances" | "egress")
+        | (2, "egress")
+        | (3, "ignores")
+        | (1..=4, "ignore" | "unignore") => {
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
-        (2..=4, "grant" | "revoke" | "allowances") => {
+        (2..=5, "grant" | "revoke" | "allowances") => {
             let reply = mutations::handle_request(version, &request, &allowances).await;
             let _ = write_reply(&mut writer, &reply).await;
         }
-        (3..=4, "egress") => {
+        (3..=5, "egress") => {
             // Computed per request from memory: session allowances are never
             // written down (ADR-0066).
             let reply = Reply::Egress {
@@ -1375,8 +1434,86 @@ async fn serve_ignores(stream: &mut UnixStream, live: &LiveRefusals, version: u3
         },
     };
     // The page is copied under the ingest lock and encoded after it is released.
-    let page = live.ignore_page(after.as_ref());
+    let page = if version == SESSION_IGNORE_VERSION {
+        live.ignore_page_v5(after.as_ref())
+    } else {
+        live.ignore_page(after.as_ref())
+    };
     let _ = write_reply(stream, &Reply::Ignores { v: version, page }).await;
+}
+
+fn bad_request_v5() -> Reply {
+    Reply::Error {
+        v: SESSION_IGNORE_VERSION,
+        code: "bad-request".to_owned(),
+        supported: None,
+    }
+}
+
+async fn serve_ignore(stream: &mut UnixStream, live: &LiveRefusals, raw: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<IgnoreRequest>(raw) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    if request.v != SESSION_IGNORE_VERSION || request.op != "ignore" {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    }
+    let Some(refusal_id) = crate::refusal::RefusalId::parse(&request.id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let Some(record_id) = crate::ignores::RecordId::parse(&request.record_id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let name = match crate::ignores::IgnoredName::parse(&request.destination) {
+        Ok(name) if name.as_str() == request.destination => name,
+        _ => {
+            let _ = write_reply(stream, &bad_request_v5()).await;
+            return;
+        }
+    };
+    let result = live.apply_session_ignore(&name, &record_id, Some(refusal_id.as_str()));
+    let _ = write_reply(
+        stream,
+        &Reply::Ignore {
+            v: SESSION_IGNORE_VERSION,
+            result,
+        },
+    )
+    .await;
+}
+
+async fn serve_unignore(stream: &mut UnixStream, live: &LiveRefusals, raw: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<UnignoreRequest>(raw) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    if request.v != SESSION_IGNORE_VERSION || request.op != "unignore" {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    }
+    let Some(record_id) = crate::ignores::RecordId::parse(&request.record_id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let name = match crate::ignores::IgnoredName::parse(&request.destination) {
+        Ok(name) if name.as_str() == request.destination => name,
+        _ => {
+            let _ = write_reply(stream, &bad_request_v5()).await;
+            return;
+        }
+    };
+    let result = live.remove_session_ignore(&name, &record_id);
+    let _ = write_reply(
+        stream,
+        &Reply::Unignore {
+            v: SESSION_IGNORE_VERSION,
+            result,
+        },
+    )
+    .await;
 }
 
 async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
@@ -1790,6 +1927,7 @@ pub(crate) async fn ignores(path: &Path, expected: &SessionId) -> Result<Ignores
 async fn ignores_pages(path: &Path, expected: &SessionId) -> Result<IgnoresAnswer> {
     // One budget for the whole session, counted across a restart as well: a
     // generation change buys a reread of the same set, not a second allowance.
+    let mut version = SESSION_IGNORE_VERSION;
     let mut pages = 0usize;
     let mut restarted = false;
     'attempt: loop {
@@ -1807,17 +1945,24 @@ async fn ignores_pages(path: &Path, expected: &SessionId) -> Result<IgnoresAnswe
             pages += 1;
             // The cursor is the last canonical name of the previous page, and it
             // is the server's only instruction for where to continue.
-            let mut request = serde_json::json!({"v": IGNORES_VERSION, "op": "ignores"});
+            let mut request = serde_json::json!({"v": version, "op": "ignores"});
             if let Some(cursor) = &after {
                 request["after"] = serde_json::Value::String(cursor.as_str().to_owned());
             }
             let reply = exchange(path, request, EXCHANGE_TIMEOUT).await?;
             let page = match reply {
-                Reply::Ignores { v, page } if v == IGNORES_VERSION => page,
+                Reply::Ignores { v, page } if v == version => page,
                 Reply::Error {
                     code, supported, ..
                 } if code == "unsupported-version" => {
-                    return Ok(unsupported_answer(supported.as_deref()));
+                    let answer = unsupported_answer(supported.as_deref(), version);
+                    if matches!(answer, IgnoresAnswer::Older) && version == SESSION_IGNORE_VERSION {
+                        version = IGNORES_VERSION;
+                        pages = 0;
+                        restarted = false;
+                        continue 'attempt;
+                    }
+                    return Ok(answer);
                 }
                 other => {
                     return Err(anyhow::anyhow!(
@@ -1858,7 +2003,7 @@ async fn ignores_pages(path: &Path, expected: &SessionId) -> Result<IgnoresAnswe
                     continue 'attempt;
                 }
             }
-            let (mut page_rows, more) = page.checked(expected, after.as_ref())?;
+            let (mut page_rows, more) = page.checked(expected, after.as_ref(), version)?;
             if page_rows.is_empty() && after.is_some() {
                 bail!(
                     "{} returned an empty ignores continuation",
@@ -1884,18 +2029,167 @@ async fn ignores_pages(path: &Path, expected: &SessionId) -> Result<IgnoresAnswe
 /// reader to upgrade or relaunch would be a guess. So the contradiction is checked
 /// first, by membership, not by maximum — `[1, 2, 3, 4, 5]` answers
 /// `unsupported-version` too.
-fn unsupported_answer(supported: Option<&[u32]>) -> IgnoresAnswer {
+fn unsupported_answer(supported: Option<&[u32]>, target: u32) -> IgnoresAnswer {
     let Some(versions) = supported else {
         return IgnoresAnswer::Unsupported;
     };
-    if versions.contains(&IGNORES_VERSION) {
+    if versions.contains(&target) {
         return IgnoresAnswer::Unsupported;
     }
     match versions.iter().copied().max() {
-        Some(highest) if highest < IGNORES_VERSION => IgnoresAnswer::Older,
-        Some(highest) if highest > IGNORES_VERSION => IgnoresAnswer::Newer,
+        Some(highest) if highest < target => IgnoresAnswer::Older,
+        Some(highest) if highest > target => IgnoresAnswer::Newer,
         _ => IgnoresAnswer::Unsupported,
     }
+}
+
+/// Client classification for one v5 session ignore mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MutationAnswer<T> {
+    Reached(T),
+    Older,
+    Newer,
+    Unsupported,
+    Unreachable,
+    Unknown,
+}
+
+pub(crate) type SessionIgnoreAnswer = MutationAnswer<crate::ignores::SessionIgnoreResult>;
+pub(crate) type SessionUnignoreAnswer = MutationAnswer<crate::ignores::SessionUnignoreResult>;
+
+enum MutationExchangeFailure {
+    Connect,
+    AfterWrite,
+}
+
+/// One mutation line: connect failure before any write is `Connect`; anything
+/// after the connect (write, EOF, timeout, malformed/wrong reply) is
+/// `AfterWrite`. Only a well-formed pre-apply error reply is definitive.
+async fn mutation_exchange(
+    path: &Path,
+    request: serde_json::Value,
+) -> Result<std::result::Result<Reply, MutationExchangeFailure>> {
+    let stream = match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) | Err(_) => return Ok(Err(MutationExchangeFailure::Connect)),
+    };
+    let mut line = serde_json::to_vec(&request).context("encoding the request")?;
+    line.push(b'\n');
+    let mut reader = BufReader::new(stream);
+    let outcome =
+        tokio::time::timeout(MUTATION_TIMEOUT, async {
+            reader.get_mut().write_all(&line).await.with_context(|| {
+                format!("sending the request to {}", crate::one_line::path(path))
+            })?;
+            reader.get_mut().flush().await.with_context(|| {
+                format!("sending the request to {}", crate::one_line::path(path))
+            })?;
+            read_reply_line(path, &mut reader).await
+        })
+        .await;
+    let line = match outcome {
+        Ok(Ok(Some(line))) => line,
+        _ => return Ok(Err(MutationExchangeFailure::AfterWrite)),
+    };
+    match parse_reply(path, &line) {
+        Ok(reply) => Ok(Ok(reply)),
+        Err(_) => Ok(Err(MutationExchangeFailure::AfterWrite)),
+    }
+}
+
+/// An `unsupported-version` reply carries the answering launcher's own
+/// protocol version in `v`, so it is classified from `supported` regardless of
+/// `v`. A `bad-request` is the v5 operation's rejection and needs `v: 5`.
+fn classify_pre_apply_error(
+    v: u32,
+    code: &str,
+    supported: Option<&[u32]>,
+) -> Option<PreApplyClassification> {
+    if code == "bad-request" {
+        return (v == SESSION_IGNORE_VERSION).then_some(PreApplyClassification::Unsupported);
+    }
+    if code != "unsupported-version" {
+        return None;
+    }
+    Some(
+        match unsupported_answer(supported, SESSION_IGNORE_VERSION) {
+            IgnoresAnswer::Older => PreApplyClassification::Older,
+            IgnoresAnswer::Newer => PreApplyClassification::Newer,
+            _ => PreApplyClassification::Unsupported,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreApplyClassification {
+    Older,
+    Newer,
+    Unsupported,
+}
+
+async fn mutation_answer<T>(
+    path: &Path,
+    request: serde_json::Value,
+    reached: impl FnOnce(Reply) -> Option<T>,
+) -> Result<MutationAnswer<T>> {
+    let reply = match mutation_exchange(path, request).await? {
+        Ok(reply) => reply,
+        Err(MutationExchangeFailure::Connect) => return Ok(MutationAnswer::Unreachable),
+        Err(MutationExchangeFailure::AfterWrite) => return Ok(MutationAnswer::Unknown),
+    };
+    Ok(match reply {
+        Reply::Error {
+            v, code, supported, ..
+        } => match classify_pre_apply_error(v, &code, supported.as_deref()) {
+            Some(PreApplyClassification::Older) => MutationAnswer::Older,
+            Some(PreApplyClassification::Newer) => MutationAnswer::Newer,
+            Some(PreApplyClassification::Unsupported) => MutationAnswer::Unsupported,
+            None => MutationAnswer::Unknown,
+        },
+        other => match reached(other) {
+            Some(result) => MutationAnswer::Reached(result),
+            None => MutationAnswer::Unknown,
+        },
+    })
+}
+
+pub(crate) async fn ignore_destination(
+    path: &Path,
+    row_id: &crate::refusal::RefusalId,
+    name: &crate::ignores::IgnoredName,
+    record_id: &crate::ignores::RecordId,
+) -> Result<SessionIgnoreAnswer> {
+    let request = serde_json::json!({
+        "v": SESSION_IGNORE_VERSION,
+        "op": "ignore",
+        "id": row_id.as_str(),
+        "destination": name.as_str(),
+        "record_id": record_id.as_str(),
+    });
+    mutation_answer(path, request, |reply| match reply {
+        Reply::Ignore { v, result } if v == SESSION_IGNORE_VERSION => Some(result),
+        _ => None,
+    })
+    .await
+}
+
+pub(crate) async fn unignore_destination(
+    path: &Path,
+    name: &crate::ignores::IgnoredName,
+    record_id: &crate::ignores::RecordId,
+) -> Result<SessionUnignoreAnswer> {
+    let request = serde_json::json!({
+        "v": SESSION_IGNORE_VERSION,
+        "op": "unignore",
+        "destination": name.as_str(),
+        "record_id": record_id.as_str(),
+    });
+    mutation_answer(path, request, |reply| match reply {
+        Reply::Unignore { v, result } if v == SESSION_IGNORE_VERSION => Some(result),
+        _ => None,
+    })
+    .await
 }
 
 // -- discovery -------------------------------------------------------------

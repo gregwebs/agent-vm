@@ -134,7 +134,7 @@ use clap::Args as ClapArgs;
 use crate::boot_image;
 use crate::config::{
     CatalogEntry, ConfigConflict, ConfigReport, ConfiguredImage, ConfiguredImages, LaunchCatalog,
-    SourcesReport, TierReport, TierStatus, ToolOrigin,
+    SourcesReport, TierReport, TierStatus,
 };
 use crate::credential_provider::{CredentialProvider, ProviderSet};
 use crate::credential_resolver;
@@ -1954,14 +1954,7 @@ fn describe_tool(entry: &CatalogEntry, hostname_grants_blocked: bool) -> String 
     } else {
         format!("{resolved_persist} (own {own_persist})")
     };
-    let source = match tool.origin() {
-        ToolOrigin::BuiltIn => "built-in".to_string(),
-        ToolOrigin::User(file) => format!("user:{}", crate::one_line::path(file)),
-        ToolOrigin::Project(file) => format!("project:{}", crate::one_line::path(file)),
-        ToolOrigin::Source { alias, file } => {
-            format!("sourced:{alias}:{}", crate::one_line::path(file))
-        }
-    };
+    let source = tool.origin().label();
     // Only surfaced when true, so this field leaves the default-config rows for
     // the six agents exactly as they were (`interactive_shell` is
     // `shell`-only; #429 changed the shell row's `persist=`, not this suffix).

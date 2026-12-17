@@ -1476,6 +1476,20 @@ pub(crate) enum ToolOrigin {
     },
 }
 
+impl ToolOrigin {
+    /// The source label shared by `doctor` and session-ignore replies.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::BuiltIn => "built-in".to_owned(),
+            Self::User(file) => format!("user:{}", crate::one_line::path(file)),
+            Self::Project(file) => format!("project:{}", crate::one_line::path(file)),
+            Self::Source { alias, file } => {
+                format!("sourced:{alias}:{}", crate::one_line::path(file))
+            }
+        }
+    }
+}
+
 /// One validated tool definition. All fields are private; readers use the
 /// accessors below.
 #[derive(Debug, PartialEq, Eq)]
@@ -6660,7 +6674,7 @@ fn fold_env_and_requests(
             network_requests = network_requests.union(tool.network_requests());
         }
         for name in tool.ignore_egress().iter() {
-            ignore_egress.insert_first(name, tool.name());
+            ignore_egress.insert_first(name, tool.name(), tool.origin());
         }
     }
     OrderedFacets {
@@ -10597,18 +10611,29 @@ mod tests {
             "name = \"t\"\ncommand = \"t\"\nignore_egress = [\"Quiet.Example.\", \"b.example\"]\n",
         );
         let expected = ignores(&[("quiet.example", "t"), ("b.example", "t")]);
+        let labels = |set: &DeclaredIgnores| -> Vec<(String, String)> {
+            set.iter()
+                .map(|(name, ignore)| (name.as_str().to_owned(), ignore.tool.clone()))
+                .collect()
+        };
 
         // The user tier.
         let fixture = Fixture::new();
         fixture.user(&body);
         let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(&catalog, "t").ignore_egress()),
+            labels(&expected)
+        );
 
         // The project tier.
         let fixture = Fixture::new();
         fixture.project(&body);
         let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(&catalog, "t").ignore_egress()),
+            labels(&expected)
+        );
 
         // The sourced tier, which is the one a repository can carry. Pinned
         // rather than trusted: a trusted path may not live in the checkout, and
@@ -10619,7 +10644,10 @@ mod tests {
             .with_project(&sources_block(&[&format!("repo:allow {}", repo.display())]))
             .unwrap();
         let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "repo:t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(&catalog, "repo:t").ignore_egress()),
+            labels(&expected)
+        );
 
         // Every tier reports a bad entry by field name and raw index.
         let bad = tool(
@@ -10710,14 +10738,20 @@ mod tests {
             tool("name = \"other\"\ncommand = \"other\"\nignore_egress = [\"z.example\"]\n"),
         ));
         let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let labels = |set: &DeclaredIgnores| -> Vec<(String, String)> {
+            set.iter()
+                .map(|(name, ignore)| (name.as_str().to_owned(), ignore.tool.clone()))
+                .collect()
+        };
+        let expected = ignores(&[("x.example", "child"), ("y.example", "child")]);
         assert_eq!(
-            entry_of(&catalog, "parent").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            labels(entry_of(&catalog, "parent").ignore_egress()),
+            labels(&expected),
             "a member's ignores reach the tool that provisions it"
         );
         assert_eq!(
-            entry_of(&catalog, "shell").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            labels(entry_of(&catalog, "shell").ignore_egress()),
+            labels(&expected),
             "and the shell affordance through `default_tools`"
         );
         for name in ["parent", "shell"] {
@@ -10739,8 +10773,8 @@ mod tests {
         ));
         let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "parent").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "parent")])
+            labels(entry_of(&catalog, "parent").ignore_egress()),
+            labels(&ignores(&[("x.example", "child"), ("y.example", "parent")]))
         );
     }
 

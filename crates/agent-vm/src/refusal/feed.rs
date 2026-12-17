@@ -115,6 +115,9 @@ struct LiveState {
     /// Unique per live owner; binds a controlled `ReaderProgress` to it.
     #[allow(dead_code)]
     owner_nonce: u64,
+    /// Set synchronously when the owner begins teardown or is dropped, so an
+    /// accepted connection cannot mutate session ignores after it.
+    mutations_closed: bool,
 }
 
 fn next_owner_nonce() -> u64 {
@@ -165,6 +168,7 @@ impl LiveRefusals {
                 events,
                 hint: Arc::new(announcement::HintGate::new()),
                 owner_nonce: next_owner_nonce(),
+                mutations_closed: false,
             }),
         })
     }
@@ -232,6 +236,106 @@ impl LiveRefusals {
         after: Option<&crate::ignores::IgnoredName>,
     ) -> crate::ignores::IgnorePage {
         self.lock().session.ignore_page(after)
+    }
+
+    /// One bounded page at protocol v5: tool sources plus active session marks.
+    pub(crate) fn ignore_page_v5(
+        &self,
+        after: Option<&crate::ignores::IgnoredName>,
+    ) -> crate::ignores::IgnorePage {
+        self.lock().session.ignore_page_v5(after)
+    }
+
+    /// Close the session-ignore mutation gate under the synchronous live lock.
+    pub(crate) fn close_mutations(&self) {
+        self.lock().mutations_closed = true;
+    }
+
+    /// Apply one session-only ignore under the live lock. Declared ownership is
+    /// checked first (immutable, even during teardown), then the ending gate.
+    pub(crate) fn apply_session_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+        row_id: Option<&str>,
+    ) -> crate::ignores::SessionIgnoreResult {
+        #[cfg(test)]
+        session_ignore_test_gates::hit(session_ignore_test_gates::Point::BeforeApply);
+        let mut state = self.lock();
+        if let Some(declared) = state.session.declared_ignore(name) {
+            return crate::ignores::SessionIgnoreResult::Declared {
+                destination: name.as_str().to_owned(),
+                tool: declared.tool,
+                source: declared.source.label(),
+            };
+        }
+        if state.mutations_closed || state.session.is_ended() || state.session.capture_started() {
+            return crate::ignores::SessionIgnoreResult::Ending {
+                destination: name.as_str().to_owned(),
+            };
+        }
+        let was_active = state.session.projection_active();
+        let (result, event) = state.session.apply_session_ignore(name, record_id, row_id);
+        let Some(event) = event else {
+            return result;
+        };
+        #[cfg(test)]
+        session_ignore_test_gates::hit(session_ignore_test_gates::Point::AfterFloorsBeforePublish);
+        let matches_ignore = |ticket: &announcement::HintTicket| {
+            ticket.surface == announcement::Surface::Hint
+                && ticket
+                    .target
+                    .canonical
+                    .as_ref()
+                    .is_some_and(|canonical| canonical.as_str() == name.as_str())
+        };
+        if !was_active && state.session.projection_active() {
+            let targeted = state.hint.lock().phase.targeted_by(&matches_ignore);
+            let outcome = state.hint.with(|gate| gate.activate(targeted));
+            if outcome.notice {
+                state.session.note_incomplete(
+                    outcome
+                        .incomplete
+                        .unwrap_or(announcement::IncompleteReason::SomeRefusalsNotRetained),
+                );
+            }
+        }
+        #[cfg(test)]
+        session_ignore_test_gates::hit(session_ignore_test_gates::Point::BeforeHintCancel);
+        state.hint.with(|gate| gate.cut_matching(matches_ignore));
+        state.session.sync_incomplete_notice();
+        let pub_seq = state.session.next_pub_seq();
+        let published = announcement::PublishedEvent {
+            pub_seq,
+            payload: event,
+        };
+        let _ = state.events.send(published);
+        #[cfg(test)]
+        session_ignore_test_gates::hit(session_ignore_test_gates::Point::AfterPublish);
+        result
+    }
+
+    /// Remove one session ignore mark under the live lock. A declared name is
+    /// reported as config-owned; no event is published and no hint re-armed.
+    pub(crate) fn remove_session_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+    ) -> crate::ignores::SessionUnignoreResult {
+        let mut state = self.lock();
+        if let Some(declared) = state.session.declared_ignore(name) {
+            return crate::ignores::SessionUnignoreResult::Declared {
+                destination: name.as_str().to_owned(),
+                tool: declared.tool,
+                source: declared.source.label(),
+            };
+        }
+        if state.mutations_closed || state.session.is_ended() || state.session.capture_started() {
+            return crate::ignores::SessionUnignoreResult::Ending {
+                destination: name.as_str().to_owned(),
+            };
+        }
+        state.session.remove_session_ignore(name, record_id)
     }
 
     /// A snapshot and a subscription taken together: the one handoff that
@@ -866,6 +970,26 @@ pub(crate) mod activation_test_gates {
 
     pub(crate) fn hit(point: Point, target: &str) {
         hit_sync(&GATES, point, Some(target));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod session_ignore_test_gates {
+    use super::super::super::test_fixtures::gates::{SyncRegistry, hit_sync};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        BeforeApply,
+        AfterFloorsBeforePublish,
+        BeforeHintCancel,
+        AfterPublish,
+    }
+
+    static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
+
+    pub(crate) fn hit(point: Point) {
+        hit_sync(&GATES, point, None);
     }
 }
 

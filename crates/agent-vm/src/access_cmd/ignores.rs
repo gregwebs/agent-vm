@@ -22,9 +22,6 @@ use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
 use crate::session_control::{Discovery, IgnoresAnswer, ProbeIssue};
 
-const HOST_ONLY: &str =
-    "agent-vm access ignores runs on the host: run it there, in this project's directory";
-
 /// The one qualification every unqualified report carries.
 ///
 /// Discovery has no registry to consult: a launch that wrote no socket and no
@@ -41,8 +38,7 @@ const HEADERS: [&str; 5] = ["SESSION", "SOURCE", "ADOPTION", "COVERAGE", "DESTIN
 
 /// The launcher's own guest marker (`run.rs` `GUEST_ALWAYS_ENV`).
 pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
-    writeln!(err, "{HOST_ONLY}").context("writing the host-only message")?;
-    Ok(1)
+    super::print_host_only_verb("ignores", err)
 }
 
 /// What one selected session's coverage authority says.
@@ -431,7 +427,7 @@ fn render_session(
             rows.push(vec![
                 escape(id.as_str()),
                 source.cell(),
-                "adopted".to_owned(),
+                source.adoption().to_owned(),
                 moot.clone(),
                 // The last column, unpadded: a whole canonical name stays
                 // readable and copyable.

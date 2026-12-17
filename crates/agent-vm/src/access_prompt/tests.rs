@@ -2617,6 +2617,7 @@ async fn per_row_lookup_does_not_skip_buffered_other_row() {
                 crate::refusal::announcement::EventPayload::Update { raw, .. } => raw.rev,
                 crate::refusal::announcement::EventPayload::CutBatch { rev, .. } => rev.get(),
                 crate::refusal::announcement::EventPayload::Withdraw { rev, .. } => rev.get(),
+                crate::refusal::announcement::EventPayload::IgnoreBatch { rev, .. } => rev.get(),
             };
             event_revs.push(rev);
         }
@@ -3562,7 +3563,9 @@ fn t15_answer_thread(
     visible_at: Instant,
     keys: Vec<u8>,
 ) -> std::thread::JoinHandle<Prompt> {
+    let target = crate::access_prompt::prompt_test_gates::thread_target();
     std::thread::spawn(move || {
+        crate::access_prompt::prompt_test_gates::set_thread_target(target);
         let at = visible_at + relay::SETTLE_MS + Duration::from_millis(2);
         let mut epoch = 2u64;
         for key in keys {
@@ -4118,5 +4121,383 @@ async fn affected_handoff_fences_authoritative_answer_before_commit() {
         f.prompt.relay.phase_name(),
         "asking",
         "authoritative answer withdrew the affected question"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #916: session ignore on the in-terminal prompt (pre-Enter vs visible)
+// ---------------------------------------------------------------------------
+
+fn p_ign(name: &str) -> crate::ignores::IgnoredName {
+    crate::ignores::IgnoredName::parse(name).unwrap()
+}
+
+fn p_record_id(seed: u8) -> crate::ignores::RecordId {
+    crate::ignores::RecordId::parse(&format!("{seed:02x}").repeat(16)).unwrap()
+}
+
+fn p_deliver_latest(
+    prompt: &mut Prompt,
+    refusals: &Arc<crate::refusal::feed::LiveRefusals>,
+    now: Instant,
+) {
+    let snapshot = refusals.snapshot();
+    let entry = snapshot.entries[0].clone();
+    prompt.handle_feed(
+        FeedEvent::Refusal(Ok(crate::refusal::Update {
+            rev: snapshot.rev,
+            entry: Some(Box::new(entry)),
+            suppressed: snapshot.suppressed,
+            lost: snapshot.lost,
+            gap: snapshot.gap,
+        })),
+        now,
+    );
+}
+
+fn p_drain_frames(prompt: &mut Prompt) -> Vec<relay::Outbound> {
+    let mut out = Vec::new();
+    while let Some(item) = prompt.take_outbound_if(|_| true) {
+        out.push(item);
+    }
+    out
+}
+
+#[tokio::test(start_paused = true)]
+async fn p_ignore_after_frame_accepted_before_ack_keeps_question_visible() {
+    use crate::refusal::announcement::{AttemptState, FrameTag, Ordinal, Surface};
+    let (feed, _root) = feed();
+    let refusals = Arc::clone(&feed.refusals);
+    let mut prompt =
+        Prompt::start_with_routes(feed, Size { rows: 30, cols: 80 }, relay::Timings::default());
+    let now = Instant::now();
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(
+                &crate::refusal::tests::sni(1, "p-accept.example", 443),
+                &mut dirty,
+                0,
+            )
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    p_deliver_latest(&mut prompt, &refusals, now);
+    let _ = p_drain_frames(&mut prompt);
+    let g = prompt.generation();
+    prompt.frame_accepted(
+        g,
+        relay::Step::Enter {
+            screen: crate::access_prompt::vt::Screen::Main,
+        },
+    );
+    let result = refusals.apply_session_ignore(&p_ign("p-accept.example"), &p_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    prompt.reconcile(now + Duration::from_millis(2));
+    assert_eq!(
+        prompt.relay.active_ids(),
+        vec![id.clone()],
+        "an accepted Enter frame is past the pre-Enter cancel boundary"
+    );
+    refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert!(matches!(
+            book.states.get(&(Surface::Prompt, id.clone(), Ordinal(1))),
+            Some(AttemptState::Staged {
+                frame: FrameTag::Reserved(_),
+                ..
+            })
+        ));
+        assert!(
+            book.ignore_pending
+                .contains(&(Surface::Prompt, id.clone(), Ordinal(1)))
+        );
+    });
+    prompt.written(g, now + Duration::from_millis(3));
+    assert!(
+        !matches!(prompt.relay.phase_name(), "restoring" | "idle"),
+        "writer ack keeps the accepted question, phase {}",
+        prompt.relay.phase_name()
+    );
+    assert_eq!(prompt.relay.active_ids(), vec![id.clone()]);
+    refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert!(matches!(
+            book.states.get(&(Surface::Prompt, id.clone(), Ordinal(1))),
+            Some(AttemptState::Staged {
+                frame: FrameTag::Visible,
+                ..
+            })
+        ));
+    });
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        !signals
+            .iter()
+            .any(|signal| matches!(signal, crate::notify::PromptSignal::Declined { .. })),
+        "ignore after writer acceptance never emits Declined: {signals:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1_ignore_before_enter_cancels_unsent_question_and_releases_held_bytes() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, FrameTag, Ordinal, Surface};
+    let (feed, _root) = feed();
+    let refusals = Arc::clone(&feed.refusals);
+    let mut prompt =
+        Prompt::start_with_routes(feed, Size { rows: 30, cols: 80 }, relay::Timings::default());
+    let now = Instant::now();
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(
+                &crate::refusal::tests::sni(1, "p1.example", 443),
+                &mut dirty,
+                0,
+            )
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    p_deliver_latest(&mut prompt, &refusals, now);
+    let frames = p_drain_frames(&mut prompt);
+    assert!(
+        frames.iter().any(|item| matches!(
+            item,
+            relay::Outbound::Frame(relay::OutputItem::Takeover {
+                step: relay::Step::Enter { .. },
+                ..
+            })
+        )),
+        "Enter frame is queued but not accepted: {frames:?}"
+    );
+    let _ = prompt.relay.drain_signals();
+    let result = refusals.apply_session_ignore(&p_ign("p1.example"), &p_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    prompt.reconcile(now + Duration::from_millis(2));
+    assert!(
+        prompt.relay.active_ids().is_empty(),
+        "solely named pre-Enter question is cancelled"
+    );
+    let book_state = refusals.with_session(|session| {
+        let book = session.book().expect("projection active");
+        assert!(
+            !book
+                .states
+                .values()
+                .any(|state| matches!(state, AttemptState::Staged { .. })),
+            "Book holds no Staged attempt after the pre-Enter cancel"
+        );
+        book.states
+            .get(&(Surface::Prompt, id.clone(), Ordinal(1)))
+            .cloned()
+    });
+    assert_eq!(
+        book_state,
+        Some(AttemptState::Excluded {
+            reason: ExcludeReason::Ignore
+        })
+    );
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        !signals.iter().any(|signal| matches!(
+            signal,
+            crate::notify::PromptSignal::Declined { .. }
+                | crate::notify::PromptSignal::Shown { .. }
+        )),
+        "ignore cancel emits no Declined/Shown: {signals:?}"
+    );
+    assert!(
+        !matches!(
+            refusals.hint_gate().lock().phase,
+            crate::refusal::announcement::HintPhase::Claimed
+        ),
+        "ignore cancel does not claim the hint"
+    );
+    let _ = FrameTag::Queued;
+}
+
+#[tokio::test(start_paused = true)]
+async fn p2_p8_ignore_after_enter_acceptance_keeps_visible_question_and_close_is_excluded_ignore() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, FrameTag, Ordinal, Surface};
+    let (feed, _root) = feed();
+    let refusals = Arc::clone(&feed.refusals);
+    let mut prompt =
+        Prompt::start_with_routes(feed, Size { rows: 30, cols: 80 }, relay::Timings::default());
+    let now = Instant::now();
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(
+                &crate::refusal::tests::sni(1, "p2.example", 443),
+                &mut dirty,
+                0,
+            )
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    p_deliver_latest(&mut prompt, &refusals, now);
+    let _ = p_drain_frames(&mut prompt);
+    let enter_at = now + Duration::from_millis(2);
+    let g = prompt.generation();
+    prompt.written(g, enter_at);
+    let visible_at = enter_at + relay::CPR_WAIT + Duration::from_millis(1);
+    prompt.handle_deadline(visible_at);
+    prompt.input_flushed(1, visible_at);
+    assert!(
+        prompt.wants_host_input(),
+        "question is visible and answerable"
+    );
+    let _ = prompt.relay.drain_signals();
+    let result = refusals.apply_session_ignore(&p_ign("p2.example"), &p_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    prompt.reconcile(visible_at + Duration::from_millis(1));
+    assert_eq!(
+        prompt.relay.active_ids(),
+        vec![id.clone()],
+        "a question past the Enter acceptance boundary stays visible"
+    );
+    assert!(prompt.wants_host_input(), "still answerable");
+    refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert!(matches!(
+            book.states.get(&(Surface::Prompt, id.clone(), Ordinal(1))),
+            Some(AttemptState::Staged {
+                frame: FrameTag::Visible,
+                ..
+            })
+        ));
+        assert!(
+            book.ignore_pending
+                .contains(&(Surface::Prompt, id.clone(), Ordinal(1)))
+        );
+    });
+    let signals = prompt.relay.drain_signals();
+    assert!(
+        !signals.iter().any(|signal| matches!(
+            signal,
+            crate::notify::PromptSignal::Declined { .. }
+                | crate::notify::PromptSignal::Answered { .. }
+        )),
+        "visible ignore emits no fake decline/answer: {signals:?}"
+    );
+    // Closing without an answer (timeout) releases named attempts as Excluded
+    // Ignore, never Owed or Withdrawn.
+    prompt.handle_deadline(visible_at + relay::PROMPT_TIMEOUT + Duration::from_millis(2));
+    let _ = p_drain_frames(&mut prompt);
+    refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert_eq!(
+            book.states
+                .get(&(Surface::Prompt, id.clone(), Ordinal(1)))
+                .cloned(),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            }),
+            "close without answer maps ignore-pending to Excluded Ignore"
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn p_ac5_slow_subscriber_replay_after_unignore_cannot_reannounce_cancelled_attempt() {
+    let (feed, _root) = feed();
+    let refusals = Arc::clone(&feed.refusals);
+    let mut prompt =
+        Prompt::start_with_routes(feed, Size { rows: 30, cols: 80 }, relay::Timings::default());
+    let (_read, mut slow) = refusals.subscribe_announcements(
+        crate::refusal::announcement::Surface::Prompt,
+        crate::refusal::announcement::Start::First,
+    );
+    let now = Instant::now();
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(
+                &crate::refusal::tests::sni(1, "replay.example", 443),
+                &mut dirty,
+                0,
+            )
+            .is_some()
+    );
+    let id = refusals.snapshot().entries[0].id.clone();
+    let old_event = slow.try_next().expect("the first update is buffered");
+    prompt.handle_feed(FeedEvent::Announcement(old_event.clone()), now);
+    assert_eq!(prompt.relay.active_ids(), vec![id.clone()]);
+    let ignored = refusals.apply_session_ignore(&p_ign("replay.example"), &p_record_id(1), None);
+    assert!(matches!(
+        ignored,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let ignore_event = slow.try_next().expect("the cancel event is buffered");
+    prompt.handle_feed(
+        FeedEvent::Announcement(ignore_event),
+        now + Duration::from_millis(2),
+    );
+    assert!(
+        prompt.relay.active_ids().is_empty(),
+        "cancel hides the question"
+    );
+    let _ = prompt.relay.drain_signals();
+    let removed = refusals.remove_session_ignore(&p_ign("replay.example"), &p_record_id(2));
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    // The slow subscriber replays its old update after unignore: version and
+    // live exclusion keep the cancelled attempt from reappearing.
+    prompt.handle_feed(
+        FeedEvent::Announcement(old_event),
+        now + Duration::from_millis(4),
+    );
+    assert!(
+        prompt.relay.active_ids().is_empty(),
+        "replayed old update cannot re-announce the cancelled attempt"
+    );
+    let replay_signals = prompt.relay.drain_signals();
+    assert!(
+        !replay_signals.iter().any(|signal| matches!(
+            signal,
+            crate::notify::PromptSignal::Queued { .. } | crate::notify::PromptSignal::Shown { .. }
+        )),
+        "replay emits no offer signal: {replay_signals:?}"
+    );
+    // A genuinely new attempt after unignore is offered once with count 1.
+    assert!(
+        refusals
+            .ingest(
+                &crate::refusal::tests::sni(2, "replay.example", 443),
+                &mut dirty,
+                0,
+            )
+            .is_some()
+    );
+    let new_event = slow.try_next().expect("the new attempt event");
+    prompt.handle_feed(
+        FeedEvent::Announcement(new_event),
+        now + relay::RELEASE_GAP + Duration::from_millis(10),
+    );
+    assert_eq!(prompt.relay.active_ids(), vec![id.clone()]);
+    let frames = p_drain_frames(&mut prompt);
+    let bytes: Vec<u8> = frames
+        .into_iter()
+        .flat_map(|outbound| match outbound {
+            relay::Outbound::Frame(relay::OutputItem::Takeover { bytes, .. }) => bytes,
+            _ => Vec::new(),
+        })
+        .collect();
+    let rendered = String::from_utf8_lossy(&bytes);
+    assert!(rendered.contains("Refused 1 time(s)"), "{rendered:?}");
+    assert!(
+        !rendered.contains("Refused 2 time(s)"),
+        "lifetime totals never resurrect the excluded attempt: {rendered:?}"
     );
 }

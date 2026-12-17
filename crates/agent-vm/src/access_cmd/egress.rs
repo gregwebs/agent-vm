@@ -13,8 +13,6 @@ use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
 use crate::session_control::{Discovery, EgressAnswer};
 
-const HOST_ONLY: &str =
-    "agent-vm access egress runs on the host: run it there, in this project's directory";
 const NO_SESSION: &str = "No running session in this project; `agent-vm access allowances` lists its recorded project allowances.";
 const NOTHING_ALLOWED: &str = "All guest egress denied.";
 /// `access`'s own convention for a usage error the parser cannot see.
@@ -29,8 +27,7 @@ pub(super) fn in_guest(lookup: impl Fn(&str) -> Option<String>) -> bool {
 /// The guest's whole answer: one line, and a failure status, because there is
 /// nothing in a guest that could answer the question.
 pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
-    writeln!(err, "{HOST_ONLY}").context("writing the host-only message")?;
-    Ok(1)
+    super::print_host_only_verb("egress", err)
 }
 
 pub(super) async fn run_egress(

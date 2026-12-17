@@ -1872,3 +1872,148 @@ async fn hint_replacement_generation_rearms_prompt_and_relay_without_ingest() {
     );
     test_gates::clear();
 }
+
+/// #916: ignore while an Enter frame waits for a writer permit discards the
+/// frame without marking it writer-accepted or failing the session; the next
+/// refusal still prompts.
+#[tokio::test]
+async fn prompt_ignore_while_enter_waits_for_writer_permit_does_not_fail_or_wedge() {
+    use crate::direct_pty::test_gates::{self, Point};
+    test_gates::clear();
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = harness.source(&root);
+    let fds = harness.fds();
+    let mut supervision = Supervision::legacy();
+    let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+    let mut guest = harness.take_guest();
+    let start_gate = test_gates::arm(Point::SessionStarted);
+    let session = tokio::spawn(async move {
+        run_with(
+            &mut guest,
+            control,
+            input,
+            fds,
+            parked(),
+            &mut supervision,
+            Some(source),
+            Timings::default(),
+        )
+        .await
+    });
+    start_gate.reached().await;
+    start_gate.release();
+    let permit_gate = test_gates::arm(Point::AfterPermit);
+    harness.ingest_hostname("permit-ignore.example", "203.0.113.70", 1);
+    permit_gate.reached().await;
+    let ignored = crate::ignores::IgnoredName::parse("permit-ignore.example").unwrap();
+    let record = crate::ignores::RecordId::parse(&"11".repeat(16)).unwrap();
+    assert!(matches!(
+        harness
+            .refusals
+            .apply_session_ignore(&ignored, &record, None),
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    permit_gate.release();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let queued_gate = test_gates::arm(Point::PumpBeforeTakeover);
+    harness.ingest_hostname("after-ignore.example", "203.0.113.71", 2);
+    let queued = tokio::time::timeout(Duration::from_secs(4), queued_gate.reached())
+        .await
+        .is_ok();
+    if queued {
+        queued_gate.release();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = harness.pump();
+    assert!(
+        queued
+            && harness
+                .seen
+                .windows(b"after-ignore.example".len())
+                .any(|w| w == b"after-ignore.example"),
+        "the prompt still asks the next refusal after the skipped Enter: queued={queued} seen={:?} finished={}",
+        String::from_utf8_lossy(&harness.seen),
+        session.is_finished(),
+    );
+    assert!(
+        !harness
+            .seen
+            .windows(b"permit-ignore.example".len())
+            .any(|w| w == b"permit-ignore.example"),
+        "the skipped Enter never wrote prompt bytes: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    harness.send(ExecEvent::Exited { code: 0 });
+    let end = tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session ends")
+        .expect("task")
+        .expect("session result");
+    assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+    assert!(harness.input.written.lock().unwrap().is_empty());
+    test_gates::clear();
+}
+
+/// #916: ignore after writer acceptance but before its ack keeps the question
+/// visible and answerable instead of withdrawing it on the ack.
+#[tokio::test]
+async fn prompt_ignore_after_writer_acceptance_before_ack_keeps_question_visible() {
+    use crate::direct_pty::test_gates::{self, Point};
+    test_gates::clear();
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = harness.source(&root);
+    let fds = harness.fds();
+    let mut supervision = Supervision::legacy();
+    let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+    let mut guest = harness.take_guest();
+    let start_gate = test_gates::arm(Point::SessionStarted);
+    let session = tokio::spawn(async move {
+        run_with(
+            &mut guest,
+            control,
+            input,
+            fds,
+            parked(),
+            &mut supervision,
+            Some(source),
+            Timings::default(),
+        )
+        .await
+    });
+    start_gate.reached().await;
+    start_gate.release();
+    let enter_gate = test_gates::arm(Point::AfterEnterQueued);
+    harness.ingest_hostname("accepted-ignore.example", "203.0.113.72", 1);
+    enter_gate.reached().await;
+    let ignored = crate::ignores::IgnoredName::parse("accepted-ignore.example").unwrap();
+    let record = crate::ignores::RecordId::parse(&"22".repeat(16)).unwrap();
+    assert!(matches!(
+        harness
+            .refusals
+            .apply_session_ignore(&ignored, &record, None),
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    enter_gate.release();
+    assert!(
+        harness.wait_for(b"accepted-ignore.example").await,
+        "the accepted question is shown: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = harness.pump();
+    assert!(
+        !harness.seen.windows(8).any(|w| w == b"\x1b[?1049l"),
+        "the accepted question must not be withdrawn: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    harness.send(ExecEvent::Exited { code: 0 });
+    let end = tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session ends")
+        .expect("task")
+        .expect("session result");
+    assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+    test_gates::clear();
+}

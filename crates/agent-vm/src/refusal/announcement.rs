@@ -12,7 +12,7 @@
 //! `crate::refusal::feed`; rendering and grant authority stay where they are.
 //! This module owns only the typed shapes and the pure state-machine rules.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -485,7 +485,21 @@ pub(crate) enum RowPresentation {
 pub(crate) enum QuietReason {
     AllExcluded,
     Cut,
+    Ignored,
     Settled,
+}
+
+/// The pinned quiet precedence: Cut > Ignored > Settled > AllExcluded.
+pub(crate) fn quiet_reason(cut: bool, ignored: bool, settled: bool) -> QuietReason {
+    if cut {
+        QuietReason::Cut
+    } else if ignored {
+        QuietReason::Ignored
+    } else if settled {
+        QuietReason::Settled
+    } else {
+        QuietReason::AllExcluded
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +611,15 @@ pub(crate) enum EventPayload {
         rev: Revision,
         epoch: Epoch,
         changes: Vec<RowChange>,
+    },
+    /// One applied session ignore transition, raw-less and shared by all
+    /// surfaces.
+    IgnoreBatch {
+        rev: Revision,
+        epoch: Epoch,
+        record_id: String,
+        changes: Vec<RowChange>,
+        notice: Option<Completeness>,
     },
 }
 
@@ -782,6 +805,15 @@ pub(crate) struct Book {
     pub(crate) waits: HashMap<(Surface, RowId, Ordinal), WaitDisposition>,
     /// Per-surface, per-row lane cut floors (Other never cut, stored typed).
     pub(crate) cut_floors: HashMap<(Surface, RowId), RowLaneFloors>,
+    /// Session ignore floors per `(surface, row)`, kept separate from cuts so
+    /// the pinned quiet precedence can tell them apart.
+    pub(crate) ignore_floors: HashMap<(Surface, RowId), RowLaneFloors>,
+    /// Staged/InFlight/Delivered attempts whose surviving operation has been
+    /// ignored and must map to `Excluded { Ignore }` rather than return to debt.
+    pub(crate) ignore_pending: HashSet<(Surface, RowId, Ordinal)>,
+    /// Prompt Enter frames the writer accepted into its queue, before its write
+    /// ack; their `Reserved` attempts are past the pre-Enter cancel boundary.
+    enter_accepted: HashSet<(Surface, OpGen, FrameGen)>,
     /// `never`/`StopAsking` destination suppressions: a canonical-allowance set
     /// applied across surfaces/rows/future attempts, never an ordinal bound.
     /// `AlreadyAnswered` is a per-attempt `Answered { kind: AlreadyAnswered }`
@@ -803,6 +835,9 @@ impl Book {
             lanes: HashMap::new(),
             waits: HashMap::new(),
             cut_floors: HashMap::new(),
+            ignore_floors: HashMap::new(),
+            ignore_pending: HashSet::new(),
+            enter_accepted: HashSet::new(),
             never: Vec::new(),
             next_op: [1, 1, 1],
             next_frame: [1, 1, 1],
@@ -973,8 +1008,16 @@ impl Book {
             (LaneKey::Name(_), Some(floor)) => record.ordinal <= floor,
             _ => false,
         };
+        let ignore_floor = self
+            .ignore_floors
+            .get(&(surface, id.clone()))
+            .and_then(|floors| floors.name);
+        let ignore_floor_excluded = match (&lane, ignore_floor) {
+            (LaneKey::Name(_), Some(floor)) => record.ordinal <= floor,
+            _ => false,
+        };
         let wait = WaitDisposition::Immediate;
-        let state = if record.ignored {
+        let state = if record.ignored || ignore_floor_excluded {
             AttemptState::Excluded {
                 reason: ExcludeReason::Ignore,
             }
@@ -985,6 +1028,13 @@ impl Book {
         } else {
             AttemptState::Owed { wait }
         };
+        if record.ignored && matches!(&lane, LaneKey::Name(_)) {
+            let entry = self.ignore_floors.entry((surface, id.clone())).or_default();
+            entry.name = Some(match entry.name {
+                Some(existing) => existing.max(record.ordinal),
+                None => record.ordinal,
+            });
+        }
         self.lanes
             .insert((surface, id.clone(), record.ordinal), lane);
         self.waits
@@ -1036,6 +1086,47 @@ impl Book {
         match self.lanes.get(&(surface, row.clone(), ordinal)) {
             Some(LaneKey::Name(_)) => floors.name.is_some_and(|floor| ordinal <= floor),
             _ => false,
+        }
+    }
+
+    /// Whether an ordinal is ignore-excluded on this surface: explicitly pending
+    /// from a surviving operation, or a Name-lane attempt at/below the ignore
+    /// floor. `Other` is never ignore-excluded.
+    fn ignore_excluded(&self, surface: Surface, row: &RowId, ordinal: Ordinal) -> bool {
+        let key = (surface, row.clone(), ordinal);
+        if self.ignore_pending.contains(&key) {
+            return true;
+        }
+        match self.lanes.get(&key) {
+            Some(LaneKey::Name(_)) => self
+                .ignore_floors
+                .get(&(surface, row.clone()))
+                .and_then(|floors| floors.name)
+                .is_some_and(|floor| ordinal <= floor),
+            _ => false,
+        }
+    }
+
+    /// Return a released staged/in-flight attempt to debt, or keep it excluded
+    /// when the ignore floor/pending flag covers it.
+    fn settle_released_attempt(&mut self, surface: Surface, row: &RowId, ordinal: Ordinal) {
+        let key = (surface, row.clone(), ordinal);
+        let excluded = self.ignore_excluded(surface, row, ordinal);
+        self.ignore_pending.remove(&key);
+        if excluded {
+            self.states.insert(
+                key,
+                AttemptState::Excluded {
+                    reason: ExcludeReason::Ignore,
+                },
+            );
+        } else {
+            let wait = self
+                .waits
+                .get(&key)
+                .copied()
+                .unwrap_or(WaitDisposition::Immediate);
+            self.states.insert(key, AttemptState::Owed { wait });
         }
     }
 
@@ -1150,7 +1241,20 @@ impl Book {
                 },
             );
         }
+        self.enter_accepted
+            .retain(|(s, o, f)| !(*s == surface && *o == op && *f == fg));
         written
+    }
+
+    /// Record that the writer accepted the Enter frame for `op` into its queue;
+    /// from here the frame is past the pre-Enter cancel boundary even though the
+    /// Book state stays `Reserved` until the write ack promotes it to `Visible`.
+    pub(crate) fn mark_enter_accepted(&mut self, surface: Surface, op: OpGen, fg: FrameGen) {
+        self.enter_accepted.insert((surface, op, fg));
+    }
+
+    fn enter_frame_accepted(&self, surface: Surface, op: OpGen, frame: FrameTag) -> bool {
+        matches!(frame, FrameTag::Reserved(fg) if self.enter_accepted.contains(&(surface, op, fg)))
     }
 
     /// Whether this op still has any `Reserved(fg)` coverage in the Book (used by
@@ -1211,14 +1315,10 @@ impl Book {
             .map(|((_, row, ordinal), _)| (row.clone(), *ordinal))
             .collect();
         for (row, ordinal) in released {
-            let key = (surface, row.clone(), ordinal);
-            let wait = self
-                .waits
-                .get(&key)
-                .copied()
-                .unwrap_or(WaitDisposition::Immediate);
-            self.states.insert(key, AttemptState::Owed { wait });
+            self.settle_released_attempt(surface, &row, ordinal);
         }
+        self.enter_accepted
+            .retain(|(s, o, f)| !(*s == surface && *o == op && *f == fg));
     }
 
     /// Release a staged op's remaining attempts (Queued/Reserved/Visible) back to
@@ -1226,6 +1326,8 @@ impl Book {
     /// question close/withdraw without answer, stale handoff, spawn failure and
     /// partial-op cancel.
     pub(crate) fn release_op(&mut self, surface: Surface, op: OpGen) {
+        self.enter_accepted
+            .retain(|(s, o, _)| !(*s == surface && *o == op));
         let released: Vec<(RowId, Ordinal)> = self
             .states
             .iter()
@@ -1235,13 +1337,7 @@ impl Book {
             .map(|((_, row, ordinal), _)| (row.clone(), *ordinal))
             .collect();
         for (row, ordinal) in released {
-            let key = (surface, row.clone(), ordinal);
-            let wait = self
-                .waits
-                .get(&key)
-                .copied()
-                .unwrap_or(WaitDisposition::Immediate);
-            self.states.insert(key, AttemptState::Owed { wait });
+            self.settle_released_attempt(surface, &row, ordinal);
         }
     }
 
@@ -1314,6 +1410,46 @@ impl Book {
             op,
             coverage: coverage.clone(),
         }
+    }
+
+    /// Atomic multi-row Desktop handoff: require every covered attempt on every
+    /// row to be `Staged { op, Visible }`, then commit all rows in one step. No
+    /// row changes state unless all rows are ready.
+    pub(crate) fn try_begin_handoff_rows(
+        &mut self,
+        surface: Surface,
+        op: OpGen,
+        rows: &[(RowId, LaneSet)],
+    ) -> bool {
+        let mut commit = Vec::with_capacity(rows.len());
+        for (row, coverage) in rows {
+            let ordinals = self.covered_ordinals(surface, row, coverage);
+            if ordinals.is_empty() {
+                return false;
+            }
+            for ordinal in &ordinals {
+                match self.states.get(&(surface, row.clone(), *ordinal)) {
+                    Some(AttemptState::Staged {
+                        op: staged_op,
+                        frame: FrameTag::Visible,
+                    }) if *staged_op == op => {}
+                    _ => return false,
+                }
+            }
+            commit.push((row.clone(), ordinals));
+        }
+        for (row, ordinals) in commit {
+            for ordinal in ordinals {
+                self.states.insert(
+                    (surface, row.clone(), ordinal),
+                    AttemptState::InFlight {
+                        op,
+                        cut_pending: false,
+                    },
+                );
+            }
+        }
+        true
     }
 
     /// Prompt answer commit: `try_begin_handoff` on the handed-off
@@ -1470,14 +1606,19 @@ impl Book {
             if let Some(AttemptState::InFlight { op: o, cut_pending }) = self.states.get(&key)
                 && *o == op
             {
-                let excluded = *cut_pending || self.cut_excluded(surface, row, ordinal, &floors);
-                if excluded {
+                let cut_excluded =
+                    *cut_pending || self.cut_excluded(surface, row, ordinal, &floors);
+                let ignore_excluded = self.ignore_excluded(surface, row, ordinal);
+                if cut_excluded {
+                    self.ignore_pending.remove(&key);
                     self.states.insert(
                         key,
                         AttemptState::Excluded {
                             reason: ExcludeReason::Cut,
                         },
                     );
+                } else if ignore_excluded {
+                    self.settle_released_attempt(surface, row, ordinal);
                 } else {
                     let wait = self
                         .waits
@@ -1491,14 +1632,19 @@ impl Book {
     }
 
     /// Prompt-only withdrawal: covered Prompt `Staged` attempts become
-    /// `Withdrawn { op }`; uncovered `Staged { op }` survivors are released to
-    /// `Owed`; Desktop pending waits intersecting the coverage promote to
-    /// `Immediate` fallback. No `Answered`/`never`/grant/hint claim is emitted.
+    /// `Withdrawn { op }` (or `Excluded { Ignore }` when ignore-excluded);
+    /// uncovered `Staged { op }` survivors are released to `Owed`; Desktop
+    /// pending waits intersecting the coverage promote to `Immediate` fallback.
+    /// No `Answered`/`never`/grant/hint claim is emitted.
     pub(crate) fn withdraw_prompt(&mut self, row: &RowId, op: OpGen, coverage: &LaneSet) {
         for ordinal in self.covered_ordinals(Surface::Prompt, row, coverage) {
             let key = (Surface::Prompt, row.clone(), ordinal);
             if matches!(self.states.get(&key), Some(AttemptState::Staged { .. })) {
-                self.states.insert(key, AttemptState::Withdrawn { op });
+                if self.ignore_excluded(Surface::Prompt, row, ordinal) {
+                    self.settle_released_attempt(Surface::Prompt, row, ordinal);
+                } else {
+                    self.states.insert(key, AttemptState::Withdrawn { op });
+                }
             }
         }
         self.release_op(Surface::Prompt, op);
@@ -1514,6 +1660,181 @@ impl Book {
                 );
             }
         }
+    }
+
+    /// Apply session ignore floors to one surface for one canonical name.
+    ///
+    /// `floors` maps every matching row to its sampled max admitted ordinal.
+    /// Surface-aware: Prompt `Staged { frame: Visible }` is question-frame
+    /// accepted, not Enter accepted, so it stays `Staged` with `ignore_pending`
+    /// for the relay's pre-Enter decision; Desktop `Staged { frame: Visible }` is
+    /// pre-handoff and cancellable. Operations are invalidated only when they
+    /// retain no unnamed staged attempt; mixed operations stay alive and
+    /// recompose their unnamed survivors.
+    pub(crate) fn apply_ignore_floors(
+        &mut self,
+        surface: Surface,
+        floors: &HashMap<RowId, Ordinal>,
+        named_canonical: &CanonicalHostname,
+    ) -> Vec<CutChange> {
+        counters::PROJECTION_ENTER.bump();
+        counters::SELECTION_ENTER.bump();
+        let mut ordered_floors: Vec<(&RowId, &Ordinal)> = floors.iter().collect();
+        ordered_floors.sort_by_key(|(id, _)| id.as_str());
+        let mut affected = Vec::new();
+        let mut candidate_ops: Vec<OpGen> = Vec::new();
+        for (id, floor) in ordered_floors {
+            let entry = self.ignore_floors.entry((surface, id.clone())).or_default();
+            entry.name = Some(match entry.name {
+                Some(existing) => existing.max(*floor),
+                None => *floor,
+            });
+            self.next_view[surface.index()] += 1;
+            let view_gen = ViewGen(self.next_view[surface.index()]);
+            let ordinals: Vec<Ordinal> = self
+                .states
+                .keys()
+                .filter(|(s, row, _)| *s == surface && row == id)
+                .map(|(_, _, ordinal)| *ordinal)
+                .collect();
+            for ordinal in ordinals {
+                if ordinal > *floor {
+                    continue;
+                }
+                let key = (surface, id.clone(), ordinal);
+                let matches_name = matches!(
+                    self.lanes.get(&key),
+                    Some(LaneKey::Name(name)) if name == named_canonical
+                );
+                if !matches_name {
+                    continue;
+                }
+                match self.states.get(&key).cloned() {
+                    Some(AttemptState::Owed { .. }) | Some(AttemptState::Declined { .. }) => {
+                        self.ignore_pending.remove(&key);
+                        self.states.insert(
+                            key,
+                            AttemptState::Excluded {
+                                reason: ExcludeReason::Ignore,
+                            },
+                        );
+                    }
+                    Some(AttemptState::Staged { op, frame }) => {
+                        let keep = surface == Surface::Prompt
+                            && (frame == FrameTag::Visible
+                                || self.enter_frame_accepted(surface, op, frame));
+                        if keep {
+                            self.ignore_pending.insert(key);
+                        } else {
+                            self.ignore_pending.remove(&key);
+                            self.states.insert(
+                                key,
+                                AttemptState::Excluded {
+                                    reason: ExcludeReason::Ignore,
+                                },
+                            );
+                            candidate_ops.push(op);
+                        }
+                    }
+                    Some(AttemptState::InFlight { .. }) | Some(AttemptState::Delivered { .. }) => {
+                        self.ignore_pending.insert(key);
+                    }
+                    Some(AttemptState::Answered { .. })
+                    | Some(AttemptState::Withdrawn { .. })
+                    | Some(AttemptState::Excluded { .. })
+                    | None => {}
+                }
+            }
+            affected.push(CutChange {
+                id: id.clone(),
+                view_gen,
+                floor: *floor,
+            });
+        }
+        candidate_ops.sort();
+        candidate_ops.dedup();
+        for op in candidate_ops {
+            let has_surviving_staged = self.states.iter().any(|((s, row, ordinal), state)| {
+                *s == surface
+                    && matches!(state, AttemptState::Staged { op: o, .. } if *o == op)
+                    && (!self.ignore_excluded(surface, row, *ordinal)
+                        || self
+                            .ignore_pending
+                            .contains(&(surface, row.clone(), *ordinal)))
+            });
+            if !has_surviving_staged {
+                self.release_op(surface, op);
+            }
+        }
+        affected
+    }
+
+    /// Prompt pre-Enter ignore cancel: covered Prompt staged attempts become
+    /// `Excluded { Ignore }` (never `Withdrawn`/`Owed`), then the floor-aware
+    /// release returns non-excluded survivors to `Owed`. No withdrawal receipt is
+    /// recorded by the caller.
+    pub(crate) fn release_ignored_prompt(&mut self, row: &str, op: OpGen, coverage: &LaneSet) {
+        let row = &row.to_owned();
+        for ordinal in self.covered_ordinals(Surface::Prompt, row, coverage) {
+            let key = (Surface::Prompt, row.clone(), ordinal);
+            if matches!(self.states.get(&key), Some(AttemptState::Staged { .. })) {
+                self.ignore_pending.remove(&key);
+                self.states.insert(
+                    key,
+                    AttemptState::Excluded {
+                        reason: ExcludeReason::Ignore,
+                    },
+                );
+            }
+        }
+        self.release_op(Surface::Prompt, op);
+    }
+
+    /// Whether every Prompt attempt staged by `op` on `row` is named by the
+    /// ignore floor/pending flag or already `Excluded { Ignore }`, with at least
+    /// one staged attempt and no unnamed staged attempt remaining.
+    pub(crate) fn prompt_op_solely_ignored(&self, row: &str, op: OpGen) -> bool {
+        let row = row.to_owned();
+        for ((s, r, ordinal), state) in &self.states {
+            if *s != Surface::Prompt || r != &row {
+                continue;
+            }
+            if matches!(state, AttemptState::Staged { op: o, .. } if *o == op)
+                && !self.ignore_excluded(Surface::Prompt, &row, *ordinal)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Remaining unnamed staged coverage for one Prompt op on a row, if any.
+    pub(crate) fn prompt_op_remaining_coverage(&self, row: &str, op: OpGen) -> Option<LaneSet> {
+        let row = row.to_owned();
+        let mut lanes = LaneSet::default();
+        let mut any = false;
+        for ((s, r, ordinal), state) in &self.states {
+            if *s != Surface::Prompt || r != &row {
+                continue;
+            }
+            if matches!(state, AttemptState::Staged { op: o, .. } if *o == op)
+                && !self.ignore_excluded(Surface::Prompt, &row, *ordinal)
+            {
+                any = true;
+                match self.lanes.get(&(Surface::Prompt, row.clone(), *ordinal)) {
+                    Some(LaneKey::Name(_)) => lanes.name.union_interval(*ordinal, *ordinal),
+                    _ => lanes.other.union_interval(*ordinal, *ordinal),
+                }
+            }
+        }
+        any.then_some(lanes)
+    }
+
+    /// Whether the row has an ignore floor on this surface.
+    pub(crate) fn has_ignore_floor(&self, surface: Surface, row: &RowId) -> bool {
+        self.ignore_floors
+            .get(&(surface, row.clone()))
+            .is_some_and(|floors| floors.name.is_some())
     }
 
     /// Record a `never`/`StopAsking` destination suppression (deduped). Applied
@@ -1721,6 +2042,11 @@ impl Book {
                             },
                         );
                     }
+                }
+                if question.enter_accepted
+                    && let ColdQuestionState::Reserved(fg) = question.state
+                {
+                    self.mark_enter_accepted(surface, question.op, fg);
                 }
             }
         }
@@ -1961,6 +2287,9 @@ pub(crate) struct ColdQuestion {
     pub(crate) row: RowId,
     pub(crate) coverage: LaneSet,
     pub(crate) state: ColdQuestionState,
+    /// The writer accepted this question's Enter frame into its queue before
+    /// the Book activated, so the import must preserve its pre-Enter boundary.
+    pub(crate) enter_accepted: bool,
     pub(crate) deadline: Option<Instant>,
 }
 
@@ -2351,6 +2680,7 @@ pub(crate) fn fixed_selection(
     row: &AttemptHistoryRow,
     receipts: Option<&ColdRowReceipts>,
     baseline: Option<Ordinal>,
+    row_has_ignore_floor: bool,
     wait_for: impl Fn(&AttemptRecord) -> Option<WaitDisposition>,
     now: Instant,
     backstop: Duration,
@@ -2377,12 +2707,9 @@ pub(crate) fn fixed_selection(
         }
     }
     let witness = selected.last().copied();
+    let row_has_retained_ignore = row_has_ignore_floor || row.records.iter().any(|r| r.ignored);
     let quiet = if selected.is_empty() {
-        if any_settled {
-            QuietReason::Settled
-        } else {
-            QuietReason::AllExcluded
-        }
+        quiet_reason(false, row_has_retained_ignore, any_settled)
     } else {
         QuietReason::AllExcluded
     };
@@ -2483,7 +2810,6 @@ pub(crate) enum HintPhase {
     Claimed,
 }
 
-#[cfg(test)]
 impl HintPhase {
     /// Whether this phase has a pending ticket that `matches` excludes.
     pub(crate) fn targeted_by(&self, matches: &impl Fn(&HintTicket) -> bool) -> bool {
@@ -2658,7 +2984,6 @@ impl HintGateState {
     /// Invalidate candidates matched by `matches` (a cut). Re-arms the earliest
     /// surviving retained candidate; if none survive and overflow was latched an
     /// unknown earlier survivor may exist, so leave unarmed rather than guess.
-    #[allow(dead_code)]
     pub(crate) fn cut_matching(&mut self, matches: impl Fn(&HintTicket) -> bool) {
         self.candidates.retain(|ticket| !matches(ticket));
         if let HintPhase::Owed(armed) = &self.phase
@@ -2860,6 +3185,7 @@ macro_rules! for_each_counter {
             COLD_IMPORT_ATTEMPTS,
             COLD_IMPORT_QUESTIONS,
             ENCODER_GUARD_CALLS,
+            ADMISSION_MUTABLE_PROBES,
         );
     };
 }
@@ -3434,7 +3760,7 @@ pub(crate) struct FrozenAttempt {
     pub(crate) wait: WaitDisposition,
 }
 
-/// One affected `(surface, row)` at freeze, with explicit cut floors.
+/// One affected `(surface, row)` at freeze, with explicit cut and ignore floors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FinalRow {
     pub(crate) id: RowId,
@@ -3442,6 +3768,7 @@ pub(crate) struct FinalRow {
     pub(crate) attempts: Vec<FrozenAttempt>,
     pub(crate) overflow: bool,
     pub(crate) cut_floors: RowLaneFloors,
+    pub(crate) ignore_floors: RowLaneFloors,
 }
 
 /// The desktop op/banner in flight at freeze.
@@ -4499,6 +4826,7 @@ mod tests {
                 row: "row".to_owned(),
                 coverage: lane_set(1, 1),
                 state: ColdQuestionState::Visible,
+                enter_accepted: false,
                 deadline: None,
             });
         assert!(book.import_cold_ledger(Surface::Prompt, &prompt).is_none());
@@ -4577,6 +4905,7 @@ mod tests {
             &row,
             None,
             None,
+            false,
             |_| Some(WaitDisposition::Immediate),
             Instant::now(),
             Duration::from_secs(1),
@@ -4711,5 +5040,222 @@ mod tests {
         assert!(!skipped.is_complete());
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], expected);
+    }
+}
+
+#[cfg(test)]
+mod session_ignore_book_tests {
+    use super::*;
+
+    fn ord(n: u64) -> Ordinal {
+        Ordinal(n)
+    }
+
+    fn canonical(name: &str) -> CanonicalHostname {
+        match Allowance::parse(name).expect("a hostname allowance") {
+            Allowance::Hostname(hostname) => hostname.into_request_parts().0,
+            Allowance::Address(_) => panic!("expected a hostname allowance"),
+        }
+    }
+
+    fn snip_record(ordinal: u64, name: &str) -> AttemptRecord {
+        AttemptRecord {
+            ordinal: Ordinal(ordinal),
+            at_ms: ordinal as i64,
+            layer: "tenant".to_owned(),
+            site: "tls-sni".to_owned(),
+            destination_kind: AttemptDestinationKind::Host,
+            protocol: "tcp".to_owned(),
+            port: Some(443),
+            evidence: AttemptEvidence {
+                name: Some(crate::refusal::GuestName {
+                    name: name.to_owned(),
+                    source: "sni".to_owned(),
+                    truncated: false,
+                }),
+                site: "tls-sni".to_owned(),
+                ip: None,
+                observed_ms: ordinal as i64,
+                policy_revision: 0,
+            },
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn a5_ignore_floors_are_surface_aware_and_mixed_ops_survive() {
+        let x = canonical("x.example");
+        let mut book = Book::new();
+        let mut mixed = AttemptHistoryRow::default();
+        mixed.records.push(snip_record(1, "x.example"));
+        mixed.records.push(snip_record(2, "y.example"));
+        let mut solely_prompt = AttemptHistoryRow::default();
+        solely_prompt.records.push(snip_record(1, "x.example"));
+        let mut solely_desktop = AttemptHistoryRow::default();
+        solely_desktop.records.push(snip_record(1, "x.example"));
+        let mut in_flight = AttemptHistoryRow::default();
+        in_flight.records.push(snip_record(1, "x.example"));
+        book.seed(Surface::Prompt, &[("mixed".to_owned(), &mixed)]);
+        book.seed(Surface::Prompt, &[("solely".to_owned(), &solely_prompt)]);
+        book.seed(Surface::Desktop, &[("desktop".to_owned(), &solely_desktop)]);
+        book.seed(Surface::Desktop, &[("flight".to_owned(), &in_flight)]);
+
+        let mut mixed_cov = LaneSet::default();
+        mixed_cov.name.union_interval(ord(1), ord(2));
+        let op1 = OpGen(1);
+        assert_eq!(
+            book.stage(
+                Surface::Prompt,
+                &"mixed".to_owned(),
+                op1,
+                &mixed_cov,
+                FrameTag::Visible
+            ),
+            StageOutcome::Staged
+        );
+        let mut floor_x = HashMap::new();
+        floor_x.insert("mixed".to_owned(), ord(1));
+        book.apply_ignore_floors(Surface::Prompt, &floor_x, &x);
+        assert!(matches!(
+            book.states.get(&(Surface::Prompt, "mixed".to_owned(), ord(1))),
+            Some(AttemptState::Staged { op: o, frame: FrameTag::Visible }) if *o == op1
+        ));
+        assert!(
+            book.ignore_pending
+                .contains(&(Surface::Prompt, "mixed".to_owned(), ord(1)))
+        );
+        assert!(!book.prompt_op_solely_ignored("mixed", op1));
+        let remaining = book
+            .prompt_op_remaining_coverage("mixed", op1)
+            .expect("unnamed survivor");
+        assert!(remaining.contains(ord(2)) && !remaining.contains(ord(1)));
+        book.release_op(Surface::Prompt, op1);
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Prompt, "mixed".to_owned(), ord(1))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Prompt, "mixed".to_owned(), ord(2))),
+            Some(AttemptState::Owed { .. })
+        ));
+
+        let mut cov1 = LaneSet::default();
+        cov1.name.union_interval(ord(1), ord(1));
+        let op2 = OpGen(2);
+        book.stage(
+            Surface::Prompt,
+            &"solely".to_owned(),
+            op2,
+            &cov1,
+            FrameTag::Visible,
+        );
+        let mut floor_solely = HashMap::new();
+        floor_solely.insert("solely".to_owned(), ord(1));
+        book.apply_ignore_floors(Surface::Prompt, &floor_solely, &x);
+        assert!(book.prompt_op_solely_ignored("solely", op2));
+        book.release_ignored_prompt("solely", op2, &cov1);
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Prompt, "solely".to_owned(), ord(1))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+
+        let op3 = OpGen(3);
+        book.stage(
+            Surface::Desktop,
+            &"desktop".to_owned(),
+            op3,
+            &cov1,
+            FrameTag::Visible,
+        );
+        let mut floor_desktop = HashMap::new();
+        floor_desktop.insert("desktop".to_owned(), ord(1));
+        book.apply_ignore_floors(Surface::Desktop, &floor_desktop, &x);
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Desktop, "desktop".to_owned(), ord(1))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+
+        let op4 = OpGen(4);
+        book.stage(
+            Surface::Desktop,
+            &"flight".to_owned(),
+            op4,
+            &cov1,
+            FrameTag::Visible,
+        );
+        assert!(matches!(
+            book.try_begin_handoff(Surface::Desktop, &"flight".to_owned(), op4, &cov1),
+            HandoffOutcome::Committed { .. }
+        ));
+        let mut floor_flight = HashMap::new();
+        floor_flight.insert("flight".to_owned(), ord(1));
+        book.apply_ignore_floors(Surface::Desktop, &floor_flight, &x);
+        assert!(matches!(
+            book.states.get(&(Surface::Desktop, "flight".to_owned(), ord(1))),
+            Some(AttemptState::InFlight { op, .. }) if *op == op4
+        ));
+        book.release_post_failure(Surface::Desktop, &"flight".to_owned(), op4, &cov1);
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Desktop, "flight".to_owned(), ord(1))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+
+        let mut row = AttemptHistoryRow::default();
+        row.records.push(snip_record(1, "y.example"));
+        let selection = fixed_selection(
+            &row,
+            None,
+            None,
+            true,
+            |_| None,
+            Instant::now(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(selection.quiet, QuietReason::Ignored);
+        let selection = fixed_selection(
+            &row,
+            None,
+            None,
+            false,
+            |_| None,
+            Instant::now(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(selection.quiet, QuietReason::AllExcluded);
+        let mut receipts = ColdRowReceipts::default();
+        receipts.withdrawn.push(OrdRange::new(ord(1), ord(1)));
+        let selection = fixed_selection(
+            &row,
+            Some(&receipts),
+            None,
+            false,
+            |_| None,
+            Instant::now(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(selection.quiet, QuietReason::Settled);
+        let selection = fixed_selection(
+            &row,
+            Some(&receipts),
+            None,
+            true,
+            |_| None,
+            Instant::now(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(selection.quiet, QuietReason::Ignored);
     }
 }

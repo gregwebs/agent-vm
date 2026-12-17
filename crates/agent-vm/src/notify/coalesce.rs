@@ -509,6 +509,10 @@ pub(crate) struct AttemptDebt {
 struct NotifiedEntry {
     id: String,
     facts: EntryFacts,
+    /// Historical visible banner context kept after an ignore. Excluded from
+    /// ordered()/notified_ids()/payload/next post/ack settlement; cleared by a
+    /// new Presented presentation so a later refusal posts normally.
+    retained_context: bool,
     /// Whether a helper acknowledgement has covered this entry: an entry no
     /// banner has carried yet makes the next post active.
     alerted: bool,
@@ -688,11 +692,17 @@ impl Coalescer {
             coverage_attempts(coverage, wait, canonical.as_ref())
         };
         if let Some(notified) = self.notified.get_mut(&entry.id) {
-            let coverage_changed = notified.coverage != coverage;
+            let was_retained = notified.retained_context;
+            if was_retained {
+                notified.retained_context = false;
+            }
+            let coverage_changed = was_retained || notified.coverage != coverage;
             let changed = notified.facts.update(facts);
             if coverage_changed {
                 notified.coverage = coverage.clone();
                 notified.attempts = fresh_attempts(&coverage, WaitDisposition::Immediate);
+                notified.delivered = LaneSet::default();
+                notified.op = None;
             }
             notified.view_gen = view_gen;
             notified.cuts_epoch = cuts_epoch;
@@ -727,6 +737,7 @@ impl Coalescer {
             let mut entry = NotifiedEntry {
                 id: entry.id.clone(),
                 facts,
+                retained_context: false,
                 alerted: false,
                 coverage: coverage.clone(),
                 delivered: LaneSet::default(),
@@ -780,6 +791,9 @@ impl Coalescer {
         let attempts = coverage_attempts(&coverage, WaitDisposition::Immediate, None);
         if let Some(notified) = self.notified.get_mut(&entry.id) {
             notified.facts.update(facts);
+            notified.retained_context = false;
+            notified.delivered = LaneSet::default();
+            notified.op = None;
             notified.coverage = coverage;
             notified.attempts = attempts;
             notified.view_gen = view_gen;
@@ -793,6 +807,7 @@ impl Coalescer {
             NotifiedEntry {
                 id: entry.id.clone(),
                 facts,
+                retained_context: false,
                 alerted: false,
                 coverage,
                 delivered: LaneSet::default(),
@@ -873,10 +888,15 @@ impl Coalescer {
     /// Retire an affected row with no selected debt (Quiet/Withdraw). Preserves
     /// answers/never; Settled keeps only an already-acknowledged passive banner
     /// context and never creates new debt.
-    pub(crate) fn on_affected_quiet(&mut self, entry_id: &str, reason: QuietReason, _now: Instant) {
+    pub(crate) fn on_affected_quiet(&mut self, entry_id: &str, reason: QuietReason, now: Instant) {
+        if reason == QuietReason::Ignored {
+            self.on_affected_quiet_ignored(entry_id, false, now);
+            return;
+        }
         self.early_signals.remove(entry_id);
         self.pending.remove(entry_id);
         match reason {
+            QuietReason::Ignored => unreachable!(),
             QuietReason::Settled => {
                 let remove = self
                     .notified
@@ -898,6 +918,46 @@ impl Coalescer {
                 }
             }
         }
+    }
+
+    /// Quiet `Ignored` retirement: a handed-off/acknowledged banner keeps only
+    /// retained context (never active debt, never a Remove); a pre-handoff or
+    /// unalerted entry is removed so a pending post recomputes without it.
+    pub(crate) fn on_affected_quiet_ignored(
+        &mut self,
+        entry_id: &str,
+        keep_context: bool,
+        _now: Instant,
+    ) {
+        self.early_signals.remove(entry_id);
+        self.pending.remove(entry_id);
+        if keep_context {
+            if let Some(notified) = self.notified.get_mut(entry_id) {
+                notified.retained_context = true;
+                notified.coverage = LaneSet::default();
+                notified.attempts.clear();
+                notified.delivered = LaneSet::default();
+                notified.op = None;
+            }
+        } else if self.notified.remove(entry_id).is_some() {
+            self.pending_post_op = None;
+            self.payload_changed();
+        }
+    }
+
+    /// Whether this entry has an acknowledged banner context.
+    pub(crate) fn entry_alerted(&self, entry_id: &str) -> bool {
+        self.notified
+            .get(entry_id)
+            .is_some_and(|entry| entry.alerted)
+    }
+
+    /// Whether this entry is retained historical context.
+    #[cfg(test)]
+    pub(crate) fn is_retained(&self, entry_id: &str) -> bool {
+        self.notified
+            .get(entry_id)
+            .is_some_and(|entry| entry.retained_context)
     }
 
     /// Incomplete presentation: no offer/post for new debt; preserve only
@@ -955,7 +1015,7 @@ impl Coalescer {
         let _ = (seq, kind, banner_id);
         for row in coverage {
             if let Some(entry) = self.notified.get_mut(&row.id) {
-                if !entry.facts.affected {
+                if !entry.facts.affected || entry.retained_context {
                     continue;
                 }
                 if entry.op != Some(op) {
@@ -1015,7 +1075,9 @@ impl Coalescer {
             }
         }
         for id in included_ids {
-            if let Some(entry) = self.notified.get_mut(id) {
+            if let Some(entry) = self.notified.get_mut(id)
+                && !entry.retained_context
+            {
                 entry.alerted = true;
             }
         }
@@ -1034,6 +1096,7 @@ impl Coalescer {
         for row in coverage {
             if let Some(entry) = self.notified.get_mut(&row.id)
                 && entry.facts.affected
+                && !entry.retained_context
                 && entry.op == Some(op)
             {
                 entry.op = None;
@@ -1387,7 +1450,9 @@ impl Coalescer {
         let ids: Vec<String> = self.notified.keys().cloned().collect();
         for id in ids {
             let keep = self.notified.get(&id).is_some_and(|entry| {
-                if entry.facts.affected {
+                if entry.retained_context {
+                    false
+                } else if entry.facts.affected {
                     !entry.coverage.is_empty()
                 } else {
                     true
@@ -1473,6 +1538,10 @@ impl Coalescer {
             self.dirty = false;
             return Option::None;
         }
+        if !self.has_active_notified() {
+            // Only retained historical context: never post, never remove.
+            return Option::None;
+        }
         if !self.dirty {
             return Option::None;
         }
@@ -1500,7 +1569,7 @@ impl Coalescer {
         banner_acked_present: bool,
     ) -> Option<DesiredState> {
         self.promote_expired(now);
-        if !self.dirty || self.notified.is_empty() {
+        if !self.dirty || !self.has_active_notified() {
             return Option::None;
         }
         Some(self.post(true, banner_acked_present))
@@ -1564,16 +1633,27 @@ impl Coalescer {
         self.dirty = true;
     }
 
+    fn has_active_notified(&self) -> bool {
+        self.notified.values().any(|entry| !entry.retained_context)
+    }
+
     /// Whether a surviving entry has never been in an acknowledged banner. Derived
     /// on every call so a removed entry cannot leave a stale answer behind.
     fn has_new_destination(&self) -> bool {
-        self.notified.values().any(|entry| !entry.alerted)
+        self.notified
+            .values()
+            .filter(|entry| !entry.retained_context)
+            .any(|entry| !entry.alerted)
     }
 
     /// The entries in the order the wording uses: most repeated first, then first
     /// seen, then ID so a tie is stable.
     fn ordered(&self) -> Vec<&NotifiedEntry> {
-        let mut ordered: Vec<&NotifiedEntry> = self.notified.values().collect();
+        let mut ordered: Vec<&NotifiedEntry> = self
+            .notified
+            .values()
+            .filter(|entry| !entry.retained_context)
+            .collect();
         ordered.sort_by(|left, right| {
             right
                 .facts
@@ -1586,7 +1666,12 @@ impl Coalescer {
     }
 
     fn notified_ids(&self) -> Vec<String> {
-        sorted(self.notified.keys())
+        sorted(
+            self.notified
+                .iter()
+                .filter(|(_, entry)| !entry.retained_context)
+                .map(|(id, _)| id.as_str()),
+        )
     }
 
     fn insert_notified(&mut self, id: String, facts: EntryFacts) {
@@ -1595,6 +1680,7 @@ impl Coalescer {
             NotifiedEntry {
                 id,
                 facts,
+                retained_context: false,
                 alerted: false,
                 coverage: LaneSet::default(),
                 delivered: LaneSet::default(),
@@ -1663,6 +1749,7 @@ impl Coalescer {
                 NotifiedEntry {
                     id,
                     facts,
+                    retained_context: false,
                     alerted: false,
                     coverage: pending.coverage,
                     delivered: LaneSet::default(),
@@ -4668,5 +4755,240 @@ mod tests {
             MAX_RETAINED_ATTEMPTS_PER_ROW,
             "history expansion is capped at the retained-attempt bound"
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_context_tests {
+    use super::*;
+    use crate::refusal::announcement::{AttemptEvidence, Epoch, ViewGen};
+    use crate::refusal::{Destination, EntryKey};
+
+    fn meta() -> SessionMeta {
+        SessionMeta {
+            project_hash: "9c1f00aa".to_owned(),
+            project_name: "demo".to_owned(),
+            session_id: SessionId::parse("3f9a12c4").unwrap(),
+        }
+    }
+
+    fn denial(id: &str, name: &str) -> RefusalEntry {
+        RefusalEntry {
+            id: id.to_owned(),
+            key: EntryKey {
+                kind: Kind::NetworkDenial,
+                destination: Destination::Host {
+                    protocol: "tcp".to_owned(),
+                    name: name.to_owned(),
+                    port: Some(443),
+                },
+                credential: None,
+            },
+            layer: "tenant".to_owned(),
+            last_site: "tls-sni".to_owned(),
+            last_ip: None,
+            name: None,
+            last_location: None,
+            last_reason: None,
+            last_revision: 1,
+            count: 1,
+            ignored: None,
+            first_ms: 1_000,
+            last_ms: 1_001,
+        }
+    }
+
+    fn name_coverage(ordinal: u64) -> LaneSet {
+        let mut lanes = LaneSet::default();
+        lanes
+            .name
+            .union_interval(Ordinal(ordinal), Ordinal(ordinal));
+        lanes
+    }
+
+    fn evidence(name: &str) -> AttemptEvidence {
+        AttemptEvidence {
+            name: Some(crate::refusal::GuestName {
+                name: name.to_owned(),
+                source: "sni".to_owned(),
+                truncated: false,
+            }),
+            site: "tls-sni".to_owned(),
+            ip: None,
+            observed_ms: 1_000,
+            policy_revision: 1,
+        }
+    }
+
+    fn presented(c: &mut Coalescer, id: &str, name: &str, ordinal: u64, now: Instant) {
+        let allowance =
+            Allowance::parse(&format!("tcp://{name}:443")).expect("a hostname allowance");
+        let mut entry = denial(id, name);
+        entry.count = ordinal;
+        c.on_affected_presented(
+            &entry,
+            Some(allowance),
+            EntryOffer::SessionOrProject,
+            name_coverage(ordinal),
+            Some(Ordinal(ordinal)),
+            Some(evidence(name)),
+            ViewGen(ordinal),
+            Epoch(0),
+            now,
+        );
+    }
+
+    fn post_and_ack(c: &mut Coalescer, now: Instant) -> Vec<String> {
+        let Some(DesiredState::Post {
+            included_ids,
+            revision,
+            coverage,
+            op,
+            ..
+        }) = c.poll_desired(now, false, false)
+        else {
+            panic!("expected a post");
+        };
+        c.on_post_committed(op, &coverage);
+        c.on_post_acked_exact(
+            &included_ids,
+            revision,
+            now,
+            op,
+            1,
+            OpKind::Post,
+            "banner",
+            &coverage,
+        );
+        included_ids
+    }
+
+    #[test]
+    fn d11_coalescer_retained_context_excluded_from_ordered_ids_and_payload() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        let ids = post_and_ack(&mut c, t);
+        assert_eq!(ids, vec!["row-1".to_owned()]);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        assert!(c.is_retained("row-1"));
+        assert!(c.ordered().is_empty());
+        assert!(c.notified_ids().is_empty());
+        assert!(!c.has_new_destination());
+    }
+
+    #[test]
+    fn d12_coalescer_retained_only_never_posts_or_removes() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        assert!(c.poll_desired(t, false, false).is_none());
+        assert!(c.poll_desired(t, true, false).is_none());
+        assert!(c.on_session_end(t, false).is_none());
+        assert!(c.on_session_end(t, true).is_none());
+    }
+
+    #[test]
+    fn d13_coalescer_next_post_omits_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        presented(&mut c, "row-2", "new.example", 1, t);
+        let Some(DesiredState::Post {
+            payload,
+            included_ids,
+            ..
+        }) = c.poll_desired(t + Duration::from_secs(60), true, false)
+        else {
+            panic!("new active entry posts");
+        };
+        assert_eq!(included_ids, vec!["row-2".to_owned()]);
+        assert!(
+            !payload.body.contains("retained.example"),
+            "{}",
+            payload.body
+        );
+        assert!(
+            !payload.title.contains("retained.example"),
+            "{}",
+            payload.title
+        );
+    }
+
+    #[test]
+    fn d14_coalescer_ack_and_failure_settlement_ignores_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        let coverage = vec![RowCoverage {
+            id: "row-1".to_owned(),
+            view_gen: ViewGen(1),
+            cuts_epoch: Epoch(0),
+            lanes: name_coverage(1),
+        }];
+        c.on_post_acked_exact(
+            &["row-1".to_owned()],
+            0,
+            t,
+            OpGen(1),
+            2,
+            OpKind::Post,
+            "banner",
+            &coverage,
+        );
+        c.on_post_failed(OpGen(1), &coverage);
+        assert!(c.is_retained("row-1"));
+        assert!(c.notified.get("row-1").unwrap().coverage.is_empty());
+    }
+
+    #[test]
+    fn d15_coalescer_remove_acked_prunes_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        c.on_remove_acked();
+        assert!(!c.notified.contains_key("row-1"));
+        assert!(!c.is_retained("row-1"));
+    }
+
+    #[test]
+    fn d7_quiet_ignored_preserves_acknowledged_context_and_no_remove_later_post_omits_it() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        // The acknowledged banner stays; no DesiredState::None (Remove) is owed.
+        assert!(c.poll_desired(t, true, false).is_none());
+        presented(&mut c, "row-2", "other.example", 1, t);
+        let Some(DesiredState::Post { included_ids, .. }) =
+            c.poll_desired(t + Duration::from_secs(60), true, false)
+        else {
+            panic!("other row posts");
+        };
+        assert_eq!(included_ids, vec!["row-2".to_owned()]);
+        // A later Presented clears retention and re-enters ordered().
+        presented(
+            &mut c,
+            "row-1",
+            "retained.example",
+            2,
+            t + Duration::from_millis(1),
+        );
+        assert!(!c.is_retained("row-1"));
+        let Some(DesiredState::Post { included_ids, .. }) =
+            c.poll_desired(t + Duration::from_secs(10), true, false)
+        else {
+            panic!("presented after retention posts");
+        };
+        assert!(included_ids.contains(&"row-1".to_owned()));
     }
 }

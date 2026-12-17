@@ -3074,6 +3074,7 @@ fn final_journal_reconciles_ack_unknown_release_cut_floor_and_overflow() {
                 }],
                 overflow: false,
                 cut_floors: RowLaneFloors::default(),
+                ignore_floors: RowLaneFloors::default(),
             },
             crate::refusal::announcement::FinalRow {
                 id: "b".to_owned(),
@@ -3087,6 +3088,7 @@ fn final_journal_reconciles_ack_unknown_release_cut_floor_and_overflow() {
                 }],
                 overflow: false,
                 cut_floors: RowLaneFloors::default(),
+                ignore_floors: RowLaneFloors::default(),
             },
         ],
         pending_op: None,
@@ -6402,7 +6404,7 @@ async fn all_ignored_singleton_is_explicit_quiet_all_paths() {
                     matches!(
                         &entry.presentation,
                         RowPresentation::Quiet {
-                            reason: QuietReason::AllExcluded,
+                            reason: QuietReason::Ignored,
                             ..
                         }
                     ),
@@ -7303,7 +7305,10 @@ async fn final_frozen_carrier_exact_witness_after_frozen_quiet() {
                 .presentation(Surface::Desktop, &id)
                 .map(|e| &e.presentation),
             Some(crate::refusal::announcement::RowPresentation::Quiet {
-                reason: QuietReason::AllExcluded | QuietReason::Settled | QuietReason::Cut,
+                reason: QuietReason::AllExcluded
+                    | QuietReason::Settled
+                    | QuietReason::Cut
+                    | QuietReason::Ignored,
                 ..
             })
         ),
@@ -9707,7 +9712,7 @@ async fn cold_fixed_declaration_mixed_post_ack_retry_owed_only_no_projection() {
                 .surface_presentation(Surface::Desktop, &id)
                 .map(|entry| &entry.presentation),
             Some(crate::refusal::announcement::RowPresentation::Quiet {
-                reason: crate::refusal::announcement::QuietReason::Settled,
+                reason: crate::refusal::announcement::QuietReason::Ignored,
                 ..
             })
         ));
@@ -9869,7 +9874,7 @@ async fn cold_fixed_declaration_lag_snapshot_uses_overlay_not_cumulative() {
                 .surface_presentation(Surface::Desktop, &id)
                 .map(|entry| &entry.presentation),
             Some(RowPresentation::Quiet {
-                reason: QuietReason::Settled,
+                reason: QuietReason::Ignored,
                 ..
             })
         ));
@@ -9898,7 +9903,7 @@ async fn cold_fixed_declaration_lag_snapshot_uses_overlay_not_cumulative() {
                 .surface_presentation(Surface::Desktop, &id)
                 .map(|entry| &entry.presentation),
             Some(RowPresentation::Quiet {
-                reason: QuietReason::Settled,
+                reason: QuietReason::Ignored,
                 ..
             })
         ));
@@ -11494,4 +11499,479 @@ async fn legacy_only_final_post_respects_retry_backoff() {
         spawned_rx.try_recv().is_err(),
         "legacy-only final post keeps the live retry backoff"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #916: Desktop ignore before handoff cancels; after handoff never cancels
+// ---------------------------------------------------------------------------
+
+fn d_ign(name: &str) -> crate::ignores::IgnoredName {
+    crate::ignores::IgnoredName::parse(name).unwrap()
+}
+
+fn d_rec(seed: u8) -> crate::ignores::RecordId {
+    crate::ignores::RecordId::parse(&format!("{seed:02x}").repeat(16)).unwrap()
+}
+
+fn d_canonical(name: &str) -> crate::egress_hostname::CanonicalHostname {
+    match crate::egress_policy::Allowance::parse(&format!("tcp://{name}:443")).unwrap() {
+        crate::egress_policy::Allowance::Hostname(host) => host.into_request_parts().0,
+        _ => panic!("hostname"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn d3_ignore_between_staging_and_handoff_cancels_solely_named_desktop_post() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, FrameTag, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    // Activate projection, cut attempt 1, admit attempt 2 as Presented.
+    bench
+        .refusals
+        .cut(Surface::Hint, &d_canonical("unrelated.example"));
+    bench.ingest_record(&host_record_at(
+        "203.0.113.60",
+        "desk-ignore.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    bench
+        .refusals
+        .cut(Surface::Desktop, &d_canonical("desk-ignore.example"));
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::AfterStagingBeforeHandoff,
+    );
+    bench.ingest_record(&host_record_at(
+        "203.0.113.61",
+        "desk-ignore.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        2,
+    ));
+    settle().await;
+    gate.reached().await;
+    let id = entry_id(&bench.refusals, "desk-ignore.example");
+    bench.refusals.with_session(|session| {
+        assert!(matches!(
+            session
+                .book()
+                .unwrap()
+                .states
+                .get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+            Some(AttemptState::Staged {
+                frame: FrameTag::Visible,
+                ..
+            })
+        ));
+    });
+    let result =
+        bench
+            .refusals
+            .apply_session_ignore(&d_ign("desk-ignore.example"), &d_rec(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    settle().await;
+    assert!(
+        helper.try_command().is_none(),
+        "no Post is sent for a solely named staged Desktop op"
+    );
+    bench.refusals.with_session(|session| {
+        let book = session.book().unwrap();
+        assert!(matches!(
+            book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+        assert!(
+            !book
+                .states
+                .values()
+                .any(|state| matches!(state, AttemptState::Staged { .. }))
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn d4_ignore_after_handoff_never_cancels_sent_post_or_issues_remove() {
+    use crate::refusal::announcement::{AttemptState, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    bench
+        .refusals
+        .cut(Surface::Hint, &d_canonical("unrelated.example"));
+    bench.ingest_record(&host_record_at(
+        "203.0.113.70",
+        "desk-flight.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    bench
+        .refusals
+        .cut(Surface::Desktop, &d_canonical("desk-flight.example"));
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::AfterHandoffBeforeSend,
+    );
+    bench.ingest_record(&host_record_at(
+        "203.0.113.71",
+        "desk-flight.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        2,
+    ));
+    settle().await;
+    gate.reached().await;
+    let id = entry_id(&bench.refusals, "desk-flight.example");
+    // This fixture activated Book with a cut floor on the same row; remove the
+    // cut floor so the ignore's QuietReason is Ignored rather than the older
+    // cut, isolating the sent-banner ignore rule.
+    bench.refusals.with_live(|session| {
+        session
+            .book_mut()
+            .unwrap()
+            .cut_floors
+            .remove(&(Surface::Desktop, id.clone()));
+    });
+    let result =
+        bench
+            .refusals
+            .apply_session_ignore(&d_ign("desk-flight.example"), &d_rec(2), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    bench.refusals.with_session(|session| {
+        assert!(matches!(
+            session
+                .book()
+                .unwrap()
+                .states
+                .get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+            Some(AttemptState::InFlight { .. })
+        ));
+    });
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    assert_eq!(seq_of(&post), 1);
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    assert!(
+        helper.try_command().is_none(),
+        "no Remove after an acknowledged sent banner, ignore only retains context"
+    );
+    bench.refusals.with_session(|session| {
+        assert!(matches!(
+            session
+                .book()
+                .unwrap()
+                .states
+                .get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+            Some(AttemptState::Delivered { .. })
+        ));
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn d5_failed_sent_post_after_ignore_excludes_named_attempts_and_never_reposts() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    bench
+        .refusals
+        .cut(Surface::Hint, &d_canonical("unrelated.example"));
+    bench.ingest_record(&host_record_at(
+        "203.0.113.80",
+        "desk-fail.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    bench
+        .refusals
+        .cut(Surface::Desktop, &d_canonical("desk-fail.example"));
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::AfterHandoffBeforeSend,
+    );
+    bench.ingest_record(&host_record_at(
+        "203.0.113.81",
+        "desk-fail.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        2,
+    ));
+    settle().await;
+    gate.reached().await;
+    let id = entry_id(&bench.refusals, "desk-fail.example");
+    bench.refusals.with_live(|session| {
+        session
+            .book_mut()
+            .unwrap()
+            .cut_floors
+            .remove(&(Surface::Desktop, id.clone()));
+    });
+    let result = bench
+        .refusals
+        .apply_session_ignore(&d_ign("desk-fail.example"), &d_rec(5), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    assert_eq!(seq_of(&post), 1);
+    // Negative acknowledgement: named attempts are excluded, never retried.
+    helper.send(posted(seq_of(&post), false));
+    settle().await;
+    let extra = helper.try_command();
+    assert!(
+        !matches!(extra, Some(HelperCommand::Post { .. })),
+        "named attempts are not reposted after a failed sent Post: {extra:?}"
+    );
+    bench.refusals.with_session(|session| {
+        let book = session.book().unwrap();
+        assert!(matches!(
+            book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_handoff_is_atomic_for_multiple_rows_when_ignore_wins_after_recheck() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, FrameTag, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    bench
+        .refusals
+        .cut(Surface::Hint, &d_canonical("unrelated.example"));
+    for (name, ip1, ip2, revision) in [
+        ("row-a.example", "203.0.113.90", "203.0.113.91", 1u64),
+        ("row-b.example", "203.0.113.92", "203.0.113.93", 3u64),
+    ] {
+        bench.ingest_record(&host_record_at(
+            ip1,
+            name,
+            NameSource::Sni,
+            RefusalSite::TlsSni,
+            revision,
+        ));
+        bench.refusals.cut(Surface::Desktop, &d_canonical(name));
+        bench.ingest_record(&host_record_at(
+            ip2,
+            name,
+            NameSource::Sni,
+            RefusalSite::TlsSni,
+            revision + 1,
+        ));
+    }
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::BeforeHandoffCommit,
+    );
+    settle().await;
+    gate.reached().await;
+    let id_a = entry_id(&bench.refusals, "row-a.example");
+    let id_b = entry_id(&bench.refusals, "row-b.example");
+    bench.refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        for id in [&id_a, &id_b] {
+            assert!(matches!(
+                book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+                Some(AttemptState::Staged {
+                    frame: FrameTag::Visible,
+                    ..
+                })
+            ));
+        }
+    });
+    let result = bench
+        .refusals
+        .apply_session_ignore(&d_ign("row-b.example"), &d_rec(31), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    assert_eq!(seq_of(&post), 1);
+    let text = banner_text(&post);
+    assert!(text.contains("row-a.example"), "{text}");
+    assert!(!text.contains("row-b.example"), "{text}");
+    assert!(
+        !text.contains('\u{d7}'),
+        "the surviving row posts alone, not a mixed count: {text}"
+    );
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    bench.refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert!(matches!(
+            book.states
+                .get(&(Surface::Desktop, id_b.clone(), Ordinal(2))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+        assert!(
+            !matches!(
+                book.states
+                    .get(&(Surface::Desktop, id_a.clone(), Ordinal(2))),
+                Some(AttemptState::InFlight { .. })
+            ),
+            "the failed handoff committed no row into InFlight"
+        );
+    });
+    assert!(helper.try_command().is_none(), "no duplicate named Post");
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_only_handoff_is_locked_and_ignore_before_commit_sends_nothing() {
+    use crate::refusal::announcement::{AttemptState, ExcludeReason, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::BeforeHandoffCommit,
+    );
+    bench.ingest_record(&host_record_at(
+        "203.0.113.94",
+        "legacy-handoff.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    settle().await;
+    gate.reached().await;
+    let id = entry_id(&bench.refusals, "legacy-handoff.example");
+    let result =
+        bench
+            .refusals
+            .apply_session_ignore(&d_ign("legacy-handoff.example"), &d_rec(32), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    assert!(
+        helper.try_command().is_none(),
+        "a legacy-only post ignored before the locked handoff sends nothing"
+    );
+    bench.refusals.with_session(|session| {
+        let book = session.book().expect("active");
+        assert!(matches!(
+            book.states.get(&(Surface::Desktop, id.clone(), Ordinal(1))),
+            Some(AttemptState::Excluded {
+                reason: ExcludeReason::Ignore
+            })
+        ));
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_after_ignore_never_reposts_a_timed_out_desktop_attempt() {
+    use crate::refusal::announcement::{FrozenState, Ordinal, Surface};
+    let fixture = Fixture::new();
+    let mut bench = fixture.start(PromptMode::Immediate);
+    settle().await;
+    bench
+        .refusals
+        .cut(Surface::Hint, &d_canonical("unrelated.example"));
+    bench.ingest_record(&host_record_at(
+        "203.0.113.95",
+        "desk-timeout.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        1,
+    ));
+    bench
+        .refusals
+        .cut(Surface::Desktop, &d_canonical("desk-timeout.example"));
+    let gate = crate::notify::helper::helper_test_gates::arm(
+        crate::notify::helper::helper_test_gates::Point::AfterHandoffBeforeSend,
+    );
+    bench.ingest_record(&host_record_at(
+        "203.0.113.96",
+        "desk-timeout.example",
+        NameSource::Sni,
+        RefusalSite::TlsSni,
+        2,
+    ));
+    settle().await;
+    gate.reached().await;
+    let id = entry_id(&bench.refusals, "desk-timeout.example");
+    bench.refusals.with_live(|session| {
+        session
+            .book_mut()
+            .unwrap()
+            .cut_floors
+            .remove(&(Surface::Desktop, id.clone()));
+    });
+    let result =
+        bench
+            .refusals
+            .apply_session_ignore(&d_ign("desk-timeout.example"), &d_rec(33), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    gate.release();
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    assert_eq!(seq_of(&post), 1);
+    let (typed, carrier) = bench.refusals.ended_typed(0);
+    let desktop = carrier
+        .rows
+        .iter()
+        .find(|row| row.surface == Surface::Desktop && row.id == id)
+        .expect("frozen desktop row");
+    assert_eq!(desktop.ignore_floors.name, Some(Ordinal(2)));
+    assert!(matches!(
+        desktop
+            .attempts
+            .iter()
+            .find(|attempt| attempt.ordinal == Ordinal(2))
+            .map(|attempt| &attempt.state),
+        Some(FrozenState::InFlight(_))
+    ));
+    let snapshot = typed.raw.clone();
+    let finish = bench.handle.finish(snapshot, FinalWriteStatus::Persisted);
+    tokio::pin!(finish);
+    std::future::poll_fn(|cx| {
+        let _ = std::future::Future::poll(finish.as_mut(), cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let collect = async {
+        advance_for(Duration::from_secs(3)).await;
+        assert!(
+            bench.spawned.try_recv().is_err(),
+            "the timed-out ignored attempt spawns no final Post"
+        );
+    };
+    tokio::join!(&mut finish, collect);
 }

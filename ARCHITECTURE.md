@@ -107,7 +107,7 @@ crates/agent-vm/src/
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
 │   └── prompt.rs           #   foreground-terminal `[y/N]` approval prompt
-├── access_cmd.rs           # the `access` report and allow/allowances/egress/ignores/revoke (ADR-0064, ADR-0066, ADR-0088)
+├── access_cmd.rs           # the `access` report and allow/allowances/egress/ignores/ignore/unignore/revoke (ADR-0064, ADR-0066, ADR-0088)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
 │   └── apply.rs            #   LiveAllowances: session grants, the one-computation swap, queued boot flush
@@ -116,8 +116,9 @@ crates/agent-vm/src/
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
-│   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
-├── session_control.rs      # the per-session control socket, protocol v1–v4, discovery (ADR-0064, ADR-0066, ADR-0088)
+│   ├── listing.rs          #   the bounded `ignores` page (v4 tool-only, v5 with session source) and its validation (#904 PR 1, #916)
+│   └── session.rs          #   session-only ignore table, fresh RecordId fence history, bounded observed rings (#916)
+├── session_control.rs      # the per-session control socket, protocol v1–v5, discovery (ADR-0064, ADR-0066, ADR-0088)
 ├── session_egress.rs       # SessionEgress::boot: one synchronous socket publish + store read/adoption + controller + narrowing
 ├── msb_install.rs          # locate + version-verify the bundled msb; MSB_HOME
 ├── msb_preflight.rs        # fail fast on a forward-migrated msb.db

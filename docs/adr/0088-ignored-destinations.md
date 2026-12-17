@@ -27,12 +27,15 @@ the names and TLS ports an applied grant already covers. The page is bounded,
 validated and read-only; it advertises no capability and the client infers none
 from the version.
 
-That release deliberately does **not** read or create `ignores.json`, expose
+That release deliberately did **not** read or create `ignores.json`, expose
 either mutation, or change the log, hint, prompt, banner, `doctor` or the
-declaration fold. Decisions 4 and 5 above — in-memory session mutation, the
-project store, `ignore`/`unignore`, and the delivery fences a live change owes
-already-queued output — remain deferred, and the deferred notes below still
-apply.
+declaration fold. [#916](https://github.com/gregwebs/agent-vm/issues/916) now
+implements the session-only half of decision 4 (`access ignore <ID>` / `access
+unignore <DESTINATION>`, in memory, `access ignores` session source) with all
+three output fences and queued-work cancellation; see the #916 amendment below.
+[#917](https://github.com/gregwebs/agent-vm/issues/917) keeps the project store
+and `--project` as a separate fence; decision 5 stays deferred. Declared ignores
+stay config-owned and their replies now carry the declaring tool and source path.
 
 ### Prerequisite: bounded announcement obligations (#915)
 
@@ -208,10 +211,11 @@ recorded but never announced. It grants nothing.
    `access unignore <DESTINATION> [--project|--session-only]` removes one. A
    declared ignore is owned by its config file and is removed there.
 
-   > **Deferred to [#904](https://github.com/gregwebs/agent-vm/issues/904).** This
-   > release declares ignores only: a session's ignore set is fixed when it
-   > launches, and no command changes it. Mutating it would race announcements
-   > already queued, which is where the correctness risk is.
+   > **Session mutation implemented in [#916](https://github.com/gregwebs/agent-vm/issues/916).**
+   > `access ignore <ID>` and `access unignore <DESTINATION>` are session-only and
+   > in memory; they cancel queued not-yet-visible work on Hint, Prompt and
+   > Desktop at each surface's commit boundary. `--project` and the project store
+   > remain [#917](https://github.com/gregwebs/agent-vm/issues/917).
 5. **A separate, fail-loud store.** Project ignores live in
    `~/.config/agent-vm/ignores.json`, keyed like `allowances.json` by the project
    path's SHA-256. A damaged file is not applied, is named once, and is never
@@ -238,6 +242,48 @@ recorded but never announced. It grants nothing.
    > exactly this join for running sessions: the adopted names from every applied
    > tier, with the TLS ports a grant already covers. It adds no rule to this
    > decision; it only makes the decision visible before a refusal exists.
+
+## Amendment: session-only mutation and all three fences (#916)
+
+- **Session-only verbs.** `agent-vm access ignore <ID> [--session ID]` adds a
+  session mark effective immediately; `access unignore <DESTINATION> [--session
+  ID]` removes it. Neither opens config, an allowance store or `ignores.json`, and
+  neither touches effective egress, the assembled network policy, or
+  `allowances.json`. A declared ignore is reported as config-owned with its
+  declaring tool and literal source path; `unignore` of a declared name exits 1
+  and points at that tool's `ignore_egress` in that file.
+- **Three-way admission.** With declarations present, #895's 2,046-byte row
+  guard is unchanged. With none declared and no mutable mark in history, the
+  original fast path admits rows with no size guard and zero encoder-guard calls.
+  Once a mutable mark has entered, marked proposals are bounded by the plain
+  2,046-byte raw row (session marks are never encoded in raw rows), and all
+  updates/inserts are accounted against an aggregate retained budget derived as
+  512 × 2,046 = 1,047,552 bytes, seeded from every retained row including
+  oversized fast-path rows. Capacity still refuses new keys without eviction.
+- **Per-surface commit boundaries.** Hint: a session ignore cancels an owed,
+  uncommitted ticket (leaving the hint unspent); committed/claimed hint lines are
+  untouched. Prompt: the Enter writer-acceptance boundary is the commit point; a
+  queued or pre-Enter solely-named question is cancelled and its attempt becomes
+  `Excluded{Ignore}` (never `Withdrawn`/`Owed`), mixed coverage stays alive and
+  recomposes to unnamed attempts, and a visible question stays answerable. Desktop:
+  `Staged{Visible}` is pre-handoff and cancellable; only `InFlight` after handoff
+  is non-cancellable, and a sent-but-unacknowledged Post that fails or times out
+  maps named attempts to `Excluded{Ignore}` without retrying them, never removes
+  an acknowledged banner, and keeps acknowledged banner context as retained
+  context excluded from later payloads.
+- **Fresh fence identity.** Every mark uses a fresh 32-hex `RecordId` from the
+  CSPRNG, never a timestamp. Each destination keeps a bounded 16-id observed ring
+  (with active/`last_removed` protected) plus a bounded session-wide 16-entry ring
+  for outcomes with no entry (total ≤ 1,040 records). A retry of any observed id
+  never acknowledges, re-applies or removes a fence it did not observe; `U ==
+  active` is `Superseded`. `Full` retries are recorded and stay `Superseded`.
+- **Facts and eligibility.** Excluded attempts never contribute count, witness,
+  site or name facts. A mixed HTTP-first/later-SNI row resolves to its canonical
+  name; a session ignore excludes only eligible Name-lane attempts and leaves
+  plain HTTP attempts announced. Rows with no retained history fall back to row
+  facts; an overflowed row accepts its destination name.
+- **Quiet precedence.** `Incomplete > Cut > Ignored > Settled > AllExcluded`,
+  shared by active and fixed-declaration materialization.
 
 ## Considered options
 

@@ -55,6 +55,10 @@ pub(crate) enum AccessSubcommand {
     /// Show the destinations running sessions ignore, and which grants make them
     /// moot
     Ignores(IgnoresArgs),
+    /// Ignore one refused destination for this session only
+    Ignore(IgnoreArgs),
+    /// Remove one session ignore (declared ignores are config-owned)
+    Unignore(UnignoreArgs),
     /// Revoke an allowance from this session and/or this project
     Revoke(RevokeArgs),
 }
@@ -93,6 +97,24 @@ pub(crate) struct IgnoresArgs {
 }
 
 #[derive(ClapArgs)]
+pub(crate) struct IgnoreArgs {
+    /// The refusal ID shown in the ID column
+    pub(crate) id: String,
+    /// Which session: the only way to choose when the ID alone is ambiguous
+    #[arg(long, value_name = "ID")]
+    pub(crate) session: Option<String>,
+}
+
+#[derive(ClapArgs)]
+pub(crate) struct UnignoreArgs {
+    /// The destination hostname to unignore for this session
+    pub(crate) destination: String,
+    /// Which session, when more than one is active
+    #[arg(long, value_name = "ID")]
+    pub(crate) session: Option<String>,
+}
+
+#[derive(ClapArgs)]
 pub(crate) struct RevokeArgs {
     /// The allowance to revoke, spelled as agent-vm records it
     pub(crate) destination: String,
@@ -124,6 +146,12 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
             Some(AccessSubcommand::Ignores(_)) => {
                 return ignores::print_host_only(&mut std::io::stderr());
             }
+            Some(AccessSubcommand::Ignore(_)) => {
+                return print_host_only_verb("ignore", &mut std::io::stderr());
+            }
+            Some(AccessSubcommand::Unignore(_)) => {
+                return print_host_only_verb("unignore", &mut std::io::stderr());
+            }
             _ => {}
         }
     }
@@ -145,7 +173,11 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
     // at all: a damaged allowance file cannot change or silence its answer, and
     // listing ignores must not depend on one being readable.
     let allowances = match args.command {
-        Some(AccessSubcommand::Ignores(_)) => crate::allowances::ProjectView::empty(),
+        Some(
+            AccessSubcommand::Ignores(_)
+            | AccessSubcommand::Ignore(_)
+            | AccessSubcommand::Unignore(_),
+        ) => crate::allowances::ProjectView::empty(),
         _ => crate::allowances::host_view(&crate::image_pin::ProjectId::of(&project)),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -246,7 +278,12 @@ pub(crate) async fn run_in(
     // the no-session pointer sends the reader there.
     if !matches!(
         args.command,
-        Some(AccessSubcommand::Egress(_) | AccessSubcommand::Ignores(_))
+        Some(
+            AccessSubcommand::Egress(_)
+                | AccessSubcommand::Ignores(_)
+                | AccessSubcommand::Ignore(_)
+                | AccessSubcommand::Unignore(_)
+        )
     ) && let Some(notice) = allowances.notice()
     {
         writeln!(err, "warning: {notice}").context("writing the store warning")?;
@@ -293,6 +330,12 @@ pub(crate) async fn run_in(
         }
         Some(AccessSubcommand::Ignores(ignores)) => {
             return ignores::run_ignores(dir, &sessions, &discovery, ignores, out, err).await;
+        }
+        Some(AccessSubcommand::Ignore(ignore)) => {
+            return run_ignore(dir, &sessions, ignore, out, err).await;
+        }
+        Some(AccessSubcommand::Unignore(unignore)) => {
+            return run_unignore(dir, &sessions, unignore, out, err).await;
         }
         Some(AccessSubcommand::Revoke(revoke)) => {
             return run_revoke(dir, project, allowances, &sessions, revoke, out, err).await;
@@ -972,6 +1015,562 @@ fn revision_clause(revision: Option<u64>) -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn print_host_only_verb(verb: &str, err: &mut impl std::io::Write) -> Result<i32> {
+    writeln!(
+        err,
+        "agent-vm access {verb} runs on the host: run it there, in this project's directory"
+    )
+    .context("writing the host-only message")?;
+    Ok(1)
+}
+
+fn report_declared_fallback(out: &mut impl std::io::Write, name: &str, tool: &str) -> Result<i32> {
+    writeln!(
+        out,
+        "{} is already ignored by tool {} (declared in its tool config; `agent-vm doctor` names the source file); nothing changed",
+        escape(name),
+        escape(tool)
+    )
+    .context("writing the declared fallback")?;
+    Ok(0)
+}
+
+fn report_older_launcher(err: &mut impl std::io::Write, sid: &str) -> Result<i32> {
+    writeln!(
+        err,
+        "session {sid} is running an older agent-vm that cannot change session ignores; relaunch it with this agent-vm; nothing changed"
+    )
+    .context("writing the older reply")?;
+    Ok(1)
+}
+
+fn report_incompatible_launcher(err: &mut impl std::io::Write, sid: &str) -> Result<i32> {
+    writeln!(
+        err,
+        "session {sid} is running a newer or incompatible agent-vm; update this agent-vm to change its ignores; nothing changed"
+    )
+    .context("writing the incompatible reply")?;
+    Ok(1)
+}
+
+fn report_unreachable_session(
+    err: &mut impl std::io::Write,
+    sid: &str,
+    state: SessionState,
+) -> Result<i32> {
+    writeln!(
+        err,
+        "could not reach session {sid} ({}): connecting failed; nothing changed",
+        state.label()
+    )
+    .context("writing the unreachable reply")?;
+    Ok(1)
+}
+
+fn report_unknown_session(
+    err: &mut impl std::io::Write,
+    sid: &str,
+    record_id: &str,
+) -> Result<i32> {
+    writeln!(
+        err,
+        "could not confirm session {sid}'s ignores: the request outcome is unknown (record {}); the change may have been applied; re-run the command (a fresh record is safe)",
+        escape(record_id)
+    )
+    .context("writing the unknown reply")?;
+    Ok(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_ignore_answer(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    id: &SessionId,
+    state: SessionState,
+    name: &str,
+    refusal_id: &crate::refusal::RefusalId,
+    record_id: &str,
+    raw_declared_tool: Option<&str>,
+    answer: crate::session_control::SessionIgnoreAnswer,
+) -> Result<i32> {
+    use crate::ignores::SessionIgnoreResult;
+    use crate::session_control::SessionIgnoreAnswer as Answer;
+    let sid = escape(id.as_str());
+    let name_text = escape(name);
+    match answer {
+        Answer::Older
+        | Answer::Newer
+        | Answer::Unsupported
+        | Answer::Reached(SessionIgnoreResult::Ending { .. })
+        | Answer::Unreachable
+        | Answer::Unknown
+            if raw_declared_tool.is_some() =>
+        {
+            report_declared_fallback(out, name, raw_declared_tool.unwrap_or_default())
+        }
+        Answer::Reached(SessionIgnoreResult::Applied { record_id, .. }) => {
+            writeln!(
+                out,
+                "ignored {name_text} for session {sid} (record {}); announcements stop now; egress is unchanged",
+                escape(&record_id)
+            )
+            .context("writing the ignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionIgnoreResult::AlreadyApplied { record_id, .. }) => {
+            writeln!(
+                out,
+                "ignored {name_text} for session {sid} was already applied by this request ({}); nothing changed",
+                escape(&record_id)
+            )
+            .context("writing the ignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionIgnoreResult::AlreadyPresent { record_id, .. }) => {
+            writeln!(
+                out,
+                "{name_text} is already ignored for session {sid} (record {}); nothing changed",
+                escape(&record_id)
+            )
+            .context("writing the ignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionIgnoreResult::Declared { tool, source, .. }) => {
+            writeln!(
+                out,
+                "{name_text} is already ignored by tool {} in {source}; nothing changed",
+                escape(&tool)
+            )
+            .context("writing the declared ignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionIgnoreResult::NotIgnorable { reason, .. }) => {
+            writeln!(
+                err,
+                "cannot ignore {refusal_id}: {}; nothing changed",
+                escape(&reason)
+            )
+            .context("writing the not-ignorable reply")?;
+            Ok(1)
+        }
+        Answer::Reached(SessionIgnoreResult::Full { max, .. }) => {
+            writeln!(
+                err,
+                "session {sid} already holds {max} session ignores; unignore one first"
+            )
+            .context("writing the full reply")?;
+            Ok(1)
+        }
+        Answer::Reached(SessionIgnoreResult::Superseded { record_id, .. }) => {
+            writeln!(
+                err,
+                "{name_text}: record {} is no longer current in session {sid}; nothing changed",
+                escape(&record_id)
+            )
+            .context("writing the superseded reply")?;
+            Ok(1)
+        }
+        Answer::Reached(SessionIgnoreResult::Ending { .. }) => {
+            writeln!(
+                err,
+                "session {sid} is ending and cannot change its ignores; nothing changed"
+            )
+            .context("writing the ending reply")?;
+            Ok(1)
+        }
+        Answer::Older => report_older_launcher(err, &sid),
+        Answer::Newer | Answer::Unsupported => report_incompatible_launcher(err, &sid),
+        Answer::Unreachable => report_unreachable_session(err, &sid, state),
+        Answer::Unknown => report_unknown_session(err, &sid, record_id),
+    }
+}
+
+fn select_refusal<'a>(
+    sessions: &'a [Row],
+    wanted: Option<&SessionId>,
+    refusal_id: &RefusalId,
+    err: &mut impl std::io::Write,
+) -> Result<std::result::Result<(&'a Row, &'a RefusalEntry), i32>> {
+    let candidates: Vec<&Row> = match wanted {
+        Some(wanted) => {
+            let named: Vec<&Row> = sessions
+                .iter()
+                .filter(|row| row.snapshot.info.id == *wanted)
+                .collect();
+            if named.is_empty() {
+                return Ok(Err(unknown_session(err, wanted)?));
+            }
+            named
+        }
+        None => sessions.iter().collect(),
+    };
+    let mut found: Vec<(&Row, &RefusalEntry)> = Vec::new();
+    for row in &candidates {
+        for entry in &row.snapshot.entries {
+            if entry.id == refusal_id.as_str() {
+                found.push((row, entry));
+            }
+        }
+    }
+    match found.len() {
+        0 => {
+            let owners = sessions_carrying(sessions, refusal_id.as_str());
+            match wanted {
+                Some(wanted) if !owners.is_empty() => writeln!(
+                    err,
+                    "refusal {} is not in session {}; it is in {}",
+                    refusal_id,
+                    escape(wanted.as_str()),
+                    owners.join(", ")
+                ),
+                _ => writeln!(
+                    err,
+                    "no refusal {} in this project's running sessions or refusal log",
+                    refusal_id
+                ),
+            }
+            .context("writing the unknown-refusal message")?;
+            Ok(Err(1))
+        }
+        1 => Ok(Ok(found[0])),
+        _ => {
+            let mut owners: Vec<&Row> = Vec::new();
+            for (row, _) in &found {
+                if !owners
+                    .iter()
+                    .any(|owner| owner.snapshot.info.id == row.snapshot.info.id)
+                {
+                    owners.push(row);
+                }
+            }
+            let named: Vec<String> = owners.iter().map(|row| named_session(row)).collect();
+            if owners.len() > 1 {
+                writeln!(
+                    err,
+                    "refusal {} is in more than one session: {}; name one with --session <ID>",
+                    refusal_id,
+                    named.join(", ")
+                )
+            } else {
+                writeln!(
+                    err,
+                    "refusal {} appears in more than one entry of {}; the refusal log is damaged",
+                    refusal_id,
+                    named.join(", ")
+                )
+            }
+            .context("writing the ambiguous-refusal message")?;
+            Ok(Err(1))
+        }
+    }
+}
+
+async fn run_ignore(
+    dir: Option<&SessionsDir>,
+    sessions: &[Row],
+    args: &IgnoreArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let wanted = match parse_session_flag(args.session.as_deref(), err)? {
+        Ok(wanted) => wanted,
+        Err(code) => return Ok(code),
+    };
+    let Some(refusal_id) = RefusalId::parse(&args.id) else {
+        writeln!(err, "`<ID>` takes an 8-hex refusal ID").context("writing the argument error")?;
+        return Ok(1);
+    };
+    let (row, entry) = match select_refusal(sessions, wanted.as_ref(), &refusal_id, err)? {
+        Ok(found) => found,
+        Err(code) => return Ok(code),
+    };
+    let name = match crate::ignores::ignorable_name_precheck(entry) {
+        Ok(name) => name,
+        Err(reason) => {
+            writeln!(
+                err,
+                "cannot ignore {}: {}; nothing changed",
+                refusal_id,
+                escape(reason.reason())
+            )
+            .context("writing the structural refusal")?;
+            return Ok(1);
+        }
+    };
+    let raw_declared_tool = entry.ignored.as_ref().map(|mark| mark.tool.clone());
+    let id = row.snapshot.info.id.clone();
+    print_siblings_before(out, sessions, Some(&id))?;
+    let record_id = crate::ignores::RecordId::generate();
+    let record_text = record_id.as_str().to_owned();
+    let code = match row.state {
+        SessionState::Running => match socket_of(dir, &id) {
+            Some(path) => match crate::session_control::ignore_destination(
+                &path,
+                &refusal_id,
+                &name,
+                &record_id,
+            )
+            .await
+            {
+                Ok(answer) => report_ignore_answer(
+                    out,
+                    err,
+                    &id,
+                    row.state,
+                    name.as_str(),
+                    &refusal_id,
+                    &record_text,
+                    raw_declared_tool.as_deref(),
+                    answer,
+                )?,
+                Err(error) => {
+                    writeln!(
+                        err,
+                        "could not confirm session {}'s ignores: {}; the change may have been applied; re-run the command (a fresh record is safe) (record {})",
+                        escape(id.as_str()),
+                        escape(&format!("{error:#}")),
+                        escape(&record_text)
+                    )
+                    .context("writing the unknown reply")?;
+                    1
+                }
+            },
+            None => {
+                if let Some(tool) = raw_declared_tool.as_deref() {
+                    report_declared_fallback(out, name.as_str(), tool)?
+                } else {
+                    writeln!(
+                        err,
+                        "{} cannot confirm a live change; nothing changed",
+                        describe_session(&id, row.state)
+                    )
+                    .context("writing the no-socket message")?;
+                    1
+                }
+            }
+        },
+        SessionState::NotResponding | SessionState::RunningNoSocket => {
+            if let Some(tool) = raw_declared_tool.as_deref() {
+                report_declared_fallback(out, name.as_str(), tool)?
+            } else {
+                writeln!(
+                    err,
+                    "{} cannot confirm a live change; nothing changed",
+                    describe_session(&id, row.state)
+                )
+                .context("writing the unconfirmed message")?;
+                1
+            }
+        }
+        SessionState::Ended | SessionState::EndedUnclean => {
+            if let Some(tool) = raw_declared_tool.as_deref() {
+                report_declared_fallback(out, name.as_str(), tool)?
+            } else {
+                writeln!(
+                    err,
+                    "{} has ended, so {name} cannot be ignored; nothing changed",
+                    describe_session(&id, row.state),
+                    name = escape(name.as_str())
+                )
+                .context("writing the ended-session message")?;
+                1
+            }
+        }
+    };
+    print_siblings_after(out, sessions, Some(&id), "session ignore is target-only")?;
+    Ok(code)
+}
+
+fn report_unignore_answer(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    id: &SessionId,
+    state: SessionState,
+    name: &str,
+    record_id: &str,
+    answer: crate::session_control::SessionUnignoreAnswer,
+) -> Result<i32> {
+    use crate::ignores::SessionUnignoreResult;
+    use crate::session_control::SessionUnignoreAnswer as Answer;
+    let sid = escape(id.as_str());
+    let name_text = escape(name);
+    match answer {
+        Answer::Reached(SessionUnignoreResult::Removed { record_id, .. }) => {
+            writeln!(
+                out,
+                "unignored {name_text} for session {sid} (record {}); the next refusal of that name is announced normally",
+                escape(&record_id)
+            )
+            .context("writing the unignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionUnignoreResult::AlreadyRemoved { record_id, .. }) => {
+            writeln!(
+                out,
+                "unignored {name_text} for session {sid} was already applied by this request ({}); nothing changed",
+                escape(&record_id)
+            )
+            .context("writing the unignore reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionUnignoreResult::NotIgnored { .. }) => {
+            writeln!(
+                out,
+                "{name_text} is not ignored in session {sid}; nothing changed"
+            )
+            .context("writing the not-ignored reply")?;
+            Ok(0)
+        }
+        Answer::Reached(SessionUnignoreResult::Declared { tool, source, .. }) => {
+            writeln!(
+                err,
+                "{name_text} is declared by tool {} in {source}; remove it from that tool's ignore_egress there; nothing changed",
+                escape(&tool)
+            )
+            .context("writing the declared unignore reply")?;
+            Ok(1)
+        }
+        Answer::Reached(SessionUnignoreResult::Superseded { record_id, .. }) => {
+            writeln!(
+                err,
+                "{name_text}: record {} is no longer current in session {sid}; nothing changed",
+                escape(&record_id)
+            )
+            .context("writing the superseded reply")?;
+            Ok(1)
+        }
+        Answer::Reached(SessionUnignoreResult::Ending { .. }) => {
+            writeln!(
+                err,
+                "session {sid} is ending and cannot change its ignores; nothing changed"
+            )
+            .context("writing the ending reply")?;
+            Ok(1)
+        }
+        Answer::Older => report_older_launcher(err, &sid),
+        Answer::Newer | Answer::Unsupported => report_incompatible_launcher(err, &sid),
+        Answer::Unreachable => report_unreachable_session(err, &sid, state),
+        Answer::Unknown => report_unknown_session(err, &sid, record_id),
+    }
+}
+
+async fn run_unignore(
+    dir: Option<&SessionsDir>,
+    sessions: &[Row],
+    args: &UnignoreArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let Ok(wanted) = parse_session_flag(args.session.as_deref(), err)? else {
+        return Ok(1);
+    };
+    let name = match crate::ignores::IgnoredName::parse(&args.destination) {
+        Ok(name) => name,
+        Err(reason) => {
+            writeln!(
+                err,
+                "`<DESTINATION>` takes a hostname (no scheme or port): {reason}"
+            )
+            .context("writing the destination error")?;
+            return Ok(1);
+        }
+    };
+    let active: Vec<&Row> = sessions
+        .iter()
+        .filter(|row| row.state.is_active())
+        .collect();
+    let target: Option<&Row> = match &wanted {
+        Some(wanted) => match sessions.iter().find(|row| row.snapshot.info.id == *wanted) {
+            Some(row) => Some(row),
+            None => {
+                writeln!(
+                    err,
+                    "no session {} in this project's running sessions or refusal log",
+                    escape(wanted.as_str())
+                )
+                .context("writing the unknown-session message")?;
+                return Ok(1);
+            }
+        },
+        None if active.len() > 1 => {
+            let named: Vec<String> = active.iter().map(|row| named_session(row)).collect();
+            writeln!(
+                err,
+                "more than one session is active: {}; name one with --session <ID>",
+                named.join(", ")
+            )
+            .context("writing the ambiguous-target message")?;
+            return Ok(1);
+        }
+        None => active.first().copied(),
+    };
+    let Some(target) = target else {
+        writeln!(
+            out,
+            "no session is active, so {} was not unignored from any session; this project has no ignore store; nothing changed",
+            escape(name.as_str())
+        )
+        .context("writing the offline unignore")?;
+        print_siblings_after(out, sessions, None, "no running session was changed")?;
+        return Ok(0);
+    };
+    let id = target.snapshot.info.id.clone();
+    print_siblings_before(out, sessions, Some(&id))?;
+    let record_id = crate::ignores::RecordId::generate();
+    let record_text = record_id.as_str().to_owned();
+    let code = match target.state {
+        SessionState::Running => match socket_of(dir, &id) {
+            Some(path) => {
+                match crate::session_control::unignore_destination(&path, &name, &record_id).await {
+                    Ok(answer) => report_unignore_answer(
+                        out,
+                        err,
+                        &id,
+                        target.state,
+                        name.as_str(),
+                        &record_text,
+                        answer,
+                    )?,
+                    Err(error) => {
+                        writeln!(
+                        err,
+                        "could not confirm session {}'s ignores: {}; the change may have been applied; re-run the command (a fresh record is safe) (record {})",
+                        escape(id.as_str()),
+                        escape(&format!("{error:#}")),
+                        escape(&record_text)
+                    )
+                    .context("writing the unknown reply")?;
+                        1
+                    }
+                }
+            }
+            None => {
+                writeln!(
+                    err,
+                    "{} cannot confirm a live change; nothing changed",
+                    describe_session(&id, target.state)
+                )
+                .context("writing the no-socket message")?;
+                1
+            }
+        },
+        SessionState::NotResponding
+        | SessionState::RunningNoSocket
+        | SessionState::Ended
+        | SessionState::EndedUnclean => {
+            writeln!(
+                err,
+                "{} cannot confirm a live change; nothing changed",
+                describe_session(&id, target.state)
+            )
+            .context("writing the unconfirmed message")?;
+            1
+        }
+    };
+    print_siblings_after(out, sessions, Some(&id), "session ignore is target-only")?;
+    Ok(code)
+}
+
 /// `agent-vm access allow <ID> [--project] [--session <SID>]`.
 async fn run_allow(
     dir: Option<&SessionsDir>,
@@ -998,92 +1597,9 @@ async fn run_allow(
     // ended one can share one; looking the ID up first let `--session` name a
     // session the mutation then ignored, and let an unqualified ID silently
     // mutate whichever session happened to be listed first.
-    let candidates: Vec<&Row> = match &wanted {
-        Some(wanted) => {
-            let named: Vec<&Row> = sessions
-                .iter()
-                .filter(|row| row.snapshot.info.id == *wanted)
-                .collect();
-            if named.is_empty() {
-                return unknown_session(err, wanted);
-            }
-            named
-        }
-        None => sessions.iter().collect(),
-    };
-    // Every entry, no window: the moment a user needs to allow something is
-    // exactly the moment its refusal may be older than 24 hours (m2).
-    let mut found: Vec<(&Row, &RefusalEntry)> = Vec::new();
-    for row in &candidates {
-        for entry in &row.snapshot.entries {
-            if entry.id == refusal_id.as_str() {
-                found.push((row, entry));
-            }
-        }
-    }
-    let (row, entry) = match found.len() {
-        0 => {
-            // A qualified ID that is not in the named session still says where it
-            // is when the log knows it: that is the answer the ID-only lookup
-            // gave, and the user who copied an ID from another session needs it.
-            let owners = sessions_carrying(sessions, refusal_id.as_str());
-            match &wanted {
-                Some(wanted) if !owners.is_empty() => writeln!(
-                    err,
-                    "refusal {} is not in session {}; it is in {}",
-                    refusal_id,
-                    escape(wanted.as_str()),
-                    owners.join(", ")
-                ),
-                _ => writeln!(
-                    err,
-                    "no refusal {} in this project's running sessions or refusal log",
-                    refusal_id
-                ),
-            }
-            .context("writing the unknown-refusal message")?;
-            return Ok(1);
-        }
-        1 => found[0],
-        _ => {
-            // Nothing is mutated: an ID that names more than one entry names
-            // none of them, and guessing the first is how a live session got a
-            // grant meant for a finished one. The sessions that carry it are
-            // taken from the entries that matched, never from the whole project,
-            // so a user who already named a session can only ever see it alone
-            // here and is never told to name one.
-            let mut owners: Vec<&Row> = Vec::new();
-            for (row, _) in &found {
-                if !owners
-                    .iter()
-                    .any(|owner| owner.snapshot.info.id == row.snapshot.info.id)
-                {
-                    owners.push(row);
-                }
-            }
-            let named: Vec<String> = owners.iter().map(|row| named_session(row)).collect();
-            if owners.len() > 1 {
-                writeln!(
-                    err,
-                    "refusal {} is in more than one session: {}; name one with --session <ID>",
-                    refusal_id,
-                    named.join(", ")
-                )
-            } else {
-                // One log recording an ID twice reaches this even when
-                // `--session` named it: a session's own assignment never repeats
-                // an ID, and no flag can choose between two of its entries.
-                writeln!(
-                    err,
-                    "refusal {} appears in more than one entry of {}; the refusal log is \
-                     damaged",
-                    refusal_id,
-                    named.join(", ")
-                )
-            }
-            .context("writing the ambiguous-refusal message")?;
-            return Ok(1);
-        }
+    let (row, entry) = match select_refusal(sessions, wanted.as_ref(), &refusal_id, err)? {
+        Ok(found) => found,
+        Err(code) => return Ok(code),
     };
     let destination = match crate::allowances::grantable_destination(entry) {
         Ok(destination) => destination,
