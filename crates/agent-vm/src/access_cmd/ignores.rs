@@ -13,13 +13,12 @@
 use anyhow::{Context as _, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    Candidate, Row, SessionState, candidates, escape, parse_session_flag, socket_of, write_columns,
-};
+use super::{SessionState, escape, parse_session_flag, socket_of, write_columns};
 use crate::effective_egress::{EffectiveEgress, RowDestination, RowPorts, RowStatus};
 use crate::ignores::{AdoptedIgnore, IgnoredName};
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
+use crate::session_control::access::{Candidate, SessionRoster};
 use crate::session_control::{Discovery, IgnoresAnswer, ProbeIssue};
 
 const HOST_ONLY: &str =
@@ -59,9 +58,9 @@ pub(super) enum Coverage {
     Unknown,
 }
 
-pub(super) async fn run_ignores(
+pub(super) fn run_ignores(
     dir: Option<&SessionsDir>,
-    sessions: &[Row],
+    roster: &SessionRoster,
     discovery: &Discovery,
     args: &super::IgnoresArgs,
     out: &mut impl std::io::Write,
@@ -79,16 +78,16 @@ pub(super) async fn run_ignores(
     if let Some(notice) = &discovery.directory_notice {
         writeln!(err, "warning: {notice}").context("writing the directory notice")?;
     }
-    let candidates = candidates(sessions, discovery);
+    let candidates = roster.candidates(discovery);
     match &wanted {
-        Some(wanted) => select_one(dir, discovery, &candidates, wanted, out, err).await,
-        None => report_all(dir, discovery, &candidates, out, err).await,
+        Some(wanted) => select_one(dir, discovery, &candidates, wanted, out, err),
+        None => report_all(dir, discovery, &candidates, out, err),
     }
 }
 
 /// The unqualified report: every session this project can observe, then the one
 /// qualification its completeness deserves.
-async fn report_all(
+fn report_all(
     dir: Option<&SessionsDir>,
     discovery: &Discovery,
     candidates: &[Candidate],
@@ -115,7 +114,7 @@ async fn report_all(
     }
     let mut code = 0;
     for candidate in &selected {
-        code = code.max(resolve_one(dir, discovery, candidate, out, err).await?);
+        code = code.max(resolve_one(dir, discovery, candidate, out, err)?);
     }
     if discovery.uncertain() {
         writeln!(err, "{INCOMPLETE}").context("writing the incomplete line")?;
@@ -131,7 +130,7 @@ async fn report_all(
 /// failure is being reported, so this path never consults
 /// [`Discovery::uncertain`] for its status — only for the question of whether a
 /// missing or logged-only SID can be called absent.
-async fn select_one(
+fn select_one(
     dir: Option<&SessionsDir>,
     discovery: &Discovery,
     candidates: &[Candidate],
@@ -177,7 +176,7 @@ async fn select_one(
         .context("writing the unknown line")?;
         return Ok(1);
     }
-    resolve_one(dir, discovery, candidate, out, err).await
+    resolve_one(dir, discovery, candidate, out, err)
 }
 
 fn cannot_establish(err: &mut impl std::io::Write, wanted: &SessionId) -> Result<i32> {
@@ -207,7 +206,7 @@ fn unknown_for(
 
 /// Ask one session what it adopted, then — only when it adopted something — what
 /// its authority applies, and print both.
-async fn resolve_one(
+fn resolve_one(
     dir: Option<&SessionsDir>,
     discovery: &Discovery,
     candidate: &Candidate,
@@ -247,7 +246,7 @@ async fn resolve_one(
         .context("writing the unknown line")?;
         return Ok(1);
     };
-    let entries = match crate::session_control::ignores(&path, &candidate.id).await {
+    let entries = match crate::session_control::ignores(&path, &candidate.id) {
         Ok(IgnoresAnswer::Adopted(entries)) => entries,
         Ok(IgnoresAnswer::Older) => {
             return unknown(
@@ -285,7 +284,7 @@ async fn resolve_one(
         .context("writing the empty-session line")?;
         return Ok(0);
     }
-    let (coverage, unknown) = match crate::session_control::ignore_coverage(&path).await {
+    let (coverage, unknown) = match crate::session_control::ignore_coverage(&path) {
         Ok(egress) => coverage_and_reason(&egress),
         Err(error) => (Coverage::Unknown, Some(escape(&format!("{error:#}")))),
     };

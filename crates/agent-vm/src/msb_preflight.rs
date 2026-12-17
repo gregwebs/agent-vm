@@ -62,7 +62,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use sea_orm::{ConnectionTrait as _, DatabaseBackend, Statement};
 
 // Resolve MSB_HOME/db/msb.db from the same source of truth boot uses.
@@ -157,10 +157,7 @@ pub fn ensure_db_not_ahead_blocking() -> Result<()> {
     // runtime), so building a runtime now is sound (no setenv race). A
     // current-thread runtime is cheap for one quick query and preserves
     // msb_cmd's deliberate avoidance of the multi-thread runtime.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building runtime for msb.db preflight")?;
+    let rt = crate::runtime::current_thread("building runtime for msb.db preflight")?;
     rt.block_on(ensure_db_path_not_ahead(&db_path))
 }
 

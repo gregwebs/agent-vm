@@ -104,17 +104,22 @@ second on the lock, is nonfatal, and does not retry on the launch path.
 
 ## Decision 3: approval is a bounded foreground review
 
-`pins_cmd::gate` in `crates/agent-vm/src/pins_cmd.rs` prompts only when all
-three facts hold: `config::load` returned typed `UnapprovedSources`, the real
-`cli::preflight_unapproved_route` accepts a direct or tool launch, and
-`StdTerminal::detect()` finds stdin and stderr on this process's foreground
-terminal. `doctor`, help, version, built-ins, invalid routes, `agent-vm config
+`pins_cmd::gate_with_load` in `crates/agent-vm/src/pins_cmd.rs` prompts only
+when all three facts hold: the resolution load returned typed
+`UnapprovedSources`, the real `cli::preflight_unapproved_route_with` accepts a
+direct or tool launch, and `TerminalSource::detect()` (`StdTerminal`) finds
+stdin and stderr on this process's foreground terminal. Config-free fixed
+built-ins are classified before the load and never enter the gate; `config
+approve` remains an explicit verb with its own prompt/write path. Terminal
+detection is lazy: it runs only after route, paths and project all exist, and
+only for a typed pin refusal. `doctor`, help, version, built-ins, invalid routes, `agent-vm config
 …`, redirected stdin or stderr, and other non-interactive runs refuse without
 writing. Redirected stdout alone does not make a launch ineligible.
 
 The review renders the exact pending bytes against the recorded baseline. If a
 render limit is crossed, it refuses rather than truncating and never offers
-`[y/N]`. A yes commits the reviewed batch, then reloads once. If a source has a
+`[y/N]`. A yes commits the reviewed batch, then reloads once through the resolver's
+shared loader seam (the documented approval reload exception). If a source has a
 still-unapproved hash, that reload refuses it normally; it does not open a
 second prompt. Concurrent approval can instead leave nothing to ask, followed
 by that one reload. Two reviewers may review concurrently, but the commit

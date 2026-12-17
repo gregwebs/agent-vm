@@ -1,10 +1,10 @@
 //! `agent-vm access` — what the sandbox refused, live and after the session.
 //!
-//! A thin client of the launcher's control socket plus a reader of the project's
-//! refusal log: the launcher owns the feed (agent-vm#301), and this command asks
-//! it. The command is deliberately offline — no msb, no image, no user config —
-//! because the moment a user needs it is the moment something else is broken
-//! (AC13).
+//! A thin synchronous client of the launcher's control socket plus a reader of
+//! the project's refusal log: the launcher owns the feed (agent-vm#301), and this
+//! command asks it. The command is deliberately offline — no msb, no image, no
+//! user config, and no Tokio runtime (#879) — because the moment a user needs it
+//! is the moment something else is broken (AC13).
 //!
 //! A row's ACTION is the command that would change that row's own session's
 //! decision, or the allowance that already names its destination, or why no
@@ -15,9 +15,18 @@
 use anyhow::{Context as _, Result};
 use clap::Args as ClapArgs;
 
-use crate::refusal::log::{HEARTBEAT_STALE_MS, SessionsDir};
-use crate::refusal::{RefusalEntry, RefusalId, SessionId, SessionSnapshot};
+use crate::allowances::RevokeRecordScope;
+use crate::refusal::log::SessionsDir;
+use crate::refusal::{RefusalEntry, RefusalId, SessionId};
 use crate::session::ProjectSession;
+use crate::session_control::access::{
+    AllowOffer, AllowOutcome, AllowReport, AllowRequest, CannotConfirmKind, DurableDelete,
+    DurableRevokeRequest, GrantLiveOutcome, OfferRefusal, RecordedNote, RefusalAction,
+    RevokeOutcome, RevokeProtocol, RevokeRefusal, RevokeRequest, RevokeRoute,
+    SessionOnlyRevokeRequest, SessionRef, SessionRoster, SessionRow as Row, SessionState,
+    SiblingAction, SiblingContext,
+};
+use crate::session_control::{DirectoryObservation, LogObservation};
 
 /// The default window: an entry last seen within this long is shown.
 const WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -55,7 +64,7 @@ pub(crate) enum AccessSubcommand {
     /// Show the destinations running sessions ignore, and which grants make them
     /// moot
     Ignores(IgnoresArgs),
-    /// Revoke an allowance from this session and/or this project
+    /// Revoke an allowance from this session and/or this project (default: both)
     Revoke(RevokeArgs),
 }
 
@@ -96,7 +105,7 @@ pub(crate) struct IgnoresArgs {
 pub(crate) struct RevokeArgs {
     /// The allowance to revoke, spelled as agent-vm records it
     pub(crate) destination: String,
-    /// Remove only the project record
+    /// Remove the project record and project-scope live allowance; session-scope stays
     #[arg(long, conflicts_with = "session_only")]
     pub(crate) project: bool,
     /// Remove only this session's in-memory allowance
@@ -109,10 +118,9 @@ pub(crate) struct RevokeArgs {
 
 /// Run the command, returning the process status.
 ///
-/// This is the only place a runtime is built: `run_in` is async so a test can
-/// drive the whole command — selection, rendering and exit status — in-process,
-/// against a real server and a real log, without a second `run_with_timeout`
-/// copy (#514).
+/// `run_in` is synchronous, so this config-free route constructs no Tokio
+/// runtime (#879); tests drive the same function in-process, against a real
+/// server and a real log, without a second copy (#514).
 pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Result<i32> {
     // Before anything reads this project: only the launcher can answer, and a
     // guest's copy of this binary would otherwise read the guest's own state.
@@ -127,50 +135,134 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
             _ => {}
         }
     }
-    // `main`'s one capture (ADR-0073 D5), so this command's notion of the
-    // project cannot differ from the catalog's.
     let project = project?;
-    let session = ProjectSession::for_project(&project)?;
-    // `SessionsDir::open` never creates: asking what a project refused must not
-    // bring the store that would answer it into existence. A directory that
-    // exists but is not host-only is a real error, because its answer would be a
-    // store another user can write.
-    let dir = SessionsDir::open(&session.sessions_dir())
-        .with_context(|| format!("reading {}", crate::one_line::path(&session.sessions_dir())))?;
-    // The project's recorded allowances, read once and before the runtime is
-    // built: this command is offline, and a broken store must not stop a user
-    // reading what the sandbox refused (ADR-0065).
-    //
-    // `access ignores` reads adoption, never a grant tier, so it opens no store
-    // at all: a damaged allowance file cannot change or silence its answer, and
-    // listing ignores must not depend on one being readable.
+    let route = command_route(&args);
+    let dir = open_sessions_for_route(&project, &route)?;
     let allowances = match args.command {
         Some(AccessSubcommand::Ignores(_)) => crate::allowances::ProjectView::empty(),
         _ => crate::allowances::host_view(&crate::image_pin::ProjectId::of(&project)),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("starting the access runtime")?;
+    let now_ms = crate::refusal::feed::now_ms();
+    let ctx = CommandContext::with_directory(&project, dir.as_ref(), &allowances, now_ms, route)?;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
-    runtime.block_on(run_in(
-        dir.as_ref(),
-        &project,
-        &args,
-        &allowances,
-        crate::refusal::feed::now_ms(),
-        &mut out,
-        &mut err,
-    ))
+    run_in(ctx, &args, &mut out, &mut err)
+}
+
+fn opens_eagerly(route: &CommandRoute) -> bool {
+    !matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)))
+}
+
+/// The one production eager-open decision: every route opens the legacy
+/// sessions directory once except durable revoke, which prepares its own
+/// project-bound observation.
+fn open_sessions_for_route(
+    project: &crate::project::ProjectDir,
+    route: &CommandRoute,
+) -> Result<Option<SessionsDir>> {
+    if !opens_eagerly(route) {
+        return Ok(None);
+    }
+    let session = ProjectSession::for_project(project)?;
+    SessionsDir::open(&session.sessions_dir())
+        .with_context(|| format!("reading {}", crate::one_line::path(&session.sessions_dir())))
+}
+
+#[cfg(test)]
+fn open_sessions_for_route_at_state_root(
+    project: &crate::project::ProjectDir,
+    route: &CommandRoute,
+    state_root: &std::path::Path,
+) -> Result<Option<SessionsDir>> {
+    if !opens_eagerly(route) {
+        return Ok(None);
+    }
+    let session = ProjectSession::at_state_root(project, state_root);
+    SessionsDir::open(&session.sessions_dir())
+        .with_context(|| format!("reading {}", crate::one_line::path(&session.sessions_dir())))
+}
+
+pub(crate) enum CommandRoute {
+    Revoke(RevokeRoute),
+    Ignores,
+    Egress,
+    Other,
+}
+
+pub(crate) fn command_route(args: &Args) -> CommandRoute {
+    match &args.command {
+        Some(AccessSubcommand::Revoke(revoke)) => {
+            let scope = if revoke.project {
+                crate::allowances::AllowanceScope::Project
+            } else if revoke.session_only {
+                crate::allowances::AllowanceScope::Session
+            } else {
+                crate::allowances::AllowanceScope::All
+            };
+            CommandRoute::Revoke(crate::session_control::access::route_revoke_scope(scope))
+        }
+        Some(AccessSubcommand::Ignores(_)) => CommandRoute::Ignores,
+        Some(AccessSubcommand::Egress(_)) => CommandRoute::Egress,
+        Some(AccessSubcommand::Allow(_)) | Some(AccessSubcommand::Allowances(_)) | None => {
+            CommandRoute::Other
+        }
+    }
+}
+
+pub(crate) struct CommandContext<'a> {
+    pub(crate) project: &'a crate::project::ProjectDir,
+    pub(crate) dir: Option<&'a SessionsDir>,
+    pub(crate) allowances: &'a crate::allowances::ProjectView,
+    pub(crate) now_ms: i64,
+    pub(crate) route: CommandRoute,
+    #[cfg(test)]
+    pub(crate) state_root: Option<&'a std::path::Path>,
+}
+
+impl<'a> CommandContext<'a> {
+    pub(crate) fn with_directory(
+        project: &'a crate::project::ProjectDir,
+        dir: Option<&'a SessionsDir>,
+        allowances: &'a crate::allowances::ProjectView,
+        now_ms: i64,
+        route: CommandRoute,
+    ) -> Result<Self> {
+        if matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_))) && dir.is_some() {
+            anyhow::bail!("durable revoke prepares its own sessions directory");
+        }
+        Ok(Self {
+            project,
+            dir,
+            allowances,
+            now_ms,
+            route,
+            #[cfg(test)]
+            state_root: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_state_root(mut self, state_root: &'a std::path::Path) -> Self {
+        self.state_root = Some(state_root);
+        self
+    }
+}
+
+fn prepare_durable_for_context<'a>(
+    ctx: &CommandContext<'a>,
+) -> Result<crate::session_control::access::PreparedDurable<'a>> {
+    #[cfg(test)]
+    if let Some(state_root) = ctx.state_root {
+        return crate::session_control::prepare_durable_revoke_at_state_root(
+            ctx.project,
+            state_root,
+            ctx.now_ms,
+        );
+    }
+    crate::session_control::prepare_durable_revoke(ctx.project, ctx.now_ms)
 }
 
 /// A subcommand's `--session`, parsed.
-///
-/// `Ok(Ok(None))` is "no `--session`". A value that is not an ID writes the
-/// usage line and answers `Ok(Err(1))`, which the caller returns as its status:
-/// the verbs that take a `--session` say the same thing about a bad one, in the
-/// same words.
 fn parse_session_flag(
     text: Option<&str>,
     err: &mut impl std::io::Write,
@@ -200,16 +292,31 @@ fn unknown_session(err: &mut impl std::io::Write, id: &SessionId) -> Result<i32>
     Ok(1)
 }
 
-/// The command's whole decision, with its clock and its sinks injected.
-pub(crate) async fn run_in(
-    dir: Option<&SessionsDir>,
-    project: &crate::project::ProjectDir,
-    args: &Args,
+fn emit_warnings(warnings: &[String], err: &mut impl std::io::Write) -> Result<()> {
+    for warning in warnings {
+        writeln!(err, "warning: {warning}").context("writing a warning")?;
+    }
+    Ok(())
+}
+
+fn emit_store_notice(
     allowances: &crate::allowances::ProjectView,
-    now_ms: i64,
+    err: &mut impl std::io::Write,
+) -> Result<()> {
+    if let Some(notice) = allowances.notice() {
+        writeln!(err, "warning: {notice}").context("writing the store warning")?;
+    }
+    Ok(())
+}
+
+/// The command's whole decision, with its clock and its sinks injected.
+pub(crate) fn run_in(
+    ctx: CommandContext<'_>,
+    args: &Args,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
+    let now_ms = ctx.now_ms;
     // The report's own `--session` is an argument error, not a usage line: this
     // command has no subcommand to point at, so it fails like any other bad
     // argument (`run_allow`, `run_allowances` and `egress` use the shared helper
@@ -221,97 +328,75 @@ pub(crate) async fn run_in(
         ),
         None => None,
     };
-    let discovery = match dir {
-        // Only this verb needs the stricter evidence, and only it may pay for it:
-        // every other command keeps its own wire calls and acceptance rules.
-        Some(dir) => match args.command {
-            Some(AccessSubcommand::Ignores(_)) => {
-                crate::session_control::discover_ignores(dir, now_ms).await
-            }
-            _ => crate::session_control::discover(dir, now_ms).await,
-        },
+    match ctx.route {
+        CommandRoute::Revoke(RevokeRoute::Durable(scope)) => {
+            let prepared = prepare_durable_for_context(&ctx)?;
+            emit_warnings(prepared.warnings(), err)?;
+            emit_store_notice(ctx.allowances, err)?;
+            return run_revoke_durable(&ctx, args_revoke(args), scope, prepared, out, err);
+        }
+        CommandRoute::Revoke(RevokeRoute::SessionOnly) => {
+            let discovery = match ctx.dir {
+                Some(dir) => crate::session_control::discover(dir, now_ms),
+                None => crate::session_control::Discovery::absent(),
+            };
+            emit_warnings(&discovery.warnings, err)?;
+            emit_store_notice(ctx.allowances, err)?;
+            let roster = SessionRoster::of(&discovery, now_ms);
+            return run_revoke_session_only_entry(&ctx, args, &roster, out, err);
+        }
+        CommandRoute::Ignores => {
+            let discovery = match ctx.dir {
+                Some(dir) => crate::session_control::discover_ignores(dir, now_ms),
+                None => crate::session_control::Discovery::absent(),
+            };
+            emit_warnings(&discovery.warnings, err)?;
+            let roster = SessionRoster::of(&discovery, now_ms);
+            let Some(AccessSubcommand::Ignores(ignores)) = &args.command else {
+                anyhow::bail!("ignores route without an ignores command");
+            };
+            return ignores::run_ignores(ctx.dir, &roster, &discovery, ignores, out, err);
+        }
+        CommandRoute::Egress => {
+            let discovery = match ctx.dir {
+                Some(dir) => crate::session_control::discover(dir, now_ms),
+                None => crate::session_control::Discovery::absent(),
+            };
+            emit_warnings(&discovery.warnings, err)?;
+            let roster = SessionRoster::of(&discovery, now_ms);
+            let Some(AccessSubcommand::Egress(egress)) = &args.command else {
+                anyhow::bail!("egress route without an egress command");
+            };
+            return egress::run_egress(ctx.dir, &roster, &discovery, egress, out, err);
+        }
+        CommandRoute::Other => {}
+    }
+    let discovery = match ctx.dir {
+        Some(dir) => crate::session_control::discover(dir, now_ms),
         None => crate::session_control::Discovery::absent(),
     };
-    for warning in &discovery.warnings {
-        writeln!(err, "warning: {warning}").context("writing a warning")?;
-    }
-    // One warning for a store that is not in force, with the discovery
-    // warnings: a row that says "not confirmed" must not be the only trace of a
-    // store this build could not read.
-    //
-    // Not for `access egress`: recorded-but-unapplied allowances are not
-    // effective egress, so the warning's subject is outside that command, and
-    // beside a live session its wording contradicts the table (which shows the
-    // boot-adopted rows `applied`). `access allowances` is where it belongs, and
-    // the no-session pointer sends the reader there.
-    if !matches!(
-        args.command,
-        Some(AccessSubcommand::Egress(_) | AccessSubcommand::Ignores(_))
-    ) && let Some(notice) = allowances.notice()
-    {
-        writeln!(err, "warning: {notice}").context("writing the store warning")?;
-    }
-
-    // Live wins over logged for the same session: the live snapshot is the one
-    // that has kept moving.
-    let unresponsive: Vec<&str> = discovery
-        .unresponsive
-        .iter()
-        .map(SessionId::as_str)
-        .collect();
-    let mut sessions: Vec<Row> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for snapshot in discovery.live.iter().chain(discovery.logged.iter()) {
-        let id = snapshot.info.id.as_str().to_owned();
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id.clone());
-        let state = session_state(
-            snapshot,
-            discovery
-                .live
-                .iter()
-                .any(|live| live.info.id == snapshot.info.id),
-            unresponsive.contains(&id.as_str()),
-            now_ms,
-        );
-        sessions.push(Row {
-            snapshot: snapshot.clone(),
-            state,
-        });
-    }
+    emit_warnings(&discovery.warnings, err)?;
+    emit_store_notice(ctx.allowances, err)?;
+    let roster = SessionRoster::of(&discovery, now_ms);
+    let mut sessions: Vec<Row> = roster.rows().to_vec();
     match &args.command {
         Some(AccessSubcommand::Allow(allow)) => {
-            return run_allow(dir, project, allowances, &sessions, allow, out, err).await;
+            return run_allow(&ctx, &roster, allow, out, err);
         }
         Some(AccessSubcommand::Allowances(list)) => {
-            return run_allowances(allowances, &discovery, &sessions, list, out, err);
+            return run_allowances(ctx.allowances, &discovery, &roster, list, out, err);
         }
-        Some(AccessSubcommand::Egress(egress)) => {
-            return egress::run_egress(dir, &sessions, &discovery, egress, out, err).await;
-        }
-        Some(AccessSubcommand::Ignores(ignores)) => {
-            return ignores::run_ignores(dir, &sessions, &discovery, ignores, out, err).await;
-        }
-        Some(AccessSubcommand::Revoke(revoke)) => {
-            return run_revoke(dir, project, allowances, &sessions, revoke, out, err).await;
-        }
+        Some(AccessSubcommand::Egress(_))
+        | Some(AccessSubcommand::Ignores(_))
+        | Some(AccessSubcommand::Revoke(_)) => unreachable!("routed elsewhere"),
         None => {}
     }
     if let Some(wanted) = &wanted {
         if !sessions.iter().any(|row| row.snapshot.info.id == *wanted) {
             return unknown_session(err, wanted);
         }
-        // A named session is shown whole: `--session` is a question about one
-        // session, not a window over it.
         sessions.retain(|row| row.snapshot.info.id == *wanted);
     }
-    // The window selects *entries*, never sessions. A session with only counters
-    // to report — `suppressed`, `lost`, or a gap — has no row at all, and dropping
-    // it here would drop its footer with it; and a session whose every entry is
-    // old still owns those entries, so it has to be counted as "K older".
-
     let window = now_ms - WINDOW_MS;
     let mut entries: Vec<(Row, RefusalEntry)> = Vec::new();
     let mut older = 0usize;
@@ -333,11 +418,8 @@ pub(crate) async fn run_in(
             .then_with(|| b.last_ms.cmp(&a.last_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
-
     if entries.is_empty() {
         writeln!(out, "No refusals in the last 24 hours.").context("writing the empty report")?;
-        // `older` is not zero here: a session whose every entry is outside the
-        // window is exactly the case with no rows and a count to report.
         print_footers(out, &sessions, &discovery, args, older)?;
         return Ok(0);
     }
@@ -347,147 +429,9 @@ pub(crate) async fn run_in(
             .iter()
             .map(|(id, snapshot)| (id.as_str().to_owned(), snapshot.clone()))
             .collect();
-    print_table(out, &entries, allowances, &live)?;
+    print_table(out, &entries, ctx.allowances, &live, &roster)?;
     print_footers(out, &sessions, &discovery, args, older)?;
     Ok(0)
-}
-
-/// One session `access egress` and `access ignores` can name: every listed row,
-/// plus each unresponsive socket the log has no record of yet.
-struct Candidate {
-    id: SessionId,
-    state: SessionState,
-}
-
-impl Candidate {
-    fn is_active(&self) -> bool {
-        self.state.is_active()
-    }
-}
-
-/// `sessions` as `access` lists them, widened by `discovery.unresponsive` IDs
-/// that have no row (labelled `not responding`).
-///
-/// Local to the commands that take one session: no other command's output
-/// changes. Including the unresolved IDs is what keeps a session with a socket
-/// and no retained log row visible instead of silently absent.
-fn candidates(sessions: &[Row], discovery: &crate::session_control::Discovery) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = sessions
-        .iter()
-        .map(|row| Candidate {
-            id: row.snapshot.info.id.clone(),
-            state: row.state,
-        })
-        .collect();
-    for id in &discovery.unresponsive {
-        if !candidates.iter().any(|candidate| &candidate.id == id) {
-            candidates.push(Candidate {
-                id: id.clone(),
-                state: SessionState::NotResponding,
-            });
-        }
-    }
-    candidates
-}
-
-/// One session's row group: the snapshot and the state its entries carry.
-#[derive(Clone)]
-struct Row {
-    snapshot: SessionSnapshot,
-    state: SessionState,
-}
-
-/// §5's session column, as a type.
-///
-/// The state owns its own rules — what `allow` may offer it ([`AllowOffer`]),
-/// whether it may still be running — so a call site asks instead of re-deriving
-/// them. Every match that *decides* from a state names all its variants: a state
-/// added here is a compile error there, not a string that silently falls through
-/// to the wrong answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionState {
-    Running,
-    NotResponding,
-    RunningNoSocket,
-    Ended,
-    EndedUnclean,
-}
-
-impl SessionState {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::NotResponding => "not responding",
-            Self::RunningNoSocket => "running (no control socket)",
-            Self::Ended => "ended",
-            Self::EndedUnclean => "ended (unclean)",
-        }
-    }
-
-    /// Whether the session may still be running: the states `revoke` and
-    /// `egress` treat as targets. Not the same question as whether it can be
-    /// asked — [`SessionState::allow_offer`] answers that one.
-    fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Running | Self::NotResponding | Self::RunningNoSocket
-        )
-    }
-
-    /// What `access allow` can offer a row in this state: which scopes a grant
-    /// can take.
-    ///
-    /// This is the one copy of the rule. The ACTION cell renders its command from
-    /// it and `run_allow` grants only a scope it contains, so the command the
-    /// table prints is the command that runs. Exhaustive on purpose: a new state
-    /// has to say what a grant on it would mean.
-    fn allow_offer(self) -> AllowOffer {
-        match self {
-            Self::Running => AllowOffer::SessionOrProject,
-            Self::Ended | Self::EndedUnclean => AllowOffer::ProjectOnly,
-            Self::NotResponding | Self::RunningNoSocket => AllowOffer::None,
-        }
-    }
-}
-
-/// The scopes `access allow` can offer one row, as [`SessionState::allow_offer`]
-/// answers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AllowOffer {
-    /// A live session that answers: a session grant, or a project record applied
-    /// now and kept for the next launch.
-    SessionOrProject,
-    /// A finished session: only `--project`, which writes the record the next
-    /// launch reads and can never reach a live socket.
-    ProjectOnly,
-    /// A live session that cannot confirm a live change: nothing.
-    None,
-}
-
-/// §5's session column, one rule.
-fn session_state(
-    snapshot: &SessionSnapshot,
-    answered: bool,
-    unresponsive: bool,
-    now_ms: i64,
-) -> SessionState {
-    if answered {
-        return SessionState::Running;
-    }
-    if unresponsive {
-        return SessionState::NotResponding;
-    }
-    if snapshot.ended_ms.is_some() {
-        return SessionState::Ended;
-    }
-    let fresh = snapshot
-        .heartbeat_ms
-        .is_some_and(|beat| now_ms.saturating_sub(beat) <= HEARTBEAT_STALE_MS);
-    if !snapshot.info.socket && fresh {
-        // Bound no socket, and the feed is still beating: the session is alive.
-        return SessionState::RunningNoSocket;
-    }
-    SessionState::EndedUnclean
 }
 
 /// The most characters one padded cell may contribute to its column.
@@ -593,22 +537,12 @@ fn print_table(
     entries: &[(Row, RefusalEntry)],
     allowances: &crate::allowances::ProjectView,
     live: &std::collections::BTreeMap<String, crate::allowances::SessionAllowancesSnapshot>,
+    roster: &SessionRoster,
 ) -> Result<()> {
-    // An ID recorded twice in one session cannot be named by any command:
-    // `run_allow` refuses it as a damaged log. The renderer holds the session's
-    // whole entry list here, so it can ask the question `run_allow` will ask
-    // before it prints a command (#743).
-    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    let mut doubled: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    for (row, entry) in entries {
-        let key = (row.snapshot.info.id.as_str(), entry.id.as_str());
-        if !seen.insert(key) {
-            doubled.insert(key);
-        }
-    }
     let rows: Vec<[String; 8]> = entries
         .iter()
         .map(|(row, entry)| {
+            let doubled = roster.doubled(&row.snapshot.info.id, &entry.id);
             [
                 escape(&entry.id),
                 entry.key.kind.label().to_owned(),
@@ -617,9 +551,6 @@ fn print_table(
                 seen_at(entry.first_ms),
                 seen_at(entry.last_ms),
                 row.state.label().to_owned(),
-                // The action is unchanged by an ignore: the destination is still
-                // refused, so the allow command still applies. The mark only says
-                // why nothing announced this row.
                 format!(
                     "{}{}",
                     crate::ignores::action_prefix(entry),
@@ -629,7 +560,7 @@ fn print_table(
                         row.state,
                         allowances,
                         live.get(row.snapshot.info.id.as_str()),
-                        doubled.contains(&(row.snapshot.info.id.as_str(), entry.id.as_str())),
+                        doubled,
                     )
                 ),
             ]
@@ -688,122 +619,84 @@ fn action(
     live: Option<&crate::allowances::SessionAllowancesSnapshot>,
     doubled: bool,
 ) -> String {
-    use crate::allowances::Coverage;
-    match allowances.covers_in_session(entry, live) {
-        Some(Coverage::Applied {
+    use crate::allowances::CannotAllow;
+    match crate::session_control::access::refusal_action(
+        allowances,
+        entry,
+        session,
+        state.allow_offer(),
+        doubled,
+        live,
+    ) {
+        RefusalAction::Applied {
             scope,
             destination,
             recorded_ms,
             revision,
             not_recorded_error: None,
-        }) => format!(
+        } => format!(
             "applied {scope} allowance {} ({}); allowed in this session (rev {revision})",
             escape(&destination.to_string()),
             seen_at(recorded_ms),
         ),
-        // A `--project` grant the runtime applied but the store could not record:
-        // it is in force, and the row must never say it was recorded (Ruling 2).
-        Some(Coverage::Applied {
+        RefusalAction::Applied {
             destination,
             recorded_ms,
             revision,
             not_recorded_error: Some(error),
             ..
-        }) => crate::allowances::demoted_sentence(
+        } => crate::allowances::demoted_sentence(
             &destination.to_string(),
             recorded_ms,
             revision,
             &error,
         ),
-        Some(Coverage::Recorded(record)) => {
+        RefusalAction::Recorded {
+            destination,
+            recorded_ms,
+            note,
+        } => {
             let sentence = format!(
                 "recorded project allowance {} ({}); not confirmed for this session",
-                escape(&record.destination().to_string()),
-                seen_at(record.recorded_ms())
+                escape(&destination.to_string()),
+                seen_at(recorded_ms)
             );
-            // The record is in place, so a session that can confirm a live change
-            // is one command from having it: a session grant applied now, with the
-            // record left for the next launch. A session that cannot confirm one
-            // keeps the sentence and names no command — a `--project` grant here
-            // would rewrite the record that already names the destination.
-            if doubled {
-                return format!("{sentence}; {DOUBLED_NO_COMMAND}");
-            }
-            match (state.allow_offer(), RefusalId::parse(&entry.id)) {
-                (AllowOffer::SessionOrProject, Some(id)) => format!(
+            match note {
+                RecordedNote::Doubled => format!("{sentence}; {DOUBLED_NO_COMMAND}"),
+                RecordedNote::Allow(id) => format!(
                     "{sentence}; run `agent-vm access allow {id} --session {}`",
                     session.as_str()
                 ),
-                _ => sentence,
+                RecordedNote::None => sentence,
             }
         }
-        None => uncovered_action(entry, session, state, doubled),
+        RefusalAction::NotAllowable(CannotAllow::NotNetworkDenial(reason)) => reason,
+        RefusalAction::NotAllowable(reason) => reason.line(),
+        RefusalAction::Doubled => DOUBLED_NO_COMMAND.to_owned(),
+        RefusalAction::MalformedId => "cannot build allow command: malformed refusal ID".to_owned(),
+        RefusalAction::Offer { refusal_id, offer } => {
+            let sid = session.as_str();
+            match offer {
+                AllowOffer::SessionOrProject => format!(
+                    "run `agent-vm access allow {refusal_id} --session {sid}` (session) or `agent-vm access \
+                     allow {refusal_id} --session {sid} --project`"
+                ),
+                AllowOffer::ProjectOnly => {
+                    format!(
+                        "session ended; run `agent-vm access allow {refusal_id} --session {sid} --project`"
+                    )
+                }
+                AllowOffer::None => {
+                    "session cannot confirm live change; relaunch with --allow-egress".to_owned()
+                }
+            }
+        }
     }
 }
 
 /// Why a row whose ID a single session records twice names no command.
-///
-/// A session assigns each ID once, so a second entry is damage; `run_allow`
-/// refuses it ("appears in more than one entry of …; the refusal log is
-/// damaged"), and a printed command would only exit 1 (#743).
 const DOUBLED_NO_COMMAND: &str = "the ID is recorded twice in this session, so no command can name it; the refusal log is \
      damaged";
-
-/// Why no allowance covers this row, and which command would create one.
-///
-/// The command names a session because a refusal ID is unique only within one
-/// (ADR-0064): the same 8 hex can appear in a live session and in the log, and an
-/// unqualified ID would name both. Which scopes the row may be offered is
-/// [`SessionState::allow_offer`]'s answer, and whether a refusal can become an
-/// allowance at all is `grantable_destination`'s: both are the rules `run_allow`
-/// applies, asked rather than copied, so this cell cannot print a command the
-/// command would refuse.
-///
-/// An ID that is not the 8-lowercase-hex spelling the feed assigns is never
-/// interpolated into a command ([`RefusalId`]). The documented upgrade path admits
-/// launchers that leave `.sessions` writable to their guests, so a forged record
-/// must not be able to write a command word (AC5).
-///
-/// A `doubled` row is the one case the entry list alone can answer: a session that
-/// recorded its ID twice names no command, because `run_allow` refuses it.
-fn uncovered_action(
-    entry: &RefusalEntry,
-    session: &SessionId,
-    state: SessionState,
-    doubled: bool,
-) -> String {
-    match crate::allowances::grantable_destination(entry) {
-        Ok(_) => {}
-        // A platform rule or another kind of refusal: the refusal's own sentence
-        // names the boundary that holds it.
-        Err(crate::allowances::CannotAllow::NotNetworkDenial(reason)) => return reason,
-        // A network denial no allowance can name — plain HTTP to a hostname, a
-        // site this release will not turn into a rule — says so instead of
-        // printing a command `access allow` would reject.
-        Err(reason) => return reason.line(),
-    }
-    // A grantable destination whose row cannot be named is the damage case: the
-    // command below would exit 1, so the cell says why instead.
-    if doubled {
-        return DOUBLED_NO_COMMAND.to_owned();
-    }
-    let Some(id) = RefusalId::parse(&entry.id) else {
-        return "cannot build allow command: malformed refusal ID".to_owned();
-    };
-    let sid = session.as_str();
-    match state.allow_offer() {
-        AllowOffer::SessionOrProject => format!(
-            "run `agent-vm access allow {id} --session {sid}` (session) or `agent-vm access \
-             allow {id} --session {sid} --project`"
-        ),
-        AllowOffer::ProjectOnly => {
-            format!("session ended; run `agent-vm access allow {id} --session {sid} --project`")
-        }
-        AllowOffer::None => {
-            "session cannot confirm live change; relaunch with --allow-egress".to_owned()
-        }
-    }
-}
 
 /// The footers: everything the table cannot show as a row (AC6).
 fn print_footers(
@@ -853,18 +746,8 @@ fn print_footers(
     }
     // The same 8-hex ID in two sessions is flagged, never renamed: an ID is
     // assigned once and stays stable for the reader who copied it.
-    let mut shared: Vec<String> = Vec::new();
-    for (index, a) in sessions.iter().enumerate() {
-        for b in &sessions[index + 1..] {
-            for id in a.snapshot.ids() {
-                if b.snapshot.ids().any(|other| other == id) && !shared.iter().any(|s| s == id) {
-                    shared.push(id.to_owned());
-                }
-            }
-        }
-    }
+    let shared = crate::session_control::access::shared_refusal_ids(sessions);
     if !shared.is_empty() {
-        shared.sort();
         writeln!(
             out,
             "the same refusal ID appears in more than one session: {}",
@@ -887,67 +770,66 @@ fn print_footers(
 // ---------------------------------------------------------------------------
 
 /// `SID (state)`, the one way a session is named inside a sentence.
-fn named_session(row: &Row) -> String {
+fn named_session(session: &SessionRef) -> String {
     format!(
         "{} ({})",
-        escape(row.snapshot.info.id.as_str()),
-        row.state.label()
+        escape(session.id.as_str()),
+        session.state.label()
     )
 }
 
-/// Every session in the project that carries refusal `id`, as [`named_session`]
-/// cells: an ID is unique within a session, so this is the list `allow` has to
-/// choose from.
-fn sessions_carrying(sessions: &[Row], id: &str) -> Vec<String> {
-    sessions
-        .iter()
-        .filter(|row| row.snapshot.entries.iter().any(|entry| entry.id == id))
-        .map(named_session)
-        .collect()
-}
-
-/// One sibling line: every other session in the project, with its state, and the
-/// fact that a live change is target-only (D2, AC8).
-fn sibling_line(
-    before: bool,
-    sessions: &[Row],
-    target: Option<&SessionId>,
-    action: &str,
-) -> Option<String> {
-    let siblings: Vec<String> = sessions
-        .iter()
-        .filter(|row| target.is_none_or(|target| row.snapshot.info.id != *target))
-        .map(named_session)
-        .collect();
-    if siblings.is_empty() {
+fn siblings_before_line(siblings: &SiblingContext) -> Option<String> {
+    if siblings.others.is_empty() {
         return None;
     }
-    let listed = siblings.join(", ");
-    Some(if before {
-        format!("sibling sessions (not targeted; unchanged until relaunch): {listed}")
+    let listed = siblings
+        .others
+        .iter()
+        .map(named_session)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if siblings.after == Some(SiblingAction::RevokeNotTargeted) {
+        Some(format!("sibling sessions (not targeted): {listed}"))
     } else {
-        format!("sibling sessions still unchanged until relaunch ({action}): {listed}")
-    })
-}
-
-fn print_siblings_before(
-    out: &mut impl std::io::Write,
-    sessions: &[Row],
-    target: Option<&SessionId>,
-) -> Result<()> {
-    if let Some(line) = sibling_line(true, sessions, target, "") {
-        writeln!(out, "{line}").context("writing the sibling line")?;
+        Some(format!(
+            "sibling sessions (not targeted; unchanged until relaunch): {listed}"
+        ))
     }
-    Ok(())
 }
 
-fn print_siblings_after(
-    out: &mut impl std::io::Write,
-    sessions: &[Row],
-    target: Option<&SessionId>,
-    action: &str,
-) -> Result<()> {
-    if let Some(line) = sibling_line(false, sessions, target, action) {
+fn siblings_after_line(siblings: &SiblingContext) -> Option<String> {
+    let action = siblings.after?;
+    if siblings.others.is_empty() {
+        return None;
+    }
+    let listed = siblings
+        .others
+        .iter()
+        .map(named_session)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let line = match action {
+        SiblingAction::AllowSession => format!(
+            "sibling sessions still unchanged until relaunch (running siblings keep refusing until relaunched): {listed}"
+        ),
+        SiblingAction::AllowProject => format!(
+            "sibling sessions still unchanged until relaunch (running siblings keep refusing until relaunched; the record reaches them then): {listed}"
+        ),
+        SiblingAction::RevokeLive => format!(
+            "sibling sessions still unchanged until relaunch (running siblings keep allowing it until relaunched): {listed}"
+        ),
+        SiblingAction::RevokeOffline => format!(
+            "sibling sessions still unchanged until relaunch (no running session was changed): {listed}"
+        ),
+        SiblingAction::RevokeNotTargeted => {
+            format!("sibling sessions (not targeted): {listed}")
+        }
+    };
+    Some(line)
+}
+
+fn write_siblings_before(out: &mut impl std::io::Write, siblings: &SiblingContext) -> Result<()> {
+    if let Some(line) = siblings_before_line(siblings) {
         writeln!(out, "{line}").context("writing the sibling line")?;
     }
     Ok(())
@@ -963,9 +845,6 @@ fn describe_session(id: &SessionId, state: SessionState) -> String {
 }
 
 /// `(policy revision N)`, or nothing at all when no policy change was made.
-///
-/// A revoke of an entry that was never in force calls no runtime, so it has no
-/// revision to report; claiming one is the overstatement A-m01 names.
 fn revision_clause(revision: Option<u64>) -> String {
     revision
         .map(|revision| format!(" (policy revision {revision})"))
@@ -973,11 +852,9 @@ fn revision_clause(revision: Option<u64>) -> String {
 }
 
 /// `agent-vm access allow <ID> [--project] [--session <SID>]`.
-async fn run_allow(
-    dir: Option<&SessionsDir>,
-    project: &crate::project::ProjectDir,
-    allowances: &crate::allowances::ProjectView,
-    sessions: &[Row],
+fn run_allow(
+    ctx: &CommandContext<'_>,
+    roster: &SessionRoster,
     args: &AllowArgs,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
@@ -986,236 +863,159 @@ async fn run_allow(
         Ok(wanted) => wanted,
         Err(code) => return Ok(code),
     };
-    // The ID is a value this command acts on, so it is parsed once, here: the
-    // same spelling that let `access` print it as a command word. A log may hold
-    // anything, and a value that is not a refusal ID names no entry.
     let Some(refusal_id) = RefusalId::parse(&args.id) else {
         writeln!(err, "`<ID>` takes an 8-hex refusal ID").context("writing the argument error")?;
         return Ok(1);
-    };
-    // `--session` selects the session *before* the ID is looked up. A refusal ID
-    // is unique only within its session (ADR-0064), so a live session and an
-    // ended one can share one; looking the ID up first let `--session` name a
-    // session the mutation then ignored, and let an unqualified ID silently
-    // mutate whichever session happened to be listed first.
-    let candidates: Vec<&Row> = match &wanted {
-        Some(wanted) => {
-            let named: Vec<&Row> = sessions
-                .iter()
-                .filter(|row| row.snapshot.info.id == *wanted)
-                .collect();
-            if named.is_empty() {
-                return unknown_session(err, wanted);
-            }
-            named
-        }
-        None => sessions.iter().collect(),
-    };
-    // Every entry, no window: the moment a user needs to allow something is
-    // exactly the moment its refusal may be older than 24 hours (m2).
-    let mut found: Vec<(&Row, &RefusalEntry)> = Vec::new();
-    for row in &candidates {
-        for entry in &row.snapshot.entries {
-            if entry.id == refusal_id.as_str() {
-                found.push((row, entry));
-            }
-        }
-    }
-    let (row, entry) = match found.len() {
-        0 => {
-            // A qualified ID that is not in the named session still says where it
-            // is when the log knows it: that is the answer the ID-only lookup
-            // gave, and the user who copied an ID from another session needs it.
-            let owners = sessions_carrying(sessions, refusal_id.as_str());
-            match &wanted {
-                Some(wanted) if !owners.is_empty() => writeln!(
-                    err,
-                    "refusal {} is not in session {}; it is in {}",
-                    refusal_id,
-                    escape(wanted.as_str()),
-                    owners.join(", ")
-                ),
-                _ => writeln!(
-                    err,
-                    "no refusal {} in this project's running sessions or refusal log",
-                    refusal_id
-                ),
-            }
-            .context("writing the unknown-refusal message")?;
-            return Ok(1);
-        }
-        1 => found[0],
-        _ => {
-            // Nothing is mutated: an ID that names more than one entry names
-            // none of them, and guessing the first is how a live session got a
-            // grant meant for a finished one. The sessions that carry it are
-            // taken from the entries that matched, never from the whole project,
-            // so a user who already named a session can only ever see it alone
-            // here and is never told to name one.
-            let mut owners: Vec<&Row> = Vec::new();
-            for (row, _) in &found {
-                if !owners
-                    .iter()
-                    .any(|owner| owner.snapshot.info.id == row.snapshot.info.id)
-                {
-                    owners.push(row);
-                }
-            }
-            let named: Vec<String> = owners.iter().map(|row| named_session(row)).collect();
-            if owners.len() > 1 {
-                writeln!(
-                    err,
-                    "refusal {} is in more than one session: {}; name one with --session <ID>",
-                    refusal_id,
-                    named.join(", ")
-                )
-            } else {
-                // One log recording an ID twice reaches this even when
-                // `--session` named it: a session's own assignment never repeats
-                // an ID, and no flag can choose between two of its entries.
-                writeln!(
-                    err,
-                    "refusal {} appears in more than one entry of {}; the refusal log is \
-                     damaged",
-                    refusal_id,
-                    named.join(", ")
-                )
-            }
-            .context("writing the ambiguous-refusal message")?;
-            return Ok(1);
-        }
-    };
-    let destination = match crate::allowances::grantable_destination(entry) {
-        Ok(destination) => destination,
-        Err(reason) => {
-            writeln!(
-                err,
-                "cannot allow {}: {}",
-                refusal_id,
-                // `reason()` already escaped every untrusted part it names, and
-                // `line()` only guarantees one line (#598). Escaping the composed
-                // line again doubles each backslash, so the same refusal would
-                // read differently here than in the table's ACTION cell.
-                reason.line()
-            )
-            .context("writing the refusal reason")?;
-            return Ok(1);
-        }
     };
     let scope = if args.project {
         crate::allowances::AllowanceScope::Project
     } else {
         crate::allowances::AllowanceScope::Session
     };
-    let id = row.snapshot.info.id.clone();
-    print_siblings_before(out, sessions, Some(&id))?;
-    let now_ms = crate::refusal::feed::now_ms();
-    let spelled = destination.to_string();
+    let now = || crate::refusal::feed::now_ms();
+    let request = AllowRequest {
+        dir: ctx.dir,
+        project: ctx.project,
+        allowances: ctx.allowances,
+        roster,
+        id: refusal_id,
+        wanted: wanted.as_ref(),
+        scope,
+        now: &now,
+    };
+    let report: AllowReport = {
+        let mut before = |siblings: &SiblingContext| write_siblings_before(out, siblings);
+        crate::session_control::access::allow(request, &mut before)?
+    };
+    let code = render_allow_outcome(report.outcome, out, err)?;
+    if let Some(siblings) = &report.siblings
+        && let Some(line) = siblings_after_line(siblings)
+    {
+        writeln!(out, "{line}").context("writing the sibling line")?;
+    }
+    Ok(code)
+}
 
-    // Which scopes this row's state offers is `SessionState::allow_offer`'s
-    // answer, and this match is the whole of what `allow` accepts: the grant
-    // arms are exactly the scopes the offer contains, and a scope outside it
-    // says why in the row's own state's words.
-    let code = match (row.state.allow_offer(), scope) {
-        // A live session that answers: the runtime applies it now, and a
-        // `--project` grant writes the record as well.
-        (
-            AllowOffer::SessionOrProject,
-            crate::allowances::AllowanceScope::Session | crate::allowances::AllowanceScope::Project,
-        ) => match socket_of(dir, &id) {
-            Some(path) => match crate::session_control::grant(&path, Some(&spelled), scope).await {
-                Ok(result) => report_grant(out, err, &id, scope, result)?,
-                Err(error) => {
-                    writeln!(
-                        err,
-                        "could not reach {}: {}; nothing was recorded",
-                        describe_session(&id, row.state),
-                        escape(&format!("{error:#}"))
-                    )
-                    .context("writing the socket failure")?;
-                    1
+fn render_allow_outcome(
+    outcome: AllowOutcome,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    match outcome {
+        AllowOutcome::UnknownSession { given } => unknown_session(err, &given),
+        AllowOutcome::Missing { id, named, owners } => {
+            let owners: Vec<String> = owners.iter().map(named_session).collect();
+            match named {
+                Some(wanted) if !owners.is_empty() => writeln!(
+                    err,
+                    "refusal {} is not in session {}; it is in {}",
+                    id,
+                    escape(wanted.as_str()),
+                    owners.join(", ")
+                ),
+                _ => writeln!(
+                    err,
+                    "no refusal {} in this project's running sessions or refusal log",
+                    id
+                ),
+            }
+            .context("writing the unknown-refusal message")?;
+            Ok(1)
+        }
+        AllowOutcome::Ambiguous { id, owners } => {
+            let named: Vec<String> = owners.iter().map(named_session).collect();
+            writeln!(
+                err,
+                "refusal {} is in more than one session: {}; name one with --session <ID>",
+                id,
+                named.join(", ")
+            )
+            .context("writing the ambiguous-refusal message")?;
+            Ok(1)
+        }
+        AllowOutcome::Doubled { id, session } => {
+            writeln!(
+                err,
+                "refusal {} appears in more than one entry of {}; the refusal log is damaged",
+                id,
+                named_session(&session)
+            )
+            .context("writing the ambiguous-refusal message")?;
+            Ok(1)
+        }
+        AllowOutcome::Unallowable { id, reason } => {
+            writeln!(err, "cannot allow {}: {}", id, reason.line())
+                .context("writing the refusal reason")?;
+            Ok(1)
+        }
+        AllowOutcome::OfferRefused { session, refusal } => {
+            let describe = describe_session(&session.id, session.state);
+            match refusal {
+                OfferRefusal::SessionEnded => writeln!(
+                    err,
+                    "{describe} has ended, so a session-only allowance cannot be recorded; \
+                     relaunch it and allow the destination again"
+                ),
+                OfferRefusal::CannotConfirm => writeln!(
+                    err,
+                    "{describe} cannot confirm a live change; nothing was recorded. Relaunch the \
+                     session and allow the destination again"
+                ),
+                OfferRefusal::InvalidScope => {
+                    writeln!(err, "`all` is not a grant scope; use session or project")
                 }
-            },
-            None => {
+            }
+            .context("writing the refused grant")?;
+            Ok(1)
+        }
+        AllowOutcome::GrantLive {
+            session,
+            scope,
+            result,
+        } => match result {
+            GrantLiveOutcome::Answer(result) => report_grant(out, err, &session.id, scope, result),
+            GrantLiveOutcome::Refused(error) => {
+                writeln!(
+                    err,
+                    "could not reach {}: {}; nothing was recorded",
+                    describe_session(&session.id, session.state),
+                    escape(&error)
+                )
+                .context("writing the socket failure")?;
+                Ok(1)
+            }
+            GrantLiveOutcome::NoSocket => {
                 writeln!(
                     err,
                     "{} has no control socket; nothing was recorded",
-                    describe_session(&id, row.state)
+                    describe_session(&session.id, session.state)
                 )
                 .context("writing the no-socket message")?;
-                1
+                Ok(1)
             }
         },
-        // A finished session: only the record, which the next launch reads. It
-        // takes no socket call, so an ended row's command cannot mutate a live
-        // session.
-        (AllowOffer::ProjectOnly, crate::allowances::AllowanceScope::Project) => {
-            let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
-            match record.record(&destination, now_ms).await {
-                Ok(record) => {
-                    writeln!(
-                        out,
-                        "recorded project allowance {} ({}); the next launch of this project applies it",
-                        escape(&record.destination().to_string()),
-                        seen_at(record.recorded_ms())
-                    )
-                    .context("writing the recorded allowance")?;
-                    0
-                }
-                Err(error) => {
-                    writeln!(
-                        err,
-                        "could not record the project allowance: {}",
-                        escape(&error.to_string())
-                    )
-                    .context("writing the store failure")?;
-                    1
-                }
+        AllowOutcome::GrantRecorded { result, .. } => match result {
+            Ok(record) => {
+                writeln!(
+                    out,
+                    "recorded project allowance {} ({}); the next launch of this project applies it",
+                    escape(&record.destination().to_string()),
+                    seen_at(record.recorded_ms())
+                )
+                .context("writing the recorded allowance")?;
+                Ok(0)
             }
-        }
-        // The scopes no offer contains.
-        (AllowOffer::ProjectOnly, crate::allowances::AllowanceScope::Session) => {
-            writeln!(
-                err,
-                "{} has ended, so a session-only allowance cannot be recorded; \
-                 relaunch it and allow the destination again",
-                describe_session(&id, row.state)
-            )
-            .context("writing the ended-session refusal")?;
-            1
-        }
-        (
-            AllowOffer::None,
-            crate::allowances::AllowanceScope::Session | crate::allowances::AllowanceScope::Project,
-        ) => {
-            // `not responding`, `running (no control socket)`: a live session
-            // that cannot confirm must not be reported as if it had.
-            writeln!(
-                err,
-                "{} cannot confirm a live change; nothing was recorded. Relaunch the session \
-                 and allow the destination again",
-                describe_session(&id, row.state)
-            )
-            .context("writing the unresponsive-session message")?;
-            1
-        }
-        (_, crate::allowances::AllowanceScope::All) => {
-            writeln!(err, "`all` is not a grant scope; use session or project")
-                .context("writing the invalid-scope message")?;
-            1
-        }
-    };
-    print_siblings_after(
-        out,
-        sessions,
-        Some(&id),
-        if scope == crate::allowances::AllowanceScope::Session {
-            "running siblings keep refusing until relaunched"
-        } else {
-            "running siblings keep refusing until relaunched; the record reaches them then"
+            Err(error) => {
+                writeln!(
+                    err,
+                    "could not record the project allowance: {}",
+                    escape(&error)
+                )
+                .context("writing the store failure")?;
+                Ok(1)
+            }
         },
-    )?;
-    Ok(code)
+    }
 }
 
 /// One `GrantResult`, in the user's words, with its exit status.
@@ -1247,151 +1047,68 @@ fn report_grant(
 fn run_allowances(
     allowances: &crate::allowances::ProjectView,
     discovery: &crate::session_control::Discovery,
-    sessions: &[Row],
+    roster: &SessionRoster,
     args: &AllowancesArgs,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    let live = &discovery.live_allowances;
-    // A session with an ID this command cannot parse is a real error.
     let wanted = match parse_session_flag(args.session.as_deref(), err)? {
         Ok(wanted) => wanted,
         Err(code) => return Ok(code),
     };
-    let wanted = wanted.as_ref().map(SessionId::as_str);
-    // One stderr line per session that cannot answer, so a missing row is
-    // explained rather than silently absent (AC9).
-    for id in &discovery.unresponsive {
+    for (id, reason) in roster.silent_sessions(discovery) {
+        let clause = match reason {
+            crate::allowances::SilentReason::NotResponding => "is not responding",
+            crate::allowances::SilentReason::HasNoControlSocket => "has no control socket",
+        };
         writeln!(
             err,
-            "warning: session {} is not responding; its live allowances are not shown",
+            "warning: session {} {clause}; its live allowances are not shown",
             escape(id.as_str())
         )
-        .context("writing the unresponsive warning")?;
+        .context("writing the silent warning")?;
     }
-    for row in sessions {
-        if row.state == SessionState::RunningNoSocket {
-            writeln!(
-                err,
-                "warning: session {} has no control socket; its live allowances are not shown",
-                escape(row.snapshot.info.id.as_str())
-            )
-            .context("writing the no-socket warning")?;
-        }
-    }
-
-    let mut rows: Vec<[String; 5]> = Vec::new();
-    let records: Vec<&crate::allowances::ProjectAllowance> =
-        allowances.allowances().entries().iter().collect();
-    let active: Vec<(String, &crate::allowances::SessionAllowancesSnapshot)> = live
+    let answers: Vec<crate::allowances::SessionAnswer<'_>> = discovery
+        .live_allowances
         .iter()
-        .filter(|(id, _)| wanted.is_none_or(|wanted| wanted == id.as_str()))
-        .map(|(id, snapshot)| (id.as_str().to_owned(), snapshot))
+        .map(|(id, snapshot)| crate::allowances::SessionAnswer { id, snapshot })
         .collect();
-    // AC9: a session that cannot answer is named in the STATUS cell too, so a row
-    // that reads "not in force" says whether that is a session that has not
-    // adopted it or one this command could not ask. The naming is **per session**
-    // and obeys `--session`: a silence belongs to the session that could not
-    // answer, and lending it to another session's row made that row claim a
-    // session it never asked (D1).
-    let mut silent: Vec<(String, &'static str)> = discovery
-        .unresponsive
+    let silent_pairs = roster.silent_sessions(discovery);
+    let silent: Vec<crate::allowances::SilentSession<'_>> = silent_pairs
         .iter()
-        .map(|id| (id.as_str().to_owned(), "not responding"))
+        .map(|(id, reason)| crate::allowances::SilentSession {
+            id,
+            reason: *reason,
+        })
         .collect();
-    for row in sessions {
-        if row.state == SessionState::RunningNoSocket {
-            silent.push((
-                row.snapshot.info.id.as_str().to_owned(),
-                "has no control socket",
-            ));
-        }
-    }
-    silent.retain(|(id, _)| wanted.is_none_or(|wanted| wanted == id));
-    for record in &records {
-        let destination = record.destination().to_string();
-        // "Not in force" is a fact about a session that answered. With no session
-        // to ask, the row for each of them says so instead of guessing.
-        if active.is_empty() && silent.is_empty() {
-            rows.push([
-                "project".to_owned(),
-                escape(&destination),
-                seen_at(record.recorded_ms()),
-                "-".to_owned(),
-                "not in force until relaunch".to_owned(),
-            ]);
-            continue;
-        }
-        for (id, snapshot) in &active {
-            let applied = snapshot
-                .project
-                .iter()
-                .find(|item| &item.destination == record.destination());
-            let status = match applied {
-                Some(item) => live_status(item),
-                None => "not in force until relaunch".to_owned(),
+    let rows = allowances.allowance_rows(&answers, &silent, wanted.as_ref());
+    let rows: Vec<[String; 5]> = rows
+        .into_iter()
+        .map(|row: crate::allowances::AllowanceRow<'_>| {
+            let session = row
+                .session
+                .map(|id| escape(id.as_str()))
+                .unwrap_or_else(|| "-".to_owned());
+            let status = match row.status {
+                crate::allowances::AllowanceStatus::Live(item) => live_status(item),
+                crate::allowances::AllowanceStatus::NotInForce => {
+                    "not in force until relaunch".to_owned()
+                }
+                crate::allowances::AllowanceStatus::NotShown(reason) => format!(
+                    "not shown: session {} {}",
+                    row.session.map(|id| id.as_str()).unwrap_or(""),
+                    reason.phrase()
+                ),
             };
-            rows.push([
-                "project".to_owned(),
-                escape(&destination),
-                seen_at(record.recorded_ms()),
-                escape(id),
+            [
+                row.scope.to_string(),
+                escape(&row.destination.to_string()),
+                seen_at(row.recorded_ms),
+                session,
                 status,
-            ]);
-        }
-    }
-    // A live project entry the store read did not list (a record written by a
-    // launcher after this command read the file) is still a live allowance, so
-    // it is one row rather than a silently missing one.
-    for (id, snapshot) in &active {
-        for item in &snapshot.project {
-            if records
-                .iter()
-                .any(|record| record.destination() == &item.destination)
-            {
-                continue;
-            }
-            let status = live_status(item);
-            rows.push([
-                "project".to_owned(),
-                escape(&item.destination.to_string()),
-                seen_at(item.granted_ms),
-                escape(id),
-                status,
-            ]);
-        }
-    }
-
-    // Session-only rows (including a demoted `--project` grant, which lives in
-    // the session table and says why it is not recorded).
-    for (id, snapshot) in &active {
-        for item in &snapshot.session {
-            let status = live_status(item);
-            rows.push([
-                "session".to_owned(),
-                escape(&item.destination.to_string()),
-                seen_at(item.granted_ms),
-                escape(id),
-                status,
-            ]);
-        }
-    }
-
-    // One row per (record, session that could not be asked): AC9 asks for the
-    // session to be named *in STATUS*, and this is the only attribution that is
-    // both true and per session — the row's own cell names the row's own session.
-    for (id, state) in &silent {
-        for record in &records {
-            rows.push([
-                "project".to_owned(),
-                escape(&record.destination().to_string()),
-                seen_at(record.recorded_ms()),
-                escape(id),
-                format!("not shown: session {id} {state}"),
-            ]);
-        }
-    }
-
+            ]
+        })
+        .collect();
     if rows.is_empty() {
         writeln!(out, "No allowances.").context("writing the empty listing")?;
         return Ok(0);
@@ -1403,22 +1120,12 @@ fn run_allowances(
 }
 
 /// `agent-vm access revoke <DEST> [--project | --session-only] [--session <SID>]`.
-async fn run_revoke(
-    dir: Option<&SessionsDir>,
-    project: &crate::project::ProjectDir,
-    allowances: &crate::allowances::ProjectView,
-    sessions: &[Row],
+fn parse_revoke_args(
     args: &RevokeArgs,
-    out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
-) -> Result<i32> {
-    use crate::allowances::AllowanceScope;
-    // `--session` is parsed here, before anything reads or writes the store. A
-    // value that is not an ID is an argument error, so it must cost nothing; a
-    // well-formed ID that names no session still costs the project record (R10,
-    // V7, below), which is a lookup miss and not this.
+) -> Result<std::result::Result<(Option<SessionId>, crate::egress_policy::Allowance), i32>> {
     let Ok(wanted) = parse_session_flag(args.session.as_deref(), err)? else {
-        return Ok(1);
+        return Ok(Err(1));
     };
     let Ok(destination) = crate::egress_policy::Allowance::parse(&args.destination) else {
         writeln!(
@@ -1427,184 +1134,384 @@ async fn run_revoke(
             escape(&args.destination)
         )
         .context("writing the destination error")?;
+        return Ok(Err(1));
+    };
+    Ok(Ok((wanted, destination)))
+}
+
+fn run_revoke_durable(
+    ctx: &CommandContext<'_>,
+    args: &RevokeArgs,
+    scope: RevokeRecordScope,
+    prepared: crate::session_control::access::PreparedDurable<'_>,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let Ok((wanted, destination)) = parse_revoke_args(args, err)? else {
         return Ok(1);
     };
-    let scope = if args.project {
-        AllowanceScope::Project
-    } else if args.session_only {
-        AllowanceScope::Session
-    } else {
-        AllowanceScope::All
+    let request = RevokeRequest::Durable(DurableRevokeRequest {
+        allowances: ctx.allowances,
+        destination: destination.clone(),
+        scope,
+        wanted: wanted.as_ref(),
+        prepared,
+    });
+    let report = {
+        let mut before = |_: &SiblingContext| Ok(());
+        crate::session_control::access::revoke(request, &mut before)?
     };
+    render_revoke_report(report, &destination, out, err)
+}
 
-    // The record is deleted **before** a target can be chosen, so an ambiguous
-    // target or a session that cannot confirm cannot keep a durable grant the
-    // user asked to remove (R10, V7). This is about a grant already recorded: a
-    // concurrent grant can still write the record after this delete, because
-    // `LiveAllowances::op_lock` does not cover this store write.
-    let mut removed = false;
-    if matches!(scope, AllowanceScope::Project | AllowanceScope::All) {
-        let record = crate::allowances::ProjectRecord::new(allowances.store_handle(), project);
-        match record.forget(&destination).await {
-            Ok(was_removed) => removed = was_removed,
-            Err(error) => {
-                writeln!(
-                    err,
-                    "could not delete the project record: {}",
-                    escape(&error.to_string())
-                )
-                .context("writing the store failure")?;
-                return Ok(1);
-            }
-        }
+fn args_revoke(args: &Args) -> &RevokeArgs {
+    match &args.command {
+        Some(AccessSubcommand::Revoke(revoke)) => revoke,
+        _ => unreachable!("caller checked the route"),
     }
+}
 
-    // The target: the named session, or the one active session, or none.
-    let active: Vec<&Row> = sessions
-        .iter()
-        .filter(|row| row.state.is_active())
-        .collect();
-    // R11: the sibling line names every other session *before* the change, and it
-    // does not depend on which session is the target — so it is printed before
-    // target selection, which is what the offline path (no active session, only
-    // ended siblings) was missing.
-    let select_record_note = |removed: bool| -> &'static str {
-        match scope {
-            AllowanceScope::Session => "",
-            _ if removed => " (the project record was deleted)",
-            _ => " (no project record named it)",
-        }
+fn run_revoke_session_only(
+    ctx: &CommandContext<'_>,
+    args: &RevokeArgs,
+    roster: &SessionRoster,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let Ok((wanted, destination)) = parse_revoke_args(args, err)? else {
+        return Ok(1);
     };
-    let target: Option<Row> = match &wanted {
-        Some(text) => match sessions.iter().find(|row| row.snapshot.info.id == *text) {
-            Some(row) => Some(row.clone()),
-            None => {
-                print_siblings_before(out, sessions, None)?;
-                writeln!(
-                    err,
-                    "no session {} in this project's running sessions or refusal log{}",
-                    escape(text.as_str()),
-                    select_record_note(removed)
-                )
-                .context("writing the unknown-session message")?;
-                return Ok(1);
-            }
-        },
-        None if active.len() > 1 => {
-            let named: Vec<String> = active.iter().map(|row| named_session(row)).collect();
-            print_siblings_before(out, sessions, None)?;
+    let request = RevokeRequest::SessionOnly(SessionOnlyRevokeRequest {
+        dir: ctx.dir,
+        roster,
+        destination: destination.clone(),
+        wanted: wanted.as_ref(),
+    });
+    let report = {
+        let mut before = |siblings: &SiblingContext| write_siblings_before(out, siblings);
+        crate::session_control::access::revoke(request, &mut before)?
+    };
+    render_revoke_report(report, &destination, out, err)
+}
+
+// Wrapper names kept for the single dispatch call in `run_in`.
+fn run_revoke_session_only_entry(
+    ctx: &CommandContext<'_>,
+    args: &Args,
+    roster: &SessionRoster,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    run_revoke_session_only(ctx, args_revoke(args), roster, out, err)
+}
+
+fn render_revoke_report(
+    report: crate::session_control::access::RevokeReport,
+    destination: &crate::egress_policy::Allowance,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    if let Some(siblings) = &report.siblings
+        && !siblings.before_rendered
+    {
+        write_siblings_before(out, siblings)?;
+    }
+    let code = render_revoke_outcome(report.outcome, destination, out, err)?;
+    if let Some(siblings) = &report.siblings
+        && let Some(line) = siblings_after_line(siblings)
+    {
+        writeln!(out, "{line}").context("writing the sibling line")?;
+    }
+    Ok(code)
+}
+
+fn render_revoke_outcome(
+    outcome: RevokeOutcome,
+    destination: &crate::egress_policy::Allowance,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let spelled = escape(&destination.to_string());
+    match outcome {
+        RevokeOutcome::UnknownSession { given, durable } => {
+            let note = match durable {
+                DurableDelete::Removed => " (the project record was deleted)",
+                DurableDelete::Absent => " (no project record named it)",
+                DurableDelete::NotRequested | DurableDelete::Unknown => "",
+            };
             writeln!(
                 err,
-                "more than one session is active: {}; name one with --session <ID> or stop the others{}",
-                named.join(", "),
-                select_record_note(removed)
+                "no session {} in this project's running sessions or refusal log{note}",
+                escape(given.as_str())
+            )
+            .context("writing the unknown-session message")?;
+            Ok(1)
+        }
+        RevokeOutcome::Ambiguous { active } => {
+            let named: Vec<String> = active.iter().map(named_session).collect();
+            writeln!(
+                err,
+                "more than one session is active: {}; name one with --session <ID> or stop the others",
+                named.join(", ")
             )
             .context("writing the ambiguous-target message")?;
-            return Ok(1);
+            Ok(1)
         }
-        None => active.first().map(|row| (*row).clone()),
-    };
-
-    let target_id = target.as_ref().map(|row| row.snapshot.info.id.clone());
-    print_siblings_before(out, sessions, target_id.as_ref())?;
-
-    let Some(target) = target else {
-        let spelled = escape(&destination.to_string());
-        // The offline answer depends on the scope, because the scopes touch
-        // different things: `--project`/default delete the record, and
-        // `--session-only` never does. Reporting "no record for … the next launch
-        // starts without it" for a `--session-only` revoke claimed a deletion that
-        // did not happen while the record was still on disk and `access` still
-        // rendered it (D2).
-        //
-        // Exit `0` in both cases: for `--project`/default the record is gone, and
-        // for `--session-only` the postcondition the user asked for (no session
-        // holds the allowance) holds trivially with no session running — the same
-        // answer a live session gets for a destination it does not hold. A
-        // non-zero status would tell a script the revoke failed when nothing
-        // failed, and the sentence below says exactly what did and did not change.
-        match scope {
-            AllowanceScope::Session => writeln!(
-                out,
-                "no session is active, so {spelled} was not revoked from any session; \
-                 the project record for this project is unchanged"
-            )
-            .context("writing the offline session-only revoke")?,
-            AllowanceScope::Project | AllowanceScope::All => writeln!(
-                out,
-                "{} {} for this project; no session is active, so the next launch starts without it",
-                if removed { "deleted" } else { "no record for" },
-                spelled
-            )
-            .context("writing the offline revoke")?,
-        }
-        print_siblings_after(out, sessions, None, "no running session was changed")?;
-        return Ok(0);
-    };
-    let id = target.snapshot.info.id.clone();
-    let code;
-    match target.state {
-        SessionState::Running => match socket_of(dir, &id) {
-            Some(path) => {
-                match crate::session_control::revoke(&path, &destination.to_string(), scope).await {
-                    Ok(result) => code = report_revoke(out, err, &id, removed, result)?,
-                    Err(error) => {
-                        let record = if removed {
-                            "the project record was deleted, "
-                        } else {
-                            ""
-                        };
-                        writeln!(
-                        err,
-                        "could not reach {}: {}; {record}the session's in-memory allowances are unchanged. Stopping the session is the guaranteed hard cut",
-                        describe_session(&id, target.state),
-                        escape(&format!("{error:#}")),
-                    )
-                    .context("writing the socket failure")?;
-                        code = 1;
-                    }
-                }
-            }
-            None => {
-                let record = if removed {
-                    "the project record was deleted, "
-                } else {
-                    ""
-                };
-                writeln!(
-                    err,
-                    "{} has no control socket; {record}the session's in-memory allowances are unchanged. Stopping the session is the guaranteed hard cut",
-                    describe_session(&id, target.state)
+        RevokeOutcome::Offline {
+            scope,
+            destination,
+            durable,
+        } => {
+            let spelled = escape(&destination.to_string());
+            match scope {
+                crate::allowances::AllowanceScope::Session => writeln!(
+                    out,
+                    "no session is active, so {spelled} was not revoked from any session; \
+                     the project record for this project is unchanged"
                 )
-                .context("writing the no-socket message")?;
-                code = 1;
+                .context("writing the offline session-only revoke")?,
+                crate::allowances::AllowanceScope::Project
+                | crate::allowances::AllowanceScope::All => writeln!(
+                    out,
+                    "{} {} for this project; no session is active, so the next launch starts without it",
+                    if durable == DurableDelete::Removed {
+                        "deleted"
+                    } else {
+                        "no record for"
+                    },
+                    spelled
+                )
+                .context("writing the offline revoke")?,
             }
-        },
-        SessionState::NotResponding
-        | SessionState::RunningNoSocket
-        | SessionState::Ended
-        | SessionState::EndedUnclean => {
-            let record = if removed {
+            Ok(0)
+        }
+        RevokeOutcome::IdentityInvalid { given, issue } => {
+            writeln!(
+                err,
+                "could not revoke {spelled}: session {}'s control socket {}; nothing was changed",
+                escape(given.as_str()),
+                issue.reason()
+            )
+            .context("writing the identity-invalid message")?;
+            Ok(1)
+        }
+        RevokeOutcome::SelectionUncertain {
+            given: _,
+            issues,
+            observation,
+            log,
+            live,
+        } => {
+            let mut parts: Vec<String> = Vec::new();
+            for (id, issue) in &issues {
+                parts.push(format!("{} ({})", escape(id.as_str()), issue.reason()));
+            }
+            for writer in &live {
+                let id = escape(writer.session.id.as_str());
+                parts.push(match writer.source {
+                    crate::session_control::access::LiveWriterSource::ValidatedLive => {
+                        format!("session {id} (running)")
+                    }
+                    crate::session_control::access::LiveWriterSource::Socketless => {
+                        format!("session {id} (running (no control socket))")
+                    }
+                    crate::session_control::access::LiveWriterSource::FreshNonEndedLog => {
+                        format!(
+                            "session {id} (recent non-ended log writer; no validated control socket)"
+                        )
+                    }
+                });
+            }
+            let unhealthy_observation = observation != DirectoryObservation::Enumerated
+                || !matches!(
+                    log,
+                    LogObservation::Readable
+                        | LogObservation::InitiallyAbsent
+                        | LogObservation::NoDirectory
+                );
+            if (issues.is_empty() && live.is_empty()) || unhealthy_observation {
+                parts.push(directory_observation_phrase(observation).to_owned());
+                parts.push(log_observation_phrase(log).to_owned());
+            }
+            let details = if parts.is_empty() {
+                "no live writer was observed".to_owned()
+            } else {
+                parts.join(", ")
+            };
+            writeln!(
+                err,
+                "could not revoke {spelled}: session selection is uncertain because {details}; name one validated session with --session <ID> or stop the session; nothing was changed"
+            )
+            .context("writing the selection-uncertain message")?;
+            Ok(1)
+        }
+        RevokeOutcome::StoreRefused { message } => {
+            writeln!(
+                err,
+                "could not delete the project record: {}",
+                escape(&message)
+            )
+            .context("writing the store failure")?;
+            Ok(1)
+        }
+        RevokeOutcome::StoreIndeterminate { message } => {
+            writeln!(
+                err,
+                "could not confirm deleting the project record for {spelled}: {}; no live session was contacted, so the project record may or may not have been deleted",
+                escape(&message)
+            )
+            .context("writing the store-indeterminate message")?;
+            Ok(1)
+        }
+        RevokeOutcome::CannotConfirm {
+            session,
+            kind,
+            durable,
+        } => {
+            let record = if durable == DurableDelete::Removed {
                 "the project record was deleted, "
             } else {
                 ""
             };
+            match kind {
+                CannotConfirmKind::NoSocket => {
+                    writeln!(
+                        err,
+                        "{} has no control socket; {record}the session's in-memory allowances are unchanged. Stopping the session is the guaranteed hard cut",
+                        describe_session(&session.id, session.state)
+                    )
+                    .context("writing the no-socket message")?;
+                }
+                CannotConfirmKind::State(state) => {
+                    writeln!(
+                        err,
+                        "{} cannot confirm a live revoke; {record}the session's in-memory allowances are unchanged. Stopping the session is the guaranteed hard cut",
+                        describe_session(&session.id, state)
+                    )
+                    .context("writing the unconfirmed message")?;
+                }
+            }
+            Ok(1)
+        }
+        RevokeOutcome::Live {
+            session,
+            durable,
+            result,
+        } => {
+            let removed = durable == DurableDelete::Removed;
+            let durable_receipt = durable != DurableDelete::NotRequested;
+            report_revoke(out, err, &session.id, removed, durable_receipt, result)
+        }
+        RevokeOutcome::LiveUnavailable {
+            session,
+            durable: _,
+            error,
+            no_peer: _,
+            record_requested: _,
+        } => {
             writeln!(
                 err,
-                "{} cannot confirm a live revoke; {record}the session's in-memory allowances are unchanged. Stopping the session is the guaranteed hard cut",
-                describe_session(&id, target.state)
+                "could not reach {}: {}; this command sent no revoke and made no direct delete",
+                describe_session(&session.id, session.state),
+                escape(&error)
             )
-            .context("writing the unconfirmed message")?;
-            code = 1;
+            .context("writing the socket failure")?;
+            Ok(1)
+        }
+        RevokeOutcome::LiveIndeterminate {
+            session,
+            durable,
+            error,
+            protocol: _,
+        } => {
+            match durable {
+                DurableDelete::Unknown => writeln!(
+                    err,
+                    "could not confirm the outcome of revoking {spelled} for {}: {}. The operation may still be queued or may have completed; `agent-vm access allowances` shows only a snapshot, not proof the operation finished. Stopping the session is the guaranteed hard cut",
+                    describe_session(&session.id, session.state),
+                    escape(&error)
+                ),
+                DurableDelete::NotRequested | DurableDelete::Removed | DurableDelete::Absent => {
+                    writeln!(
+                        err,
+                        "{} did not confirm revoking {spelled}: {}; the live revoke outcome is unknown; `agent-vm access allowances` shows only a snapshot. Stopping the session is the guaranteed hard cut",
+                        describe_session(&session.id, session.state),
+                        escape(&error)
+                    )
+                }
+            }
+            .context("writing the indeterminate revoke")?;
+            Ok(1)
+        }
+        RevokeOutcome::LiveRefused {
+            session,
+            durable: _,
+            refusal,
+            protocol,
+        } => {
+            let describe = describe_session(&session.id, session.state);
+            match refusal {
+                RevokeRefusal::NewerLauncher => writeln!(
+                    err,
+                    "could not revoke {spelled}: {describe} has a newer launcher than this agent-vm; update this agent-vm before revoking"
+                ),
+                RevokeRefusal::LegacyLauncherV1Only => writeln!(
+                    err,
+                    "could not revoke {spelled} for {describe}: its launcher speaks only protocol v1 and predates serialized project-record revoke (v5); this command sent no v2 revoke and made no direct delete. Update the launcher or stop the session. A --session-only retry is not offered because v2 revoke is unsupported by that peer."
+                ),
+                RevokeRefusal::LegacyLauncherV2Capable => writeln!(
+                    err,
+                    "could not revoke {spelled} for {describe}: its launcher predates serialized project-record revoke (v5); this command sent no v2 revoke and made no direct delete. Update the launcher, stop the session, or rerun with the same session explicitly selected by --session {} and --session-only in place of the durable scope to revoke only the live allowance.",
+                    escape(session.id.as_str())
+                ),
+                RevokeRefusal::UnsupportedVersion => writeln!(
+                    err,
+                    "could not revoke {spelled}: {describe} predates the v2 revoke operation"
+                ),
+                RevokeRefusal::BadRequest => match protocol {
+                    RevokeProtocol::V5 => writeln!(
+                        err,
+                        "could not revoke {spelled}: {describe} refused revoke-record as an invalid request; nothing was changed"
+                    ),
+                    RevokeProtocol::V2 => writeln!(
+                        err,
+                        "could not revoke {spelled}: {describe} refused the revoke request as invalid; the live allowances are unchanged"
+                    ),
+                },
+                RevokeRefusal::WrongSession => writeln!(
+                    err,
+                    "could not revoke {spelled}: {describe} answered for a different session; nothing was changed"
+                ),
+                RevokeRefusal::StoreMismatch => writeln!(
+                    err,
+                    "could not revoke {spelled}: {describe} uses a different project allowance store; nothing was changed. Run this command with the same HOME and store directory spelling as the launcher, or stop the session"
+                ),
+            }
+            .context("writing the revoke refusal")?;
+            Ok(1)
         }
     }
-    print_siblings_after(
-        out,
-        sessions,
-        Some(&id),
-        "running siblings keep allowing it until relaunched",
-    )?;
-    Ok(code)
+}
+
+fn directory_observation_phrase(observation: DirectoryObservation) -> &'static str {
+    match observation {
+        DirectoryObservation::InitiallyAbsent => "sessions directory absent when opened",
+        DirectoryObservation::Enumerated => "sessions directory enumerated",
+        DirectoryObservation::ReadFailed => "sessions directory could not be read",
+        DirectoryObservation::Partial => "sessions directory only partially enumerated",
+    }
+}
+
+fn log_observation_phrase(log: LogObservation) -> &'static str {
+    match log {
+        LogObservation::NoDirectory => "no refusal log directory",
+        LogObservation::InitiallyAbsent => "refusal log initially absent",
+        LogObservation::Readable => "refusal log readable",
+        LogObservation::Vanished => "refusal log vanished during discovery",
+        LogObservation::Newer => "refusal log written by a newer agent-vm",
+        LogObservation::Damaged => "refusal log damaged",
+        LogObservation::Unreadable => "refusal log unreadable",
+    }
 }
 
 /// One `RevokeResult`, in the user's words, with its exit status.
@@ -1613,6 +1520,7 @@ fn report_revoke(
     err: &mut impl std::io::Write,
     id: &SessionId,
     removed: bool,
+    durable_receipt: bool,
     result: crate::allowances::RevokeResult,
 ) -> Result<i32> {
     use crate::allowances::RevokeResult;
@@ -1652,9 +1560,6 @@ fn report_revoke(
             still_effective,
         } => {
             let destination = escape(&destination);
-            // Not "not in force": the tables hold no allowance for it, but this
-            // launch's own authority may well still allow it, and no runtime call
-            // happened, so nothing is "confirmed" (B01).
             writeln!(
                 out,
                 "{destination} is not a{} allowance of {}{}{}",
@@ -1687,16 +1592,24 @@ fn report_revoke(
             ..
         } => {
             let destination = escape(&destination);
+            let boot_pending = matches!(reason, crate::allowances::UnconfirmedReason::BootPending);
+            let line = if durable_receipt && boot_pending {
+                "the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment"
+                    .to_owned()
+            } else {
+                escape(&reason.line())
+            };
+            let receipt = if removed {
+                " (the project record was deleted)"
+            } else if durable_receipt && boot_pending {
+                " (no project record named it)"
+            } else {
+                ""
+            };
             writeln!(
                 err,
-                "{} could not confirm revoking {destination}: {}{}. Stopping the session is the guaranteed hard cut",
+                "{} could not confirm revoking {destination}: {line}{receipt}. Stopping the session is the guaranteed hard cut",
                 describe_session(id, SessionState::Running),
-                escape(&reason.line()),
-                if removed {
-                    " (the project record was deleted)"
-                } else {
-                    ""
-                }
             )
             .context("writing the unconfirmed revoke")?;
             Ok(1)

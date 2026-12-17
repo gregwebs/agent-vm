@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
+
 use crate::allowances::{AllowanceScope, GrantResult, ProjectView, RevokeResult, StoreHandle};
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
@@ -53,16 +54,14 @@ impl Recorder {
 }
 
 fn sessions(root: &Path) -> SessionsDir {
-    SessionsDir::open_or_create(&root.join("ab12cd34ef56.sessions")).unwrap()
+    let project = project_dir(root);
+    SessionsDir::open_or_create(&ProjectSession::at_state_root(&project, root).sessions_dir())
+        .unwrap()
 }
 
 fn project_session(root: &Path) -> ProjectSession {
-    ProjectSession {
-        project_dir: root.to_path_buf(),
-        project_hash: "ab12cd34ef56".to_owned(),
-        state_dir: root.join("ab12cd34ef56"),
-        sandbox_name: "agent-vm-ab12cd34ef56-1".to_owned(),
-    }
+    let project = project_dir(root);
+    ProjectSession::at_state_root(&project, root)
 }
 
 fn project_dir(root: &Path) -> crate::project::ProjectDir {
@@ -114,6 +113,39 @@ fn stored(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn run_ctx(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let route = command_route(args);
+    if matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_))) {
+        let root = project.path();
+        let state_root = dir.and_then(|dir| dir.path().parent()).unwrap_or(root);
+        let ctx = CommandContext::with_directory(project, None, allowances, now_ms, route)?
+            .with_state_root(state_root);
+        return run_in(ctx, args, out, err);
+    }
+    let ctx = CommandContext::with_directory(project, dir, allowances, now_ms, route)?;
+    run_in(ctx, args, out, err)
+}
+
+async fn run_in_blocking(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
+    tokio::task::block_in_place(|| run_ctx(dir, project, args, allowances, now_ms, out, err))
+}
+
 /// `agent-vm access` with no subcommand: the refusal table.
 async fn run_report(root: &Path) -> (i32, String, String) {
     let view = ProjectView::at_dir_for_tests(
@@ -127,7 +159,7 @@ async fn run_report(root: &Path) -> (i32, String, String) {
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(&sessions(root)),
         &project_dir(root),
         &args,
@@ -161,7 +193,7 @@ async fn run(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(&sessions(root)),
         &project_dir(root),
         &args,
@@ -184,7 +216,7 @@ async fn run(
 // grants must not claim it is gone.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker1_revoke_names_the_launch_authority_it_cannot_remove() {
     let root = tempfile::tempdir().unwrap();
     // The launch grants the whole /24; no allowance entry names the destination.
@@ -222,7 +254,7 @@ async fn verifier_blocker1_revoke_names_the_launch_authority_it_cannot_remove() 
 // the record or refuse, never say `recorded` with nothing on disk.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker2_project_grant_over_a_queued_session_entry_records_it() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -265,7 +297,7 @@ async fn verifier_blocker2_project_grant_over_a_queued_session_entry_records_it(
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker2_a_refusing_store_never_claims_recorded() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
@@ -298,7 +330,7 @@ async fn verifier_blocker2_a_refusing_store_never_claims_recorded() {
 /// The same two facts as the user sees them, through the real command and a real
 /// socket: the sentence says `recorded project allowance`, so the store must
 /// carry it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker2_the_users_sentence_matches_the_store() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -364,7 +396,7 @@ async fn parked_refusal(live: &LiveSession, ip: &str, port: u16) -> String {
 // failed boot flush must not drop an allowance the runtime accepted.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker3_a_swap_while_the_boot_queue_is_pending_makes_no_call() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -411,7 +443,7 @@ async fn verifier_blocker3_a_swap_while_the_boot_queue_is_pending_makes_no_call(
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
     let root = tempfile::tempdir().unwrap();
     // A boot-adopted record (rev 1) is seeded into the controller at construction,
@@ -484,7 +516,7 @@ async fn verifier_blocker3_a_failed_flush_keeps_what_the_runtime_accepted() {
 ///
 /// This is red on the tree as delivered: `run_allowances` builds one `silent`
 /// suffix from every unresponsive session, before it filters by `--session`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_allowances_session_filter_never_names_another_session() {
     use std::os::unix::net::UnixListener;
     let root = tempfile::tempdir().unwrap();
@@ -573,7 +605,7 @@ fn cidr_rules(policy: &microsandbox::NetworkPolicy, cidr: &str) -> usize {
 /// AC5: a session allowance and a project record for the same destination
 /// collapse to one rule, and a `--project` revoke deletes the record while the
 /// session's allowance stays in force.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac5_union_collapses_and_a_project_revoke_leaves_the_session_allowance() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -666,7 +698,7 @@ async fn verifier_ac5_union_collapses_and_a_project_revoke_leaves_the_session_al
 
 /// AC7: a runtime without `network_policy_update` records the next-launch grant,
 /// says so, and exit 0 — never a failure, never a silent no-op.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac7_an_older_runtime_records_and_never_fails() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -716,7 +748,7 @@ async fn verifier_ac7_an_older_runtime_records_and_never_fails() {
 
 /// AC13: a store that refuses after the runtime accepted demotes the entry to
 /// the session, and both later commands keep saying so.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac13_a_refused_record_demotes_and_says_so_everywhere() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
@@ -780,7 +812,7 @@ async fn verifier_ac13_a_refused_record_demotes_and_says_so_everywhere() {
 
 /// AC3: adding a TLS-intercepted port a launch did not fix is refused in the
 /// session, and deferred (with a record) for the project.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac3_an_unfixed_intercepted_port_is_refused_or_deferred() {
     let root = tempfile::tempdir().unwrap();
     // The launch fixed port 443 by granting one hostname; 8443 is not in it.
@@ -817,7 +849,7 @@ async fn verifier_ac3_an_unfixed_intercepted_port_is_refused_or_deferred() {
 }
 
 /// AC4: a grant accepted before `follow` reads as conditional, not as applied.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac4_a_queued_grant_does_not_promise_an_outcome() {
     let root = tempfile::tempdir().unwrap();
     let live = start(
@@ -859,7 +891,7 @@ async fn verifier_ac4_a_queued_grant_does_not_promise_an_outcome() {
 /// This is red on the tree as delivered: `run_revoke`'s no-active-session branch
 /// prints `if removed { "deleted" } else { "no record for" }` without consulting
 /// `scope`, and `removed` is false for `AllowanceScope::Session` by construction.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
     let root = tempfile::tempdir().unwrap();
     crate::allowances::ProjectRecord::new(
@@ -884,7 +916,7 @@ async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
     let sentence = format!("{out}{err}");
     assert!(
         !sentence.contains("no record for"),
-        "the record is still there; --session-only never deletes it: {sentence}"
+        "row:offline-session-only-claims-the-record the record is still there; --session-only never deletes it: {sentence}"
     );
     assert!(
         !sentence.contains("the next launch starts without it"),
@@ -900,7 +932,7 @@ async fn verifier_revoke_session_only_never_claims_the_record_is_gone() {
 /// AC13/AC2's write order, from the refusing side: when the runtime cannot apply
 /// the change, no record is written — the store is touched only after a
 /// confirmed revision.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_ac13_a_failed_runtime_writes_no_record() {
     let root = tempfile::tempdir().unwrap();
     let live = start(

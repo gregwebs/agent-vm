@@ -16,23 +16,29 @@
 //! The project file (`$HOME/.config/agent-vm/projects/<project-id>/config.toml`,
 //! ADR-0073) and the files it **sources** (ADR-0074) are ordered *catalogs*.
 //! Nothing in a repository is read unless the project config names it. A
-//! project-side file may add whole tool definitions the user did not write; a name
-//! the user did write is authoritative and the entire user definition wins (never a
-//! field-by-field merge). Resolved order is user declarations first, then
+//! project-side file may add whole tool definitions, and definitions are never
+//! merged field by field: a project definition wins the bare spelling over a
+//! same-named user or sourced definition, which keeps its qualified
+//! `<alias>:<name>` route. Resolved order is user declarations first, then
 //! project-side declarations in source order. No readable declaration means no
 //! agent verb: the catalog then holds the synthesized `shell` fallback and
 //! nothing else. `default-tools.toml` is the printer's inventory of templates,
 //! and its `shell` block is the one definition the runtime still reads.
 //!
 //! ```text
-//! :trust source -----> parse + validate --+--> retained definitions --> launch
-//! project config ----> parse + validate --+    every tier, hidden       verbs
-//! each other source -> parse + validate --+    same-name losers too
-//! nothing declared? -> the `shell` fallback alone
+//! :trust source -----> parse + validate --+
+//! project config ----> parse + validate --+--> one budgeted catalog fold
+//! each other source -> parse + validate --+    retained on ConfigReport
+//! nothing declared? ----> the `shell` fallback appended to the catalog
 //! ```
 //!
+//! One definition per declaration survives the merge (a project entry wins the
+//! bare spelling; a same-named user or source declaration keeps its qualified
+//! `<alias>:<name>` route), so no definition is discarded as hidden. Every
+//! launch entry is folded in arena order over the load's one leaf-visit budget.
+//!
 //! Every tier is parsed and validated *before* merging, so an invalid
-//! project declaration fails even when the user shadowed its name.
+//! project declaration fails even when another tier declares the same name.
 //!
 //! # Sources (ADR-0076)
 //!
@@ -62,25 +68,32 @@
 //! naming it:
 //!
 //! * *Which definition does `agent-vm pi` launch?* [`merge`] answers it: whole-
-//!   definition user-wins precedence picks the launch verbs.
+//!   definition bare-spelling precedence picks the bare verb (project over a
+//!   same-named user or sourced definition); a same-named user or sourced
+//!   declaration keeps its qualified `<alias>:<name>` verb.
 //! * *Which definition does a `tools = [...]` entry name?* the referencing
 //!   tool's **tool reference scope** answers it — the one configuration file
 //!   that declares it. A name that scope does not declare is a config error,
 //!   even when the other tier declares a *winning* verb of that name (#395).
 //!
-//! So the loser of a launch-name conflict is retained and stays resolvable from
-//! its own file; it is only ever a *verb* that it loses. Resolution therefore
-//! happens before launch selection: `ConfigReport::into_launch_catalog` folds
-//! each launch winner's closure — providers, credential names and `persist`
-//! paths over one visited mask — across the retained definitions, and only then
-//! yields the launch entries.
+//! So the loser of a bare-name conflict is retained, stays resolvable from its
+//! own file, and keeps its qualified verb. Resolution therefore
+//! happens before launch selection: `config::load` builds the catalog once by
+//! folding each launch entry's closure — providers, credential names and
+//! `persist` paths over one visited mask — across the retained definitions and
+//! retains it as `catalog: Result<LaunchCatalog>` on [`ConfigReport`]. A fold
+//! failure stays inside an `Ok(ConfigReport)` as a deferred catalog error
+//! (ADR-0015); a hard read/parse/merge error is [`LoadFailure`].
 //!
-//! Persist ownership is checked twice, deliberately. [`load`] checks the launch
-//! winners, as it always has, so an invalid catalog stays a load error. The
-//! catalog then checks each launch winner's *own* closure, which is the only
-//! way a conflict between two definitions hidden from verb selection is caught
-//! without also rejecting two tiers' mutually exclusive closures: those never
-//! link together in one launch.
+//! Persist ownership has two scopes. Tier validation checks each tool's own
+//! `persist` paths against itself and the compiled-in guest-HOME links, which
+//! is a hard load error. Cross-tool ownership is checked per launch closure
+//! inside the catalog fold ([`resolve_provisioning`]/[`fold_defaults`]), so a
+//! conflict between two definitions selected by one launch — including one
+//! reachable only through its qualified `<alias>:<name>` route — is a deferred
+//! catalog error. A
+//! later launch-time guard compares the declared links with the launch's guest
+//! mount points, which config cannot know.
 //!
 //! # Why the current module shape
 //!
@@ -111,15 +124,20 @@
 //!   *entire* reason chain of a reused reader before returning a fresh error
 //!   with no raw source attached.
 //!
-//! # Consumed by launch
+//! # Retained report
 //!
-//! [`ConfigReport::into_launch_catalog`] is what `cli` (to register
-//! subcommands) and `doctor` (to render them) both start from: the retained
-//! definitions resolved into entry provisioning, then the built-in `shell`
-//! fallback (see [`LaunchCatalog`]).
-//! [`ConfigReport::images`] carries the two tiers' boot-image settings, which
-//! `cli` reads before consuming the report so a catalog error cannot erase a
-//! readable image. Persisted-path overlap safety is defined here (#83):
+//! `config::load` computes the [`LaunchCatalog`] once and retains it on
+//! [`ConfigReport`]; [`ConfigReport::catalog`] borrows it as [`CatalogRef`]
+//! without rebuilding. `cli::resolve`/`parse_from_outcome` and `config edit`
+//! read their loaded report's catalog through `&self`; `doctor` and
+//! `config show` render the same resolution-carried report (#879). Only tool
+//! selection mutates the report ([`ConfigReport::take_entry`]), so a tool launch
+//! dispatch carries a **post-selection** catalog while a direct launch
+//! (`run`/`--`) and a built-in keep the intact one. [`ConfigState`] carries a
+//! loaded report or the original [`LoadFailure`] (error plus `dockerfile`
+//! classification) through resolution and dispatch.
+//! [`ConfigReport::images`] carries the two tiers' boot-image settings and stays
+//! readable even when `catalog()` is `Err`. Persisted-path overlap safety is defined here (#83):
 //! [`guest_paths_overlap`] backs the within-tool, cross-tool and reserved-link
 //! checks, and `guest_home::links` turns the surviving paths into the one
 //! guest-HOME link list both guest-user modes provision from.
@@ -358,7 +376,9 @@ pub(crate) struct ProjectChoices {
 pub(crate) struct ConfigReport {
     user: TierReport,
     project: TierReport,
-    resolved: ResolvedTools,
+    /// Built once during `config::load`; a fold failure stays inside the
+    /// report so `load` still returns `Ok` and dispatch can defer it (ADR-0015).
+    catalog: Result<LaunchCatalog>,
     images: ConfiguredImages,
     user_network: Option<UserNetwork>,
     user_mounts: Option<UserMounts>,
@@ -372,9 +392,11 @@ pub(crate) struct ConfigReport {
     /// The project config's `use_tools`/`use_mounts`/`use_egress` choices, in file
     /// order, captured before the load resolves them (#739 `config show`).
     project_choices: ProjectChoices,
-    /// The load's **one** leaf-visit counter, from `read_project_tier` through
-    /// every source read and into the single catalog build (#735, D6).
-    mount_work: ExpansionWork<MountPolicy>,
+    /// Leaf visits the load admitted through parse and the single catalog fold
+    /// (#735 D6). Test-only: production keeps the counter local to
+    /// `load_capturing`, so this field is never dead production storage.
+    #[cfg(test)]
+    mount_work_used: usize,
     /// The `(device, inode)` and byte digest of the project config this load read,
     /// `None` when there was no project file. `config edit` compares it with the
     /// revision it published; the comparison itself is enforced at the verified
@@ -432,23 +454,43 @@ impl ConfigReport {
             .collect()
     }
 
-    /// The retained definitions and the launch winners, without the fallback.
-    /// Test-only: launch and `doctor` both consume
-    /// [`ConfigReport::into_launch_catalog`] so their verb lists cannot
-    /// disagree.
-    #[cfg(test)]
-    pub(crate) fn resolved(&self) -> &ResolvedTools {
-        &self.resolved
+    /// The catalog a launch actually offers: the merge result plus the built-in
+    /// `shell` appended when no project or built-in declaration claims that name.
+    ///
+    /// A dangling `tools` reference or other fold failure is reported as `Err`
+    /// (the deferred fold error) while the rest of this report stays readable
+    /// (ADR-0015). A load failure is not stored here; `ConfigState::catalog()`
+    /// carries that from a `LoadFailed` state. For a report carried by a tool
+    /// `Dispatch::Launch`, this is the **post-selection** catalog (see
+    /// `take_entry`); a direct launch (`run`/`--`) and a built-in keep the
+    /// intact catalog.
+    pub(crate) fn catalog(&self) -> CatalogRef<'_> {
+        self.catalog.as_ref()
     }
 
-    /// The two tiers' `image` settings, read *before* the report is consumed by
-    /// [`ConfigReport::into_launch_catalog`] so a dangling `tools` reference (or
-    /// any catalog error) cannot erase a readable image choice.
+    /// Remove just the named entry from the retained catalog and hand it to
+    /// launch selection, leaving the rest of the report and catalog usable.
+    ///
+    /// Selection is the only mutation of a loaded report. Removing a
+    /// declaration shrinks the declaration prefix; removing the `shell`
+    /// fallback leaves the prefix untouched (`LaunchCatalog::take_entry`).
+    pub(crate) fn take_entry(&mut self, name: &str) -> Option<CatalogEntry> {
+        self.catalog.as_mut().ok()?.take_entry(name)
+    }
+
+    /// The owned catalog-fold failure, for a terminal consumer that already
+    /// rendered a warning and must return the original error rather than a
+    /// re-formatted copy. Reads must use `catalog()`; this is terminal-only.
+    pub(crate) fn into_catalog_error(self) -> Option<anyhow::Error> {
+        self.catalog.err()
+    }
+
+    /// The two tiers' `image` settings. Readable even when `catalog()` is `Err`,
+    /// so recovery built-ins keep the tiers from a load whose catalog failed.
     pub(crate) fn images(&self) -> &ConfiguredImages {
         &self.images
     }
 
-    /// Read before into_launch_catalog consumes the report, like images.
     pub(crate) fn user_network(&self) -> Option<&UserNetwork> {
         self.user_network.as_ref()
     }
@@ -456,10 +498,6 @@ impl ConfigReport {
     /// The one resolver both set kinds and both flags answer through (#738,
     /// AC4): the load's scope per kind, each holding every read source's compiled
     /// table and the project's own.
-    ///
-    /// Read before `into_launch_catalog` consumes the report, like
-    /// [`Self::images`], because a CLI `set:[ALIAS:]NAME` is parsed after the
-    /// catalog build.
     pub(crate) fn set_scopes(&self) -> &crate::config_sets::scope::SetScopes {
         &self.set_scopes
     }
@@ -469,8 +507,7 @@ impl ConfigReport {
     /// a file that declared either key is authority-bearing. Its *namespace* is
     /// no longer read here: a `--mount set:[ALIAS:]NAME` resolves through
     /// [`Self::set_scopes`], so the flag and the project config answer alike
-    /// (#738). Read before `into_launch_catalog` consumes the report, like
-    /// [`Self::images`].
+    /// (#738).
     pub(crate) fn user_mounts(&self) -> Option<&UserMounts> {
         self.user_mounts.as_ref()
     }
@@ -493,58 +530,57 @@ impl ConfigReport {
         self.pins
     }
 
-    /// Leaf visits this load admitted. Test-only: the resource rule is otherwise
-    /// observable only as the refusal.
+    /// Leaf visits the load admitted through parse and the single catalog fold.
     #[cfg(test)]
     pub(crate) fn mount_work_used(&self) -> usize {
-        self.mount_work.used()
+        self.mount_work_used
+    }
+}
+
+/// Test-only view of a built catalog's declaration prefix (never the fallback).
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct DeclaredTools<'a>(&'a [CatalogEntry]);
+
+#[cfg(test)]
+impl<'a> DeclaredTools<'a> {
+    /// Items borrow the catalog slice (`'a`), not the temporary wrapper, so a
+    /// `Vec<&Tool>` collected from `report.declarations().launch_tools()` lives
+    /// as long as `report`.
+    pub(crate) fn launch_tools(self) -> impl ExactSizeIterator<Item = &'a Tool> + 'a {
+        self.0.iter().map(CatalogEntry::tool)
     }
 
-    /// The catalog a launch actually offers: the merge result, plus the
-    /// built-in `shell` appended when no declared tool claims that name.
-    /// Consumed by both `cli::build_command` and `doctor`, so `--help` and
-    /// `agent-vm doctor` cannot disagree about the verb list.
-    ///
-    /// Deliberately *not* folded into [`ResolvedTools`]: that type means "the
-    /// merge result", and the fallback is not a declaration.
-    pub(crate) fn into_launch_catalog(self) -> Result<LaunchCatalog> {
-        self.catalog_with_work().0
+    pub(crate) fn labels(self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
+        self.0.iter().map(CatalogEntry::label)
+    }
+}
+
+#[cfg(test)]
+impl ConfigReport {
+    /// The declared entries of a successfully built catalog, without the
+    /// `shell` fallback. Panics on a catalog fold failure so a broken fixture
+    /// cannot look like an empty declaration list.
+    pub(crate) fn declarations(&self) -> DeclaredTools<'_> {
+        DeclaredTools(
+            self.catalog()
+                .expect("a test asking for declarations must build the catalog")
+                .declarations(),
+        )
     }
 
-    /// [`Self::into_launch_catalog`], also reporting the leaf-visit budget the
-    /// build left the shared counter at — even when it refuses.
-    ///
-    /// Test-only: on the error path the counter is otherwise observable only as
-    /// the refusal, and the continuity contract is precisely how far it got.
-    #[cfg(test)]
-    pub(crate) fn into_launch_catalog_with_work(
-        self,
-    ) -> (Result<LaunchCatalog>, ExpansionWork<MountPolicy>) {
-        self.catalog_with_work()
-    }
-
-    fn catalog_with_work(self) -> (Result<LaunchCatalog>, ExpansionWork<MountPolicy>) {
-        let ConfigReport {
-            resolved,
-            mount_work,
-            ..
-        } = self;
-        // The catalog fold continues the load's one leaf-visit budget rather than
-        // starting a fresh one: tool lists and an inherited closure amplify the
-        // same leaves the parse already admitted, so a per-launch or per-tier
-        // counter would be a second, unbounded budget for the same load. The report
-        // is consumed by value, so one load funds exactly one catalog build.
-        let mut work = mount_work;
-        let catalog = catalog_from_tools(resolved, &mut work);
-        (catalog, work)
+    /// Replace the retained catalog with a caller-supplied error so tests in
+    /// other modules can pin the owned error's identity through terminal paths.
+    pub(crate) fn with_catalog_error_for_test(mut self, error: anyhow::Error) -> Self {
+        self.catalog = Err(error);
+        self
     }
 }
 
 /// Resolve every retained definition, then select the launch verbs and append
-/// the built-in `shell` fallback when no launch winner claims that name. The one
-/// constructor for a loaded config ([`ConfigReport::into_launch_catalog`]), so
-/// the fallback cannot differ between a config that declares tools and one that
-/// declares none.
+/// the built-in `shell` fallback when no launch winner claims that name. Built
+/// during `config::load` and retained on [`ConfigReport`], so the fallback cannot
+/// differ between a config that declares tools and one that declares none.
 ///
 /// Resolution runs *before* selection because a hidden definition still supplies
 /// its own file's references (#395). The fallback is resolved from a singleton
@@ -601,28 +637,107 @@ fn catalog_from_tools(
 /// that catalog this one has `home:`-qualified labels, authorized egress, and
 /// the bare `shell` fallback beside the declared `home:shell`.
 #[cfg(test)]
-pub(crate) fn starter_launch_catalog() -> Result<LaunchCatalog> {
+pub(crate) fn starter_report() -> Result<ConfigReport> {
     let dir = tempfile::tempdir()?;
     let user = dir.path().join("config.toml");
     std::fs::write(&user, builtin_tools_toml(&[])?)?;
     load(&ConfigPaths::for_test(
         Some(user),
         dir.path().join("absent-project.toml"),
-    ))?
-    .into_launch_catalog()
+    ))
 }
 
-/// The outcome of loading the tool config, as data. One value rather than a
-/// `LaunchCatalog` plus a parallel `Option<Error>`, so the catalog and the
-/// deferred error cannot disagree about which state the process is in.
+/// The catalog state borrowed from a report or `ConfigState`: `Ok` is the ready
+/// catalog; `Err` is the deferred catalog-fold error (or the load failure when
+/// borrowed from a failed load).
+pub(crate) type CatalogRef<'a> = std::result::Result<&'a LaunchCatalog, &'a anyhow::Error>;
+
+/// One `config::load` outcome as dispatch carries it: a loaded report whose
+/// catalog may still be a deferred error, or the load failure itself.
 ///
-/// Lives here, not in `cli`, because the `Broken` arm is a *config* error and
-/// `setup` needs to read it without depending on `cli`.
-#[allow(clippy::large_enum_variant)] // one per process, built once; boxing would add a second
-// indirection to every dispatch arm's match
-pub(crate) enum Catalog {
-    Ready(LaunchCatalog),
-    Broken(anyhow::Error),
+/// `LoadFailed` owns the same `LoadFailure` the loader produced so the
+/// Dockerfile classification and the error can never come from different
+/// loads. It stores the empty image tiers the old pre-consumption fallback
+/// supplied so consumers take `&ConfiguredImages` uniformly. Resolution loads
+/// once and carries this state (and the report) through parsing, `doctor`,
+/// `config show`, and launches (#879).
+#[derive(Debug)]
+pub(crate) enum ConfigState {
+    Loaded(Box<ConfigReport>),
+    LoadFailed {
+        failure: LoadFailure,
+        /// Boxed so the failed state stays small beside `Loaded`'s pointer.
+        images: Box<ConfiguredImages>,
+    },
+}
+
+impl ConfigState {
+    pub(crate) fn from_result(config: std::result::Result<ConfigReport, LoadFailure>) -> Self {
+        match config {
+            Ok(report) => Self::Loaded(Box::new(report)),
+            Err(failure) => Self::load_failed(failure),
+        }
+    }
+
+    pub(crate) fn load_failed(error: impl Into<LoadFailure>) -> Self {
+        Self::LoadFailed {
+            failure: error.into(),
+            images: Box::default(),
+        }
+    }
+
+    pub(crate) fn catalog(&self) -> CatalogRef<'_> {
+        match self {
+            Self::Loaded(report) => report.catalog(),
+            Self::LoadFailed { failure, .. } => Err(failure.error()),
+        }
+    }
+
+    pub(crate) fn images(&self) -> &ConfiguredImages {
+        match self {
+            Self::Loaded(report) => report.images(),
+            Self::LoadFailed { images, .. } => images.as_ref(),
+        }
+    }
+
+    /// True when the tiers were read from a loaded report. A catalog fold
+    /// failure still carries readable tiers; only a failed load is `false`.
+    pub(crate) fn images_read(&self) -> bool {
+        matches!(self, Self::Loaded(_))
+    }
+
+    /// The load's own error when this failed load's verified document declared
+    /// `dockerfile` (ADR-0087 R21). A loaded report, or a failure with no
+    /// Dockerfile classification, is `None`.
+    pub(crate) fn dockerfile_refusal(&self) -> Option<&anyhow::Error> {
+        match self {
+            Self::LoadFailed { failure, .. }
+                if failure
+                    .slot()
+                    .is_some_and(DeclaredSlot::declares_dockerfile) =>
+            {
+                Some(failure.error())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_entry(&mut self, name: &str) -> Option<CatalogEntry> {
+        match self {
+            Self::Loaded(report) => report.take_entry(name),
+            Self::LoadFailed { .. } => None,
+        }
+    }
+
+    /// The original owned failure, for a terminal route that already warned or
+    /// rendered diagnostics and must now return the real error. `None` means
+    /// the state is a loaded report whose catalog built successfully.
+    pub(crate) fn into_failure(self) -> Option<anyhow::Error> {
+        match self {
+            Self::Loaded(report) => (*report).into_catalog_error(),
+            Self::LoadFailed { failure, .. } => Some(failure.into_error()),
+        }
+    }
 }
 
 /// What one load can say about the project config's `dockerfile`, read from the
@@ -1561,7 +1676,7 @@ impl Tool {
     }
 
     /// The credential subsystems this tool depends on, as the bitset
-    /// `run::launch` threads into `secrets::refresh`.
+    /// `run::launch` threads into `LaunchCredentialsSession`.
     pub(crate) fn credential_providers(&self) -> ProviderSet {
         ProviderSet::new(self.credentials.iter().copied())
     }
@@ -2182,16 +2297,49 @@ impl ConfigConflict {
 // ---------------------------------------------------------------------------
 
 /// Discover the project config and the files it sources, parse and validate each,
-/// merge, and check persist ownership. Any read/parse/validation failure is a
+/// merge, and build the launch catalog over the shared budget (including each
+/// launch closure's persist ownership). Any read/parse/validation failure is a
 /// contextual hard error — there is no fallback to defaults.
 ///
 /// The project config is read first: it decides which other files are read at all
 /// (ADR-0076). Omitting `sources` behaves exactly as the implicit
 /// `{ name = "home", path = "~/.config/agent-vm/config.toml", trust = true,
 /// allow = true }`, which is #733's shipped two-tier load.
+#[cfg(test)]
 pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
-    load_expecting(paths, None)
+    record_config_io_for_test("load");
+    load_expecting_impl(paths, None)
 }
+
+/// Debug-only load observation for the #879 dispatch tests. Release builds
+/// compile this to a no-op; a failed record write panics in debug builds so a
+/// test cannot mistake an unwritable record path for "no load happened".
+#[cfg(debug_assertions)]
+pub(crate) fn record_config_io_for_test(entry: &str) {
+    let Some(path) = std::env::var_os("AGENT_VM_TEST_CONFIG_LOAD_RECORD") else {
+        return;
+    };
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "config load record {}: {error}",
+                crate::one_line::path(std::path::Path::new(&path))
+            )
+        });
+    writeln!(file, "{entry}").unwrap_or_else(|error| {
+        panic!(
+            "config load record {}: {error}",
+            crate::one_line::path(std::path::Path::new(&path))
+        )
+    });
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn record_config_io_for_test(_entry: &str) {}
 
 /// [`load`] for the dispatch path, keeping the `dockerfile` classification the
 /// verified project read produced. The classification is carried beside the
@@ -2200,6 +2348,7 @@ pub(crate) fn load(paths: &ConfigPaths) -> Result<ConfigReport> {
 pub(crate) fn load_for_dispatch(
     paths: &ConfigPaths,
 ) -> std::result::Result<ConfigReport, LoadFailure> {
+    record_config_io_for_test("load_for_dispatch");
     let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
     let mut declared = None;
     match load_capturing(paths, None, &mut policy, &mut declared) {
@@ -2224,14 +2373,32 @@ pub(crate) fn load_expecting(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
 ) -> Result<ConfigReport> {
+    record_config_io_for_test("load_expecting");
+    load_expecting_impl(paths, expected)
+}
+
+fn load_expecting_impl(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+) -> Result<ConfigReport> {
     let mut policy = crate::config_pins::PinsContentPolicy::new(paths.project.as_ref());
-    load_with_content_approval(paths, expected, &mut policy)
+    load_with_content_approval_impl(paths, expected, &mut policy)
 }
 
 /// [`load_expecting`] with the #736 pin policy supplied. Production passes
 /// [`crate::config_pins::PinsContentPolicy`]; tests use the same policy (a real
 /// `pins.json` is written and approved) or one with an observation hook.
+#[cfg(test)]
 pub(crate) fn load_with_content_approval(
+    paths: &ConfigPaths,
+    expected: Option<&crate::config_pins::ProjectRevision>,
+    approval: &mut dyn config_authority::ContentApprovalPolicy,
+) -> Result<ConfigReport> {
+    record_config_io_for_test("load_with_content_approval");
+    load_with_content_approval_impl(paths, expected, approval)
+}
+
+fn load_with_content_approval_impl(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
     approval: &mut dyn config_authority::ContentApprovalPolicy,
@@ -2250,8 +2417,8 @@ fn load_capturing(
     declared: &mut Option<DeclaredSlot>,
 ) -> Result<ConfigReport> {
     // One leaf-visit counter for the whole load (#735, D6): project tool lists,
-    // then each source in `[[sources]]` order. It is moved into the report so
-    // the single catalog build continues from exactly here.
+    // then each source in `[[sources]]` order, then the single catalog fold. It
+    // stays local to this function; the report keeps only a test snapshot.
     let mut work = ExpansionWork::<MountPolicy>::fresh();
     let ProjectRead {
         report: project,
@@ -2840,6 +3007,16 @@ fn load_capturing(
         },
     })?;
 
+    // The one catalog build continues the load's single leaf-visit budget
+    // (#735 D6). A fold failure is retained, not propagated: `load` still
+    // returns `Ok` so `doctor`/`--help`/`--clipboard` keep working and launch
+    // verbs report the deferred error (ADR-0015).
+    let catalog = catalog_from_tools(resolved, &mut work);
+    // Snapshot the final count on both outcomes before the runtime counter is
+    // released with this frame. Production never reads it after this point.
+    #[cfg(test)]
+    let mount_work_used = work.used();
+
     // Ownership is checked per launch (in `resolve_provisioning`), not across
     // every declaration: two sources may each define a tool that persists one
     // path, because they never launch together (#749).
@@ -2849,7 +3026,7 @@ fn load_capturing(
     Ok(ConfigReport {
         user,
         project,
-        resolved,
+        catalog,
         images,
         user_network: network,
         user_mounts: mounts,
@@ -2862,7 +3039,8 @@ fn load_capturing(
         },
         project_choices,
         revision: project_revision,
-        mount_work: work,
+        #[cfg(test)]
+        mount_work_used,
         pins,
     })
 }
@@ -6135,13 +6313,14 @@ fn qualified_spelling(
 /// Overlap ownership across one launch: two distinct tools may not claim the
 /// same guest-HOME-relative location, nor an ancestor/descendant pair (linking
 /// both would leave one path a dangling symlink and make the other
-/// uncreatable). Called twice by design (see the module docs): once over the
-/// launch winners in [`load`], and once per launch winner's own closure in
-/// [`resolve_provisioning`], which is where a conflict between definitions
-/// hidden from verb selection is caught. The compiled-in link list is checked
-/// separately, per tool, in [`validate_persist`]; the launch's guest mount
-/// points are checked in `run::launch` because the project path is not a config
-/// fact.
+/// uncreatable). Called per launch closure inside the catalog fold
+/// ([`resolve_provisioning`], and [`fold_defaults`] for the effective grant),
+/// which is where a conflict between definitions selected together is caught,
+/// including one reachable only through its qualified `<alias>:<name>` route; a
+/// failure is a deferred catalog error. The compiled-in link list is
+/// checked separately per tool in [`validate_persist`] (a load error), and the
+/// launch's guest mount points are checked later during mount preparation
+/// because the project path is not a config fact.
 fn validate_persist_ownership<'a>(tools: impl IntoIterator<Item = &'a Tool>) -> Result<()> {
     // (path, tool) in catalog then declaration order, so the diagnostic names
     // the earlier claimant as "already claimed by" and the later tool as the
@@ -6389,7 +6568,7 @@ struct ResolvedFacets {
 /// arena order, so the result never depends on traversal order.
 ///
 /// `work` is the leaf-visit budget **continued** from the verified parse
-/// ([`ConfigReport::into_launch_catalog`]); the mount facet is the only thing that
+/// (`config::load`); the mount facet is the only thing that
 /// spends it here, because it is the only facet whose size can be amplified by a
 /// repeated inherited list. One visited mask exists at a time — the mask is
 /// dropped before the next launch is resolved — so retained memory does not grow
@@ -8116,6 +8295,14 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
 
+    fn catalog_error_chain(report: &ConfigReport) -> String {
+        format!("{:#}", report.catalog().unwrap_err())
+    }
+
+    fn catalog_error_display(report: &ConfigReport) -> String {
+        report.catalog().unwrap_err().to_string()
+    }
+
     /// ADR-0076 R3: the verified project config may now grant egress. Its
     /// `[network]` is adopted through the ADR-0073 verdict and reported like any
     /// other contributing `[network]` table.
@@ -8273,7 +8460,7 @@ mod tests {
         f.user(&one_tool("custom"));
         let before_report = f.load().unwrap();
         let before: Vec<_> = before_report
-            .resolved()
+            .declarations()
             .launch_tools()
             .map(tool_summary)
             .collect();
@@ -8283,7 +8470,7 @@ mod tests {
         ));
         let after_report = f.load().unwrap();
         let after: Vec<_> = after_report
-            .resolved()
+            .declarations()
             .launch_tools()
             .map(tool_summary)
             .collect();
@@ -8322,8 +8509,8 @@ mod tests {
         );
     }
 
-    /// Omitted and present-empty are different facts, and both are readable
-    /// before the report is consumed.
+    /// Omitted and present-empty are different facts, and both stay readable
+    /// from the retained report.
     #[test]
     fn omitted_mounts_are_none_and_present_empty_selects_nothing() {
         let f = Fixture::new();
@@ -8998,8 +9185,8 @@ mod tests {
         let report = f.user("mounts = [\"/a\"]\n").load().unwrap();
         assert!(report.declares_no_tools());
         assert_eq!(report.user_mounts().map(UserMounts::len), Some(1));
-        let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(verbs_of(&catalog), ["shell"]);
+        let catalog = report.catalog().unwrap();
+        assert_eq!(verbs_of(catalog), ["shell"]);
         assert!(catalog.declarations().is_empty());
         assert!(catalog.has_shell_fallback());
     }
@@ -9482,7 +9669,7 @@ mod tests {
         // the measured verdict that let the file load is exactly what refuses the
         // launch.
         assert_eq!(launch_names(&report), ["t"]);
-        assert!(report.resolved().labels().any(|label| label == "t"));
+        assert!(report.declarations().labels().any(|label| label == "t"));
 
         // `[tools.env] mounts` is an ordinary env value: no authority trigger.
         let f = Fixture::new();
@@ -9583,12 +9770,8 @@ mod tests {
         f.user(&tool(
             "name = \"pi\"\ncommand = \"pi\"\ntools = [\"claude\", \"codex\"]\nmounts = [\"/a:/g:ro\"]\n",
         ));
-        let error = f
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap_err()
-            .to_string();
+        let loaded_report = f.load().unwrap();
+        let error = catalog_error_display(&loaded_report);
         assert!(error.contains("tools[0]"), "{error}");
         assert!(
             error.contains("names no tool in this configuration file"),
@@ -9604,16 +9787,17 @@ mod tests {
             tool("name = \"claude\"\ncommand = \"claude\"\n"),
             tool("name = \"codex\"\ncommand = \"codex\"\nmounts = [\"/b:/g2:ro\"]\n")
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         let names: Vec<&str> = catalog
             .as_slice()
             .iter()
             .map(|entry| entry.tool().name())
             .collect();
         assert_eq!(names, ["pi", "claude", "codex", "shell"]);
-        assert_eq!(guest_mounts(&catalog, "pi"), ["/g", "/g2"]);
+        assert_eq!(guest_mounts(catalog, "pi"), ["/g", "/g2"]);
         // The isolated fallback shell sees no user tool.
-        assert!(guest_mounts(&catalog, "shell").is_empty());
+        assert!(guest_mounts(catalog, "shell").is_empty());
     }
 
     /// #396 AC-one-closure: mounts join the same visited mask that supplies
@@ -9629,10 +9813,11 @@ mod tests {
             tool("name = \"right\"\ncommand = \"right\"\ntools = [\"shared\", \"root\"]\nmounts = [\"/g:/g:rw\"]\npersist = [\"right\"]\n"),
             tool("name = \"shared\"\ncommand = \"shared\"\nmounts = [\"/s:/s:fork\"]\ncredentials = [\"copilot\"]\npersist = [\"shared\"]\n"),
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        let entry = entry_of(&catalog, "root");
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        let entry = entry_of(catalog, "root");
         // Arena (file) order, not traversal order: root, left, right, shared.
-        assert_eq!(guest_mounts(&catalog, "root"), ["/r", "/l", "/g", "/s"]);
+        assert_eq!(guest_mounts(catalog, "root"), ["/r", "/l", "/g", "/s"]);
         // Providers and persist paths come from the same closure.
         let provisioned: Vec<&str> = entry
             .provisioned()
@@ -9662,9 +9847,10 @@ mod tests {
             tool("name = \"a\"\ncommand = \"a\"\ntools = [\"b\"]\nmounts = [\"/a:/a:ro\"]\n"),
             tool("name = \"b\"\ncommand = \"b\"\ntools = [\"a\"]\nmounts = [\"/b:/b:ro\"]\n")
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "a"), ["/a", "/b"]);
-        assert_eq!(guest_mounts(&catalog, "b"), ["/a", "/b"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "a"), ["/a", "/b"]);
+        assert_eq!(guest_mounts(catalog, "b"), ["/a", "/b"]);
 
         // A diamond declares one leaf once, whichever path reached it, and a
         // normalized duplicate merges rather than conflicting.
@@ -9676,11 +9862,12 @@ mod tests {
             tool("name = \"r\"\ncommand = \"r\"\ntools = [\"leaf\"]\nmounts = [\"/t:/t//./:ro\"]\n"),
             tool("name = \"leaf\"\ncommand = \"leaf\"\nmounts = [\"/x:/x:ro\"]\n"),
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "top"), ["/t", "/x"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "top"), ["/t", "/x"]);
         // The kept declaration is the first in *file* order, which is `top`'s own
         // list here — attribution follows file order, never the launch's edges.
-        let origin = entry_of(&catalog, "top")
+        let origin = entry_of(catalog, "top")
             .mounts()
             .requests()
             .next()
@@ -9714,17 +9901,14 @@ mod tests {
             tool("name = \"bridge\"\ncommand = \"bridge\"\ntools = [\"pi\"]\n")
         ));
         let home = Path::new("/synthetic-home");
-        let catalog = f
-            .load_with_home(home)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = f.load_with_home(home).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         // The project `bridge` provisions the *project* `pi`, which declares no
         // mount: nothing of the user's crosses the tier boundary.
-        assert!(guest_mounts(&catalog, "bridge").is_empty());
+        assert!(guest_mounts(catalog, "bridge").is_empty());
         // Launching the user's `pi` definition (`home:pi`, since the project owns
         // the bare name) still selects the user list.
-        assert_eq!(guest_mounts(&catalog, "home:pi"), ["/synthetic-home/.pi"]);
+        assert_eq!(guest_mounts(catalog, "home:pi"), ["/synthetic-home/.pi"]);
 
         // A project reference to a name only the user declares is the exact
         // cross-tier error, never a mount source.
@@ -9735,12 +9919,8 @@ mod tests {
         f.project(&tool(
             "name = \"p\"\ncommand = \"p\"\ntools = [\"user-only\"]\n",
         ));
-        let error = f
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap_err()
-            .to_string();
+        let loaded_report = f.load().unwrap();
+        let error = catalog_error_display(&loaded_report);
         assert!(
             error.contains("cross-tier tool references are not allowed"),
             "{error}"
@@ -9767,8 +9947,9 @@ mod tests {
         // list grants them (see `the_shell_affordance_gets_the_effective_defaults`).
         let f = Fixture::new();
         f.user(&declared(""));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "home:shell"), ["/s"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "home:shell"), ["/s"]);
         assert!(
             catalog.has_shell_fallback(),
             "E3: a user-declared shell is qualified, and the bare verb is the fallback"
@@ -9777,16 +9958,18 @@ mod tests {
         // `tools = []`: its own list only, unchanged.
         let f = Fixture::new();
         f.user(&declared("tools = []\n"));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "home:shell"), ["/s"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "home:shell"), ["/s"]);
 
         // `default_tools` is what grants the agent's list now — to the affordance,
         // which is the fallback here. The qualified declaration keeps its own.
         let f = Fixture::new();
         f.user(&format!("default_tools = [\"agent\"]\n{}", declared("")));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "shell"), ["/a"]);
-        assert_eq!(guest_mounts(&catalog, "home:shell"), ["/s"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "shell"), ["/a"]);
+        assert_eq!(guest_mounts(catalog, "home:shell"), ["/s"]);
 
         // The fallback: a custom catalog with no declared `shell` gets the shipped
         // one, whose scope is itself alone, so it inherits nothing from the user's
@@ -9795,9 +9978,10 @@ mod tests {
         // the catalog is the fallback, whose scope is itself alone (#750).
         let f = Fixture::new();
         f.user("mounts = [\"/d:/d:ro\"]\n");
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback());
-        assert!(guest_mounts(&catalog, "shell").is_empty());
+        assert!(guest_mounts(catalog, "shell").is_empty());
         // A custom catalog that declares an agent but no shell: the synthesized
         // fallback closes over itself alone, so it inherits nothing from the user's
         // definitions — the proof the isolation is real and not an accident of the
@@ -9806,9 +9990,10 @@ mod tests {
         f.user(&tool(
             "name = \"agent\"\ncommand = \"agent\"\nmounts = [\"/a:/a:ro\"]\n",
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback());
-        assert!(guest_mounts(&catalog, "shell").is_empty());
+        assert!(guest_mounts(catalog, "shell").is_empty());
 
         // A project shell's list covers only project definitions, which cannot
         // carry mounts.
@@ -9819,8 +10004,9 @@ mod tests {
         f.project(&tool(
             "name = \"shell\"\ncommand = \"bash\"\ninteractive_shell = true\n",
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert!(guest_mounts(&catalog, "shell").is_empty());
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert!(guest_mounts(catalog, "shell").is_empty());
     }
 
     /// A closure conflict is a *catalog* error for the launch that selects both
@@ -9837,7 +10023,8 @@ mod tests {
             )),
             tool("name = \"other\"\ncommand = \"other\"\nmounts = [\"/q:/g:rw\", \"/q2:/q2:ro\"]\n")
         ));
-        let error = f.load().unwrap().into_launch_catalog().unwrap_err();
+        let loaded_report = f.load().unwrap();
+        let error = loaded_report.catalog().unwrap_err();
         assert!(!format!("{error:#}").contains(SENTINEL), "{error:#}");
         assert_eq!(
             format!("{error:#}"),
@@ -9857,12 +10044,8 @@ mod tests {
         ));
         // Same file, but `other` now has `tools = []`, so it does not join
         // `launch`'s closure through the reverse edge... `launch` still names it.
-        let error = f
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap_err()
-            .to_string();
+        let loaded_report = f.load().unwrap();
+        let error = catalog_error_display(&loaded_report);
         assert!(error.contains("tools[1].mounts[0]"), "{error}");
 
         // Two tools that never share a closure need not agree.
@@ -9872,17 +10055,19 @@ mod tests {
             tool("name = \"one\"\ncommand = \"one\"\nmounts = [\"/p:/g:ro\"]\n"),
             tool("name = \"two\"\ncommand = \"two\"\nmounts = [\"/q:/g:rw\"]\n")
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "one"), ["/g"]);
-        assert_eq!(guest_mounts(&catalog, "two"), ["/g"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "one"), ["/g"]);
+        assert_eq!(guest_mounts(catalog, "two"), ["/g"]);
         // A set leaf keeps its load-time site in the same sentence.
         let f = Fixture::new();
         f.user(&format!(
             "mounts = [\"/d:/g:ro\"]\n[mount_sets]\ns = [\"/s:/g:rw\"]\n{}",
             tool("name = \"t\"\ncommand = \"t\"\ntools = []\nmounts = [\"set:s\"]\n")
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "t"), ["/g"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "t"), ["/g"]);
     }
 
     /// The one budget continues from verified parsing into catalog construction:
@@ -9906,17 +10091,17 @@ mod tests {
         // and again by the catalog fold, with no reset in between.
         let f = Fixture::new();
         f.user(&document(LIMIT / 2));
-        let (catalog, work) = f.load().unwrap().into_launch_catalog_with_work();
-        let catalog = catalog.expect("exactly the limit is admitted");
-        assert_eq!(work.used(), LIMIT);
-        assert_eq!(guest_mounts(&catalog, "solo").len(), LIMIT / 2);
+        let report = f.load().unwrap();
+        let catalog = report.catalog().expect("exactly the limit is admitted");
+        assert_eq!(report.mount_work_used(), LIMIT);
+        assert_eq!(guest_mounts(catalog, "solo").len(), LIMIT / 2);
 
         // One more candidate in either stage is refused, and the report says how
         // far the shared counter got.
         let f = Fixture::new();
         f.user(&document(LIMIT / 2 + 1));
-        let (catalog, work) = f.load().unwrap().into_launch_catalog_with_work();
-        let error = format!("{:#}", catalog.unwrap_err());
+        let report = f.load().unwrap();
+        let error = catalog_error_chain(&report);
         assert!(
             error.contains(&format!(
                 "mounts: expansion work exceeds limit of {LIMIT} leaf visits across mount sets \
@@ -9926,7 +10111,7 @@ mod tests {
         );
         assert!(error.contains("tool \"solo\""), "{error}");
         assert_eq!(
-            work.used(),
+            report.mount_work_used(),
             LIMIT,
             "the refusal happens after every admission"
         );
@@ -9936,15 +10121,18 @@ mod tests {
         // read. (The policy is consumed at selection, downstream of this report.)
         let f = Fixture::new();
         f.user(&document(LIMIT / 2 + 1));
-        let (catalog, _) = f.load().unwrap().into_launch_catalog_with_work();
-        assert!(catalog.is_err());
+        let report = f.load().unwrap();
+        assert!(report.catalog().is_err());
 
-        // A cloned model's continuation starts where the parse stopped, and a
-        // second build from the same report cannot mint a fresh budget.
+        // The fold runs during load: parse charged 2 and the catalog fold 2, so
+        // the final total is 4, and repeated access cannot mint a fresh budget.
         let f = Fixture::new();
         f.user(&document(2));
         let report = f.load().unwrap();
-        assert_eq!(report.mount_work_used(), 2);
+        let first = report.catalog().unwrap();
+        let second = report.catalog().unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(report.mount_work_used(), 4);
     }
 
     /// #396's budget is charged **per launch winner**, not once per catalog: the
@@ -9968,23 +10156,23 @@ mod tests {
             // `c` selects only `b`'s list; it declares none of its own.
             tool("name = \"c\"\ncommand = \"c\"\ntools = [\"b\"]\n"),
         ));
-        let (catalog, work) = f.load().unwrap().into_launch_catalog_with_work();
-        let catalog = catalog.expect("the fixture is inside the budget");
+        let report = f.load().unwrap();
+        let catalog = report.catalog().expect("the fixture is inside the budget");
         // Parse: 1 (a) + 2 (b) + 0 (c) = 3; the defaults list is exempt by
         // design, so it spends nothing. Catalog: a's closure {a,b} = 3, b's = 2,
         // c's closure {c,b} = 2, and the appended fallback shell carries no list
         // = 0. 3 + 7 = 10.
         assert_eq!(
-            work.used(),
+            report.mount_work_used(),
             10,
             "every launch winner's closure re-admits its lists on the one counter"
         );
         // The facets are still right, so the count is not reached by refusing: the
         // inherited list is present on all three winners and absent from nothing.
-        assert_eq!(guest_mounts(&catalog, "a"), ["/a1", "/b1", "/b2"]);
-        assert_eq!(guest_mounts(&catalog, "b"), ["/b1", "/b2"]);
-        assert_eq!(guest_mounts(&catalog, "c"), ["/b1", "/b2"]);
-        assert!(guest_mounts(&catalog, "shell").is_empty());
+        assert_eq!(guest_mounts(catalog, "a"), ["/a1", "/b1", "/b2"]);
+        assert_eq!(guest_mounts(catalog, "b"), ["/b1", "/b2"]);
+        assert_eq!(guest_mounts(catalog, "c"), ["/b1", "/b2"]);
+        assert!(guest_mounts(catalog, "shell").is_empty());
     }
 
     /// #396's retention contract: many catalog entries inheriting one long leaf
@@ -10028,10 +10216,10 @@ mod tests {
         let report = f.load().unwrap();
         // The CLI clones the namespace for the launch; the clone must share.
         let cloned = report.user_mounts().unwrap().clone();
-        let catalog = report.into_launch_catalog().unwrap();
-        let first = leaf_of(entry_of(&catalog, "t00").mounts());
+        let catalog = report.catalog().unwrap();
+        let first = leaf_of(entry_of(catalog, "t00").mounts());
         for index in 0..TOOLS {
-            let handle = leaf_of(entry_of(&catalog, &format!("t{index:02}")).mounts());
+            let handle = leaf_of(entry_of(catalog, &format!("t{index:02}")).mounts());
             assert!(
                 std::sync::Arc::ptr_eq(&first, &handle),
                 "t{index:02} must share t00's retained leaf handle"
@@ -10043,11 +10231,11 @@ mod tests {
             crate::mount::MountOrigin::UserSet { set, .. } => std::sync::Arc::clone(set),
             other => panic!("a set leaf must carry a set origin: {other:?}"),
         };
-        let shared_name = name_of(entry_of(&catalog, "t00").mounts());
+        let shared_name = name_of(entry_of(catalog, "t00").mounts());
         assert_eq!(shared_name.len(), set_name.len());
         assert!(std::sync::Arc::ptr_eq(
             &shared_name,
-            &name_of(entry_of(&catalog, "t39").mounts())
+            &name_of(entry_of(catalog, "t39").mounts())
         ));
         let from_clone = cloned
             .requests_for_set(&crate::config_mounts::MountSetName::parse(&set_name).unwrap())
@@ -10056,10 +10244,10 @@ mod tests {
         // 40 entries hold 40 handles on 2 distinct leaves: the count is what
         // proves the payloads are not copied per entry.
         let handles: usize = (0..TOOLS)
-            .map(|index| entry_of(&catalog, &format!("t{index:02}")).mounts().len())
+            .map(|index| entry_of(catalog, &format!("t{index:02}")).mounts().len())
             .sum();
         assert_eq!(handles, TOOLS * 2);
-        assert_eq!(entry_of(&catalog, "t00").mounts().len(), 2);
+        assert_eq!(entry_of(catalog, "t00").mounts().len(), 2);
     }
 
     /// #396 AC-authority, positive twin: a full user tool's list is parsed by the
@@ -10072,14 +10260,11 @@ mod tests {
             "[mount_sets]\nagent = [\"~/agents:/agents:rw\"]\n{}",
             tool("name = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\", \"~/own:/own:ro\"]\n")
         ));
-        let catalog = f
-            .load_with_home(Path::new("/synthetic-home"))
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
-        assert_eq!(guest_mounts(&catalog, "t"), ["/agents", "/own"]);
+        let loaded_report = f.load_with_home(Path::new("/synthetic-home")).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "t"), ["/agents", "/own"]);
         // The entries keep the origin of the site that declared them.
-        let origins: Vec<String> = entry_of(&catalog, "t")
+        let origins: Vec<String> = entry_of(catalog, "t")
             .mounts()
             .requests()
             .map(|request| request.origin.to_string())
@@ -10192,11 +10377,11 @@ mod tests {
                 ToolField::IgnoreEgress
             ]
         );
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         // An ignore list is a field of the definition like any other: a project
         // definition omitting one never inherits the user's.
         assert_eq!(
-            entry_of(&catalog, "t")
+            entry_of(catalog, "t")
                 .tool()
                 .ignore_egress()
                 .iter()
@@ -10205,7 +10390,7 @@ mod tests {
             Vec::<&str>::new()
         );
         assert_eq!(
-            entry_of(&catalog, "home:t")
+            entry_of(catalog, "home:t")
                 .tool()
                 .ignore_egress()
                 .iter()
@@ -10214,12 +10399,12 @@ mod tests {
             ["quiet.example"]
         );
         assert_eq!(
-            entry_of(&catalog, "t").tool().herdr_agent(),
+            entry_of(catalog, "t").tool().herdr_agent(),
             None,
             "the bare name's definition declares no hint, and the other's is never grafted on"
         );
         assert_eq!(
-            entry_of(&catalog, "home:t")
+            entry_of(catalog, "home:t")
                 .tool()
                 .herdr_agent()
                 .map(PaneAgentHint::as_str),
@@ -10227,12 +10412,12 @@ mod tests {
             "the user's own definition keeps its own hint"
         );
         assert_eq!(
-            guest_mounts(&catalog, "t"),
+            guest_mounts(catalog, "t"),
             Vec::<String>::new(),
             "the bare name's definition declares no mounts, and the other's are never grafted on"
         );
         assert_eq!(
-            guest_mounts(&catalog, "home:t"),
+            guest_mounts(catalog, "home:t"),
             ["/a"],
             "the user's own definition keeps its own mount list"
         );
@@ -10266,8 +10451,8 @@ mod tests {
         // *user's* omissions are not filled, because the user's definition is not
         // the winner at all. The named property is unchanged: a merge never
         // splices one definition's fields onto another's.
-        let catalog = report.into_launch_catalog().unwrap();
-        let winner = entry_of(&catalog, "t").tool();
+        let catalog = report.catalog().unwrap();
+        let winner = entry_of(catalog, "t").tool();
         assert_eq!(winner.persist_count(), 1);
         assert_eq!(winner.env_count(), 1);
         assert_eq!(
@@ -10296,17 +10481,14 @@ mod tests {
              [[tools]]\nname = \"second\"\ncommand = \"second-cmd\"\ncredentials = [\"anthropic\"]\n\
              persist = [\".second\"]\nmounts = [\"/s:/s:ro\"]\ntools = []\n",
         );
-        let catalog = f
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .expect("both tools are authorized");
-        assert_eq!(verbs_of(&catalog), ["first", "second", "shell"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().expect("both tools are authorized");
+        assert_eq!(verbs_of(catalog), ["first", "second", "shell"]);
         for (name, command, provider, path, guest) in [
             ("second", "second-cmd", Anthropic, ".second", "/s"),
             ("first", "first-cmd", OpenAi, ".first", "/f"),
         ] {
-            let entry = entry_of(&catalog, name);
+            let entry = entry_of(catalog, name);
             assert_eq!(entry.tool().command(), command, "{name}");
             assert_eq!(entry.provisioned().iter().collect::<Vec<_>>(), [provider]);
             assert_eq!(
@@ -10318,7 +10500,7 @@ mod tests {
                 [path],
                 "{name}"
             );
-            assert_eq!(guest_mounts(&catalog, name), [guest], "{name}");
+            assert_eq!(guest_mounts(catalog, name), [guest], "{name}");
         }
     }
 
@@ -10339,7 +10521,7 @@ mod tests {
             !report.declares_no_tools(),
             "a source declaration is a declaration, so nothing falls back"
         );
-        let error = format!("{:#}", report.into_launch_catalog().unwrap_err());
+        let error = format!("{:#}", report.catalog().unwrap_err());
         assert!(
             error.contains("names no tool in this configuration file"),
             "{error}"
@@ -10356,8 +10538,8 @@ mod tests {
         f.write_project(&sources_block(&["repo ./r.toml"]));
         let report = f.load().expect("a resolvable pair");
         assert!(!report.declares_no_tools());
-        let catalog = report.into_launch_catalog().expect("the declared catalog");
-        assert_eq!(verbs_of(&catalog), ["a", "b", "shell"]);
+        let catalog = report.catalog().expect("the declared catalog");
+        assert_eq!(verbs_of(catalog), ["a", "b", "shell"]);
 
         // (c) Cross-tier: the shipped `pi` is never a fallback for a source file.
         let f = SourcesFixture::new();
@@ -10366,7 +10548,7 @@ mod tests {
             "[[tools]]\nname = \"a\"\ncommand = \"a\"\ntools = [\"pi\"]\n",
         );
         f.write_project(&sources_block(&["repo ./r.toml"]));
-        let error = format!("{:#}", f.load().unwrap().into_launch_catalog().unwrap_err());
+        let error = catalog_error_chain(&f.load().unwrap());
         assert!(
             error.contains("names no tool in this configuration file"),
             "no template is a fallback for a source file: {error}"
@@ -10527,22 +10709,8 @@ mod tests {
         let k = 2;
         let m = LIMIT / 2 - k;
 
-        let f = Fixture::new();
-        f.project(&format!(
-            "[[tools]]\nname = \"p\"\ncommand = \"p\"\ntools = []\n\
-             mounts = [{}]\n",
-            entries(k, "/p/")
-        ));
-        f.user(&format!(
-            "[[tools]]\nname = \"u\"\ncommand = \"u\"\ntools = []\n\
-             mounts = [{}]\n",
-            entries(m, "/u/")
-        ));
-        let report = f.load().expect("both tiers fit");
-        let (catalog, work) = report.into_launch_catalog_with_work();
-        assert!(catalog.is_ok(), "{catalog:?}");
-        assert_eq!(work.used(), LIMIT);
-
+        // Over-limit first: the mutant must be caught at the production fold
+        // refusal, not only at the test-visible counter snapshot below.
         let f = Fixture::new();
         f.project(&format!(
             "[[tools]]\nname = \"p\"\ncommand = \"p\"\ntools = []\n\
@@ -10555,10 +10723,26 @@ mod tests {
             entries(m + 1, "/u/")
         ));
         let report = f.load().expect("the load itself still fits");
-        let (catalog, work) = report.into_launch_catalog_with_work();
-        let error = format!("{:#}", catalog.expect_err("the catalog fold exceeds"));
+        let error = catalog_error_chain(&report);
         assert!(error.contains("tool \"p\""), "{error}");
-        assert_eq!(work.used(), LIMIT);
+        assert_eq!(report.mount_work_used(), LIMIT);
+
+        // Exact-limit control: continuing the budget lands exactly on LIMIT and
+        // builds the catalog.
+        let f = Fixture::new();
+        f.project(&format!(
+            "[[tools]]\nname = \"p\"\ncommand = \"p\"\ntools = []\n\
+             mounts = [{}]\n",
+            entries(k, "/p/")
+        ));
+        f.user(&format!(
+            "[[tools]]\nname = \"u\"\ncommand = \"u\"\ntools = []\n\
+             mounts = [{}]\n",
+            entries(m, "/u/")
+        ));
+        let report = f.load().expect("both tiers fit");
+        assert!(report.catalog().is_ok(), "{:?}", report.catalog());
+        assert_eq!(report.mount_work_used(), LIMIT);
     }
 
     // -----------------------------------------------------------------------
@@ -10601,14 +10785,16 @@ mod tests {
         // The user tier.
         let fixture = Fixture::new();
         fixture.user(&body);
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(entry_of(catalog, "t").ignore_egress(), &expected);
 
         // The project tier.
         let fixture = Fixture::new();
         fixture.project(&body);
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "t").ignore_egress(), &expected);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(entry_of(catalog, "t").ignore_egress(), &expected);
 
         // The sourced tier, which is the one a repository can carry. Pinned
         // rather than trusted: a trusted path may not live in the checkout, and
@@ -10618,8 +10804,8 @@ mod tests {
         let report = f
             .with_project(&sources_block(&[&format!("repo:allow {}", repo.display())]))
             .unwrap();
-        let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "repo:t").ignore_egress(), &expected);
+        let catalog = report.catalog().unwrap();
+        assert_eq!(entry_of(catalog, "repo:t").ignore_egress(), &expected);
 
         // Every tier reports a bad entry by field name and raw index.
         let bad = tool(
@@ -10709,20 +10895,21 @@ mod tests {
             tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"x.example\", \"y.example\"]\n"),
             tool("name = \"other\"\ncommand = \"other\"\nignore_egress = [\"z.example\"]\n"),
         ));
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "parent").ignore_egress(),
+            entry_of(catalog, "parent").ignore_egress(),
             &ignores(&[("x.example", "child"), ("y.example", "child")]),
             "a member's ignores reach the tool that provisions it"
         );
         assert_eq!(
-            entry_of(&catalog, "shell").ignore_egress(),
+            entry_of(catalog, "shell").ignore_egress(),
             &ignores(&[("x.example", "child"), ("y.example", "child")]),
             "and the shell affordance through `default_tools`"
         );
         for name in ["parent", "shell"] {
             assert!(
-                !entry_of(&catalog, name)
+                !entry_of(catalog, name)
                     .ignore_egress()
                     .doctor_display(0, None)
                     .contains("z.example"),
@@ -10737,9 +10924,10 @@ mod tests {
             tool("name = \"parent\"\ncommand = \"parent\"\ntools = [\"child\"]\nignore_egress = [\"y.example\"]\n"),
             tool("name = \"child\"\ncommand = \"child\"\nignore_egress = [\"x.example\", \"y.example\"]\n"),
         ));
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "parent").ignore_egress(),
+            entry_of(catalog, "parent").ignore_egress(),
             &ignores(&[("x.example", "child"), ("y.example", "parent")])
         );
     }
@@ -10767,17 +10955,15 @@ mod tests {
 
         let plain = Fixture::new();
         plain.user(&shipped);
-        let plain_catalog = plain.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = plain.load().unwrap();
+        let plain_catalog = loaded_report.catalog().unwrap();
         let ignored_fixture = Fixture::new();
         ignored_fixture.user(&ignored);
-        let ignored_catalog = ignored_fixture
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = ignored_fixture.load().unwrap();
+        let ignored_catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            egress_facts(&plain_catalog),
-            egress_facts(&ignored_catalog),
+            egress_facts(plain_catalog),
+            egress_facts(ignored_catalog),
             "every shipped template grants the same requests with and without ignores"
         );
 
@@ -10801,20 +10987,22 @@ mod tests {
         };
         let without = Fixture::new();
         without.user(&body(false));
-        let without_catalog = without.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = without.load().unwrap();
+        let without_catalog = loaded_report.catalog().unwrap();
         let with = Fixture::new();
         with.user(&body(true));
-        let with_catalog = with.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = with.load().unwrap();
+        let with_catalog = loaded_report.catalog().unwrap();
         assert!(
-            entry_of(&with_catalog, "parent")
+            entry_of(with_catalog, "parent")
                 .ignore_egress()
                 .doctor_display(0, None)
                 .contains("cdn.example"),
             "the second fixture really declares the ignore"
         );
         assert_eq!(
-            egress_facts(&without_catalog),
-            egress_facts(&with_catalog),
+            egress_facts(without_catalog),
+            egress_facts(with_catalog),
             "an ignore never becomes a request or an authorization"
         );
     }
@@ -10903,7 +11091,7 @@ mod tests {
             .load_with_home(home)
             .expect("the documented catalog loads");
         // Every non-mount semantic field equals the shipped definition.
-        let documented: Vec<&Tool> = report.resolved().launch_tools().collect();
+        let documented: Vec<&Tool> = report.declarations().launch_tools().collect();
         let shipped = starter_templates().unwrap();
         assert_eq!(
             documented.len(),
@@ -10951,8 +11139,8 @@ mod tests {
         // The mounts are the intended difference: the six agent tools select the
         // `agent` set, Pi adds the fork, and the declared shell's wildcard inherits
         // all of them.
-        let catalog = report.into_launch_catalog().unwrap();
-        let agent = |name: &str| guest_mounts(&catalog, name);
+        let catalog = report.catalog().unwrap();
+        let agent = |name: &str| guest_mounts(catalog, name);
         for name in ["dsh", "codex", "opencode", "claude", "copilot"] {
             assert_eq!(
                 agent(name),
@@ -10987,7 +11175,7 @@ mod tests {
             "{shell:?}"
         );
         // Client-visible mounts only: the set's read-only leaf keeps its mode.
-        let read_only = entry_of(&catalog, "codex")
+        let read_only = entry_of(catalog, "codex")
             .mounts()
             .requests()
             .find(|request| request.mount.guest.ends_with("github-app"))
@@ -11598,7 +11786,7 @@ mod tests {
     /// is never a verb.
     fn first_launch(report: &ConfigReport) -> &Tool {
         report
-            .resolved()
+            .declarations()
             .launch_tools()
             .next()
             .expect("the catalog has a launch winner")
@@ -11642,18 +11830,18 @@ mod tests {
             TierStatus::Found { declared_tools: 0 } | TierStatus::Absent
         ));
         assert!(
-            report.resolved().launch_tools().next().is_none(),
+            report.declarations().launch_tools().next().is_none(),
             "no template is a definition"
         );
 
-        let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(verbs_of(&catalog), ["shell"]);
+        let catalog = report.catalog().unwrap();
+        assert_eq!(verbs_of(catalog), ["shell"]);
         assert!(
             catalog.declarations().is_empty(),
             "the fallback is a launch affordance, not a declaration"
         );
         assert!(catalog.has_shell_fallback());
-        let shell = entry_of(&catalog, "shell");
+        let shell = entry_of(catalog, "shell");
         assert_eq!(shell.tool().origin(), &ToolOrigin::BuiltIn);
         assert_eq!(shell.tool().command(), "bash");
         assert_eq!(
@@ -11786,9 +11974,9 @@ args = 7
                 report.user().status(),
                 &TierStatus::Found { declared_tools: 0 }
             );
-            assert!(report.resolved().launch_tools().next().is_none());
-            let catalog = report.into_launch_catalog().unwrap();
-            assert_eq!(verbs_of(&catalog), ["shell"], "user={user:?}");
+            assert!(report.declarations().launch_tools().next().is_none());
+            let catalog = report.catalog().unwrap();
+            assert_eq!(verbs_of(catalog), ["shell"], "user={user:?}");
         }
     }
 
@@ -11810,7 +11998,7 @@ args = 7
         fixture.user(&one_tool("solo"));
         let report = fixture.load().unwrap();
         assert!(!report.declares_no_tools());
-        let tools: Vec<&Tool> = report.resolved().launch_tools().collect();
+        let tools: Vec<&Tool> = report.declarations().launch_tools().collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "solo");
     }
@@ -11985,7 +12173,8 @@ args = 7
     #[test]
     fn default_catalog_provisioning_sets_are_exactly_the_spec_table() {
         use CredentialProvider::*;
-        let catalog = starter_launch_catalog().unwrap();
+        let loaded_report = starter_report().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         let expected: [(&str, &[CredentialProvider], &[CredentialProvider]); 7] = [
             //  verb        credentials (required)     provisioned
             ("dsh", &[], &[]),
@@ -12018,7 +12207,7 @@ args = 7
         // The affordance folds the starter's `default_tools` list: six names,
         // five providers, provisioned and not required.
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             [Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity]
         );
     }
@@ -12042,7 +12231,8 @@ args = 7
     fn a_one_tool_catalog_gains_the_builtin_shell_fallback() {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         let names: Vec<&str> = catalog
             .as_slice()
             .iter()
@@ -12069,7 +12259,8 @@ args = 7
         // project declaration is the one declaration that takes it over.
         let fixture = Fixture::new();
         fixture.project("[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(!catalog.has_shell_fallback());
         assert_eq!(catalog.as_slice().len(), 1);
         assert_eq!(catalog.as_slice()[0].tool().name(), "shell");
@@ -12078,10 +12269,11 @@ args = 7
         // A user declaration keeps its qualified spelling and the fallback stays.
         let fixture = Fixture::new();
         fixture.user("[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback());
-        assert_eq!(entry_of(&catalog, "home:shell").tool().command(), "zsh");
-        assert_eq!(entry_of(&catalog, "shell").tool().command(), "bash");
+        assert_eq!(entry_of(catalog, "home:shell").tool().command(), "zsh");
+        assert_eq!(entry_of(catalog, "shell").tool().command(), "bash");
     }
 
     /// **T4c/T4d.** The no-declaration path (both tiers empty, or `tools = []`)
@@ -12093,10 +12285,11 @@ args = 7
         for (user, project) in [("", ""), ("tools = []\n", "")] {
             let fixture = Fixture::new();
             fixture.user(user).project(project);
-            let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = fixture.load().unwrap();
+            let catalog = loaded_report.catalog().unwrap();
             assert!(catalog.has_shell_fallback());
             assert!(catalog.declarations().is_empty());
-            assert_eq!(verbs_of(&catalog), ["shell"]);
+            assert_eq!(verbs_of(catalog), ["shell"]);
             let names: Vec<&str> = catalog
                 .as_slice()
                 .iter()
@@ -12106,16 +12299,89 @@ args = 7
         }
     }
 
-    /// **T4e.** `ResolvedTools` is the pure merge result and is untouched by
-    /// the fallback: one declared tool, even after a catalog is built.
+    /// **T4e.** The declaration prefix excludes the fallback: one declared tool,
+    /// even after a catalog is built.
     #[test]
-    fn the_fallback_never_leaks_into_resolved_tools() {
+    fn the_fallback_never_leaks_into_the_declarations_prefix() {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
         let report = fixture.load().unwrap();
-        assert_eq!(report.resolved().launch_tools().len(), 1);
-        let catalog = report.into_launch_catalog().unwrap();
+        assert_eq!(report.declarations().launch_tools().len(), 1);
+        let catalog = report.catalog().unwrap();
         assert_eq!(catalog.as_slice().len(), 2);
+    }
+
+    /// A catalog fold error stays inside the report: the load is `Ok`, and the
+    /// image tiers, tier statuses and accessors remain readable (ADR-0015).
+    #[test]
+    fn a_catalog_failure_keeps_the_rest_of_the_report_readable() {
+        let fixture = Fixture::new();
+        fixture.project(
+            "image = \"localhost:1/team:latest\"\n\
+             [[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"missing\"]\n",
+        );
+        let mut report = fixture.load().expect("a fold error is not a load error");
+        let error = catalog_error_chain(&report);
+        assert!(
+            error.contains("names no tool in this configuration file"),
+            "{error}"
+        );
+        assert_eq!(catalog_error_chain(&report), error);
+        assert_eq!(
+            report.images().project().unwrap().reference().as_str(),
+            "localhost:1/team:latest"
+        );
+        assert_eq!(report.user().status(), &TierStatus::Absent);
+        assert_eq!(
+            report.project().status(),
+            &TierStatus::Found { declared_tools: 1 }
+        );
+        assert!(report.take_entry("t").is_none());
+    }
+
+    /// Repeated catalog reads borrow one build: pointer identity plus the
+    /// unchanged final leaf-visit total catch a lazy rebuild or fresh counter.
+    #[test]
+    fn catalog_accessors_do_not_rebuild_or_spend_the_budget() {
+        let fixture = Fixture::new();
+        fixture.user(
+            "[[tools]]\nname = \"solo\"\ncommand = \"solo\"\ntools = []\n\
+             mounts = [\"/s:/g:ro\"]\n",
+        );
+        let report = fixture.load().unwrap();
+        let used = report.mount_work_used();
+        let first = report.catalog().expect("the fixture catalog builds");
+        let second = report.catalog().expect("the fixture catalog builds");
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.as_slice().len(), 2);
+        assert_eq!(
+            first
+                .as_slice()
+                .iter()
+                .map(|entry| entry.label())
+                .collect::<Vec<_>>(),
+            ["solo", "shell"]
+        );
+        assert_eq!(report.mount_work_used(), used);
+    }
+
+    /// The pure merge result (`catalog_names`) has no fallback entry; the
+    /// fallback is only appended by `catalog_from_tools`.
+    #[test]
+    fn the_merge_result_excludes_the_fallback_before_the_fold() {
+        let (resolved, conflicts) = catalog_names(CatalogInputs {
+            user: tools_from_builtin_text(&one_tool("solo")).unwrap(),
+            user_alias: crate::config_sources::SourceAlias::home(),
+            project: Vec::new(),
+            sources: Vec::new(),
+            project_file: None,
+            user_trust: None,
+            grants: DefaultContributions::default(),
+        })
+        .unwrap();
+        assert!(conflicts.is_empty());
+        assert_eq!(resolved.launch_tools().len(), 1);
+        assert_eq!(resolved.labels().collect::<Vec<_>>(), ["solo"]);
     }
 
     /// `take_entry` moves exactly the named entry out, leaving the catalog
@@ -12125,9 +12391,10 @@ args = 7
     fn launch_catalog_take_entry_returns_the_named_entry() {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
-        let mut catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        let solo = catalog.take_entry("solo").expect("solo is in the catalog");
+        let mut report = fixture.load().unwrap();
+        let solo = report.take_entry("solo").expect("solo is in the catalog");
         assert_eq!(solo.tool().name(), "solo");
+        let catalog = report.catalog().unwrap();
         // The rest of the catalog survives, including the `shell` fallback.
         assert!(
             catalog
@@ -12135,8 +12402,8 @@ args = 7
                 .iter()
                 .any(|entry| entry.tool().name() == "shell")
         );
-        assert!(catalog.take_entry("solo").is_none(), "removed once");
-        assert!(catalog.take_entry("absent").is_none());
+        assert!(report.take_entry("solo").is_none(), "removed once");
+        assert!(report.take_entry("absent").is_none());
     }
 
     /// Removing a declaration while the built-in `shell` fallback is present:
@@ -12146,11 +12413,12 @@ args = 7
     fn take_entry_decrements_the_prefix_for_a_declaration_with_a_fallback() {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
-        let mut catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert!(catalog.has_shell_fallback());
+        let mut report = fixture.load().unwrap();
+        assert!(report.catalog().unwrap().has_shell_fallback());
 
-        let solo = catalog.take_entry("solo").expect("solo is in the catalog");
+        let solo = report.take_entry("solo").expect("solo is in the catalog");
         assert_eq!(solo.tool().name(), "solo");
+        let catalog = report.catalog().unwrap();
         assert!(
             catalog.declarations().is_empty(),
             "solo is no longer declared"
@@ -12165,12 +12433,13 @@ args = 7
     /// leave both `shell` spellings alone.
     #[test]
     fn take_entry_decrements_the_prefix_for_a_starter_declaration() {
-        let mut catalog = starter_launch_catalog().unwrap();
-        assert!(catalog.has_shell_fallback());
-        let declared_before = catalog.declarations().len();
+        let mut report = starter_report().unwrap();
+        assert!(report.catalog().unwrap().has_shell_fallback());
+        let declared_before = report.catalog().unwrap().declarations().len();
 
-        let dsh = catalog.take_entry("dsh").expect("dsh is a starter tool");
+        let dsh = report.take_entry("dsh").expect("dsh is a starter tool");
         assert_eq!(dsh.tool().name(), "dsh");
+        let catalog = report.catalog().unwrap();
         assert_eq!(catalog.declarations().len(), declared_before - 1);
         assert!(
             !catalog
@@ -12198,14 +12467,13 @@ args = 7
     fn take_entry_of_the_fallback_leaves_the_prefix_untouched() {
         let fixture = Fixture::new();
         fixture.user(&one_tool("solo"));
-        let mut catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        let declared_before = catalog.declarations().len();
-        assert!(catalog.has_shell_fallback());
+        let mut report = fixture.load().unwrap();
+        let declared_before = report.catalog().unwrap().declarations().len();
+        assert!(report.catalog().unwrap().has_shell_fallback());
 
-        let shell = catalog
-            .take_entry("shell")
-            .expect("shell is in the catalog");
+        let shell = report.take_entry("shell").expect("shell is in the catalog");
         assert_eq!(shell.tool().name(), "shell");
+        let catalog = report.catalog().unwrap();
         assert_eq!(catalog.declarations().len(), declared_before);
         assert_eq!(catalog.as_slice().len(), declared_before);
         assert!(!catalog.has_shell_fallback());
@@ -12267,7 +12535,7 @@ args = 7
     /// Build a one-file catalog from `(credentials, tool-edges)` specs, named
     /// `t0..t{n-1}`. Edges are reduced modulo the tool count so references are
     /// never dangling (T7's generators produce indices).
-    fn single_file_catalog(specs: &[(Vec<u8>, Vec<usize>)]) -> LaunchCatalog {
+    fn single_file_report(specs: &[(Vec<u8>, Vec<usize>)]) -> ConfigReport {
         let n = specs.len();
         let mut body = String::new();
         for (index, (credentials, edges)) in specs.iter().enumerate() {
@@ -12290,7 +12558,9 @@ args = 7
         }
         let fixture = Fixture::new();
         fixture.user(&body);
-        fixture.load().unwrap().into_launch_catalog().unwrap()
+        let report = fixture.load().unwrap();
+        assert!(report.catalog().is_ok(), "the generated catalog resolves");
+        report
     }
 
     /// **T2, #749.** An omitted `tools` names nothing for **any** tool: the
@@ -12307,12 +12577,13 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new()
         );
-        assert_eq!(provisioned_of(&catalog, "claude"), vec![Anthropic]);
+        assert_eq!(provisioned_of(catalog, "claude"), vec![Anthropic]);
 
         // Row 3 (#749): a declared `shell` with an omitted `tools` list is the
         // same as `tools = []` — the implicit wildcard is retired — so it
@@ -12321,9 +12592,10 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n[[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new()
         );
 
@@ -12332,9 +12604,10 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\ntools = []\n[[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new()
         );
 
@@ -12343,8 +12616,9 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"notshell\"\ncommand = \"notshell\"\ncredentials = [\"copilot\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(provisioned_of(&catalog, "notshell"), vec![Copilot]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(provisioned_of(catalog, "notshell"), vec![Copilot]);
         let notshell = catalog
             .as_slice()
             .iter()
@@ -12365,8 +12639,9 @@ args = 7
              [[tools]]\nname = \"bridge\"\ncommand = \"bridge\"\ntools = [\"claude\"]\n\
              [[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(provisioned_of(&catalog, "pi"), vec![Anthropic, OpenAi]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(provisioned_of(catalog, "pi"), vec![Anthropic, OpenAi]);
         let pi = catalog
             .as_slice()
             .iter()
@@ -12389,24 +12664,22 @@ args = 7
              [[tools]]\nname = \"c\"\ncommand = \"c\"\ncredentials = [\"copilot\"]\ntools = [\"c\"]\npersist = [\".c\"]\n\
              [[tools]]\nname = \"all\"\ncommand = \"all\"\ntools = [\"a\", \"b\", \"c\", \"all\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(provisioned_of(&catalog, "a"), vec![Anthropic, OpenAi]);
-        assert_eq!(provisioned_of(&catalog, "b"), vec![Anthropic, OpenAi]);
-        assert_eq!(provisioned_of(&catalog, "c"), vec![Copilot]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(provisioned_of(catalog, "a"), vec![Anthropic, OpenAi]);
+        assert_eq!(provisioned_of(catalog, "b"), vec![Anthropic, OpenAi]);
+        assert_eq!(provisioned_of(catalog, "c"), vec![Copilot]);
         // A cycle, a repeated edge and a list that names itself each add one
         // contribution per definition, and the paths fold in arena order.
-        assert_eq!(persist_of(&catalog, "a"), [".a", ".b"]);
+        assert_eq!(persist_of(catalog, "a"), [".a", ".b"]);
         assert_eq!(
-            persist_of(&catalog, "b"),
+            persist_of(catalog, "b"),
             [".a", ".b"],
             "a repeated edge is not a repeated claim"
         );
-        assert_eq!(persist_of(&catalog, "c"), [".c"]);
-        assert_eq!(persist_of(&catalog, "all"), [".a", ".b", ".c"]);
-        assert_eq!(
-            names_of(&catalog, "all"),
-            ["anthropic", "copilot", "openai"]
-        );
+        assert_eq!(persist_of(catalog, "c"), [".c"]);
+        assert_eq!(persist_of(catalog, "all"), [".a", ".b", ".c"]);
+        assert_eq!(names_of(catalog, "all"), ["anthropic", "copilot", "openai"]);
 
         // The same shape across tiers: the project `a` closes a cycle with the
         // project `b` it names, never with the user's own `a`.
@@ -12417,23 +12690,24 @@ args = 7
                 "[[tools]]\nname = \"a\"\ncommand = \"project-a\"\ncredentials = [\"openai\"]\ntools = [\"b\"]\n\
                  [[tools]]\nname = \"b\"\ncommand = \"b\"\ncredentials = [\"copilot\"]\ntools = [\"a\"]\n",
             );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "home:a"),
+            provisioned_of(catalog, "home:a"),
             vec![Anthropic],
             "the user definition is its own closure"
         );
         assert_eq!(
-            provisioned_of(&catalog, "a"),
+            provisioned_of(catalog, "a"),
             vec![OpenAi, Copilot],
             "the project's `a` closes over the project `b`, never the user's"
         );
         assert_eq!(
-            provisioned_of(&catalog, "b"),
+            provisioned_of(catalog, "b"),
             vec![OpenAi, Copilot],
             "the project's `b` closes over the project `a`"
         );
-        assert_eq!(names_of(&catalog, "b"), ["copilot", "openai"]);
+        assert_eq!(names_of(catalog, "b"), ["copilot", "openai"]);
     }
 
     /// **T3 / §A1.** A `tools` list names definitions in the declaring tool's
@@ -12452,10 +12726,11 @@ args = 7
             .project(
                 "[[tools]]\nname = \"p\"\ncommand = \"p\"\ncredentials = [\"anthropic\"]\n",
             );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(provisioned_of(&catalog, "w"), vec![OpenAi, Copilot]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(provisioned_of(catalog, "w"), vec![OpenAi, Copilot]);
         assert!(
-            !provisioned_of(&catalog, "w").contains(&Anthropic),
+            !provisioned_of(catalog, "w").contains(&Anthropic),
             "the project tier is a different file"
         );
         // Naming the other file's tool is the refusal, not a silent skip.
@@ -12463,10 +12738,7 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"w\"\ncommand = \"w\"\ntools = [\"p\"]\n")
             .project("[[tools]]\nname = \"p\"\ncommand = \"p\"\n");
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("names no tool in this configuration file"),
             "{error}"
@@ -12493,7 +12765,7 @@ args = 7
             .load()
             .expect("a cross-tier reference is valid schema");
         assert_eq!(
-            format!("{:#}", report.into_launch_catalog().unwrap_err()),
+            format!("{:#}", report.catalog().unwrap_err()),
             format!(
                 "config: user config {} declaration [0] tool \"w\": tools[0]: \"p\" names no tool in this configuration file; it is declared in project config {}; cross-tier tool references are not allowed; copy or redeclare the tool in this file, or remove the entry",
                 crate::one_line::quoted_path(&fixture.user),
@@ -12506,10 +12778,7 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"p\"\ncommand = \"p\"\ncredentials = [\"anthropic\"]\n")
             .project("[[tools]]\nname = \"w\"\ncommand = \"w\"\ntools = [\"p\"]\n");
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains(&format!(
                 "project config {} declaration [0] tool \"w\"",
@@ -12526,10 +12795,7 @@ args = 7
             .user("[[tools]]\nname = \"u\"\ncommand = \"u\"\n")
             .project("[[tools]]\nname = \"w\"\ncommand = \"w\"\ntools = [\"claude\"]\n");
         assert_eq!(
-            format!(
-                "{:#}",
-                fixture.load().unwrap().into_launch_catalog().unwrap_err()
-            ),
+            catalog_error_chain(&fixture.load().unwrap()),
             format!(
                 "config: project config {} declaration [0] tool \"w\": tools[0]: \"claude\" names no tool in this configuration file; declare it in this file or remove the entry",
                 crate::one_line::quoted_path(&fixture.project)
@@ -12542,10 +12808,7 @@ args = 7
         let fixture = Fixture::new();
         fixture.project("[[tools]]\nname = \"w\"\ncommand = \"w\"\ntools = [\"shell\"]\n");
         assert_eq!(
-            format!(
-                "{:#}",
-                fixture.load().unwrap().into_launch_catalog().unwrap_err()
-            ),
+            catalog_error_chain(&fixture.load().unwrap()),
             format!(
                 "config: project config {} declaration [0] tool \"w\": tools[0]: \"shell\" names no tool in this configuration file; declare it in this file or remove the entry",
                 crate::one_line::quoted_path(&fixture.project)
@@ -12560,15 +12823,16 @@ args = 7
                    [[tools]]\nname = \"p\"\ncommand = \"p\"\ncredentials = [\"anthropic\"]\n",
             )
             .project("[[tools]]\nname = \"p\"\ncommand = \"p\"\ncredentials = [\"copilot\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(provisioned_of(&catalog, "w"), vec![Anthropic]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(provisioned_of(catalog, "w"), vec![Anthropic]);
         assert_eq!(
-            provisioned_of(&catalog, "home:p"),
+            provisioned_of(catalog, "home:p"),
             vec![Anthropic],
             "the user's `p` is the referenced definition"
         );
         assert_eq!(
-            provisioned_of(&catalog, "p"),
+            provisioned_of(catalog, "p"),
             vec![Copilot],
             "the project's own `p` owns the bare spelling"
         );
@@ -12595,29 +12859,30 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"pi\"\ncommand = \"user-pi\"\ncredentials = [\"openai\"]\npersist = [\".user-pi\"]\n")
             .project(PROJECT_CYCLE_BODY);
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
 
         // `helper -> bridge -> pi -> bridge`: the cycle terminates and every
         // definition contributes exactly once, in arena order.
-        assert_eq!(provisioned_of(&catalog, "helper"), vec![Anthropic]);
+        assert_eq!(provisioned_of(catalog, "helper"), vec![Anthropic]);
         assert_eq!(
-            names_of(&catalog, "helper"),
+            names_of(catalog, "helper"),
             ["anthropic", "bridge-service", "project-service"]
         );
         assert_eq!(
-            persist_of(&catalog, "helper"),
+            persist_of(catalog, "helper"),
             [".project-pi", ".bridge", ".helper"]
         );
 
         // `wide`'s list names every project definition, hidden `pi` included, and
         // reaches neither the user tier nor the shipped agents.
-        assert_eq!(provisioned_of(&catalog, "wide"), vec![Anthropic]);
+        assert_eq!(provisioned_of(catalog, "wide"), vec![Anthropic]);
         assert_eq!(
-            names_of(&catalog, "wide"),
+            names_of(catalog, "wide"),
             ["anthropic", "bridge-service", "project-service"]
         );
         assert_eq!(
-            persist_of(&catalog, "wide"),
+            persist_of(catalog, "wide"),
             [".project-pi", ".bridge", ".helper", ".wide"],
             "a list that includes itself still contributes each definition once"
         );
@@ -12631,16 +12896,14 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"pi\"\ncommand = \"user-pi\"\ncredentials = [\"openai\"]\npersist = [\".user-pi\"]\n")
             .project(&reordered);
-        let reordered_catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let reordered_catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            persist_of(&reordered_catalog, "helper"),
+            persist_of(reordered_catalog, "helper"),
             [".project-pi", ".bridge", ".helper", ".wide"],
             "a repeated edge and a second path to `wide` add one contribution each"
         );
-        assert_eq!(
-            provisioned_of(&reordered_catalog, "helper"),
-            vec![Anthropic]
-        );
+        assert_eq!(provisioned_of(reordered_catalog, "helper"), vec![Anthropic]);
     }
 
     /// **U3 / §A3.** A hidden definition's reference error keeps its **original**
@@ -12660,10 +12923,7 @@ args = 7
                  [[tools]]\nname = \"helper\"\ncommand = \"helper\"\ntools = [\"bridge\", \"nope\"]\n",
             );
         assert_eq!(
-            format!(
-                "{:#}",
-                fixture.load().unwrap().into_launch_catalog().unwrap_err()
-            ),
+            catalog_error_chain(&fixture.load().unwrap()),
             format!(
                 "config: project config {} declaration [2] tool \"helper\": tools[1]: \"nope\" names no tool in this configuration file; declare it in this file or remove the entry",
                 crate::one_line::quoted_path(&fixture.project)
@@ -12679,10 +12939,7 @@ args = 7
             .project(
                 "[[tools]]\nname = \"dup\"\ncommand = \"project-dup\"\ntools = [\"missing\"]\n",
             );
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains(&format!(
                 "project config {} declaration [0] tool \"dup\": tools[0]:",
@@ -12702,10 +12959,7 @@ args = 7
             "[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"a\\nb\"]\n",
         );
         let paths = ConfigPaths::for_test(None, project);
-        let error = format!(
-            "{:#}",
-            load(&paths).unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&load(&paths).unwrap());
         assert!(error.contains("проект"), "{error}");
         assert!(error.contains("\"a\\x0ab\""), "{error}");
         assert!(!error.contains("a\nb"), "{error:?}");
@@ -12725,12 +12979,13 @@ args = 7
              [[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n\
              [[tools]]\nname = \"copilot\"\ncommand = \"copilot\"\ncredentials = [\"copilot\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "caller"),
+            provisioned_of(catalog, "caller"),
             vec![Anthropic, OpenAi, Copilot]
         );
-        let requirement: Vec<CredentialProvider> = entry_of(&catalog, "caller")
+        let requirement: Vec<CredentialProvider> = entry_of(catalog, "caller")
             .tool()
             .credential_providers()
             .iter()
@@ -12741,22 +12996,23 @@ args = 7
             "only the launched tool's own credentials are required"
         );
         assert_eq!(
-            names_of(&catalog, "caller"),
+            names_of(catalog, "caller"),
             ["anthropic", "copilot", "openai"],
             "named requests fold over the same closure as the providers"
         );
 
         // The shipped `pi` provisions both providers and requires neither.
-        let defaults = starter_launch_catalog().unwrap();
+        let loaded_report = starter_report().unwrap();
+        let defaults = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&defaults, "pi"),
+            provisioned_of(defaults, "pi"),
             vec![Anthropic, OpenAi, Antigravity]
         );
         // Pi requires Antigravity (it is the provider extension's own login) but
         // inherits Anthropic/OpenAI from its `tools` edges without requiring
         // them.
         assert_eq!(
-            entry_of(&defaults, "pi")
+            entry_of(defaults, "pi")
                 .tool()
                 .credential_providers()
                 .iter()
@@ -12782,10 +13038,7 @@ args = 7
                  [[tools]]\nname = \"bridge\"\ncommand = \"bridge\"\npersist = [\"./.cache//\"]\n\
                  [[tools]]\nname = \"helper\"\ncommand = \"helper\"\ntools = [\"pi\", \"bridge\"]\n",
             );
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("is claimed by tool \"pi\"")
                 && error.contains("tool \"bridge\"")
@@ -12809,10 +13062,7 @@ args = 7
                  [[tools]]\nname = \"inner\"\ncommand = \"inner\"\npersist = [\".cache/x\"]\n\
                  [[tools]]\nname = \"helper\"\ncommand = \"helper\"\ntools = [\"pi\", \"inner\"]\n",
             );
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("overlaps") && error.contains("tool \"inner\""),
             "{error}"
@@ -12845,8 +13095,9 @@ args = 7
             "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\npersist = [\".cache\"]\ntools = [\"bridge\"]\n\
              [[tools]]\nname = \"bridge\"\ncommand = \"bridge\"\npersist = [\".bridge\"]\ntools = [\"pi\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "pi"), [".cache", ".bridge"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "pi"), [".cache", ".bridge"]);
     }
 
     /// **U8 / §A5.** The ownership partition: winners and each *selected* closure
@@ -12866,9 +13117,10 @@ args = 7
             .project(
                 "[[tools]]\nname = \"pi\"\ncommand = \"project-pi\"\npersist = [\".shared\"]\n",
             );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "pi"), [".shared"]);
-        assert_eq!(persist_of(&catalog, "home:pi"), [".shared"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "pi"), [".shared"]);
+        assert_eq!(persist_of(catalog, "home:pi"), [".shared"]);
 
         // A closure that overlaps itself is refused when that tool launches,
         // naming both members.
@@ -12876,10 +13128,7 @@ args = 7
              [[tools]]\nname = \"b\"\ncommand = \"project-b\"\npersist = [\"cache/x\"]\n";
         let fixture = Fixture::new();
         fixture.project(PROJECT);
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("overlaps")
                 && error.contains("tool \"a\"")
@@ -12894,28 +13143,26 @@ args = 7
     fn shipped_fallback_and_declared_shell_keep_their_own_scopes() {
         // With no config the catalog is the fallback alone, and it declares
         // nothing of its own: no shipped agent, no shipped persist (#750).
-        let defaults = Fixture::new()
-            .load()
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
-        assert_eq!(verbs_of(&defaults), ["shell"]);
+        let loaded_report = Fixture::new().load().unwrap();
+        let defaults = loaded_report.catalog().unwrap();
+        assert_eq!(verbs_of(defaults), ["shell"]);
         assert!(defaults.has_shell_fallback());
         assert!(defaults.declarations().is_empty());
-        assert!(persist_of(&defaults, "shell").is_empty());
+        assert!(persist_of(defaults, "shell").is_empty());
 
         // The custom-catalog fallback provisions nothing at all — no shipped
         // provider, no requested name, no declared persist, and no shipped agent.
         let fixture = Fixture::new();
         fixture.user("[[tools]]\nname = \"solo\"\ncommand = \"solo\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback());
-        let shell = entry_of(&catalog, "shell");
+        let shell = entry_of(catalog, "shell");
         assert!(shell.provisioned().iter().next().is_none());
         assert!(shell.requested_names().is_empty());
         assert!(shell.persist().is_empty());
         assert_eq!(shell.tool().command(), "bash");
-        assert_eq!(verbs_of(&catalog), ["solo", "shell"]);
+        assert_eq!(verbs_of(catalog), ["solo", "shell"]);
         assert_eq!(
             catalog.declarations().len(),
             1,
@@ -12933,15 +13180,16 @@ args = 7
                  [[tools]]\nname = \"sibling\"\ncommand = \"sibling\"\npersist = [\".s\"]\n",
             )
             .project("[[tools]]\nname = \"sibling\"\ncommand = \"project-sibling\"\npersist = [\".p\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         // E3: the affordance is the fallback, so it receives the declared
         // default; the user's qualified `shell` keeps its own facet.
         assert_eq!(
-            persist_of(&catalog, "shell"),
+            persist_of(catalog, "shell"),
             [".s"],
             "the declared default reaches this tier's sibling, and nothing from the project"
         );
-        assert_eq!(persist_of(&catalog, "home:shell"), [".u"]);
+        assert_eq!(persist_of(catalog, "home:shell"), [".u"]);
         assert!(catalog.has_shell_fallback());
 
         // An omitted list and `tools = []` are the same empty list.
@@ -12950,8 +13198,9 @@ args = 7
             "[[tools]]\nname = \"shell\"\ncommand = \"bash\"\ntools = []\npersist = [\".u\"]\n\
              [[tools]]\nname = \"sibling\"\ncommand = \"sibling\"\npersist = [\".s\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "home:shell"), [".u"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "home:shell"), [".u"]);
     }
 
     /// **Scope contract / ADR-0018.** The measured conjunction is total over its
@@ -13020,9 +13269,10 @@ args = 7
     fn the_fallback_shell_under_a_custom_catalog_provisions_nothing() {
         let fixture = Fixture::new();
         fixture.user("[[tools]]\nname = \"solo\"\ncommand = \"solo\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new()
         );
     }
@@ -13035,16 +13285,17 @@ args = 7
     #[test]
     fn the_starter_header_grants_every_shipped_agent_to_the_fallback() {
         use CredentialProvider::*;
-        let catalog = starter_launch_catalog().unwrap();
+        let loaded_report = starter_report().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![Anthropic, OpenAi, OpencodeStatic, Copilot, Antigravity]
         );
         // The grant is authored, so it is authority, and the declared shell it
         // does not reach keeps its own empty facets.
-        assert!(entry_of(&catalog, "shell").is_authorized_egress());
+        assert!(entry_of(catalog, "shell").is_authorized_egress());
         assert_eq!(
-            provisioned_of(&catalog, "home:shell"),
+            provisioned_of(catalog, "home:shell"),
             Vec::<CredentialProvider>::new()
         );
     }
@@ -13062,9 +13313,10 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"shell\"\ncommand = \"bash\"\n")
             .project("[[tools]]\nname = \"p\"\ncommand = \"p\"\ncredentials = [\"copilot\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new(),
             "a file whose only tool is `shell` provisions nothing"
         );
@@ -13103,7 +13355,8 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"nope\"]\n")
             .project("");
-        let error = fixture.load().unwrap().into_launch_catalog().unwrap_err();
+        let loaded_report = fixture.load().unwrap();
+        let error = loaded_report.catalog().unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             format!(
@@ -13115,7 +13368,8 @@ args = 7
         // The same in the project tier names the *project* file.
         let fixture = Fixture::new();
         fixture.project("[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"nope\"]\n");
-        let error = fixture.load().unwrap().into_launch_catalog().unwrap_err();
+        let loaded_report = fixture.load().unwrap();
+        let error = loaded_report.catalog().unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             format!(
@@ -13290,8 +13544,8 @@ args = 7
         // `t` is the one with `interactive_shell = true`. The field still
         // round-trips and still sorts last in the conflict report, which is this
         // test's subject.
-        let catalog = report.into_launch_catalog().unwrap();
-        assert!(entry_of(&catalog, "t").tool().is_interactive_shell());
+        let catalog = report.catalog().unwrap();
+        assert!(entry_of(catalog, "t").tool().is_interactive_shell());
     }
 
     #[test]
@@ -13305,8 +13559,8 @@ args = 7
         let a = omitted.load().unwrap();
         let b = explicit.load().unwrap();
         let (left, right) = (
-            a.resolved().launch_tools().collect::<Vec<_>>(),
-            b.resolved().launch_tools().collect::<Vec<_>>(),
+            a.declarations().launch_tools().collect::<Vec<_>>(),
+            b.declarations().launch_tools().collect::<Vec<_>>(),
         );
         assert!(left[0].same_definition(right[0]));
     }
@@ -13617,10 +13871,13 @@ args = 7
         let user = Fixture::new();
         user.user(&declarations);
         let report = user.load().unwrap();
-        assert_eq!(hints(report.resolved().launch_tools().collect()), expected);
-        let catalog = report.into_launch_catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "home:t")
+            hints(report.declarations().launch_tools().collect()),
+            expected
+        );
+        let catalog = report.catalog().unwrap();
+        assert_eq!(
+            entry_of(catalog, "home:t")
                 .tool()
                 .herdr_agent()
                 .map(PaneAgentHint::as_str),
@@ -13630,9 +13887,10 @@ args = 7
         // The project tier, whose `t` wins the bare spelling.
         let project = Fixture::new();
         project.project(&declarations);
-        let catalog = project.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = project.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "t")
+            entry_of(catalog, "t")
                 .tool()
                 .herdr_agent()
                 .map(PaneAgentHint::as_str),
@@ -13644,13 +13902,12 @@ args = 7
         let verified = SourcesFixture::new();
         let path = verified.base().join("team.toml");
         write_file(&path, &declarations);
-        let catalog = verified
+        let loaded_report = verified
             .with_project(&source_table("team", &path, true, false))
-            .expect("a verified source loads")
-            .into_launch_catalog()
-            .unwrap();
+            .expect("a verified source loads");
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "team:t")
+            entry_of(catalog, "team:t")
                 .tool()
                 .herdr_agent()
                 .map(PaneAgentHint::as_str),
@@ -13669,13 +13926,10 @@ args = 7
                 .is_some(),
             "the first load is a pin refusal: {error:#}"
         );
-        let catalog = pinned
-            .load()
-            .expect("the real approval and reload succeed")
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = pinned.load().expect("the real approval and reload succeed");
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "team:t")
+            entry_of(catalog, "team:t")
                 .tool()
                 .herdr_agent()
                 .map(PaneAgentHint::as_str),
@@ -14081,13 +14335,13 @@ args = 7
         let report = fixture.load().unwrap();
         assert!(report.conflicts().is_empty());
         assert_eq!(launch_names(&report), ["home:dup", "dup"]);
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "dup").tool().origin(),
+            entry_of(catalog, "dup").tool().origin(),
             &ToolOrigin::Project(fixture.project.clone())
         );
         assert_eq!(
-            entry_of(&catalog, "home:dup").tool().origin(),
+            entry_of(catalog, "home:dup").tool().origin(),
             &ToolOrigin::User(fixture.user.clone())
         );
     }
@@ -14214,12 +14468,12 @@ args = 7
         assert_eq!(report.conflicts()[0].fields(), &[ToolField::Credentials]);
         // Both definitions launch (#749), each with its own fields: the bare name
         // is the project's, `home:t` is the user's and keeps its omissions.
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         assert_eq!(
-            entry_of(&catalog, "t").tool().origin(),
+            entry_of(catalog, "t").tool().origin(),
             &ToolOrigin::Project(fixture.project.clone())
         );
-        let user_entry = entry_of(&catalog, "home:t");
+        let user_entry = entry_of(catalog, "home:t");
         assert_eq!(user_entry.tool().credentials(), &[]);
     }
 
@@ -14252,9 +14506,10 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"one\"\ncommand = \"one\"\npersist = [\"./cache//x/\"]\n[[tools]]\nname = \"two\"\ncommand = \"two\"\npersist = [\"cache/x\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "one"), ["cache/x"]);
-        assert_eq!(persist_of(&catalog, "two"), ["cache/x"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "one"), ["cache/x"]);
+        assert_eq!(persist_of(catalog, "two"), ["cache/x"]);
 
         // The control: make one name the other and the same pair is refused when
         // that one launches.
@@ -14262,10 +14517,7 @@ args = 7
         fixture.user(
             "[[tools]]\nname = \"one\"\ncommand = \"one\"\npersist = [\"./cache//x/\"]\ntools = [\"two\"]\n[[tools]]\nname = \"two\"\ncommand = \"two\"\npersist = [\"cache/x\"]\n",
         );
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("one") && error.contains("two") && error.contains("cache/x"),
             "{error}"
@@ -14280,9 +14532,10 @@ args = 7
         fixture
             .user("[[tools]]\nname = \"u\"\ncommand = \"u\"\npersist = [\"shared/x\"]\n")
             .project("[[tools]]\nname = \"p\"\ncommand = \"p\"\npersist = [\"shared/x\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "p"), ["shared/x"]);
-        assert_eq!(persist_of(&catalog, "u"), ["shared/x"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "p"), ["shared/x"]);
+        assert_eq!(persist_of(catalog, "u"), ["shared/x"]);
     }
 
     #[test]
@@ -14295,10 +14548,10 @@ args = 7
             .user("[[tools]]\nname = \"dup\"\ncommand = \"dup\"\npersist = [\"p\"]\n[[tools]]\nname = \"other\"\ncommand = \"other\"\npersist = [\"shared/x\"]\n")
             .project("[[tools]]\nname = \"dup\"\ncommand = \"dup-different\"\npersist = [\"shared/x\"]\n");
         let report = fixture.load().unwrap();
-        assert_eq!(report.resolved().launch_tools().len(), 3);
-        let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "dup"), ["shared/x"]);
-        assert_eq!(persist_of(&catalog, "home:dup"), ["p"]);
+        assert_eq!(report.declarations().launch_tools().len(), 3);
+        let catalog = report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "dup"), ["shared/x"]);
+        assert_eq!(persist_of(catalog, "home:dup"), ["p"]);
     }
 
     #[test]
@@ -14465,7 +14718,8 @@ args = 7
     #[test]
     fn default_catalog_provisioning_is_unchanged() {
         use CredentialProvider::*;
-        let catalog = starter_launch_catalog().unwrap();
+        let loaded_report = starter_report().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         let observed: Vec<(&str, Vec<CredentialProvider>)> = catalog
             .as_slice()
             .iter()
@@ -14499,11 +14753,12 @@ args = 7
              [[tools]]\nname = \"b\"\ncommand = \"b\"\ntools = [\"a\"]\npersist = [\"y\"]\n\
              [[tools]]\nname = \"shell\"\ncommand = \"bash\"\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "a"), vec!["x"]);
-        assert_eq!(persist_of(&catalog, "b"), vec!["x", "y"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "a"), vec!["x"]);
+        assert_eq!(persist_of(catalog, "b"), vec!["x", "y"]);
         // #749: an omitted `tools` names nothing for any tool, `shell` included.
-        assert!(persist_of(&catalog, "shell").is_empty());
+        assert!(persist_of(catalog, "shell").is_empty());
 
         // A cycle is a fixed point, and the union still folds in catalog order.
         let fixture = Fixture::new();
@@ -14511,9 +14766,10 @@ args = 7
             "[[tools]]\nname = \"a\"\ncommand = \"a\"\ntools = [\"b\"]\npersist = [\"x\"]\n\
              [[tools]]\nname = \"b\"\ncommand = \"b\"\ntools = [\"a\"]\npersist = [\"y\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "a"), vec!["x", "y"]);
-        assert_eq!(persist_of(&catalog, "b"), vec!["x", "y"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "a"), vec!["x", "y"]);
+        assert_eq!(persist_of(catalog, "b"), vec!["x", "y"]);
     }
 
     // -- filesystem limits and special files ------------------------------
@@ -15656,20 +15912,20 @@ project config before trusting the file (fixing the mode does not establish auth
                 })
                 .collect();
             expected.extend(unique_project.iter().cloned());
-            let actual: Vec<String> = report.resolved().labels().map(str::to_owned).collect();
+            let actual: Vec<String> = report.declarations().labels().map(str::to_owned).collect();
             proptest::prop_assert_eq!(actual, expected);
 
             // Every overlap keeps both definitions: the project's owns the bare
             // name, the user's is still reachable and still its own.
-            let catalog = report.into_launch_catalog().unwrap();
+            let catalog = report.catalog().unwrap();
             for name in &unique_user {
                 if unique_project.contains(name) {
                     proptest::prop_assert_eq!(
-                        entry_of(&catalog, name).tool().command(),
+                        entry_of(catalog, name).tool().command(),
                         &format!("proj-{name}")
                     );
                     proptest::prop_assert_eq!(
-                        entry_of(&catalog, &format!("home:{name}")).tool().command(),
+                        entry_of(catalog, &format!("home:{name}")).tool().command(),
                         &format!("user-{name}")
                     );
                 }
@@ -15691,7 +15947,7 @@ project config before trusting the file (fixing the mode does not establish auth
             let mut expected: Vec<String> =
                 unique.iter().map(|name| format!("home:{name}")).collect();
             expected.extend(unique.iter().cloned());
-            let actual: Vec<String> = report.resolved().labels().map(str::to_owned).collect();
+            let actual: Vec<String> = report.declarations().labels().map(str::to_owned).collect();
             proptest::prop_assert_eq!(actual, expected);
             proptest::prop_assert!(report.conflicts().is_empty());
         }
@@ -15728,9 +15984,10 @@ project config before trusting the file (fixing the mode does not establish auth
                 1..5,
             ),
         ) {
-            let catalog = single_file_catalog(&specs);
+            let report = single_file_report(&specs);
+            let catalog = report.catalog().unwrap();
             for (index, (credentials, _edges)) in specs.iter().enumerate() {
-                let provisioned = provisioned_set(&catalog, &format!("t{index}"));
+                let provisioned = provisioned_set(catalog, &format!("t{index}"));
                 for credential in credentials {
                     let provider = provider_from_u8(*credential);
                     proptest::prop_assert!(
@@ -15756,14 +16013,16 @@ project config before trusting the file (fixing the mode does not establish auth
         ) {
             let n = specs.len();
             let target = target % n;
-            let before = single_file_catalog(&specs);
+            let before_report = single_file_report(&specs);
+            let before = before_report.catalog().unwrap();
             let mut extended = specs.clone();
             extended[0].1.push(target);
-            let after = single_file_catalog(&extended);
-            let before_set = provisioned_set(&before, "t0");
-            let after_set = provisioned_set(&after, "t0");
+            let after_report = single_file_report(&extended);
+            let after = after_report.catalog().unwrap();
+            let before_set = provisioned_set(before, "t0");
+            let after_set = provisioned_set(after, "t0");
             proptest::prop_assert!(after_set.is_superset(&before_set));
-            let target_set = provisioned_set(&after, &format!("t{target}"));
+            let target_set = provisioned_set(after, &format!("t{target}"));
             proptest::prop_assert!(after_set.is_superset(&target_set));
         }
 
@@ -15809,14 +16068,15 @@ project config before trusting the file (fixing the mode does not establish auth
             }
             let fixture = Fixture::new();
             fixture.user(&body);
-            let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = fixture.load().unwrap();
+            let catalog = loaded_report.catalog().unwrap();
             let union: BTreeSet<CredentialProvider> = creds
                 .iter()
                 .flatten()
                 .map(|credential| provider_from_u8(*credential))
                 .collect();
-            proptest::prop_assert_eq!(provisioned_set(&catalog, "shell"), union.clone());
-            proptest::prop_assert_eq!(provisioned_set(&catalog, "t1"), union);
+            proptest::prop_assert_eq!(provisioned_set(catalog, "shell"), union.clone());
+            proptest::prop_assert_eq!(provisioned_set(catalog, "t1"), union);
         }
 
         /// **P1.** The scoped fixed point against an independent
@@ -15837,7 +16097,8 @@ project config before trusting the file (fixing the mode does not establish auth
             if !project.is_empty() {
                 fixture.project(&render_tier('p', &project));
             }
-            let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = fixture.load().unwrap();
+            let catalog = loaded_report.catalog().unwrap();
 
             let user_reach = saturation_reach(&user);
             let project_reach = saturation_reach(&project);
@@ -15857,7 +16118,7 @@ project config before trusting the file (fixing the mode does not establish auth
                 verbs.push(format!("t{index}"));
             }
             verbs.push("shell".to_string());
-            proptest::prop_assert_eq!(verbs_of(&catalog), verbs);
+            proptest::prop_assert_eq!(verbs_of(catalog), verbs);
 
             for (index, reach) in user_reach.iter().enumerate() {
                 let name = if index < project.len() {
@@ -15867,35 +16128,35 @@ project config before trusting the file (fixing the mode does not establish auth
                 };
                 let (providers, names, persist) = expected_facets('u', &user, reach);
                 proptest::prop_assert_eq!(
-                    provisioned_set(&catalog, &name),
+                    provisioned_set(catalog, &name),
                     providers,
                     "user {}",
                     name
                 );
                 proptest::prop_assert_eq!(
-                    names_of(&catalog, &name).into_iter().collect::<BTreeSet<_>>(),
+                    names_of(catalog, &name).into_iter().collect::<BTreeSet<_>>(),
                     names,
                     "user {} requested names",
                     name
                 );
-                proptest::prop_assert_eq!(persist_of(&catalog, &name), persist, "user {}", name);
+                proptest::prop_assert_eq!(persist_of(catalog, &name), persist, "user {}", name);
             }
             for (index, reach) in project_reach.iter().enumerate() {
                 let name = format!("t{index}");
                 let (providers, names, persist) = expected_facets('p', &project, reach);
                 proptest::prop_assert_eq!(
-                    provisioned_set(&catalog, &name),
+                    provisioned_set(catalog, &name),
                     providers,
                     "project {}",
                     name
                 );
                 proptest::prop_assert_eq!(
-                    names_of(&catalog, &name).into_iter().collect::<BTreeSet<_>>(),
+                    names_of(catalog, &name).into_iter().collect::<BTreeSet<_>>(),
                     names,
                     "project {} requested names",
                     name
                 );
-                proptest::prop_assert_eq!(persist_of(&catalog, &name), persist, "project {}", name);
+                proptest::prop_assert_eq!(persist_of(catalog, &name), persist, "project {}", name);
             }
         }
 
@@ -15954,15 +16215,16 @@ project config before trusting the file (fixing the mode does not establish auth
                 fixture
                     .user(&render_tier('u', &user))
                     .project(&project_body);
-                let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+                let loaded_report = fixture.load().unwrap();
+                let catalog = loaded_report.catalog().unwrap();
                 proptest::prop_assert_eq!(
-                    provisioned_set(&catalog, &root_name),
+                    provisioned_set(catalog, &root_name),
                     expected.0.clone(),
                     "{} providers",
                     variant
                 );
                 proptest::prop_assert_eq!(
-                    names_of(&catalog, &root_name)
+                    names_of(catalog, &root_name)
                         .into_iter()
                         .collect::<BTreeSet<_>>(),
                     expected.1.clone(),
@@ -15970,7 +16232,7 @@ project config before trusting the file (fixing the mode does not establish auth
                     variant
                 );
                 proptest::prop_assert_eq!(
-                    persist_of(&catalog, &root_name),
+                    persist_of(catalog, &root_name),
                     expected.2.clone(),
                     "{} paths",
                     variant
@@ -15979,8 +16241,8 @@ project config before trusting the file (fixing the mode does not establish auth
                     let (providers, _, persist) =
                         expected_facets('u', &user, &saturation_reach(&user)[0]);
                     // The project owns the bare `t0`; the user's is `home:t0`.
-                    proptest::prop_assert_eq!(provisioned_set(&catalog, "home:t0"), providers);
-                    proptest::prop_assert_eq!(persist_of(&catalog, "home:t0"), persist);
+                    proptest::prop_assert_eq!(provisioned_set(catalog, "home:t0"), providers);
+                    proptest::prop_assert_eq!(persist_of(catalog, "home:t0"), persist);
                 }
             }
         }
@@ -16019,7 +16281,8 @@ project config before trusting the file (fixing the mode does not establish auth
             fixture
                 .user(&body)
                 .project("[[tools]]\nname = \"sibling\"\ncommand = \"project-sibling\"\ncredentials = [\"copilot\"]\npersist = [\"p-path-0\"]\n");
-            let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = fixture.load().unwrap();
+            let catalog = loaded_report.catalog().unwrap();
 
             // #749: an omitted `tools` and `tools = []` are the same empty list,
             // so the shell's own facets are exactly its own declaration's — no
@@ -16031,8 +16294,8 @@ project config before trusting the file (fixing the mode does not establish auth
             }
             // E3: a user-declared `shell` is qualified, so its own facets are read
             // at `home:shell` and the bare verb is the shipped fallback.
-            proptest::prop_assert_eq!(provisioned_set(&catalog, "home:shell"), provisioned);
-            proptest::prop_assert_eq!(persist_of(&catalog, "home:shell"), vec!["u-path-0"]);
+            proptest::prop_assert_eq!(provisioned_set(catalog, "home:shell"), provisioned);
+            proptest::prop_assert_eq!(persist_of(catalog, "home:shell"), vec!["u-path-0"]);
             proptest::prop_assert!(catalog.has_shell_fallback());
         }
 
@@ -16051,10 +16314,7 @@ project config before trusting the file (fixing the mode does not establish auth
             fixture
                 .user("[[tools]]\nname = \"root\"\ncommand = \"root\"\ntools = [\"t0\"]\n")
                 .project(&render_tier('p', &definitions));
-            let error = format!(
-                "{:#}",
-                fixture.load().unwrap().into_launch_catalog().unwrap_err()
-            );
+            let error = catalog_error_chain(&fixture.load().unwrap());
             proptest::prop_assert!(
                 error.contains("names no tool in this configuration file"),
                 "{}",
@@ -16080,10 +16340,7 @@ project config before trusting the file (fixing the mode does not establish auth
             fixture
                 .user(&render_tier('u', &definitions))
                 .project("[[tools]]\nname = \"root\"\ncommand = \"root\"\ntools = [\"t0\"]\n");
-            let error = format!(
-                "{:#}",
-                fixture.load().unwrap().into_launch_catalog().unwrap_err()
-            );
+            let error = catalog_error_chain(&fixture.load().unwrap());
             proptest::prop_assert!(
                 error.contains("names no tool in this configuration file"),
                 "{}",
@@ -16110,11 +16367,12 @@ project config before trusting the file (fixing the mode does not establish auth
                 "[[tools]]\nname = \"root\"\ncommand = \"root\"\ntools = [\"t0\"]\n{}",
                 render_tier('u', &definitions)
             ));
-            let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = fixture.load().unwrap();
+            let catalog = loaded_report.catalog().unwrap();
             let (providers, _, persist) =
                 expected_facets('u', &definitions, &saturation_reach(&definitions)[0]);
-            proptest::prop_assert_eq!(provisioned_set(&catalog, "root"), providers);
-            proptest::prop_assert_eq!(persist_of(&catalog, "root"), persist);
+            proptest::prop_assert_eq!(provisioned_set(catalog, "root"), providers);
+            proptest::prop_assert_eq!(persist_of(catalog, "root"), persist);
         }
 
         /// **V1 (the erased-build half).** The overlap predicate is symmetric,
@@ -16394,8 +16652,8 @@ project config before trusting the file (fixing the mode does not establish auth
             f.project.as_path(),
             "the project's authorization is the winner"
         );
-        let catalog = report.into_launch_catalog().unwrap();
-        let winner = entry_of(&catalog, "t").tool();
+        let catalog = report.catalog().unwrap();
+        let winner = entry_of(catalog, "t").tool();
         assert_eq!(
             winner
                 .network_requests()
@@ -16428,7 +16686,8 @@ project config before trusting the file (fixing the mode does not establish auth
             if tier != 0 {
                 f.project(&project_body);
             }
-            let before = f.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = f.load().unwrap();
+            let before = loaded_report.catalog().unwrap();
             let with = body
                 .replace(
                     "command = \"a\"",
@@ -16453,7 +16712,8 @@ project config before trusting the file (fixing the mode does not establish auth
                     );
                 f.project(&project_with);
             }
-            let after = f.load().unwrap().into_launch_catalog().unwrap();
+            let loaded_report = f.load().unwrap();
+            let after = loaded_report.catalog().unwrap();
             assert_eq!(before.entries.len(), after.entries.len());
             for (a, b) in before.entries.iter().zip(&after.entries) {
                 assert_eq!(a.provisioned(), b.provisioned());
@@ -16720,7 +16980,7 @@ project config before trusting the file (fixing the mode does not establish auth
 
     /// The launch verbs a report offers, before the `shell` fallback is added.
     fn launch_names(report: &ConfigReport) -> Vec<String> {
-        report.resolved().labels().map(str::to_owned).collect()
+        report.declarations().labels().map(str::to_owned).collect()
     }
 
     fn image_ref(image: Option<&ConfiguredImage>) -> Option<&str> {
@@ -16860,24 +17120,24 @@ project config before trusting the file (fixing the mode does not establish auth
         // #749: two sources declare `u` (the default user config is one), so the
         // bare spelling is refused naming both and each definition stays
         // reachable through its own qualified spelling.
-        let catalog = report.into_launch_catalog().expect("catalog");
+        let catalog = report.catalog().expect("catalog");
         let conflict = catalog
             .name_conflict("u")
             .expect("a user/source name collision is a conflict");
         assert!(conflict.refusal().to_string().contains("home:u"));
         assert!(conflict.refusal().to_string().contains("repo:u"));
-        assert_eq!(entry_of(&catalog, "repo:u").tool().command(), "repo-u");
-        assert_eq!(entry_of(&catalog, "home:u").tool().command(), "u");
+        assert_eq!(entry_of(catalog, "repo:u").tool().command(), "repo-u");
+        assert_eq!(entry_of(catalog, "home:u").tool().command(), "u");
         // The source's own `u` is what its own reference resolves to, so the
         // repo facet — not the user one — is inherited.
-        let provisioned: Vec<String> = entry_of(&catalog, "repo")
+        let provisioned: Vec<String> = entry_of(catalog, "repo")
             .persist()
             .iter()
             .map(|path| path.as_path().display().to_string())
             .collect();
         assert_eq!(provisioned, ["repo-path"]);
         assert_eq!(
-            entry_of(&catalog, "repo").tool().origin(),
+            entry_of(catalog, "repo").tool().origin(),
             &ToolOrigin::Source {
                 alias: crate::config_sources::SourceAlias::for_test("repo"),
                 file: repo.clone(),
@@ -16902,10 +17162,7 @@ project config before trusting the file (fixing the mode does not establish auth
         let report = f
             .with_project(&sources_block(&[HOME_SOURCE, REPO_SOURCE]))
             .expect("load");
-        let error = format!(
-            "{:#}",
-            report.into_launch_catalog().expect_err("cross-file")
-        );
+        let error = format!("{:#}", report.catalog().expect_err("cross-file"));
         assert!(
             error.contains("declared in user config"),
             "the repo tool's miss reports the user file: {error}"
@@ -16921,10 +17178,7 @@ project config before trusting the file (fixing the mode does not establish auth
         let report = f
             .with_project(&sources_block(&[HOME_SOURCE, REPO_SOURCE]))
             .expect("load");
-        let error = format!(
-            "{:#}",
-            report.into_launch_catalog().expect_err("cross-file")
-        );
+        let error = format!("{:#}", report.catalog().expect_err("cross-file"));
         assert!(
             error.contains("declared in source repo"),
             "the user tool's miss reports the source: {error}"
@@ -17046,7 +17300,7 @@ project config before trusting the file (fixing the mode does not establish auth
             .with_project(&sources_block(&[REPO_SOURCE]))
             .expect("a declaration loads");
         assert!(report.user_network().is_none());
-        assert!(report.resolved().labels().any(|label| label == "t"));
+        assert!(report.declarations().labels().any(|label| label == "t"));
 
         // #738 P3 inverts these two arms: a sourced file's set tables are inert
         // declarations now, so the file loads and grants nothing. Each arm also
@@ -17097,7 +17351,7 @@ project config before trusting the file (fixing the mode does not establish auth
             .with_project(&sources_block(&[REPO_SOURCE]))
             .expect("a sourced tool's mounts is inert, not authority");
         assert!(
-            report.resolved().labels().any(|label| label == "u"),
+            report.declarations().labels().any(|label| label == "u"),
             "a sourced declaration is a launch verb even when nothing authorizes it (#749)"
         );
     }
@@ -17340,7 +17594,7 @@ project config before trusting the file (fixing the mode does not establish auth
             image_ref(report.images().user()),
             Some("localhost:1/home:latest")
         );
-        let catalog = report.into_launch_catalog().expect("the catalog builds");
+        let catalog = report.catalog().expect("the catalog builds");
         let entry = catalog
             .as_slice()
             .iter()
@@ -17754,10 +18008,10 @@ project config before trusting the file (fixing the mode does not establish auth
             ))
             .expect("the shadowed pair loads");
         assert_eq!(report.conflicts().len(), 1, "one shadow is reported");
-        let catalog = report.into_launch_catalog().unwrap();
-        assert_eq!(entry_of(&catalog, "lint").tool().command(), "project-lint");
+        let catalog = report.catalog().unwrap();
+        assert_eq!(entry_of(catalog, "lint").tool().command(), "project-lint");
         assert_eq!(
-            entry_of(&catalog, "repo:lint").tool().command(),
+            entry_of(catalog, "repo:lint").tool().command(),
             "repo-lint",
             "the sourced definition keeps its qualified spelling"
         );
@@ -17788,7 +18042,7 @@ project config before trusting the file (fixing the mode does not establish auth
                 source_table("two", &two, false, true)
             ))
             .expect("a bare-name conflict is not a load error");
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         let conflict = catalog
             .name_conflict("lint")
             .expect("two sources leave the bare name in conflict");
@@ -17815,8 +18069,8 @@ project config before trusting the file (fixing the mode does not establish auth
                 .all(|entry| entry.label() != "lint"),
             "no entry may claim a name in conflict"
         );
-        assert_eq!(entry_of(&catalog, "one:lint").tool().command(), "one-lint");
-        assert_eq!(entry_of(&catalog, "two:lint").tool().command(), "two-lint");
+        assert_eq!(entry_of(catalog, "one:lint").tool().command(), "one-lint");
+        assert_eq!(entry_of(catalog, "two:lint").tool().command(), "two-lint");
     }
 
     /// #749: the renamed fifth trigger is still a presence trigger. A symlinked
@@ -18782,9 +19036,10 @@ project config before trusting the file (fixing the mode does not establish auth
         f.project(&tool(
             "name = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\", \"/p:/p:ro\"]\n",
         ));
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(guest_mounts(&catalog, "t"), ["/u", "/p"]);
-        let origins: Vec<String> = entry_of(&catalog, "t")
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(guest_mounts(catalog, "t"), ["/u", "/p"]);
+        let origins: Vec<String> = entry_of(catalog, "t")
             .mounts()
             .requests()
             .map(|request| request.origin.to_string())
@@ -19652,9 +19907,9 @@ project config before trusting the file (fixing the mode does not establish auth
         let report = f
             .with_project("[[tools]]\nname = \"mine\"\ncommand = \"mine\"\n")
             .expect("a verified user config that declares default_tools loads");
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi],
             "the declared default grants"
         );
@@ -20033,9 +20288,9 @@ project config before trusting the file (fixing the mode does not establish auth
         );
         // Both tiers' tool lists, including the lexical `..` that is kept as
         // written (G12): the declared spelling is not silently normalized.
-        let catalog = report.into_launch_catalog().expect("the catalog builds");
+        let catalog = report.catalog().expect("the catalog builds");
         let hosts = |name: &str| -> Vec<String> {
-            entry_of(&catalog, name)
+            entry_of(catalog, name)
                 .mounts()
                 .requests()
                 .map(|request| request.mount.host.display().to_string())
@@ -20313,15 +20568,14 @@ project config before trusting the file (fixing the mode does not establish auth
         let one = f.write_repo("one.toml", &granting("helper", "openai"));
         // The positive control: the same choice, with nothing consuming it,
         // loads and leaves the source's own verb reachable.
-        let catalog = f
+        let loaded_report = f
             .with_project(&format!(
                 "use_tools = [\"one:helper\"]\n{}",
                 source_table("one", &one, false, true)
             ))
-            .expect("a valid unused choice loads")
-            .into_launch_catalog()
-            .expect("the catalog builds");
-        assert_eq!(entry_of(&catalog, "one:helper").tool().command(), "helper");
+            .expect("a valid unused choice loads");
+        let catalog = loaded_report.catalog().expect("the catalog builds");
+        assert_eq!(entry_of(catalog, "one:helper").tool().command(), "helper");
         // A choice naming no tool that source declares is a config error even
         // when no `default_tools` entry asks for it.
         let error = format!(
@@ -20372,11 +20626,10 @@ project config before trusting the file (fixing the mode does not establish auth
 
         // 1. A qualified entry under a conflicting bare name grants the named
         //    source's definition; the bare name itself stays in conflict.
-        let catalog = f
+        let loaded_report = f
             .with_project(&format!("default_tools = [\"two:helper\"]\n{sources}"))
-            .expect("a qualified default entry loads")
-            .into_launch_catalog()
-            .expect("the catalog builds");
+            .expect("a qualified default entry loads");
+        let catalog = loaded_report.catalog().expect("the catalog builds");
         assert!(
             catalog.name_conflict("helper").is_some(),
             "the bare name is still a conflict"
@@ -20409,13 +20662,12 @@ project config before trusting the file (fixing the mode does not establish auth
 
         // 3. The positive control: the bare entry the project's `use_tools`
         //    settles resolves through the same source.
-        let catalog = f
+        let loaded_report = f
             .with_project(&format!(
                 "default_tools = [\"helper\"]\nuse_tools = [\"two:helper\"]\n{sources}"
             ))
-            .expect("the settled bare entry loads")
-            .into_launch_catalog()
-            .expect("the catalog builds");
+            .expect("the settled bare entry loads");
+        let catalog = loaded_report.catalog().expect("the catalog builds");
         assert_eq!(
             catalog
                 .direct_defaults()
@@ -20463,13 +20715,10 @@ project config before trusting the file (fixing the mode does not establish auth
             granting("helper", "anthropic"),
             source_table("one", &path, true, true)
         );
-        let catalog = f
-            .with_project(&project)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = f.with_project(&project).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::Anthropic]
         );
     }
@@ -20486,13 +20735,10 @@ project config before trusting the file (fixing the mode does not establish auth
             source_table("one", &one, true, true),
             source_table("two", &two, true, true)
         );
-        let catalog = f
-            .with_project(&project)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = f.with_project(&project).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi],
             "the choice picks two's definition and nothing else"
         );
@@ -20507,13 +20753,10 @@ project config before trusting the file (fixing the mode does not establish auth
             "default_tools = [\"helper\"]\n{}",
             source_table("one", &one, true, true)
         );
-        let catalog = f
-            .with_project(&project)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = f.with_project(&project).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi]
         );
     }
@@ -20553,13 +20796,10 @@ project config before trusting the file (fixing the mode does not establish auth
             source_table("one", &one, true, true),
             source_table("two", &two, true, true)
         );
-        let catalog = f
-            .with_project(&project)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report = f.with_project(&project).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi]
         );
 
@@ -20588,14 +20828,14 @@ project config before trusting the file (fixing the mode does not establish auth
         let report = f
             .with_project(&source_table("one", &one, true, false))
             .expect("a disallowed source loads");
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new(),
             "an allow = false source adopts no default"
         );
         assert_eq!(
-            provisioned_of(&catalog, "one:helper"),
+            provisioned_of(catalog, "one:helper"),
             vec![CredentialProvider::OpenAi],
             "its declaration is still a launch verb"
         );
@@ -20611,10 +20851,11 @@ project config before trusting the file (fixing the mode does not establish auth
             "default_tools = [\"helper\"]\n{}",
             granting("helper", "openai")
         ));
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback(), "no declaration names shell");
-        assert_eq!(provisioned_of(&catalog, "shell"), vec![OpenAi]);
-        assert_eq!(provisioned_of(&catalog, "helper"), vec![OpenAi]);
+        assert_eq!(provisioned_of(catalog, "shell"), vec![OpenAi]);
+        assert_eq!(provisioned_of(catalog, "helper"), vec![OpenAi]);
 
         // A **project** shell is the affordance itself (E3: only a project
         // declaration or the fallback may take the bare route).
@@ -20624,9 +20865,10 @@ project config before trusting the file (fixing the mode does not establish auth
             granting("helper", "openai")
         ));
         fixture.project("[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(!catalog.has_shell_fallback());
-        assert_eq!(provisioned_of(&catalog, "shell"), vec![OpenAi]);
+        assert_eq!(provisioned_of(catalog, "shell"), vec![OpenAi]);
 
         // A user shell is qualified; the fallback keeps the bare verb and the
         // default lands there instead.
@@ -20635,17 +20877,18 @@ project config before trusting the file (fixing the mode does not establish auth
             "default_tools = [\"helper\"]\n{}\n[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n",
             granting("helper", "openai")
         ));
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(catalog.has_shell_fallback());
         assert!(matches!(
-            entry_of(&catalog, "shell").tool().origin(),
+            entry_of(catalog, "shell").tool().origin(),
             ToolOrigin::BuiltIn
         ));
         assert_eq!(
-            provisioned_of(&catalog, "home:shell"),
+            provisioned_of(catalog, "home:shell"),
             Vec::<CredentialProvider>::new()
         );
-        assert_eq!(provisioned_of(&catalog, "shell"), vec![OpenAi]);
+        assert_eq!(provisioned_of(catalog, "shell"), vec![OpenAi]);
     }
 
     /// Route, not name (#749 F6/E12): a uniquely named sourced `shell` keeps its
@@ -20668,12 +20911,9 @@ project config before trusting the file (fixing the mode does not establish auth
             "default_tools = [\"helper\"]\n{}",
             source_table("one", &one, true, true)
         );
-        let catalog = f
-            .with_project(&project)
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
-        let sourced = entry_of(&catalog, "one:shell");
+        let loaded_report = f.with_project(&project).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        let sourced = entry_of(catalog, "one:shell");
         assert_eq!(
             sourced.provisioned().iter().collect::<Vec<_>>(),
             [CredentialProvider::Copilot]
@@ -20691,13 +20931,13 @@ project config before trusting the file (fixing the mode does not establish auth
             catalog.has_shell_fallback(),
             "a sourced `shell` must not suppress the fallback"
         );
-        let fallback = entry_of(&catalog, "shell");
+        let fallback = entry_of(catalog, "shell");
         assert!(
             matches!(fallback.tool().origin(), ToolOrigin::BuiltIn),
             "the bare verb reached a declaration, not the fallback"
         );
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi],
             "the fallback is the affordance, so it receives the project's default"
         );
@@ -20705,15 +20945,16 @@ project config before trusting the file (fixing the mode does not establish auth
         // project's or the fallback's (E3/F6).
         let fixture = Fixture::new();
         fixture.user("[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert!(
             catalog.has_shell_fallback(),
             "a user `shell` must not suppress the fallback"
         );
-        entry_of(&catalog, "home:shell");
+        entry_of(catalog, "home:shell");
         assert!(
             matches!(
-                entry_of(&catalog, "shell").tool().origin(),
+                entry_of(catalog, "shell").tool().origin(),
                 ToolOrigin::BuiltIn
             ),
             "the bare verb is the fallback, not the user declaration"
@@ -20737,34 +20978,34 @@ project config before trusting the file (fixing the mode does not establish auth
                 "two.toml",
                 "[[tools]]\nname = \"shell\"\ncommand = \"two-shell\"\n",
             );
-            let catalog = f
+            let loaded_report = f
                 .with_project(&format!(
                     "{}{}",
                     source_table("one", &one, false, true),
                     source_table("two", &two, false, true)
                 ))
-                .expect("two sourced shells load")
-                .into_launch_catalog()
-                .expect("the catalog builds");
-            (catalog, "one:shell", "two:shell")
+                .expect("two sourced shells load");
+            assert!(loaded_report.catalog().is_ok(), "the catalog builds");
+            (loaded_report, "one:shell", "two:shell")
         };
-        let (catalog, first, second) = two_sources();
+        let (loaded_report, first, second) = two_sources();
+        let catalog = loaded_report.catalog().expect("the catalog builds");
         assert!(
             catalog.has_shell_fallback(),
             "E3: the bare `shell` route is the fallback when sources collide"
         );
         assert!(
             matches!(
-                entry_of(&catalog, "shell").tool().origin(),
+                entry_of(catalog, "shell").tool().origin(),
                 ToolOrigin::BuiltIn
             ),
             "the bare verb is the fallback, not a sourced declaration"
         );
-        assert_eq!(entry_of(&catalog, first).tool().command(), "one-shell");
-        assert_eq!(entry_of(&catalog, second).tool().command(), "two-shell");
+        assert_eq!(entry_of(catalog, first).tool().command(), "one-shell");
+        assert_eq!(entry_of(catalog, second).tool().command(), "two-shell");
         // The debug build's clap assertions are the whole point: this must not
         // panic with "command name `shell` is duplicated".
-        let mut command = crate::cli::build_command(&Catalog::Ready(catalog));
+        let mut command = crate::cli::build_command(loaded_report.catalog());
         command.build();
         let names: Vec<&str> = command
             .get_subcommands()
@@ -20782,31 +21023,30 @@ project config before trusting the file (fixing the mode does not establish auth
             "repo.toml",
             "[[tools]]\nname = \"shell\"\ncommand = \"repo-shell\"\n",
         );
-        let catalog = f
+        let loaded_report = f
             .with_project(&format!(
                 "{}{}",
                 sources_block(&[HOME_SOURCE]),
                 source_table("repo", &repo, false, true)
             ))
-            .expect("a user and a sourced shell load")
-            .into_launch_catalog()
-            .expect("the catalog builds");
+            .expect("a user and a sourced shell load");
+        let catalog = loaded_report.catalog().expect("the catalog builds");
         assert!(
             matches!(
-                entry_of(&catalog, "shell").tool().origin(),
+                entry_of(catalog, "shell").tool().origin(),
                 ToolOrigin::BuiltIn
             ),
             "a user `shell` does not take the bare route from the fallback"
         );
         assert_eq!(
-            entry_of(&catalog, "home:shell").tool().command(),
+            entry_of(catalog, "home:shell").tool().command(),
             "home-shell"
         );
         assert_eq!(
-            entry_of(&catalog, "repo:shell").tool().command(),
+            entry_of(catalog, "repo:shell").tool().command(),
             "repo-shell"
         );
-        crate::cli::build_command(&Catalog::Ready(catalog)).debug_assert();
+        crate::cli::build_command(loaded_report.catalog()).debug_assert();
     }
 
     /// #749 T5: the shell's own persist list and the granted `default_tools`
@@ -20821,10 +21061,7 @@ project config before trusting the file (fixing the mode does not establish auth
              [[tools]]\nname = \"shell\"\ncommand = \"bash\"\npersist = [\"shared\"]\n\
              [[tools]]\nname = \"helper\"\ncommand = \"helper\"\npersist = [\"shared/nested\"]\n",
         );
-        let error = format!(
-            "{:#}",
-            fixture.load().unwrap().into_launch_catalog().unwrap_err()
-        );
+        let error = catalog_error_chain(&fixture.load().unwrap());
         assert!(
             error.contains("overlaps"),
             "the merged pair is one claim set: {error}"
@@ -20840,8 +21077,9 @@ project config before trusting the file (fixing the mode does not establish auth
              [[tools]]\nname = \"shell\"\ncommand = \"bash\"\npersist = [\"own\"]\n\
              [[tools]]\nname = \"helper\"\ncommand = \"helper\"\npersist = [\"nested/helper\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(persist_of(&catalog, "shell"), ["own", "nested/helper"]);
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(persist_of(catalog, "shell"), ["own", "nested/helper"]);
     }
 
     /// #749 E2 (revised) with E5: the shipped definitions are a **shell
@@ -20853,12 +21091,13 @@ project config before trusting the file (fixing the mode does not establish auth
         // 1. A declared name beats a shipped one: the declaration is the verb.
         let fixture = Fixture::new();
         fixture.user("[[tools]]\nname = \"pi\"\ncommand = \"user-pi\"\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert_eq!(verbs_of(&catalog), ["pi", "shell"]);
-        assert_eq!(entry_of(&catalog, "pi").tool().command(), "user-pi");
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert_eq!(verbs_of(catalog), ["pi", "shell"]);
+        assert_eq!(entry_of(catalog, "pi").tool().command(), "user-pi");
         assert!(
             matches!(
-                entry_of(&catalog, "shell").tool().origin(),
+                entry_of(catalog, "shell").tool().origin(),
                 ToolOrigin::BuiltIn
             ),
             "and the bare shell verb is the shipped fallback"
@@ -20926,9 +21165,10 @@ project config before trusting the file (fixing the mode does not establish auth
             "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\ntools = [\"codex\"]\n\
              [[tools]]\nname = \"codex\"\ncommand = \"codex\"\ncredentials = [\"openai\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "pi"),
+            provisioned_of(catalog, "pi"),
             vec![CredentialProvider::OpenAi]
         );
     }
@@ -20943,12 +21183,13 @@ project config before trusting the file (fixing the mode does not establish auth
             "[[tools]]\nname = \"shell\"\ncommand = \"zsh\"\n\
              [[tools]]\nname = \"claude\"\ncommand = \"claude\"\ncredentials = [\"anthropic\"]\n",
         );
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             Vec::<CredentialProvider>::new()
         );
-        assert_eq!(provisioned_of(&catalog, "claude"), vec![Anthropic]);
+        assert_eq!(provisioned_of(catalog, "claude"), vec![Anthropic]);
     }
 
     /// #749 E8/E10: a granted default whose declaring read failed does not shrink
@@ -20960,12 +21201,9 @@ project config before trusting the file (fixing the mode does not establish auth
         write_file(&target, &granting("pi", "openai"));
         std::os::unix::fs::symlink(&target, &fixture.user).unwrap();
         fixture.project("default_tools = [\"pi\"]\n");
-        let catalog = fixture
-            .load()
-            .expect("a tools-only dotfile still loads")
-            .into_launch_catalog()
-            .unwrap();
-        let shell = entry_of(&catalog, "shell");
+        let loaded_report = fixture.load().expect("a tools-only dotfile still loads");
+        let catalog = loaded_report.catalog().unwrap();
+        let shell = entry_of(catalog, "shell");
         let trust = shell
             .launch_trust()
             .expect("the grant carries its contributor's measured verdict");
@@ -20978,10 +21216,11 @@ project config before trusting the file (fixing the mode does not establish auth
         let fixture = Fixture::new();
         fixture.user(&granting("pi", "openai"));
         fixture.project("default_tools = [\"pi\"]\n");
-        let catalog = fixture.load().unwrap().into_launch_catalog().unwrap();
-        assert!(entry_of(&catalog, "shell").launch_trust().is_none());
+        let loaded_report = fixture.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        assert!(entry_of(catalog, "shell").launch_trust().is_none());
         assert_eq!(
-            provisioned_of(&catalog, "shell"),
+            provisioned_of(catalog, "shell"),
             vec![CredentialProvider::OpenAi]
         );
     }
@@ -21162,8 +21401,8 @@ project config before trusting the file (fixing the mode does not establish auth
         );
 
         // The tool facet: `rt` launches as `repo:rt` and binds repo's set.
-        let catalog = report.into_launch_catalog().unwrap();
-        let facet = mount_triples(entry_of(&catalog, "repo:rt").mounts());
+        let catalog = report.catalog().unwrap();
+        let facet = mount_triples(entry_of(catalog, "repo:rt").mounts());
         assert!(
             facet.iter().any(|(guest, host, origin)| guest == "/g/repo"
                 && host == "/repo/agent"
@@ -21271,8 +21510,8 @@ project config before trusting the file (fixing the mode does not establish auth
             .f
             .with_project(&project)
             .unwrap_or_else(|error| panic!("{error:#}"));
-        let catalog = report.into_launch_catalog().unwrap();
-        let facet = mount_triples(entry_of(&catalog, "pin:pt").mounts());
+        let catalog = report.catalog().unwrap();
+        let facet = mount_triples(entry_of(catalog, "pin:pt").mounts());
         assert!(
             facet
                 .iter()
@@ -21516,9 +21755,9 @@ project config before trusting the file (fixing the mode does not establish auth
                 .collect::<Vec<_>>(),
             [("/g/p", "/p/agent")]
         );
-        let catalog = report.into_launch_catalog().unwrap();
+        let catalog = report.catalog().unwrap();
         assert_eq!(
-            mount_triples(entry_of(&catalog, "t").mounts())
+            mount_triples(entry_of(catalog, "t").mounts())
                 .iter()
                 .map(|(guest, _, _)| guest.as_str())
                 .collect::<Vec<_>>(),
@@ -21558,9 +21797,10 @@ project config before trusting the file (fixing the mode does not establish auth
             "[[tools]]\nname = \"t\"\ncommand = \"t\"\nmounts = [\"set:agent\"]\n\
              [mount_sets]\nagent = [\"/p/p:/g/p:ro\"]\n",
         );
-        let catalog = f.load().unwrap().into_launch_catalog().unwrap();
-        let facet = entry_of(&catalog, "t").mounts();
-        assert_eq!(guest_mounts(&catalog, "t"), ["/g/p"]);
+        let loaded_report = f.load().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
+        let facet = entry_of(catalog, "t").mounts();
+        assert_eq!(guest_mounts(catalog, "t"), ["/g/p"]);
         let origin = facet.requests().next().unwrap().origin.to_string();
         assert!(
             origin.starts_with("mount_sets[\"agent\"][0] in"),

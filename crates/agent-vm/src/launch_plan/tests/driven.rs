@@ -331,7 +331,7 @@ pub(super) fn dir_contains(root: &std::path::Path, name: &str, contents: &str) -
 fn a_help_argv_fails_this_case_instead_of_ending_the_binary() {
     let env = TestEnv::new();
     let paths = crate::config::ConfigPaths::for_test_captured(env.home.clone(), &env.project);
-    let config = crate::config::load(&paths);
+    let config = crate::config::load_for_dispatch(&paths);
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::cli::parse_from_refusing_exit(["agent-vm", "--help"], config)
     }));

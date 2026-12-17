@@ -23,7 +23,6 @@ mod config_sources;
 #[cfg(test)]
 mod cpu_evidence;
 mod credential_env;
-mod credential_injection;
 mod credential_provider;
 mod credential_resolver;
 mod credential_secretspec;
@@ -49,6 +48,9 @@ mod guest_home;
 mod guest_paths;
 mod host_cli;
 mod host_credential;
+mod host_credential_source;
+mod host_environment;
+mod host_identity;
 mod host_paths;
 mod host_signals;
 mod ignores;
@@ -66,6 +68,7 @@ mod image_requests;
 mod image_staging;
 mod intercept_hook;
 mod launch_build;
+mod launch_credentials;
 mod launch_mounts;
 mod launch_notice;
 mod launch_plan;
@@ -93,6 +96,7 @@ mod pull_progress;
 mod refusal;
 mod resources;
 mod run;
+mod runtime;
 mod secret;
 mod secret_bytes;
 mod secret_store;
@@ -115,10 +119,11 @@ mod upgrade;
 mod user;
 mod user_network;
 mod utc;
+mod wire_log_guard;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use cli::{Cmd, Dispatch};
+use cli::{AsyncRuntimeDispatch, Dispatch, PreRuntimeDispatch};
 
 fn main() -> Result<()> {
     // Debug builds only: act as the fake `secretspec serve --read-only` endpoint
@@ -129,65 +134,27 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     init_tracing();
-    // Config is discovered and loaded *before* parsing, because the resolved
-    // tool catalog determines which subcommands exist. The result is carried
-    // as data, not `?`-propagated: a broken config must not break `doctor`
-    // (the tool you use to diagnose it), nor `clipboard`/`_intercept-hook`
-    // (which run *inside* the guest). See `cli::parse_from`.
+    // Route resolution classifies validated config-free built-ins before any
+    // discovery/load; every other route discovers once, loads once, gates only
+    // a typed pin refusal, and parses the carried state into a phase-partitioned
+    // `Dispatch` (#879).
     //
-    // One project capture at process entry feeds both config discovery and every
-    // command that consumes both the catalog and a project (ADR-0073 D2), so a
-    // cwd rename cannot split catalog identity from pin/launch identity.
-    // One capture per pass: handed beside that pass's `Dispatch` to
-    // `run_dispatch`. A re-exec below starts a *new* pass with its own capture.
+    // One project capture at process entry feeds config discovery, pins, config
+    // show's header and every command that consumes both catalog and project
+    // (ADR-0073 D2), so a cwd rename cannot split catalog identity from
+    // pin/launch identity. A re-exec below starts a *new* pass with its own
+    // capture.
     #[allow(clippy::disallowed_methods)]
     let project = project::ProjectDir::capture();
-    // The argv is kept alive across the pin gate: the gate asks the real CLI
-    // preflight what the route is, and the reloaded configuration is what
-    // `parse_from` consumes afterwards.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let paths = project
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error:#}"))
-        .and_then(config::ConfigPaths::discover);
-    let config = match paths.as_ref() {
-        Ok(paths) => config::load_for_dispatch(paths),
-        Err(error) => Err(config::LoadFailure::from(anyhow::anyhow!("{error:#}"))),
-    };
-    // The pin gate: between the load and the parse, because the *typed* refusal
-    // it consumes is the load's, and because only a route the real preflight
-    // accepts as a launch may be asked to review and approve one (D3/B3). A
-    // non-launch route reaches no prompt, creates no lock and writes no pin
-    // state: the refusal is returned exactly as the load produced it, keeping
-    // the `dockerfile` classification its own read produced (R20/R21).
-    //
-    // The route preflight is told what the pending approvals could still change
-    // about the catalog: with no pending `allow = true` source, only verbs the
-    // parsed tiers already spell can dispatch after the reload.
-    let route = cli::preflight_unapproved_route(&argv, pins_cmd::verb_candidates(&config));
-    let config = pins_cmd::gate(config, route, paths.as_ref().ok());
-    // Captured before `parse_from` consumes the report; recorded only for a
-    // launch, and only once the parse has succeeded.
-    let active = config.as_ref().ok().and_then(pins_cmd::ActiveUpdates::of);
-    // The load's `dockerfile` classification survives a failed load: `setup` and
-    // bare `image pull` must not fall back while the project declares one. It is
-    // `None` for a successful load (the report carries the declaration) and for
-    // a document that never parsed (whose existing recovery applies, A9).
-    let declared = config
-        .as_ref()
-        .err()
-        .and_then(|failure| failure.slot().copied());
-    let config = match config {
-        Ok(report) => Ok(report),
-        Err(failure) => Err(failure.into_error()),
-    };
-    let dispatch = match cli::parse_from(argv, config) {
-        Ok(dispatch) => dispatch,
-        // Parse failures already know their status: clap's own formatter and
-        // status for a usage error, and 125 for a deferred direct configuration
-        // failure (#398).
+    let resolved = match cli::resolve::resolve(&argv, &project) {
+        Ok(resolved) => resolved,
         Err(error) => return Err(report_dispatch_failure(error, FailureStatus::Ordinary)),
     };
+    let dispatch = resolved.dispatch();
+    // The status policy of everything below depends on the route, resolved
+    // while it is still observable on the dispatch itself.
+    let consequence = failure_consequence(dispatch);
 
     // ADR-0087 R13/R20: one preflight immediately after a successful parse —
     // before herdr re-exec, active recording, credential capture, the MSB
@@ -196,88 +163,95 @@ fn main() -> Result<()> {
     // decides consent; `setup` decides its image and its Dockerfile pin the same
     // way, without ever prompting. Every refusal therefore happens before any
     // side effect, and always crosses the dispatch-status adapter.
-    let plan = match &dispatch {
-        Dispatch::Launch { images, args, .. } => {
+    let plan = match dispatch {
+        Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, args, .. }) => {
             let project = project
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             Some(
-                boot_plan::for_launch(args, images, project).map_err(|error| {
-                    report_dispatch_failure(error, failure_consequence(&dispatch))
-                })?,
+                boot_plan::for_launch(args, report.images(), project)
+                    .map_err(|error| report_dispatch_failure(error, consequence))?,
             )
         }
-        Dispatch::Builtin {
-            cmd: Cmd::Setup(args),
-            catalog,
-            images,
-            images_read,
-        } => {
+        Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Setup { args, config }) => {
             let project = project
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             Some(
-                boot_plan::for_setup(
-                    args,
-                    catalog,
-                    images,
-                    *images_read,
-                    declared.as_ref(),
-                    project,
-                )
-                .map_err(|error| report_dispatch_failure(error, FailureStatus::Ordinary))?,
+                boot_plan::for_setup(args, config, project)
+                    .map_err(|error| report_dispatch_failure(error, FailureStatus::Ordinary))?,
             )
         }
-        Dispatch::Builtin { .. } => None,
+        Dispatch::PreRuntime(_)
+        | Dispatch::MsbPassthrough(_)
+        | Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Image { .. }) => None,
     };
+
+    let mut reexec = |request: ReexecRequest<'_>, warning: &mut dyn std::io::Write| -> bool {
+        exec_with_pane_hint(
+            request.hint,
+            std::env::current_exe(),
+            std::env::args_os(),
+            warning,
+        );
+        false
+    };
+    run_after_parse(
+        resolved,
+        project,
+        plan,
+        &mut reexec,
+        &mut |dispatch, project, plan| run_dispatch(dispatch, project, plan),
+    )
+    .map_err(|error| report_dispatch_failure(error, consequence))
+}
+
+/// The hint-bearing re-exec request handed to the post-resolution seam.
+pub(crate) struct ReexecRequest<'a> {
+    pub(crate) hint: &'a config::PaneAgentHint,
+}
+
+/// Everything after resolution: boot plan in place, herdr re-exec, active
+/// recording, and dispatch. Separated so tests can observe ordering and the
+/// fake re-exec's success without replacing the test process.
+fn run_after_parse(
+    resolved: cli::resolve::Resolved,
+    project: Result<project::ProjectDir>,
+    plan: Option<boot_plan::BootPlan>,
+    reexec: &mut dyn FnMut(ReexecRequest<'_>, &mut dyn std::io::Write) -> bool,
+    run: &mut dyn FnMut(
+        Dispatch,
+        Result<project::ProjectDir>,
+        Option<boot_plan::BootPlan>,
+    ) -> Result<()>,
+) -> Result<()> {
+    // herdr labels a pane from the *exec-time* environment of the process it
+    // sees. Placed after the parse, so help, a usage error, a refusal and every
+    // built-in route reach no `execve`; before `record_active`, because a
+    // successful exec discards this pass's unrecorded activations. A project
+    // Dockerfile launch skips herdr re-exec: its consent question and staging
+    // admission already happened, and re-exec would discard them (R13).
     let project_dockerfile_launch = plan
         .as_ref()
         .is_some_and(boot_plan::BootPlan::is_project_dockerfile);
-
-    // herdr labels a pane from the *exec-time* environment of the process it
-    // sees, and the agent runs behind this launcher. So the label is applied
-    // here, by replacing this image with itself plus `HERDR_AGENT`: same PID,
-    // same terminal, same cwd, and no implicit forwarding into the assembled
-    // guest environment. Both the decision and the effect are host-only and are
-    // gated on the selected tool's **own** hint (never a folded closure): a
-    // launch labels its own pane.
-    //
-    // Placed after the parse, so help, a usage error, a refusal and every
-    // built-in route reach no `execve`; before `record_active`, because a
-    // successful exec discards this pass's unrecorded activations with the rest
-    // of it — the new image records its own from its own load. A failed exec
-    // falls through to exactly the path below.
-    // A project Dockerfile launch skips herdr re-exec: its consent question and
-    // staging admission already happened, and re-exec would discard them (R13).
     if !project_dockerfile_launch
         && let Some(hint) = reexec_hint(
-            selected_pane_hint(&dispatch),
+            selected_pane_hint(resolved.dispatch()),
             std::env::var_os("HERDR_ENV").as_deref(),
             std::env::var_os("HERDR_AGENT").as_deref(),
         )
+        && reexec(ReexecRequest { hint }, &mut std::io::stderr())
     {
-        exec_with_pane_hint(
-            hint,
-            std::env::current_exe(),
-            std::env::args_os(),
-            &mut std::io::stderr(),
-        );
+        return Ok(());
     }
 
-    // The status policy of everything below depends on the route, resolved
-    // while it is still observable on the dispatch itself.
-    let consequence = failure_consequence(&dispatch);
     // A launch that used an already-approved digest marks it active here: after
     // the parse, so a usage error or a non-launch route records nothing, and
     // best effort, so a store that refuses cannot fail a successful launch.
-    if dispatch.is_launch()
-        && let Some(active) = active
-        && let Err(error) = pins_cmd::record_active(paths.as_ref().ok(), &active)
-    {
-        eprintln!("{}", pins_cmd::record_active_warning(&error, &active));
+    if let Some(warning) = resolved.record_active() {
+        eprintln!("{warning}");
     }
-    run_dispatch(dispatch, project, plan, declared)
-        .map_err(|error| report_dispatch_failure(error, consequence))
+    run(resolved.into_dispatch(), project, plan)
 }
 
 /// The pane agent hint the selected dispatch would label the host's pane with.
@@ -290,10 +264,10 @@ fn main() -> Result<()> {
 /// `repo:shell` is not the affordance and can opt in with its own hint.
 fn selected_pane_hint(dispatch: &Dispatch) -> Option<&config::PaneAgentHint> {
     match dispatch {
-        Dispatch::Launch {
+        Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
             target: launch_target::LaunchTarget::Tool { entry, .. },
             ..
-        } if !entry.is_shell_affordance() => entry.tool().herdr_agent(),
+        }) if !entry.is_shell_affordance() => entry.tool().herdr_agent(),
         _ => None,
     }
 }
@@ -336,7 +310,7 @@ fn exec_with_pane_hint(
     hint: &config::PaneAgentHint,
     executable: std::io::Result<std::path::PathBuf>,
     argv: impl IntoIterator<Item = std::ffi::OsString>,
-    warning: &mut impl std::io::Write,
+    warning: &mut (impl std::io::Write + ?Sized),
 ) {
     let error = match try_exec_with_pane_hint(hint, executable, argv) {
         // `execve` only returns by failing, so the success case is uninhabited.
@@ -473,8 +447,12 @@ pub(crate) enum FailureStatus {
 /// this point.
 fn failure_consequence(dispatch: &Dispatch) -> FailureStatus {
     match dispatch {
-        Dispatch::Launch { target, .. } if target.is_direct() => FailureStatus::DirectLauncher,
-        Dispatch::Launch { .. } | Dispatch::Builtin { .. } => FailureStatus::Ordinary,
+        Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { target, .. })
+            if target.is_direct() =>
+        {
+            FailureStatus::DirectLauncher
+        }
+        _ => FailureStatus::Ordinary,
     }
 }
 
@@ -494,333 +472,203 @@ fn failure_status(error: &anyhow::Error, consequence: FailureStatus) -> FailureS
     }
 }
 
-/// Everything after parsing, separated so `main` owns the exit-status policy for
-/// whatever this returns.
+/// Phase dispatch: exhaustive over the three phases, with no per-`Cmd`
+/// `unreachable!` arm.
 fn run_dispatch(
     dispatch: Dispatch,
     project: Result<project::ProjectDir>,
     plan: Option<boot_plan::BootPlan>,
-    declared: Option<config::DeclaredSlot>,
 ) -> Result<()> {
-    // `doctor` is a **diagnostic** and must not depend on a healthy runtime to
-    // inspect state (issue #93): dispatching it here, before `point_at_msb` /
-    // `ensure_msb_home`, keeps it independent of MSB_HOME setup and the
-    // `msb --version` identity check. `doctor::run` needs only the pure
-    // `msb_home_dir()` path calculation, so it works on a missing or
-    // unpatched msb. Doctor avoids runtime/VM initialization; its optional
-    // credential-store check may perform bounded native keychain or Secret
-    // Service I/O.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Doctor(args),
-        ..
-    } = dispatch
-    {
-        doctor::run(args, project, declared)?;
-        return Ok(());
+    match dispatch {
+        Dispatch::PreRuntime(phase) => run_pre_runtime(phase, project),
+        Dispatch::MsbPassthrough(args) => run_msb_passthrough(args),
+        Dispatch::AsyncRuntime(phase) => run_async(phase, project, plan),
     }
+}
 
-    // `secret` is dispatched here, for the same reasons as `doctor` and one
-    // more: it needs no msb, no catalog and no async, and it must keep working
-    // when msb setup is broken (a broken tool config already carries it
-    // through, see `cli::parse_from`). It reads no state that `point_at_msb`
-    // provides, and `secret_store::system_store` locates the OS credential
-    // store through `$HOME` only.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Secret(args),
-        ..
-    } = dispatch
-    {
-        return exit_with(secret::run(args)?);
-    }
-
-    // `access` reads this project's refusal log and dials its control sockets. It
-    // needs no msb, no image and no config — the moment a user needs it is the
-    // moment something else is broken (ADR-0064, AC13) — so it returns before
-    // credential preflight, `point_at_msb` and the runtime.
-    if let Dispatch::Builtin {
-        cmd: crate::cli::Cmd::Access(args),
-        ..
-    } = dispatch
-    {
-        return exit_with(access_cmd::run(args, project)?);
-    }
-
-    // `_notify-click` runs when the operator clicks a notification banner. It needs
-    // no msb, no image and no catalog: the click happens long after the launch that
-    // raised the banner, possibly after macOS relaunched the helper, so it returns
-    // before credential preflight, `point_at_msb` and the runtime. The carried
-    // catalog is ignored (a broken config must not cost the click) and so is every
-    // config tier; `notify::run_click` reads `$HOME` and the host clock only.
-    //
-    // A broken catalog reaching a working click is pinned by Phase 7's
-    // `tests/notify_cli.rs`, not by a unit test here.
-    if let Dispatch::Builtin {
-        cmd: Cmd::NotifyClick(args),
-        ..
-    } = dispatch
-    {
-        return exit_with(crate::notify::run_click(args)?);
-    }
-
-    // `tools print` prints the definitions compiled into this binary (#510), so the
-    // discovered config's result cannot matter: it returns before credential
-    // preflight, the MSB prologue, state creation and the runtime. The carried
-    // catalog, ready or broken, is ignored.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Tools(args),
-        ..
-    } = dispatch
-    {
-        return tools_cmd::run(args);
-    }
-
-    // `config` manages the project config itself, so it must work when that config
-    // is broken or has unapproved pins (#739): it ignores the carried catalog,
-    // reloads what it needs itself, and returns before credential preflight,
-    // `point_at_msb` and the runtime. Its accessor is lossy-free: the verb exits
-    // 1 for a refusal and prints its own diagnostics, so `main` adds no report.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Config(args),
-        ..
-    } = dispatch
-    {
-        return exit_with(config_cmd::run(args, project)?);
-    }
-
-    // `image pins` lists this project's approvals (ADR-0068). It has its own
-    // branch rather than joining `show` below: approvals do not depend on the
-    // carried catalog or configuration, so a broken configuration (which `show`
-    // refuses) must not take the listing down. Destructuring neither `catalog`
-    // nor `images` is what states that: the parse-time `config::load` still runs
-    // to define the verbs, and its failure is carried as data nothing here reads.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Image(args),
-        ..
-    } = &dispatch
-        && args.is_pins()
-    {
-        return image_cmd::pins(&project);
-    }
-
-    // `image show` reports the selection a launch *here* would make (#373). It
-    // is a read-only, offline observation, so it returns before the MSB
-    // prologue, the embedded-runtime extraction and the Tokio runtime: it must
-    // work with no runtime installed, no cached image and no registry.
-    //
-    // A carried configuration failure is fatal here rather than diagnostic.
-    // `parse_from` substitutes empty images on a load failure and defers a
-    // catalog failure; inspecting either would report a selection no launch
-    // would make. `doctor` remains the verb that diagnoses a broken config.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Image(args),
-        catalog,
-        images,
-        images_read: _,
-    } = &dispatch
-        && args.is_show()
-    {
-        if let config::Catalog::Broken(error) = catalog {
-            anyhow::bail!("{error:#}");
-        }
-        return image_cmd::show(images, &project);
-    }
-
-    // Input typos must fail before the MSB prologue creates state (#359), and
-    // `set-default` additionally reads the project config and approval store it
-    // must not cross there (#737): a refusal leaves the redirected MSB state
-    // directories absent and makes no registry request.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Image(args),
-        catalog,
-        ..
-    } = &dispatch
-    {
-        image_cmd::preflight(args, &project, declared, catalog)?;
-    }
-    // Capture while no child has inherited selected values and removal cannot
-    // race a Tokio worker's environment read (#163).
-    let credential_preflight = match &dispatch {
-        Dispatch::Launch { target, .. } => {
-            credential_resolver::CredentialPreflight::capture(target.requested_services())
-        }
-        Dispatch::Builtin { .. } => credential_resolver::CredentialPreflight::none(),
-    };
-
-    // Locate and pin our patched msb binary via MSB_PATH so a user's
-    // separate `~/.microsandbox/bin/msb` can't shadow ours. The hook
-    // subcommand runs as a child of msb itself (the binary is
-    // already resolved); the clipboard subcommand also runs in
-    // contexts where the bundled msb may not be available
-    // (e.g. inside the guest VM), so skip the check there too.
-    //
-    // CRITICAL: `point_at_msb()` / `configure_msb_home()` mutate the
-    // process environment via `unsafe { std::env::set_var(...) }`;
-    // credential preflight above also uses `remove_var` under this invariant.
-    // setenv() is not thread-safe under POSIX. We MUST run them
-    // before the tokio multi-thread runtime spawns workers (which
-    // happens inside `Runtime::new()`). Hence the manual sync `fn
-    // main` + manual runtime construction instead of `#[tokio::main]`.
-    // `config::load` above reads files and env but spawns no threads, so it
-    // is safe ahead of this block.
-    let needs_msb_setup = !matches!(
-        dispatch,
-        Dispatch::Builtin {
-            cmd: Cmd::InterceptHook(_) | Cmd::Clipboard(_) | Cmd::Access(_) | Cmd::NotifyClick(_),
-            ..
-        }
-    );
-    // `main` decided `setup`'s image before this point; its runtime state is
-    // materialized in the prologue below, exactly where by-name `ensure_msb_home`
-    // creates it. A project Dockerfile's admitted staging root is created through
-    // its own descriptors, and its plan holds no `LaunchActivation`, so setup
-    // records no active digest (R16/R19).
-    let mut plan = plan;
-    let mut setup_runtime = None;
-    if needs_msb_setup {
-        msb_install::point_at_msb()?;
-        // Select a rerouted msb state location off `~/.microsandbox/` and into
-        // agent-vm's own state dir. msb still finds `libkrunfw.so.*`
-        // via MSB_PATH → sibling `../lib/` (the bundle layout); the embedded
-        // rung instead pins MSB_LIBKRUNFW_PATH. No
-        // copy/sync into MSB_HOME is needed — only the writable state
-        // (db, sandboxes, cache, tls/CA, logs) lives here.
-        let msb_home = msb_install::configure_msb_home()?;
-        if matches!(
-            dispatch,
-            Dispatch::Builtin {
-                cmd: Cmd::Setup(_),
-                ..
+/// Every pre-runtime route: no MSB prologue, no credentials, no runtime.
+fn run_pre_runtime(phase: PreRuntimeDispatch, project: Result<project::ProjectDir>) -> Result<()> {
+    match phase {
+        PreRuntimeDispatch::DoctorReset => doctor::run_reset(project),
+        PreRuntimeDispatch::Doctor { config } => doctor::run_report(project, config),
+        PreRuntimeDispatch::Secret(args) => exit_with(secret::run(args)?),
+        PreRuntimeDispatch::Access(args) => exit_with(access_cmd::run(args, project)?),
+        PreRuntimeDispatch::NotifyClick(args) => exit_with(notify::run_click(args)?),
+        PreRuntimeDispatch::Tools(args) => tools_cmd::run(args),
+        PreRuntimeDispatch::Config(verb) => exit_with(config_cmd::run(verb, project)?),
+        PreRuntimeDispatch::ConfigShow { route } => exit_with(config_cmd::run_show(route)?),
+        PreRuntimeDispatch::ImagePins => image_cmd::pins(&project),
+        PreRuntimeDispatch::ImageShow { config } => {
+            if let Err(error) = config.catalog() {
+                anyhow::bail!("{error:#}");
             }
-        ) {
-            let setup_plan = plan.take().ok_or_else(|| {
-                anyhow::anyhow!("internal: a setup dispatch carries no boot plan")
-            })?;
-            setup_runtime = Some(setup_plan.prepare_runtime(&mut std::io::stderr())?);
-        } else if !matches!(dispatch, Dispatch::Launch { .. }) {
-            // A launch defers state creation until `run::launch` has rejected an
-            // invalid mount topology. Other commands do not have that boundary.
-            msb_install::ensure_msb_home(&msb_home)?;
+            image_cmd::show(config.images(), &project)
         }
+        PreRuntimeDispatch::Clipboard(args) => clipboard::run(args, project),
+        PreRuntimeDispatch::InterceptHook(args) => intercept_hook::run(args),
     }
-    // `msb_cmd::run` is fully synchronous (just spawns a child and waits);
-    // dispatch it before paying for a tokio runtime we'd otherwise spin up
-    // and immediately block on for a single `Command::status()` call.
-    // doctor is dispatched pre-runtime and pre-msb-setup, above.
-    if let Dispatch::Builtin {
-        cmd: Cmd::Msb(args),
-        ..
-    } = dispatch
-    {
-        return exit_with(msb_cmd::run(args)?);
+}
+
+/// `msb` skips catalog bootstrap, the pin gate and the shared runtime; its DB
+/// guard keeps its module-local runtime only when `msb.db` exists.
+fn run_msb_passthrough(args: msb_cmd::Args) -> Result<()> {
+    let prologue = MsbPrologue::enter()?;
+    prologue.ensure_state()?;
+    exit_with(msb_cmd::run(args)?)
+}
+
+/// The MSB environment prologue: locate MSB_PATH and reroute MSB_HOME before
+/// any Tokio worker exists (setenv is not thread-safe under POSIX).
+struct MsbPrologue {
+    msb_home: std::path::PathBuf,
+}
+
+impl MsbPrologue {
+    fn enter() -> Result<Self> {
+        msb_install::point_at_msb()?;
+        let msb_home = msb_install::configure_msb_home()?;
+        Ok(Self { msb_home })
     }
-    let runtime = tokio::runtime::Runtime::new().context("starting tokio runtime")?;
-    runtime.block_on(async move {
-        match dispatch {
-            Dispatch::Launch {
+
+    fn ensure_state(&self) -> Result<()> {
+        msb_install::ensure_msb_home(&self.msb_home)
+    }
+}
+
+/// A setup wait's runtime plan after `prepare_async`, before the shared runtime.
+enum PreparedAsync {
+    Launch {
+        target: launch_target::LaunchTarget,
+        report: Box<config::ConfigReport>,
+        resources: crate::resources::ResourceCeiling,
+        args: Box<run::Args>,
+        plan: Box<boot_plan::BootPlan>,
+    },
+    Setup {
+        args: setup::Args,
+        config: config::ConfigState,
+        runtime: Box<boot_plan::RuntimePlan>,
+    },
+    Image {
+        verb: image_cmd::ImageAsync,
+        config: config::ConfigState,
+    },
+}
+
+impl PreparedAsync {
+    async fn run(
+        self,
+        preflight: credential_resolver::CredentialPreflight,
+        project: Result<project::ProjectDir>,
+    ) -> Result<()> {
+        match self {
+            PreparedAsync::Launch {
                 target,
-                images: _,
-                user_network,
-                user_mounts,
-                set_scopes,
+                report,
                 resources,
-                trusted_sources,
                 args,
+                plan,
             } => {
                 let project = project?;
-                let plan = plan.ok_or_else(|| {
-                    anyhow::anyhow!("internal: a launch dispatch carries no boot plan")
-                })?;
+                let plan = *plan;
                 exit_with(
                     run::launch(
                         target,
                         plan,
-                        user_network.as_deref(),
-                        user_mounts.as_ref(),
-                        &set_scopes,
-                        credential_preflight,
+                        report.user_network(),
+                        report.user_mounts(),
+                        report.set_scopes(),
+                        preflight,
                         resources,
-                        trusted_sources.to_vec(),
+                        report.trusted_source_files(),
                         *args,
                         &project,
                     )
                     .await?,
                 )
             }
-            Dispatch::Builtin {
-                cmd: Cmd::Setup(args),
-                catalog,
-                images: _,
-                images_read,
+            PreparedAsync::Setup {
+                args,
+                config,
+                runtime,
             } => {
                 let project = project?;
-                let plan = setup_runtime.ok_or_else(|| {
-                    anyhow::anyhow!("internal: a setup dispatch carries no runtime plan")
-                })?;
-                setup::run(args, catalog, images_read, plan, &project).await
+                setup::run(args, config, *runtime, &project).await
             }
-            // The image group: `pull` acquires natively and `set-default`
-            // retains explicitly (both carry the original catalog/images, so
-            // their documented broken-config recovery is preserved), while
-            // `build`/`import` are the explicit user-owned publication verbs
-            // (#260, #359). `show` returned above, before the runtime.
-            Dispatch::Builtin {
-                cmd: Cmd::Image(args),
-                catalog,
-                images,
-                images_read: _,
-            } => exit_with(image_cmd::run(args, catalog, *images, declared, project).await?),
-            Dispatch::Builtin {
-                cmd: Cmd::Clipboard(args),
-                ..
-            } => clipboard::run(args, project),
-            Dispatch::Builtin {
-                cmd: Cmd::InterceptHook(args),
-                ..
-            } => intercept_hook::run(args).await,
-            // Already dispatched and returned from, above, before the
-            // runtime was built.
-            Dispatch::Builtin {
-                cmd: Cmd::Msb(_), ..
-            } => {
-                unreachable!("Cmd::Msb is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::Doctor(_),
-                ..
-            } => {
-                unreachable!("Cmd::Doctor is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::Secret(_),
-                ..
-            } => {
-                unreachable!("Cmd::Secret is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::Tools(_), ..
-            } => {
-                unreachable!("Cmd::Tools is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::Access(_),
-                ..
-            } => {
-                unreachable!("Cmd::Access is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::NotifyClick(_),
-                ..
-            } => {
-                unreachable!("Cmd::NotifyClick is dispatched pre-runtime, see above")
-            }
-            Dispatch::Builtin {
-                cmd: Cmd::Config(_),
-                ..
-            } => {
-                unreachable!("Cmd::Config is dispatched pre-runtime, see above")
+            PreparedAsync::Image { verb, config } => {
+                exit_with(image_cmd::run(verb, config, project).await?)
             }
         }
-    })
+    }
+}
+
+fn async_preflight(
+    dispatch: &AsyncRuntimeDispatch,
+    project: &Result<project::ProjectDir>,
+) -> Result<credential_resolver::CredentialPreflight> {
+    match dispatch {
+        AsyncRuntimeDispatch::Launch { target, .. } => Ok(
+            credential_resolver::CredentialPreflight::capture(target.requested_services()),
+        ),
+        AsyncRuntimeDispatch::Setup { .. } => Ok(credential_resolver::CredentialPreflight::none()),
+        AsyncRuntimeDispatch::Image { verb, config } => {
+            image_cmd::preflight(verb, project, config)?;
+            Ok(credential_resolver::CredentialPreflight::none())
+        }
+    }
+}
+
+fn prepare_async(
+    dispatch: AsyncRuntimeDispatch,
+    prologue: MsbPrologue,
+    plan: Option<boot_plan::BootPlan>,
+) -> Result<PreparedAsync> {
+    match dispatch {
+        AsyncRuntimeDispatch::Launch {
+            target,
+            report,
+            resources,
+            args,
+        } => {
+            let plan = plan.ok_or_else(|| {
+                anyhow::anyhow!("internal: a launch dispatch carries no boot plan")
+            })?;
+            Ok(PreparedAsync::Launch {
+                target,
+                report,
+                resources,
+                args,
+                plan: Box::new(plan),
+            })
+        }
+        AsyncRuntimeDispatch::Setup { args, config } => {
+            let plan = plan.ok_or_else(|| {
+                anyhow::anyhow!("internal: a setup dispatch carries no boot plan")
+            })?;
+            let runtime = plan.prepare_runtime(&mut std::io::stderr())?;
+            Ok(PreparedAsync::Setup {
+                args,
+                config,
+                runtime: Box::new(runtime),
+            })
+        }
+        AsyncRuntimeDispatch::Image { verb, config } => {
+            prologue.ensure_state()?;
+            Ok(PreparedAsync::Image { verb, config })
+        }
+    }
+}
+
+fn run_async(
+    dispatch: AsyncRuntimeDispatch,
+    project: Result<project::ProjectDir>,
+    plan: Option<boot_plan::BootPlan>,
+) -> Result<()> {
+    let preflight = async_preflight(&dispatch, &project)?;
+    let prologue = MsbPrologue::enter()?;
+    let prepared = prepare_async(dispatch, prologue, plan)?;
+    let runtime = crate::runtime::multi_thread()?;
+    runtime.block_on(prepared.run(preflight, project))
 }
 
 /// Wire `tracing` so `RUST_LOG=agent_vm=debug,microsandbox=info` works.
@@ -839,6 +687,9 @@ fn init_tracing() {
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     let default_tier_guard = FilterFn::new(crate::image_log_guard::dependency_event_allowed);
+    // Raw HTTP wire logs carry the substituted GitHub credential; suppress
+    // them unconditionally, independent of RUST_LOG (#879 review blocker).
+    let wire_guard = FilterFn::new(crate::wire_log_guard::wire_event_allowed);
     tracing_subscriber::registry()
         .with(
             fmt::layer()
@@ -846,7 +697,8 @@ fn init_tracing() {
                 .with_target(true)
                 .compact()
                 .with_filter(filter)
-                .with_filter(default_tier_guard),
+                .with_filter(default_tier_guard)
+                .with_filter(wire_guard),
         )
         .init();
 }
@@ -2534,8 +2386,8 @@ mod tests {
 
         // The validated hint comes from the starter's own accessors, not
         // from `default_tools()` or a second `parse`.
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         assert_eq!(hint.as_str(), "pi");
 
@@ -2588,7 +2440,7 @@ mod tests {
 
         // A reload per argv: the catalog a verb dispatches from is the load's.
         let dispatch_of = |paths: &config::ConfigPaths, argv: &[&str]| -> Dispatch {
-            let config = config::load(paths);
+            let config = config::load_for_dispatch(paths);
             let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
             cli::parse_from(argv, config).expect("the argv dispatches")
         };
@@ -2646,10 +2498,10 @@ mod tests {
         // still re-execs with nothing.
         let helper = dispatch_of(&paths, &["agent-vm", "helper"]);
         match &helper {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: launch_target::LaunchTarget::Tool { entry, .. },
                 ..
-            } => {
+            }) => {
                 assert!(
                     entry.provisioned().contains(CredentialProvider::OpenAi),
                     "`helper` provisions `pi`'s provider"
@@ -2665,10 +2517,10 @@ mod tests {
         for argv in [vec!["agent-vm", "run", "pi"], vec!["agent-vm", "--", "pi"]] {
             let dispatch = dispatch_of(&paths, &argv);
             match &dispatch {
-                Dispatch::Launch {
+                Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                     target: launch_target::LaunchTarget::Direct { grant, .. },
                     ..
-                } => assert!(
+                }) => assert!(
                     grant.provisioned().contains(CredentialProvider::OpenAi),
                     "{argv:?} carries the authored default grant"
                 ),
@@ -2681,10 +2533,10 @@ mod tests {
         // the shipped fallback here, which declares none.
         let shell = dispatch_of(&paths, &["agent-vm", "shell"]);
         match &shell {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: launch_target::LaunchTarget::Tool { entry, .. },
                 ..
-            } => {
+            }) => {
                 assert!(entry.is_shell_affordance(), "the bare `shell` verb");
                 assert!(
                     entry.provisioned().contains(CredentialProvider::OpenAi),
@@ -2714,10 +2566,10 @@ mod tests {
         .unwrap();
         let shell = dispatch_of(&paths, &["agent-vm", "shell"]);
         match &shell {
-            Dispatch::Launch {
+            Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch {
                 target: launch_target::LaunchTarget::Tool { entry, .. },
                 ..
-            } => {
+            }) => {
                 assert!(
                     entry.is_shell_affordance(),
                     "the project's `shell` wins the route"
@@ -2788,24 +2640,90 @@ mod tests {
     /// Pass two must therefore load, not prompt, record nothing, select the same
     /// hint, and not re-exec. Its terminal is eligible and has no answers left, so
     /// a repeated question would fail rather than pass unnoticed.
+    struct PaneHintTerminalSource {
+        terminal: PaneHintTerminal,
+        enabled: bool,
+        detects: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl PaneHintTerminalSource {
+        fn answering(answers: &[crate::config_pins::prompt::Answer]) -> Self {
+            Self {
+                terminal: PaneHintTerminal::answering(answers),
+                enabled: true,
+                detects: std::rc::Rc::new(std::cell::Cell::new(0)),
+            }
+        }
+
+        fn disabled() -> Self {
+            Self {
+                terminal: PaneHintTerminal::answering(&[]),
+                enabled: false,
+                detects: std::rc::Rc::new(std::cell::Cell::new(0)),
+            }
+        }
+    }
+
+    impl crate::cli::resolve::TerminalSource for PaneHintTerminalSource {
+        fn detect(&mut self) -> Option<&mut dyn crate::config_pins::prompt::ApprovalTerminal> {
+            self.detects.set(self.detects.get() + 1);
+            self.enabled.then_some(
+                &mut self.terminal as &mut dyn crate::config_pins::prompt::ApprovalTerminal,
+            )
+        }
+    }
+
+    fn resolve_pin_fixture(
+        checkout: &std::path::Path,
+        tokens: &[&str],
+        terminal: &mut PaneHintTerminalSource,
+        loads: std::rc::Rc<std::cell::Cell<usize>>,
+    ) -> crate::cli::resolve::ResolveOutcome {
+        let project = crate::project::ProjectDir::from_path_for_tests(checkout).unwrap();
+        let project = Ok(project);
+        let loader = move |paths: &config::ConfigPaths| {
+            loads.set(loads.get() + 1);
+            config::load_for_dispatch(paths)
+        };
+        let argv: Vec<std::ffi::OsString> = tokens.iter().map(std::ffi::OsString::from).collect();
+        let mut render = Vec::new();
+        crate::cli::resolve::resolve_with(
+            &argv,
+            &project,
+            crate::cli::resolve::ResolveSeams {
+                load: &loader,
+                capture_show: &crate::config_cmd::capture_show_header,
+                terminals: terminal,
+                render: &mut render,
+                now_ms: 1_000,
+            },
+        )
+        .expect("resolution succeeds")
+    }
+
     #[test]
     fn pane_hint_two_pass_unchanged_source_does_not_reprompt() {
         use crate::config_pins::prompt::Answer;
         use std::os::unix::fs::PermissionsExt as _;
 
         let mut env = crate::test_env::guard();
-        for name in ["AGENT_VM_MEMORY_GIB", "AGENT_VM_CPUS", "AGENT_VM_IMAGE_TAG"] {
+        for name in [
+            "AGENT_VM_MEMORY_GIB",
+            "AGENT_VM_CPUS",
+            "AGENT_VM_IMAGE_TAG",
+            "HERDR_ENV",
+            "HERDR_AGENT",
+        ] {
             env.remove_var(name);
         }
 
-        // A captured host-managed store, a checkout and a `$HOME` under one
-        // canonical base: the pin routes are real observations.
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
         let home = base.join("home");
         let checkout = base.join("checkout");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&checkout).unwrap();
+        env.set_var("HOME", &home);
         let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
         let project_config = crate::project_config::path(&home, &project);
         let store = project_config.parent().unwrap();
@@ -2821,89 +2739,70 @@ mod tests {
             "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\nherdr_agent = \"pi\"\n",
         )
         .unwrap();
-        let paths = config::ConfigPaths::for_test_captured(home.clone(), &project);
-        let argv: Vec<std::ffi::OsString> = ["agent-vm", "pi"]
-            .iter()
-            .map(std::ffi::OsString::from)
-            .collect();
 
-        // ---- pass one: the pending source, one approval, one exec decision.
-        let config = config::load_for_dispatch(&paths);
-        let route = cli::preflight_unapproved_route(&argv, pins_cmd::verb_candidates(&config));
-        assert_eq!(route, Some(cli::LaunchRoute::Verb));
-        let mut terminal = PaneHintTerminal::answering(&[Answer::Approve]);
-        let mut transcript = Vec::new();
-        let config = pins_cmd::gate_with(
-            config,
-            route,
-            Some(&paths),
-            Some(&mut terminal),
-            &mut transcript,
-            1_000,
+        // ---- pass one: resolve through the real seam, approve once, and take
+        // one herdr re-exec decision through `run_after_parse`.
+        let mut terminal = PaneHintTerminalSource::answering(&[Answer::Approve]);
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outcome = resolve_pin_fixture(
+            &checkout,
+            &["agent-vm", "pi"],
+            &mut terminal,
+            std::rc::Rc::clone(&loads),
         );
-        assert_eq!(terminal.reads(), 1, "one question on pass one");
-        let report = config.expect("the approved reload continues the launch");
-        let pin = report.sources().entries()[0]
-            .pin()
-            .expect("the approval committed a pin");
-        assert!(pin.active(), "the approval is the active baseline");
-        // Derived before the parse consumes the report, exactly as `main` does.
-        // The commit made the digest active, so this pass has nothing left to
-        // record: pass two's `None` below rests on that, not on luck.
-        let active = pins_cmd::ActiveUpdates::of(&report);
-        assert!(
-            active.is_none(),
-            "the approval is already the active baseline"
-        );
-        let dispatch = cli::parse_from(argv.clone(), Ok(report)).expect("`pi` dispatches");
+        let crate::cli::resolve::ResolveOutcome::Resolved(resolved) = outcome else {
+            panic!("`pi` resolves");
+        };
+        assert_eq!(terminal.terminal.reads(), 1, "one question on pass one");
+        assert_eq!(terminal.detects.get(), 1);
+        assert_eq!(loads.get(), 2, "initial load + approval reload");
+        env.set_var("HERDR_ENV", "1");
+        let mut reexec_hints = Vec::new();
+        let mut ran = 0usize;
+        run_after_parse(
+            resolved,
+            Ok(project),
+            None,
+            &mut |request, _| {
+                reexec_hints.push(request.hint.as_str().to_owned());
+                false
+            },
+            &mut |_dispatch, _project, _plan| {
+                ran += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(
-            reexec_hint(
-                selected_pane_hint(&dispatch),
-                Some(std::ffi::OsStr::new("1")),
-                None,
-            )
-            .map(|hint| hint.as_str().to_owned()),
-            Some("pi".to_string()),
+            reexec_hints,
+            ["pi"],
             "pass one selects the source's own hint"
         );
-        drop(dispatch);
-        drop(active);
+        assert_eq!(ran, 1, "a failed re-exec falls through to dispatch");
 
-        // ---- pass two: a new image over the same bytes.
-        let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
-        let paths = config::ConfigPaths::for_test_captured(home.clone(), &project);
-        let config = config::load(&paths).expect("unchanged approved bytes load");
-        assert!(
-            pins_cmd::ActiveUpdates::of(&config).is_none(),
-            "the pin committed on pass one is already active"
+        // ---- pass two: a new image over the same bytes. The terminal is
+        // eligible but must never be probed, and no second question is asked.
+        let mut terminal = PaneHintTerminalSource::answering(&[]);
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outcome = resolve_pin_fixture(
+            &checkout,
+            &["agent-vm", "pi"],
+            &mut terminal,
+            std::rc::Rc::clone(&loads),
         );
-        // The route preflight of a load that succeeded: `pins_cmd::verb_candidates`
-        // returns exactly this for `Ok(report)` — no pending source can change the
-        // catalog, so every bare verb is a candidate.
-        let route = cli::preflight_unapproved_route(&argv, cli::VerbCandidates::AnyPendingSource);
-        assert_eq!(
-            route,
-            Some(cli::LaunchRoute::Verb),
-            "pass two is still a launch route"
-        );
-        let mut terminal = PaneHintTerminal::answering(&[]);
-        let mut transcript = Vec::new();
-        let config = pins_cmd::gate_with(
-            Ok(config),
-            route,
-            Some(&paths),
-            Some(&mut terminal),
-            &mut transcript,
-            2_000,
-        )
-        .expect("nothing is left to approve");
-        assert_eq!(terminal.reads(), 0, "no second question");
-        assert!(transcript.is_empty(), "no second review");
-        assert!(pins_cmd::ActiveUpdates::of(&config).is_none());
-        let dispatch = cli::parse_from(argv.clone(), Ok(config)).expect("`pi` dispatches");
+        let crate::cli::resolve::ResolveOutcome::Resolved(resolved) = outcome else {
+            panic!("`pi` resolves");
+        };
+        assert_eq!(terminal.terminal.reads(), 0, "no second question");
+        assert_eq!(terminal.detects.get(), 0, "no gate probe for a clean load");
+        assert_eq!(loads.get(), 1, "one load on pass two");
+        let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { .. }) = resolved.dispatch()
+        else {
+            panic!("`pi` is a launch");
+        };
         assert_eq!(
             reexec_hint(
-                selected_pane_hint(&dispatch),
+                selected_pane_hint(resolved.dispatch()),
                 Some(std::ffi::OsStr::new("1")),
                 None,
             )
@@ -2913,12 +2812,159 @@ mod tests {
         );
         assert_eq!(
             reexec_hint(
-                selected_pane_hint(&dispatch),
+                selected_pane_hint(resolved.dispatch()),
                 Some(std::ffi::OsStr::new("1")),
                 Some(std::ffi::OsStr::new("pi")),
             ),
             None,
             "pass two has HERDR_AGENT, so it cannot exec again"
+        );
+    }
+
+    #[test]
+    fn run_after_parse_records_active_only_when_reexec_did_not_replace() {
+        use crate::config_pins::prompt::Answer;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut env = crate::test_env::guard();
+        for name in [
+            "AGENT_VM_MEMORY_GIB",
+            "AGENT_VM_CPUS",
+            "AGENT_VM_IMAGE_TAG",
+            "HERDR_ENV",
+            "HERDR_AGENT",
+        ] {
+            env.remove_var(name);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let checkout = base.join("checkout");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        env.set_var("HOME", &home);
+        let project = crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap();
+        let project_config = crate::project_config::path(&home, &project);
+        let store_dir = project_config.parent().unwrap();
+        std::fs::create_dir_all(store_dir).unwrap();
+        std::fs::set_permissions(store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &project_config,
+            "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\nherdr_agent = \"pi\"\n\
+             [[sources]]\nname = \"repo\"\npath = \"./team.toml\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            checkout.join("team.toml"),
+            "[[tools]]\nname = \"extra\"\ncommand = \"extra\"\n",
+        )
+        .unwrap();
+
+        // Approve the first source bytes, approve a second digest as active,
+        // then rewind to the first so the load sees an approved-inactive digest.
+        let approve = || {
+            let paths = config::ConfigPaths::for_test_captured(home.clone(), &project);
+            let error = config::load(&paths).expect_err("pending source");
+            let refusal = error
+                .downcast::<crate::config_pins::UnapprovedSources>()
+                .unwrap();
+            let store = crate::config_pins::store::PinStore::at_for_tests(&home, &project);
+            let mut terminal = PaneHintTerminal::answering(&[Answer::Approve]);
+            let mut transcript = Vec::new();
+            crate::pins_cmd::review_and_commit(
+                &store,
+                &refusal.batch(),
+                &mut terminal,
+                &mut transcript,
+                1_000,
+            )
+            .unwrap();
+        };
+        approve();
+        std::fs::write(checkout.join("team.toml"), "# changed\n").unwrap();
+        approve();
+        std::fs::write(
+            checkout.join("team.toml"),
+            "[[tools]]\nname = \"extra\"\ncommand = \"extra\"\n",
+        )
+        .unwrap();
+
+        let pins_path = store_dir.join(crate::config_pins::PINS_FILE);
+        let inactive_bytes = std::fs::read(&pins_path).unwrap();
+
+        env.set_var("HERDR_ENV", "1");
+        env.remove_var("HERDR_AGENT");
+        let mut terminal = PaneHintTerminalSource::disabled();
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outcome = resolve_pin_fixture(
+            &checkout,
+            &["agent-vm", "pi"],
+            &mut terminal,
+            std::rc::Rc::clone(&loads),
+        );
+        let crate::cli::resolve::ResolveOutcome::Resolved(resolved) = outcome else {
+            panic!("pi resolves");
+        };
+
+        // Pass one: a successful exec discards this pass before recording.
+        let ordering = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+        let reexec_order = std::rc::Rc::clone(&ordering);
+        let run_order = std::rc::Rc::clone(&ordering);
+        run_after_parse(
+            resolved,
+            Ok(crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap()),
+            None,
+            &mut |_request, _| {
+                reexec_order.borrow_mut().push("reexec");
+                true
+            },
+            &mut |_dispatch, _project, _plan| {
+                run_order.borrow_mut().push("run");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*ordering.borrow(), ["reexec"]);
+        assert_eq!(
+            std::fs::read(&pins_path).unwrap(),
+            inactive_bytes,
+            "no activation on a replaced process"
+        );
+
+        // Pass two: no exec replacement, so activation is recorded before dispatch.
+        let mut terminal = PaneHintTerminalSource::disabled();
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outcome = resolve_pin_fixture(
+            &checkout,
+            &["agent-vm", "pi"],
+            &mut terminal,
+            std::rc::Rc::clone(&loads),
+        );
+        let crate::cli::resolve::ResolveOutcome::Resolved(resolved) = outcome else {
+            panic!("pi resolves");
+        };
+        let ordering = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+        let reexec_order = std::rc::Rc::clone(&ordering);
+        let run_order = std::rc::Rc::clone(&ordering);
+        run_after_parse(
+            resolved,
+            Ok(crate::project::ProjectDir::from_path_for_tests(&checkout).unwrap()),
+            None,
+            &mut |_request, _| {
+                reexec_order.borrow_mut().push("reexec");
+                false
+            },
+            &mut |_dispatch, _project, _plan| {
+                run_order.borrow_mut().push("run");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*ordering.borrow(), ["reexec", "run"]);
+        assert_ne!(
+            std::fs::read(&pins_path).unwrap(),
+            inactive_bytes,
+            "activation was recorded before dispatch"
         );
     }
 
@@ -2934,8 +2980,8 @@ mod tests {
                              re-exec with HERDR_AGENT failed: ";
         const SENTINEL: &str = "AVM_ARGV_SENTINEL_762";
 
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
 
         let dir = tempfile::tempdir().unwrap();
@@ -3029,8 +3075,8 @@ mod tests {
         let Ok(missing) = std::env::var(PANE_HINT_CLOSED_STDERR) else {
             return;
         };
-        let mut catalog = config::starter_launch_catalog().unwrap();
-        let pi = catalog.take_entry("pi").expect("`pi` is a starter verb");
+        let mut report = config::starter_report().unwrap();
+        let pi = report.take_entry("pi").expect("`pi` is a starter verb");
         let hint = pi.tool().herdr_agent().expect("starter `pi` declares one");
         exec_with_pane_hint(
             hint,

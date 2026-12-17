@@ -234,17 +234,24 @@ command. Config discovery now needs it, and every consumer that already used it
 must agree with it, or a cwd rename between two captures would let the catalog
 and the pin/launch state describe different projects.
 
-`main` therefore captures once, discovers and loads config from it, and passes
-`Result<ProjectDir>` beside `Dispatch` into `run_dispatch`. `Dispatch` gains no
-fields and `cli.rs` is unchanged. Every command that needs a project borrows
-that capture — the catalog consumers (`doctor::run`/`run_to`,
-`image_cmd::show`, `run::launch`, `setup::run`, `pull::run`,
-`image_import::run`) and the ones that consume no catalog (`access`,
-`clipboard`, `image build`, `image pins`, `image set-default`) — and none
-captures again, so the clippy invariant is what it says: one capture per
-command. Capture failure stays *data* where it always was (`doctor`,
-`image show`), so a diagnostic verb keeps working when the cwd cannot be read;
-the commands that treat it as fatal do so exactly as before.
+`main` therefore captures once and hands that capture to `cli::resolve`, which
+discovers paths and loads config once for the resolution pass, then passes the
+capture and the resolved `Dispatch` into the phase runners. `Dispatch` carries
+the one config state (amended by #879); the classification and the `config show`
+header observation live in `cli.rs`/`cli/resolve.rs`. Every configured route
+loads once in `cli::resolve`; handlers that consume that carried report are
+`doctor::run_report`/`run_to`, `config_cmd::run_show`, `image_cmd::show`,
+`run::launch`, `setup::run`, `pull::run`, and `image_import::run`. `image_build::run`
+and `boot_image::upgrade::run` (`image set-default`) are also configured routes
+that load once during resolution, but their handlers ignore the carried catalog
+and use only the project capture (plus their own preflight reads). The
+config-free routes (`access`, `clipboard`, `image pins`, `tools`, and the
+non-`show` `config` verbs) load no config. Every command that needs a project
+borrows that one capture and none captures again, so the clippy invariant is what
+it says: one capture per command. Capture failure stays *data* where it always
+was (`doctor`, `image show`), so a diagnostic verb keeps working when the cwd
+cannot be read; the commands that treat it as fatal do so exactly as before. A
+herdr re-exec starts a new pass with its own capture.
 
 ## Consequences
 

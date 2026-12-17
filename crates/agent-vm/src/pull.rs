@@ -40,7 +40,7 @@ use anyhow::{Result, anyhow};
 use clap::Args as ClapArgs;
 
 use crate::boot_image::{self, ConfiguredTiers, EnvOverride};
-use crate::config::{Catalog, ConfiguredImages, DeclaredSlot};
+use crate::config::ConfigState;
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::image_pin::{
     self, AmbientRefresh, ApprovalDelta, ProjectDefaultChange, RefreshRequest, RefreshSuccess,
@@ -148,34 +148,17 @@ impl Args {
 /// no default is selected, established or adopted on its behalf.
 pub(crate) const LAUNCH_BUILD_NOTHING_TO_PULL: &str = "launch build: nothing to pull";
 
-pub async fn run(
-    args: Args,
-    catalog: Catalog,
-    images: ConfiguredImages,
-    declared: Option<DeclaredSlot>,
-    project: Result<ProjectDir>,
-) -> Result<i32> {
+pub async fn run(args: Args, config: &ConfigState, project: Result<ProjectDir>) -> Result<i32> {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    run_with(
-        args,
-        catalog,
-        images,
-        declared,
-        project,
-        &mut stdout,
-        &mut stderr,
-    )
-    .await
+    run_with(args, config, project, &mut stdout, &mut stderr).await
 }
 
 /// [`run`] with the report sinks supplied, so the exact rows, the once-only
 /// sink warning and the exit status are testable without a process.
 async fn run_with(
     args: Args,
-    catalog: Catalog,
-    images: ConfiguredImages,
-    declared: Option<DeclaredSlot>,
+    config: &ConfigState,
     project: Result<ProjectDir>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -191,11 +174,7 @@ async fn run_with(
     let ambient = ambient_selection(
         &filter,
         ambient_override,
-        AmbientConfig {
-            catalog: &catalog,
-            images: &images,
-            declared: declared.as_ref(),
-        },
+        config,
         &project,
         &snapshot,
         stdout,
@@ -251,16 +230,6 @@ async fn run_with(
     Ok(i32::from(failures > 0))
 }
 
-/// The configuration facts one pull's ambient decision reads. Grouped because the
-/// catalog, its image tiers and the load's classification must describe one
-/// load: a classification paired with another load's catalog would refuse the
-/// wrong failure.
-struct AmbientConfig<'a> {
-    catalog: &'a Catalog,
-    images: &'a ConfiguredImages,
-    declared: Option<&'a DeclaredSlot>,
-}
-
 /// Decide the ambient operation, warning once when a broken configuration is
 /// recovered from a proven in-use reference.
 ///
@@ -271,22 +240,17 @@ struct AmbientConfig<'a> {
 fn ambient_selection(
     filter: &Option<OciTarget>,
     ambient_override: Option<boot_image::ImageOverride>,
-    config: AmbientConfig<'_>,
+    config: &ConfigState,
     project: &ProjectDir,
     snapshot: &image_pin::RefreshScopeSnapshot,
     stdout: &mut impl Write,
 ) -> Result<AmbientRefresh> {
-    let AmbientConfig {
-        catalog,
-        images,
-        declared,
-    } = config;
+    // Held target first: proven membership is enough evidence and it means the
+    // broken configuration is being recovered rather than read.
     if let Some(target) = filter
         && snapshot.has_held_target(target)
     {
-        // A proven holder is enough evidence; it also means the broken
-        // configuration is being recovered rather than read.
-        if matches!(catalog, Catalog::Broken(_)) {
+        if config.catalog().is_err() {
             let _ = writeln!(stdout, "{BROKEN_CONFIG_WARNING}");
         }
         return Ok(AmbientRefresh::NotNeeded);
@@ -294,18 +258,14 @@ fn ambient_selection(
     // ADR-0087 R21: a project that failed to load while its own verified
     // document declared `dockerfile` refuses instead of falling back — a bare
     // pull, an env override and an explicit (not independently held) `--image`
-    // alike. Nothing was selected, adopted or acquired.
-    if declared.is_some_and(DeclaredSlot::declares_dockerfile) {
-        let Catalog::Broken(error) = catalog else {
-            return Err(anyhow!(
-                "internal: a classified load failure without its broken catalog"
-            ));
-        };
+    // alike. Nothing was selected, adopted or acquired. The classification and
+    // error both come from this state's own LoadFailure.
+    if let Some(error) = config.dockerfile_refusal() {
         return Err(anyhow!("{error:#}"));
     }
-    let tiers = match catalog {
-        Catalog::Ready(_) => ConfiguredTiers::Read(images),
-        Catalog::Broken(_) if ambient_override.is_some() => {
+    let tiers = match config.catalog() {
+        Ok(_) => ConfiguredTiers::Read(config.images()),
+        Err(_) if ambient_override.is_some() => {
             // The warning is part of the allowed recovery, and it is best effort
             // like every other non-consent write.
             let _ = writeln!(stdout, "{BROKEN_CONFIG_WARNING}");
@@ -314,12 +274,12 @@ fn ambient_selection(
         // Without a known ambient selection nothing can qualify a target. A bare
         // pull refuses the command; a filtered one is refused as a nonmember
         // by the planner without inventing a selection.
-        Catalog::Broken(_) if filter.is_some() => {
+        Err(_) if filter.is_some() => {
             return Ok(AmbientRefresh::Unavailable(anyhow!(
                 image_pin::NOT_A_MEMBER_REASON
             )));
         }
-        Catalog::Broken(_) => return Err(anyhow!(BROKEN_CONFIG_REASON)),
+        Err(_) => return Err(anyhow!(BROKEN_CONFIG_REASON)),
     };
     Ok(
         match image_pin::select_boot_image(ambient_override, tiers, project) {
@@ -441,18 +401,12 @@ impl Report {
 /// failure cannot mask the carried refusal. A *filtered* pull keeps its later
 /// path: it consults independently held targets first, and only that membership
 /// can preserve its recovery. A catalog-only failure keeps its existing
-/// recovery (R21), so it is not refused here.
-pub(crate) fn preflight(
-    args: &Args,
-    declared: Option<DeclaredSlot>,
-    catalog: &Catalog,
-) -> Result<()> {
-    if args.filter()?.is_none() && declared.is_some_and(|declared| declared.declares_dockerfile()) {
-        let Catalog::Broken(error) = catalog else {
-            return Err(anyhow!(
-                "internal: a classified load failure without its broken catalog"
-            ));
-        };
+/// recovery (R21), so it is not refused here. The classification and error
+/// come from the one `ConfigState`'s `LoadFailure`.
+pub(crate) fn preflight(args: &Args, config: &ConfigState) -> Result<()> {
+    if args.filter()?.is_none()
+        && let Some(error) = config.dockerfile_refusal()
+    {
         return Err(anyhow!("{error:#}"));
     }
     args.filter()?;
@@ -466,6 +420,7 @@ pub(crate) fn preflight(
 mod tests {
     use super::*;
     use crate::boot_image::EnvOverride;
+    use crate::config::{DeclaredSlot, LoadFailure};
 
     /// A sink that can be closed, recording every byte it accepted.
     #[derive(Default)]
@@ -798,10 +753,10 @@ mod tests {
         Args::for_test(value, ambient)
     }
 
-    /// A catalog whose load succeeded but whose tool catalog could not be built:
-    /// the argv checks read nothing but the argv and the carried classification.
-    fn unclassified() -> Catalog {
-        Catalog::Broken(anyhow!("unused in an unclassified pull"))
+    /// A failed load with no classification: the argv checks read nothing but
+    /// the argv and the carried classification.
+    fn unclassified() -> ConfigState {
+        ConfigState::load_failed(anyhow!("unused in an unclassified pull"))
     }
 
     /// M8/R21: a classified bare pull refuses in the argv preflight, before the
@@ -816,14 +771,12 @@ mod tests {
                 b"the classified bytes",
             ),
         };
-        let catalog = Catalog::Broken(anyhow!("the load's own sentence"));
+        let config = ConfigState::load_failed(LoadFailure::Classified {
+            error: anyhow!("the load's own sentence"),
+            slot: declared,
+        });
 
-        let bare = preflight(
-            &args_with(None, EnvOverride::Unset),
-            Some(declared),
-            &catalog,
-        )
-        .unwrap_err();
+        let bare = preflight(&args_with(None, EnvOverride::Unset), &config).unwrap_err();
         assert_eq!(bare.to_string(), "the load's own sentence");
         let overridden = preflight(
             &args_with(
@@ -834,8 +787,7 @@ mod tests {
                         .expect("a present override"),
                 ),
             ),
-            Some(declared),
-            &catalog,
+            &config,
         )
         .unwrap_err();
         assert_eq!(overridden.to_string(), "the load's own sentence");
@@ -844,33 +796,27 @@ mod tests {
         // exemption, so the argv preflight accepts it.
         preflight(
             &args_with(Some("localhost:1/x:tag"), EnvOverride::Unset),
-            Some(declared),
-            &catalog,
+            &config,
         )
         .unwrap();
 
         // A catalog-only failure is not a classified Dockerfile failure.
-        preflight(&args_with(None, EnvOverride::Unset), None, &catalog).unwrap();
+        preflight(&args_with(None, EnvOverride::Unset), &unclassified()).unwrap();
     }
 
     #[test]
     fn preflight_refuses_local_targets_and_accepts_oci_references() {
-        assert!(preflight(&args_with(None, EnvOverride::Unset), None, &unclassified()).is_ok());
+        assert!(preflight(&args_with(None, EnvOverride::Unset), &unclassified()).is_ok());
         assert!(
             preflight(
                 &args_with(Some("alpine:latest"), EnvOverride::Unset),
-                None,
                 &unclassified()
             )
             .is_ok()
         );
         for local in ["/abs/rootfs", "./rootfs", "..", "/tmp/img.disk"] {
-            let error = preflight(
-                &args_with(Some(local), EnvOverride::Unset),
-                None,
-                &unclassified(),
-            )
-            .unwrap_err();
+            let error = preflight(&args_with(Some(local), EnvOverride::Unset), &unclassified())
+                .unwrap_err();
             assert_eq!(error.to_string(), TARGET_REASON);
             assert!(error.to_string().contains("agent-vm --image PATH <tool>"));
             assert!(!error.to_string().contains(local));
@@ -880,7 +826,6 @@ mod tests {
         for malformed in ["Foo/Bar:tag", "repo:bad tag", "repo@sha256:short"] {
             let error = preflight(
                 &args_with(Some(malformed), EnvOverride::Unset),
-                None,
                 &unclassified(),
             )
             .unwrap_err();
@@ -892,12 +837,8 @@ mod tests {
 
     #[test]
     fn preflight_refuses_a_typed_empty_target() {
-        let error = preflight(
-            &args_with(Some(""), EnvOverride::Unset),
-            None,
-            &unclassified(),
-        )
-        .unwrap_err();
+        let error =
+            preflight(&args_with(Some(""), EnvOverride::Unset), &unclassified()).unwrap_err();
         assert!(error.to_string().contains("must not be empty"), "{error}");
     }
 }

@@ -1248,9 +1248,7 @@ fn a_pending_inert_source_may_supply_a_bare_verb() {
     let (result, _) = interact(&fixture, refusal, route, Some(&mut terminal), 1_000);
     assert_eq!(terminal.reads(), 1, "one question");
     let report = result.expect("the single reload succeeded");
-    let catalog = report
-        .into_launch_catalog()
-        .expect("the approved catalog builds");
+    let catalog = report.catalog().expect("the approved catalog builds");
     assert!(
         catalog
             .as_slice()
@@ -1347,9 +1345,7 @@ fn a_pending_allowed_source_that_supplies_the_verb_still_prompts() {
     let (result, _) = interact(&fixture, refusal, route, Some(&mut terminal), 1_000);
     assert_eq!(terminal.reads(), 1, "one question");
     let report = result.expect("the single reload succeeded");
-    let catalog = report
-        .into_launch_catalog()
-        .expect("the approved catalog builds");
+    let catalog = report.catalog().expect("the approved catalog builds");
     assert!(
         catalog
             .as_slice()

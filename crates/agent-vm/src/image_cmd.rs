@@ -16,10 +16,10 @@
 //! than approvals: it acquires its target and splices it into this project's
 //! `config.toml` through the verified writer (#737, ADR-0078).
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use clap::{Args as ClapArgs, Subcommand};
 
-use crate::config::{Catalog, ConfiguredImages};
+use crate::config::{ConfigState, ConfiguredImages};
 
 #[derive(ClapArgs)]
 pub(crate) struct Args {
@@ -28,19 +28,6 @@ pub(crate) struct Args {
 }
 
 impl Args {
-    /// Whether this is the read-only selection inspection verb, which `main`
-    /// dispatches before any MSB/runtime/cache work.
-    pub(crate) fn is_show(&self) -> bool {
-        matches!(self.cmd, ImageCmd::Show)
-    }
-
-    /// Whether this is the read-only approvals listing, which `main` dispatches
-    /// on its own branch: unlike `show` it refuses nothing when the carried
-    /// catalog is broken, because approvals do not depend on configuration.
-    pub(crate) fn is_pins(&self) -> bool {
-        matches!(self.cmd, ImageCmd::Pins)
-    }
-
     /// Post-parse validation of values clap accepts but a verb cannot act on:
     /// currently only import's result reference, which may be inferred from
     /// `--docker` and must be refused before any state exists. Input-only — no
@@ -96,21 +83,48 @@ pub(crate) enum ImageCmd {
     Import(crate::image_import::Args),
 }
 
+/// The four verbs that need the async runtime. Closed, so `show`/`pins` can
+/// never reach the preflight or runtime phases after lowering (#879).
+pub(crate) enum ImageAsync {
+    Pull(crate::pull::Args),
+    SetDefault(crate::upgrade::Args),
+    Build(crate::image_build::Args),
+    Import(crate::image_import::Args),
+}
+
+pub(crate) enum ImageInvocation {
+    Show,
+    Pins,
+    Async(ImageAsync),
+}
+
+impl Args {
+    pub(crate) fn into_invocation(self) -> ImageInvocation {
+        match self.cmd {
+            ImageCmd::Show => ImageInvocation::Show,
+            ImageCmd::Pins => ImageInvocation::Pins,
+            ImageCmd::Pull(args) => ImageInvocation::Async(ImageAsync::Pull(args)),
+            ImageCmd::SetDefault(args) => ImageInvocation::Async(ImageAsync::SetDefault(args)),
+            ImageCmd::Build(args) => ImageInvocation::Async(ImageAsync::Build(args)),
+            ImageCmd::Import(args) => ImageInvocation::Async(ImageAsync::Import(args)),
+        }
+    }
+}
+
 /// Input-only checks `main` runs before the MSB prologue, and the one verb here
 /// whose refusals must precede any state creation: `set-default` reads the
 /// project config it is about to edit and the approval store it must not cross
 /// before the MSB prologue redirects state or a registry is contacted.
 pub(crate) fn preflight(
-    args: &Args,
+    args: &ImageAsync,
     project: &Result<crate::project::ProjectDir>,
-    declared: Option<crate::config::DeclaredSlot>,
-    catalog: &Catalog,
+    config: &ConfigState,
 ) -> Result<()> {
-    match &args.cmd {
-        ImageCmd::Show | ImageCmd::Pins | ImageCmd::Build(_) => Ok(()),
-        ImageCmd::SetDefault(args) => crate::upgrade::preflight(args, project),
-        ImageCmd::Pull(args) => crate::pull::preflight(args, declared, catalog),
-        ImageCmd::Import(args) => crate::image_import::preflight(args),
+    match args {
+        ImageAsync::Build(_) => Ok(()),
+        ImageAsync::SetDefault(args) => crate::upgrade::preflight(args, project),
+        ImageAsync::Pull(args) => crate::pull::preflight(args, config),
+        ImageAsync::Import(args) => crate::image_import::preflight(args),
     }
 }
 
@@ -160,41 +174,30 @@ pub(crate) fn pins(project: &Result<crate::project::ProjectDir>) -> Result<()> {
 }
 
 pub(crate) async fn run(
-    args: Args,
-    catalog: Catalog,
-    images: ConfiguredImages,
-    declared: Option<crate::config::DeclaredSlot>,
+    args: ImageAsync,
+    config: ConfigState,
     project: Result<crate::project::ProjectDir>,
 ) -> Result<i32> {
-    match args.cmd {
-        // `main` routes `show` before the runtime exists; reaching here means
-        // the early dispatch was bypassed, which is a wiring error, not input.
-        ImageCmd::Show => bail!("image show must be dispatched before runtime setup"),
-        // Same wiring rule, and the stronger reason: a runtime path would also
-        // create the state this listing promises not to create.
-        ImageCmd::Pins => bail!("image pins must be dispatched before runtime setup"),
-        ImageCmd::Pull(args) => {
+    match args {
+        ImageAsync::Pull(args) => {
             // Pull forwards the *original* carried configuration and its
             // load classification so its own broken-config rules apply: a
             // proven in-use target can recover, but a project that failed to
             // load while declaring `dockerfile` cannot fall back (R21).
-            crate::pull::run(args, catalog, images, declared, project).await
+            crate::pull::run(args, &config, project).await
         }
-        ImageCmd::SetDefault(args) => {
+        ImageAsync::SetDefault(args) => {
             crate::upgrade::run(args, project).await?;
             Ok(0)
         }
-        ImageCmd::Build(args) => crate::image_build::run(args, project).await,
-        ImageCmd::Import(args) => {
-            // Only import observes the selection after publishing, and it must
-            // keep its existing behaviour for each catalog state: a ready
-            // catalog exposes its tiers, a broken one is reported to import as
-            // a failure it tolerates after a successful publication. Pull and
-            // set-default above never see this derived value, so neither
-            // silently changes how it reads a broken configuration.
-            let configured = match &catalog {
-                Catalog::Ready(_) => Ok(&images),
-                Catalog::Broken(error) => Err(anyhow::anyhow!("{error:#}")),
+        ImageAsync::Build(args) => crate::image_build::run(args, project).await,
+        ImageAsync::Import(args) => {
+            // Only import observes the selection after publishing; a broken
+            // catalog remains an observation error it tolerates after a
+            // successful publication.
+            let configured = match config.catalog() {
+                Ok(_) => Ok(config.images()),
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };
             let project = project?;
             crate::image_import::run(args, configured, &project).await

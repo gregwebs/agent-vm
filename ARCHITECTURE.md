@@ -37,12 +37,15 @@ crates/agent-vm/src/
 ├── host_signals.rs         # SIGINT/SIGTERM supervision: handlers, arrival queue, grace rules (#401)
 ├── launch_target.rs        # lower a selected target once: catalog Tool or Direct command
 ├── session.rs              # project hash, state dirs, sandbox name, guest home
-├── secrets.rs              # capture host credentials; write guest placeholders
+├── secrets.rs              # shared host credential paths/locks, placeholder kernels, low-level capture primitives
+├── credential_provider.rs  # pure provider metadata, config names, constants, ProviderSet (#872)
+├── launch_credentials.rs   # LaunchCredentialsSession: one launch credential transaction (#872)
+│   ├── provisioning.rs     #   capture ordering, bypass writers, notices, SnapshotGuard (private)
+│   └── injection.rs        #   network overlay Plan (private; moved from credential_injection.rs)
 ├── host_credential.rs      # Anthropic host credential locations; freshest wins (#492)
 │   └── host_credential/
 │       └── mac_keychain.rs #   Claude Code's keychain item, read through `security`
 ├── host_cli.rs             # bounded host CLI children: env allow-list, group kill
-├── credential_injection.rs # overlay host mappings + file-backed sources on the network plan
 ├── intercept_hook.rs       # hidden `_intercept-hook` subcommand: OAuth + GitHub policy
 │   └── intercept_hook/
 │       ├── http.rs         #   shared request parsing / response framing
@@ -95,8 +98,8 @@ crates/agent-vm/src/
 ├── image_staging.rs        # the project Dockerfile's admission, runtime state and staging leaf (#846)
 ├── image_miss.rs           # registry-failure import hint
 ├── tools_cmd.rs            # tools verb group; `print` calls config's built-in renderer
-├── config_cmd.rs           # `config` verb group: pre-runtime `show`, `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801)
-│   ├── show.rs             #   the effective configuration, read-only
+├── config_cmd.rs           # `config` verb group: pre-runtime `show` (carried state + captured header), `diff`, `approve`, `edit`, `rm`, `repos` (#739, #801, #879)
+│   ├── show.rs             #   the effective configuration from the resolution state, read-only
 │   ├── diff.rs             #   the locked review transcript; exit 0/1/2 is the data
 │   ├── approve.rs          #   interactive review and `--expect`, one consent kernel
 │   ├── edit.rs             #   the operator's editor on a private copy, then save + review
@@ -107,21 +110,28 @@ crates/agent-vm/src/
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
 │   └── prompt.rs           #   foreground-terminal `[y/N]` approval prompt
-├── access_cmd.rs           # the `access` report and allow/allowances/egress/ignores/revoke (ADR-0064, ADR-0066, ADR-0088)
+├── access_cmd.rs           # thin `access` CLI parser/renderer; delegates domain decisions (ADR-0064, ADR-0066, ADR-0088)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
-│   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
-│   └── apply.rs            #   LiveAllowances: session grants, the one-computation swap, queued boot flush
+│   ├── store.rs            #   the record's read path, StoreIdentity spelling digest, refuse-on-damage writer
+│   ├── listing.rs          #   project-record vs live/silent-session allowance rows and SilentReason
+│   └── apply.rs            #   LiveAllowances: session grants, one-computation swap, queued boot flush, op_lock-serialized revoke_record
 ├── refusal.rs              # coalescing, entry keys, kinds, refusal IDs (pure)
 │   ├── announcement.rs     #   typed announcement projection, attempt history, cold ledgers, recovery/notices (ADR-0088, #915)
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
 │   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
-├── session_control.rs      # the per-session control socket, protocol v1–v4, discovery (ADR-0064, ADR-0066, ADR-0088)
+├── session_control.rs      # the per-session control socket, protocol v1–v5, strict discover_revoke, discovery (ADR-0064, ADR-0066, ADR-0088)
+│   ├── client.rs           #   synchronous std Unix-socket client used by `access` (#879)
+│   ├── access.rs           #   session state/offer/roster model, refusal actions, report types; allow/revoke orchestration
+│   └── mutations.rs        #   v2-v5 mutation handlers and classified v5 revoke-record clients
 ├── session_egress.rs       # SessionEgress::boot: one synchronous socket publish + store read/adoption + controller + narrowing
 ├── msb_install.rs          # locate + version-verify the bundled msb; MSB_HOME
 ├── msb_preflight.rs        # fail fast on a forward-migrated msb.db
 ├── doctor.rs               # operator diagnostics and db recovery
+├── runtime.rs              # the one production Tokio runtime constructor; debug observation seam (#879)
+├── cli/
+│   └── resolve.rs          # one probe parse, one discovery/load, lazy pin gate, phase-partitioned Dispatch (#879)
 ├── pi_credential_inspection.rs # read-only structural report of guest Pi state (#93)
 ├── config.rs               # read/merge config; pins before untrusted decoding
 │   └── builtin_print.rs    #   built-in definitions re-emitted as user-config TOML (#510)
@@ -152,38 +162,71 @@ policy ──> hostname ──> dns_name
 
 A launch is one pass, and the ordering is load-bearing:
 
-0. `main` discovers and loads the tool config, passes a pending content pin
-   through the pin gate, and then parses against the resolved catalog. The
+0. Route resolution (`cli::resolve`) classifies a validated config-free fixed
+   built-in from one tool-less probe parse before any discovery, load or
+   terminal probe: `_intercept-hook`, `_notify-click`, `clipboard`, `secret`,
+   `access`, `tools`, `image pins`, `config rm|edit|diff|approve|repos`, and
+   `doctor --reset-msb-db` execute with no bootstrap config load and no Tokio
+   runtime. Every catalog-consuming route (`doctor`, `config show`,
+   `image show|pull|set-default|build|import`, `setup`, top-level
+   `--help`/`--version`, unknown verbs, and launches) discovers paths once and
+   loads `ConfigReport` once; `doctor` and `config show` render that carried
+   state, with `config show`'s file-presence header observed in the same pass
+   before the load. A typed pending content pin passes through the pin gate
+   (lazy terminal probe, shared reload seam), and parse returns a
+   phase-partitioned `Dispatch`: `PreRuntime`, `MsbPassthrough` (skips catalog
+   bootstrap and the shared runtime; its DB guard keeps its module-local
+   runtime when `msb.db` exists), or `AsyncRuntime` (`Launch`, `Setup`, and the
+   four async image verbs). `access` uses the synchronous control-socket client
+   and `_intercept-hook` a blocking `ureq` transport, so neither constructs a
+   Tokio runtime. The
    catalog determines which subcommands exist; the pin-gate policy is
-   [ADR-0077](docs/adr/0077-pinned-config-sources.md). `config::load` retains
-   **every** definition from both tiers, records each definition's launch
-   spellings (the bare winner or its qualified `<alias>:<name>`; a project
-   entry wins the bare name) together with the
-   cross-tier conflicts, and checks `persist` ownership over all of those
-   winners — but it binds no reference and folds no closure, so a `tools`
-   reference error is not a load error. (An **egress** reference is a
-   different thing: a persisted `set:NAME` in
+   [ADR-0077](docs/adr/0077-pinned-config-sources.md). `config::load` reads and
+   verifies every tier, merges whole definitions (**one definition per
+   declaration**: a project entry wins the bare spelling and a same-named user
+   or source declaration keeps its qualified `<alias>:<name>` route, so nothing
+   is discarded as hidden), and records the cross-tier conflicts. Tier
+   validation checks each tool's own `persist` paths and the compiled-in guest
+   links; a failure there is a hard load error. It then builds the launch
+   catalog **once** over the same leaf-visit budget: it validates every
+   definition's `tools` references, folds each launch entry's closure —
+   providers, requested names and `persist` paths over one visited mask — and
+   appends the isolated `shell` fallback when no project or built-in declaration
+   claims that name. Cross-tool `persist` ownership is checked per launch
+   closure inside that fold (`resolve_provisioning`, also reached by
+   `fold_defaults`), so a conflict between definitions selected together is a
+   deferred catalog error, not a load error; the later launch-time guest-link
+   guard compares declared links with guest mount points because those are not
+   config facts. The catalog is retained as `catalog: Result<LaunchCatalog>` on
+   `ConfigReport`. A hard read/parse/merge failure is `LoadFailure` (with the
+   verified document's `dockerfile` classification); a fold failure stays inside
+   an `Ok(ConfigReport)` as a deferred catalog error (ADR-0015). (An **egress**
+   reference is a different thing: a persisted `set:NAME` in
    `[network] allow_egress` is resolved during that same load and *is* a load
    error when it cannot be resolved — as is every declared `[egress_sets]`
    definition, referenced or not — while a CLI one is decided in
    `network::Plan::from_args`.)
-   `ConfigReport::into_launch_catalog`,
-   reached from `cli::parse_from` and from `doctor`, is what validates every
-   retained definition's `tools` references, checks and folds each launch
-   winner's closure — providers, requested names and `persist` paths over one
-   visited mask — and only then discards the definitions hidden from the verb
-   list, materializes one entry per winner and appends the isolated `shell`
-   fallback. So a definition hidden from the verb list still supplies its own
-   file's references, and selecting a verb stays lossy while recording the
-   winners does not. `cli::parse_from` then **selects** the launch target: a
-   catalog `Tool { entry, tool_args }` from that
-   catalog, or a `Direct` command (`agent-vm … run PROGRAM`, or the equivalent
-   top-level `--`). Selection is parse time: argv and catalog reads only, no side
-   effect. A typed pending-pin refusal then passes through `pins_cmd::gate`
-   before `cli::parse_from`: only a real foreground launch route can review and
-   approve it, and that gate is the launch half of `pins_cmd::commit_reviewed`,
-   the one commit `config approve` (interactive or `--expect`) and `config edit`
-   also use. Every
+   `ConfigReport::catalog()` borrows the retained catalog as `CatalogRef`
+   through `&self`: `cli::resolve` and parse read the carried report that way,
+   and `config edit` validates its reload's report the same way. `ConfigState`
+   carries a loaded report or the original `LoadFailure` through resolution and
+   dispatch, and its `catalog()` yields the fold error for a loaded report or the
+   load failure for a failed one. `doctor` renders the carried state (keeping the
+   original owned error and its priority), and `config show` renders the carried
+   state with the header captured before the load; neither discovers or loads
+   again. Parse then **selects** the launch target: a catalog `Tool {
+   entry, tool_args }` from that catalog, or a `Direct` command (`agent-vm …
+   run PROGRAM`, or the equivalent top-level `--`). Selection removes the chosen
+   entry only on a tool route through `take_entry`; a direct launch removes no
+   entry. So a finished tool
+   `AsyncRuntimeDispatch::Launch` carries a **post-selection** catalog while a
+   direct launch and a built-in keep the intact report. Selection is parse time:
+   argv and catalog reads only, no side effect. Separately, before parse, a
+   typed pending-pin refusal passes through `pins_cmd::gate_with_load`: only a
+   real foreground launch route can review and approve it (terminal detection is
+   lazy), and that gate is the launch half of
+   `pins_cmd::commit_reviewed`, the one commit `config approve`
+   (interactive or `--expect`) and `config edit` also use. Every
    entry point hands `commit_fenced_pins` the `(key, digest)` set the review
    produced (`--expect` supplies a checked digest set without a prompt). A
    review with no project revision takes `pins.lock` alone; with a revision
@@ -315,12 +358,13 @@ CLI builds its launch verbs from (#82), and `run::launch` reads back each
 entry's provisioning set — the credential providers *and*, since #83, the
 `persist` paths that become guest-HOME links (`guest_home.rs`) — so the verb
 list and the guest state it provisions share one source of truth.
-`agent-vm doctor` renders the same catalog read-only:
+`agent-vm doctor` renders the same catalog read-only from the single state
+carried by resolution:
 
 ```
 user file --------> parse + validate --+--> retained definitions ---> launch
 project file -----> parse + validate --+    (every definition,         verbs
-sourced files ----> verified read -----+     hidden losers too)          ^
+sourced files ----> verified read -----+     qualified losers too)       ^
 no project shell? -> shell fallback ---+                                 |
                      |                                                   |
                      v                                                   |
@@ -335,11 +379,15 @@ no project shell? -> shell fallback ---+                                 |
               doctor preview (read-only)
 ```
 
-Persist ownership is checked twice on purpose: `load` keeps the historical
-winner-wide check, and catalog construction adds one check per launch winner's
-own closure. The second is what catches a conflict between two definitions
-hidden from verb selection without rejecting two tiers' mutually exclusive
-closures, which never link together in one launch. See
+Persist ownership is checked in two scopes on purpose. Within-tool and
+compiled-in-link checks run during tier validation and are hard load errors;
+cross-tool ownership runs per launch closure inside the catalog fold, which is
+what catches a conflict between two definitions selected together, including
+one reachable only through its qualified `<alias>:<name>` route, without
+rejecting two tiers' mutually exclusive closures that never link together in
+one launch. Such a fold failure is a deferred catalog error. The
+later guest-link guard at mount preparation compares declared links against the
+launch's guest mount points. See
 [ADR-0017](docs/adr/0017-tool-declared-provisioning.md) and
 [ADR-0048](docs/adr/0048-named-mount-sets-and-tier-local-tool-references.md).
 
@@ -1937,8 +1985,9 @@ placeholder, proxy injection, OAuth capture/refresh — with no fallback. Its
 **configuration and persistence** (onboarding bypass files, `$HOME` links, state
 dirs, Copilot's `trusted_folders`) are untouched. The decision is one fact, a
 `ProviderSet` of replaced providers computed in `credential_resolver` and
-consumed by one capture predicate in `secrets`; everything downstream follows
-from `CredsState::wired()` being derived from the captured token files.
+consumed by one capture predicate in `launch_credentials::provisioning` (kernel
+`secrets::capture_decision`); downstream `CredsState::wired()` is private
+session state derived from the captured token files.
 
 ```text
   requested name N ──▶ authorized in credentials.yaml?
@@ -2029,9 +2078,9 @@ verb whose provisioning set is wider than its requirement set, through the
    `~/.codex/auth.json`, `~/.local/share/opencode/auth.json`, `gh auth token`),
    and writes the real
    bearer to a host-only file with 0600 perms via atomic-write-then-rename.
-   Placeholder *constants* live in `secrets.rs`
-   (`ANTHROPIC_ACCESS_PLACEHOLDER` and friends) — always prefer the constant
-   over the literal so a rename cannot drift.
+   Placeholder *constants* live in `credential_provider.rs`
+   (`ANTHROPIC_ACCESS_PLACEHOLDER` and friends), re-exported by `secrets.rs` —
+   always prefer the constant over the literal so a rename cannot drift.
 2. **Guest side.** A placeholder credentials JSON goes into the per-project
    state dir. Other fields (`expiresAt`, `scopes`, `account_id`, …) are copied
    from the host file so the in-VM agent sees a plausible shape.
@@ -2188,16 +2237,19 @@ replacements all use descriptor-relative no-follow opens anchored under the
 opened state root, portably across Linux and Darwin.
 
 A launch whose Claude credential could not be captured **fails closed before
-boot** rather than starting a signed-out agent — and `secrets::refresh` removes
-any guest Claude placeholder left from an earlier successful launch, since a
+boot** rather than starting a signed-out agent — and the
+`LaunchCredentialsSession` provisioning capture
+(`launch_credentials::provisioning::capture`) removes any guest Claude
+placeholder left from an earlier successful launch, since a
 stale placeholder would be sent verbatim as a bearer and the agent would look
 signed in until every request 401'd.
 
 ### Host-credential security snapshot
 
 At launch, `snapshot_host_creds` SHA-256s the three host credential files;
-`verify_snapshot` re-hashes them on exit through a `SnapshotGuard` `Drop` and
-prints one line naming any that changed.
+`verify_snapshot` re-hashes them on exit through the session-private
+`SnapshotGuard` `Drop` in `launch_credentials/provisioning.rs` and prints one
+line naming any that changed.
 
 **Non-fatal by design.** The refresh hook legitimately rewrites these files
 mid-session, so a change is not proof of tampering — the value is that an
@@ -2307,8 +2359,12 @@ with the launch notice).
 Ordinary `doctor` is dispatched **before** microsandbox bootstrap (`main.rs`),
 so it performs no initialization: it neither spawns `msb --version` nor creates
 or rewrites `MSB_HOME`. It therefore works on a missing or unpatched `msb`, and
-it reports computed paths rather than validating that binary. The only mutating
-operation remains `--reset-msb-db`, below.
+it reports computed paths rather than validating that binary. It renders the
+`ConfigState` carried by resolution without discovering or loading a second time;
+a carried failure is returned after all renderable sections, before trailing
+health failures. `doctor --reset-msb-db` is a config-free pre-runtime route that
+never reads configuration. The only mutating operation remains
+`--reset-msb-db`, below.
 
 `--reset-msb-db` moves `MSB_HOME/db` aside to a timestamped sibling rather than
 deleting it: reversible by construction, and the undo command is printed. That

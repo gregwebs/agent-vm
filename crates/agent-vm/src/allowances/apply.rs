@@ -23,6 +23,10 @@
 //! * `revision: Some(1)` — adopted from the project record at boot.
 //! * `revision: Some(rev >= 2)` — confirmed by a live swap.
 
+#[cfg(test)]
+use std::future::Future as _;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -65,6 +69,127 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Cheap defence in depth with the store's own precedent (CODING_STANDARDS,
 /// Configuration and Constants): a grant past this is refused, never dropped.
 const MAX_LIVE_ALLOWANCES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockWho {
+    Revoke,
+    Prompt,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum RevokeEvent {
+    LockPending,
+    Deleted,
+    Completed(RevokeRecordOutcome),
+}
+
+#[cfg(test)]
+pub(crate) struct RevokeRecordProbe {
+    pub(crate) events: tokio::sync::mpsc::UnboundedReceiver<RevokeEvent>,
+    pub(crate) deleted: Arc<AtomicBool>,
+    pub(crate) completed: tokio::sync::watch::Receiver<Option<RevokeRecordOutcome>>,
+}
+
+#[cfg(test)]
+pub(crate) struct PromptLockPendingObserver {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+#[cfg(test)]
+impl PromptLockPendingObserver {
+    pub(crate) async fn wait(&mut self) -> bool {
+        self.receiver.recv().await.is_some()
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterKind {
+    Record,
+    Forget,
+}
+
+#[cfg(test)]
+pub(super) struct WriterGate {
+    target: WriterKind,
+    consumed: AtomicBool,
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    released: (Mutex<bool>, std::sync::Condvar),
+    finished_tx: tokio::sync::mpsc::UnboundedSender<WriterKind>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for WriterGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WriterGate")
+    }
+}
+
+#[cfg(test)]
+impl WriterGate {
+    pub(super) fn enter(&self, kind: WriterKind) -> bool {
+        if kind == self.target && !self.consumed.swap(true, Ordering::SeqCst) {
+            let _ = self.entered_tx.send(true);
+            let (lock, condvar) = &self.released;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*released {
+                released = condvar
+                    .wait(released)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn finish(&self, kind: WriterKind) {
+        let _ = self.finished_tx.send(kind);
+    }
+
+    fn release(&self) {
+        let (lock, condvar) = &self.released;
+        let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *released = true;
+        condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct WriterGateHandle {
+    gate: Arc<WriterGate>,
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    finished_rx: tokio::sync::mpsc::UnboundedReceiver<WriterKind>,
+}
+
+#[cfg(test)]
+impl WriterGateHandle {
+    pub(crate) async fn wait_entered(&mut self) {
+        let _ = self.entered_rx.wait_for(|entered| *entered).await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.gate.release();
+    }
+
+    pub(crate) async fn wait_finished(&mut self, kind: WriterKind) -> bool {
+        loop {
+            match self.finished_rx.recv().await {
+                Some(seen) if seen == kind => return true,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WriterGateHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// Why a grant became a next-launch record instead of a live swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +394,81 @@ pub(crate) enum RevokeResult {
     },
 }
 
+/// The durable-removal scope of a v5 `revoke-record`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevokeRecordScope {
+    Project,
+    All,
+}
+
+impl RevokeRecordScope {
+    pub(crate) fn parse(text: Option<&str>) -> Option<Self> {
+        match text {
+            None => Some(Self::All),
+            Some(text) => text
+                .parse::<AllowanceScope>()
+                .ok()
+                .and_then(Self::from_scope),
+        }
+    }
+
+    pub(crate) fn from_scope(scope: AllowanceScope) -> Option<Self> {
+        match scope {
+            AllowanceScope::Project => Some(Self::Project),
+            AllowanceScope::All => Some(Self::All),
+            AllowanceScope::Session => None,
+        }
+    }
+
+    pub(crate) fn allowance_scope(self) -> AllowanceScope {
+        match self {
+            Self::Project => AllowanceScope::Project,
+            Self::All => AllowanceScope::All,
+        }
+    }
+}
+
+impl std::fmt::Display for RevokeRecordScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Project => "project",
+            Self::All => "all",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RemovedRecord {
+    Removed,
+    Absent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RevokeRecordOutcome {
+    RecordRefused {
+        message: String,
+    },
+    Stopped {
+        message: String,
+    },
+    Completed {
+        removed: RemovedRecord,
+        result: RevokeResult,
+    },
+}
+
+impl RevokeRecordOutcome {
+    pub(crate) fn for_wire(self) -> Self {
+        match self {
+            Self::Completed { removed, result } => Self::Completed {
+                removed,
+                result: result.for_wire(),
+            },
+            other => other,
+        }
+    }
+}
+
 /// One allowance as the socket and the listing render it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WireAllowance {
@@ -352,11 +552,11 @@ pub(crate) struct State {
     session: Vec<ActiveEntry>,
     project: Vec<ActiveEntry>,
     /// Every destination a grant in this session recorded for the next launch,
-    /// in canonical spelling. Sticky and never evicted: the session cannot learn
-    /// of a CLI `access revoke --project` (it deletes the store record before it
-    /// reaches the session, C17), and forgetting an answer would re-ask a
-    /// destination the user already allowed. Bounded by the store's own record
-    /// bound, at which point every unheld destination counts as answered.
+    /// in canonical spelling. Sticky and never evicted: it is by design not a
+    /// mirror after a revoke (a later serialized revoke does not clear it), and
+    /// forgetting an answer would re-ask a destination the user already allowed.
+    /// Bounded by the store's own record bound, at which point every unheld
+    /// destination counts as answered.
     next_launch: Vec<Allowance>,
 }
 
@@ -401,16 +601,29 @@ struct Admission {
 
 /// The live allowance controller one session owns behind an `Arc`.
 pub(crate) struct LiveAllowances {
-    /// Serializes this launcher's own `grant`, `revoke` and boot flush, so two
-    /// of them cannot derive from the same plan and commit out of order (first
-    /// writer wins).
+    /// Serializes this launcher's own `grant`, `grant_unless_answered`,
+    /// `revoke`, `revoke_record` and boot flush, so two of them cannot derive
+    /// from the same plan or record and commit out of order (first writer wins).
     ///
-    /// It does not serialize the project record: `access revoke` deletes that in
-    /// its own process before it asks the launcher to revoke
-    /// (`access_cmd::run_revoke`), so a grant holding this lock can write the
-    /// record after such a delete. That cross-process window predates #631 and is
-    /// not fixed here.
+    /// Lock order is `op_lock` then the store file lock. Durable
+    /// `revoke_record_locked` forgets the project record and revokes live entries
+    /// under this one lock in a controller-owned task, so a connection abort
+    /// cannot drop the guard while the blocking writer runs. That guarantee is
+    /// limited to connection cancellation while the runtime is alive; runtime
+    /// shutdown may drop the async task and guard while the store's own flock and
+    /// atomic replace still order individual writes. A v2 grant handler aborted
+    /// after its blocking record write entered can let that write outlive the
+    /// handler's guard and land after a later v5 revoke; that predecessor case is
+    /// explicitly excluded.
     op_lock: AsyncMutex<()>,
+    #[cfg(test)]
+    revoke_events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<RevokeEvent>>>,
+    #[cfg(test)]
+    revoke_deleted: Arc<AtomicBool>,
+    #[cfg(test)]
+    revoke_completed: tokio::sync::watch::Sender<Option<RevokeRecordOutcome>>,
+    #[cfg(test)]
+    prompt_lock_pending: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     /// Set under `op_lock` when the session's teardown begins, and read under it by
     /// every grant: the one gate that makes "no mutation commits after the final
     /// record" true rather than likely (B5, F1).
@@ -479,8 +692,18 @@ impl LiveAllowances {
                 not_recorded_error: None,
             })
             .collect();
+        #[cfg(test)]
+        let (revoke_completed, _) = tokio::sync::watch::channel(None);
         Arc::new(Self {
             op_lock: AsyncMutex::new(()),
+            #[cfg(test)]
+            revoke_events: Mutex::new(None),
+            #[cfg(test)]
+            revoke_deleted: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            revoke_completed,
+            #[cfg(test)]
+            prompt_lock_pending: Mutex::new(None),
             ending: std::sync::atomic::AtomicBool::new(false),
             abandoned,
             admission: Mutex::new(Admission { abandoned: false }),
@@ -850,7 +1073,7 @@ impl LiveAllowances {
         scope: AllowanceScope,
         now_ms: i64,
     ) -> PromptGrant {
-        let _op = self.op_lock.lock().await;
+        let _op = self.lock_op(LockWho::Prompt).await;
         let destination = match resolve_entry(live_refusals, id) {
             Ok(destination) => destination,
             Err(reason) => return PromptGrant::Reached(GrantResult::Refused { reason }),
@@ -1250,7 +1473,11 @@ impl LiveAllowances {
         destination: &Allowance,
         scope: AllowanceScope,
     ) -> RevokeResult {
-        let _op = self.op_lock.lock().await;
+        let _op = self.lock_op(LockWho::Revoke).await;
+        self.revoke_locked(destination, scope).await
+    }
+
+    async fn revoke_locked(&self, destination: &Allowance, scope: AllowanceScope) -> RevokeResult {
         if self.ending() || self.attachment_abandoned() {
             return RevokeResult::Unconfirmed {
                 destination: destination.to_string(),
@@ -1418,6 +1645,164 @@ impl LiveAllowances {
                     message: crate::one_line::text(&format!("{error:#}")).to_string(),
                 },
             },
+        }
+    }
+
+    /// Delete the project record and revoke live entries under one controller-owned
+    /// task and one `op_lock`, so a concurrent grant cannot land between them.
+    pub(crate) async fn revoke_record(
+        self: &Arc<Self>,
+        destination: &Allowance,
+        scope: RevokeRecordScope,
+    ) -> RevokeRecordOutcome {
+        let controller = Arc::clone(self);
+        let destination = destination.clone();
+        let task =
+            tokio::spawn(async move { controller.revoke_record_locked(destination, scope).await });
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(error) => RevokeRecordOutcome::Stopped {
+                message: error.to_string(),
+            },
+        }
+    }
+
+    async fn revoke_record_locked(
+        &self,
+        destination: Allowance,
+        scope: RevokeRecordScope,
+    ) -> RevokeRecordOutcome {
+        let _op = self.lock_op(LockWho::Revoke).await;
+        let record = { lock(&self.state).record.clone() };
+        let removed = match record.forget(&destination).await {
+            Ok(removed) => removed,
+            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::Stopped {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }
+            Err(error) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: error.to_string(),
+                };
+            }
+        };
+        #[cfg(test)]
+        self.probe_revoke_record_deleted();
+        let result = self
+            .revoke_locked(&destination, scope.allowance_scope())
+            .await;
+        let outcome = RevokeRecordOutcome::Completed {
+            removed: if removed {
+                RemovedRecord::Removed
+            } else {
+                RemovedRecord::Absent
+            },
+            result,
+        };
+        #[cfg(test)]
+        self.probe_revoke_record_completed(outcome.clone());
+        outcome
+    }
+
+    pub(crate) fn store_identity(&self) -> Option<crate::allowances::StoreIdentity> {
+        lock(&self.state).record.store_identity()
+    }
+
+    #[cfg(not(test))]
+    async fn lock_op(&self, _who: LockWho) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().await
+    }
+
+    #[cfg(test)]
+    async fn lock_op(&self, who: LockWho) -> tokio::sync::MutexGuard<'_, ()> {
+        let mut future = Box::pin(self.op_lock.lock());
+        futures::future::poll_fn(|cx| {
+            let polled = future.as_mut().poll(cx);
+            if polled.is_pending() {
+                self.probe_op_lock_pending(who);
+            }
+            polled
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    fn probe_op_lock_pending(&self, who: LockWho) {
+        match who {
+            LockWho::Revoke => {
+                if let Some(sender) = lock(&self.revoke_events).as_ref() {
+                    let _ = sender.send(RevokeEvent::LockPending);
+                }
+            }
+            LockWho::Prompt => {
+                if let Some(sender) = lock(&self.prompt_lock_pending).as_ref() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn probe_revoke_record_deleted(&self) {
+        self.revoke_deleted.store(true, Ordering::SeqCst);
+        if let Some(sender) = lock(&self.revoke_events).as_ref() {
+            let _ = sender.send(RevokeEvent::Deleted);
+        }
+    }
+
+    #[cfg(test)]
+    fn probe_revoke_record_completed(&self, outcome: RevokeRecordOutcome) {
+        self.revoke_completed.send_replace(Some(outcome.clone()));
+        if let Some(sender) = lock(&self.revoke_events).as_ref() {
+            let _ = sender.send(RevokeEvent::Completed(outcome));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_revoke_record_for_tests(&self) -> RevokeRecordProbe {
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        *lock(&self.revoke_events) = Some(sender);
+        self.revoke_deleted.store(false, Ordering::SeqCst);
+        self.revoke_completed.send_replace(None);
+        RevokeRecordProbe {
+            events,
+            deleted: Arc::clone(&self.revoke_deleted),
+            completed: self.revoke_completed.subscribe(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_prompt_lock_pending_for_tests(&self) -> PromptLockPendingObserver {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *lock(&self.prompt_lock_pending) = Some(sender);
+        PromptLockPendingObserver { receiver }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_stopped_forget_for_tests(&self, message: &str) {
+        lock(&self.state).record.stop_forget = Some(message.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_writer_gate_for_tests(&self, target: WriterKind) -> WriterGateHandle {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (finished_tx, finished_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(WriterGate {
+            target,
+            consumed: AtomicBool::new(false),
+            entered_tx,
+            released: (Mutex::new(false), std::sync::Condvar::new()),
+            finished_tx,
+        });
+        {
+            let mut state = lock(&self.state);
+            state.record.writer_gate = Some(Arc::clone(&gate));
+        }
+        WriterGateHandle {
+            gate,
+            entered_rx,
+            finished_rx,
         }
     }
 

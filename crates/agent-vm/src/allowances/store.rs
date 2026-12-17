@@ -456,6 +456,27 @@ impl std::fmt::Display for WriteError {
     }
 }
 
+/// A fingerprint of the store directory spelling, sent on a v5 durable revoke
+/// so a launcher with a different store refuses before mutation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoreIdentity(String);
+
+impl StoreIdentity {
+    /// SHA-256 over the raw directory spelling. Deliberately no canonicalize:
+    /// equality means the two invocations spell the same directory.
+    pub(crate) fn of_dir(dir: &Path) -> Self {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::ffi::OsStrExt as _;
+        let digest = Sha256::digest(dir.as_os_str().as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self(format!("v1:{hex}"))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The store's handle for the writer: a resolved directory, or the reason `$HOME`
 /// gave none.
 ///
@@ -536,6 +557,15 @@ impl StoreHandle {
             StoreHandleInner::NoStore => Err(WriteError::NoStore),
             StoreHandleInner::HomeUnset => Err(WriteError::NoHome("$HOME is not set".into())),
             StoreHandleInner::InvalidHome(error) => Err(WriteError::NoHome(error.clone())),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> Option<StoreIdentity> {
+        match &self.0 {
+            StoreHandleInner::Ready(store) => Some(StoreIdentity::of_dir(&store.dir)),
+            StoreHandleInner::NoStore
+            | StoreHandleInner::HomeUnset
+            | StoreHandleInner::InvalidHome(_) => None,
         }
     }
 

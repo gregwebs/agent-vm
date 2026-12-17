@@ -56,8 +56,8 @@ itself carry a placeholder — where the placeholder was sent, the destination a
 the reason: the engine's facts. The same value-free fields reach `network.log`.
 agent-vm then appends one remedy sentence verbatim, for every reason: signing in
 again inside the sandbox will not fix it, so run `agent-vm access` outside the
-sandbox. agent-vm supplies that sentence once, in `credential_injection::Plan`;
-the engine owns the facts. agent-vm's sentence is pinned by
+sandbox. agent-vm supplies that sentence once, in `credential_injection::Plan`
+(#872: `launch_credentials::injection::Plan`); the engine owns the facts. agent-vm's sentence is pinned by
 `the_credential_policy_remedy_reaches_the_launch_config` and the launch goldens,
 the facts by the engine's `crates/network/tests/secret_deny_response.rs`.
 
@@ -72,7 +72,7 @@ on one exact origin, a separate engine path from `SecretEntry` substitution.
 
 ### Pinned by
 
-`credential_injection::tests`:
+`launch_credentials::injection::tests` (historically `credential_injection::tests`):
 
 - `basic_auth_placeholder_is_substituted_only_on_the_secrets_own_hosts` runs
   every secret from agent-vm's real `Plan` through the vendored
@@ -99,8 +99,9 @@ on one exact origin, a separate engine path from `SecretEntry` substitution.
 ## Consequences
 
 - One flag fewer in the credential tables (`credential_provider.rs`'s
-  `ProxySecret`, `credential_injection.rs`'s `FileSecret`). The GitHub secret
-  now has the same shape as every other secret.
+  `ProxySecret`, `launch_credentials::injection`'s `FileSecret`, historically
+  `credential_injection.rs`). The GitHub secret now has the same shape as every
+  other secret.
 - If upstream ever brings back a separate Basic scope, re-evaluate this
   decision. The tests above state the property to keep: host-scoped and
   TLS-bound, with no cross-secret release.

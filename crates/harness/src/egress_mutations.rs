@@ -1129,7 +1129,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"overlay-equal-length"#,
-            path: r#"crates/agent-vm/src/credential_injection.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials/injection.rs"#,
             old: r#"let base_ports = intercepted_ports_of(&network)?;"#,
             new: r#"let base_ports = intercepted_ports_of(&network)?;
         network = network.policy(serde_json::from_value(serde_json::json!({"default_egress":"deny","default_ingress":"allow","rules": [
@@ -1235,7 +1235,7 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"valid-no-credential"#,
-            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            path: r#"crates/agent-vm/src/launch_credentials.rs"#,
             old: r#".context("snapshotting host credentials")?;"#,
             new: r#".context("snapshotting host credentials")?;
         if let Some(file) = &creds.anthropic_token_file { std::fs::remove_file(file)?; }"#,
@@ -2745,8 +2745,9 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"tool-mounts-budget-reset-handoff"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"let mut work = mount_work;"#,
-            new: r#"let mut work = ExpansionWork::<MountPolicy>::fresh();"#,
+            old: r#"let catalog = catalog_from_tools(resolved, &mut work);"#,
+            new: r#"let mut fresh_work = ExpansionWork::<MountPolicy>::fresh();
+    let catalog = catalog_from_tools(resolved, &mut fresh_work);"#,
             run: Run::AgentBin(r#"mount_budget_continues_from_combined_tiers_into_the_catalog"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
@@ -3439,7 +3440,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"access_cmd::tests::revoke_exits_nonzero_and_names_session_when_unconfirmed"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:revoke-unconfirmed-succeeds"#],
             anchors: 1,
         },
         Row {
@@ -3544,7 +3545,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"allowances::tests::revoke_names_only_what_the_policy_still_allows"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:revoke-still-effective-configured"#],
             anchors: 1,
         },
         Row {
@@ -3785,7 +3786,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"allowances::tests::abandoned_controller_keeps_late_authorized_project_prompt_recording"#,
             ),
-            markers: &[r#"an abandoned controller refuses a fresh revoke"#],
+            markers: &[r#"row:abandonment-ignored-by-socket-revoke"#],
             anchors: 1,
         },
         Row {
@@ -3829,7 +3830,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"session_control::tests::socket_revoke_during_finish_persist_is_refused_without_updater_call"#,
             ),
-            markers: &[r#"the refused revoke made no updater call"#],
+            markers: &[r#"row:ending-ignored-by-socket-revoke"#],
             anchors: 1,
         },
         Row {
@@ -3966,7 +3967,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"session_control::tests::session_ending_mutation_replies_decode_with_legacy_closed_enums"#,
             ),
-            markers: &[r#"revoke reply not legacy-decodable"#],
+            markers: &[r#"row:review3-revoke-handler-omits-wire-mapping"#],
             anchors: 1,
         },
         Row {
@@ -3984,7 +3985,7 @@ fn ledger() -> Vec<Row> {
             name: r#"review2-create-returned-cleanup-deferred-on-success"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -3992,11 +3993,11 @@ fn ledger() -> Vec<Row> {
         crate::pull_progress::await_render(render_task).await;
         checkpoint()?;
         drop(image_barrier);
-        credential_sessions.close();
+        credentials.close_sessions();
         return Ok(result);
     }
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
@@ -4010,9 +4011,9 @@ fn ledger() -> Vec<Row> {
             name: r#"create-returned-cleanup-order-swapped"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;"#,
-            new: r#"    credential_sessions.close();
+            new: r#"    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);"#,
             run: Run::AgentBin(
@@ -4207,13 +4208,13 @@ fn ledger() -> Vec<Row> {
             name: r#"review3-create-returned-cleanup-after-renderer-wait"#,
             path: r#"crates/agent-vm/src/run.rs"#,
             old: r#"    drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)"#,
             new: r#"    crate::pull_progress::await_render(render_task).await;
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     checkpoint()?;
     Ok(result)"#,
             run: Run::AgentBin(
@@ -4225,14 +4226,14 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"sibling-label-hardcoded"#,
             path: r#"crates/agent-vm/src/access_cmd.rs"#,
-            old: r#"        escape(row.snapshot.info.id.as_str()),
-        row.state.label()"#,
-            new: r#"        escape(row.snapshot.info.id.as_str()),
+            old: r#"        escape(session.id.as_str()),
+        session.state.label()"#,
+            new: r#"        escape(session.id.as_str()),
         "running""#,
             run: Run::AgentBin(
                 r#"access_cmd::tests::siblings_are_named_in_every_state_and_offline_revoke_names_them"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:sibling-label-hardcoded"#],
             anchors: 1,
         },
         Row {
@@ -4246,7 +4247,7 @@ fn ledger() -> Vec<Row> {
             run: Run::AgentBin(
                 r#"access_cmd::tests::allowances_keeps_a_demoted_live_project_entry_demoted"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:demoted-status-collapsed"#],
             anchors: 1,
         },
         // The two defects the independent verifier found, and the lock wording that
@@ -4254,39 +4255,35 @@ fn ledger() -> Vec<Row> {
         // filter that was wrong, so the probe that found it is the control's kill.
         Row {
             name: r#"allowances-silence-not-per-session"#,
-            path: r#"crates/agent-vm/src/access_cmd.rs"#,
-            old: r#"    silent.retain(|(id, _)| wanted.is_none_or(|wanted| wanted == id));"#,
-            new: r#"    silent.retain(|(_, _)| { let _ = wanted; true });"#,
+            path: r#"crates/agent-vm/src/allowances/listing.rs"#,
+            old: r#"        silent.retain(|session| wanted.is_none_or(|wanted| wanted == session.id));"#,
+            new: r#"        silent.retain(|_| { let _ = wanted; true });"#,
             run: Run::AgentBin(
                 r#"access_cmd::tests::allowances_session_filter_lists_only_the_named_session"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:allowances-silence-not-per-session"#],
             anchors: 1,
         },
         Row {
             name: r#"offline-session-only-claims-the-record"#,
             path: r#"crates/agent-vm/src/access_cmd.rs"#,
-            old: r#"        match scope {
-            AllowanceScope::Session => writeln!(
-                out,
-                "no session is active, so {spelled} was not revoked from any session; \
-                 the project record for this project is unchanged"
-            )
-            .context("writing the offline session-only revoke")?,
+            old: r#"                crate::allowances::AllowanceScope::Session => writeln!(
+                    out,
+                    "no session is active, so {spelled} was not revoked from any session; \
+                     the project record for this project is unchanged"
+                )
+                .context("writing the offline session-only revoke")?,
 "#,
-            new: r#"        match scope {
-            AllowanceScope::Session => writeln!(
-                out,
-                "{} {} for this project; no session is active, so the next launch starts without it",
-                if removed { "deleted" } else { "no record for" },
-                spelled
-            )
-            .context("writing the offline revoke")?,
+            new: r#"                crate::allowances::AllowanceScope::Session => writeln!(
+                    out,
+                    "no record for {spelled} for this project; no session is active, so the next launch starts without it"
+                )
+                .context("writing the offline session-only revoke")?,
 "#,
             run: Run::AgentBin(
                 r#"access_cmd::verifier_probes::verifier_revoke_session_only_never_claims_the_record_is_gone"#,
             ),
-            markers: &[r#"test result: FAILED"#],
+            markers: &[r#"row:offline-session-only-claims-the-record"#],
             anchors: 1,
         },
         Row {
@@ -6963,8 +6960,8 @@ fn ledger() -> Vec<Row> {
             // and exits 0.
             name: r#"edit-accepts-an-unloadable-catalog"#,
             path: r#"crates/agent-vm/src/config_cmd/edit.rs"#,
-            old: r#"    match report.into_launch_catalog() {"#,
-            new: r#"    match Ok::<(), anyhow::Error>(()) {"#,
+            old: r#"    if report.catalog().is_ok() {"#,
+            new: r#"    if true {"#,
             run: Run::AgentTest(
                 r#"config_cmd"#,
                 r#"a_dangling_tool_reference_is_reported_and_the_catalog_is_built"#,
@@ -7574,6 +7571,389 @@ fn ledger() -> Vec<Row> {
                 r#"losing_the_foreground_after_the_reedit_question"#,
             ),
             markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        // ---- #875: serialized live revoke -----------------------------------
+        Row {
+            name: r#"revoke-record-skips-op-lock"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"    async fn revoke_record_locked(
+        &self,
+        destination: Allowance,
+        scope: RevokeRecordScope,
+    ) -> RevokeRecordOutcome {
+        let _op = self.lock_op(LockWho::Revoke).await;"#,
+            new: r#"    async fn revoke_record_locked(
+        &self,
+        destination: Allowance,
+        scope: RevokeRecordScope,
+    ) -> RevokeRecordOutcome {
+        let _op = ();"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::live_allow_project_and_revoke_project_serialize_under_op_lock"#,
+            ),
+            markers: &[r#"row:revoke-record-skips-op-lock"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-deletes-before-op-lock"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let _op = self.lock_op(LockWho::Revoke).await;
+        let record = { lock(&self.state).record.clone() };
+        let removed = match record.forget(&destination).await {
+            Ok(removed) => removed,
+            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::Stopped {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }
+            Err(error) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: error.to_string(),
+                };
+            }
+        };
+        #[cfg(test)]
+        self.probe_revoke_record_deleted();"#,
+            new: r#"        let record = { lock(&self.state).record.clone() };
+        let removed = match record.forget(&destination).await {
+            Ok(removed) => removed,
+            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::Stopped {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }
+            Err(error) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: error.to_string(),
+                };
+            }
+        };
+        #[cfg(test)]
+        self.probe_revoke_record_deleted();
+        let _op = self.lock_op(LockWho::Revoke).await;"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::live_allow_project_and_revoke_project_serialize_under_op_lock"#,
+            ),
+            markers: &[r#"row:revoke-record-deletes-before-op-lock"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-skips-store-delete"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let removed = match record.forget(&destination).await {
+            Ok(removed) => removed,
+            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::Stopped {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }
+            Err(error) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: error.to_string(),
+                };
+            }
+        };"#,
+            new: r#"        let removed = false;
+        let _ = &record;"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::revoke_record_deletes_project_record_and_revokes_live_entry"#,
+            ),
+            markers: &[r#"row:revoke-record-skips-store-delete"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-revokes-after-store-refusal"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"            Err(error) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: error.to_string(),
+                };
+            }"#,
+            new: r#"            Err(error) => {
+                let _ = error;
+                false
+            }"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::revoke_record_store_refusal_does_no_live_change"#,
+            ),
+            markers: &[r#"row:revoke-record-revokes-after-store-refusal"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-stopped-becomes-refusal"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::Stopped {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }"#,
+            new: r#"            Err(crate::allowances::WriteError::Stopped(message)) => {
+                return RevokeRecordOutcome::RecordRefused {
+                    message: format!("project allowance write stopped: {message}"),
+                };
+            }"#,
+            run: Run::AgentBin(r#"allowances::tests::revoke_record_stopped_writer_outcome"#),
+            markers: &[r#"row:revoke-record-stopped-becomes-refusal"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-not-detached"#,
+            path: r#"crates/agent-vm/src/allowances/apply.rs"#,
+            old: r#"        let controller = Arc::clone(self);
+        let destination = destination.clone();
+        let task =
+            tokio::spawn(async move { controller.revoke_record_locked(destination, scope).await });
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(error) => RevokeRecordOutcome::Stopped {
+                message: error.to_string(),
+            },
+        }"#,
+            new: r#"        self.revoke_record_locked(destination.clone(), scope).await"#,
+            run: Run::AgentBin(
+                r#"allowances::tests::revoke_record_survives_connection_abort_and_keeps_op_lock"#,
+            ),
+            markers: &[r#"row:revoke-record-not-detached"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-handler-omits-wire-mapping"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"    let outcome = Arc::clone(allowances)
+        .revoke_record(destination, scope)
+        .await
+        .for_wire();"#,
+            new: r#"    let outcome = Arc::clone(allowances)
+        .revoke_record(destination, scope)
+        .await;"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::revoke_record_round_trips_and_maps_wire"#,
+            ),
+            markers: &[r#"row:revoke-record-handler-omits-wire-mapping"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-session-check-inverted"#,
+            path: r#"crates/agent-vm/src/session_control.rs"#,
+            old: r#"fn matches_expected_session(expected: &SessionId, actual: &SessionId) -> bool {
+    expected == actual
+}"#,
+            new: r#"fn matches_expected_session(_expected: &SessionId, _actual: &SessionId) -> bool {
+    true
+}"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::revoke_record_server_binds_session_and_store"#,
+            ),
+            markers: &[r#"row:revoke-record-session-check-inverted"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-store-check-inverted"#,
+            path: r#"crates/agent-vm/src/session_control.rs"#,
+            old: r#"fn store_identity_matches(
+    requested: Option<&str>,
+    launcher: Option<&crate::allowances::StoreIdentity>,
+) -> bool {
+    requested == launcher.map(crate::allowances::StoreIdentity::as_str)
+}"#,
+            new: r#"fn store_identity_matches(
+    _requested: Option<&str>,
+    _launcher: Option<&crate::allowances::StoreIdentity>,
+) -> bool {
+    true
+}"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::revoke_record_server_binds_session_and_store"#,
+            ),
+            markers: &[r#"row:revoke-record-store-check-inverted"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-reachable-at-old-version"#,
+            path: r#"crates/agent-vm/src/session_control.rs"#,
+            old: r#"    if version == REVOKE_RECORD_VERSION
+        && serde_json::from_slice::<OpProbe>(&request)
+            .is_ok_and(|probe| probe.op == "revoke-record")"#,
+            new: r#"    if version >= 2
+        && serde_json::from_slice::<OpProbe>(&request)
+            .is_ok_and(|probe| probe.op == "revoke-record")"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::protocol_v5_serves_inherited_ops_and_revoke_record"#,
+            ),
+            markers: &[r#"row:revoke-record-reachable-at-old-version"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"v5-drops-inherited-op"#,
+            path: r#"crates/agent-vm/src/session_control.rs"#,
+            old: r#"        (1..=5, "list") => {"#,
+            new: r#"        (1..=4, "list") => {"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::protocol_v5_serves_inherited_ops_and_revoke_record"#,
+            ),
+            markers: &[r#"row:v5-drops-inherited-op"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-orchestration-bypasses-serialized"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"        AllowanceScope::All => RevokeRoute::Durable(RevokeRecordScope::All),"#,
+            new: r#"        AllowanceScope::All => RevokeRoute::SessionOnly,"#,
+            run: Run::AgentBin(
+                r#"access_cmd::tests::default_all_live_revoke_sends_one_v5_intended_scope_no_v2"#,
+            ),
+            markers: &[r#"row:revoke-record-orchestration-bypasses-serialized"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-indeterminate-misclassified"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"                RevokeRecordAnswer::Indeterminate(error) => live.indeterminate(error),"#,
+            new: r#"                RevokeRecordAnswer::Indeterminate(error) => live.no_peer(error),"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::post_send_loss_indeterminate_classified"#,
+            ),
+            markers: &[r#"row:revoke-record-indeterminate-misclassified"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-not-found-misclassified"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"                RevokeRecordAnswer::NoPeer(error) => live.no_peer(error),"#,
+            new: r#"                RevokeRecordAnswer::NoPeer(error) => live.unavailable(error),"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::not_found_after_selected_live_never_deletes"#,
+            ),
+            markers: &[r#"row:revoke-record-not-found-misclassified"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-store-mismatch-misclassified"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"                RevokeRecordAnswer::Refused(refusal) => live.refused(refusal),"#,
+            new: r#"                RevokeRecordAnswer::Refused(_) => live.legacy_refused(false),"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::split_store_mismatch_refuses_without_deleting_both_records"#,
+            ),
+            markers: &[r#"row:revoke-record-store-mismatch-misclassified"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-receipt-mismatch-accepted"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"            if revoke_receipt_matches(&outcome, expected, scope) {"#,
+            new: r#"            if true {"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::completed_receipt_mismatch_is_indeterminate"#,
+            ),
+            markers: &[r#"row:revoke-record-receipt-mismatch-accepted"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-wrong-envelope-legacy"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"                (1, Some(list)) if list == [1] => RevokeRecordAnswer::Legacy { v2_capable: false },"#,
+            new: r#"                (1, Some(_list)) if true => RevokeRecordAnswer::Legacy { v2_capable: false },"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::wrong_envelope_classified_indeterminate"#,
+            ),
+            markers: &[r#"row:revoke-record-wrong-envelope-legacy"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-missing-list-legacy"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"        Reply::Error {
+            v: _,
+            code,
+            supported: None,
+        } if code == "unsupported-version" => RevokeRecordAnswer::Indeterminate(
+            "unsupported-version without supported list".to_owned(),
+        ),"#,
+            new: r#"        Reply::Error {
+            v: _,
+            code,
+            supported: None,
+        } if code == "unsupported-version" => RevokeRecordAnswer::Legacy { v2_capable: false },"#,
+            run: Run::AgentBin(r#"session_control::tests::missing_supported_list_indeterminate"#),
+            markers: &[r#"row:revoke-record-missing-list-legacy"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-newer-classified-unsupported"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"                (2, Some(list))
+                    if list.starts_with(&[1, 2])
+                        && !list.contains(&5)
+                        && list.iter().copied().max().is_some_and(|m| m > 5) =>
+                {
+                    RevokeRecordAnswer::Refused(RevokeRefusal::NewerLauncher)
+                }"#,
+            new: r#"                (2, Some(list))
+                    if list.starts_with(&[1, 2])
+                        && !list.contains(&5)
+                        && list.iter().copied().max().is_some_and(|m| m > 5) =>
+                {
+                    RevokeRecordAnswer::Indeterminate("newer launcher".to_owned())
+                }"#,
+            run: Run::AgentBin(
+                r#"session_control::tests::revoke_record_client_classifies_supported_lists"#,
+            ),
+            markers: &[r#"row:revoke-record-newer-classified-unsupported"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-busy-connect-deletes"#,
+            path: r#"crates/agent-vm/src/session_control/mutations.rs"#,
+            old: r#"fn classify_connect_error(error: &std::io::Error) -> ConnectFailure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ConnectFailure::NoPeer,
+        _ => ConnectFailure::Unavailable,
+    }
+}"#,
+            new: r#"fn classify_connect_error(error: &std::io::Error) -> ConnectFailure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ConnectFailure::NoPeer,
+        _ => ConnectFailure::NoPeer,
+    }
+}"#,
+            run: Run::AgentBin(
+                r#"session_control::mutations::tests::raw_connect_classifier_keeps_record"#,
+            ),
+            markers: &[r#"row:revoke-record-busy-connect-deletes"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"revoke-record-unavailable-misclassified"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"                RevokeRecordAnswer::Unavailable(error) => live.unavailable(error),"#,
+            new: r#"                RevokeRecordAnswer::Unavailable(error) => live.no_peer(error),"#,
+            run: Run::AgentBin(r#"session_control::access::tests::busy_connect_keeps_record"#),
+            markers: &[r#"row:revoke-record-unavailable-misclassified"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"direct-delete-authorization-ignored"#,
+            path: r#"crates/agent-vm/src/session_control/access/revoke.rs"#,
+            old: r#"    pub(crate) fn direct_delete_allowed(&self) -> bool {
+        self.directory == crate::session_control::DirectoryObservation::Enumerated
+            && matches!(
+                self.log,
+                crate::session_control::LogObservation::Readable
+                    | crate::session_control::LogObservation::InitiallyAbsent
+                    | crate::session_control::LogObservation::NoDirectory
+            )
+            && self.unresolved.is_empty()
+            && self.live_writers.is_empty()
+    }"#,
+            new: r#"    pub(crate) fn direct_delete_allowed(&self) -> bool {
+        true
+    }"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::ended_log_target_with_unresolved_peer_refuses_without_deleting"#,
+            ),
+            markers: &[r#"row:direct-delete-authorization-ignored"#],
             anchors: 1,
         },
     ]

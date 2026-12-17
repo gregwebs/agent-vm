@@ -208,7 +208,7 @@ pub(crate) fn quoted_paths(files: &[std::path::PathBuf]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -406,7 +406,7 @@ mod tests {
     /// When the scanner cannot tell where the attributed item ends, it keeps the
     /// text instead of guessing: a parser bug may inflate a count, but it must
     /// never hide a site.
-    fn production_code(source: &str) -> String {
+    pub(crate) fn production_code(source: &str) -> String {
         let bytes = source.as_bytes();
         let mut kept: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut index = 0;
@@ -751,9 +751,14 @@ mod tests {
              owned-build and runtime-pair paths in diagnostics",
         ),
         (
-            "credential_injection.rs",
+            "launch_credentials/injection.rs",
             1,
-            "#419 recorded; conversion unowned",
+            "#872 moved credential_injection.rs; conversion unowned",
+        ),
+        (
+            "launch_credentials/provisioning.rs",
+            2,
+            "#872 moved the two `.display()` sites from secrets.rs",
         ),
         (
             "embedded_runtime.rs",
@@ -787,7 +792,12 @@ mod tests {
             "#419 recorded; 3 moved to launch_plan.rs in #859",
         ),
         ("secret_store.rs", 5, "#419 recorded; conversion unowned"),
-        ("secrets.rs", 14, "#419 recorded; conversion unowned"),
+        (
+            "secrets.rs",
+            7,
+            "#419 recorded; #871 moved five locked-path sites into the host-credential adapter; \
+             #872 moved two capture sites into launch_credentials/provisioning.rs",
+        ),
         (
             "test_fixtures.rs",
             4,
