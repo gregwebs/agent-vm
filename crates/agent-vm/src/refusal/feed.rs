@@ -13,7 +13,7 @@
 //! Nothing here fails a launch (AC14). Every failure is either a gap in the
 //! record (marked, and shown as a footer) or the end of following.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use microsandbox::logs::{
 use tokio::sync::{broadcast, watch};
 
 use super::SessionSnapshot;
+use super::announcement;
 use super::log::SessionsDir;
 
 /// The longest the log may trail ingestion by while writes succeed (AC3). The
@@ -102,14 +103,69 @@ pub(crate) struct LiveRefusals {
 
 struct LiveState {
     session: super::SessionRefusals,
-    updates: broadcast::Sender<super::Update>,
+    /// The one shared ring: one `PublishedEvent` per raw item on the cold
+    /// path (same order/count), plus raw-less `CutBatch`/`Withdraw` only once
+    /// projection is active. Carries the monotone `PubSeq`. Socket subscribers
+    /// read only `Update.raw` from it; announcement consumers read every item.
+    events: broadcast::Sender<announcement::PublishedEvent>,
+    /// The hint fence, locked after the live lock (live lock → hint fence).
+    /// Shared (via `Arc`) with the session's `Hint` so the refusal line's once-ness
+    /// is the gate's armed/committed/claimed state, not a detached flag.
+    hint: Arc<announcement::HintGate>,
+    /// Unique per live owner; binds a controlled `ReaderProgress` to it.
+    #[allow(dead_code)]
+    owner_nonce: u64,
+}
+
+fn next_owner_nonce() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// A raw subscriber over the shared ring: yields only `Update.raw`, skipping
+/// raw-less internal `CutBatch`/`Withdraw` items (and sharing the ring's lag
+/// boundary with announcement consumers).
+pub(crate) struct RawUpdates {
+    rx: broadcast::Receiver<announcement::PublishedEvent>,
+}
+
+impl RawUpdates {
+    pub(crate) async fn recv(&mut self) -> Result<super::Update, broadcast::error::RecvError> {
+        loop {
+            match self.rx.recv().await? {
+                announcement::PublishedEvent {
+                    payload: announcement::EventPayload::Update { raw, .. },
+                    ..
+                } => return Ok(raw),
+                _ => continue,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_recv(&mut self) -> Result<super::Update, broadcast::error::TryRecvError> {
+        loop {
+            match self.rx.try_recv()? {
+                announcement::PublishedEvent {
+                    payload: announcement::EventPayload::Update { raw, .. },
+                    ..
+                } => return Ok(raw),
+                _ => continue,
+            }
+        }
+    }
 }
 
 impl LiveRefusals {
     pub(crate) fn new(session: super::SessionRefusals) -> Arc<Self> {
-        let (updates, _) = broadcast::channel(UPDATE_BUFFER);
+        let (events, _) = broadcast::channel(UPDATE_BUFFER);
         Arc::new(Self {
-            state: Mutex::new(LiveState { session, updates }),
+            state: Mutex::new(LiveState {
+                session,
+                events,
+                hint: Arc::new(announcement::HintGate::new()),
+                owner_nonce: next_owner_nonce(),
+            }),
         })
     }
 
@@ -126,6 +182,49 @@ impl LiveRefusals {
         self.lock().session.snapshot()
     }
 
+    /// The typed snapshot carrier for one surface: one raw snapshot plus only
+    /// that surface's sparse overlay.
+    pub(crate) fn snapshot_typed_for(
+        &self,
+        surface: announcement::Surface,
+    ) -> announcement::TypedSnapshot {
+        let mut state = self.lock();
+        state.session.sync_incomplete_notice();
+        state.session.typed_snapshot_for(surface)
+    }
+
+    /// Test-only full carrier across all surfaces.
+    #[cfg(test)]
+    pub(crate) fn snapshot_typed(&self) -> announcement::TypedSnapshot {
+        let mut state = self.lock();
+        state.session.sync_incomplete_notice();
+        state.session.typed_snapshot()
+    }
+
+    /// Run `f` under the live lock. Narrow: the authoritative-answer fence
+    /// (allowances state -> live lock, never reverse) is the only non-feed
+    /// caller; `f` receives the live session to perform `try_begin_handoff` and
+    /// settlement in one critical section.
+    pub(crate) fn with_live<R>(&self, f: impl FnOnce(&mut super::SessionRefusals) -> R) -> R {
+        let mut state = self.lock();
+        let result = f(&mut state.session);
+        state.session.sync_incomplete_notice();
+        result
+    }
+
+    /// The once-per-session typed notice sink, test-observable.
+    #[allow(dead_code)]
+    pub(crate) fn notice_sink(&self) -> announcement::NoticeSink {
+        self.lock().session.notice_sink()
+    }
+
+    /// The shared hint fence: the refusal line's once-ness is this gate's
+    /// armed/committed/claimed state, so a replacement ticket re-arms the
+    /// session's one `Hint` without a detached flag.
+    pub(crate) fn hint_gate(&self) -> Arc<announcement::HintGate> {
+        Arc::clone(&self.lock().hint)
+    }
+
     /// One bounded page of this launch's adopted ignores, copied under the lock
     /// and encoded by the caller after it is released (#904 PR 1).
     pub(crate) fn ignore_page(
@@ -137,40 +236,83 @@ impl LiveRefusals {
 
     /// A snapshot and a subscription taken together: the one handoff that
     /// neither loses an update nor repeats one.
-    pub(crate) fn subscribe(&self) -> (SessionSnapshot, broadcast::Receiver<super::Update>) {
+    pub(crate) fn subscribe(&self) -> (SessionSnapshot, RawUpdates) {
         let state = self.lock();
-        (state.session.snapshot(), state.updates.subscribe())
+        (
+            state.session.snapshot(),
+            RawUpdates {
+                rx: state.events.subscribe(),
+            },
+        )
     }
 
     /// Fold one record in and publish the result, if it changed anything.
     ///
-    /// Whether the attempt may be announced comes back so the caller can fire the
-    /// once-per-session hint; `None` is a record that changed nothing. Every update
-    /// is published and marked dirty, quiet and lost ones included, so a session
-    /// whose only activity is ignored refusals still records them.
+    /// An announced attempt comes back as the exact hint ticket, with its
+    /// generation and ordering stamps assigned **under the live lock → hint fence**
+    /// so a later stale fire/permit can be rejected. `None` is a record that
+    /// changed nothing. Every update is published and marked dirty, quiet and lost
+    /// ones included, so a session whose only activity is ignored refusals still
+    /// records them.
     pub(crate) fn ingest(
         &self,
         record: &NetworkLogRecord,
         dirty: &mut bool,
         now_ms: i64,
-    ) -> Option<super::Ingested> {
+    ) -> Option<IngestOutcome> {
         let mut state = self.lock();
+        if state.session.is_ended() {
+            return None;
+        }
         state.session.beat(now_ms);
         let (update, ingested) = state.session.ingest_attempt(record)?;
+        let affected = state.session.take_pending_affected();
+        state.session.sync_incomplete_notice();
         // Sent while the lock is held: `broadcast::Sender::send` never blocks, and
         // sending outside it would let a subscriber take a snapshot that already
         // contains the entry and then receive it again as an update.
-        let _ = state.updates.send(update);
+        publish_update_with(&mut state, update, affected);
         *dirty = true;
-        Some(ingested)
+        match ingested {
+            super::Ingested::Announced(attempt) => {
+                // Assign the exact ticket under live lock → hint fence.
+                let epoch = state.session.epoch();
+                let admission_rev = state.session.revision();
+                let admission_pub_seq = state.session.pub_seq();
+                let active = state.session.projection_active();
+                let gap_seq = state.session.gap_seq();
+                let (ticket, overflow) = state.hint.with(|gate| {
+                    let ticket = gate.note_announced(
+                        attempt,
+                        active,
+                        gap_seq,
+                        epoch,
+                        admission_rev,
+                        admission_pub_seq,
+                    );
+                    (ticket, gate.notice_sent)
+                });
+                if overflow {
+                    state
+                        .session
+                        .note_incomplete(announcement::IncompleteReason::SomeRefusalsNotRetained);
+                }
+                Some(IngestOutcome::Announced(ticket))
+            }
+            super::Ingested::Quiet => Some(IngestOutcome::Quiet),
+        }
     }
 
     fn mark_gap(&self, dirty: &mut bool) {
         let mut state = self.lock();
         if let Some(update) = state.session.mark_gap() {
-            let _ = state.updates.send(update);
+            publish_update(&mut state, update);
             *dirty = true;
         }
+        // Every gap observation is mirrored to the hint fence even when the raw
+        // ring publishes nothing (blocker 1: repeated gaps publish no item).
+        let gap_seq = state.session.gap_seq();
+        state.hint.lock().observe_gap(gap_seq);
     }
 
     /// Record a gap the follower could not record itself: its position is unknown
@@ -191,28 +333,578 @@ impl LiveRefusals {
         let mut state = self.lock();
         let update = state.session.ended(now_ms);
         let snapshot = state.session.snapshot();
-        let _ = state.updates.send(update);
+        publish_update(&mut state, update);
         snapshot
     }
+
+    /// The typed end: raw carrier plus capture token, frozen carrier with
+    /// explicit cut floors, and an empty bounded `FinalJournal`. Both persister
+    /// calls keep receiving the raw [`Self::ended`] snapshot; this is the
+    /// announcement consumers' carrier.
+    pub(crate) fn ended_typed(
+        &self,
+        now_ms: i64,
+    ) -> (announcement::TypedSnapshot, announcement::FinalCarrier) {
+        let mut state = self.lock();
+        let update = state.session.ended(now_ms);
+        publish_update(&mut state, update);
+        let carrier = state.session.freeze();
+        state.session.sync_incomplete_notice();
+        (
+            state
+                .session
+                .typed_snapshot_for(announcement::Surface::Desktop),
+            carrier,
+        )
+    }
+
+    /// Subscribe an announcement consumer: the typed snapshot plus an ordered
+    /// typed-event reader. The surface selects the consumer's own
+    /// overlay and installs its immutable subscription baselines atomically
+    /// under the live lock; the reader yields every surface's ordered events.
+    pub(crate) fn subscribe_announcements(
+        &self,
+        surface: announcement::Surface,
+        start: announcement::Start,
+    ) -> (announcement::Read, announcement::Reader) {
+        let (read, reader) = {
+            let mut state = self.lock();
+            let snapshot = state.session.typed_snapshot_for(surface);
+            if matches!(start, announcement::Start::First) {
+                let ledger = state.session.cold_ledger_mut(surface);
+                for entry in &snapshot.raw.entries {
+                    ledger.install_baseline(&entry.id, announcement::Ordinal(entry.count));
+                }
+            }
+            let read = announcement::Read { snapshot, start };
+            let reader = announcement::Reader::new(surface, state.events.subscribe());
+            (read, reader)
+        };
+        // Test-only barrier after the atomic snapshot+subscribe handoff: a test
+        // can publish an update while the subscriber has its exact snapshot and
+        // live reader but has not yet consumed either.
+        #[cfg(test)]
+        snapshot_test_gates::hit(snapshot_test_gates::Point::AfterSubscribeHandoff);
+        (read, reader)
+    }
+
+    /// Test seam: apply a name cut under the live lock, publishing one raw-less
+    /// `CutBatch` typed event (never a raw `Update`).
+    #[cfg(test)]
+    pub(crate) fn cut(
+        &self,
+        surface: announcement::Surface,
+        canonical: &crate::egress_hostname::CanonicalHostname,
+    ) -> announcement::EventPayload {
+        activation_test_gates::hit(
+            activation_test_gates::Point::BeforeActivationLock,
+            canonical.as_str(),
+        );
+        let mut state = self.lock();
+        if state.session.is_ended() || state.session.capture_started() {
+            // Cuts/ingest freeze at ended: reject the post-end cut as a no-op
+            // without publishing an event, bumping the epoch or moving floors.
+            return announcement::EventPayload::CutBatch {
+                rev: state.session.revision(),
+                epoch: state.session.epoch(),
+                cut: announcement::CutId(state.session.epoch().get()),
+                changes: Vec::new(),
+                notice: None,
+            };
+        }
+        let was_active = state.session.projection_active();
+        let payload = state.session.cut(surface, canonical);
+        let now_active = state.session.projection_active();
+        // Only a Hint-surface cut excludes hint candidates, matched by exact
+        // canonical/lane facts and attempt position (never merely a changed row
+        // id; Prompt/Desktop cuts never cancel Hint obligations).
+        let cut_floors: Vec<(String, announcement::Ordinal)> = match &payload {
+            announcement::EventPayload::CutBatch { changes, .. } => changes
+                .iter()
+                .filter_map(|change| {
+                    state
+                        .session
+                        .cut_floor_for(surface, &change.id)
+                        .map(|floor| (change.id.clone(), floor))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let matches_cut = |ticket: &announcement::HintTicket| {
+            if surface != announcement::Surface::Hint
+                || ticket.surface != announcement::Surface::Hint
+            {
+                return false;
+            }
+            if ticket.target.canonical.as_ref() != Some(canonical) {
+                return false;
+            }
+            match (&ticket.target.row_id, ticket.target.row_ordinal) {
+                (Some(row), Some(ordinal)) => cut_floors
+                    .iter()
+                    .any(|(id, floor)| id == row && ordinal <= *floor),
+                (None, _) => true,
+                _ => false,
+            }
+        };
+        if !was_active && now_active {
+            // First activation of Book under live lock → hint fence: apply the
+            // outcome table exactly once (targeted if this activating cut
+            // excludes the pending ticket).
+            let targeted = state.hint.lock().phase.clone().targeted_by(&matches_cut);
+            let outcome = state.hint.with(|gate| gate.activate(targeted));
+            if outcome.notice {
+                state.session.note_incomplete(
+                    outcome
+                        .incomplete
+                        .unwrap_or(announcement::IncompleteReason::SomeRefusalsNotRetained),
+                );
+            }
+        }
+        // A cut invalidates matching uncommitted candidates and re-arms the
+        // earliest retained survivor (committed/claimed stays terminal).
+        state.hint.with(|gate| gate.cut_matching(&matches_cut));
+        state.session.sync_incomplete_notice();
+        let pub_seq = state.session.next_pub_seq();
+        let event = announcement::PublishedEvent {
+            pub_seq,
+            payload: payload.clone(),
+        };
+        let _ = state.events.send(event);
+        payload
+    }
+
+    /// Test seam: feed one hint ticket into the gate under live → hint lock.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn note_hint_ticket(&self, ticket: Option<announcement::HintTicket>, active: bool) {
+        let state = self.lock();
+        let gap_seq = state.session.gap_seq();
+        state.hint.lock().note_attempt(ticket, active, gap_seq);
+    }
+
+    /// Test seam: activation outcome table under live → hint lock.
+    #[cfg(test)]
+    pub(crate) fn activate_hint(
+        &self,
+        targeted: announcement::ActivationTarget,
+    ) -> announcement::ActivationOutcome {
+        let mut state = self.lock();
+        let outcome = state.hint.lock().activate(targeted.is_targeted());
+        if outcome.notice {
+            state.session.note_incomplete(
+                outcome
+                    .incomplete
+                    .unwrap_or(announcement::IncompleteReason::SomeRefusalsNotRetained),
+            );
+        }
+        outcome
+    }
+
+    /// Test seam: commit/claim a hint ticket generation.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn commit_hint(&self, generation: u64) {
+        let state = self.lock();
+        state.hint.lock().commit(generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_hint(&self) {
+        let state = self.lock();
+        state.hint.lock().claim();
+    }
+
+    /// Test seam: cut matching hint candidates and re-arm the earliest survivor.
+    #[cfg(test)]
+    pub(crate) fn cut_hint_candidates(&self, matches: impl Fn(&announcement::HintTicket) -> bool) {
+        let state = self.lock();
+        state.hint.lock().cut_matching(matches);
+    }
+
+    /// Test access to the hint gate state (under live → hint lock).
+    #[cfg(test)]
+    pub(crate) fn hint_state<R>(&self, f: impl FnOnce(&announcement::HintGateState) -> R) -> R {
+        let state = self.lock();
+        let guard = state.hint.lock();
+        f(&guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_active_for_test(&self) -> bool {
+        self.lock().session.projection_active()
+    }
+
+    /// Test access to the live session under the live lock.
+    #[cfg(test)]
+    pub(crate) fn with_session<R>(&self, f: impl FnOnce(&super::SessionRefusals) -> R) -> R {
+        let state = self.lock();
+        f(&state.session)
+    }
+
+    /// Classify a controlled replacement against this live owner. Order:
+    /// missing/wrong owner and future cursor are missing evidence; an ambiguous
+    /// handoff is an unknown delivery outcome; a source gap or unverifiable row
+    /// position is not-retained. Normal suppression is never incomplete.
+    #[allow(dead_code)]
+    fn identity_reason(
+        &self,
+        state: &LiveState,
+        progress: &announcement::ReaderProgress,
+        target_surface: Option<announcement::Surface>,
+    ) -> Option<announcement::IncompleteReason> {
+        if progress.owner != Some(state.owner_nonce)
+            || progress.owner_ptr != Some(self as *const Self as usize)
+        {
+            return Some(announcement::RecoveryProblem::WrongOwner.reason());
+        }
+        if let Some(surface) = target_surface
+            && progress.surface != surface
+        {
+            return Some(announcement::RecoveryProblem::WrongOwner.reason());
+        }
+        if progress.checkpoint.pub_seq > state.session.pub_seq()
+            || progress.checkpoint.rev > state.session.revision()
+        {
+            return Some(announcement::RecoveryProblem::FutureCursor.reason());
+        }
+        None
+    }
+
+    fn replacement_reason(
+        &self,
+        state: &LiveState,
+        progress: &announcement::ReaderProgress,
+    ) -> Option<announcement::IncompleteReason> {
+        if let Some(reason) = self.identity_reason(state, progress, None) {
+            return Some(reason);
+        }
+        if progress.ambiguous_handoff {
+            return Some(announcement::RecoveryProblem::AmbiguousHandoff.reason());
+        }
+        let raw = state.session.snapshot();
+        if raw.gap {
+            return Some(announcement::RecoveryProblem::SourceGap.reason());
+        }
+        let unverifiable = progress
+            .observed
+            .iter()
+            .chain(progress.baselines.iter())
+            .any(|(id, ordinal)| {
+                raw.entries
+                    .iter()
+                    .find(|entry| &entry.id == id)
+                    .map_or(ordinal.get() > 0, |entry| ordinal.get() > entry.count)
+            });
+        if unverifiable {
+            return Some(announcement::RecoveryProblem::ExhaustedPosition.reason());
+        }
+        None
+    }
+
+    /// Test seam: controlled receiver replacement scaffolding. A wrong
+    /// owner or future cursor returns typed incomplete; otherwise a fresh
+    /// snapshot + reader with the checkpoint as the replay cutoff.
+    #[cfg(test)]
+    pub(crate) fn replace(
+        &self,
+        progress: announcement::ReaderProgress,
+    ) -> announcement::ReplacementOutcome {
+        let mut state = self.lock();
+        let reason = self.replacement_reason(&state, &progress);
+        let snapshot = state.session.typed_snapshot_for(progress.surface);
+        let reader = announcement::Reader::new(progress.surface, state.events.subscribe());
+        if let Some(reason) = reason {
+            state.session.note_incomplete(reason);
+            announcement::ReplacementOutcome::Incomplete {
+                snapshot,
+                reader,
+                reason,
+            }
+        } else {
+            announcement::ReplacementOutcome::Complete { snapshot, reader }
+        }
+    }
+
+    /// Progress bound to this live owner at the current published checkpoint.
+    #[cfg(test)]
+    pub(crate) fn reader_progress(
+        &self,
+        surface: announcement::Surface,
+    ) -> announcement::ReaderProgress {
+        let state = self.lock();
+        announcement::ReaderProgress::owned(
+            surface,
+            announcement::ReaderCheckpoint {
+                rev: state.session.revision(),
+                pub_seq: state.session.pub_seq(),
+            },
+            state.owner_nonce,
+            self as *const Self as usize,
+        )
+    }
+
+    /// Progress bound to this live owner at an arbitrary consumed checkpoint,
+    /// carrying the surface's exact cold-ledger baselines/observed watermarks.
+    pub(crate) fn progress_at(
+        &self,
+        surface: announcement::Surface,
+        checkpoint: announcement::ReaderCheckpoint,
+    ) -> announcement::ReaderProgress {
+        let state = self.lock();
+        let ledger = state.session.cold_ledger(surface);
+        let mut progress = announcement::ReaderProgress::owned(
+            surface,
+            checkpoint,
+            state.owner_nonce,
+            self as *const Self as usize,
+        );
+        progress.baselines = ledger.baselines.clone();
+        progress.observed = ledger.observed.clone();
+        progress
+    }
+
+    /// Controlled receiver replacement: under the live lock drain the old
+    /// typed reader (staged replay then channel queue), classify progress, and
+    /// resubscribe. Intact drains become a replay-then-snapshot reader in
+    /// `pub_seq` order; a lag reports `UnreadUpdatesLost` + one notice and never
+    /// truncates the retained subset as complete.
+    pub(crate) fn replace_reader(
+        &self,
+        progress: announcement::ReaderProgress,
+        mut old: announcement::Reader,
+    ) -> announcement::ReplacementOutcome {
+        let mut state = self.lock();
+        let surface = old.surface;
+        if let Some(reason) = self.identity_reason(&state, &progress, Some(surface)) {
+            // Identity/surface/future mismatch: reject without consuming or
+            // replacing the old reader, so unread events survive.
+            state.session.note_incomplete(reason);
+            let snapshot = state.session.typed_snapshot_for(surface);
+            return announcement::ReplacementOutcome::Incomplete {
+                snapshot,
+                reader: old,
+                reason,
+            };
+        }
+        let mut drained = Vec::new();
+        let lagged = old.drain_for_replacement(&mut drained).err();
+        let reason = if lagged.is_some() {
+            Some(announcement::IncompleteReason::UnreadUpdatesLost)
+        } else {
+            self.replacement_reason(&state, &progress)
+        };
+        let snapshot = state.session.typed_snapshot_for(surface);
+        let rx = state.events.subscribe();
+        let outcome = match reason {
+            Some(reason) => {
+                state.session.note_incomplete(reason);
+                announcement::ReplacementOutcome::Incomplete {
+                    snapshot,
+                    reader: announcement::Reader::new(surface, rx),
+                    reason,
+                }
+            }
+            None => {
+                let cutoff = snapshot.pub_seq;
+                let replay: Vec<announcement::PublishedEvent> = drained
+                    .into_iter()
+                    .filter(|event| event.pub_seq > progress.checkpoint.pub_seq)
+                    .collect();
+                let reconcile = snapshot.clone();
+                let reader =
+                    announcement::Reader::from_replay(surface, rx, replay, reconcile, cutoff);
+                announcement::ReplacementOutcome::Complete { snapshot, reader }
+            }
+        };
+        outcome
+    }
+
+    /// Test seam: controlled replacement that drains the old receiver under the
+    /// live lock. A lagged receiver reports `UnreadUpdatesLost` + one
+    /// notice and never truncates the retained prefix as complete.
+    #[cfg(test)]
+    pub(crate) fn replace_with_drain(
+        &self,
+        progress: announcement::ReaderProgress,
+        mut old: broadcast::Receiver<announcement::PublishedEvent>,
+    ) -> (
+        announcement::ReplacementOutcome,
+        Vec<announcement::PublishedEvent>,
+    ) {
+        let mut state = self.lock();
+        let mut drained = Vec::new();
+        let mut lagged = false;
+        loop {
+            match old.try_recv() {
+                Ok(event) => drained.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    lagged = true;
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty)
+                | Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        let reason = if lagged {
+            Some(announcement::IncompleteReason::UnreadUpdatesLost)
+        } else {
+            self.replacement_reason(&state, &progress)
+        };
+        let snapshot = state.session.typed_snapshot_for(progress.surface);
+        let reader = announcement::Reader::new(progress.surface, state.events.subscribe());
+        let outcome = match reason {
+            Some(reason) => {
+                state.session.note_incomplete(reason);
+                announcement::ReplacementOutcome::Incomplete {
+                    snapshot,
+                    reader,
+                    reason,
+                }
+            }
+            None => announcement::ReplacementOutcome::Complete { snapshot, reader },
+        };
+        (outcome, drained)
+    }
+
+    /// Valid live owner + retained progress recovery, with no disk input (the
+    /// display log has no live checkpoint and never overrides live state).
+    #[allow(dead_code)]
+    pub(crate) fn recover_live(
+        &self,
+        progress: announcement::ReaderProgress,
+    ) -> announcement::RecoveryOutcome {
+        let mut state = self.lock();
+        match self.replacement_reason(&state, &progress) {
+            None => announcement::RecoveryOutcome::Complete {
+                snapshot: state.session.typed_snapshot_for(progress.surface),
+            },
+            Some(reason) => {
+                state.session.note_incomplete(reason);
+                announcement::RecoveryOutcome::Incomplete {
+                    reason,
+                    notice: announcement::RecoveryNotice::new(
+                        &state.session.snapshot().info.id,
+                        reason,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Publish one raw update to the legacy ring and the matching typed event to
+/// the announcement ring, assigning the monotone `PubSeq` under the same live
+/// lock. Cold paths emit exactly one raw item and one typed `Update` per base
+/// item (same order/count).
+fn publish_update(
+    state: &mut MutexGuard<'_, LiveState>,
+    update: super::Update,
+) -> announcement::PubSeq {
+    publish_update_with(state, update, Vec::new())
+}
+
+fn publish_update_with(
+    state: &mut MutexGuard<'_, LiveState>,
+    update: super::Update,
+    affected: Vec<announcement::RowChange>,
+) -> announcement::PubSeq {
+    let pub_seq = state.session.next_pub_seq();
+    let event = announcement::PublishedEvent {
+        pub_seq,
+        payload: announcement::EventPayload::Update {
+            raw: update.clone(),
+            affected,
+        },
+    };
+    let _ = state.events.send(event);
+    pub_seq
 }
 
 /// The one hint stderr gets (AC7).
 ///
-/// A once-flag rather than a rate limit: the ticket asks for one line per
-/// session, at the first refusal, and a refusal storm must not turn into a
-/// notice storm. The flag is per *session*, which is why the follower and the
-/// teardown drain share one `Hint` (owned by `LiveSession`): a second `Hint`
-/// would let a refusal first read at teardown print a second line.
+/// The refusal line's once-ness is the shared hint fence's armed/committed/
+/// claimed state when a gate is attached: a replacement ticket re-arms
+/// it without a detached flag, and a stale/cut ticket writes nothing. The
+/// notifications-off line is an independent once-flag (no gate), and un-gated
+/// test hints keep the legacy flag.
+#[cfg(test)]
+pub(crate) mod hint_test_gates {
+    use super::super::super::test_fixtures::gates::{SyncGate, SyncRegistry, arm_sync, hit_sync};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        DirectBeforeCommit,
+    }
+
+    static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(point: Point) -> Arc<SyncGate> {
+        arm_sync(&GATES, point, None)
+    }
+
+    pub(crate) fn hit(point: Point) {
+        hit_sync(&GATES, point, None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod activation_test_gates {
+    use super::super::super::test_fixtures::gates::{SyncGate, SyncRegistry, arm_sync, hit_sync};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        BeforeActivationLock,
+    }
+
+    static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(point: Point, target: &str) -> Arc<SyncGate> {
+        arm_sync(&GATES, point, Some(target))
+    }
+
+    pub(crate) fn hit(point: Point, target: &str) {
+        hit_sync(&GATES, point, Some(target));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod snapshot_test_gates {
+    use super::super::super::test_fixtures::gates::{SyncGate, SyncRegistry, arm_sync, hit_sync};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        AfterSubscribeHandoff,
+    }
+
+    static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(point: Point) -> Arc<SyncGate> {
+        arm_sync(&GATES, point, None)
+    }
+
+    pub(crate) fn hit(point: Point) {
+        hit_sync(&GATES, point, None);
+    }
+}
+
 pub(crate) struct Hint {
+    /// The shared fence for the refusal line; `None` for notifications-off and
+    /// un-gated test hints.
+    gate: Option<Arc<announcement::HintGate>>,
+    /// The legacy once-flag, used only when `gate` is `None`.
     fired: AtomicBool,
     /// What this hint says. ADR-0064's refusal hint is [`Line::Refusal`], rendered
     /// by [`hint_line`]; the notifications-off line is a fixed sentence
     /// ([`crate::notify::NOTIFICATIONS_OFF`]) and is delivered by exactly the same
     /// machinery (#501 slice 4 R6).
     line: Line,
-    /// What the first refusal named, for the line that names it. Written once, by
-    /// [`Self::fire`], before the hint is owed to any reader: a reader that can see
-    /// the line owes its text also sees this.
+    /// What the first refusal named, for the line that names it. For a gated
+    /// refusal line this is the fallback once a generation is committed/claimed;
+    /// while armed, the fence's ticket names the destination.
     destination: Mutex<Option<String>>,
     /// Where the line goes. Production is stderr; a test captures it, so the
     /// once-ness can be counted rather than inferred from a flag.
@@ -243,28 +935,77 @@ enum HintSink {
 /// The relay's end of a redirected hint.
 ///
 /// A redirected hint is *owed* to the relay the moment it fires, and *delivered*
-/// when the relay writes it; [`HintRelay::detach`] is the one other way out, so a
-/// hint still owed at session end goes to stderr exactly as it does today.
+/// when the relay's writer accepts its bytes; [`HintRelay::detach`] is the one
+/// other way out, so a hint still owed at session end goes to stderr exactly as
+/// it does today. Generation-aware: the fence's armed generation is the
+/// source of truth for a gated line, so a cut re-arm wakes the relay with no
+/// further ingest.
 struct RelayHint {
-    fired: AtomicBool,
-    written: AtomicBool,
+    /// The last generation `fire_ticket` owed (0 = none). For a gated line the
+    /// fence is authoritative; this is the raw owe.
+    pending_generation: AtomicU64,
+    /// The highest generation the prompt consumed.
+    consumed_generation: AtomicU64,
+    /// The line's bytes reached the writer (terminal).
+    delivered: AtomicBool,
+    /// The prompt question claimed the hint (terminal and spent).
+    claimed: AtomicBool,
     notified: tokio::sync::Notify,
 }
 
 impl RelayHint {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            fired: AtomicBool::new(false),
-            written: AtomicBool::new(false),
+            pending_generation: AtomicU64::new(0),
+            consumed_generation: AtomicU64::new(0),
+            delivered: AtomicBool::new(false),
+            claimed: AtomicBool::new(false),
             notified: tokio::sync::Notify::new(),
         })
     }
 
-    fn owe(&self) {
-        self.fired.store(true, Ordering::SeqCst);
+    fn owe(&self, generation: u64) {
+        self.pending_generation.store(generation, Ordering::SeqCst);
         // `notify_waiters` wakes only registered waiters; `fired` re-checks the
-        // flag first, so a waiter that was not yet registered when this ran still
-        // sees the hint on its next poll.
+        // pending generation first, so a waiter that was not yet registered when
+        // this ran still sees the hint on its next poll.
+        self.notified.notify_waiters();
+    }
+
+    fn pending(&self) -> u64 {
+        self.pending_generation.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> u64 {
+        self.pending_generation.load(Ordering::SeqCst)
+    }
+
+    fn consumed(&self) -> u64 {
+        self.consumed_generation.load(Ordering::SeqCst)
+    }
+
+    fn consume(&self, generation: u64) {
+        self.consumed_generation
+            .fetch_max(generation, Ordering::SeqCst);
+    }
+
+    fn delivered(&self) -> bool {
+        self.delivered.load(Ordering::SeqCst)
+    }
+
+    fn mark_delivered(&self) {
+        self.delivered.store(true, Ordering::SeqCst);
+        self.notified.notify_waiters();
+    }
+
+    fn claimed(&self) -> bool {
+        self.claimed.load(Ordering::SeqCst)
+    }
+
+    fn mark_claimed(&self) {
+        self.claimed.store(true, Ordering::SeqCst);
+        self.delivered.store(true, Ordering::SeqCst);
         self.notified.notify_waiters();
     }
 }
@@ -299,56 +1040,179 @@ impl HintRelay {
         self.hint.line()
     }
 
-    /// Resolves once, when the hint fires to this relay. Cancel-safe: the flag is
-    /// checked before every wait, so a missed wakeup only costs one poll.
+    /// Wait for an unconsumed pending generation. Cancel-safe: the pending
+    /// generation is re-read before every wait, so a missed wakeup costs one poll.
     ///
-    /// It parks for good once the hint has been written: the flag stays set for the
-    /// session's lifetime, and a wait that returned for ever would keep its
-    /// `select!` branch ready for ever (finding 5).
-    pub(crate) async fn fired(&self) {
+    /// Returns the generation to consume. Parks for good once the line is
+    /// delivered or claimed (terminal): a wait that returned for ever would keep
+    /// its `select!` branch ready for ever (finding 5).
+    pub(crate) async fn fired(&self) -> u64 {
         loop {
-            if self.relay.written.load(Ordering::SeqCst) {
+            if self.relay.delivered() || self.relay.claimed() {
                 return std::future::pending().await;
             }
-            if self.relay.fired.load(Ordering::SeqCst) {
-                return;
+            let pending = self.current_pending();
+            if pending != 0 && pending > self.relay.consumed() {
+                return pending;
             }
-            self.relay.notified.notified().await;
+            self.notified().await;
         }
     }
 
-    /// Take the hint if it is owed and not yet written: `true` means [`Self::bytes`]
-    /// must be written exactly once.
-    pub(crate) fn take(&self) -> bool {
-        self.relay.fired.load(Ordering::SeqCst) && !self.relay.written.swap(true, Ordering::SeqCst)
+    #[cfg(test)]
+    pub(crate) fn pending_generation_for_test(&self) -> u64 {
+        self.relay.pending_for_test()
+    }
+
+    /// The generation owed now: the fence's armed generation for a gated line
+    /// (so a cut re-arm is seen with no further ingest), else the last owe.
+    fn current_pending(&self) -> u64 {
+        match &self.hint.gate {
+            Some(gate) => gate.armed_generation().unwrap_or(0),
+            None => self.relay.pending(),
+        }
+    }
+
+    async fn notified(&self) {
+        match &self.hint.gate {
+            Some(gate) => gate.changed().await,
+            None => self.relay.notified.notified().await,
+        }
+    }
+
+    /// Consume `generation` (the prompt handled this fire). Returns whether it is
+    /// still the armed generation: a stale fire is rejected and queues nothing.
+    /// Stale generations never advance the consumed watermark, so a lower stale
+    /// value cannot poison a later replacement generation.
+    pub(crate) fn consume(&self, generation: u64) -> bool {
+        match &self.hint.gate {
+            Some(gate) => {
+                if !gate.is_armed_generation(generation) {
+                    return false;
+                }
+                self.relay.consume(generation);
+                true
+            }
+            None => {
+                self.relay.consume(generation);
+                true
+            }
+        }
+    }
+
+    /// Take the hint if `generation` is still the armed generation: `Some` means
+    /// [`Self::bytes`] must be written exactly once. A stale generation (cut/
+    /// cancelled/committed/claimed) writes nothing and is **not** marked delivered
+    /// ( permit validation). For a gated line, this is the routed commit:
+    /// the writer handoff of hint bytes. Validation and commit are one atomic
+    /// fence transition, and the ticket's own destination is captured under the
+    /// same lock.
+    pub(crate) fn take_generation(&self, generation: u64) -> Option<u64> {
+        if self.relay.delivered() || self.relay.claimed() {
+            return None;
+        }
+        let pending = self.current_pending();
+        if pending == 0 || pending != generation {
+            return None;
+        }
+        if let Some(gate) = &self.hint.gate {
+            let destination = gate.with(|state| {
+                if !state.is_armed_generation(generation) {
+                    return None;
+                }
+                let destination = match &state.phase {
+                    announcement::HintPhase::Owed(ticket) => ticket.target.destination_text.clone(),
+                    _ => None,
+                };
+                state.commit(generation);
+                Some(destination)
+            });
+            let Some(destination) = destination else {
+                return None;
+            };
+            // A replacement ticket (cut re-arm, no new ingest) names its own
+            // destination: record it (including `None`, clearing any stale A
+            // destination) before the line is framed.
+            self.hint.set_destination(destination);
+        }
+        self.relay.mark_delivered();
+        Some(generation)
     }
 
     /// The terminal was told by something better than the line — the access
     /// prompt's own question. Nothing is owed to stderr, and [`Self::fired`] parks
     /// for good: the claim is unconditional and order-independent, so a hint that
-    /// fires after the claim stays quiet too.
+    /// fires after the claim stays quiet too. A gated line marks its fence
+    /// claimed (terminal for every later generation).
     pub(crate) fn claim(&self) {
-        self.relay.written.store(true, Ordering::SeqCst);
-        self.relay.notified.notify_waiters();
+        self.relay.mark_claimed();
+        if let Some(gate) = &self.hint.gate {
+            gate.with(|state| {
+                if !matches!(state.phase, announcement::HintPhase::Committed(_)) {
+                    state.claim();
+                }
+            });
+        }
+    }
+
+    /// Remove this route from the hint's slot, if it still owns it.
+    fn clear_route(&self) {
+        let mut route = self
+            .hint
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if route
+            .as_ref()
+            .is_some_and(|relay| Arc::ptr_eq(relay, &self.relay))
+        {
+            *route = None;
+        }
+    }
+
+    /// The typed line still owed to stderr, if any: delivered/claimed/committed
+    /// lines are terminal, a stale pending generation writes nothing, and a gated
+    /// replacement ticket names its own destination from the fence. Reads only
+    /// the retained pending ticket/gate state; writes nothing.
+    fn owed_line(&self) -> Option<String> {
+        if self.relay.delivered() || self.relay.claimed() {
+            return None;
+        }
+        match &self.hint.gate {
+            Some(gate) => {
+                let state = gate.lock();
+                let announcement::HintPhase::Owed(ticket) = &state.phase else {
+                    return None;
+                };
+                Some(match self.hint.line {
+                    Line::Fixed(text) => text.to_owned(),
+                    Line::Refusal => hint_line(ticket.target.destination_text.as_deref()),
+                })
+            }
+            None => {
+                if self.relay.pending() == 0 {
+                    return None;
+                }
+                Some(self.hint.line())
+            }
+        }
     }
 
     /// Give the hint back to stderr. Returns whether a hint fired but was never
     /// written, which the session epilogue must then print as it does today.
+    #[cfg(test)]
     pub(crate) fn detach(self) -> bool {
-        {
-            let mut route = self
-                .hint
-                .relay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if route
-                .as_ref()
-                .is_some_and(|relay| Arc::ptr_eq(relay, &self.relay))
-            {
-                *route = None;
-            }
-        }
-        self.relay.fired.load(Ordering::SeqCst) && !self.relay.written.load(Ordering::SeqCst)
+        self.clear_route();
+        self.owed_line().is_some()
+    }
+
+    /// Detach this route and return only the still-owed typed line (exactly one
+    /// epilogue line per kind), validating the retained pending ticket/fence
+    /// state. The line is computed after the route is taken so a concurrent fire
+    /// cannot race the epilogue dispatch.
+    pub(crate) fn take_owed_line(self) -> Option<String> {
+        self.clear_route();
+        self.owed_line()
     }
 }
 
@@ -386,6 +1250,7 @@ impl Hint {
             assert!(text.is_ascii(), "a hint line must be ASCII");
         }
         Self {
+            gate: None,
             fired: AtomicBool::new(false),
             line,
             destination: Mutex::new(None),
@@ -396,6 +1261,15 @@ impl Hint {
 
     pub(crate) fn new() -> Self {
         Self::with_line(Line::Refusal)
+    }
+
+    /// The session's refusal hint sharing the live fence: the fence's
+    /// armed/committed/claimed state is its once-ness, so a replacement ticket
+    /// re-arms it and a stale ticket writes nothing.
+    pub(crate) fn new_with_gate(gate: Arc<announcement::HintGate>) -> Self {
+        let mut hint = Self::with_line(Line::Refusal);
+        hint.gate = Some(gate);
+        hint
     }
 
     /// The session's second hint: macOS notifications are off (#501 slice 4 R6).
@@ -415,6 +1289,16 @@ impl Hint {
         Self::capture_line(Line::Refusal)
     }
 
+    /// A capturing refusal hint attached to a shared fence (test-only).
+    #[cfg(test)]
+    pub(crate) fn capture_with_gate(
+        gate: Arc<announcement::HintGate>,
+    ) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let (mut hint, lines) = Self::capture_line(Line::Refusal);
+        hint.gate = Some(gate);
+        (hint, lines)
+    }
+
     /// The same, for the notifications-off line.
     #[cfg(test)]
     pub(crate) fn capture_notifications_off() -> (Self, Arc<Mutex<Vec<String>>>) {
@@ -426,6 +1310,7 @@ impl Hint {
         let lines = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
+                gate: None,
                 fired: AtomicBool::new(false),
                 line,
                 destination: Mutex::new(None),
@@ -436,60 +1321,43 @@ impl Hint {
         )
     }
 
-    /// The line this hint carries. A destination is only known once the hint
-    /// fires, so an unfired line reads with nothing named.
+    /// The line this hint carries. For a gated refusal line the armed ticket
+    /// names the destination; once committed/claimed the last-fired destination
+    /// is the fallback. An unfired line reads with nothing named.
     pub(crate) fn line(&self) -> String {
         match self.line {
             Line::Fixed(text) => text.to_owned(),
-            Line::Refusal => hint_line(
-                self.destination
+            Line::Refusal => hint_line(self.destination_for_line().as_deref()),
+        }
+    }
+
+    fn destination_for_line(&self) -> Option<String> {
+        match &self.gate {
+            Some(gate) => match &gate.lock().phase {
+                announcement::HintPhase::Owed(ticket) => ticket.target.destination_text.clone(),
+                _ => self
+                    .destination
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_deref(),
-            ),
+                    .clone(),
+            },
+            None => self
+                .destination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
         }
     }
 
-    /// Route a not-yet-fired hint to the PTY relay (#501 slice 3 R26).
-    ///
-    /// A hint that already fired stays where it went: stderr. Taking the route
-    /// lock before deciding is what makes "exactly one surface" true rather than
-    /// likely — `fire` decides under the same lock.
-    pub(crate) fn redirect(self: &Arc<Self>) -> HintRelay {
-        let mut route = self
-            .relay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let relay = RelayHint::new();
-        if !self.fired.load(Ordering::SeqCst) {
-            *route = Some(Arc::clone(&relay));
-        }
-        HintRelay {
-            hint: Arc::clone(self),
-            relay,
+    /// Whether this hint has already fired (spent or delivered).
+    fn has_fired(&self) -> bool {
+        match &self.gate {
+            Some(gate) => !matches!(gate.lock().phase, announcement::HintPhase::Available),
+            None => self.fired.load(Ordering::SeqCst),
         }
     }
 
-    /// Deliver the hint at most once, naming `destination` when the hint names
-    /// one. Detached, so a stalled stderr delays no teardown; the delivery handle
-    /// is dropped, so nothing waits for it either.
-    ///
-    /// The route lock is taken before the once-flag, so a hint firing while
-    /// `redirect` runs is either routed or printed, never both and never neither.
-    /// The destination is written after the once-flag and before the line is owed
-    /// anywhere, so whoever may write the line also sees what it names.
-    ///
-    /// `pub(crate)` so the notification driver can fire the session's
-    /// notifications-off hint (#501 slice 4 R6); the once-flag is the only gate,
-    /// so repeated denials are already no-ops.
-    pub(crate) fn fire(&self, destination: Option<String>) {
-        let route = self
-            .relay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.fired.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    fn set_destination(&self, destination: Option<String>) {
         match self.line {
             // A fixed line names nothing; a destination here is a caller's error.
             Line::Fixed(_) => debug_assert!(destination.is_none(), "a fixed hint names nothing"),
@@ -500,11 +1368,9 @@ impl Hint {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = destination;
             }
         }
-        if let Some(relay) = route.as_ref() {
-            relay.owe();
-            return;
-        }
-        drop(route);
+    }
+
+    fn write_line(&self) {
         match &self.sink {
             HintSink::Stderr => write_hint_to_stderr(&self.line()),
             #[cfg(test)]
@@ -513,6 +1379,104 @@ impl Hint {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(self.line()),
         }
+    }
+
+    /// Route a not-yet-fired hint to the PTY relay (#501 slice 3 R26).
+    ///
+    /// A hint that already fired stays where it went: stderr. Taking the route
+    /// lock before deciding is what makes "exactly one surface" true rather than
+    /// likely — `fire`/`fire_ticket` decides under the same lock.
+    pub(crate) fn redirect(self: &Arc<Self>) -> HintRelay {
+        let mut route = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let relay = RelayHint::new();
+        if !self.has_fired() {
+            *route = Some(Arc::clone(&relay));
+        }
+        HintRelay {
+            hint: Arc::clone(self),
+            relay,
+        }
+    }
+
+    /// Fire the exact announced ticket through the shared fence. A stale ticket
+    /// (cut/cancelled/committed/claimed) writes nothing. Routed bytes are owed to
+    /// the relay and committed at the writer handoff; un-routed stderr delivery
+    /// commits here (the dispatch decision) before the detached write.
+    pub(crate) fn fire_ticket(&self, ticket: announcement::HintTicket) {
+        let Some(gate) = &self.gate else {
+            // Un-gated (test) hint: the legacy once-flag and route-lock ordering.
+            self.fire(ticket.target.destination_text.clone());
+            return;
+        };
+        let destination = ticket.target.destination_text.clone();
+        let route = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Route lock first (the same order `redirect` uses), then validate the
+        // fence. A stale/cut/cancelled/committed/claimed ticket writes nothing.
+        if !gate.is_armed_generation(ticket.generation) {
+            return;
+        }
+        if let Some(relay) = route.as_ref() {
+            self.set_destination(destination);
+            relay.owe(ticket.generation);
+            return;
+        }
+        // Direct dispatch: validate-and-commit are one atomic fence transition
+        // under the route lock, then bytes are written outside every lock.
+        #[cfg(test)]
+        hint_test_gates::hit(hint_test_gates::Point::DirectBeforeCommit);
+        let committed = gate.with(|state| {
+            if state.is_armed_generation(ticket.generation) {
+                state.commit(ticket.generation);
+                true
+            } else {
+                false
+            }
+        });
+        drop(route);
+        if !committed {
+            return;
+        }
+        self.set_destination(destination);
+        self.write_line();
+    }
+
+    /// Deliver the hint at most once, naming `destination` when the hint names
+    /// one. The legacy un-gated once-flag (notifications-off, and un-gated test
+    /// hints). Detached, so a stalled stderr delays no teardown; the delivery
+    /// handle is dropped, so nothing waits for it either.
+    ///
+    /// The route lock is taken before the once-flag, so a hint firing while
+    /// `redirect` runs is either routed or printed, never both and never neither.
+    ///
+    /// `pub(crate)` so the notification driver can fire the session's
+    /// notifications-off hint (#501 slice 4 R6); the once-flag is the only gate,
+    /// so repeated denials are already no-ops.
+    pub(crate) fn fire(&self, destination: Option<String>) {
+        debug_assert!(
+            self.gate.is_none(),
+            "a gated refusal hint fires through fire_ticket"
+        );
+        let route = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.fired.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.set_destination(destination);
+        if let Some(relay) = route.as_ref() {
+            // Un-gated: a fixed non-zero generation is the "fired once" marker.
+            relay.owe(1);
+            return;
+        }
+        drop(route);
+        self.write_line();
     }
 
     /// Fire as the follower would, for a test that drives the relay directly.
@@ -814,6 +1778,17 @@ fn resume_after(
     true
 }
 
+/// What one ingest means for the ring and the hint.
+///
+/// Distinct from [`super::Ingested`] (the decode-side seed): this carries the
+/// fully-stamped ticket the caller must fire/validate against the shared fence.
+pub(crate) enum IngestOutcome {
+    /// Recorded but not announced (ignored/suppressed): no hint ticket.
+    Quiet,
+    /// Announced: the exact ticket, generation-assigned under the fence.
+    Announced(announcement::HintTicket),
+}
+
 /// Decode one entry and fold it in.
 ///
 /// The cursor is kept for *every* entry, decodable or not: the position is what
@@ -837,9 +1812,10 @@ pub(crate) fn accept(
     };
     // Only an announced attempt may spend the hint's once-ness: an ignored
     // refusal is recorded, published and never announced, and 512 of them must not
-    // silence the first refusal of a destination the tool really needs.
-    if let Some(super::Ingested::Announced(destination)) = live.ingest(&record, dirty, now_ms()) {
-        hint.fire(destination);
+    // silence the first refusal of a destination the tool really needs. The fire
+    // is validated against the shared fence (a stale/cut ticket writes nothing).
+    if let Some(IngestOutcome::Announced(ticket)) = live.ingest(&record, dirty, now_ms()) {
+        hint.fire_ticket(ticket);
     }
 }
 
@@ -1027,6 +2003,11 @@ impl PersistHandle {
             state = next;
         }
         true
+    }
+
+    /// Whether `post_final` has offered the terminal job (the capture is fixed).
+    pub(crate) fn final_offered(&self) -> bool {
+        self.lock().final_offered
     }
 
     /// Let the parked writer take the next job.

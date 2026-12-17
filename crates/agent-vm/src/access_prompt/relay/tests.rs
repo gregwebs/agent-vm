@@ -42,6 +42,7 @@ fn candidate(destination: &Allowance, count: u64) -> Candidate {
         count,
         offer: Offer::SessionOrProject,
         port: Some(443),
+        projection: None,
     }
 }
 
@@ -105,7 +106,7 @@ fn fresh_routed() -> (
 /// Fire the session's hint and hand the relay the event, as the facade does.
 fn fire_hint(hint: &std::sync::Arc<crate::refusal::feed::Hint>, relay: &mut Relay, now: Instant) {
     hint.fire_for_test();
-    relay.hint_fired(HintKind::Refusal, now);
+    relay.hint_fired(HintKind::Refusal, 1, now);
 }
 
 /// Fire the notifications-off line and hand the relay the event.
@@ -115,7 +116,7 @@ fn fire_notifications_off(
     now: Instant,
 ) {
     off.fire_for_test();
-    relay.hint_fired(HintKind::NotificationsOff, now);
+    relay.hint_fired(HintKind::NotificationsOff, 1, now);
 }
 
 fn chunk(bytes: &[u8], epoch: u64) -> HostChunk {
@@ -141,7 +142,7 @@ fn data_of(items: &[OutputItem]) -> Vec<u8> {
         .flat_map(|item| match item {
             OutputItem::Data(bytes) => bytes.clone(),
             // A line is its own frame type; its bytes are that line's frame.
-            OutputItem::Hint(kind) => framed(*kind),
+            OutputItem::Hint { kind, .. } => framed(*kind),
             OutputItem::Takeover { .. } => Vec::new(),
         })
         .collect()
@@ -409,6 +410,7 @@ fn without_a_reply_visibility_is_the_write_plus_the_wait_and_the_session_stops_a
                 generation,
                 bytes,
                 step: Step::Enter { .. },
+                ..
             } if *generation == next => Some(bytes.clone()),
             _ => None,
         })
@@ -946,7 +948,7 @@ fn a_hint_is_written_at_a_safe_boundary_and_never_during_a_takeover() {
     assert!(data_of(&out).is_empty(), "never between enter and leave");
     // With no route the relay emits nothing: the hint already went to stderr.
     let mut relay = fresh();
-    relay.hint_fired(HintKind::Refusal, now);
+    relay.hint_fired(HintKind::Refusal, 1, now);
     assert!(frames(&mut relay).is_empty());
 }
 
@@ -994,7 +996,7 @@ fn a_forced_cut_does_not_queue_the_hint_inside_the_stalled_sequence() {
     let queued = relay
         .outbound
         .iter()
-        .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_))));
+        .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. })));
     assert!(
         !queued,
         "the visible question replaced the hint: {:?}",
@@ -1019,10 +1021,13 @@ fn one_fire_queues_exactly_one_hint_and_a_queued_hint_is_owed_to_stderr() {
     let queued = relay.outbound.len();
     assert_eq!(queued, 1, "one hint per fire, and one fire per session");
     // Not yet handed over: the epilogue would still print it.
-    relay.hint_fired(HintKind::Refusal, now);
+    relay.hint_fired(HintKind::Refusal, 1, now);
     assert_eq!(relay.outbound.len(), 1, "a second fire queues nothing new");
     assert!(
-        relay.hints[HintKind::Refusal.index()].queued,
+        matches!(
+            relay.hints[HintKind::Refusal.index()].state,
+            HintSlotState::Queued { .. }
+        ),
         "the bytes are queued, not delivered"
     );
     let hint = relay
@@ -1050,7 +1055,7 @@ fn answering_the_question_claims_the_hint_instead_of_printing_it_under_the_answe
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "a hint owed while a question is up waits for its answer: {:?}",
         relay.outbound
     );
@@ -1064,7 +1069,7 @@ fn answering_the_question_claims_the_hint_instead_of_printing_it_under_the_answe
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "the answer must not be followed by the hint: {:?}",
         relay.outbound
     );
@@ -1090,7 +1095,7 @@ fn a_hint_fired_after_the_answer_stays_quiet() {
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "a claimed hint never queues, even if it fires later: {:?}",
         relay.outbound
     );
@@ -1118,7 +1123,7 @@ fn a_question_withdrawn_unanswered_leaves_the_hint_to_stderr() {
         relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "an unanswered question does not claim the hint: {:?}",
         relay.outbound
     );
@@ -1138,7 +1143,7 @@ fn a_guest_frame_identical_to_the_hint_is_not_mistaken_for_it() {
         "the guest's frame is data, not the hint: {first:?}"
     );
     let second = relay.take_outbound_if(|_| true).expect("the hint frame");
-    assert!(matches!(second, Outbound::Frame(OutputItem::Hint(_))));
+    assert!(matches!(second, Outbound::Frame(OutputItem::Hint { .. })));
     // Popped but never accepted by the writer: still owed to stderr.
     let route = relay.take_hint(HintKind::Refusal).expect("a route");
     assert!(
@@ -1152,17 +1157,24 @@ fn a_hint_handed_to_the_writer_is_not_printed_again() {
     let (mut relay, hint, _route) = fresh_routed();
     let now = Instant::now();
     fire_hint(&hint, &mut relay, now);
-    // The pump hands the frame to the writer.
+    // The pump hands the frame to the writer; it stays in flight (Queued) until
+    // the writer accepts it and marks it Delivered (M9).
     let taken = relay.take_outbound_if(|_| true).expect("the hint frame");
-    assert!(matches!(taken, Outbound::Frame(OutputItem::Hint(_))));
+    assert!(matches!(taken, Outbound::Frame(OutputItem::Hint { .. })));
     assert!(
-        !relay.hints[HintKind::Refusal.index()].queued,
-        "handed over, so no longer queued"
+        matches!(
+            relay.hints[HintKind::Refusal.index()].state,
+            HintSlotState::Queued { .. }
+        ),
+        "handed over, still in flight until the writer accepts"
     );
     // The pump marks the route written when the writer accepts the bytes (M9); this
     // test has no pump, so it performs that acceptance itself.
     let route = relay.hint_route(HintKind::Refusal).expect("a route");
-    assert!(route.take(), "accepting the frame owns the hint");
+    assert!(
+        route.take_generation(1).is_some(),
+        "accepting the frame owns the hint"
+    );
     let hint = relay
         .take_hint(HintKind::Refusal)
         .expect("a route to hand back");
@@ -2429,7 +2441,7 @@ fn a_silent_timeout_emits_nothing_and_a_lost_input_ends_the_session_s_prompting(
     assert!(matches!(out[0], PromptSignal::InputEnded { .. }), "{out:?}");
 }
 
-// -- the two lines on the hint seam (§0.3) --------------------------------
+// -- the two lines on the hint seam --------------------------------
 
 #[test]
 fn claiming_a_question_leaves_the_notifications_off_line_owed() {
@@ -2448,7 +2460,10 @@ fn claiming_a_question_leaves_the_notifications_off_line_owed() {
     let out = frames(&mut relay);
     assert_eq!(
         out,
-        vec![OutputItem::Hint(HintKind::NotificationsOff)],
+        vec![OutputItem::Hint {
+            kind: HintKind::NotificationsOff,
+            generation: 1
+        }],
         "the second line goes out through the same writer"
     );
     let route = relay
@@ -2467,30 +2482,48 @@ fn each_line_is_drained_with_its_own_bytes() {
     assert_eq!(
         out,
         vec![
-            OutputItem::Hint(HintKind::Refusal),
-            OutputItem::Hint(HintKind::NotificationsOff)
+            OutputItem::Hint {
+                kind: HintKind::Refusal,
+                generation: 1
+            },
+            OutputItem::Hint {
+                kind: HintKind::NotificationsOff,
+                generation: 1
+            }
         ]
     );
     // The drain's tail keeps each line's *kind*, so the writer resolves that line's
-    // bytes (never one fixed frame, Phase 3's F7) and can mark the line delivered
-    // once it is written. `hint_bytes` is that resolution.
+    // bytes (never one fixed frame, Phase 3's F7) and validates the ticket
+    // generation at handoff. The route frames the bytes.
     let (mut relay, hint, off) = fresh_both();
     fire_hint(&hint, &mut relay, now);
     fire_notifications_off(&off, &mut relay, now);
     assert_eq!(
-        relay.hint_bytes(HintKind::Refusal),
+        relay
+            .hint_route(HintKind::Refusal)
+            .as_ref()
+            .map(crate::refusal::feed::HintRelay::bytes),
         Some(framed(HintKind::Refusal))
     );
     assert_eq!(
-        relay.hint_bytes(HintKind::NotificationsOff),
+        relay
+            .hint_route(HintKind::NotificationsOff)
+            .as_ref()
+            .map(crate::refusal::feed::HintRelay::bytes),
         Some(framed(HintKind::NotificationsOff))
     );
     let (owed, _grants) = relay.finish();
     assert_eq!(
         owed,
         vec![
-            OutputItem::Hint(HintKind::Refusal),
-            OutputItem::Hint(HintKind::NotificationsOff),
+            OutputItem::Hint {
+                kind: HintKind::Refusal,
+                generation: 1
+            },
+            OutputItem::Hint {
+                kind: HintKind::NotificationsOff,
+                generation: 1
+            },
         ]
     );
 }
@@ -2517,5 +2550,204 @@ fn both_lines_are_owed_to_stderr_when_neither_reached_the_writer() {
             crate::refusal::feed::hint_line(None),
             crate::notify::NOTIFICATIONS_OFF.to_owned()
         ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #915: exact interval/witness recomposition (legacy rows untouched).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_affected_repeat_unions_exact_coverage_and_adopts_the_latest_witness() {
+    use crate::refusal::announcement::{Ordinal, WaitDisposition};
+
+    let now = Instant::now();
+    let mut relay = fresh();
+    let destination = allowance();
+
+    let mut first = candidate(&destination, 1);
+    let mut first_coverage = LaneSet::default();
+    first_coverage.other.union_interval(Ordinal(1), Ordinal(1));
+    first.projection = Some(Projection {
+        view_gen: ViewGen(1),
+        coverage: first_coverage,
+        witness: Some(destination.clone()),
+        wait: WaitDisposition::Immediate,
+    });
+    relay.offer(first, now);
+
+    let mut second = candidate(&destination, 2);
+    let mut second_coverage = LaneSet::default();
+    second_coverage.other.union_interval(Ordinal(2), Ordinal(2));
+    second.projection = Some(Projection {
+        view_gen: ViewGen(2),
+        coverage: second_coverage,
+        witness: Some(destination.clone()),
+        wait: WaitDisposition::Immediate,
+    });
+    relay.offer(second, now);
+
+    let state = relay.cold_prompt_state();
+    assert_eq!(state.questions.len(), 1, "{:?}", state.questions);
+    let question = &state.questions[0];
+    // [1,1] and [2,2] are adjacent, so the lossless union merges to [1,2] —
+    // never a hole and never a `count.max` scalar.
+    assert_eq!(
+        question.coverage.other.ranges.len(),
+        1,
+        "{:?}",
+        question.coverage.other.ranges
+    );
+    assert_eq!(question.coverage.other.ranges[0].lo, Ordinal(1));
+    assert_eq!(question.coverage.other.ranges[0].hi, Ordinal(2));
+    assert_eq!(
+        question.view_gen,
+        ViewGen(2),
+        "the latest witness generation"
+    );
+}
+
+#[test]
+fn a_legacy_repeat_keeps_the_count_max_merge() {
+    // #915: an unaffected row has no projection, so the historical merge and the
+    // frame bytes stay byte-identical.
+    let now = Instant::now();
+    let mut relay = fresh();
+    let destination = allowance();
+    relay.offer(candidate(&destination, 1), now);
+    relay.offer(candidate(&destination, 3), now);
+    assert_eq!(relay.current_view().count, 3, "legacy merge is count.max");
+    assert!(
+        relay.shown.as_ref().unwrap().projection.is_none(),
+        "no projection"
+    );
+}
+
+/// #915: a cut cancelling the shown question before its Enter was written
+/// is a typed outcome that removes the unsent takeover, releases held bytes in
+/// order and reconsiders survivors — never a dropped confirmation or a decline.
+#[test]
+fn a_cut_before_enter_returns_the_typed_outcome_and_releases_held_bytes() {
+    let now = Instant::now();
+    let mut relay = fresh();
+    let visible = asking(&mut relay, now);
+    let g = relay.generation();
+    // Guest output that arrived while the question owns the terminal is held.
+    relay.guest_output(b"held".to_vec(), visible);
+    assert_eq!(relay.held_bytes(), 4);
+    let outcome = relay.cancel_before_enter(g, visible);
+    assert_eq!(outcome, CancelledBeforeEnter(g));
+    assert_eq!(relay.phase_name(), "idle", "the question is gone");
+    assert_eq!(relay.held_bytes(), 0, "held bytes are released");
+    let released = frames(&mut relay);
+    assert!(
+        released
+            .iter()
+            .any(|item| matches!(item, OutputItem::Data(bytes) if bytes == b"held")),
+        "held bytes are released in order, never discarded: {released:?}"
+    );
+}
+
+/// #915: a Quiet/cut retire while the Enter frame is still queued in the
+/// relay removes the unsent Enter, releases held guest bytes in order, restores
+/// to Idle and returns the typed cancellation outcome (never a Leave/Declined).
+#[test]
+fn a_retire_while_enter_is_unsent_cancels_with_typed_outcome_and_no_leave() {
+    let now = Instant::now();
+    let mut relay = fresh();
+    relay.offer(candidate(&allowance(), 1), now);
+    let g = relay.generation();
+    assert_eq!(relay.phase_name(), "entering");
+    // Guest data arriving while the question owns the terminal is held.
+    relay.guest_output(b"held".to_vec(), now);
+    assert_eq!(relay.held_bytes(), 4);
+    relay.retire("46d712fd", now);
+    assert_eq!(
+        relay.take_cancelled_before_enter(),
+        Some(CancelledBeforeEnter(g)),
+        "the unsent Enter is a typed cancellation, not a dropped oneshot"
+    );
+    assert_eq!(relay.phase_name(), "idle");
+    assert_eq!(relay.held_bytes(), 0, "held bytes are released");
+    let out = frames(&mut relay);
+    assert!(
+        out.iter()
+            .any(|item| matches!(item, OutputItem::Data(bytes) if bytes == b"held")),
+        "held guest bytes are released in order, never discarded: {out:?}"
+    );
+    assert!(
+        !out.iter().any(|item| matches!(
+            item,
+            OutputItem::Takeover {
+                step: Step::Enter { .. },
+                ..
+            } | OutputItem::Takeover {
+                step: Step::Leave,
+                ..
+            }
+        )),
+        "the unsent Enter is removed and no Leave is queued: {out:?}"
+    );
+}
+
+/// #915: once the writer accepts the Enter frame it stays in flight and
+/// waits for the real writer ack; a cut then queues exactly one Leave after that
+/// ack (no CancelledBeforeEnter).
+#[test]
+fn an_accepted_enter_stays_in_flight_and_queues_exactly_one_leave_after_ack() {
+    let now = Instant::now();
+    let mut relay = fresh();
+    relay.offer(candidate(&allowance(), 1), now);
+    let g = relay.generation();
+    let taken = relay
+        .take_outbound_if(|outbound| {
+            matches!(
+                outbound,
+                Outbound::Frame(OutputItem::Takeover {
+                    step: Step::Enter { .. },
+                    ..
+                })
+            )
+        })
+        .expect("the Enter frame");
+    let Outbound::Frame(OutputItem::Takeover {
+        step: step @ Step::Enter { .. },
+        ..
+    }) = taken
+    else {
+        panic!("expected Enter");
+    };
+    // Writer accepted the frame into its queue (held delivery completed).
+    relay.frame_accepted(g, step);
+    relay.retire("46d712fd", now);
+    assert_eq!(
+        relay.take_cancelled_before_enter(),
+        None,
+        "an accepted Enter is in flight, not cancelled"
+    );
+    assert_eq!(relay.phase_name(), "entering", "waiting for the real ack");
+    // No Leave may be queued until the writer confirms the Enter.
+    assert!(!frames(&mut relay).iter().any(|item| matches!(
+        item,
+        OutputItem::Takeover {
+            step: Step::Leave,
+            ..
+        }
+    )));
+    relay.written(g, now);
+    assert_eq!(relay.phase_name(), "restoring");
+    let out = frames(&mut relay);
+    assert_eq!(
+        out.iter()
+            .filter(|item| matches!(
+                item,
+                OutputItem::Takeover {
+                    step: Step::Leave,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "exactly one Leave follows the accepted Enter: {out:?}"
     );
 }

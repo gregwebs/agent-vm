@@ -39,10 +39,15 @@ mod apply;
 mod coverage;
 mod store;
 
+#[cfg(test)]
+pub(crate) use apply::handoff_test_gates;
+#[cfg(test)]
+pub(crate) use apply::resolve_entry_for_tests;
 /// The live allowance controller: one policy computation, one confirmed swap.
 pub(crate) use apply::{
-    AllowanceNoticeSubmitter, GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant,
-    ReportStream, RevokeResult, SessionAllowancesSnapshot, WireAllowance, demoted_sentence,
+    AllowanceNoticeSubmitter, FenceOutcome, GrantResult, LiveAllowances, Offer, PolicyUpdater,
+    PromptGrant, ReportStream, RevokeResult, SessionAllowancesSnapshot, WireAllowance,
+    demoted_sentence, fence_affected_handoff,
 };
 #[cfg(test)]
 pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};

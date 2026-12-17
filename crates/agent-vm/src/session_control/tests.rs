@@ -5194,3 +5194,393 @@ async fn cancelled_finish_preserves_duplicate_retry_entry_on_store_failure_after
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(store.record_writes_for_tests(), 1);
 }
+
+#[tokio::test]
+async fn a_normal_no_ignore_launch_emits_no_incomplete_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live(&session).await;
+    let refusals = live.refusals().expect("the normal launch has a live feed");
+    let mut dirty = false;
+    let mut refusal = record(1, 443);
+    refusal.t = chrono::DateTime::from_timestamp_millis(feed::now_ms() + 1_000).unwrap();
+    assert!(
+        refusals
+            .ingest(&refusal, &mut dirty, feed::now_ms())
+            .is_some()
+    );
+    let _ = refusals.snapshot();
+    let _ = refusals.snapshot_typed();
+    let (_read, _reader) = refusals.subscribe_announcements(
+        crate::refusal::announcement::Surface::Desktop,
+        crate::refusal::announcement::Start::First,
+    );
+    assert!(
+        refusals.notice_sink().queued().is_none(),
+        "a normal no-ignore launch/listing emits no incomplete notice"
+    );
+    live.finish().await;
+    assert!(
+        refusals.notice_sink().queued().is_none(),
+        "normal teardown emits no incomplete notice"
+    );
+}
+
+/// T6: a normal no-ignore launch that never activates emits no typed
+/// incomplete notice; its hint fires once and remains an ordinary refusal hint.
+#[tokio::test]
+async fn hint_normal_no_ignore_launch_never_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live(&session).await;
+    let refusals = live.refusals().expect("normal live feed");
+    let (hint, lines) = crate::refusal::feed::Hint::capture_with_gate(refusals.hint_gate());
+    let hint = Arc::new(hint);
+    let mut dirty = false;
+    let mut refusal = record(1, 443);
+    refusal.t = chrono::DateTime::from_timestamp_millis(feed::now_ms() + 2_000).unwrap();
+    let outcome = refusals
+        .ingest(&refusal, &mut dirty, feed::now_ms())
+        .expect("the refusal is announced");
+    let crate::refusal::feed::IngestOutcome::Announced(ticket) = outcome else {
+        panic!("expected an announced hint ticket");
+    };
+    hint.fire_ticket(ticket);
+    assert_eq!(
+        lines.lock().unwrap().len(),
+        1,
+        "the ordinary hint fires once"
+    );
+    assert!(matches!(
+        refusals.hint_state(|g| g.phase.clone()),
+        crate::refusal::announcement::HintPhase::Committed(1)
+    ));
+    assert!(!refusals.projection_active_for_test());
+    let _ = refusals.snapshot();
+    let _ = refusals.snapshot_typed();
+    let (_read, _reader) = refusals.subscribe_announcements(
+        crate::refusal::announcement::Surface::Desktop,
+        crate::refusal::announcement::Start::First,
+    );
+    assert!(
+        refusals.notice_sink().queued().is_none(),
+        "no activation/overflow notice on a normal no-ignore launch"
+    );
+    live.finish().await;
+    assert!(
+        refusals.notice_sink().queued().is_none(),
+        "normal teardown emits no incomplete notice"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T8: actual capture-to-Finish gap (persistence held, normal Driver loop)
+// ---------------------------------------------------------------------------
+
+mod final_gap_helper {
+    use futures::future::BoxFuture;
+    use std::io;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    #[allow(dead_code)]
+    pub(crate) struct GapHelper {
+        pub(crate) commands: mpsc::UnboundedReceiver<crate::notify::helper::HelperCommand>,
+        pub(crate) events: Option<mpsc::UnboundedSender<crate::notify::helper::HelperEvent>>,
+        pub(crate) closed: mpsc::UnboundedReceiver<()>,
+        pub(crate) killed: mpsc::UnboundedReceiver<()>,
+    }
+
+    impl GapHelper {
+        pub(crate) async fn next_command(&mut self) -> crate::notify::helper::HelperCommand {
+            tokio::time::timeout(Duration::from_secs(60), self.commands.recv())
+                .await
+                .expect("the driver writes a command")
+                .expect("the helper keeps stdin")
+        }
+
+        pub(crate) fn send(&mut self, event: crate::notify::helper::HelperEvent) {
+            self.events
+                .as_ref()
+                .expect("helper alive")
+                .send(event)
+                .expect("driver reads");
+        }
+    }
+
+    struct Backend {
+        commands: mpsc::UnboundedSender<crate::notify::helper::HelperCommand>,
+        events: mpsc::UnboundedReceiver<crate::notify::helper::HelperEvent>,
+        closed: mpsc::UnboundedSender<()>,
+        killed: mpsc::UnboundedSender<()>,
+    }
+
+    impl crate::notify::helper::HelperBackend for Backend {
+        fn write<'a>(
+            &'a mut self,
+            command: &'a crate::notify::helper::HelperCommand,
+        ) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(async move {
+                self.commands
+                    .send(command.clone())
+                    .map_err(|_| io::Error::other("test dropped helper"))
+            })
+        }
+
+        fn read(
+            &mut self,
+        ) -> BoxFuture<'_, io::Result<Option<crate::notify::helper::HelperEvent>>> {
+            Box::pin(async move { Ok(self.events.recv().await) })
+        }
+
+        fn close_stdin(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                let _ = self.closed.send(());
+            })
+        }
+
+        fn terminate(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                let _ = self.killed.send(());
+            })
+        }
+    }
+
+    pub(crate) struct GapSpawner {
+        pub(crate) spawned: mpsc::UnboundedSender<GapHelper>,
+    }
+
+    impl crate::notify::helper::HelperSpawner for GapSpawner {
+        fn spawn(
+            &self,
+        ) -> BoxFuture<'static, io::Result<Box<dyn crate::notify::helper::HelperBackend>>> {
+            let (commands, command_rx) = mpsc::unbounded_channel();
+            let (event_tx, events) = mpsc::unbounded_channel();
+            let (closed, closed_rx) = mpsc::unbounded_channel();
+            let (killed, killed_rx) = mpsc::unbounded_channel();
+            let helper = GapHelper {
+                commands: command_rx,
+                events: Some(event_tx),
+                closed: closed_rx,
+                killed: killed_rx,
+            };
+            let spawned = self.spawned.clone();
+            Box::pin(async move {
+                let _ = spawned.send(helper);
+                Ok(Box::new(Backend {
+                    commands,
+                    events,
+                    closed,
+                    killed,
+                })
+                    as Box<dyn crate::notify::helper::HelperBackend>)
+            })
+        }
+    }
+}
+
+fn final_gap_named_record(
+    name: &str,
+    source: microsandbox::logs::NameSource,
+    site: microsandbox::logs::RefusalSite,
+    ip: &str,
+    revision: u64,
+) -> NetworkLogRecord {
+    NetworkLogRecord {
+        v: 1,
+        t: chrono::DateTime::from_timestamp_millis(
+            crate::refusal::feed::now_ms() + 1_000 + revision as i64 * 1000,
+        )
+        .unwrap(),
+        s: LogSource::Network,
+        event: NetworkLogEvent::Refusal(NetworkRefusal {
+            site,
+            layer: microsandbox::logs::RefusalLayer::Tenant,
+            protocol: Protocol::Tcp,
+            dst_ip: Some(ip.parse().unwrap()),
+            dst_port: Some(443),
+            name: Some(name.to_owned()),
+            name_source: source,
+            revision,
+            credential: None,
+            location: None,
+            reason: None,
+        }),
+    }
+}
+
+async fn start_live_ignoring(session: &ProjectSession, pairs: &[(&str, &str)]) -> LiveSession {
+    let project = crate::project::ProjectDir::from_path_for_tests(&session.project_dir)
+        .expect("a captured project");
+    let store =
+        crate::allowances::StoreHandle::at_for_tests(&session.project_dir.join("allowances-store"));
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    LiveSession::start(
+        session,
+        LiveSetup {
+            project: &project,
+            store,
+            plan,
+            ignores: crate::ignores::DeclaredIgnores::for_tests(pairs),
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    )
+}
+
+/// T8: inside the real `LiveSession::finish` capture-to-Finish gap (persistence
+/// parked by the writer hold, close/finish_notifier not yet reached) the normal
+/// Driver loop consumes X's ack, leaving surviving B owed and posted once, not
+/// duplicated at final.
+#[tokio::test(start_paused = true)]
+async fn final_capture_to_finish_gap_ack_of_x_keeps_b_owed_not_duplicated() {
+    use crate::notify::helper::{DriverInputs, HelperCommand, HelperEvent, PROTOCOL_VERSION};
+    use crate::notify::{NotifierHandle, PromptMode};
+    use std::sync::Arc as StdArc;
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live_ignoring(&session, &[("a.example", "agy"), ("b.example", "agy")]).await;
+    let refusals = live.refusals().expect("live feed");
+    let (spawned_tx, mut spawned_rx) = tokio::sync::mpsc::unbounded_channel();
+    let click = crate::notify::helper::ClickUserInfo {
+        session: SID.to_owned(),
+        project: "/Users/me/proj".to_owned(),
+        state_dir: "/Users/me/.local/state/agent-vm".to_owned(),
+        terminal: "terminal".to_owned(),
+    };
+    let notifier = NotifierHandle::start_with_spawner(
+        DriverInputs {
+            refusals: StdArc::clone(&refusals),
+            allowances: StdArc::clone(&live.allowances),
+            notifications_off: StdArc::clone(&live.notifications_off),
+            meta: crate::notify::SessionMeta {
+                project_hash: session.project_hash.clone(),
+                project_name: "demo".to_owned(),
+                session_id: SessionId::parse(SID).unwrap(),
+            },
+            mode: PromptMode::Immediate,
+            click,
+            before_commit: None,
+            control: None,
+        },
+        Box::new(final_gap_helper::GapSpawner {
+            spawned: spawned_tx,
+        }),
+    );
+    *super::lock(&live.notifier) = Some(notifier);
+    let mut dirty = false;
+    let mut ingest = |record: &NetworkLogRecord| {
+        assert!(
+            refusals
+                .ingest(record, &mut dirty, crate::refusal::feed::now_ms())
+                .is_some()
+        );
+    };
+    // X = A's mixed row (ignored SNI + HTTP); B arrives after X is sent.
+    ingest(&final_gap_named_record(
+        "a.example",
+        microsandbox::logs::NameSource::Sni,
+        microsandbox::logs::RefusalSite::TlsSni,
+        "203.0.113.10",
+        1,
+    ));
+    ingest(&final_gap_named_record(
+        "a.example",
+        microsandbox::logs::NameSource::HttpHost,
+        microsandbox::logs::RefusalSite::HttpAuthority,
+        "203.0.113.20",
+        2,
+    ));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let mut helper = spawned_rx.recv().await.expect("first helper spawns");
+    let first = helper.next_command().await;
+    assert!(matches!(first, HelperCommand::Post { .. }), "{first:?}");
+    let (first_seq, banner_id) = match &first {
+        HelperCommand::Post { seq, id, .. } => (*seq, id.clone()),
+        _ => unreachable!(),
+    };
+    // B arrives while X is in flight (one op at a time leaves B owed).
+    ingest(&final_gap_named_record(
+        "b.example",
+        microsandbox::logs::NameSource::Sni,
+        microsandbox::logs::RefusalSite::TlsSni,
+        "203.0.113.30",
+        1,
+    ));
+    ingest(&final_gap_named_record(
+        "b.example",
+        microsandbox::logs::NameSource::HttpHost,
+        microsandbox::logs::RefusalSite::HttpAuthority,
+        "203.0.113.40",
+        2,
+    ));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    // Park the persister writer: `finish` freezes at ended, offers the final job
+    // and waits; close_socket/finish_notifier have NOT run, Driver loop still pumps.
+    let writer = live.persister.as_ref().expect("persister").handle();
+    assert!(writer.hold_writer(crate::refusal::feed::FINAL_WAIT));
+    let finish = live.finish();
+    let gap = async {
+        for _ in 0..1024 {
+            if writer.final_offered() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            writer.final_offered(),
+            "ended capture offered the final job"
+        );
+        // Ack X in the gap; normal Driver loop consumes it and posts B once.
+        helper.send(HelperEvent::Posted {
+            v: PROTOCOL_VERSION,
+            seq: first_seq,
+            id: banner_id.clone(),
+            ok: true,
+            denied: false,
+            error: String::new(),
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        // The normal loop consumed X's ack in the gap; B is still owed (one op
+        // at a time / flood interval) and has not been posted yet.
+        assert!(
+            helper.commands.try_recv().is_err(),
+            "B stays owed in the gap until final composes it once"
+        );
+        writer.release_writer();
+        let second = helper.next_command().await;
+        let HelperCommand::Post { seq, title, .. } = &second else {
+            panic!("B posted at final, got {second:?}");
+        };
+        assert!(
+            title.contains("b.example"),
+            "surviving B posted once: {title}"
+        );
+        assert!(
+            !title.contains("a.example"),
+            "acked X not re-posted: {title}"
+        );
+        let second_seq = *seq;
+        helper.send(HelperEvent::Posted {
+            v: PROTOCOL_VERSION,
+            seq: second_seq,
+            id: banner_id.clone(),
+            ok: true,
+            denied: false,
+            error: String::new(),
+        });
+        let quit = helper.next_command().await;
+        assert!(
+            matches!(quit, HelperCommand::Quit { .. }),
+            "no duplicate final Post after gap ack: {quit:?}"
+        );
+        assert!(helper.commands.try_recv().is_err(), "no command after Quit");
+    };
+    tokio::join!(finish, gap);
+}

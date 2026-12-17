@@ -13,10 +13,12 @@ and [ADR-0069](0069-in-terminal-access-prompt.md) (the prompt's transitions feed
 the banner's grace, and an answer is a submitted line). Builds on
 [ADR-0041](0041-single-binary-embedded-runtime.md), which is untouched.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
-> destination**'s refusal is never posted, and a banner that mixes an ignored
-> attempt with an unignored one counts only the announced attempts — the same
-> counts this ADR's prompt grace is keyed on.
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #915).** An
+> **ignored destination**'s refusal is never posted, and a banner that mixes an
+> ignored attempt with an unignored one counts only the announced attempts — the
+> same counts this ADR's prompt grace is keyed on. #915 adds exact per-attempt
+> coverage, operation generations and a frozen final carrier; see *Announcement
+> identities and final capture* below.
 
 
 ## Context
@@ -188,6 +190,33 @@ Tokio:
   every 3 s while a guest retries a blocked host; an audible one would make the
   noise the operator is trying to be free of. `script/test/notifier-contract.sh`
   pins both source lines, since silence is not observable without a GUI session.
+
+**Announcement identities and final capture (#915).** The coalescer's displayed
+count is not an attempt identity. For affected rows the owner supplies exact
+per-attempt coverage (`Ordinal` intervals per lane), the supplying witness and
+the operation generation (`OpGen`/`ViewGen`/`FrameTag`); count and facts come
+only from the currently owed attempts. Prompt question coverage is captured at
+writer acceptance, so a blocked redraw does not widen the handed-off question.
+A completed Post ack settles only the exact covered in-flight operation and
+attempts; presence, `seen`, `handled_count` and `Remove` acks never settle debt.
+Answer receipts carry kind and operation, and only `never` suppresses a
+destination.
+
+Receiver generations are explicit. A controlled replacement binds move-only
+progress to one live owner, replays unread `PubSeq`-ordered events through the
+normal biased arbitration, reconciles a snapshot at its published cutoff, then
+continues; a lagged replacement reports `Incomplete{UnreadUpdatesLost}` and
+queues one notice. An ordinary lag resnapshot is repaired and silent. A helper
+child respawn retains the driver and is not receiver recovery.
+
+At session end the owner captures a frozen carrier (exact attempts, cut floors,
+pending operation) and a bounded ordered `FinalJournal`; the normal Driver loop
+still consumes acks, failures, dispositions and auth abandonment in the
+capture-to-`Finish` interval and journals every affected transition. Finish
+reconciles the journal against the frozen carrier, posts affected debt only when
+the final write persisted and each reconciled attempt's retained wait is postable
+at finish, and never promotes an unexpired or queued Prompt question. Journal
+overflow is typed incomplete and posts no guessed affected banner.
 
 Out-of-order arrival is handled rather than assumed away: a signal for an entry
 the feed has not reported yet is buffered per entry and replayed, because a

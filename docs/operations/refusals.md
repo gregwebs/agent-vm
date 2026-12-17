@@ -184,10 +184,15 @@ What that changes, and what it does not:
   ```
 
   A row that mixed announced and ignored attempts says so: `ignored (tool agy) for
-  1 of 2; ` and then its usual action. The COUNT column is always every attempt;
-  the question and the banner count only the announced ones. `ignored (tool agy)`
-  names the tool whose declaration the ignore came from, and a name two tools
-  ignore is still one row with one label.
+  1 of 2; ` and then its usual action. The COUNT column is always every attempt
+  (the stored rows and the display count); the question and the banner count only
+  the selected announced attempts. For an affected mixed row the announced facts,
+  witness and count come from the selected attempts only. A row with no exclusion
+  or cut keeps the legacy representation, including a mixed HTTP/SNI row that
+  mixes one attempt's name with another's site/IP — the single-supplier guarantee
+  is narrowed to affected rows. `ignored (tool agy)` names the tool whose
+  declaration the ignore came from, and a name two tools ignore is still one row
+  with one label.
 - **Exact names only.** `ignore_egress` takes the hostname allowance grammar with
   no scheme and no port, so one entry covers every port a name is refused on —
   unlike an allowance, which is port-scoped. A subdomain is a different name.
@@ -381,6 +386,34 @@ refuses in 60 s if unanswered
   the prompt on and prints one warning naming the accepted values.
 
 See [ADR-0069](../adr/0069-in-terminal-access-prompt.md).
+
+**Incomplete announcements and recovery.** The refusal log is display-only and
+has no live checkpoint: a log-only recovery request is always `NoLiveCheckpoint`
+and never replays the log as debt. A valid live owner with retained progress
+recovers exactly even when the disk record is absent, stale or damaged; disk
+never overrides live. There is no production restart path in #915 and no CLI
+command for recovery. When an announcement surface is incomplete (activation
+with an unknown suffix or gap, hint-queue overflow, affected evidence overflow,
+cold-ledger overflow, final-journal overflow or replacement lag), the session
+queues one notice per session:
+
+```text
+==> Session <sid>: refusal announcements incomplete: <reason>; run `agent-vm access --session <sid>` to inspect retained refusals.
+```
+
+Reasons are `delivery history unavailable`, `attempt evidence unavailable`,
+`attempt evidence exceeded retention bound`, `some refusals were not retained`,
+`some earlier refusal updates were not retained`, `delivery outcome unknown` and
+`final delivery transitions exceeded retention bound`. Normal suppression,
+successfully repaired receiver lag and helper child respawn emit no notice. The
+ordinary listing and its footers are unchanged.
+
+**Final notifications.** At session end an affected attempt waiting on an
+unexpired or queued Prompt question is not promoted to a final banner; expired or
+immediately postable debt may post once when the final record persisted. A
+fixed-declaration mixed row settles a completed Post ack by exact coverage, so a
+later HTTP retry counts and names only the new owed attempt. The final journal is
+bounded; overflow is typed incomplete and posts no guessed affected banner.
 
 **Where it lives.** `<state root>/<hash>.sessions/`: `refusals.json` (the log)
 and one `<sid>.sock` per running session. The directory is `0700`, the socket

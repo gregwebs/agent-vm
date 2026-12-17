@@ -609,6 +609,14 @@ impl PreparedResources {
     }
 }
 
+/// Test-only pinned host-derived inputs. Production builds compile none of this.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchPins {
+    pub(crate) sandbox_name: String,
+    pub(crate) credential_hook_executable: PathBuf,
+}
+
 /// Inputs required to assemble a [`LaunchPlan`].
 pub(crate) struct LaunchInputs<'a> {
     pub(crate) target: LaunchTarget,
@@ -622,6 +630,8 @@ pub(crate) struct LaunchInputs<'a> {
     pub(crate) args: Args,
     pub(crate) project: &'a ProjectDir,
     pub(crate) stdin_is_terminal: bool,
+    #[cfg(test)]
+    pub(crate) pins: Option<LaunchPins>,
 }
 
 /// Whether the GitHub repo gate may use the process foreground terminal.
@@ -721,6 +731,8 @@ impl LaunchPlan {
     ) -> Result<Self> {
         #[cfg(test)]
         let mut notices = notices.record();
+        #[cfg(test)]
+        let pins = inputs.pins.clone();
 
         let (grant, invocation) = inputs.target.into_parts(inputs.stdin_is_terminal);
         let mode = invocation.mode();
@@ -751,6 +763,13 @@ impl LaunchPlan {
         let guest_identity = user::resolve_guest_identity(root_mode)?;
 
         let session = ProjectSession::for_project(inputs.project)?;
+        #[cfg(test)]
+        let sandbox_name = pins.as_ref().map_or_else(
+            || session.sandbox_name.clone(),
+            |pins| pins.sandbox_name.clone(),
+        );
+        #[cfg(not(test))]
+        let sandbox_name = session.sandbox_name.clone();
         let mounts = LaunchMounts::prepare(LaunchMountInputs {
             project: LaunchProject::new(inputs.project, &session)?,
             guest_identity: guest_identity.as_ref(),
@@ -794,7 +813,7 @@ impl LaunchPlan {
             ImageAcquisition::Production(boot_plan) => {
                 let plan = boot_plan.prepare_runtime(&mut notices.raw_writer())?;
                 crate::msb_preflight::ensure_db_not_ahead().await?;
-                crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
+                crate::msb_install::ensure_socket_paths_fit(&sandbox_name)?;
                 let built = match plan.build() {
                     Some(build) => {
                         notices.emit(build.notice())?;
@@ -806,7 +825,7 @@ impl LaunchPlan {
             }
             #[cfg(test)]
             ImageAcquisition::TestStub(stub) => {
-                crate::msb_install::ensure_socket_paths_fit(&session.sandbox_name)?;
+                crate::msb_install::ensure_socket_paths_fit(&sandbox_name)?;
                 ImageSource::TestStub(stub)
             }
         };
@@ -930,7 +949,7 @@ impl LaunchPlan {
         } else {
             "/".to_string()
         };
-        let mut builder = Sandbox::builder(&session.sandbox_name)
+        let mut builder = Sandbox::builder(&sandbox_name)
             .image(sdk_image.as_str())
             .root_disk(crate::defaults::root_disk_mib(inputs.args.root_disk))
             .registry(|r| if is_local_registry { r.insecure() } else { r })
@@ -1003,6 +1022,13 @@ impl LaunchPlan {
             notices.emit(format!("warning: {}", withheld.notice()))?;
         }
 
+        #[cfg(test)]
+        let executable = match &pins {
+            Some(pins) => pins.credential_hook_executable.clone(),
+            None => std::env::current_exe()
+                .context("resolving agent-vm executable for credential hook")?,
+        };
+        #[cfg(not(test))]
         let executable =
             std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
         let declares_antigravity_web =
@@ -1269,9 +1295,28 @@ mod tests {
     mod ignore_acceptance;
     use crate::config_sets::scope::SetScopes;
 
+    struct FixtureRoot {
+        path: PathBuf,
+        _temp: Option<tempfile::TempDir>,
+    }
+
+    impl FixtureRoot {
+        fn temp(root: tempfile::TempDir) -> Self {
+            Self {
+                path: root.path().to_owned(),
+                _temp: Some(root),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
     struct TestEnv {
         _guard: crate::test_env::EnvGuard,
-        _root: tempfile::TempDir,
+        _root: FixtureRoot,
+        _root_lock: Option<std::fs::File>,
         home: PathBuf,
         state: PathBuf,
         config: PathBuf,
@@ -1288,12 +1333,46 @@ mod tests {
         fn new() -> Self {
             let root = Self::scratch_root();
             let project_dir = root.path().join("project");
-            Self::from_scratch_root(root, project_dir)
+            Self::from_scratch_root(Self::temp_root(root), project_dir, None, true)
         }
 
         fn new_with_project_path(project_dir: PathBuf) -> Self {
             let root = Self::scratch_root();
-            Self::from_scratch_root(root, project_dir)
+            Self::from_scratch_root(Self::temp_root(root), project_dir, None, true)
+        }
+
+        fn temp_root(root: tempfile::TempDir) -> FixtureRoot {
+            FixtureRoot::temp(root)
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        fn new_fixed(root: &Path, lock_path: &Path) -> Self {
+            use std::os::fd::AsRawFd as _;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .expect("a fixed-root lock file");
+            assert_eq!(
+                unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) },
+                0,
+                "taking the fixed-root advisory lock"
+            );
+            if root.exists() {
+                std::fs::remove_dir_all(root).expect("clearing the fixed fixture root");
+            }
+            std::fs::create_dir_all(root).expect("creating the fixed fixture root");
+            let project_dir = root.join("project");
+            Self::from_scratch_root(
+                FixtureRoot {
+                    path: root.to_owned(),
+                    _temp: None,
+                },
+                project_dir,
+                Some(lock),
+                false,
+            )
         }
 
         fn scratch_root() -> tempfile::TempDir {
@@ -1319,7 +1398,12 @@ mod tests {
                 .expect("a short fixture root under /var/tmp or /tmp")
         }
 
-        fn from_scratch_root(root: tempfile::TempDir, project_dir: PathBuf) -> Self {
+        fn from_scratch_root(
+            root: FixtureRoot,
+            project_dir: PathBuf,
+            lock: Option<std::fs::File>,
+            allow_fallback: bool,
+        ) -> Self {
             let home = root.path().join("home");
             let state = root.path().join("state");
             let state_root = state.join("agent-vm");
@@ -1342,7 +1426,26 @@ mod tests {
             guard.set_var("XDG_CONFIG_HOME", &config);
             guard.set_var("MSB_HOME", &msb_home);
             guard.set_var("AGENT_VM_STATE_DIR", &state_root);
-            guard.remove_var("AGENT_VM_ROOT");
+            for name in [
+                "AGENT_VM_ROOT",
+                "AGENT_VM_SHARE_MSB_CACHE",
+                "AGENT_VM_MSB_CACHE_DIR",
+                "MSB_CONFIG_PATH",
+                "AGENT_VM_MEMORY_GIB",
+                "AGENT_VM_CPUS",
+                "AGENT_VM_ROOT_DISK_GIB",
+                "AGENT_VM_IMAGE_TAG",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                guard.remove_var(name);
+            }
             guard.remove_var(crate::access_prompt::SETTING);
             guard.remove_var(crate::notify::NO_NOTIFICATIONS_SETTING);
             guard.remove_var(crate::notify::terminal::TERMINAL_SETTING);
@@ -1352,6 +1455,7 @@ mod tests {
             let env = Self {
                 _guard: guard,
                 _root: root,
+                _root_lock: lock,
                 home,
                 state,
                 config,
@@ -1373,6 +1477,10 @@ mod tests {
             // makes an over-long fixture fail as itself instead of as an opaque
             // prepare error deep in the launch (#897).
             if let Err(error) = crate::msb_install::ensure_socket_paths_fit("launch-plan-fixture") {
+                assert!(
+                    allow_fallback,
+                    "the fixed fixture root must satisfy the runtime's control-socket budget: {error}"
+                );
                 drop(env);
                 let fallback = tempfile::Builder::new()
                     .prefix("avm-lp-")
@@ -1384,7 +1492,7 @@ mod tests {
                     "the fixture root is too long for the runtime's control-socket budget \
                      and /tmp is a guest tmpfs prefix on this platform: {error}"
                 );
-                return Self::from_scratch_root(fallback, project_dir);
+                return Self::from_scratch_root(Self::temp_root(fallback), project_dir, None, true);
             }
             // The synthetic host identity, but **not** the provider logins: a
             // launch that has no cached identity shells out to `gh api user` /
@@ -1717,6 +1825,7 @@ mod tests {
                         project,
                         // Deterministic: no case depends on the harness's tty.
                         stdin_is_terminal: false,
+                        pins: None,
                     },
                     &mut notices,
                 )
@@ -1910,6 +2019,7 @@ mod tests {
                     args,
                     project: &env.project,
                     stdin_is_terminal,
+                    pins: None,
                 },
                 &mut notices,
                 repo_approval,
@@ -2536,6 +2646,7 @@ mod tests {
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                pins: None,
             },
             &mut notices,
         )
@@ -3227,6 +3338,7 @@ mod tests {
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                pins: None,
             },
             &mut notices,
         )

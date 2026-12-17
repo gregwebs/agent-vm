@@ -34,6 +34,142 @@ project store, `ignore`/`unignore`, and the delivery fences a live change owes
 already-queued output — remain deferred, and the deferred notes below still
 apply.
 
+### Prerequisite: bounded announcement obligations (#915)
+
+[#915](https://github.com/gregwebs/agent-vm/issues/915) makes the three
+announcement surfaces consume only what a session still owes. It is the
+prerequisite for the deferred live mutation: a mutation must not announce an
+obligation already cancelled, excluded or discharged on that surface. #915 adds
+no verb, option, ignore store, `--project`, authority, socket operation, protocol
+field, log field or CLI output. #916 (withdrawing bytes a writer already owns)
+and #917 (mutable-mark acknowledgement) remain separate fences. Allow still wins;
+the refusal table, refusal IDs, marks, attempt counts and grant resolution do
+not change.
+
+**Locked ingest to handoff.** One live owner admits an attempt and materializes
+its presentation under the same live lock that bumps the raw revision and
+assigns `Epoch`, `ViewGen`, `PubSeq` and the cut boundary. Cuts capture the last
+already-ingested position inclusive per surface and lane; later attempts survive.
+Timestamp, runtime revision and future record order never order attempts.
+
+**Narrowed single-supplier rule.** Affected rows (declared ignores, cuts, or
+settlement) present only attempts selected for that surface: count is the
+selected postable debt, witness facts come from the latest selected attempt, and
+`first_ms` from the earliest. Rows with no exclusion or cut keep the legacy raw
+representation byte-for-byte, including a mixed HTTP/SNI row that combines one
+attempt's name with another's site/IP. The single-supplier guarantee is narrowed
+to affected rows.
+
+**Typed carrier, bounded evidence and sparse overlay.** Announcement types live
+in the private `refusal/announcement.rs` and are never serialized. Admitted
+Host/DnsName rows retain at most 64 exact attempt records (ordinal, closed facts,
+evidence, ignored flag) appended only after raw commit; rejected keys and bound
+failures allocate no history or ordinal. The 65th admitted attempt latches an
+incomplete presentation, never evicts or approximates. A typed snapshot is one
+raw carrier plus sparse per-surface rows (Legacy follows raw; affected rows carry
+Presented, Quiet or Incomplete with `ViewGen`, `cuts_epoch`, coverage and witness
+provenance). Consumers do O(1) point lookups and never run an all-row selection
+pass on read, fold, lag or flush.
+
+**Ring and replacement ordering.** The shared 256-slot ring stays the legacy raw
+update ring: cold sessions publish the same raw items in the same order and
+readiness, with sparse affected changes riding on them. Only an active
+projection's cut or withdrawal publishes a raw-less item. Every item gets a
+monotone `PubSeq` under the live lock. Controlled receiver replacement drains the
+old receiver into a bounded ordered inbox, replays items in `PubSeq` order
+through the consumer's normal arbitration, reconciles a snapshot at its
+`pub_seq` cutoff, then consumes live events with `pub_seq > cutoff`; it never
+filters by raw revision. A controlled replacement reports `Incomplete` with a
+typed reason on lag, missing/wrong-owner progress, a future cursor, an
+unverifiable row, a source gap or an ambiguous handoff. Normal lag resnapshot is
+repaired and silent.
+
+**Discharge state machine.** Per-surface attempt states are explicit:
+`Excluded{Cut|Ignore|Baseline}`, `Owed{wait}`, `Staged{op, frame}`,
+`InFlight{op, cut_pending}`, `Delivered{op, cut_pending}`, `Answered{op, scope,
+kind}`, `Declined{reason}` and `Withdrawn{op}`. `Baseline` is subscription scope,
+not discharge. A Prompt frame reservation (`Queued`, `Reserved(fg)`, `Visible`)
+is separate from handed-off question coverage: first-frame acceptance transitions
+`Reserved` to `Visible`; `release_frame` returns only that reservation; answer
+commit uses the visible handed-off coverage. `release_op` returns remaining
+staged survivors after a cut, spawn failure or partial cancel. A matching Post
+receipt settles only covered `InFlight(op)` attempts; an unknown outcome
+(failure, timeout, `auth: notDetermined`, deny, child loss) releases surviving
+attempts without settling.
+
+**Authoritative-answer fence; offer gate; unchanged submit.** A completed grant
+updates allowances state; an affected Prompt answer commit or Desktop pre-handoff
+takes the allowances state lock, checks authoritative answers, then takes the
+live lock and commits `try_begin_handoff` plus settlement atomically. Raw/offer
+agreement is gated only at first-frame handoff (`Reserved` to `Visible`): a
+witness/raw mismatch declines the question or discloses the Desktop limitation,
+never promises a grant the raw row cannot resolve. After a valid handoff, submit
+runs the unchanged raw-ID grant resolution and renders its existing refusal
+result if raw authority drifted; reverse raw resolution still succeeds.
+
+**Exact cold ledger and activation.** Each surface keeps a bounded `ColdLedger`
+with exact admitted-ordinal interval receipts for answers, post acks, declines
+and withdrawals (with answer kind and `OpGen`), completed Post ack coverage
+(seq/kind/banner/op), deduped destination receipts (`never`, `AlreadyAnswered`,
+Prompt settling), and the full Prompt shown+waiting question queue plus Desktop
+pending/notified/acked/pending-op state. Lossless union compacts repeated
+receipts; caps latch typed incomplete, never approximate. The immutable
+subscription snapshot installs `baselines` that seed `Excluded{Baseline}` only;
+`observed` progress is separate and never discharge. Activation (first mutable
+mark or cut) imports under the live lock the exact baseline, observed debt,
+terminal receipts, shown+waiting Prompt questions, and Desktop
+pending/notified/acked/deadline dispositions before any affected handoff.
+
+**Fixed-declaration affected rows without `Book`.** Fixed declarations never
+construct or enter the mutable obligation `Book`. Their sparse overlay derives
+Presented/Quiet/Incomplete at admission and exact receipt/disposition seams
+(never on read, fold, lag or flush), using retained attempt history plus exact
+cold ledger state. A completed Post ack settles only its exact coverage, so a
+later mixed HTTP retry counts and witnesses only the new owed attempt. Cold
+metrics keep projection and selection entry at zero.
+
+**Final capture, journal and wait filter.** At `ended`, the owner freezes the
+affected carrier with explicit per-lane cut floors, rejects later cut/ingest, and
+starts a bounded ordered `FinalJournal` (64 entries) of every affected Driver
+transition from capture through `Finish`, including ack, release, disposition and
+auth abandonment. Finish applies the journal to a frozen copy, then composes
+final affected debt only from reconciled `Owed` attempts whose retained wait is
+postable at finish. An unexpired or queued Prompt question is not promoted;
+expired or immediate debt posts once on persisted write, with no final Remove.
+Legacy unaffected rows keep the existing final fold and an unread `Declined`
+still creates no post. Overflow is typed `FinalJournalOverflow`, with no guessed
+post.
+
+**Hint phases, ticket, wake and limits.** The hint fence holds `Available`,
+`Owed(ticket)`, `Committed(gen)` or `Claimed`, never conflating available with
+spent. A ticket carries generation, epoch, admission position, exact target and
+covered ordinal; a replacement generation re-arms the Prompt wait with no
+further ingest and rejects stale fire or permit bytes. The cold path retains only
+the single pending ticket and latches later announced/lost/gap observations; on
+first activation an unknown suffix or gap reports
+`Incomplete{SomeRefusalsNotRetained}` and does not guess. The active queue retains
+64 candidates; the 65th latches the same incomplete notice. Normal suppression is
+not incomplete.
+
+**Fast-path boundary.** No announcement `Book` entry, selection pass or
+unmarked-row authority derivation runs on a cold ingest, read, retry, lag or
+flush. Only the first mutable mark or cut activates the projection and imports
+cold state; fixed-declaration affected rows use bounded per-row derivation
+instead. Test counters separate prohibited projection/selection/snapshot-pass
+work from measured attempt-history, `by_id`, fixed derivation and cold import
+cost.
+
+**Existing log and recovery boundary.** The refusal log remains a display-only
+v1 store with no live checkpoint. A log-only recovery request is always typed
+`Incomplete{NoLiveCheckpoint}` and never replays the log as debt; a valid live
+owner with retained progress recovers exactly even when disk is absent, stale or
+damaged. There is no production restart path or recovery notice route in #915.
+The fixed notice form is:
+
+```text
+==> Session <sid>: refusal announcements incomplete: <reason>; run `agent-vm access --session <sid>` to inspect retained refusals.
+```
+
 ## Context
 
 Some tools dial hosts they do not need. Signed in and working against

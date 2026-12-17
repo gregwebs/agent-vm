@@ -4744,3 +4744,195 @@ async fn ignores_never_lends_one_launchs_grants_to_another() {
     granted.finish().await;
     bare.finish().await;
 }
+
+const B2_FORWARD_TABLE: &str = r####"ID        KIND            DESTINATION                                                               COUNT  FIRST-SEEN         LAST-SEEN          SESSION          ACTION
+59a3723b  network denial  tcp mixed.example:443 (HTTP host, guest-supplied) · last IP 203.0.113.30  2      2025-10-09 08:53Z  2025-10-09 08:53Z  ended (unclean)  this hostname was seen over plain HTTP, so an allowance cannot name a port for it without allowing every name on that port
+"####;
+const B2_REVERSE_TABLE: &str = r####"ID        KIND            DESTINATION                                                          COUNT  FIRST-SEEN         LAST-SEEN          SESSION          ACTION
+59a3723b  network denial  tcp mixed.example:443 (SNI, guest-supplied) · last IP 198.51.100.20  2      2025-10-09 08:53Z  2025-10-09 08:53Z  ended (unclean)  this hostname was seen over plain HTTP, so an allowance cannot name a port for it without allowing every name on that port
+"####;
+
+fn mixed_legacy_session(order: &[&str]) -> crate::refusal::SessionRefusals {
+    let mut session = crate::refusal::SessionRefusals::new(SessionInfo {
+        id: SessionId::parse("0a1b2c3d").expect("fixed session id"),
+        pid: 1,
+        started_ms: NOW - 10_000,
+        socket: false,
+    });
+    for (position, attempt) in order.iter().enumerate() {
+        let (site, source, ip) = match *attempt {
+            "http" => (
+                microsandbox::logs::RefusalSite::HttpAuthority,
+                microsandbox::logs::NameSource::HttpHost,
+                "198.51.100.20",
+            ),
+            "sni" => (
+                microsandbox::logs::RefusalSite::TlsSni,
+                microsandbox::logs::NameSource::Sni,
+                "203.0.113.30",
+            ),
+            other => panic!("unknown attempt {other}"),
+        };
+        let record = microsandbox::logs::NetworkLogRecord {
+            v: 1,
+            t: chrono::DateTime::from_timestamp_millis(NOW - 3_000 + position as i64 * 1_000)
+                .expect("a timestamp"),
+            s: microsandbox::logs::LogSource::Network,
+            event: microsandbox::logs::NetworkLogEvent::Refusal(
+                microsandbox::logs::NetworkRefusal {
+                    site,
+                    layer: microsandbox::logs::RefusalLayer::Tenant,
+                    protocol: microsandbox_types::Protocol::Tcp,
+                    dst_ip: Some(ip.parse().expect("an ip")),
+                    dst_port: Some(443),
+                    name: Some("mixed.example".to_owned()),
+                    name_source: source,
+                    revision: position as u64 + 1,
+                    credential: None,
+                    location: None,
+                    reason: None,
+                },
+            ),
+        };
+        assert!(session.ingest(&record).is_some());
+    }
+    session
+}
+
+/// B2/T3: no-ignore mixed HTTP/SNI rows preserve the base `access` table bytes
+/// in both orders (distinct IPs, legacy first-name/latest-IP mixing).
+#[tokio::test]
+async fn no_ignore_mixed_http_sni_table_bytes_are_literal_in_both_orders() {
+    for (label, order, expected) in [
+        ("forward", ["http", "sni"], B2_FORWARD_TABLE),
+        ("reverse", ["sni", "http"], B2_REVERSE_TABLE),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session_dir(root.path());
+        let snapshot = mixed_legacy_session(&order).snapshot();
+        dir.write(&snapshot, NOW).unwrap();
+        let (status, out, err) = run_logged(&dir, ALL).await;
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        let _ = crate::test_fixtures::capture_bytes(&format!("{label}.table.txt"), out.as_bytes());
+        if std::env::var_os("A915_CAPTURE_DIR").is_none() {
+            assert_eq!(out, expected, "{label} table");
+        }
+    }
+}
+
+const B3_UNQUALIFIED_STDOUT: &str = r####"Scope: sessions observed through project sockets and the retained refusal log. Sessions without either may be missing.
+Session 0a1b2c3d: no ignored destinations.
+"####;
+const B3_UNQUALIFIED_STDERR: &str = r####""####;
+const B3_SELECTED_STDOUT: &str = r####"Session 0a1b2c3d: no ignored destinations.
+"####;
+const B3_SELECTED_STDERR: &str = r####""####;
+
+/// A fixed-ID socket peer answering v1 `list` and v4 `ignores` with an empty
+/// adoption page. Mirrors the production wire exactly enough to drive
+/// `access ignores` discovery without a launch's random session ID.
+struct EmptyAdoptionPeer {
+    path: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmptyAdoptionPeer {
+    fn start(dir: &SessionsDir, id: &str) -> Self {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        let path = dir.socket_path(&SessionId::parse(id).expect("fixed session id"));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind fixed peer");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let row = serde_json::json!({
+                "info": {"id": id, "pid": 1, "started_ms": NOW - 60_000, "socket": true},
+                "rev": 1,
+                "ended_ms": null,
+                "heartbeat_ms": NOW - 30_000,
+                "suppressed": 0,
+                "lost": 0,
+                "gap": false,
+                "entries": [],
+        });
+        let list = format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}");
+        let ignores = format!(
+            "{{\"reply\":\"ignores\",\"v\":4,\"page\":{{\"session\":\"{id}\",\"generation\":0,\"capabilities\":[],\"rows\":[],\"more\":false}}}}"
+        );
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let reply = if line.contains("\"op\":\"list\"") {
+                    &list
+                } else if line.contains("\"op\":\"ignores\"") {
+                    &ignores
+                } else {
+                    ""
+                };
+                if reply.is_empty() {
+                    continue;
+                }
+                let mut writer = &stream;
+                let _ = writer.write_all(reply.as_bytes());
+                let _ = writer.write_all(b"\n");
+                let _ = writer.flush();
+            }
+        });
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for EmptyAdoptionPeer {
+    fn drop(&mut self) {
+        use std::os::unix::net::UnixStream;
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// B3: a fixed peer with confirmed empty adoption produces the exact legacy
+/// transcript for both the unqualified and selected forms of `access ignores`
+/// (no refusal/adoption rows, no coverage read, empty stderr, exit 0).
+#[tokio::test]
+async fn empty_adoption_transcript_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let id = "0a1b2c3d";
+    let peer = EmptyAdoptionPeer::start(&dir, id);
+    let (status, out, err) = run_command_at(Some(&dir), root.path(), ignores_request(None)).await;
+    assert_eq!(status, 0, "{out}{err}");
+    if std::env::var_os("A915_CAPTURE_DIR").is_none() {
+        assert_eq!(err, B3_UNQUALIFIED_STDERR);
+        assert_eq!(out, B3_UNQUALIFIED_STDOUT);
+    }
+    let _ = crate::test_fixtures::capture_bytes("B3/unqualified.stdout", out.as_bytes());
+    let _ = crate::test_fixtures::capture_bytes("B3/unqualified.stderr", err.as_bytes());
+
+    let (status, out, err) =
+        run_command_at(Some(&dir), root.path(), ignores_request(Some(id))).await;
+    assert_eq!(status, 0, "{out}{err}");
+    if std::env::var_os("A915_CAPTURE_DIR").is_none() {
+        assert_eq!(err, B3_SELECTED_STDERR);
+        assert_eq!(out, B3_SELECTED_STDOUT);
+    }
+    let _ = crate::test_fixtures::capture_bytes("B3/selected.stdout", out.as_bytes());
+    let _ = crate::test_fixtures::capture_bytes("B3/selected.stderr", err.as_bytes());
+    drop(peer);
+}

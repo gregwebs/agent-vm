@@ -296,6 +296,7 @@ impl LiveSession {
                 let listening = LiveRefusals::new(
                     SessionRefusals::resume(snapshot.clone()).with_ignores(ignores),
                 );
+                let hint_gate = listening.hint_gate();
                 let persister = Persister::new(dir);
                 let running = published.into_running(
                     Arc::clone(&listening),
@@ -307,7 +308,7 @@ impl LiveSession {
                     allowances,
                     live: Some(listening),
                     persister: Some(persister),
-                    hint: Arc::new(Hint::new()),
+                    hint: Arc::new(Hint::new_with_gate(hint_gate)),
                     notifications_off: Arc::new(Hint::notifications_off()),
                     notifier: Mutex::new(None),
                     open: Mutex::new(None),
@@ -324,6 +325,7 @@ impl LiveSession {
             BindingOutcome::WithDir { dir, info } => {
                 let live =
                     LiveRefusals::new(SessionRefusals::new(info.clone()).with_ignores(ignores));
+                let hint_gate = live.hint_gate();
                 let persister = Persister::new(dir);
                 // The session's empty record is written now, so `access --session`
                 // can name a session that exists but has refused nothing yet.
@@ -333,7 +335,7 @@ impl LiveSession {
                     allowances,
                     live: Some(live),
                     persister: Some(persister),
-                    hint: Arc::new(Hint::new()),
+                    hint: Arc::new(Hint::new_with_gate(hint_gate)),
                     notifications_off: Arc::new(Hint::notifications_off()),
                     notifier: Mutex::new(None),
                     open: Mutex::new(None),
@@ -678,7 +680,10 @@ impl LiveSession {
             }
         }
         // 3. The final snapshot, written before any reader is told it ended.
-        let snapshot = live.ended(feed::now_ms());
+        // `ended_typed` freezes the typed carrier/journal before persistence while
+        // the persister still receives the raw snapshot below.
+        let (typed, _carrier) = live.ended_typed(feed::now_ms());
+        let snapshot = typed.raw.clone();
         let mut final_status = crate::notify::FinalWriteStatus::Failed;
         if let Some(persister) = &self.persister {
             let wait = persister.post_final(snapshot.clone());

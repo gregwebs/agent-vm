@@ -161,6 +161,22 @@ fn create_fixture_root(
     Ok(dir)
 }
 
+/// Write raw capture bytes when a baseline run supplies a destination directory.
+/// Returns whether the capture ran, so the literal assertion is skipped only in
+/// the explicit capture process and never in ordinary test runs.
+#[cfg(test)]
+pub(crate) fn capture_bytes(key: &str, bytes: &[u8]) -> bool {
+    let Some(dir) = std::env::var_os("A915_CAPTURE_DIR") else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(dir).join(key);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("capture parent directory");
+    }
+    std::fs::write(&path, bytes).expect("writing raw capture bytes");
+    true
+}
+
 /// Create a test fixture root under the resolved Cargo target base, failing
 /// fast if its canonical path is under a guest tmpfs prefix. The directory is
 /// unique and cleaned up by `TempDir`.
@@ -607,5 +623,163 @@ mod tests {
             workspace_root(),
             manifest.parent().unwrap().parent().unwrap()
         );
+    }
+}
+
+/// Shared test pause gates (synchronous and asynchronous), factored once.
+#[cfg(test)]
+pub(crate) mod gates {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    pub(crate) struct SyncGate {
+        state: Mutex<u8>,
+        cv: Condvar,
+    }
+
+    impl SyncGate {
+        pub(crate) fn new() -> Self {
+            Self {
+                state: Mutex::new(0),
+                cv: Condvar::new(),
+            }
+        }
+        pub(crate) fn hit(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            *state = 1;
+            self.cv.notify_all();
+            while *state < 2 {
+                state = self.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        pub(crate) fn wait_reached(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while *state < 1 {
+                state = self.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        pub(crate) fn release(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            *state = 2;
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) type SyncRegistry<K> = Mutex<Vec<(K, Option<String>, Arc<SyncGate>)>>;
+
+    pub(crate) fn arm_sync<K: Copy + Eq>(
+        gates: &SyncRegistry<K>,
+        point: K,
+        target: Option<&str>,
+    ) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        gates.lock().unwrap_or_else(|p| p.into_inner()).push((
+            point,
+            target.map(str::to_owned),
+            Arc::clone(&gate),
+        ));
+        gate
+    }
+
+    pub(crate) fn hit_sync<K: Copy + Eq>(gates: &SyncRegistry<K>, point: K, target: Option<&str>) {
+        let gate = {
+            let mut gates = gates.lock().unwrap_or_else(|p| p.into_inner());
+            gates
+                .iter()
+                .position(|(p, t, _)| {
+                    *p == point
+                        && match target {
+                            Some(target) => t.as_deref() == Some(target),
+                            None => t.is_none(),
+                        }
+                })
+                .map(|index| gates.remove(index).2)
+        };
+        if let Some(gate) = gate {
+            gate.hit();
+        }
+    }
+
+    pub(crate) struct AsyncGate {
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        state: AtomicU8,
+    }
+
+    impl AsyncGate {
+        pub(crate) fn new() -> Self {
+            Self {
+                reached: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                state: AtomicU8::new(0),
+            }
+        }
+        pub(crate) fn pause(&self) {
+            self.state.store(1, Ordering::SeqCst);
+            self.reached.notify_waiters();
+        }
+        pub(crate) fn is_reached(&self) -> bool {
+            self.state.load(Ordering::SeqCst) >= 1
+        }
+        pub(crate) async fn reached(&self) {
+            loop {
+                if self.state.load(Ordering::SeqCst) >= 1 {
+                    return;
+                }
+                self.reached.notified().await;
+            }
+        }
+        pub(crate) fn release(&self) {
+            self.state.store(2, Ordering::SeqCst);
+            self.release.notify_waiters();
+        }
+        pub(crate) async fn hit(&self) {
+            self.pause();
+            loop {
+                if self.state.load(Ordering::SeqCst) >= 2 {
+                    return;
+                }
+                self.release.notified().await;
+            }
+        }
+    }
+
+    pub(crate) type AsyncRegistry<K> = Mutex<Vec<(K, Option<String>, Arc<AsyncGate>)>>;
+
+    pub(crate) fn arm_async<K: Copy + Eq>(
+        gates: &AsyncRegistry<K>,
+        point: K,
+        target: Option<&str>,
+    ) -> Arc<AsyncGate> {
+        let gate = Arc::new(AsyncGate::new());
+        gates.lock().unwrap_or_else(|p| p.into_inner()).push((
+            point,
+            target.map(str::to_owned),
+            Arc::clone(&gate),
+        ));
+        gate
+    }
+
+    pub(crate) async fn hit_async<K: Copy + Eq>(
+        gates: &AsyncRegistry<K>,
+        point: K,
+        target: Option<&str>,
+    ) {
+        let gate = {
+            let mut gates = gates.lock().unwrap_or_else(|p| p.into_inner());
+            gates
+                .iter()
+                .position(|(p, t, _)| {
+                    *p == point
+                        && match target {
+                            Some(target) => t.as_deref() == Some(target),
+                            None => t.is_none(),
+                        }
+                })
+                .map(|index| gates.remove(index).2)
+        };
+        if let Some(gate) = gate {
+            gate.hit().await;
+        }
     }
 }

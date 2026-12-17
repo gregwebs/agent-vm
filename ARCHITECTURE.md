@@ -112,6 +112,7 @@ crates/agent-vm/src/
 │   ├── store.rs            #   the record's read path and its lock-bounded, refuse-on-damage writer
 │   └── apply.rs            #   LiveAllowances: session grants, the one-computation swap, queued boot flush
 ├── refusal.rs              # coalescing, entry keys, kinds, refusal IDs (pure)
+│   ├── announcement.rs     #   typed announcement projection, attempt history, cold ledgers, recovery/notices (ADR-0088, #915)
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
