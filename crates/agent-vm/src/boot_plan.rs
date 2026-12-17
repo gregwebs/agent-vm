@@ -18,7 +18,7 @@
 use anyhow::{Result, anyhow};
 
 use crate::boot_image::{BootImage, ConfiguredTiers};
-use crate::config::{Catalog, ConfiguredImages, DeclaredSlot};
+use crate::config::{ConfigState, ConfiguredImages};
 use crate::config_pins::prompt::{ApprovalTerminal, StdTerminal};
 use crate::launch_build::{BuildRuntime, LaunchBuild};
 use crate::pins_cmd;
@@ -160,27 +160,17 @@ impl RuntimePlan {
 /// no such flag, so clap refuses it first.
 pub(crate) fn for_setup(
     args: &crate::setup::Args,
-    catalog: &Catalog,
-    images: &ConfiguredImages,
-    images_read: bool,
-    declared: Option<&DeclaredSlot>,
+    config: &ConfigState,
     project: &ProjectDir,
 ) -> Result<BootPlan> {
-    if declared.is_some_and(DeclaredSlot::declares_dockerfile) {
-        // The carried failure is the load's, so its own sentence and its own
-        // path are the refusal. `declared` is only set by a failed load, whose
-        // catalog is therefore the broken one.
-        let Catalog::Broken(error) = catalog else {
-            return Err(anyhow!(
-                "internal: a classified load failure without its broken catalog"
-            ));
-        };
+    if let Some(error) = config.dockerfile_refusal() {
         return Err(anyhow!("{error:#}"));
     }
-    let tiers = if images_read {
-        match catalog {
-            Catalog::Ready(_) => ConfiguredTiers::Read(images),
-            Catalog::Broken(_) => ConfiguredTiers::ReadFromBrokenCatalog(images),
+    let images = config.images();
+    let tiers = if config.images_read() {
+        match config.catalog() {
+            Ok(_) => ConfiguredTiers::Read(images),
+            Err(_) => ConfiguredTiers::ReadFromBrokenCatalog(images),
         }
     } else {
         ConfiguredTiers::Unreadable

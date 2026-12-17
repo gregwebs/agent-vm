@@ -9,13 +9,41 @@ use std::path::Path;
 
 use super::*;
 use crate::refusal::log::SessionsDir;
-use crate::refusal::{Destination, EntryKey, GuestName, Kind, RefusalEntry, SessionInfo};
+use crate::refusal::{
+    Destination, EntryKey, GuestName, Kind, RefusalEntry, SessionInfo, SessionSnapshot,
+};
+
+async fn run_in_blocking(
+    dir: Option<&SessionsDir>,
+    project: &crate::project::ProjectDir,
+    args: &Args,
+    allowances: &crate::allowances::ProjectView,
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
+    let route = command_route(args);
+    let durable = matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)));
+    let state_root = dir.and_then(|dir| dir.path().parent().map(Path::to_path_buf));
+    tokio::task::block_in_place(|| {
+        let ctx = if durable {
+            let root = state_root.as_deref().unwrap_or(project.path());
+            CommandContext::with_directory(project, None, allowances, now_ms, route)?
+                .with_state_root(root)
+        } else {
+            CommandContext::with_directory(project, dir, allowances, now_ms, route)?
+        };
+        run_in(ctx, args, out, err)
+    })
+}
 
 /// 2025-10-09T08:53:20Z.
 const NOW: i64 = 1_760_000_000_000;
 
 fn session_dir(root: &Path) -> SessionsDir {
-    SessionsDir::open_or_create(&root.join("ab12cd34ef56.sessions")).unwrap()
+    let project = live_project(root);
+    SessionsDir::open_or_create(&ProjectSession::at_state_root(&project, root).sessions_dir())
+        .unwrap()
 }
 
 fn snapshot(id: &str, started_ms: i64, entries: Vec<RefusalEntry>) -> SessionSnapshot {
@@ -69,7 +97,7 @@ fn empty_view() -> crate::allowances::ProjectView {
 async fn run_logged(dir: &SessionsDir, args: Args) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(dir),
         &test_project(),
         &args,
@@ -110,7 +138,7 @@ fn table_args() -> Args {
     DEFAULT
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn table_golden() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -203,7 +231,7 @@ fn credential_entry(
 
 /// What a reader with a hidden 403 needs: which credential was refused, where it
 /// was sent, and why its secret could not serve it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_refusal_rows_state_the_credential_the_location_and_the_reason() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -259,7 +287,7 @@ async fn credential_refusal_rows_state_the_credential_the_location_and_the_reaso
 /// A log written by a build before these fields existed: read and rendered, never
 /// reported as damaged. The row says what the record said, which is nothing about
 /// the credential.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_written_before_the_credential_fields_still_renders() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -299,7 +327,7 @@ async fn a_log_written_before_the_credential_fields_still_renders() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_names_are_escaped_and_marked() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -340,7 +368,7 @@ async fn guest_names_are_escaped_and_marked() {
 /// names. Under the guard only the host user writes these, but the documented
 /// upgrade path admits older launchers that leave `.sessions` writable to their
 /// guests (AC5).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_untrusted_cell_is_escaped() {
     const ESC: char = '\u{1b}';
     let root = tempfile::tempdir().unwrap();
@@ -435,7 +463,7 @@ async fn every_untrusted_cell_is_escaped() {
 /// table's layout or cost the viewer the whole table. 65 536 characters is where
 /// `{:<width$}` gives up with "Formatting argument out of range"; 162 is well
 /// before that and used to push every later column off the screen.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_id_cannot_widen_the_table_or_panic_it() {
     for forged in ["f".repeat(162), "e".repeat(200_000)] {
         let root = tempfile::tempdir().unwrap();
@@ -469,7 +497,7 @@ async fn a_forged_id_cannot_widen_the_table_or_panic_it() {
 /// cell must show the record's bytes alike. A backslash is the discriminating
 /// byte: escaping it again is visible, while a control byte's `\xNN` only gains a
 /// doubled backslash.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_reason_is_escaped_once_in_the_error_and_the_table() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -501,7 +529,7 @@ async fn a_forged_reason_is_escaped_once_in_the_error_and_the_table() {
     assert_eq!(in_table, r"can't be allowed: built-in rule a\\b");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_hides_older_than_24h_unless_all() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -541,7 +569,7 @@ async fn window_hides_older_than_24h_unless_all() {
 /// hide a refusal still happening now (first seen days ago) and show one that
 /// stopped a day ago (first seen minutes ago as an old log is re-read). Both rows
 /// below sit on opposite sides of the boundary, so the two rules disagree.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_window_selects_on_the_last_sighting_not_the_first() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -586,7 +614,7 @@ async fn the_window_selects_on_the_last_sighting_not_the_first() {
     assert!(out.contains("bbbbbbb2"), "--all shows it: {out}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_session_id_exits_1() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -622,7 +650,7 @@ async fn unknown_session_id_exits_1() {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert!(
-            run_in(
+            run_in_blocking(
                 Some(&dir),
                 &test_project(),
                 &args,
@@ -648,7 +676,7 @@ async fn unknown_session_id_exits_1() {
     assert!(out.contains("aaaaaaa1"), "{out}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_labels_match_the_table() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -736,7 +764,7 @@ async fn session_labels_match_the_table() {
     responding.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_id_is_flagged_not_renamed() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -780,7 +808,7 @@ async fn a_shared_id_is_flagged_not_renamed() {
 
 /// A state that cannot confirm a live change is offered no command at all: a
 /// table that offered one would be promising a mutation `allow` refuses.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_cannot_be_asked_offers_no_command() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -837,7 +865,7 @@ async fn a_session_that_cannot_be_asked_offers_no_command() {
 
 /// The two time columns are two fields: a destination refused again keeps its
 /// first sighting, so `FIRST-SEEN` cannot be `LAST-SEEN` rewritten.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_seen_is_its_own_column_and_keeps_the_evidence_markers() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -879,7 +907,7 @@ async fn first_seen_is_its_own_column_and_keeps_the_evidence_markers() {
 /// A refusal ID becomes a command word, so only the 8-hex spelling the feed
 /// assigns may reach the ACTION cell. A log the guest can write must not be able
 /// to make `access` print a command (AC5).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_refusal_id_never_becomes_a_command() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -920,7 +948,7 @@ async fn a_malformed_refusal_id_never_becomes_a_command() {
     assert_eq!(live_view(root.path()).allowances().len(), 0, "no record");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     let root = tempfile::tempdir().unwrap();
     // No `.sessions` directory at all: the command must not create one.
@@ -928,7 +956,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert!(!path.exists());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         None,
         &test_project(),
         &table_args(),
@@ -953,7 +981,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert_eq!(status, 0);
     assert_eq!(out, "No refusals in the last 24 hours.\n");
     assert_eq!(
-        std::fs::read_dir(&path).unwrap().count(),
+        std::fs::read_dir(dir.path()).unwrap().count(),
         0,
         "reading an empty log writes nothing at all"
     );
@@ -966,7 +994,7 @@ async fn a_fresh_project_prints_no_refusals_and_creates_nothing() {
     assert!(SessionsDir::open(&loose).is_err());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_session_is_listed_before_it_has_ended() {
     let root = tempfile::tempdir().unwrap();
     let live = start_live(root.path()).await;
@@ -1016,15 +1044,10 @@ async fn start_live_ignoring(
 }
 
 fn project(root: &Path) -> ProjectSession {
-    ProjectSession {
-        project_dir: root.to_path_buf(),
-        project_hash: "ab12cd34ef56".to_owned(),
-        state_dir: root.join("ab12cd34ef56"),
-        sandbox_name: "agent-vm-ab12cd34ef56-1".to_owned(),
-    }
+    ProjectSession::at_state_root(&live_project(root), root)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn footers_report_suppressed_lost_and_gap_never_as_rows() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1064,7 +1087,7 @@ async fn footers_report_suppressed_lost_and_gap_never_as_rows() {
 /// entry is older than the window, has nothing to put in the table — and used to
 /// be dropped before the footers and the "K older" count were computed, so its
 /// counters vanished and it was missing from the count.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_outside_the_window_still_reports_its_footers_and_its_old_entries() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1124,7 +1147,7 @@ async fn a_session_outside_the_window_still_reports_its_footers_and_its_old_entr
 
 /// The eviction footer needs a log that really evicted something: the count is the
 /// writer's, not the reader's guess.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_evicted_session_is_reported_in_the_footer() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1164,7 +1187,7 @@ async fn an_evicted_session_is_reported_in_the_footer() {
 /// wrote is read, and one warning says so — the reader is otherwise unable to
 /// tell rows this build decoded from records a later shape introduced and this
 /// one dropped.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_version_log_is_read_with_one_warning_and_never_replaced() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1215,7 +1238,7 @@ async fn run_with(
 ) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         Some(dir),
         &test_project(),
         &DEFAULT,
@@ -1235,7 +1258,7 @@ async fn run_with(
 
 /// A covered row names the record and says application is *not* confirmed; an
 /// uncovered row keeps slice 1's text byte for byte.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn covered_row_says_recorded_not_confirmed() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1308,7 +1331,7 @@ async fn covered_row_says_recorded_not_confirmed() {
 /// from a live grant, so a session that can confirm one names it. A session that
 /// cannot keeps the sentence and no command: `--project` would only rewrite the
 /// record that already names the destination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_row_offers_the_live_command_to_a_running_session() {
     let root = tempfile::tempdir().unwrap();
     let live = start_fixture(root.path(), None).await;
@@ -1359,7 +1382,7 @@ async fn a_recorded_row_offers_the_live_command_to_a_running_session() {
 
 /// One store problem is one `warning:` line, and it changes no row: the table
 /// is what the log says either way.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_problem_is_one_warning() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1502,19 +1525,20 @@ async fn run_command(
         session: None,
         all: false,
     };
+    let project = live_project(root);
+    let route = command_route(&args);
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
-        Some(&dir),
-        &live_project(root),
-        &args,
-        view,
-        NOW,
-        &mut out,
-        &mut err,
-    )
-    .await
-    .expect("the command succeeds");
+    let durable = matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)));
+    let ctx = if durable {
+        CommandContext::with_directory(&project, None, view, NOW, route)
+            .unwrap()
+            .with_state_root(root)
+    } else {
+        CommandContext::with_directory(&project, Some(&dir), view, NOW, route).unwrap()
+    };
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+        .expect("the command succeeds");
     (
         status,
         String::from_utf8(out).unwrap(),
@@ -1549,7 +1573,7 @@ fn revoke_in_session(destination: &str, session: &str) -> AccessSubcommand {
 
 /// C1: `allow` (session), `allow --project`, the table's applied row, the
 /// listing, and `revoke`, all in process against one live session.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_session_and_project_end_to_end_in_process() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1633,7 +1657,7 @@ async fn allow_session_and_project_end_to_end_in_process() {
 
 /// C2: an older runtime records the allowance for the next launch and exits 0;
 /// a store that cannot be written exits 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_runtime_without_policy_update_yields_next_launch_grant_and_never_fails() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1665,7 +1689,7 @@ async fn older_runtime_without_policy_update_yields_next_launch_grant_and_never_
 
 /// C3: a runtime failure writes no record; a store failure after the runtime
 /// confirmed demotes to session scope and every later render says so.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_grant_writes_no_record_when_live_session_cannot_confirm() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1700,7 +1724,7 @@ async fn project_grant_writes_no_record_when_live_session_cannot_confirm() {
 /// C3(d): the runtime applies it, the store cannot record it, and `access`,
 /// `access allowances` and `access egress` render the demoted session-only
 /// status afterwards.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn applied_not_recorded_demotes_to_session_scope_across_subsequent_access_allowances_and_egress_calls()
  {
     let root = tempfile::tempdir().unwrap();
@@ -1756,7 +1780,7 @@ DNS: denied\n"
 
 /// C4: an unconfirmed revoke deletes the project record, keeps memory, names the
 /// session and the hard cut, and exits 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1779,7 +1803,7 @@ async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
         &view,
     )
     .await;
-    assert_eq!(status, 1, "{err}");
+    assert_eq!(status, 1, "row:revoke-unconfirmed-succeeds {err}");
     assert!(err.contains("could not confirm revoking"), "{err}");
     assert!(
         err.contains("Stopping the session is the guaranteed hard cut"),
@@ -1800,7 +1824,7 @@ async fn revoke_exits_nonzero_and_names_session_when_unconfirmed() {
 
 /// C5: siblings are named with their exact states before and after, and are not
 /// changed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_are_named_before_and_after_with_exact_states() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -1833,7 +1857,7 @@ async fn siblings_are_named_before_and_after_with_exact_states() {
 /// replaced by a literal `"running"` has to fail here — that is the mutant this
 /// test exists to kill. The offline half is the case the ticket names as the
 /// reason target-only is acceptable: a project whose sessions have all ended.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -1912,7 +1936,7 @@ async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
         }
         assert!(
             before.contains(&format!("{id} ({label})")),
-            "{label}: {before}"
+            "row:sibling-label-hardcoded {label}: {before}"
         );
     }
     hung.abort();
@@ -1961,7 +1985,7 @@ async fn siblings_are_named_in_every_state_and_offline_revoke_names_them() {
 
 /// B01: a revoke of a destination that only the launch's own authority admits is
 /// reported as *still allowed*, never as "not in force", and claims no revision.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
     let root = tempfile::tempdir().unwrap();
     let session = project(root.path());
@@ -2020,7 +2044,7 @@ async fn revoke_of_a_launch_configured_destination_is_not_reported_as_gone() {
 /// carries the same destination with a demotion. Collapsing the match to
 /// `(Some(_), None) => applied (rev N)` used to render it as a plain project
 /// allowance and nothing failed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
     let view = ProjectView::for_tests(&["tcp://[203.0.113.30/32]:443"], NOW - 60_000, None);
     let id = SessionId::parse("0000000c").unwrap();
@@ -2048,10 +2072,11 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let roster = SessionRoster::of(&discovery, NOW);
     let status = run_allowances(
         &view,
         &discovery,
-        &[],
+        &roster,
         &AllowancesArgs { session: None },
         &mut out,
         &mut err,
@@ -2065,12 +2090,12 @@ async fn allowances_keeps_a_demoted_live_project_entry_demoted() {
         .unwrap_or_else(|| panic!("a project row: {listing}"));
     assert!(
         row.contains("applied to this session only (rev 2), not recorded for the project: the store is not trusted"),
-        "{row}"
+        "row:demoted-status-collapsed {row}"
     );
 }
 
 /// C6: a session allowance writes nothing anywhere.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_allowance_never_touches_disk_or_another_project() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2084,8 +2109,7 @@ async fn session_allowance_never_touches_disk_or_another_project() {
         "a session grant creates no authority directory"
     );
     assert!(view.allowances().len() == 0);
-    let refusals = std::fs::read_to_string(root.path().join("ab12cd34ef56.sessions/refusals.json"))
-        .unwrap_or_default();
+    let refusals = std::fs::read_to_string(session_dir(root.path()).record()).unwrap_or_default();
     assert!(
         !refusals.contains("203.0.113.10/32"),
         "the in-memory grant is not persisted in the refusal log"
@@ -2095,7 +2119,7 @@ async fn session_allowance_never_touches_disk_or_another_project() {
 
 /// AC9: the listing unions the store and every live session, one row per
 /// `(project allowance, active session)`, and names a session that cannot answer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_subcommand_unions_store_and_live_sessions_and_names_unresponsive() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2171,7 +2195,7 @@ async fn allowances_subcommand_unions_store_and_live_sessions_and_names_unrespon
 /// could not be asked gets its own row, the filter has to exclude *that row too*,
 /// or a listing scoped to X still names Y — and the row is where the leak is
 /// observable once the suffix is gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowances_session_filter_lists_only_the_named_session() {
     let root = tempfile::tempdir().unwrap();
     let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
@@ -2205,7 +2229,7 @@ async fn allowances_session_filter_lists_only_the_named_session() {
     assert!(listing.contains(&target_id), "{listing}");
     assert!(
         !listing.contains("00000009"),
-        "a session the filter excluded must not appear in the listing: {listing}"
+        "row:allowances-silence-not-per-session a session the filter excluded must not appear in the listing: {listing}"
     );
     // The warning still names it: the filter narrows the table, not the report of
     // what could not be asked.
@@ -2220,7 +2244,7 @@ async fn allowances_session_filter_lists_only_the_named_session() {
 
 /// The CLI's store failures are the writer's own `WriteError` line: both the
 /// offline record and the project delete name the same refused directory.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_record_and_forget_failures_use_the_writer_line() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
@@ -2270,7 +2294,7 @@ async fn cli_record_and_forget_failures_use_the_writer_line() {
 
 /// AC2 (offline half): an ended session records a `--project` grant for the next
 /// launch and refuses a session-only one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_on_ended_session_records_project_and_refuses_session_only() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2306,7 +2330,7 @@ async fn allow_on_ended_session_records_project_and_refuses_session_only() {
 /// An unqualified ID names both, so `allow` must refuse it rather than mutate the
 /// one the listing happened to reach first; a command qualified with the ended
 /// session must write the project record and must not touch the live session.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ambiguous_refusal_id_is_refused_and_never_targets_the_wrong_session() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2358,7 +2382,7 @@ async fn an_ambiguous_refusal_id_is_refused_and_never_targets_the_wrong_session(
 
 /// An ID copied from another session still says where it lives: filtering by
 /// `--session` first must not hide the answer the ID-only lookup gave.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_names_the_session_that_holds_a_qualified_id() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2394,7 +2418,7 @@ async fn allow_names_the_session_that_holds_a_qualified_id() {
 /// `allow`, `allowances`, `egress` and `revoke` share one `--session` rule
 /// ([`parse_session_flag`]), so all four answer a value that is not an ID with
 /// the same line, before they look anything up, and none of them acts on it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2445,7 +2469,7 @@ async fn the_verbs_that_take_a_session_reject_a_malformed_one_in_the_same_words(
 /// nothing — not the project record `revoke` used to delete before noticing. A
 /// well-formed ID that names no session still costs the record (R10/V7): that is
 /// a lookup miss, and the difference is the point.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_rejects_a_malformed_session_at_no_cost() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2491,7 +2515,7 @@ async fn revoke_rejects_a_malformed_session_at_no_cost() {
 
 /// Two entries of one ID cannot be resolved by any flag, so `allow` refuses
 /// them — and a user who already named a session is never told to name one again.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_damaged_log_is_refused_and_never_advises_a_named_session() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2570,7 +2594,7 @@ async fn a_damaged_log_is_refused_and_never_advises_a_named_session() {
 /// session recording one ID twice is the case only the entry list can answer — the
 /// renderer sees the row's own entry, while `run_allow` decides from the matched
 /// entries. Both rows say why; the ID that session recorded once keeps its command.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_doubly_recorded_id_names_no_command_and_says_why() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2627,7 +2651,7 @@ async fn a_doubly_recorded_id_names_no_command_and_says_why() {
 
 /// A refusal older than the window is still shown when `--session` names it, and
 /// a session that has ended is offered `--project` only.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_ended_session_is_shown_by_session_and_allows_project_only() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -2751,7 +2775,7 @@ fn egress_request(session: Option<&str>) -> AccessSubcommand {
 /// revoke — byte for byte. A cell in the wrong column or a row out of order must
 /// fail here, because this is the only test of the real controller → socket →
 /// CLI path.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_end_to_end_allow_then_revoke() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2818,7 +2842,7 @@ DNS: allowed hostnames only\n"
 /// Finding 3: `access egress` prints no store warning. Its subject is not
 /// effective egress, and `access allowances` is where it belongs; the pointer
 /// line sends the reader there.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_prints_no_store_warning_with_no_session() {
     let root = tempfile::tempdir().unwrap();
     let view = crate::allowances::ProjectView::for_tests(
@@ -2839,7 +2863,7 @@ async fn egress_prints_no_store_warning_with_no_session() {
 
 /// Finding 3, the misleading case: beside a live table, whose boot-adopted rows
 /// say `applied`, a warning saying they were "not applied" contradicts it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_prints_no_store_warning_with_a_live_session() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -2870,7 +2894,7 @@ async fn egress_prints_no_store_warning_with_a_live_session() {
 /// "No running session" includes a project whose only session has ended: the
 /// refusal log row is a candidate, but not an active one, so the pointer is the
 /// whole answer. Verified against a real launcher whose session had ended.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_with_no_session_points_and_exits_0() {
     let root = tempfile::tempdir().unwrap();
     let view = live_view(root.path());
@@ -2896,7 +2920,7 @@ async fn egress_with_no_session_points_and_exits_0() {
 }
 
 /// AC3: an ambiguous selection is a usage error naming every candidate.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_with_two_sessions_is_a_usage_error_naming_both() {
     let root = tempfile::tempdir().unwrap();
     let first = start_fixture_plan(root.path(), &[], None).await;
@@ -2914,7 +2938,7 @@ async fn egress_with_two_sessions_is_a_usage_error_naming_both() {
 
 /// AC3's `--session` cases: the ended and the unknown one are refused, the
 /// running one is selected.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_named_session_selects_it_and_rejects_ended_and_unknown() {
     let root = tempfile::tempdir().unwrap();
     let live = start_fixture_plan(root.path(), &["api.example.com"], None).await;
@@ -2957,7 +2981,7 @@ async fn egress_named_session_selects_it_and_rejects_ended_and_unknown() {
 
 /// Review finding 3: a socket that accepted and never answered, with no log
 /// record, is a candidate — reported, never silently skipped.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_counts_a_socket_only_unresponsive_session() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -3224,7 +3248,7 @@ fn ingest_named(
 /// T-access-1 (ADR-0088 A4): an ignored refusal is marked in the ACTION cell for
 /// a live session and for an ended one, with the allow command unchanged; a mixed
 /// row counts only what was announced; and a mark the log forged is not a mark.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignored_rows_are_marked_with_their_tool_on_running_and_ended_sessions() {
     use microsandbox::logs::{NameSource, RefusalSite};
 
@@ -3425,7 +3449,7 @@ async fn run_command_at(
     };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let status = run_in(
+    let status = run_in_blocking(
         dir,
         &live_project(root),
         &args,
@@ -3461,7 +3485,7 @@ fn rows_for<'a>(out: &'a str, id: &str) -> Vec<&'a str> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_renders_session_source_and_keeps_declared_source_distinct() {
     use crate::ignores::{DeclaredIgnores, IgnoredName, RecordId};
     let root = tempfile::tempdir().unwrap();
@@ -3516,7 +3540,7 @@ async fn ignores_renders_session_source_and_keeps_declared_source_distinct() {
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_lists_each_live_source_before_any_refusal() {
     let root = tempfile::tempdir().unwrap();
     // Two launches adopt `x.example` from different tools, and `x.example` is also
@@ -4061,7 +4085,7 @@ async fn read_ignores(root: &Path, id: &str) -> (i32, String, String) {
     run_command_at(Some(&dir), root, ignores_request(Some(id))).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_joins_applied_tls_ports_not_queued_or_address_rows() {
     let root = tempfile::tempdir().unwrap();
     // Two names, one intercepted port each, in one launch: 443 and 8443 are both
@@ -4176,7 +4200,7 @@ fn file_facts(path: &Path) -> FileFacts {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_cannot_change_the_session_or_files() {
     let root = tempfile::tempdir().unwrap();
     let updater = Arc::new(Updater::default());
@@ -4252,7 +4276,7 @@ async fn ignores_cannot_change_the_session_or_files() {
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_retains_refused_socket_without_log() {
     // The endpoint is genuinely refused: a bound socket with no `listen`.
     let root = tempfile::tempdir().unwrap();
@@ -4368,7 +4392,7 @@ fn socketless_snapshot(id: &str) -> SessionSnapshot {
     snapshot
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_distinguishes_missing_log_from_loss_after_stat() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4476,7 +4500,7 @@ async fn ignores_distinguishes_missing_log_from_loss_after_stat() {
     healthy.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_sees_log_lost_between_enumeration_and_stat() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4555,7 +4579,7 @@ async fn ignores_sees_log_lost_between_enumeration_and_stat() {
     healthy.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_uncertain_log_keeps_verified_live_answers() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4639,7 +4663,7 @@ fn crowded(id: &str, started_ms: i64, entries: usize) -> SessionSnapshot {
     snapshot
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_qualifies_a_healthy_log_after_live_eviction() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -4695,7 +4719,7 @@ async fn ignores_qualifies_a_healthy_log_after_live_eviction() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_detects_directory_loss_after_open() {
     // A directory that vanished after `SessionsDir::open` said it existed is not
     // an absent project.
@@ -4751,7 +4775,7 @@ async fn ignores_detects_directory_loss_after_open() {
 /// Two sessions, the same adopted name, one launch with authority for it and one
 /// without. A listing that joined on the name alone — or that asked the authority
 /// once and reused the answer — would make the second row moot.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignores_never_lends_one_launchs_grants_to_another() {
     let root = tempfile::tempdir().unwrap();
     // A runtime is attached to both: an unattached one has no applied authority
@@ -4856,7 +4880,7 @@ fn mixed_legacy_session(order: &[&str]) -> crate::refusal::SessionRefusals {
 
 /// B2/T3: no-ignore mixed HTTP/SNI rows preserve the base `access` table bytes
 /// in both orders (distinct IPs, legacy first-name/latest-IP mixing).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_ignore_mixed_http_sni_table_bytes_are_literal_in_both_orders() {
     for (label, order, expected) in [
         ("forward", ["http", "sni"], B2_FORWARD_TABLE),
@@ -4965,7 +4989,7 @@ impl Drop for EmptyAdoptionPeer {
 /// B3: a fixed peer with confirmed empty adoption produces the exact legacy
 /// transcript for both the unqualified and selected forms of `access ignores`
 /// (no refusal/adoption rows, no coverage read, empty stderr, exit 0).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_adoption_transcript_bytes() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -5022,7 +5046,7 @@ fn live_row_id(live: &crate::session_control::LiveSession, name: &str) -> String
         .clone()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c13_in_process_cli_against_real_live_session_ignore_and_unignore() {
     use crate::refusal::announcement::{AttemptState, Surface};
     use microsandbox::logs::{NameSource, RefusalSite};
@@ -5151,7 +5175,7 @@ async fn c13_in_process_cli_against_real_live_session_ignore_and_unignore() {
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c4_declared_cli_ignore_and_unignore_print_literal_config_path_and_exit_codes() {
     use microsandbox::logs::{NameSource, RefusalSite};
     let root = tempfile::tempdir().unwrap();
@@ -5197,7 +5221,7 @@ async fn c4_declared_cli_ignore_and_unignore_print_literal_config_path_and_exit_
     live.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c2_structural_invalid_and_plain_http_only_rows_are_refused_before_change() {
     use microsandbox::logs::{NameSource, RefusalSite};
     let root = tempfile::tempdir().unwrap();
@@ -5331,7 +5355,7 @@ fn reply_line<T: serde::Serialize>(reply: &T) -> String {
     serde_json::to_string(reply).unwrap() + "\n"
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_ignore_unignore_scripted_launcher_state_and_outcome_matrix() {
     use crate::ignores::{SessionIgnoreResult as IR, SessionUnignoreResult as UR};
     use crate::session_control::Reply;
@@ -5619,7 +5643,7 @@ async fn c_ignore_unignore_scripted_launcher_state_and_outcome_matrix() {
     assert!(err.contains("running an older agent-vm"), "{err}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_ignore_and_unignore_classify_older_launcher_error_reply_as_older() {
     // A real older launcher answers `unsupported-version` with its protocol
     // error version (`v: 2`), not the requested `v: 5`. That pre-apply refusal
@@ -5669,7 +5693,7 @@ async fn c_ignore_and_unignore_classify_older_launcher_error_reply_as_older() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_ignore_unignore_state_matrix_ended_socketless_and_no_active_session() {
     // Ended, ended (unclean), and running-without-socket rows never reach a
     // socket and report the state refusal.
@@ -5724,7 +5748,7 @@ async fn c_ignore_unignore_state_matrix_ended_socketless_and_no_active_session()
     assert!(out.contains("nothing changed"), "{out}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_ignore_rejects_invalid_rows_and_unignore_bad_grammar_before_change() {
     let root = tempfile::tempdir().unwrap();
     let dir = session_dir(root.path());
@@ -5828,4 +5852,1245 @@ async fn c_ignore_rejects_invalid_rows_and_unignore_bad_grammar_before_change() 
     let (code, _out, err) = run_logged(&two_dir, args).await;
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("is in more than one session"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// #875: thin CLI, durable v5 routing, and whole-session doubled rendering
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_all_live_revoke_sends_one_v5_intended_scope_no_v2() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[198.51.100.44/32]:443").unwrap();
+    let other_project_path = root.path().join("other-project");
+    std::fs::create_dir_all(&other_project_path).unwrap();
+    let other_project =
+        crate::project::ProjectDir::from_path_for_tests(&other_project_path).unwrap();
+    let store_file = root.path().join("allowances-store/allowances.json");
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record
+        .record(&destination, 1_000)
+        .await
+        .expect("seeded record");
+    record
+        .record(&unrelated, 1_000)
+        .await
+        .expect("unrelated record");
+    let other_record = crate::allowances::ProjectRecord::new(view.store_handle(), &other_project);
+    other_record
+        .record(&destination, 1_000)
+        .await
+        .expect("second-project record");
+    let other_project_id = crate::image_pin::ProjectId::of(&other_project)
+        .as_str()
+        .to_owned();
+    let project_id = crate::image_pin::ProjectId::of(&project)
+        .as_str()
+        .to_owned();
+    let id = SessionId::parse("aaaaaaaa").unwrap();
+    let socket = dir.socket_path(&id);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = Arc::clone(&requests);
+    let store_file_for_server = store_file.clone();
+    let responder = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            let store_file = store_file_for_server.clone();
+            let project_id = project_id.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                let mut line = String::new();
+                {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                }
+                captured.lock().unwrap().push(line.trim_end().to_owned());
+                let reply = if line.contains("\"op\":\"list\"") {
+                    let snapshot = serde_json::to_value(snapshot(
+                        "aaaaaaaa",
+                        NOW - 10_000,
+                        vec![entry("deadbeef", address("203.0.113.10", 443), NOW - 1_000)],
+                    ))
+                    .unwrap();
+                    serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                } else if line.contains("\"op\":\"allowances\"") {
+                    "{\"reply\":\"allowances\",\"v\":2,\"allowances\":{\"session\":[],\"project\":[]}}"
+                        .to_owned()
+                } else if line.contains("\"op\":\"revoke-record\"") {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let destination = request["destination"].as_str().unwrap();
+                    let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                        .ok()
+                        .and_then(|text| serde_json::from_str(&text).ok())
+                        .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                    if let Some(records) = value["records"].as_array_mut() {
+                        records.retain(|record| {
+                            !(record["project"] == project_id
+                                && record["destination"] == destination)
+                        });
+                    }
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::write(&store_file, serde_json::to_string(&value).unwrap()).unwrap();
+                    std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    serde_json::json!({
+                        "reply": "revoke-record",
+                        "v": 5,
+                        "outcome": {
+                            "Completed": {
+                                "removed": "Removed",
+                                "result": {
+                                    "Revoked": {
+                                        "destination": "tcp://[203.0.113.10/32]:443",
+                                        "scope": "All",
+                                        "revision": 3,
+                                        "still_effective": false
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let eager =
+        open_sessions_for_route_at_state_root(&project, &route, root.path()).expect("eager open");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view, NOW, route)
+        .expect("the production context")
+        .with_state_root(root.path());
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err)).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|line| line.contains("\"op\":\"list\"")),
+        "the fixture peer was probed by discovery: {requests:?}"
+    );
+    let revoke_records: Vec<&String> = requests
+        .iter()
+        .filter(|line| line.contains("\"op\":\"revoke-record\""))
+        .collect();
+    assert_eq!(
+        revoke_records.len(),
+        1,
+        "row:revoke-record-orchestration-bypasses-serialized exactly one v5 revoke-record request: {requests:?}"
+    );
+    let line = revoke_records[0];
+    assert!(
+        line.contains("\"v\":5") && line.contains("\"scope\":\"all\""),
+        "row:revoke-record-orchestration-bypasses-serialized v5 all request: {line}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|line| !line.contains("\"op\":\"revoke\"")),
+        "row:revoke-record-orchestration-bypasses-serialized no v2 revoke request: {requests:?}"
+    );
+    let fresh = live_view(root.path());
+    assert!(
+        fresh
+            .allowances()
+            .entries()
+            .iter()
+            .all(|entry| entry.destination() != &destination),
+        "row:revoke-record-orchestration-bypasses-serialized the seeded record was deleted"
+    );
+    let fresh_destinations: Vec<String> = fresh
+        .allowances()
+        .entries()
+        .iter()
+        .map(|entry| entry.destination().to_string())
+        .collect();
+    assert!(
+        fresh
+            .allowances()
+            .entries()
+            .iter()
+            .any(|entry| entry.destination() == &unrelated),
+        "unrelated record preserved: {fresh_destinations:?} notice={:?} raw={}",
+        fresh.notice(),
+        std::fs::read_to_string(&store_file).unwrap()
+    );
+    let fresh_store: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&store_file).unwrap()).unwrap();
+    assert!(
+        fresh_store["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["project"] == other_project_id
+                && record["destination"] == destination.to_string()),
+        "the same destination under the second project survived the fake delete"
+    );
+    assert_eq!(
+        status, 0,
+        "row:revoke-record-orchestration-bypasses-serialized {out}{err}"
+    );
+    assert!(out.contains("revoked tcp://[203.0.113.10/32]:443"), "{out}");
+    responder.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doubled_entry_outside_the_window_still_names_no_command() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path());
+    let mut row = snapshot(
+        "0a1b2c3d",
+        NOW - 5 * 24 * 60 * 60 * 1000,
+        vec![
+            entry("deadbeef", address("203.0.113.10", 443), NOW - 1_000),
+            entry(
+                "deadbeef",
+                address("203.0.113.10", 443),
+                NOW - 3 * 24 * 60 * 60 * 1000,
+            ),
+        ],
+    );
+    row.ended_ms = Some(NOW - 2 * 24 * 60 * 60 * 1000);
+    dir.write(&row, NOW).unwrap();
+    let (status, out, _) = run_logged(&dir, table_args()).await;
+    assert_eq!(status, 0, "{out}");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("deadbeef"))
+        .unwrap_or_else(|| panic!("a visible row: {out}"));
+    assert!(
+        line.contains("recorded twice in this session, so no command can name it"),
+        "the duplicate outside the window still disables the visible row's command: {line}"
+    );
+    let args = Args {
+        command: None,
+        session: Some("0a1b2c3d".to_owned()),
+        all: false,
+    };
+    let (status, named, _) = run_logged(&dir, args).await;
+    assert_eq!(status, 0, "{named}");
+    assert_eq!(
+        named
+            .lines()
+            .filter(|line| line.starts_with("deadbeef"))
+            .count(),
+        2,
+        "the named report shows both entries: {named}"
+    );
+    for line in named.lines().filter(|line| line.starts_with("deadbeef")) {
+        assert!(
+            line.contains("recorded twice in this session, so no command can name it"),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_project_revoke_deletes_the_launcher_store_record_through_op_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture(root.path(), Some(updater.handle())).await;
+    let id = ingest_denial(&live);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, true), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(live_view(root.path()).allowances().len(), 1);
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("the project record was deleted"), "{out}");
+    assert_eq!(live_view(root.path()).allowances().len(), 0);
+    assert!(live.allowances().snapshot().project.is_empty());
+    live.finish().await;
+}
+
+fn remove_sessions_after_open(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disappearance_after_open_before_enumeration_refuses_and_keeps_seeded_record() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record
+        .record(
+            &crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap(),
+            1_000,
+        )
+        .await
+        .expect("a seeded record");
+    let dir = session_dir(root.path());
+    assert!(dir.path().exists());
+    crate::session_control::set_prepare_after_open_hook_for_tests(Some(remove_sessions_after_open));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_prepare_after_open_hook_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("session selection is uncertain"),
+        "a directory lost after open is not offline: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().len(),
+        1,
+        "the seeded record must remain"
+    );
+}
+
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("sink closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("sink closed"))
+    }
+}
+
+fn durable_revoke_args(destination: &str, project: bool, session_only: bool) -> Args {
+    Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: destination.to_owned(),
+            project,
+            session_only,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warning_write_failure_aborts_before_v5_mutation() {
+    for failing_sink in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let project = live_project(root.path());
+        let view = live_view(root.path());
+        let destination =
+            crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+        crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+            .record(&destination, 1_000)
+            .await
+            .expect("a seeded record");
+        let dir = session_dir(root.path());
+        let record = dir.record();
+        std::fs::write(&record, "{\"v\":99,\"evicted_sessions\":0,\"sessions\":[]}").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let id = SessionId::parse("aaaaaaaa").unwrap();
+        let socket = dir.socket_path(&id);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&requests);
+        let project_id = crate::image_pin::ProjectId::of(&project)
+            .as_str()
+            .to_owned();
+        let store_file = root.path().join("allowances-store/allowances.json");
+        let responder = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured);
+                let project_id = project_id.clone();
+                let store_file = store_file.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let mut line = String::new();
+                    {
+                        let mut reader = tokio::io::BufReader::new(&mut stream);
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                    }
+                    captured.lock().unwrap().push(line.trim_end().to_owned());
+                    let reply = if line.contains("\"op\":\"list\"") {
+                        let snapshot =
+                            serde_json::to_value(snapshot("aaaaaaaa", NOW - 10_000, vec![]))
+                                .unwrap();
+                        serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                    } else if line.contains("\"op\":\"revoke-record\"") {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let destination = request["destination"].as_str().unwrap();
+                        let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                            .ok()
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                        if let Some(records) = value["records"].as_array_mut() {
+                            records.retain(|record| {
+                                !(record["project"] == project_id
+                                    && record["destination"] == destination)
+                            });
+                        }
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::write(&store_file, serde_json::to_string(&value).unwrap())
+                            .unwrap();
+                        std::fs::set_permissions(
+                            &store_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .unwrap();
+                        serde_json::json!({
+                            "reply": "revoke-record",
+                            "v": 5,
+                            "outcome": {
+                                "Completed": {
+                                    "removed": "Removed",
+                                    "result": {
+                                        "Revoked": {
+                                            "destination": "tcp://[203.0.113.10/32]:443",
+                                            "scope": "All",
+                                            "revision": 3,
+                                            "still_effective": false
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        let args = Args {
+            command: Some(AccessSubcommand::Revoke(RevokeArgs {
+                destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+                project: false,
+                session_only: false,
+                session: Some("aaaaaaaa".to_owned()),
+            })),
+            session: None,
+            all: false,
+        };
+        let route = command_route(&args);
+        let eager = open_sessions_for_route(&project, &route).expect("the eager open decision");
+        assert!(eager.is_none());
+        let view_after = live_view(root.path());
+        let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+            .unwrap()
+            .with_state_root(root.path());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        if failing_sink {
+            let mut failing = FailingWriter;
+            let error = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut failing))
+                .expect_err("the warning write failure aborts");
+            assert!(
+                format!("{error:#}").contains("writing a warning"),
+                "warning-specific error: {error:#}"
+            );
+            assert_eq!(
+                request_ops_from(&requests.lock().unwrap()),
+                ["list"],
+                "discovery only; zero mutation requests"
+            );
+            assert_eq!(
+                live_view(root.path()).allowances().entries().len(),
+                1,
+                "the seeded record remains intact"
+            );
+        } else {
+            let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+                .expect("the writable sink reaches v5");
+            assert_eq!(
+                status,
+                0,
+                "{}{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            assert!(
+                String::from_utf8_lossy(&err).contains("newer agent-vm"),
+                "the same warning was written before v5: {}",
+                String::from_utf8_lossy(&err)
+            );
+            assert_eq!(
+                request_ops_from(&requests.lock().unwrap()),
+                ["list", "revoke-record"],
+                "the writable control reaches v5"
+            );
+            assert!(
+                live_view(root.path()).allowances().entries().is_empty(),
+                "the control's seeded record was deleted by v5"
+            );
+        }
+        responder.abort();
+    }
+}
+
+fn request_ops_from(requests: &[String]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["op"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_preflight_failure_aborts_before_socket_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&target);
+    let view = live_view(root.path());
+    let dir = session_dir(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Allow(AllowArgs {
+            id,
+            project: false,
+            session: None,
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = project_dir_for(root.path());
+    let ctx =
+        CommandContext::with_directory(&context_project, Some(&dir), &view, NOW, route).unwrap();
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling preflight aborted the grant"
+    );
+    assert!(
+        target.allowances().snapshot().session.is_empty(),
+        "no socket grant was made after the preflight write failed"
+    );
+    assert!(view.allowances().entries().is_empty());
+    target.finish().await;
+    sibling.finish().await;
+}
+
+fn project_dir_for(root: &Path) -> crate::project::ProjectDir {
+    live_project(root)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_only_preflight_failure_aborts_before_v2_revoke() {
+    let root = tempfile::tempdir().unwrap();
+    let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&target);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, false), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    let before = target.allowances().snapshot();
+    assert!(!before.session.is_empty());
+    let dir = session_dir(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(target.id().as_str().to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = project_dir_for(root.path());
+    let ctx =
+        CommandContext::with_directory(&context_project, Some(&dir), &view, NOW, route).unwrap();
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling preflight aborted the v2 revoke"
+    );
+    assert_eq!(
+        target.allowances().snapshot(),
+        before,
+        "no v2 revoke was sent after the preflight write failed"
+    );
+    target.finish().await;
+    sibling.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5_output_failure_happens_after_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let updater = Arc::new(Updater::default());
+    let live = start_fixture(root.path(), Some(updater.handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let id = ingest_denial(&live);
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(root.path(), allow(&id, true), &view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert_eq!(live_view(root.path()).allowances().entries().len(), 1);
+    let sibling_before = sibling.allowances().snapshot();
+    let view = live_view(root.path());
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: Some(live.id().as_str().to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let context_project = live_project(root.path());
+    let dir = open_sessions_for_route(&context_project, &route).unwrap();
+    let ctx = CommandContext::with_directory(&context_project, dir.as_ref(), &view, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(result.is_err(), "the failed output after the v5 attempt");
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the v5 deletion had already happened"
+    );
+    assert!(
+        live.allowances().snapshot().project.is_empty(),
+        "the target's live project entry was revoked"
+    );
+    assert_eq!(
+        sibling.allowances().snapshot(),
+        sibling_before,
+        "the live sibling policy is unchanged"
+    );
+    live.finish().await;
+    sibling.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5_stdout_ordering_with_live_sibling_traces_requests_and_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let unrelated = crate::egress_policy::Allowance::parse("tcp://[198.51.100.44/32]:443").unwrap();
+    let record = crate::allowances::ProjectRecord::new(view.store_handle(), &project);
+    record.record(&destination, 1_000).await.unwrap();
+    record.record(&unrelated, 1_000).await.unwrap();
+    let dir = session_dir(root.path());
+    let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let project_id = crate::image_pin::ProjectId::of(&project)
+        .as_str()
+        .to_owned();
+    let store_file = root.path().join("allowances-store/allowances.json");
+    let mut handles = Vec::new();
+    for (id, mutation) in [("aaaaaaaa", true), ("bbbbbbbb", false)] {
+        let socket = dir.socket_path(&SessionId::parse(id).unwrap());
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let captured = Arc::clone(&requests);
+        let peer_id = id.to_owned();
+        let project_id = project_id.clone();
+        let store_file = store_file.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured);
+                let peer_id = peer_id.clone();
+                let project_id = project_id.clone();
+                let store_file = store_file.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let mut line = String::new();
+                    {
+                        let mut reader = tokio::io::BufReader::new(&mut stream);
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                    }
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((peer_id.clone(), line.trim_end().to_owned()));
+                    let reply = if line.contains("\"op\":\"list\"") {
+                        let snapshot =
+                            serde_json::to_value(snapshot(id, NOW - 10_000, vec![])).unwrap();
+                        serde_json::json!({"reply":"session","v":1,"session":snapshot}).to_string()
+                    } else if mutation && line.contains("\"op\":\"revoke-record\"") {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let destination = request["destination"].as_str().unwrap();
+                        let mut value: serde_json::Value = std::fs::read_to_string(&store_file)
+                            .ok()
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_else(|| serde_json::json!({"v": 1, "records": []}));
+                        if let Some(records) = value["records"].as_array_mut() {
+                            records.retain(|record| {
+                                !(record["project"] == project_id
+                                    && record["destination"] == destination)
+                            });
+                        }
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::write(&store_file, serde_json::to_string(&value).unwrap())
+                            .unwrap();
+                        std::fs::set_permissions(
+                            &store_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .unwrap();
+                        serde_json::json!({
+                            "reply": "revoke-record",
+                            "v": 5,
+                            "outcome": {
+                                "Completed": {
+                                    "removed": "Removed",
+                                    "result": {
+                                        "Revoked": {
+                                            "destination": "tcp://[203.0.113.10/32]:443",
+                                            "scope": "Project",
+                                            "revision": 3,
+                                            "still_effective": false
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        }));
+    }
+    let args = Args {
+        command: Some(AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: Some("aaaaaaaa".to_owned()),
+        })),
+        session: None,
+        all: false,
+    };
+    let route = command_route(&args);
+    let eager = open_sessions_for_route(&project, &route).unwrap();
+    let view_after = live_view(root.path());
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(result.is_err(), "the failed sibling write happens after v5");
+    let requests = requests.lock().unwrap().clone();
+    let target: Vec<String> = requests
+        .iter()
+        .filter(|(id, _)| id == "aaaaaaaa")
+        .map(|(_, line)| line.clone())
+        .collect();
+    let sibling: Vec<String> = requests
+        .iter()
+        .filter(|(id, _)| id == "bbbbbbbb")
+        .map(|(_, line)| line.clone())
+        .collect();
+    assert_eq!(
+        request_ops_from(&target),
+        ["list", "revoke-record"],
+        "target list then one v5: {target:?}"
+    );
+    assert_eq!(
+        request_ops_from(&sibling),
+        ["list"],
+        "sibling list only: {sibling:?}"
+    );
+    let remaining = live_view(root.path());
+    assert!(
+        remaining
+            .allowances()
+            .entries()
+            .iter()
+            .all(|entry| entry.destination() != &destination),
+        "target record deleted before render"
+    );
+    assert!(
+        remaining
+            .allowances()
+            .entries()
+            .iter()
+            .any(|entry| entry.destination() == &unrelated),
+        "unrelated record preserved"
+    );
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_fallback_delete_happens_before_render() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let dir = session_dir(root.path());
+    for id in ["aaaaaaaa", "bbbbbbbb"] {
+        let mut ended = snapshot(id, NOW - 10_000, vec![]);
+        ended.ended_ms = Some(NOW - 1_000);
+        dir.write(&ended, NOW).unwrap();
+    }
+    let args = durable_revoke_args("tcp://[203.0.113.10/32]:443", false, false);
+    let route = command_route(&args);
+    let eager = open_sessions_for_route(&project, &route).unwrap();
+    assert!(eager.is_none());
+    let view_after = live_view(root.path());
+    let ctx = CommandContext::with_directory(&project, eager.as_ref(), &view_after, NOW, route)
+        .unwrap()
+        .with_state_root(root.path());
+    let mut out = FailingWriter;
+    let result = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut Vec::new()));
+    assert!(
+        result.is_err(),
+        "the failed sibling output happens after delete"
+    );
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the direct delete happened before rendering the ended siblings"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_stopped_writer_renders_bounded_store_only_message() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let huge = format!("{}{}", "é".repeat(3_000), "a".repeat(3_000));
+    crate::allowances::set_forget_stopped_for_tests(Some(&huge));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::allowances::set_forget_stopped_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains(
+            "could not confirm deleting the project record for tcp://[203.0.113.10/32]:443"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "no live session was contacted, so the project record may or may not have been deleted"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("Stopping the session"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(
+        err.len() < 12_000,
+        "the local cause was bounded: {} bytes",
+        err.len()
+    );
+    assert!(
+        err.contains("..."),
+        "the bounded cause is marked cut: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().entries().len(),
+        1,
+        "the stopped delete left the record unconfirmed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_pending_durable_receipt_uses_real_launcher_split_seam() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let view = live_view(root.path());
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let view = live_view(root.path());
+    let adopted = view.allowances().entries().to_vec();
+    let session = ProjectSession::at_state_root(&project, root.path());
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    let live = crate::session_control::LiveSession::start(
+        &session,
+        crate::session_control::LiveSetup {
+            project: &project,
+            store: view.store_handle(),
+            plan,
+            ignores: crate::ignores::DeclaredIgnores::default(),
+            adopted: &adopted,
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    );
+    let queued = live
+        .allowances()
+        .grant(
+            Some("udp://[203.0.113.9/32]:53"),
+            crate::allowances::AllowanceScope::Session,
+            2_000,
+        )
+        .await;
+    assert!(
+        matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
+        "{queued:?}"
+    );
+    let updater = Arc::new(|_policy: microsandbox::NetworkPolicy| {
+        Box::pin(async move { Ok(2u64) })
+            as futures::future::BoxFuture<'static, microsandbox::MicrosandboxResult<u64>>
+    });
+    assert!(
+        live.allowances().attach_updater(updater),
+        "the split seam has queued boot work"
+    );
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment"),
+        "{err}"
+    );
+    assert!(err.contains("(the project record was deleted)"), "{err}");
+    assert!(!err.contains("nothing changed"), "{err}");
+    assert!(live_view(root.path()).allowances().entries().is_empty());
+    live.finish().await;
+}
+
+fn remove_discover_placeholder(path: &Path) {
+    if path.file_name().and_then(|name| name.to_str()) == Some("deadbeef.sock") {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_scan_with_responsive_peer_warns_and_refuses_unqualified() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let dir = session_dir(root.path());
+    std::fs::write(dir.path().join("deadbeef.sock"), b"placeholder").unwrap();
+    crate::session_control::set_discover_before_metadata_hook_for_tests(Some(
+        remove_discover_placeholder,
+    ));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_discover_before_metadata_hook_for_tests(None);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("warning: could not examine an entry"),
+        "the strict directory notice is emitted before dispatch: {err}"
+    );
+    assert!(
+        err.contains("sessions directory only partially enumerated"),
+        "the refusal names the unhealthy observation even with a validated peer: {err}"
+    );
+    assert!(
+        err.contains(&format!("session {} (running)", live.id().as_str())),
+        "the validated peer is still named: {err}"
+    );
+    assert_eq!(
+        live_view(root.path()).allowances().entries().len(),
+        1,
+        "the partial-scan refusal deleted nothing"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_validated_peer_targets_on_partial_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, 1_000)
+        .await
+        .expect("a seeded record");
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let dir = session_dir(root.path());
+    std::fs::write(dir.path().join("deadbeef.sock"), b"placeholder").unwrap();
+    crate::session_control::set_discover_before_metadata_hook_for_tests(Some(
+        remove_discover_placeholder,
+    ));
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: "tcp://[203.0.113.10/32]:443".to_owned(),
+            project: false,
+            session_only: false,
+            session: Some(live.id().as_str().to_owned()),
+        }),
+        &view,
+    )
+    .await;
+    crate::session_control::set_discover_before_metadata_hook_for_tests(None);
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        err.contains("warning: could not examine an entry"),
+        "a named validated peer still emits the partial scan warning: {err}"
+    );
+    assert!(
+        live_view(root.path()).allowances().entries().is_empty(),
+        "the named validated peer's v5 delete proceeded"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn genuine_lock_unopenable_remedy_survives_v5_remote_refusal() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("allowances-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = store_dir.join("allowances.lock");
+    std::fs::create_dir(&lock).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let live = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let destination = "tcp://[203.0.113.10/32]:443";
+    let granted = live
+        .allowances()
+        .grant(
+            Some(destination),
+            crate::allowances::AllowanceScope::Session,
+            NOW,
+        )
+        .await;
+    assert!(
+        matches!(granted, crate::allowances::GrantResult::Applied { .. }),
+        "{granted:?}"
+    );
+    let before = live.allowances().snapshot();
+    let view = live_view(root.path());
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Revoke(RevokeArgs {
+            destination: destination.to_owned(),
+            project: true,
+            session_only: false,
+            session: None,
+        }),
+        &view,
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.starts_with("could not delete the project record: "),
+        "{err}"
+    );
+    assert!(
+        err.contains("waiting will not help, so check that directory's permissions"),
+        "the genuine full remedy was preserved: {err}"
+    );
+    assert!(
+        err.len() > 200,
+        "the full LockUnopenable remedy is longer than the nested cause budget: {} bytes",
+        err.len()
+    );
+    assert_eq!(
+        live.allowances().snapshot(),
+        before,
+        "no live change after store refusal"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_rendering_keeps_v2_bytes_and_scopes_the_absent_suffix() {
+    let id = SessionId::parse("aaaaaaaa").unwrap();
+    let destination = "tcp://[203.0.113.10/32]:443";
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        false,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Session,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "v2 unconfirmed writes no stdout");
+    let v2 = String::from_utf8(err).unwrap();
+    assert_eq!(
+        v2,
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances; nothing changed \\xe2\\x80\\x94 retry in a moment. Stopping the session is the guaranteed hard cut\n"
+        ),
+        "complete v2 stderr bytes"
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        true,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment (the project record was deleted). Stopping the session is the guaranteed hard cut\n"
+        )
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::BootPending,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the session is still applying its queued allowances, so the live revoke was not applied — retry in a moment (no project record named it). Stopping the session is the guaranteed hard cut\n"
+        )
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_revoke(
+        &mut out,
+        &mut err,
+        &id,
+        false,
+        true,
+        crate::allowances::RevokeResult::Unconfirmed {
+            destination: destination.to_owned(),
+            scope: crate::allowances::AllowanceScope::Project,
+            reason: crate::allowances::UnconfirmedReason::RuntimeFailed {
+                message: "boom".to_owned(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "session aaaaaaaa (running) could not confirm revoking {destination}: the runtime could not apply the change (boom). Stopping the session is the guaranteed hard cut\n"
+        ),
+        "non-BootPending absent receipt keeps the historical suffix"
+    );
 }

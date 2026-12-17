@@ -73,7 +73,7 @@ links_and_owners() {
   printf 'persist_owner=%s\n' "$persist_owner"
 
   # The provisioned gitconfig is written by the launcher as `[safe]` followed by
-  # `directory = *` (secrets.rs). Check that actual text; the minimal image has no
+  # `directory = *` (launch_credentials/provisioning.rs). Check that actual text; the minimal image has no
   # git and no package manager, so the oracle is the file content itself.
   if grep -q '^\[safe\]$' "$HOME/.gitconfig" \
     && grep -qE '^[[:space:]]*directory[[:space:]]*=[[:space:]]*\*[[:space:]]*$' "$HOME/.gitconfig"; then

@@ -33,6 +33,12 @@ of the grant path, `grant_unless_answered`, and the answers wakeup).
 > stays visible/answerable; a later close without an answer maps ignored attempts
 > to `Excluded{Ignore}`. No new answer key is added.
 
+> **Annotated by #875 (ADR-0066 protocol v5 amendment).** Live project/all revoke
+> now serializes the durable delete and live revoke under the controller's
+> `op_lock`; a competing prompt grant is ordered by that same lock. The
+> cancelled-predecessor v2 grant-writer exception stated under *Consequences*
+> still applies.
+
 ## Context
 
 #494 settled the shape of the answer ("hold, don't pause the VM"), #317 the keys
@@ -179,8 +185,15 @@ calls "the same terminal".
   slow link can exceed.
 - With bracketed paste off, a one-character paste is indistinguishable from a key.
 - A guest exit queued behind a full hold is observed when the takeover ends.
-- A late authorised grant can survive a concurrent CLI `access revoke --project`,
-  because the CLI deletes the record before the session sees the revoke.
+- The v5 serialized revoke orders a live `--project` CLI revoke and a prompt grant
+  under the same controller `op_lock`: a grant admitted before the locked forget
+  finishes before it, and a grant admitted after is a later grant. An explicitly
+  excluded case remains: a v2 grant whose connection handler was cancelled while its
+  blocking record write was already outstanding can survive a later v5 revoke
+  (the handler's `op_lock` guard drops while the write continues). Durable deletion
+  after ending/abandonment is an intentional exception, and connection-cancellation
+  ownership is limited to a live runtime (runtime shutdown may drop the async task
+  and guard while the store flock still orders individual writes).
 - Backpressure during the hold needs a guest agent that supports output credit.
 - The question can arrive before the guest has printed its own report of the failed
   connect, and a takeover that ends without a leave (a forced end, a runtime loss)

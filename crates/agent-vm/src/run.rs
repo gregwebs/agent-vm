@@ -162,67 +162,6 @@ pub(crate) fn repo_scope_notice(allowed: &[String]) -> String {
     }
 }
 
-/// `==> Agent credentials: claude, codex, gh` /
-/// `==> Agent credentials: <none> (no host logins found)`
-///
-/// Names the providers whose host credential was captured into
-/// `<hash>.secrets/` and registered for proxy substitution. Without this
-/// the only signal that a capture failed is a `tracing::warn!` buried in
-/// the boot output, and the resulting symptom — an in-VM agent that comes
-/// up signed out — points nowhere near the host login that fixes it.
-/// Order is fixed (not `CredsState` field order) so the line is stable
-/// across launches. OpenCode's static provider keys are summarised as a
-/// count because there are seven of them.
-pub(crate) fn creds_notice(creds: &crate::secrets::CredsState) -> String {
-    let mut found: Vec<String> = Vec::new();
-    for (present, label) in [
-        (creds.anthropic_token_file.is_some(), "claude"),
-        (creds.openai_token_file.is_some(), "codex"),
-        (
-            creds.opencode_openai_access_token_file.is_some(),
-            "opencode",
-        ),
-        (creds.gh_token_file.is_some(), "gh"),
-        (creds.copilot_token_file.is_some(), "copilot"),
-        (creds.antigravity_token_file.is_some(), "antigravity"),
-    ] {
-        if present {
-            found.push(label.to_string());
-        }
-    }
-    if !creds.opencode_api_token_files.is_empty() {
-        found.push(format!(
-            "opencode-api x{}",
-            creds.opencode_api_token_files.len()
-        ));
-    }
-    if found.is_empty() {
-        "==> Agent credentials: <none> (no host logins found)".to_string()
-    } else {
-        format!("==> Agent credentials: {}", found.join(", "))
-    }
-}
-
-/// `==> Git author identity: Ada <ada@x> (gh:ada)` /
-/// `==> Git author identity: Ada <ada@x>` /
-/// `==> Git author identity: <none> (gh not logged in and …)`
-pub(crate) fn git_identity_notice(identity: Option<&crate::secrets::HostGitIdentity>) -> String {
-    match identity {
-        Some(id) => format!(
-            "==> Git author identity: {} <{}>{}",
-            id.name,
-            id.email,
-            id.gh_login
-                .as_deref()
-                .map(|l| format!(" (gh:{l})"))
-                .unwrap_or_default(),
-        ),
-        None => "==> Git author identity: <none> (gh not logged in and no host gitconfig \
-                  user.name/email; in-VM `git commit` will refuse until you set one)"
-            .to_string(),
-    }
-}
-
 /// Whether `s` is safe to place on the guest **kernel command line**.
 ///
 /// libkrun packs the guest workdir (`KRUN_WORKDIR=<path>`) into the kernel
@@ -878,29 +817,18 @@ pub(crate) async fn boot_for_tests(plan: crate::launch_plan::LaunchPlan) -> Resu
     boot(plan, &mut notices).await
 }
 
-/// Start the SDK create task, choosing the resolver variant only when this
-/// launch has a ready authorized credential.
+/// Start the SDK create task, choosing the resolver variant only when the
+/// credential session handed one to this launch.
 fn start_sandbox_create(
     config: microsandbox::sandbox::SandboxConfig,
-    credential_source: Option<std::sync::Arc<dyn crate::credential_resolver::CredentialSource>>,
-    launch_credentials: &crate::credential_resolver::LaunchCredentials,
+    resolver: Option<std::sync::Arc<dyn microsandbox::CredentialResolver>>,
 ) -> (
     microsandbox::sandbox::PullProgressHandle,
     tokio::task::JoinHandle<microsandbox::MicrosandboxResult<Sandbox>>,
 ) {
-    match credential_source {
-        Some(source) if !launch_credentials.ready().is_empty() => {
-            Sandbox::create_with_pull_progress_and_resolver(
-                config,
-                launch_credentials.resolver(source),
-            )
-        }
-        // Bound (not `_`) so an unused source is dropped here rather than held
-        // to the end of the session.
-        unused => {
-            drop(unused);
-            Sandbox::create_with_pull_progress(config)
-        }
+    match resolver {
+        Some(resolver) => Sandbox::create_with_pull_progress_and_resolver(config, resolver),
+        None => Sandbox::create_with_pull_progress(config),
     }
 }
 
@@ -950,12 +878,12 @@ pub(crate) async fn launch(
 async fn finish_sdk_return<T>(
     result: Result<T, anyhow::Error>,
     image_barrier: crate::launch_plan::ImageBarrier,
-    credential_sessions: crate::credential_resolver::CredentialSessions,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
     render_task: tokio::task::JoinHandle<()>,
     checkpoint: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
     drop(image_barrier);
-    credential_sessions.close();
+    credentials.close_sessions();
     crate::pull_progress::await_render(render_task).await;
     checkpoint()?;
     Ok(result)
@@ -966,18 +894,11 @@ async fn finish_sdk_return<T>(
 pub(crate) async fn finish_sdk_return_for_tests<T>(
     result: Result<T, anyhow::Error>,
     image_barrier: crate::launch_plan::ImageBarrier,
-    credential_sessions: crate::credential_resolver::CredentialSessions,
+    credentials: &mut crate::launch_credentials::LaunchCredentialsSession,
     render_task: tokio::task::JoinHandle<()>,
     checkpoint: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
-    finish_sdk_return(
-        result,
-        image_barrier,
-        credential_sessions,
-        render_task,
-        checkpoint,
-    )
-    .await
+    finish_sdk_return(result, image_barrier, credentials, render_task, checkpoint).await
 }
 
 async fn boot(
@@ -1004,13 +925,10 @@ async fn boot(
         project_path,
     } = plan.into_boot_parts();
     // Explicit local binding order preserves reverse-stack drop order on any
-    // early `?` below (`image_barrier` first, then `_snap_guard`, then
-    // credential handles, and `live` last), matching `PreparedResources`.
+    // early `?` below (`image_barrier` first, then `credentials`, and `live`
+    // last), matching `PreparedResources`.
     let live = boot_resources.live;
-    let credential_sessions = boot_resources.credential_sessions;
-    let credential_source = boot_resources.credential_source;
-    let launch_credentials = boot_resources.launch_credentials;
-    let _snap_guard = boot_resources._snap_guard;
+    let mut credentials = boot_resources.credentials;
     let image_barrier = boot_resources.image_barrier;
     let profile = env::var("AGENT_VM_PROFILE").is_ok().then(Instant::now);
     // The resolver variant is used exactly when this launch has a ready,
@@ -1018,6 +936,7 @@ async fn boot(
     // unchanged: the two create entry points share the same
     // `(PullProgressHandle, JoinHandle)` shape.
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
+    let resolver = credentials.take_sdk_resolver();
     #[cfg(test)]
     let (progress, task) = match take_create_failure_for_tests() {
         Some(message) => {
@@ -1027,10 +946,10 @@ async fn boot(
             });
             (progress, task)
         }
-        None => start_sandbox_create(config, credential_source, &launch_credentials),
+        None => start_sandbox_create(config, resolver),
     };
     #[cfg(not(test))]
-    let (progress, task) = start_sandbox_create(config, credential_source, &launch_credentials);
+    let (progress, task) = start_sandbox_create(config, resolver);
     let reference_label = label.is_redacted().then(|| label.text().to_string());
     #[cfg(test)]
     let render_completion_gate = take_render_completion_gate_for_tests();
@@ -1062,7 +981,7 @@ async fn boot(
     let result = finish_sdk_return(
         result,
         image_barrier,
-        credential_sessions,
+        &mut credentials,
         render_task,
         checkpoint,
     )
@@ -1292,8 +1211,8 @@ mod tests {
     /// The tools of the printed starter, for the argv tests below. Parsed via the
     /// same validated path as user input, from `agent-vm tools print`'s own
     /// output (#750).
-    fn default_catalog() -> crate::config::LaunchCatalog {
-        crate::config::starter_launch_catalog().expect("the printed starter resolves")
+    fn default_report() -> crate::config::ConfigReport {
+        crate::config::starter_report().expect("the printed starter resolves")
     }
 
     fn tool<'a>(catalog: &'a crate::config::LaunchCatalog, name: &str) -> &'a Tool {
@@ -1312,7 +1231,8 @@ mod tests {
     /// boundary. This is the unit-level oracle for "identical to `main`".
     #[test]
     fn inner_argv_matches_the_legacy_launch_behaviour() {
-        let catalog = default_catalog();
+        let loaded_report = default_report();
+        let catalog = loaded_report.catalog().expect("the starter resolves");
         let args = |argv: &[&str]| argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         // No user args: exactly command + default argv.
@@ -1325,7 +1245,7 @@ mod tests {
             ("shell", vec!["-O", "histappend"]),
         ] {
             assert_eq!(
-                inner_argv(tool(&catalog, name), vec![]),
+                inner_argv(tool(catalog, name), vec![]),
                 args(&expected),
                 "{name}: no user args"
             );
@@ -1333,7 +1253,7 @@ mod tests {
 
         // A non-shell tool appends the user's args verbatim.
         assert_eq!(
-            inner_argv(tool(&catalog, "claude"), args(&["--model", "opus"])),
+            inner_argv(tool(catalog, "claude"), args(&["--model", "opus"])),
             args(&["--dangerously-skip-permissions", "--model", "opus"]),
         );
 
@@ -1341,18 +1261,18 @@ mod tests {
         // `is_interactive_shell` boundary. Each shell arg is single-quoted, so
         // the joined `-c` line is `'ls' '-l'` (the pre-#82 behaviour).
         assert_eq!(
-            inner_argv(tool(&catalog, "shell"), args(&["ls", "-l"])),
+            inner_argv(tool(catalog, "shell"), args(&["ls", "-l"])),
             args(&["-O", "histappend", "-c", "'ls' '-l'"]),
         );
         assert_eq!(
-            inner_argv(tool(&catalog, "copilot"), args(&["ls", "-l"])),
+            inner_argv(tool(catalog, "copilot"), args(&["ls", "-l"])),
             args(&["--allow-all-tools", "ls", "-l"]),
         );
 
         // A default flag the user already passed appears once, not twice.
         assert_eq!(
             inner_argv(
-                tool(&catalog, "claude"),
+                tool(catalog, "claude"),
                 args(&["--dangerously-skip-permissions"]),
             ),
             args(&["--dangerously-skip-permissions"]),
@@ -1360,7 +1280,7 @@ mod tests {
 
         // A shell with no user args does NOT join a `-c`.
         assert_eq!(
-            inner_argv(tool(&catalog, "shell"), vec![]),
+            inner_argv(tool(catalog, "shell"), vec![]),
             args(&["-O", "histappend"]),
         );
     }
@@ -1375,8 +1295,9 @@ mod tests {
     /// host with no Google login loses the models, never the launch.
     #[test]
     fn pi_declares_no_args_and_only_graceful_credentials() {
-        let catalog = default_catalog();
-        let pi = tool(&catalog, "pi");
+        let loaded_report = default_report();
+        let catalog = loaded_report.catalog().expect("the starter resolves");
+        let pi = tool(catalog, "pi");
         assert!(pi.argv().is_empty(), "pi must declare no default args");
         assert_eq!(
             pi.credential_providers(),
@@ -1401,10 +1322,11 @@ mod tests {
     /// quoted user command survives the boundary (the pre-#82 behaviour).
     #[test]
     fn inner_argv_shell_join_escapes_each_argument() {
-        let catalog = default_catalog();
+        let loaded_report = default_report();
+        let catalog = loaded_report.catalog().expect("the starter resolves");
         let argv: Vec<String> = vec!["echo".into(), "a b".into(), "it's".into()];
         assert_eq!(
-            inner_argv(tool(&catalog, "shell"), argv),
+            inner_argv(tool(catalog, "shell"), argv),
             vec![
                 "-O".to_string(),
                 "histappend".to_string(),
@@ -1670,52 +1592,6 @@ mod tests {
     }
 
     #[test]
-    fn notice_git_identity_renders_login_suffix_or_none() {
-        assert_eq!(
-            git_identity_notice(Some(&crate::secrets::HostGitIdentity {
-                name: "Ada".to_string(),
-                email: "ada@x".to_string(),
-                gh_login: Some("ada".to_string()),
-            })),
-            "==> Git author identity: Ada <ada@x> (gh:ada)"
-        );
-        assert_eq!(
-            git_identity_notice(Some(&crate::secrets::HostGitIdentity {
-                name: "Ada".to_string(),
-                email: "ada@x".to_string(),
-                gh_login: None,
-            })),
-            "==> Git author identity: Ada <ada@x>"
-        );
-        assert_eq!(
-            git_identity_notice(None),
-            "==> Git author identity: <none> (gh not logged in and no host gitconfig \
-             user.name/email; in-VM `git commit` will refuse until you set one)"
-        );
-    }
-
-    #[test]
-    fn notice_creds_lists_captured_providers_or_reports_none() {
-        use crate::secrets::CredsState;
-        use std::path::PathBuf;
-
-        assert_eq!(
-            creds_notice(&CredsState::default()),
-            "==> Agent credentials: <none> (no host logins found)"
-        );
-        // Order is the fixed display order, not the order the fields were
-        // populated in, so the line reads the same launch to launch.
-        assert_eq!(
-            creds_notice(&CredsState {
-                gh_token_file: Some(PathBuf::from("/s/gh")),
-                anthropic_token_file: Some(PathBuf::from("/s/anthropic")),
-                ..CredsState::default()
-            }),
-            "==> Agent credentials: claude, gh"
-        );
-    }
-
-    #[test]
     fn root_flag_parses_via_clap() {
         let mut env = crate::test_env::guard();
         for name in ["AGENT_VM_MEMORY_GIB", "AGENT_VM_CPUS", "AGENT_VM_IMAGE_TAG"] {
@@ -1841,13 +1717,12 @@ mod tests {
             include_str!("../../../script/test/fixtures/egress-config.toml"),
         )
         .unwrap();
-        let catalog = crate::config::load(&crate::config::ConfigPaths::for_test(None, project))
-            .unwrap()
-            .into_launch_catalog()
-            .unwrap();
+        let loaded_report =
+            crate::config::load(&crate::config::ConfigPaths::for_test(None, project)).unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
             inner_argv(
-                tool(&catalog, "egressprobe"),
+                tool(catalog, "egressprobe"),
                 vec!["D1".into(), "id-1".into()]
             ),
             ["./egress-probe.sh", "D1", "id-1"]
@@ -1856,9 +1731,10 @@ mod tests {
 
     #[test]
     fn interactive_shell_turns_dash_c_into_a_literal_command_word() {
-        let catalog = default_catalog();
+        let loaded_report = default_report();
+        let catalog = loaded_report.catalog().expect("the starter resolves");
         assert_eq!(
-            inner_argv(tool(&catalog, "shell"), vec!["-c".into(), "echo hi".into()]),
+            inner_argv(tool(catalog, "shell"), vec!["-c".into(), "echo hi".into()]),
             ["-O", "histappend", "-c", "'-c' 'echo hi'"]
         );
     }
@@ -2513,9 +2389,10 @@ mod tests {
     /// image-contract refusal (which would have to guess at a shell program).
     #[test]
     fn the_shell_payload_is_not_pre_checked_by_the_program_guard() {
-        let catalog = default_catalog();
+        let loaded_report = default_report();
+        let catalog = loaded_report.catalog().expect("the starter resolves");
         let shell_args = inner_argv(
-            tool(&catalog, "shell"),
+            tool(catalog, "shell"),
             vec!["echo".to_string(), "hi".to_string()],
         );
         let line = shell_line("/work/proj", "alpine:3.22", "bash", &shell_args);
@@ -3101,9 +2978,9 @@ options ndots:2 timeout:1";
             terminal,
             grant: CatalogGrant::none_for_tests(),
         };
-        let mut catalog = crate::config::starter_launch_catalog().unwrap();
+        let mut report = crate::config::starter_report().unwrap();
         let tool = LaunchTarget::Tool {
-            entry: Box::new(catalog.take_entry("shell").unwrap()),
+            entry: Box::new(report.take_entry("shell").unwrap()),
             tool_args: Vec::new(),
         };
 

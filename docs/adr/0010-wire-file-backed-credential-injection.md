@@ -13,6 +13,10 @@ agent-vm now consumes those baseline primitives.
 
 ## Decision
 
+*#872 cross-reference:* `credential_injection::Plan` now lives at
+`launch_credentials::injection::Plan`, and the stale-placeholder clearing below
+runs in `launch_credentials::provisioning::capture`.
+
 `credential_injection::Plan` owns credential-to-network mapping. `run` applies
 the ordinary network plan first, then this overlay, preserving user policy,
 ports, and auto-publish settings.

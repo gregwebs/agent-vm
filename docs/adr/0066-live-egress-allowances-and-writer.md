@@ -79,16 +79,22 @@ archival, no `.damaged` replacement**: the writer reports the state and changes
 nothing. The user decides, with the message's own remedy ("move it aside to start
 over").
 
-### 3. Protocol v2 on the existing socket
+### 3. Protocol v2 on the existing socket (historical; extended by v5 below)
 
-`<state root>/<hash>.sessions/<sid>.sock` speaks protocol **v2**:
-`SUPPORTED_VERSIONS = &[1, 2]`, adding `grant`, `revoke` and `allowances` to the
-existing `list` and `subscribe`. The peer-UID check, the 4 KiB request cap, and
-the connection/subscriber budgets are unchanged.
+> **Historical/v2 baseline.** This section records the original v2 protocol
+> decision. Protocol v5 (the #875 amendment below) adds the private
+> `revoke-record` operation and `SUPPORTED_VERSIONS = &[1, 2, 3, 4, 5]`; v1–v4
+> requests and semantics remain unchanged, while the v5 durability/timing rules
+> supersede §7's delete-before-failure rule.
+
+`<state root>/<hash>.sessions/<sid>.sock` originally spoke protocol **v2**
+(`SUPPORTED_VERSIONS = &[1, 2]`; later v3/v4/v5 extend it), adding `grant`,
+`revoke` and `allowances` to the existing `list` and `subscribe`. The peer-UID
+check, the 4 KiB request cap, and the connection/subscriber budgets are unchanged.
 
 * A **lenient** `VersionProbe { v }` is decoded *before* the strict request, so an
   unknown version that carries a later version's extra fields is answered
-  `unsupported-version` with `supported: [1, 2]`, never `bad-request`.
+  `unsupported-version` with this build's supported list, never `bad-request`.
 * `v: 1` keeps `list` and `subscribe` with `v: 1` replies, so an older client sees
   byte-identical answers; a `v: 1` mutation is refused.
 * The client uses `session_control::MUTATION_TIMEOUT` for `grant`/`revoke` and
@@ -143,22 +149,43 @@ tables first**, because the runtime's interception is host-wide.
 
 ### 7. Revoke's conditional guarantee
 
-`agent-vm access revoke <DEST> [--project | --session-only]` deletes the project
-record whenever the scope includes the project, **before** the command can exit on
-a session failure, and leaves it untouched for `--session-only`. Inside the
-launcher, entries are removed from memory only when the runtime confirms
-`Ok(rev)`; a `None` revision (queued before boot) needs no swap.
+> **Superseded for durable project/all revoke by the #875 v5 amendment below.**
+> The original rule ("delete the project record before the command can exit on a
+> session failure", including when a socket does not answer) is historical. Under
+> v5 a reachable running launcher deletes its record and revokes live entries
+> inside one `op_lock` critical section; only a **completed** durable receipt
+> reports `removed`/`absent` (a lost/indeterminate reply makes no disk claim and
+> never triggers direct deletion). Direct deletion offline is allowed only on the
+> single `PreparedDurable::direct_delete_allowed` healthy no-live-writer
+> observation (or the project-bound absent `SessionsDir::open Ok(None)` case). A
+> reachable pre-v5 launcher refuses durable revoke without deleting, and
+> `--session-only` never deletes a record.
 
-* Confirmed: new connections are refused at the new revision; connections already
-  open keep running, which is what a policy replacement does.
+`agent-vm access revoke <DEST> [--project | --session-only]` has default scope
+**all** (session and project live entries plus the project record); `--project`
+removes the project record and project-scope live allowance while leaving
+session-scope entries intact; `--session-only` leaves the record untouched.
+Inside the launcher, entries are removed from memory only when the runtime
+confirms `Ok(rev)`; a `None` revision (queued before boot) needs no swap.
+
+* Confirmed: at the new revision, new matching connections are refused **only if
+  no remaining rule admits the destination** — another scope, the launch's own
+  `--allow-egress`/`[network]`, or another process/policy may still admit it;
+  connections already open keep running (a policy replacement). `still_effective`
+  is a fact about this session's derived policy and cannot see other processes or
+  store path spellings; it is not a host-wide future guarantee.
 * Queued: removing a queued (`revision: None`) entry needs no swap and reports
   `Revoked { revision: None }` (subject to the derived policy still being
   expressible, otherwise `PolicyNotDerivable`).
-* Unconfirmed (`SandboxStarting` for a confirmed revoke before attachment,
-  subject to derivability; `RuntimeUnsupported`, `RuntimeFailed`,
-  `PolicyNotDerivable`, or a socket that does not answer): the record is still
-  deleted, memory is unchanged, the session is named with its state, the command
-  says that stopping the session is the guaranteed hard cut, and it exits `1`.
+* Completed unconfirmed receipt (`SandboxStarting` for a confirmed revoke before
+  attachment, subject to derivability; `RuntimeUnsupported`, `RuntimeFailed`,
+  `PolicyNotDerivable`, or `BootPending`): the matching v5 `Completed` receipt
+  carries its own `removed`/`absent` disk result, memory is unchanged, the session
+  is named with its state, the command says stopping the session is the
+  guaranteed hard cut, and exits `1`. This is distinct from a lost reply or
+  indeterminate outcome, which has no disk receipt and claims neither disk nor
+  memory state. `BootPending`'s live-only wording applies only to a durable
+  receipt; v2 keeps its historical escaped sentence.
 * `still_effective` is a fact about the **derived policy**, so a launch's own
   `--allow-egress` (or the user `[network]`) grant is never claimed revoked: a
   destination no allowance names, and that nothing else admits, is reported as
@@ -182,8 +209,13 @@ silent no-op.
 teardown; it is never written to `allowances.json`, `refusals.json` or any other
 file. Every live change targets **one** session. Sibling sessions are named with
 their state (`running`, `running (no control socket)`, `not responding`, `ended`,
-`ended (unclean)`) before and after the change, and told that only a relaunch
-changes them. There is no `--all-sessions` and no broadcast; that is #558.
+`ended (unclean)`) before and after the change; successful live changes,
+session-only v2, and a durable `Completed` receipt with an `Unconfirmed` result
+keep the relaunch wording, while neutral `sibling sessions (not targeted)` wording
+on both lines (no relaunch implication) is reserved for live refusals, pre-send
+unavailability, and indeterminate outcomes; `StoreRefused` emits no sibling line. The default `access revoke`
+scope is all; `--project` and `--session-only` narrow it as above. There is no
+`--all-sessions` and no broadcast; that is #558.
 
 Publication permits connection but does not itself decide the grant outcome.
 Admission is cut at the single `op_lock` acquisition in `attach_and_flush`: it
@@ -264,6 +296,137 @@ only `Drop` performs the unawaited best-effort final post. Because no swap may
 carry an unconfirmed entry, a failed flush can never leave memory denying an
 allowance the sandbox enforces.
 
+## Amendment: serialized live revoke (protocol v5, #875)
+
+**Status.** Accepted and implemented with issue #875. Extends protocol v2 with a
+private `v: 5` operation and moves access report decisions into
+`session_control::access` and `allowances::listing`; the CLI is a thin parser and
+renderer. It supersedes the direct-delete-first revoke paragraph in §7.
+
+### Protocol v2–v5 and the private `revoke-record` request
+
+`SUPPORTED_VERSIONS = &[1, 2, 3, 4, 5]`; `PROTOCOL_VERSION = 2` is unchanged. A
+`v: 5` connection speaks every inherited operation plus the private
+`revoke-record` request:
+
+```json
+{"v":5,"op":"revoke-record","session":"aaaaaaaa","store":"v1:<sha256-or-null>","destination":"tcp://[203.0.113.10/32]:443","scope":"project"}
+```
+
+`store` and `scope` use presence-aware decoding: omitted `store` is
+`bad-request`, explicit `store: null` is the valid "no store" fingerprint,
+omitted `scope` defaults to `all`, explicit `scope: null` is `bad-request`, and
+`"project"`/`"all"` are the only accepted scopes. `session` must match the live
+socket's own SID (`wrong-session` otherwise), and the store fingerprint compares
+the SHA-256 of the client's raw store-directory spelling (no canonicalization, so
+symlink/alias spellings conservatively refuse with `store-mismatch`). Matching SID
+and store values do not prove the same process instance: an 8-hex SID can recur
+after its log/socket entry disappears, and no new token is added. Every error on
+this private route uses `Reply::Error { v: 5, code, supported: None }`; inherited
+and older-version errors keep their existing envelopes. The peer checks only
+bound the 8-hex SID and the store-directory spelling fingerprint; no client path
+is accepted for writing.
+
+v5 replies use first-frame framing: one complete JSON document terminated by LF or
+EOF, with trailing bytes after the first frame unread; empty, truncated, oversized,
+invalid or wrong-shape replies are indeterminate. The v5 client deadline is 75 s
+(`REVOKE_RECORD_TIMEOUT`); v2 mutations keep 40 s (`MUTATION_TIMEOUT`). A completed
+receipt is accepted only when its destination and scope match the request;
+mismatch is indeterminate. Top-level `Stopped`/`RecordRefused` messages are bounded
+at 2,048 bytes and nested unconfirmed causes at 200 bytes (UTF-8 boundaries,
+escaped/one-lined by the renderer); v2 wire shapes are unchanged.
+
+The error classifier has one normative legacy table: shipped `v1 + [1]` is
+`Legacy { v2_capable: false }`; shipped `v2 + [1,2]`, `[1,2,3]` or `[1,2,3,4]` is
+`Legacy { v2_capable: true }`; `v2` `[1,2]`-prefixed lists without 5 whose maximum
+exceeds 5 are `NewerLauncher`; every other list or envelope is indeterminate, never
+a legacy answer and never a deletion permission. Private v5 known codes require
+exactly `v:5, supported:None`. The v2 session-only client keeps its own mapping
+(v1 `[1]` predates v2 revoke; non-2 lists classify newer or too old; contradictions
+are indeterminate) and never mentions `revoke-record`.
+
+### Selection, ordering, and fallback
+
+Project/all durable revoke performs **one strict, non-destructive observation**
+(`discover_revoke`, no legacy scan and no socket unlink) whenever the project's
+sessions directory exists. Strict discovery checks reply version and filename SID,
+carries validated live peers, log rows, unresolved owned-socket failures,
+`DirectoryObservation` and `LogObservation`, and builds the same roster/sibling
+rows. Named invalid SID is `IdentityInvalid`; unqualified selection with any
+unresolved peer or unhealthy directory/log is `SelectionUncertain`; two live peers
+are `Ambiguous` and ask for `--session`; named validated peers may still target
+through their prepared path even on partial unrelated uncertainty. `SessionsDir::open
+-> Ok(None)` inside the sole `prepare_durable_revoke` mints a project/path-bound
+absent observation; unusable directories error and post-open disappearance is
+`SelectionUncertain`, never absent.
+
+Direct project-record deletion outside a live controller is allowed only through
+the single predicate `PreparedDurable::direct_delete_allowed`: healthy `Enumerated`
+directory, healthy log, `unresolved.is_empty()`, and `live_writers.is_empty()`,
+where `live_writers` includes validated live sessions, `RunningNoSocket`, and
+fresh non-ended log writers even with `info.socket:true` after unlink (deduped by
+SID with validated live precedence). Healthy observation is not proof of quiescence:
+publication after enumeration, drain after unlink, evicted live log rows without an
+`evicted_sessions` increment, and the selected state root differing from a
+separately resolved store all remain possible. There is no cross-session lock and
+no registry; discovery sees only the selected state root and `Ok(None)` does not
+prove no launcher using that store.
+
+A reachable running session for project/all sends one classified v5
+`revoke-record` attempt; there is no direct-delete or v2 fallback after selecting
+that target. At the controller, `revoke_record` runs `revoke_record_locked` in a
+controller-owned spawned task holding `op_lock` across the blocking
+`ProjectRecord::forget` and `revoke_locked`. Any concurrent grant or prompt grant
+either completes before the locked forget or waits and becomes a later grant. The
+detached-ownership guarantee covers connection cancellation while the runtime is
+alive; runtime/process shutdown may drop the async task/guard, and ordering across
+that boundary is not promised (the store's flock/atomic replace still serializes
+individual writes). Durable deletion after ending/abandonment remains an intentional
+exception to #874's no-session-mutation fence: the record is forgotten, the live
+revoke returns `Unconfirmed(SessionEnding)`, and memory is unchanged.
+
+An earlier v2 grant whose connection handler is aborted after its blocking record
+write entered `spawn_blocking` is explicitly excluded: its `op_lock` guard drops
+while the writer continues, so a later v5 revoke can acquire `op_lock`, delete the
+record and complete before that predecessor's write lands; the project record may
+therefore survive that later revoke. No reply is promised to a lost connection.
+
+Connect failures after selecting a validated live target never delete: only
+`NotFound` (pathname gone) is `NoPeer`; `ConnectionRefused` is inconclusive (a
+Darwin listener with a saturated backlog returns it) and joins timeout/busy/access
+as `Unavailable`. Both carry durable `NotRequested`, send no revoke, make no direct
+delete, and make no state claim; post-send timeout/EOF/truncated/invalid/wrong-shape
+or mismatched-receipt replies are `Indeterminate` with durable `Unknown` and no
+unchanged claim. `access allowances` is a snapshot, not a completion barrier, and
+the indeterminate wording says so.
+
+A reachable pre-v5 launcher answers `unsupported-version`; the client classifies
+only the shipped legacy table. Durable project/all returns
+`LegacyLauncherV1Only` (update or stop; v2 revoke is unsupported so no
+`--session-only` retry) or `LegacyLauncherV2Capable` (update, stop, or rerun with
+the same selected SID and `--session-only`), never deletes and never sends v2.
+`--session-only` remains a separate unbound legacy-discovery v2 exchange with no
+durable delete.
+
+### Output ordering and local failures
+
+`allow` and session-only v2 revoke call the preflight sibling callback before the
+socket grant/record/socket revoke, so a failing writer aborts before mutation.
+Project/all v5 has no sibling preflight: discovery and store warnings are written
+before dispatch (a warning failure aborts before mutation), one v5 attempt runs
+first, then report siblings render before/outcome/after. Live refusals, pre-send
+unavailability, and indeterminate outcomes use neutral `sibling sessions (not
+targeted)` wording on both sibling lines; a completed `Completed` receipt with
+`Unconfirmed` live result keeps the regular relaunch wording, and `StoreRefused`
+emits no sibling line. A failing output writer after the v5
+attempt happens after the mutation (accepted). Direct fallback deletes before
+rendering, preserving delete-then-render; local pre-mutation `WriteError::Stopped`
+renders `StoreIndeterminate` store-only with no session or hard-cut wording.
+`LiveIndeterminate` and `LiveUnavailable` names carry their bounded causes and the
+snapshot-not-barrier / no-direct-delete wording. A completed `BootPending` durable
+receipt renders the live-only "queued allowances, live revoke not applied" clause
+instead of "nothing changed" and keeps the record receipt suffix.
+
 ## Alternatives rejected
 
 * **Reset or archive a damaged/untrusted store on write.** Rejected in Decision 2:
@@ -285,6 +448,24 @@ allowance the sandbox enforces.
   a broadcast makes the reply's exit status a summary rather than a fact.
 * **A launcher-side timeout around the swap.** Rejected: a timeout below the
   runtime's 30 s deadline abandons an in-flight swap that may still commit.
+* **CLI deletes the record before asking the launcher to revoke.** Rejected: a
+  concurrent grant holding `op_lock` can write the record after the delete and
+  before the live revoke, losing the revocation. The v5 serialized operation fixes
+  the order for one controller.
+* **Change v2 `revoke` to delete the record.** Rejected: v2 clients and old
+  launchers use closed decoders and an unbound v2 exchange cannot bind SID/store;
+  session-only remains an unbound v2 path without durable deletion.
+* **Accept a client store path to write.** Rejected: a path from the client would
+  let it direct writes outside its own config; only a spelling fingerprint compared
+  against the launcher's own store is accepted.
+* **A cross-session/project shared lock or registry.** Rejected for #875: durable
+  ordering is per controller/session, and discovery observes only the selected state
+  root; a later grant in another session remains a later independent grant.
+* **Treat direct-delete healthy observation as proof of quiescence, or delete on
+  ambiguous/named-miss/ended with live writers, `ConnectionRefused`, or a legacy
+  answer.** Rejected: these are observations, not a registry; the sole
+  `PreparedDurable::direct_delete_allowed` predicate and the serialized v5 path keep
+  refusal and fallback safe.
 
 ## Consequences
 

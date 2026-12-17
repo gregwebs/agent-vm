@@ -69,7 +69,7 @@ use clap::Args as ClapArgs;
 use microsandbox::{ExecOutput, MicrosandboxError, Sandbox};
 
 use crate::boot_image;
-use crate::config::{self, Catalog, LaunchCatalog};
+use crate::config::{self, ConfigState, LaunchCatalog};
 use crate::image_acquire::{OciTarget, OciTargetError};
 use crate::image_pin::{PreparedSelection, prepare_selected};
 use crate::project::ProjectDir;
@@ -147,8 +147,7 @@ fn verification_targets(catalog: &LaunchCatalog) -> Vec<VerifyTarget> {
 
 pub async fn run(
     args: Args,
-    catalog: Catalog,
-    images_read: bool,
+    config: ConfigState,
     plan: crate::boot_plan::RuntimePlan,
     project: &ProjectDir,
 ) -> Result<()> {
@@ -160,10 +159,10 @@ pub async fn run(
     // A configuration that could not be *loaded* leaves the configured tiers
     // unknown, so the preflight's default-tier selection is provisional and
     // establishes nothing (R3); say what that selection came from. A catalog
-    // that could not be built still carries readable tiers, so its selection is
-    // unchanged — but it is equally provisional: R3 names `Catalog::Broken`, not
-    // just an unreadable TOML, so a broken catalog withholds establishment too.
-    if !images_read {
+    // fold failure still carries readable tiers, so its selection is unchanged
+    // — but equally provisional: R3 names a catalog fold failure, not just an
+    // unreadable TOML, so it withholds establishment too.
+    if !config.images_read() {
         println!(
             "==> Falling back to --image/AGENT_VM_IMAGE_TAG or the default boot image: \
              the configured image settings could not be read"
@@ -173,15 +172,15 @@ pub async fn run(
     // still pulls and boots the image — setup's recovery path must not be
     // blocked by a config typo. A catalog that could not be built leaves nothing
     // to verify: no tool was read, so no command is probed (#750).
-    let (targets, config_failure) = match catalog {
-        Catalog::Ready(catalog) => (verification_targets(&catalog), None),
-        Catalog::Broken(error) => {
+    let (targets, failed) = match config.catalog() {
+        Ok(catalog) => (verification_targets(catalog), false),
+        Err(error) => {
             println!(
                 "==> WARNING: tool configuration could not be read: {error:#}; \
                  run `agent-vm doctor`"
             );
             println!("==> Skipping tool verification: no tool configuration was read");
-            (Vec::new(), Some(error))
+            (Vec::new(), true)
         }
     };
 
@@ -229,11 +228,24 @@ pub async fn run(
         drop(prepared);
     }
 
-    // The boot image is established either way; the configuration that could not
-    // be built is the one thing left to report, in its own words — and `ready` is
-    // a claim about the whole run, so it is not made. `setup` must not exit 0 for
-    // a config it never read.
-    if let Some(error) = config_failure {
+    finish_run(config, failed, &label)
+}
+
+/// The terminal half of [`run`] after image preparation and verification: the
+/// boot image is established either way, so a configuration failure is reported
+/// in its own words (and `ready` is not claimed); otherwise `ready` is printed.
+/// Split out so tests exercise the recovery return without booting a sandbox.
+fn finish_run(
+    config: ConfigState,
+    config_failed: bool,
+    label: &boot_image::ImageLabel,
+) -> Result<()> {
+    if config_failed {
+        // The original owned load or catalog-fold error, not a rendered copy:
+        // main's formatter keeps causes and downcastable marker types.
+        let error = config
+            .into_failure()
+            .expect("a reported configuration failure is owned by the state");
         return Err(error);
     }
     println!("==> {} ready", label.text());
@@ -544,26 +556,50 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ConfigPaths;
+    use crate::config::{ConfigPaths, ConfigReport};
 
-    /// The printed starter's catalog, resolved without touching the
-    /// developer's `$HOME` or cwd (#750).
-    fn default_catalog() -> LaunchCatalog {
-        config::starter_launch_catalog().expect("the printed starter resolves")
+    /// A typed error that proves the terminal recovery branch moves the owned
+    /// error instead of re-rendering it as text.
+    #[derive(Debug)]
+    struct SeededSetupError;
+
+    impl std::fmt::Display for SeededSetupError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("seeded setup error")
+        }
     }
 
-    /// A catalog from a throwaway project file.
-    fn catalog_from(body: &str) -> LaunchCatalog {
+    impl std::error::Error for SeededSetupError {}
+
+    fn assert_seeded_setup_error(error: &anyhow::Error, outer: &str) {
+        assert!(
+            error.downcast_ref::<SeededSetupError>().is_some(),
+            "the typed error must survive, not just its text: {error:#}"
+        );
+        let chain: Vec<String> = error.chain().map(ToString::to_string).collect();
+        assert_eq!(chain.len(), 2, "{chain:?}");
+        assert!(chain[0].contains(outer), "{chain:?}");
+        assert!(chain[1].contains("seeded setup error"), "{chain:?}");
+    }
+
+    /// The printed starter's report, loaded without touching the developer's
+    /// `$HOME` or cwd (#750).
+    fn default_report() -> ConfigReport {
+        config::starter_report().expect("the printed starter resolves")
+    }
+
+    /// A report from a throwaway project file.
+    fn report_from(body: &str) -> ConfigReport {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("config.toml");
         std::fs::write(&project, body).unwrap();
-        config::load(&ConfigPaths::for_test(
+        let report = config::load(&ConfigPaths::for_test(
             Some(dir.path().join("no-user-config.toml")),
             project,
         ))
-        .expect("the fixture config parses")
-        .into_launch_catalog()
-        .expect("the fixture catalog resolves")
+        .expect("the fixture config parses");
+        assert!(report.catalog().is_ok(), "the fixture catalog resolves");
+        report
     }
 
     /// `(verbs, command)` for each target, in order.
@@ -578,8 +614,9 @@ mod tests {
 
     #[test]
     fn the_starter_verifies_every_declared_tool_including_dsh() {
+        let report = default_report();
         assert_eq!(
-            summary(&verification_targets(&default_catalog())),
+            summary(&verification_targets(report.catalog().unwrap())),
             vec![
                 ("dsh".to_string(), "dsh".to_string()),
                 ("pi".to_string(), "pi".to_string()),
@@ -597,13 +634,14 @@ mod tests {
     /// command, and only the declaration is verified.
     #[test]
     fn the_default_shell_is_a_declaration_beside_the_fallback() {
-        let catalog = default_catalog();
+        let report = default_report();
+        let catalog = report.catalog().unwrap();
         assert!(
             catalog.has_shell_fallback(),
             "a user-declared `shell` stays qualified, so the bare verb is the fallback"
         );
         assert!(
-            verification_targets(&catalog)
+            verification_targets(catalog)
                 .iter()
                 .any(|target| target.command == "bash" && target.tools == ["shell"]),
             "the declared shell is still a target"
@@ -634,13 +672,12 @@ mod tests {
              [[tools]]\nname = \"helper\"\ncommand = \"helper\"\ntools = [\"pi\"]\n",
         )
         .unwrap();
-        let catalog = config::load(&ConfigPaths::for_test(Some(user), project))
-            .expect("the two tiers parse")
-            .into_launch_catalog()
-            .expect("the two tiers resolve");
+        let loaded_report =
+            config::load(&ConfigPaths::for_test(Some(user), project)).expect("the two tiers parse");
+        let catalog = loaded_report.catalog().expect("the two tiers resolve");
 
         assert_eq!(
-            summary(&verification_targets(&catalog)),
+            summary(&verification_targets(catalog)),
             vec![
                 ("pi".to_string(), "user-pi".to_string()),
                 ("pi".to_string(), "hidden-command".to_string()),
@@ -653,10 +690,11 @@ mod tests {
 
     #[test]
     fn only_declared_tools_are_verified() {
-        let catalog = catalog_from("[[tools]]\nname = \"mytool\"\ncommand = \"my-agent\"\n");
+        let report = report_from("[[tools]]\nname = \"mytool\"\ncommand = \"my-agent\"\n");
+        let catalog = report.catalog().unwrap();
         assert!(catalog.has_shell_fallback(), "the fallback is synthesized");
         assert_eq!(
-            summary(&verification_targets(&catalog)),
+            summary(&verification_targets(catalog)),
             vec![("mytool".to_string(), "my-agent".to_string())],
             "undeclared shipped commands and the `shell` fallback must not be targets"
         );
@@ -669,9 +707,9 @@ mod tests {
         // is fatal. (The old rule reached the same verdict on the default image
         // by keying severity on the command; the new rule reaches it because
         // every declared tool is required.)
-        let targets = verification_targets(&catalog_from(
-            "[[tools]]\nname = \"claude\"\ncommand = \"claude\"\nargs = [\"--x\"]\n",
-        ));
+        let loaded_report =
+            report_from("[[tools]]\nname = \"claude\"\ncommand = \"claude\"\nargs = [\"--x\"]\n");
+        let targets = verification_targets(loaded_report.catalog().unwrap());
         let claude = targets
             .iter()
             .find(|target| target.command == "claude")
@@ -694,10 +732,11 @@ mod tests {
         // Two *declared* tools share `bash`, so there is one target that names
         // every verb. (Neither is named `shell`, so the synthesized fallback
         // also exists — and must not appear among the verbs.)
-        let targets = verification_targets(&catalog_from(
+        let loaded_report = report_from(
             "[[tools]]\nname = \"mysh\"\ncommand = \"bash\"\n\
              [[tools]]\nname = \"othersh\"\ncommand = \"bash\"\n",
-        ));
+        );
+        let targets = verification_targets(loaded_report.catalog().unwrap());
         let bash: Vec<&VerifyTarget> = targets
             .iter()
             .filter(|target| target.command == "bash")
@@ -1053,6 +1092,30 @@ mod tests {
             "not-executable",
             CommandPresence::NotExecutable,
         );
+    }
+
+    /// `setup`'s terminal recovery branch preserves the original owned error:
+    /// both a chained load error and a retained catalog-fold error keep their
+    /// downcast type and cause chain, and a healthy config reaches `ready`.
+    #[test]
+    fn the_terminal_config_failure_keeps_the_original_error() {
+        let label = boot_image::ImageLabel::for_tests("example/image:tag");
+        let load_error = || anyhow::Error::new(SeededSetupError).context("outer load");
+        let error = finish_run(ConfigState::load_failed(load_error()), true, &label)
+            .expect_err("a failed load is reported after recovery");
+        assert_seeded_setup_error(&error, "outer load");
+
+        let report = report_from("[[tools]]\nname = \"t\"\ncommand = \"t\"\n")
+            .with_catalog_error_for_test(
+                anyhow::Error::new(SeededSetupError).context("outer fold"),
+            );
+        let error = finish_run(ConfigState::Loaded(Box::new(report)), true, &label)
+            .expect_err("a retained fold error is reported after recovery");
+        assert_seeded_setup_error(&error, "outer fold");
+
+        let report = report_from("[[tools]]\nname = \"t\"\ncommand = \"t\"\n");
+        finish_run(ConfigState::Loaded(Box::new(report)), false, &label)
+            .expect("a healthy config finishes setup");
     }
 
     /// F4: a probe that ran but printed no literal token is Unknown, not Absent,

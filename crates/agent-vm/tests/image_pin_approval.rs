@@ -4574,7 +4574,7 @@ fn a_bare_refresh_refuses_an_unreadable_config_but_a_proven_target_works() {
 /// AC18: an unreadable configuration never establishes a project default, by
 /// any default-tier preparation, and host initialization still happens.
 ///
-/// Two shapes of "unreadable", because R3 names `Catalog::Broken`: TOML that
+/// Two shapes of "unreadable", because R3 names a failed catalog fold: TOML that
 /// cannot be parsed, and readable TOML whose catalog cannot be built (a `tools`
 /// entry naming an undeclared tool). The second still carries readable image
 /// tiers, so `setup` selects exactly as before — only establishment is withheld.

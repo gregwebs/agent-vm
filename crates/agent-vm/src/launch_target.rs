@@ -320,12 +320,10 @@ mod tests {
         let source = crate::ignores::DeclaredSource::from_origin(&crate::config::ToolOrigin::User(
             user.clone(),
         ));
-        let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test(
+        let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
             Some(user),
             dir.path().join("absent-project.toml"),
         ))
-        .unwrap()
-        .into_launch_catalog()
         .unwrap();
         let mut expected = crate::ignores::DeclaredIgnores::default();
         for name in ["x.example", "y.example"] {
@@ -339,7 +337,7 @@ mod tests {
         // The tool route: a launch of `t` provisions `child` and inherits its
         // ignores.
         let target = LaunchTarget::Tool {
-            entry: Box::new(catalog.take_entry("t").expect("`t` is a verb")),
+            entry: Box::new(report.take_entry("t").expect("`t` is a verb")),
             tool_args: Vec::new(),
         };
         let (grant, _) = target.into_parts(false);
@@ -353,7 +351,8 @@ mod tests {
         assert!(egress.requests.is_empty(), "`t` requests nothing");
 
         // The defaults route: a direct command's authored `default_tools`.
-        let grant = CatalogGrant::from_defaults(catalog.direct_defaults()).unwrap();
+        let grant =
+            CatalogGrant::from_defaults(report.catalog().unwrap().direct_defaults()).unwrap();
         assert_eq!(grant.ignored(), &expected);
 
         // And a grant no file authored carries none.
@@ -414,7 +413,8 @@ mod tests {
         assert_eq!(invocation.program(), "claude");
         assert_eq!(invocation.argv(), ["x", "x", ""]);
         assert_eq!(invocation.guard(), ProgramGuard::Direct);
-        let catalog = crate::config::starter_launch_catalog().unwrap();
+        let loaded_report = crate::config::starter_report().unwrap();
+        let catalog = loaded_report.catalog().unwrap();
         let tool = catalog
             .as_slice()
             .iter()
@@ -429,7 +429,7 @@ mod tests {
     /// A mount-bearing loaded config, built through the real verified read (the
     /// directory and file modes are what the authority check measures) so lowering
     /// is exercised on a facet the shipped catalog cannot supply.
-    fn loaded_catalog(body: &str) -> crate::config::LaunchCatalog {
+    fn loaded_report(body: &str) -> crate::config::ConfigReport {
         use std::os::unix::fs::PermissionsExt;
         let user_dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(user_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -437,12 +437,11 @@ mod tests {
         std::fs::write(&user, body).unwrap();
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
         let project_dir = tempfile::tempdir().unwrap();
-        let report = crate::config::load(&crate::config::ConfigPaths::for_test(
+        crate::config::load(&crate::config::ConfigPaths::for_test(
             Some(user),
             project_dir.path().join("config.toml"),
         ))
-        .unwrap();
-        report.into_launch_catalog().unwrap()
+        .unwrap()
     }
 
     /// The mount facet survives lowering as a shared handle, and a direct launch's
@@ -450,12 +449,12 @@ mod tests {
     /// `--mount` selections from the shared pipeline.
     #[test]
     fn tool_lowering_carries_mount_facet_and_direct_is_empty() {
-        let mut catalog = loaded_catalog(
+        let mut report = loaded_report(
             "[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"u\"]\n\
              mounts = [\"/a:/a:ro\"]\n\
              [[tools]]\nname = \"u\"\ncommand = \"u\"\nmounts = [\"/b:/b:fork\"]\n",
         );
-        let entry = catalog.take_entry("t").unwrap();
+        let entry = report.take_entry("t").unwrap();
         let expected = entry.mounts().clone();
         assert!(!expected.is_empty());
         let (grant, _) = LaunchTarget::Tool {
@@ -532,18 +531,20 @@ mod tests {
 
     #[test]
     fn tool_lowering_preserves_catalog_inputs() {
-        let mut catalog = crate::config::starter_launch_catalog().unwrap();
+        let mut report = crate::config::starter_report().unwrap();
         // By **launch label**, not by tool name: the starter declares `home:shell`
         // *and* keeps the bare `shell` fallback, so a name-keyed lookup finds only
         // the fallback and never lowers the `home:shell` declaration.
-        let labels: Vec<String> = catalog
+        let labels: Vec<String> = report
+            .catalog()
+            .unwrap()
             .as_slice()
             .iter()
             .map(|entry| entry.label().to_owned())
             .collect();
         assert_eq!(labels.len(), 8, "seven declarations plus the fallback");
         for label in labels {
-            let entry = catalog.take_entry(&label).unwrap();
+            let entry = report.take_entry(&label).unwrap();
             let tool = entry.tool();
             let provisioned = entry.provisioned();
             let required = tool.credential_providers();
@@ -635,9 +636,8 @@ mod tests {
         .unwrap();
         let paths = crate::config::ConfigPaths::for_test_captured(home.clone(), &project);
         crate::config::approve_all_pinned(&paths);
-        let report = crate::config::load(&paths).expect("the project config loads");
-        let mut catalog = report.into_launch_catalog().expect("catalog");
-        let entry = catalog.take_entry("app").expect("app is a verb");
+        let mut report = crate::config::load(&paths).expect("the project config loads");
+        let entry = report.take_entry("app").expect("app is a verb");
         let tool_args = vec!["x".to_owned(), "y".to_owned()];
         let expected_argv = crate::run::inner_argv(entry.tool(), tool_args.clone());
         let target = LaunchTarget::Tool {

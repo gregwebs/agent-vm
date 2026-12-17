@@ -2512,19 +2512,18 @@ async fn custom_catalog_and_tool_edits_do_not_change_the_boot_image() {
     drop(plan);
     // The verb is gone from the catalog: `second` is no longer a name any file
     // declares, which is a dispatch refusal with no launch to prepare.
-    let mut catalog = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
+    let mut report = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
         env.home.clone(),
         &env.project,
     ))
-    .expect("the fixture config loads")
-    .into_launch_catalog()
-    .expect("the fixture catalog resolves");
+    .expect("the fixture config loads");
+    assert!(report.catalog().is_ok(), "the fixture catalog resolves");
     assert!(
-        catalog.take_entry("hello").is_some(),
+        report.take_entry("hello").is_some(),
         "the remaining declaration is still a verb"
     );
     assert!(
-        catalog.take_entry("second").is_none(),
+        report.take_entry("second").is_none(),
         "the removed declaration is no longer a verb"
     );
 }

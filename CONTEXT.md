@@ -439,7 +439,7 @@ Every provider-owned facet is gated on one predicate: the launch's
 
 **GitHub egress is not a provider.** The `gh` token is gated by `--no-git` /
 detected and host-approved repos (**GitHub repository approval**), orthogonal to
-the launched tool; `credential_injection` keeps its own block and does not feed
+the launched tool; `launch_credentials::injection` keeps its own block and does not feed
 any provider's capture.
 
 ### GitHub repository approval
@@ -530,9 +530,12 @@ one named, deletable one-shot move of a pre-#96 real `<state>/home/.pi` into
 ## Catalog
 
 The resolved, validated model of a configuration's declared **tools** — what
-`config::load` produces, as one value so the catalog and a deferred
-configuration error cannot disagree about which state the process is in:
-`Catalog::Ready(LaunchCatalog)` or `Catalog::Broken(err)`. It retains every
+`config::load` computes once and retains on `ConfigReport` as
+`Result<LaunchCatalog>`; `ConfigReport::catalog()` borrows it as `CatalogRef`
+(`Ok` ready, `Err` the deferred fold error), and `ConfigState` carries a loaded
+report or the original `LoadFailure` through dispatch (`ConfigState::catalog()`
+returns the report's borrowed catalog, or that load failure when the state is
+`LoadFailed`). It retains every
 definition from every **tool config tier** — user, project and each source — as
 a union of whole definitions. Since 0.8.8 there is no compiled-in catalog to fall
 back to (#750, [ADR-0083](docs/adr/0083-no-compiled-in-runtime-tools.md)): no
@@ -588,9 +591,14 @@ _Avoid_: "herdr agent" alone (herdr's own term for an agent it detected).
 The verbs a launch actually offers (`config::LaunchCatalog`): every **declared**
 definition in declaration order, plus the built-in `shell` appended when no
 project or built-in definition claims the bare `shell` route. The catalog
-resolves each entry's provisioning
-set before dispatch, so `--help`, `doctor` and `run::launch` cannot disagree. One
-arm of **Catalog**.
+resolves each entry's provisioning set once during `config::load`. Within one
+invocation, CLI parsing (including `--help`) and dispatch (`doctor`,
+`config show`, `run::launch`) read the same carried catalog and cannot
+disagree; config-free fixed built-ins do not load configuration. Separately
+invoked commands can observe a different config state. The ready (`Ok`) arm of
+**Catalog**'s `CatalogRef`; a tool launch
+report is post-selection while a direct launch (`run`/`--`) and a built-in keep
+the intact catalog.
 
 ### Tool config tier
 
@@ -643,9 +651,11 @@ launch. A definition always belongs to its own **tool reference scope**, so the
 rest of its file
 keeps resolving it.
 
-A load failure is **deferred**, not fatal at startup: `doctor`, the built-ins,
-and the in-guest `clipboard`/`_intercept-hook` keep working, and a launch verb
-reports the config error rather than clap's "unrecognized subcommand".
+A load failure is **deferred**, not fatal at startup: `doctor` and configured
+built-ins receive the carried failure, config-free fixed built-ins bypass the
+load entirely, and the in-guest `clipboard`/`_intercept-hook` keep working, while
+a launch verb reports the config error rather than clap's "unrecognized
+subcommand".
 
 ## Config source
 
@@ -1396,7 +1406,14 @@ _Avoid_: "all egress", "allow list".
 canonical path, with each record's `path` column as that digest's preimage. It is
 written by `agent-vm access allow --project` and deleted by `agent-vm access
 revoke` in 0.7.45, under `allowances.lock`; the writer refuses to replace a file
-it cannot decode, so a hand-edited or damaged file is never reset. It is an
+it cannot decode, so a hand-edited or damaged file is never reset. For a running
+reachable session, project/all revoke deletes the record inside the controller's
+`op_lock` through the protocol-v5 `revoke-record` operation, bound to the selected
+8-hex SID and a SHA-256 fingerprint of the store-directory spelling; direct
+deletion offline is allowed only when the strict observation is healthy with no
+live writer or unresolved peer (or the project/path-bound absent `SessionsDir::open
+Ok(None)` case). Session allowance semantics are unchanged: memory only, never
+persisted. It is an
 **authority** store, so it refuses rather than heals: an unusable file is not
 applied, is named once, and leaves the launch with its configured authority. The only launch refusals it adds
 are the guard's — a hard link (`nlink != 1`), or a file the guard cannot inspect.

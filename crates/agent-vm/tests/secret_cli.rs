@@ -146,7 +146,7 @@ impl Harness {
         }
     }
 
-    /// The `Catalog::Broken` path builds a different clap command (no tool
+    /// The deferred catalog-error path builds a different clap command (no tool
     /// subcommands, external subcommands enabled), so every argv shape is
     /// exercised on both.
     fn with_broken_config() -> Self {

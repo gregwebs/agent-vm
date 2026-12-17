@@ -108,16 +108,22 @@ one — never inherits it. Allowances live in one machine-written file,
 ```
 
 **`agent-vm access allow <ID> --project` writes it; `agent-vm access revoke`
-deletes it.** Hand-editing is unsupported and the format may change. The writer is
-one read-modify-write under `~/.config/agent-vm/allowances.lock`, replacing the
-file atomically at mode `0600`, and it **refuses rather than heals**: a file it
-cannot decode (a later version, damage, or content this build must not replace)
-is reported and left byte-identical — never reset, archived or replaced. A store
-whose directory is untrusted, or whose file has a second hard link or is not this
-user's, refuses the write the same way the launch guard refuses it. The first
-`--project` grant on a host creates `~/.config/agent-vm` itself, mode `0700`; every
-read path leaves it exactly as it found it (and does not create it). See the table
-below for what an unusable one costs.
+deletes it for a live session through protocol v5 under the controller's `op_lock`
+(or directly only on healthy offline evidence).** Hand-editing is unsupported and
+the format may change. The writer is one read-modify-write under
+`~/.config/agent-vm/allowances.lock`, replacing the file atomically at mode
+`0600`, and it **refuses rather than heals**: a file it cannot decode (a later
+version, damage, or content this build must not replace) is reported and left
+byte-identical — never reset, archived or replaced. A store whose directory is
+untrusted, or whose file has a second hard link or is not this user's, refuses the
+write the same way the launch guard refuses it. The first `--project` grant on a
+host creates `~/.config/agent-vm` itself, mode `0700`; every read path leaves it
+exactly as it found it (and does not create it). See the table below for what an
+unusable one costs. The default `access revoke` scope is **all** (session and
+project live entries plus the project record); `--project` removes the project
+record and project-scope live allowance while leaving session-scope entries intact;
+`--session-only` removes only the session's memory allowance and never deletes a
+record.
 
 ```console
 $ agent-vm access allow 46d712fd --project
@@ -125,8 +131,10 @@ sibling sessions (not targeted; unchanged until relaunch): deadbeef (running)
 allowed tcp://[203.0.113.10/32]:443 for session 0a1b2c3d (running) (policy revision 2) and recorded for this project (2025-10-09 08:53Z)
 sibling sessions still unchanged until relaunch (running siblings keep refusing until relaunched; the record reaches them then): deadbeef (running)
 
-$ agent-vm access revoke tcp://[203.0.113.10/32]:443
+$ agent-vm access revoke tcp://[203.0.113.10/32]:443 --session 0a1b2c3d
+sibling sessions (not targeted; unchanged until relaunch): deadbeef (running)
 revoked tcp://[203.0.113.10/32]:443 for session 0a1b2c3d (running) (policy revision 3); the project record was deleted
+sibling sessions still unchanged until relaunch (running siblings keep allowing it until relaunched): deadbeef (running)
 ```
 
 **Every live change is target-only.** `allow` and `revoke` change **one**
@@ -134,7 +142,12 @@ session: the one that refused the ID for `allow`, or the single active session f
 `revoke` (`--session <ID>` when more than one is active). Sibling sessions keep
 their old policy until they relaunch, and the command names each with its state
 (`running`, `running (no control socket)`, `not responding`, `ended`,
-`ended (unclean)`) before and after. There is no `--all-sessions`.
+`ended (unclean)`) before and after. Successful live changes, session-only v2,
+and a durable `Completed` receipt with an `Unconfirmed` live result keep the
+regular relaunch wording. Neutral `sibling sessions (not targeted)` wording on
+both lines (no relaunch implication) is reserved for live refusals (including
+legacy refusals), pre-send unavailability, and indeterminate outcomes; a store
+refusal prints no sibling line. There is no `--all-sessions`.
 
 **An ID that names more than one session is refused.** A refusal ID is unique
 within one session, so the same ID can exist in a live session and in the log.
@@ -148,16 +161,72 @@ port the launch did not intercept is refused (or, with `--project`, recorded for
 the next launch and reported as such, exit `0`). Removing hostnames — including
 the last one — narrows within the launch's ports and applies immediately.
 
-**`access revoke` promises what it can confirm.** After a successful revoke new
-matching connections are refused; connections already open keep running. If the
-targeted session cannot confirm (it is starting, its runtime is too old, its socket
-does not answer, or it is still applying its boot allowances), the project record is
-still deleted, the session's in-memory allowances are unchanged, the command names
-the session and says that stopping it is the guaranteed hard cut, and it exits `1`.
-A destination no allowance names is reported as *not a session or project allowance
-of this session* — plus, when this launch's own `--allow-egress` or `[network]`
-still admits it, that it is still allowed — and with no policy revision, because
-no swap was made.
+**`access revoke` promises what it can confirm.** After a completed confirmed
+revoke, new matching connections are refused only if no remaining rule admits the
+destination: another scope, the launch's own `--allow-egress`/`[network]`, or
+another process/policy may still admit it (the command reports this launch's
+`still_effective` fact where it applies, but that cannot see other processes or
+store path spellings). Connections already open keep running. For a running reachable session, a project/all revoke uses one
+strict, non-destructive observation and one protocol-v5 `revoke-record` request;
+the launcher deletes its store record and revokes live entries inside one
+`op_lock` critical section, so a concurrent grant is ordered before or after the
+revoke. The request binds the selected 8-hex session ID and the store-directory
+spelling fingerprint; a `wrong-session` or `store-mismatch` refuses before
+mutation.
+
+A **completed unconfirmed durable receipt** (the targeted session cannot confirm:
+it is starting, its runtime is too old, or it is still applying its boot
+allowances) carries the launcher's disk `removed`/`absent` result: the record is
+deleted or reported absent, memory follows the revoke result, the command names
+the session and says stopping it is the guaranteed hard cut, and it exits `1` (the
+`BootPending` receipt says the live revoke was not applied instead of "nothing
+changed"). This is different from a **lost reply, timeout, or post-send truncation**
+(`Indeterminate`): no receipt arrived, so the command claims neither disk nor live
+memory state, and never deletes directly. A **pre-send connect failure** after
+selecting a live target (`NotFound` or another connect failure) likewise says the
+command sent no revoke and made no direct delete, without claiming disk/memory
+unchanged. A destination no allowance names is reported as *not a session or
+project allowance of this session* — plus, when this launch's own
+`--allow-egress` or `[network]` still admits it, that it is still allowed — and with
+no policy revision, because no swap was made.
+
+Direct removal of one record from `allowances.json` outside a live controller is
+allowed only when the single predicate `PreparedDurable::direct_delete_allowed` is
+true: an observed healthy `Enumerated` sessions directory, healthy refusal log,
+`unresolved.is_empty()`, and `live_writers.is_empty()` (validated live sessions,
+socketless sessions, and fresh non-ended log writers, including `info.socket:true`
+rows after unlink). The absent case is bound to project/path only when the sole
+`SessionsDir::open` inside `prepare_durable_revoke` returns `Ok(None)`; unusable
+directories error and post-open disappearance refuses. Direct record removal
+refuses for ambiguous durable selections, named misses or ended/log-only targets
+while any live writer or unresolved peer exists, partial/unhealthy scans, and
+`IdentityInvalid`. An explicitly named validated live peer may still receive v5
+despite unrelated uncertainty (its socket path and session ID are validated), but
+unqualified selection with unhealthy evidence or any non-validated live writer
+refuses; live targeting never authorizes direct record removal.
+Healthy observation is **not** proof of quiescence: publication after enumeration,
+drain after unlink, evicted live log rows without an `evicted_sessions` increment,
+and discovery observing only the selected state root while the store resolves
+separately all remain possible; there is no registry or cross-controller lock, and
+`Ok(None)` does not prove no launcher uses that store.
+
+A reachable pre-v5 launcher refuses durable revoke with capability-specific guidance:
+a v1-only launcher advises update or stop (v2 revoke is unsupported, so no
+`--session-only` retry); a shipped v2-capable launcher advises update, stop, or the
+same selected SID with `--session-only`. Store and live state stay intact and no v2
+request is sent. `--session-only` remains an unbound legacy v2 exchange with no
+durable delete. A pre-send connect failure after selecting a live target sends no
+revoke and makes no direct delete (`NotFound` is `no_peer`; `ConnectionRefused` is
+inconclusive on Darwin and joins timeout/busy/access as `Unavailable`); post-send
+timeout/EOF/truncated or mismatched replies are indeterminate with no fallback and
+no unchanged claim. `access allowances` is a snapshot, not a completion barrier.
+A local pre-mutation `WriteError::Stopped` on direct deletion reports the record
+state as unknown without naming a session or claiming a live change. An explicitly
+excluded ordering case remains: a v2 grant whose handler was cancelled after its
+blocking record write started can outlive its `op_lock` guard and land after a
+later v5 revoke; connection-cancellation ownership is limited to a live runtime,
+and runtime shutdown may drop the async task/guard while the store flock still
+orders individual writes.
 
 **A live `--project` grant is recorded only after the runtime confirms it.** If
 the record cannot be written at that point, the allowance stays in force for this

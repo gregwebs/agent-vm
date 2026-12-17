@@ -476,7 +476,7 @@ mod tests {
         assert!(report.conflicts().is_empty());
 
         {
-            let pasted: Vec<&Tool> = report.resolved().launch_tools().collect();
+            let pasted: Vec<&Tool> = report.declarations().launch_tools().collect();
             let shipped: Vec<&Tool> = shipped.iter().collect();
             assert_eq!(names(&pasted), names(&shipped));
             assert_same_definitions(&pasted, &shipped);
@@ -501,9 +501,7 @@ mod tests {
             );
         }
 
-        let pasted_launch = report
-            .into_launch_catalog()
-            .expect("the pasted catalog resolves");
+        let pasted_launch = report.catalog().expect("the pasted catalog resolves");
         // #749 E3: a *user*-pasted `shell` stays qualified as `home:shell`, so the
         // bare verb is the synthesized fallback appended after the declarations.
         // The paste therefore offers one entry more than it declares, and the
@@ -568,7 +566,7 @@ mod tests {
         let printed = builtin_tools_toml(&["shell".to_owned(), "codex".to_owned()]).unwrap();
         let shipped = default_tools().unwrap();
         let report = load_as_user(&printed);
-        let pasted: Vec<&Tool> = report.resolved().launch_tools().collect();
+        let pasted: Vec<&Tool> = report.declarations().launch_tools().collect();
         assert_eq!(names(&pasted), ["shell", "codex"]);
         let expected: Vec<&Tool> = ["shell", "codex"]
             .iter()
@@ -580,7 +578,7 @@ mod tests {
             })
             .collect();
         assert_same_definitions(&pasted, &expected);
-        assert!(report.into_launch_catalog().is_ok());
+        assert!(report.catalog().is_ok());
     }
 
     /// The named-only contract: each name in [`NAMED_ONLY`] really is a shipped
@@ -642,7 +640,7 @@ mod tests {
     fn a_named_only_template_round_trips_when_named() {
         let printed = builtin_tools_toml(&["agy".to_owned()]).unwrap();
         let report = load_as_user(&printed);
-        let pasted: Vec<&Tool> = report.resolved().launch_tools().collect();
+        let pasted: Vec<&Tool> = report.declarations().launch_tools().collect();
         assert_eq!(names(&pasted), ["agy"]);
         let shipped = default_tools().unwrap();
         let expected: Vec<&Tool> = shipped.iter().filter(|tool| tool.name() == "agy").collect();
@@ -694,7 +692,7 @@ mod tests {
         let printed = builtin_tools_toml(&["pi".to_owned()]).unwrap();
         let report = load_as_user(&printed);
         let error = report
-            .into_launch_catalog()
+            .catalog()
             .expect_err("a dangling reference is a catalog error");
         let text = format!("{error:#}");
         assert!(

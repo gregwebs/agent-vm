@@ -299,10 +299,10 @@ pub(crate) struct SourceScope<T: SetTable> {
 }
 
 impl SetScopes {
-    /// The scope pair a caller with no load behind it gets: no holder, no choice,
-    /// no alias. What a broken catalog and a unit-test plan carry, and every
-    /// reference through it is `Unknown` rather than a sentence about a file that
-    /// was never read.
+    /// The scope pair a unit-test caller with no load behind it gets: no holder,
+    /// no choice, no alias. Every reference through it is `Unknown` rather than
+    /// a sentence about a file that was never read.
+    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         let mounts = SourceScope::new(
             SetKey::Mounts,
