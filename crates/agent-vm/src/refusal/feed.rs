@@ -463,7 +463,7 @@ impl LiveRefusals {
         }
         // A cut invalidates matching uncommitted candidates and re-arms the
         // earliest retained survivor (committed/claimed stays terminal).
-        state.hint.with(|gate| gate.cut_matching(&matches_cut));
+        state.hint.with(|gate| gate.cut_matching(matches_cut));
         state.session.sync_incomplete_notice();
         let pub_seq = state.session.next_pub_seq();
         let event = announcement::PublishedEvent {
@@ -696,7 +696,7 @@ impl LiveRefusals {
         };
         let snapshot = state.session.typed_snapshot_for(surface);
         let rx = state.events.subscribe();
-        let outcome = match reason {
+        match reason {
             Some(reason) => {
                 state.session.note_incomplete(reason);
                 announcement::ReplacementOutcome::Incomplete {
@@ -716,8 +716,7 @@ impl LiveRefusals {
                     announcement::Reader::from_replay(surface, rx, replay, reconcile, cutoff);
                 announcement::ReplacementOutcome::Complete { snapshot, reader }
             }
-        };
-        outcome
+        }
     }
 
     /// Test seam: controlled replacement that drains the old receiver under the
@@ -1127,9 +1126,7 @@ impl HintRelay {
                 state.commit(generation);
                 Some(destination)
             });
-            let Some(destination) = destination else {
-                return None;
-            };
+            let destination = destination?;
             // A replacement ticket (cut re-arm, no new ingest) names its own
             // destination: record it (including `None`, clearing any stale A
             // destination) before the line is framed.
@@ -1782,6 +1779,7 @@ fn resume_after(
 ///
 /// Distinct from [`super::Ingested`] (the decode-side seed): this carries the
 /// fully-stamped ticket the caller must fire/validate against the shared fence.
+#[allow(clippy::large_enum_variant)] // one outcome per ingest; boxing would allocate per refusal
 pub(crate) enum IngestOutcome {
     /// Recorded but not announced (ignored/suppressed): no hint ticket.
     Quiet,

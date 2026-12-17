@@ -19,7 +19,7 @@
 //!
 //! * `revision: None` — accepted before the runtime attached. The CLI says so,
 //!   and the locked attach/flush transition either promotes it or drops it with
-//! a notice.
+//!   a notice.
 //! * `revision: Some(1)` — adopted from the project record at boot.
 //! * `revision: Some(rev >= 2)` — confirmed by a live swap.
 

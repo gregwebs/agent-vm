@@ -1350,6 +1350,7 @@ mod tests {
             use std::os::fd::AsRawFd as _;
             let lock = std::fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(lock_path)

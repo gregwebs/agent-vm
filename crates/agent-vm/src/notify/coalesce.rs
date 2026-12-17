@@ -663,6 +663,7 @@ impl Coalescer {
     /// count, witness and coverage from the selected postable owed set rather
     /// than accumulating an announced count. Internal only; the legacy path
     /// (`on_entry`) is untouched.
+    #[allow(clippy::too_many_arguments)] // exact presentation fields from the owner
     pub(crate) fn on_affected_presented(
         &mut self,
         entry: &RefusalEntry,
@@ -762,6 +763,7 @@ impl Coalescer {
     /// Final reconciliation composition seam: the caller already selected only
     /// reconciled postable `Owed` attempts (`wait.postable(finish_now)`), so the
     /// row is placed/updated in `notified` ready for the one final post.
+    #[allow(clippy::too_many_arguments)] // exact final presentation fields from the owner
     pub(crate) fn on_affected_final(
         &mut self,
         entry: &RefusalEntry,
@@ -844,8 +846,10 @@ impl Coalescer {
         entry_id: &str,
         coverage: &LaneSet,
     ) {
-        let mut name_only = LaneSet::default();
-        name_only.name = coverage.name.clone();
+        let name_only = LaneSet {
+            name: coverage.name.clone(),
+            ..Default::default()
+        };
         let mut changed = false;
         if let Some(pending) = self.pending.get_mut(entry_id) {
             subtract_coverage(&mut pending.coverage, &name_only, &mut pending.attempts);
@@ -921,13 +925,13 @@ impl Coalescer {
             self.pending_post_op = None;
         }
         for row in coverage {
-            if let Some(entry) = self.notified.get_mut(&row.id) {
-                if entry.facts.affected {
-                    entry.op = Some(op);
-                    entry.coverage = row.lanes.clone();
-                    entry.view_gen = row.view_gen;
-                    entry.cuts_epoch = row.cuts_epoch;
-                }
+            if let Some(entry) = self.notified.get_mut(&row.id)
+                && entry.facts.affected
+            {
+                entry.op = Some(op);
+                entry.coverage = row.lanes.clone();
+                entry.view_gen = row.view_gen;
+                entry.cuts_epoch = row.cuts_epoch;
             }
         }
     }
@@ -936,6 +940,7 @@ impl Coalescer {
     /// still-`InFlight(op)` attempts to `Delivered` and removes them from owed
     /// selection. Presence/ID alone never settles. Legacy rows keep the existing
     /// `on_post_acked` semantics when no exact op/coverage is supplied.
+    #[allow(clippy::too_many_arguments)] // exact Post receipt identity and coverage
     pub(crate) fn on_post_acked_exact(
         &mut self,
         included_ids: &[String],
@@ -977,12 +982,11 @@ impl Coalescer {
                 // Remove settled ordinals from remaining coverage.
                 let mut remaining = LaneSet::default();
                 for range in entry.coverage.name.ranges.clone() {
-                    for ordinal in coverage_ordinals(&{
-                        let mut s = LaneSet::default();
-                        s.name = crate::refusal::announcement::LaneCoverage {
+                    for ordinal in coverage_ordinals(&LaneSet {
+                        name: crate::refusal::announcement::LaneCoverage {
                             ranges: vec![range],
-                        };
-                        s
+                        },
+                        ..Default::default()
                     }) {
                         if !settled.contains(ordinal) {
                             remaining.name.union_interval(ordinal, ordinal);
@@ -990,12 +994,11 @@ impl Coalescer {
                     }
                 }
                 for range in entry.coverage.other.ranges.clone() {
-                    for ordinal in coverage_ordinals(&{
-                        let mut s = LaneSet::default();
-                        s.other = crate::refusal::announcement::LaneCoverage {
+                    for ordinal in coverage_ordinals(&LaneSet {
+                        other: crate::refusal::announcement::LaneCoverage {
                             ranges: vec![range],
-                        };
-                        s
+                        },
+                        ..Default::default()
                     }) {
                         if !settled.contains(ordinal) {
                             remaining.other.union_interval(ordinal, ordinal);
@@ -1029,13 +1032,14 @@ impl Coalescer {
             self.pending_post_op = None;
         }
         for row in coverage {
-            if let Some(entry) = self.notified.get_mut(&row.id) {
-                if entry.facts.affected && entry.op == Some(op) {
-                    entry.op = None;
-                    // Owed debt stays in `coverage`/`attempts`; mark dirty so it
-                    // posts again once a helper is available.
-                    self.dirty = true;
-                }
+            if let Some(entry) = self.notified.get_mut(&row.id)
+                && entry.facts.affected
+                && entry.op == Some(op)
+            {
+                entry.op = None;
+                // Owed debt stays in `coverage`/`attempts`; mark dirty so it
+                // posts again once a helper is available.
+                self.dirty = true;
             }
         }
     }
@@ -1258,10 +1262,10 @@ impl Coalescer {
             }
             return None;
         }
-        if let Some(entry) = self.pending.get(entry_id) {
-            if entry.facts.affected {
-                return Some(entry.view_gen);
-            }
+        if let Some(entry) = self.pending.get(entry_id)
+            && entry.facts.affected
+        {
+            return Some(entry.view_gen);
         }
         None
     }
@@ -1648,11 +1652,7 @@ impl Coalescer {
                     existing.attempts = pending.attempts.clone();
                     existing.view_gen = pending.view_gen;
                     existing.cuts_epoch = pending.cuts_epoch;
-                    if changed {
-                        self.payload_changed();
-                    } else {
-                        self.payload_changed();
-                    }
+                    self.payload_changed();
                 } else if changed {
                     self.payload_changed();
                 }
@@ -1686,32 +1686,32 @@ impl Coalescer {
         let affected = self.entry_is_affected(entry_id);
         if affected {
             let mut changed = false;
-            if let Some(pending) = self.pending.get_mut(entry_id) {
-                if count >= pending.facts.count {
-                    remove_destination_attempts(
-                        &mut pending.coverage,
-                        &mut pending.attempts,
-                        destination,
-                        pending.facts.destination.as_ref(),
-                    );
-                    if pending.coverage.is_empty() {
-                        self.pending.remove(entry_id);
-                    }
+            if let Some(pending) = self.pending.get_mut(entry_id)
+                && count >= pending.facts.count
+            {
+                remove_destination_attempts(
+                    &mut pending.coverage,
+                    &mut pending.attempts,
+                    destination,
+                    pending.facts.destination.as_ref(),
+                );
+                if pending.coverage.is_empty() {
+                    self.pending.remove(entry_id);
                 }
             }
-            if let Some(entry) = self.notified.get_mut(entry_id) {
-                if count >= entry.facts.count {
-                    remove_destination_attempts(
-                        &mut entry.coverage,
-                        &mut entry.attempts,
-                        destination,
-                        entry.facts.destination.as_ref(),
-                    );
-                    if entry.coverage.is_empty() {
-                        changed = self.notified.remove(entry_id).is_some();
-                    } else {
-                        changed = true;
-                    }
+            if let Some(entry) = self.notified.get_mut(entry_id)
+                && count >= entry.facts.count
+            {
+                remove_destination_attempts(
+                    &mut entry.coverage,
+                    &mut entry.attempts,
+                    destination,
+                    entry.facts.destination.as_ref(),
+                );
+                if entry.coverage.is_empty() {
+                    changed = self.notified.remove(entry_id).is_some();
+                } else {
+                    changed = true;
                 }
             }
             changed |= self.drop_destination(destination);
@@ -1778,22 +1778,22 @@ impl Coalescer {
             // Affected count-scoped answer settles only the exact covered
             // admitted ordinals of this incarnation, never a neighboring attempt.
             let mut settled_any = false;
-            if let Some(pending) = self.pending.get_mut(entry_id) {
-                if count >= pending.facts.count {
-                    pending.coverage = LaneSet::default();
-                    pending.attempts.clear();
-                    settled_any = true;
-                }
+            if let Some(pending) = self.pending.get_mut(entry_id)
+                && count >= pending.facts.count
+            {
+                pending.coverage = LaneSet::default();
+                pending.attempts.clear();
+                settled_any = true;
             }
             if settled_any {
                 self.pending.remove(entry_id);
             }
-            if let Some(entry) = self.notified.get_mut(entry_id) {
-                if count >= entry.facts.count {
-                    entry.coverage = LaneSet::default();
-                    entry.attempts.clear();
-                    settled_any = true;
-                }
+            if let Some(entry) = self.notified.get_mut(entry_id)
+                && count >= entry.facts.count
+            {
+                entry.coverage = LaneSet::default();
+                entry.attempts.clear();
+                settled_any = true;
             }
             if settled_any && self.notified.remove(entry_id).is_some() {
                 changed = true;
@@ -1987,12 +1987,11 @@ impl Coalescer {
             });
         let mut later = Vec::new();
         for signal in buffered {
-            if let Some(projection) = signal.projection() {
-                if let Some(current) = current_view {
-                    if projection.view_gen != current {
-                        continue;
-                    }
-                }
+            if let Some(projection) = signal.projection()
+                && let Some(current) = current_view
+                && projection.view_gen != current
+            {
+                continue;
             }
             match signal.identity() {
                 Some((_, seen)) if seen == count => self.apply_buffered(signal),
@@ -2219,11 +2218,11 @@ fn remove_destination_attempts(
         // Row destination matched but lane partition unknown: settle covered
         // attempts whose stored lane matches the allowance kind.
         for (ordinal, debt) in attempts.iter() {
-            let lane_matches = match (&debt.lane, destination) {
-                (LaneKey::Name(_), Allowance::Hostname(_)) => true,
-                (LaneKey::Other, Allowance::Address(_)) => true,
-                _ => false,
-            };
+            let lane_matches = matches!(
+                (&debt.lane, destination),
+                (LaneKey::Name(_), Allowance::Hostname(_))
+                    | (LaneKey::Other, Allowance::Address(_))
+            );
             if lane_matches {
                 remove_ordinals.push(*ordinal);
             }

@@ -2403,14 +2403,12 @@ fn t12_signal_key(signal: &crate::notify::PromptSignal) -> (&'static str, String
 fn t12_frames(prompt: &mut Prompt) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     while let Some(outbound) = prompt.take_outbound_if(|_| true) {
-        if let crate::access_prompt::relay::Outbound::Frame(frame) = outbound {
-            match frame {
-                crate::access_prompt::relay::OutputItem::Data(bytes)
-                | crate::access_prompt::relay::OutputItem::Takeover { bytes, .. } => {
-                    frames.push(bytes)
-                }
-                _ => {}
-            }
+        if let crate::access_prompt::relay::Outbound::Frame(
+            crate::access_prompt::relay::OutputItem::Data(bytes)
+            | crate::access_prompt::relay::OutputItem::Takeover { bytes, .. },
+        ) = outbound
+        {
+            frames.push(bytes);
         }
     }
     frames

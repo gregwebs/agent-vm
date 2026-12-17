@@ -829,6 +829,7 @@ enum Tick {
 }
 
 /// One ordered result from the typed refusal reader.
+#[allow(clippy::large_enum_variant)] // one result per loop turn; boxing would allocate per turn
 enum UpdateSignal {
     Event(PublishedEvent),
     Reconcile(crate::refusal::announcement::TypedSnapshot),
@@ -1033,7 +1034,7 @@ fn apply_final_journal(
                                 }
                                 attempt.state = FrozenState::Answered {
                                     op: op.or(entry.op),
-                                    scope: scope.clone(),
+                                    scope: *scope,
                                     kind: *kind,
                                 };
                             }
@@ -1803,7 +1804,6 @@ impl Driver {
             _ => coverage.ord_ranges(),
         };
         let id = entry_id.to_owned();
-        let suppress_destination = suppress_destination;
         let destination_clone = destination.clone();
         self.refusals.with_live(|session| {
             if kind == AnswerKind::AlreadyAnswered
@@ -1883,6 +1883,7 @@ impl Driver {
         if exact.is_empty() { None } else { Some(exact) }
     }
 
+    #[allow(clippy::too_many_arguments)] // exact receipt fields from the answer seam
     fn record_answer_receipt_with_coverage(
         &mut self,
         entry_id: &str,
@@ -2596,11 +2597,11 @@ impl Driver {
                         // Passive displayed context carries no new attempt to stage.
                         continue;
                     }
-                    match session
+                    if let Some(entry) = session
                         .surface_presentation(Surface::Desktop, &row.id)
                         .cloned()
                     {
-                        Some(entry) => match entry.presentation {
+                        match entry.presentation {
                             RowPresentation::Presented(presented) => {
                                 if presented.lanes != row.lanes {
                                     invalid = true;
@@ -2620,8 +2621,7 @@ impl Driver {
                             RowPresentation::Quiet { .. } | RowPresentation::Incomplete { .. } => {
                                 invalid = true;
                             }
-                        },
-                        None => {}
+                        }
                     }
                 }
                 if invalid && let Some(book) = session.book_mut() {

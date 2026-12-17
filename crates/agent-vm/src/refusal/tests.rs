@@ -4562,7 +4562,7 @@ fn cold_by_id_cost_measured() {
     for entry in &snapshot.entries {
         let found = s.raw_entry_by_id(&entry.id).expect("by_id point lookup");
         assert_eq!(found, entry);
-        assert!(s.raw_entry_by_id(&"missing00").is_none());
+        assert!(s.raw_entry_by_id("missing00").is_none());
     }
     assert_eq!(announcement::counters::AUTHORITY_LOOKUP_SCAN.get(), 0);
     assert_eq!(announcement::counters::PROJECTION_ENTER.get(), 0);
@@ -6737,7 +6737,7 @@ fn cold_ledger_records_exact_covered_intervals_answer_kind_and_op() {
             &id,
             &case.ranges,
             Some(case.op),
-            case.scope.clone(),
+            case.scope,
             AnswerKind::CountScoped,
             Some(destination.clone()),
         );

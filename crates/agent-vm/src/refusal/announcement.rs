@@ -460,6 +460,7 @@ pub(crate) struct PresentedRow {
 
 /// One row's presentation for a surface at a revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // sparse overlay entry; boxing legacy rows would allocate per row
 pub(crate) enum RowPresentation {
     /// Unaffected: exact raw row at this revision.
     #[allow(dead_code)]
@@ -1433,16 +1434,16 @@ impl Book {
     ) {
         for ordinal in self.covered_ordinals(surface, row, coverage) {
             let key = (surface, row.clone(), ordinal);
-            if let Some(AttemptState::InFlight { op: o, cut_pending }) = self.states.get(&key) {
-                if *o == op {
-                    self.states.insert(
-                        key,
-                        AttemptState::Delivered {
-                            op,
-                            cut_pending: *cut_pending,
-                        },
-                    );
-                }
+            if let Some(AttemptState::InFlight { op: o, cut_pending }) = self.states.get(&key)
+                && *o == op
+            {
+                self.states.insert(
+                    key,
+                    AttemptState::Delivered {
+                        op,
+                        cut_pending: *cut_pending,
+                    },
+                );
             }
         }
     }
@@ -1466,25 +1467,24 @@ impl Book {
             .unwrap_or_default();
         for ordinal in self.covered_ordinals(surface, row, coverage) {
             let key = (surface, row.clone(), ordinal);
-            if let Some(AttemptState::InFlight { op: o, cut_pending }) = self.states.get(&key) {
-                if *o == op {
-                    let excluded =
-                        *cut_pending || self.cut_excluded(surface, row, ordinal, &floors);
-                    if excluded {
-                        self.states.insert(
-                            key,
-                            AttemptState::Excluded {
-                                reason: ExcludeReason::Cut,
-                            },
-                        );
-                    } else {
-                        let wait = self
-                            .waits
-                            .get(&key)
-                            .copied()
-                            .unwrap_or(WaitDisposition::Immediate);
-                        self.states.insert(key, AttemptState::Owed { wait });
-                    }
+            if let Some(AttemptState::InFlight { op: o, cut_pending }) = self.states.get(&key)
+                && *o == op
+            {
+                let excluded = *cut_pending || self.cut_excluded(surface, row, ordinal, &floors);
+                if excluded {
+                    self.states.insert(
+                        key,
+                        AttemptState::Excluded {
+                            reason: ExcludeReason::Cut,
+                        },
+                    );
+                } else {
+                    let wait = self
+                        .waits
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(WaitDisposition::Immediate);
+                    self.states.insert(key, AttemptState::Owed { wait });
                 }
             }
         }
@@ -1921,10 +1921,6 @@ pub(crate) struct ColdRowReceipts {
 }
 
 impl ColdRowReceipts {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     /// Whether an admitted ordinal is settled by any receipt/disposition.
     pub(crate) fn covers(&self, ordinal: Ordinal) -> bool {
         self.answered
@@ -2190,10 +2186,7 @@ impl ColdLedger {
             latch_overflow(&mut self.overflow);
             return;
         }
-        let row = self
-            .rows
-            .entry(id.clone())
-            .or_insert_with(ColdRowReceipts::new);
+        let row = self.rows.entry(id.clone()).or_default();
         row.withdrawn = merged;
     }
 
@@ -2269,10 +2262,7 @@ impl ColdLedger {
                 latch_overflow(&mut self.overflow);
                 return;
             }
-            let row = self
-                .rows
-                .entry(id.clone())
-                .or_insert_with(ColdRowReceipts::new);
+            let row = self.rows.entry(id.clone()).or_default();
             list.write(row)[existing_idx].ranges = merged;
             return;
         }
@@ -2280,10 +2270,7 @@ impl ColdLedger {
             latch_overflow(&mut self.overflow);
             return;
         }
-        let row = self
-            .rows
-            .entry(id.clone())
-            .or_insert_with(ColdRowReceipts::new);
+        let row = self.rows.entry(id.clone()).or_default();
         list.write(row).push(receipt);
     }
 
@@ -2484,6 +2471,7 @@ impl HintTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // one hint phase per session; boxing the ticket would allocate on re-arm
 pub(crate) enum HintPhase {
     /// No pending ticket; NOT spent.
     Available,
@@ -2673,13 +2661,13 @@ impl HintGateState {
     #[allow(dead_code)]
     pub(crate) fn cut_matching(&mut self, matches: impl Fn(&HintTicket) -> bool) {
         self.candidates.retain(|ticket| !matches(ticket));
-        if let HintPhase::Owed(armed) = &self.phase {
-            if matches(armed) {
-                self.phase = match self.candidates.front() {
-                    Some(next) => HintPhase::Owed(next.clone()),
-                    None => HintPhase::Available,
-                };
-            }
+        if let HintPhase::Owed(armed) = &self.phase
+            && matches(armed)
+        {
+            self.phase = match self.candidates.front() {
+                Some(next) => HintPhase::Owed(next.clone()),
+                None => HintPhase::Available,
+            };
         }
     }
 
@@ -2731,15 +2719,15 @@ impl HintGateState {
     /// cannot be cancelled.
     #[allow(dead_code)]
     pub(crate) fn cancel(&mut self, generation: u64) -> Option<u64> {
-        if let HintPhase::Owed(ticket) = &self.phase {
-            if ticket.generation == generation {
-                self.candidates
-                    .retain(|ticket| ticket.generation != generation);
-                self.phase = match self.candidates.front() {
-                    Some(next) => HintPhase::Owed(next.clone()),
-                    None => HintPhase::Available,
-                };
-            }
+        if let HintPhase::Owed(ticket) = &self.phase
+            && ticket.generation == generation
+        {
+            self.candidates
+                .retain(|ticket| ticket.generation != generation);
+            self.phase = match self.candidates.front() {
+                Some(next) => HintPhase::Owed(next.clone()),
+                None => HintPhase::Available,
+            };
         }
         self.armed_generation()
     }
@@ -3066,6 +3054,7 @@ impl RecoveryNotice {
 /// `Incomplete` carries the typed reason and the once-deliverable notice line.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)] // one recovery result per request
 pub(crate) enum RecoveryOutcome {
     Complete {
         snapshot: TypedSnapshot,
@@ -3289,21 +3278,18 @@ impl Reader {
             return Err(tokio::sync::broadcast::error::TryRecvError::Closed);
         };
         loop {
-            match rx.try_recv() {
-                Ok(event) => {
-                    if self.cutoff.is_some_and(|cutoff| event.pub_seq <= cutoff) {
-                        continue;
-                    }
-                    return Ok(event);
-                }
-                Err(error) => return Err(error),
+            let event = rx.try_recv()?;
+            if self.cutoff.is_some_and(|cutoff| event.pub_seq <= cutoff) {
+                continue;
             }
+            return Ok(event);
         }
     }
 }
 
 /// One received typed event, or a reconcile/lag/close signal.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one result per read; boxing would allocate per event
 pub(crate) enum ReaderNext {
     Event(PublishedEvent),
     /// Replacement snapshot reconciliation cutoff at its `rev`/`epoch`/`pub_seq`.
@@ -3989,8 +3975,10 @@ mod tests {
 
     fn seeded_book(surface: Surface, records: &[AttemptRecord]) -> Book {
         let mut book = Book::new();
-        let mut row = AttemptHistoryRow::default();
-        row.records = records.to_vec();
+        let row = AttemptHistoryRow {
+            records: records.to_vec(),
+            ..Default::default()
+        };
         book.seed(surface, &[("row".to_owned(), &row)]);
         book
     }
@@ -4293,8 +4281,10 @@ mod tests {
     fn book_withdraw_prompt_promotes_desktop_covered_wait_to_immediate() {
         let records = vec![snip_record(1, "api.example.com")];
         let mut book = Book::new();
-        let mut row = AttemptHistoryRow::default();
-        row.records = records.clone();
+        let row = AttemptHistoryRow {
+            records: records.clone(),
+            ..Default::default()
+        };
         book.seed(Surface::Prompt, &[("row".to_owned(), &row)]);
         book.seed(Surface::Desktop, &[("row".to_owned(), &row)]);
         let wait = WaitDisposition::AwaitingSignal {
@@ -4456,8 +4446,10 @@ mod tests {
             snip_record(3, "api.example.com"),
         ];
         let mut book = Book::new();
-        let mut row = AttemptHistoryRow::default();
-        row.records = records.clone();
+        let row = AttemptHistoryRow {
+            records: records.clone(),
+            ..Default::default()
+        };
         book.seed(Surface::Desktop, &[("row".to_owned(), &row)]);
         let mut ledger = ColdLedger::new(Surface::Desktop);
         ledger.install_baseline(&"row".to_owned(), ord(1));
@@ -4487,8 +4479,10 @@ mod tests {
             snip_record(2, "api.example.com"),
         ];
         let mut book = Book::new();
-        let mut row = AttemptHistoryRow::default();
-        row.records = records.clone();
+        let row = AttemptHistoryRow {
+            records: records.clone(),
+            ..Default::default()
+        };
         book.seed(Surface::Prompt, &[("row".to_owned(), &row)]);
         book.seed(Surface::Desktop, &[("row".to_owned(), &row)]);
 
@@ -4531,8 +4525,10 @@ mod tests {
             .unwrap()
             .pending
             .insert("row".to_owned(), pending);
-        let mut notified = ColdNotifiedRow::default();
-        notified.delivered = lane_set(1, 1);
+        let notified = ColdNotifiedRow {
+            delivered: lane_set(1, 1),
+            ..Default::default()
+        };
         desktop
             .desktop
             .as_mut()

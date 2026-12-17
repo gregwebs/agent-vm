@@ -10,7 +10,7 @@
 //!
 //! * **eligibility** (R2): the setting, `TERM`, and stdout being the *same*
 //!   terminal as stdin, so `-t` with a redirected stdout never draws a prompt into a
-//! file;
+//!   file;
 //! * **the baseline** (R6): the per-entry count from the subscription's own
 //!   snapshot, so only refusals that grow after subscribing prompt;
 //! * **the candidate rule** (R4, R5, R7): `grantable_destination`, not answered,
@@ -161,7 +161,7 @@ impl Owner {
     /// `true` means the frame may proceed.
     pub(crate) fn first_frame(
         &self,
-        row: &String,
+        row: &str,
         op: OpGen,
         fg: FrameGen,
         witness: Option<&crate::egress_policy::Allowance>,
@@ -708,6 +708,7 @@ pub(crate) struct GrantDone {
 }
 
 /// One feed event, one per loop turn.
+#[allow(clippy::large_enum_variant)] // one event per turn; boxing would allocate per turn
 pub(crate) enum FeedEvent {
     Answered(Result<String, broadcast::error::RecvError>),
     #[allow(dead_code)]
@@ -902,15 +903,15 @@ impl Prompt {
                 // against the Book state instead of restaging it.
                 if let Some((op, destination)) = self.relay.unadopted_item(&id) {
                     let owner = Owner::new(&self.feed);
-                    if let Some((view_gen, coverage)) = owner.imported_question(&id, op) {
-                        if self.relay.adopt_imported_projection(
+                    if let Some((view_gen, coverage)) = owner.imported_question(&id, op)
+                        && self.relay.adopt_imported_projection(
                             &id,
                             view_gen,
                             coverage,
                             destination,
-                        ) {
-                            changed = true;
-                        }
+                        )
+                    {
+                        changed = true;
                     }
                 }
                 continue;

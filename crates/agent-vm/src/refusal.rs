@@ -775,6 +775,7 @@ pub(crate) struct Update {
 /// attempt that could not be kept still happened, and counting `lost` is not a
 /// reason to burn the hint's once-ness.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // one decode result per record; boxing would allocate per record
 pub(crate) enum Ingested {
     /// Not ignored: the hint may fire, carrying the exact attempt facts.
     Announced(announcement::HintAttempt),
@@ -1251,7 +1252,7 @@ impl SessionRefusals {
                         Some(announcement::AttemptState::Answered { op, scope, kind }) => {
                             announcement::FrozenState::Answered {
                                 op: *op,
-                                scope: scope.clone(),
+                                scope: *scope,
                                 kind: *kind,
                             }
                         }
@@ -1352,7 +1353,7 @@ impl SessionRefusals {
                             {
                                 state = announcement::FrozenState::Answered {
                                     op: receipt.op,
-                                    scope: scope.clone(),
+                                    scope: *scope,
                                     kind: *answer,
                                 };
                             }
@@ -1371,12 +1372,10 @@ impl SessionRefusals {
                                 .ranges
                                 .iter()
                                 .any(|range| range.contains(record.ordinal))
-                        }) {
-                            if let announcement::ColdReceiptKind::Declined { reason } =
-                                &receipt.kind
-                            {
-                                state = announcement::FrozenState::Declined(*reason);
-                            }
+                        }) && let announcement::ColdReceiptKind::Declined { reason } =
+                            &receipt.kind
+                        {
+                            state = announcement::FrozenState::Declined(*reason);
                         }
                     }
                     if let Some(prompt) = &ledger.prompt
@@ -1908,10 +1907,10 @@ impl SessionRefusals {
         backstop: std::time::Duration,
     ) -> Option<announcement::RowPresentation> {
         if self.history.is_some() {
-            if self.active_row_affected(surface, id) {
-                if let Some(change) = self.materialize_active_surface(surface, id) {
-                    return Some(change.presentation);
-                }
+            if self.active_row_affected(surface, id)
+                && let Some(change) = self.materialize_active_surface(surface, id)
+            {
+                return Some(change.presentation);
             }
             return self
                 .surface_presentation(surface, id)
@@ -2048,10 +2047,10 @@ impl SessionRefusals {
         for (id, row) in self.attempts.rows.iter() {
             let mut matched: Option<announcement::Ordinal> = None;
             for record in &row.records {
-                if let announcement::LaneKey::Name(canonical_of_row) = record.lane_key() {
-                    if &canonical_of_row == canonical {
-                        matched = Some(matched.map_or(record.ordinal, |m| m.max(record.ordinal)));
-                    }
+                if let announcement::LaneKey::Name(canonical_of_row) = record.lane_key()
+                    && &canonical_of_row == canonical
+                {
+                    matched = Some(matched.map_or(record.ordinal, |m| m.max(record.ordinal)));
                 }
             }
             if let Some(floor) = matched {

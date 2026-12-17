@@ -1275,7 +1275,7 @@ impl Relay {
             &coverage,
             scope,
             kind,
-            &[item.destination.clone()],
+            std::slice::from_ref(&item.destination),
         );
         if matches!(outcome, AnswerCommitOutcome::Committed) {
             owner.record_answer(
@@ -2387,7 +2387,7 @@ impl Relay {
         let armed = self.hints[kind.index()]
             .route
             .as_ref()
-            .map_or(true, |route| route.consume(generation));
+            .is_none_or(|route| route.consume(generation));
         if !armed {
             return;
         }

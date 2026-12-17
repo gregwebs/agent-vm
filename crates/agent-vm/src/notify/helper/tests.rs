@@ -2611,15 +2611,14 @@ async fn fixed_declaration_mixed_post_ack_retry_counts_only_new_owed_attempt() {
                 .unwrap_or(0);
             let witness = session
                 .surface_presentation(crate::refusal::announcement::Surface::Desktop, &id)
-                .map(|entry| match &entry.presentation {
+                .and_then(|entry| match &entry.presentation {
                     crate::refusal::announcement::RowPresentation::Presented(p) => {
                         Some(p.witness_ordinal)
                     }
                     _ => None,
-                })
-                .flatten();
+                });
             (
-                session.projection_active() == false,
+                !session.projection_active(),
                 crate::refusal::announcement::counters::PROJECTION_ENTER.get(),
                 crate::refusal::announcement::counters::SELECTION_ENTER.get(),
                 crate::refusal::announcement::counters::FIXED_DERIVATION.get(),
@@ -5902,6 +5901,7 @@ fn assert_zero_projection_spies(context: &str) {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn unmarked_cold_admission_zero_authority_derivations() {
     let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
         .lock()
@@ -6025,6 +6025,7 @@ async fn unmarked_cold_admission_zero_authority_derivations() {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_ack_retry_zero_projection_and_derivation_only_at_admission_receipt()
 {
     let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
@@ -6195,6 +6196,7 @@ async fn cold_fixed_declaration_ack_retry_zero_projection_and_derivation_only_at
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_lag_final_zero_projection() {
     let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
         .lock()
@@ -6987,8 +6989,8 @@ async fn legacy_staged_becomes_affected_during_spawn() {
         !text.contains("staged.example") && !text.contains("203.0.113.10"),
         "cut staged Legacy row never sent: {text}"
     );
-    assert_eq!(
-        bench.refusals.with_session(|session| {
+    assert!(
+        !bench.refusals.with_session(|session| {
             session
                 .book()
                 .unwrap()
@@ -6996,7 +6998,6 @@ async fn legacy_staged_becomes_affected_during_spawn() {
                 .values()
                 .any(|state| matches!(state, AttemptState::Staged { .. }))
         }),
-        false,
         "released op leaves no staged attempt"
     );
     helper.send(posted(seq_of(&post), true));
@@ -9616,6 +9617,7 @@ async fn cold_activation_keeps_desktop_observed_unsettled_debt() {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_mixed_post_ack_retry_owed_only_no_projection() {
     use crate::refusal::announcement::{AnswerKind, Surface};
     let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
