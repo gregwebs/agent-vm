@@ -383,7 +383,7 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
                     assert_eq!(label, cut, "{size}: the first declarer's label");
                     assert_eq!(*clipped, tool.len() != cut.len(), "{size}: clipping");
                 }
-                WireSource::Session { .. } => {
+                WireSource::Session { .. } | WireSource::Project { .. } => {
                     unreachable!("v4 page carries tool sources only")
                 }
             }

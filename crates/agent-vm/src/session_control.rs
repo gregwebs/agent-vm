@@ -296,6 +296,7 @@ impl LiveSession {
     /// visible name if any later step unwinds or fails. A pre-handoff unwind
     /// guarantees that unlink only, not socket-last order relative to the outer
     /// image and credential resources.
+    #[cfg(test)]
     pub(crate) fn start_with(
         session: &ProjectSession,
         ignores: crate::ignores::DeclaredIgnores,
@@ -304,7 +305,24 @@ impl LiveSession {
             crate::effective_egress::EgressNarrowing,
         ),
     ) -> Self {
-        Self::start_with_probe(session, ignores, prepare, None)
+        Self::start_with_prepared(session, move || {
+            let (allowances, narrowing) = prepare();
+            (allowances, narrowing, ignores)
+        })
+    }
+
+    /// Like [`Self::start_with`], but the prepare closure returns the launch's
+    /// final ignore set: declared ignores plus adopted project-store records,
+    /// read after the socket is published with the allowance store.
+    pub(crate) fn start_with_prepared(
+        session: &ProjectSession,
+        prepare: impl FnOnce() -> (
+            Arc<crate::allowances::LiveAllowances>,
+            crate::effective_egress::EgressNarrowing,
+            crate::ignores::DeclaredIgnores,
+        ),
+    ) -> Self {
+        Self::start_with_probe(session, prepare, None)
     }
 
     #[cfg(test)]
@@ -318,17 +336,24 @@ impl LiveSession {
     ) -> (Self, ConnectionDropObserver) {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         (
-            Self::start_with_probe(session, ignores, prepare, Some(sender)),
+            Self::start_with_probe(
+                session,
+                move || {
+                    let (allowances, narrowing) = prepare();
+                    (allowances, narrowing, ignores)
+                },
+                Some(sender),
+            ),
             ConnectionDropObserver { receiver },
         )
     }
 
     fn start_with_probe(
         session: &ProjectSession,
-        ignores: crate::ignores::DeclaredIgnores,
         prepare: impl FnOnce() -> (
             Arc<crate::allowances::LiveAllowances>,
             crate::effective_egress::EgressNarrowing,
+            crate::ignores::DeclaredIgnores,
         ),
         probe: Option<ConnectionDropProbe>,
     ) -> Self {
@@ -340,7 +365,7 @@ impl LiveSession {
             socket: false,
         };
         let outcome = Self::bind_outcome(&path, info);
-        let (allowances, narrowing) = prepare();
+        let (allowances, narrowing, ignores) = prepare();
         match outcome {
             BindingOutcome::Published {
                 dir,

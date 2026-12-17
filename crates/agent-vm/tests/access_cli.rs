@@ -646,6 +646,8 @@ mod control_socket {
         /// The `v: 4` `ignores` page. Empty means "no answer at all", which is
         /// how a launcher that predates the operation answers.
         pub ignores: String,
+        /// The `v: 5` session-ignore answer.
+        pub ignore: String,
         pub grant: String,
         pub revoke: String,
         /// The `v: 5` `revoke-record` answer.
@@ -774,6 +776,8 @@ mod control_socket {
             &replies.allowances
         } else if line.contains("\"op\":\"egress\"") {
             &replies.egress
+        } else if line.contains("\"op\":\"ignore\"") {
+            &replies.ignore
         } else if line.contains("\"op\":\"ignores\"") {
             // Matched before the revoke fallback on purpose: an operation this
             // fixture does not know must not be answered with another one's reply.
@@ -919,6 +923,7 @@ fn replies(now: i64, socket: bool, ended: bool, grant: &str, revoke: &str) -> Re
         egress: String::new(),
         // No answer at all: a launcher that speaks no `v: 4`.
         ignores: String::new(),
+        ignore: String::new(),
         grant: grant.to_owned(),
         revoke: revoke.to_owned(),
         revoke_record: String::new(),
@@ -1812,6 +1817,7 @@ fn the_action_column_command_runs_as_printed_and_the_next_table_reports_it() {
             revoke_record_project: None,
             grant_records: None,
             ignores: String::new(),
+            ignore: String::new(),
         },
     );
 
@@ -3066,4 +3072,88 @@ fn boot_pending_with_removed_record_says_live_revoke_not_applied() {
     assert!(!text.contains("nothing changed"), "{text}");
     assert_eq!(request_ops(&fake), ["list", "revoke-record"]);
     assert!(!store_carries(&authority, &project, DESTINATION));
+}
+
+/// #917 through the process boundary: `access ignore <ID> --project` writes the
+/// store at `$HOME/.config/agent-vm/ignores.json`, keyed by the project path's
+/// SHA-256, and only after the launcher accepts the mutation.
+#[test]
+fn ignore_project_cli_writes_home_store_after_launcher_accepts() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let state = root.path().join("state");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let now = now_ms();
+    let dir = sessions_dir(&state, &project);
+    let mut row: serde_json::Value =
+        serde_json::from_str(&session_line(SESSION_ID, now, true, false)).unwrap();
+    row["entries"][0]["key"]["destination"] = serde_json::json!({
+        "variant": "host", "protocol": "tcp", "name": "wire.example", "port": 443
+    });
+    row["entries"][0]["layer"] = serde_json::json!("tenant");
+    row["entries"][0]["last_site"] = serde_json::json!("tls-sni");
+    row["entries"][0]["name"] = serde_json::json!({
+        "name": "wire.example", "source": "sni", "truncated": false
+    });
+    write_session_log(&dir, &row.to_string());
+    let record_id = "ab".repeat(16);
+    let reply = serde_json::json!({
+        "reply": "ignore",
+        "v": 5,
+        "result": {
+            "result": "applied",
+            "destination": "wire.example",
+            "record_id": record_id,
+            "generation": 1,
+        }
+    })
+    .to_string();
+    let fake = FakeSession::start(
+        &dir,
+        SESSION_ID,
+        Replies {
+            list: format!("{{\"reply\":\"session\",\"v\":1,\"session\":{row}}}"),
+            ignore: reply,
+            ..replies(now, true, false, "", "")
+        },
+    );
+    let out = run(
+        &home,
+        &state,
+        &project,
+        &["access", "ignore", REFUSAL_ID, "--project"],
+    );
+    let text = stdout(&out);
+    let problems = stderr(&out);
+    assert!(out.status.success(), "stdout: {text}\nstderr: {problems}");
+    assert!(
+        text.contains("project ignore wire.example recorded"),
+        "{text}"
+    );
+    fake.request_at("ignore", 5);
+    let store = home.join(".config/agent-vm/ignores.json");
+    let meta = std::fs::metadata(&store).expect("the home store exists");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(value["v"], 1);
+    let record = &value["records"][0];
+    assert_eq!(record["destination"], "wire.example");
+    assert_eq!(
+        record["path"],
+        project.canonicalize().unwrap().to_string_lossy().as_ref()
+    );
+    assert_eq!(record["project"], digest_of(&project));
+    assert!(project_ignore_lock_for_test(&home).exists());
+
+    // A second project under the same HOME reads its own digest and sees nothing.
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_ne!(digest_of(&project), digest_of(&other));
+}
+
+fn project_ignore_lock_for_test(home: &Path) -> PathBuf {
+    home.join(".config/agent-vm/ignores.lock")
 }

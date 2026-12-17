@@ -120,8 +120,9 @@ crates/agent-vm/src/
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
 ├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
-│   ├── listing.rs          #   the bounded `ignores` page (v4 tool-only, v5 with session source) and its validation (#904 PR 1, #916)
-│   └── session.rs          #   session-only ignore table, fresh RecordId fence history, bounded observed rings (#916)
+│   ├── listing.rs          #   the bounded `ignores` page (v4 tool-only, v5 with session/project sources) and its validation (#904, #916, #917)
+│   ├── session.rs          #   session-only ignore table, fresh RecordId fence history, bounded observed rings (#916)
+│   └── store.rs            #   project ignore store: reads/validates ignores.json, separate lock, atomic refuse-on-damage writer (#917)
 ├── session_control.rs      # the per-session control socket, protocol v1–v5, strict discover_revoke, discovery (ADR-0064, ADR-0066, ADR-0088)
 │   ├── client.rs           #   synchronous std Unix-socket client used by `access` (#879)
 │   ├── access.rs           #   session state/offer/roster model, refusal actions, report types; allow/revoke orchestration

@@ -109,6 +109,10 @@ pub(crate) enum SessionIgnoreResult {
         tool: String,
         source: String,
     },
+    Project {
+        destination: String,
+        record_id: String,
+    },
     NotIgnorable {
         destination: String,
         reason: String,
@@ -149,6 +153,10 @@ pub(crate) enum SessionUnignoreResult {
         destination: String,
         tool: String,
         source: String,
+    },
+    Project {
+        destination: String,
+        record_id: String,
     },
     Ending {
         destination: String,
@@ -305,6 +313,12 @@ impl SessionIgnoreTable {
                 source: declared_ignore.source.label(),
             };
         }
+        if let Some(project) = declared.project_record(name) {
+            return SessionIgnoreResult::Project {
+                destination,
+                record_id: project.record_id.as_str().to_owned(),
+            };
+        }
         if let Some(observed) = self.observed_record(name, record_id) {
             if observed.kind == ObservedKind::Add
                 && observed.outcome == ObservedOutcome::Applied
@@ -389,6 +403,12 @@ impl SessionIgnoreTable {
                 destination,
                 tool: declared_ignore.tool.clone(),
                 source: declared_ignore.source.label(),
+            };
+        }
+        if let Some(project) = declared.project_record(name) {
+            return SessionUnignoreResult::Project {
+                destination,
+                record_id: project.record_id.as_str().to_owned(),
             };
         }
         if let Some(observed) = self.observed_record(name, record_id) {
@@ -490,24 +510,31 @@ impl SessionIgnoreTable {
             Some(after) => std::ops::Bound::Excluded(after),
             None => std::ops::Bound::Unbounded,
         };
-        let mut names: BTreeMap<IgnoredName, (Option<&str>, Option<&RecordId>)> = BTreeMap::new();
+        type PageSlot<'a> = (Option<&'a str>, Option<&'a RecordId>, Option<&'a RecordId>);
+        let mut names: BTreeMap<IgnoredName, PageSlot<'_>> = BTreeMap::new();
         for (name, declared_ignore) in declared.iter() {
             names
                 .entry(name.clone())
                 .and_modify(|slot| slot.0 = Some(declared_ignore.tool.as_str()))
-                .or_insert((Some(declared_ignore.tool.as_str()), None));
+                .or_insert((Some(declared_ignore.tool.as_str()), None, None));
+        }
+        for (name, project) in declared.project_iter() {
+            names
+                .entry(name.clone())
+                .and_modify(|slot| slot.2 = Some(&project.record_id))
+                .or_insert((None, None, Some(&project.record_id)));
         }
         for (name, entry) in self.entries.iter() {
             if let Some(active) = &entry.active {
                 names
                     .entry(name.clone())
                     .and_modify(|slot| slot.1 = Some(active))
-                    .or_insert((None, Some(active)));
+                    .or_insert((None, Some(active), None));
             }
         }
         let mut rows = Vec::new();
         let mut more = false;
-        for (name, (tool, active)) in names.range((start, std::ops::Bound::Unbounded)) {
+        for (name, (tool, active, project)) in names.range((start, std::ops::Bound::Unbounded)) {
             if rows.len() == PAGE_NAMES {
                 more = true;
                 break;
@@ -518,6 +545,11 @@ impl SessionIgnoreTable {
                 sources.push(WireSource::Tool {
                     label: label.to_owned(),
                     clipped: label.len() != tool.len(),
+                });
+            }
+            if let Some(project) = project {
+                sources.push(WireSource::Project {
+                    record_id: project.as_str().to_owned(),
                 });
             }
             if let Some(active) = active {
@@ -533,7 +565,7 @@ impl SessionIgnoreTable {
         IgnorePage {
             session: session.clone(),
             generation: self.generation,
-            capabilities: vec!["session-ignore".to_owned()],
+            capabilities: vec!["session-ignore".to_owned(), "project-ignore".to_owned()],
             rows,
             more,
         }
@@ -803,7 +835,10 @@ mod tests {
         let session = crate::refusal::SessionId::parse("0123abcd").expect("a session id");
         let page = table.page(&session, &declared, None);
         assert_eq!(page.generation, 2);
-        assert_eq!(page.capabilities, vec!["session-ignore".to_owned()]);
+        assert_eq!(
+            page.capabilities,
+            vec!["session-ignore".to_owned(), "project-ignore".to_owned()]
+        );
         let names: Vec<&str> = page.rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, vec!["a.example", "both.example", "session.example"]);
         assert_eq!(

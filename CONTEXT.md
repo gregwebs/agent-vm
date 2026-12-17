@@ -1422,6 +1422,19 @@ directory: a path replaced by a symlink to a live directory is followed and
 reported as a project, a dangling link is an orphan, and a path that cannot be
 inspected at all is `unknown`, never asserted gone.
 
+**Project ignore record**: the display-side file one project's project-scoped
+ignores are read from: `~/.config/agent-vm/ignores.json`, keyed like the project
+allowance record by the full SHA-256 of the project's canonical path, written
+under `ignores.lock` by `agent-vm access ignore --project` and removed by
+`access unignore --project` (or default unignore). Each record carries a fresh
+32-hex `record_id` used to join a running launch's adopted project source
+against the store; timestamps are display-only. It is never egress authority: a
+damaged or unreadable file is not applied, is named once, and is never rewritten,
+so every refusal stays announced. A launch adopts the project's records beside
+its declared `ignore_egress` marks; removing a row from the store does not
+change a running session's adopted copy until relaunch. See
+[ADR-0088](docs/adr/0088-ignored-destinations.md).
+
 **Recorded, admissible, applied**: the three levels of "an allowance covers this
 refusal", kept apart everywhere. **Recorded** — a usable record for this project
 names the destination, by a conservative syntactic query (`covers`); the only
