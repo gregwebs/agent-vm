@@ -1544,6 +1544,7 @@ use crate::allowances::apply::{
     WireAllowance,
 };
 use crate::refusal::feed::LiveRefusals;
+use crate::session::ProjectSession;
 use std::sync::{Arc, Mutex};
 
 /// One project directory a live controller can own.
@@ -2351,7 +2352,10 @@ async fn revoke_names_only_what_the_policy_still_allows() {
             still_effective,
             ..
         } => {
-            assert!(!still_effective, "nothing admits it");
+            assert!(
+                !still_effective,
+                "row:revoke-still-effective-configured nothing admits it"
+            );
             assert_eq!(revision, None);
         }
         other => panic!("{other:?}"),
@@ -3998,7 +4002,7 @@ async fn abandoned_controller_keeps_late_authorized_project_prompt_recording() {
             scope: AllowanceScope::Session,
             reason: UnconfirmedReason::SessionEnding,
         },
-        "an abandoned controller refuses a fresh revoke"
+        "row:abandonment-ignored-by-socket-revoke an abandoned controller refuses a fresh revoke"
     );
 
     let (feed_a, id_a, _) = feed_with_refusal("203.0.113.67", 443);
@@ -4201,4 +4205,618 @@ async fn abandonment_at_write_admission_refuses_deferred_project_write() {
         "no project record exists: {:?}",
         destinations(&view)
     );
+}
+
+// ---------------------------------------------------------------------------
+// #875: serialized live revoke
+// ---------------------------------------------------------------------------
+
+async fn send_request_line(path: &Path, line: &str) -> tokio::net::UnixStream {
+    use tokio::io::AsyncWriteExt as _;
+    let mut stream = tokio::net::UnixStream::connect(path)
+        .await
+        .expect("a connection to the session");
+    stream
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .expect("the request is written");
+    stream.flush().await.expect("the request is flushed");
+    stream
+}
+
+fn v5_request(
+    allowed: &Arc<LiveAllowances>,
+    session: &crate::refusal::SessionId,
+    destination: &Allowance,
+    scope: crate::allowances::RevokeRecordScope,
+) -> String {
+    let store = allowed.store_identity();
+    serde_json::json!({
+        "v": 5,
+        "op": "revoke-record",
+        "session": session.as_str(),
+        "store": store.as_ref().map(|identity| identity.as_str()),
+        "destination": destination.to_string(),
+        "scope": scope.to_string(),
+    })
+    .to_string()
+}
+
+fn start_probed_session(
+    root: &Path,
+    project: &ProjectDir,
+    controller: Arc<LiveAllowances>,
+) -> (
+    crate::session_control::LiveSession,
+    crate::session_control::ConnectionDropObserver,
+    ProjectSession,
+) {
+    let session = ProjectSession::at_state_root(project, root);
+    let (live, observer) = crate::session_control::LiveSession::start_with_drop_probe(
+        &session,
+        crate::ignores::DeclaredIgnores::default(),
+        || {
+            (
+                Arc::clone(&controller),
+                crate::effective_egress::EgressNarrowing::default(),
+            )
+        },
+    );
+    (live, observer, session)
+}
+
+fn session_socket(session: &ProjectSession, id: &crate::refusal::SessionId) -> PathBuf {
+    session.sessions_dir().join(format!("{}.sock", id.as_str()))
+}
+
+#[tokio::test]
+async fn revoke_record_deletes_project_record_and_revokes_live_entry() {
+    let project = live_project("revoke-record-completed");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(&project, store.clone(), live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = Allowance::parse("tcp://[203.0.113.10/32]:443").unwrap();
+    let applied = controller
+        .grant(
+            Some(&destination.to_string()),
+            AllowanceScope::Project,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(applied, GrantResult::Applied { revision: 2, .. }),
+        "{applied:?}"
+    );
+    assert_eq!(recorder.calls(), 1);
+    let record = ProjectRecord::new(store.clone(), &project);
+    assert!(record.forget(&destination).await.is_ok());
+    // Re-seed directly so the delete is observable independently of the grant.
+    record.record(&destination, 1_500).await.unwrap();
+    let outcome = controller
+        .revoke_record(&destination, crate::allowances::RevokeRecordScope::Project)
+        .await;
+    match &outcome {
+        crate::allowances::RevokeRecordOutcome::Completed { removed, result } => {
+            assert_eq!(
+                *removed,
+                crate::allowances::RemovedRecord::Removed,
+                "row:revoke-record-skips-store-delete the receipt says Removed"
+            );
+            assert!(
+                matches!(
+                    result,
+                    RevokeResult::Revoked {
+                        revision: Some(3),
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        other => panic!("row:revoke-record-skips-store-delete {other:?}"),
+    }
+    assert_eq!(recorder.calls(), 2, "the live revoke swapped once");
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert!(
+        view.allowances().entries().is_empty(),
+        "row:revoke-record-skips-store-delete the record is gone"
+    );
+    let snapshot = controller.snapshot();
+    assert!(
+        snapshot.project.is_empty() && snapshot.session.is_empty(),
+        "{snapshot:?}"
+    );
+
+    // Absent record and scope All.
+    let second = controller
+        .revoke_record(&destination, crate::allowances::RevokeRecordScope::All)
+        .await;
+    match second {
+        crate::allowances::RevokeRecordOutcome::Completed { removed, result } => {
+            assert_eq!(removed, crate::allowances::RemovedRecord::Absent);
+            assert!(
+                matches!(
+                    result,
+                    RevokeResult::NotInSession {
+                        scope: AllowanceScope::All,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        recorder.calls(),
+        2,
+        "an absent record and absent entry swap nothing"
+    );
+
+    // Durable deletion survives ending/abandonment as an intentional exception.
+    record.record(&destination, 2_000).await.unwrap();
+    let submitter: crate::allowances::AllowanceNoticeSubmitter = Arc::new(|_| {});
+    controller.end_mutations_and_settle(&submitter).await;
+    let ending = controller
+        .revoke_record(&destination, crate::allowances::RevokeRecordScope::Project)
+        .await;
+    match ending {
+        crate::allowances::RevokeRecordOutcome::Completed { removed, result } => {
+            assert_eq!(removed, crate::allowances::RemovedRecord::Removed);
+            assert!(
+                matches!(
+                    result,
+                    RevokeResult::Unconfirmed {
+                        reason: UnconfirmedReason::SessionEnding,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert!(view.allowances().entries().is_empty());
+    let identity = controller
+        .store_identity()
+        .expect("a ready store has an identity");
+    assert!(identity.as_str().starts_with("v1:"));
+    assert_eq!(
+        identity,
+        crate::allowances::StoreIdentity::of_dir(root.path())
+    );
+}
+
+#[tokio::test]
+async fn revoke_record_store_refusal_does_no_live_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = live_project("revoke-record-refusal");
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("untrusted-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(&store_dir);
+    let controller = LiveAllowances::new(&project, store, live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = Allowance::parse("tcp://[203.0.113.11/32]:443").unwrap();
+    let applied = controller
+        .grant(
+            Some(&destination.to_string()),
+            AllowanceScope::Session,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(applied, GrantResult::Applied { revision: 2, .. }),
+        "{applied:?}"
+    );
+    let before = controller.snapshot();
+    let calls = recorder.calls();
+    let outcome = controller
+        .revoke_record(&destination, crate::allowances::RevokeRecordScope::All)
+        .await;
+    match outcome {
+        crate::allowances::RevokeRecordOutcome::RecordRefused { message } => {
+            assert!(message.contains("not trusted"), "{message}");
+        }
+        other => panic!(
+            "row:revoke-record-revokes-after-store-refusal expected RecordRefused, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        controller.snapshot(),
+        before,
+        "row:revoke-record-revokes-after-store-refusal the live table is unchanged"
+    );
+    assert_eq!(
+        recorder.calls(),
+        calls,
+        "no updater call after a store refusal"
+    );
+}
+
+#[tokio::test]
+async fn revoke_record_stopped_writer_outcome() {
+    let project = live_project("revoke-record-stopped");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(&project, store, live_plan(&[], false), &[]);
+    let destination = Allowance::parse("tcp://[203.0.113.12/32]:443").unwrap();
+    controller.arm_stopped_forget_for_tests("injected stop");
+    let outcome = controller
+        .revoke_record(&destination, crate::allowances::RevokeRecordScope::Project)
+        .await;
+    match outcome {
+        crate::allowances::RevokeRecordOutcome::Stopped { message } => {
+            assert!(
+                message.contains("project allowance write stopped"),
+                "{message}"
+            );
+        }
+        other => {
+            panic!("row:revoke-record-stopped-becomes-refusal expected Stopped, got {other:?}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_allow_project_and_revoke_project_serialize_under_op_lock() {
+    let project = live_project("serialize-lock");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(root.path());
+    let controller = LiveAllowances::new(&project, store.clone(), live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = Allowance::parse("tcp://[203.0.113.13/32]:443").unwrap();
+
+    let mut dispatch_gate = controller.arm_grant_dispatch_admission_gate_for_tests();
+    let mut probe = controller.observe_revoke_record_for_tests();
+    let granting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        let destination = destination.to_string();
+        async move {
+            controller
+                .grant(Some(&destination), AllowanceScope::Project, 1_000)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.wait_entered())
+        .await
+        .expect("the project grant owns op_lock");
+    let revoking = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        let destination = destination.clone();
+        async move {
+            controller
+                .revoke_record(&destination, crate::allowances::RevokeRecordScope::Project)
+                .await
+        }
+    });
+    let first = tokio::time::timeout(Duration::from_secs(2), probe.events.recv())
+        .await
+        .expect("a revoke event before the watchdog")
+        .expect("the event stream stays open");
+    assert!(
+        matches!(first, crate::allowances::RevokeEvent::LockPending),
+        "row:revoke-record-skips-op-lock row:revoke-record-deletes-before-op-lock expected LockPending first, got {first:?}"
+    );
+    assert!(
+        !probe.deleted.load(std::sync::atomic::Ordering::SeqCst),
+        "row:revoke-record-deletes-before-op-lock the record is not deleted before the lock"
+    );
+    assert!(
+        probe.completed.borrow().is_none(),
+        "the revoke did not complete before the lock was released"
+    );
+    dispatch_gate.release();
+    let granted = tokio::time::timeout(Duration::from_secs(5), granting)
+        .await
+        .expect("the grant completes")
+        .unwrap();
+    assert!(
+        matches!(granted, GrantResult::Applied { .. }),
+        "{granted:?}"
+    );
+    let deleted = tokio::time::timeout(Duration::from_secs(2), probe.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(deleted, crate::allowances::RevokeEvent::Deleted),
+        "{deleted:?}"
+    );
+    let completed = tokio::time::timeout(Duration::from_secs(5), probe.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match completed {
+        crate::allowances::RevokeEvent::Completed(
+            crate::allowances::RevokeRecordOutcome::Completed { removed, .. },
+        ) => assert_eq!(removed, crate::allowances::RemovedRecord::Removed),
+        other => panic!("{other:?}"),
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(5), revoking)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::allowances::RevokeRecordOutcome::Completed { .. }
+    ));
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert!(view.allowances().entries().is_empty(), "the record is gone");
+    assert!(controller.snapshot().project.is_empty());
+
+    // Sequential revoke-then-grant leaves the record present as a later grant.
+    let later = controller
+        .grant(
+            Some(&destination.to_string()),
+            AllowanceScope::Project,
+            2_000,
+        )
+        .await;
+    assert!(matches!(later, GrantResult::Applied { .. }), "{later:?}");
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(
+        view.allowances().entries().len(),
+        1,
+        "a later grant re-records"
+    );
+}
+
+#[tokio::test]
+async fn revoke_record_survives_connection_abort_and_keeps_op_lock() {
+    let project = live_project("revoke-abort");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+    let handle = store.clone();
+    let controller = LiveAllowances::new(&project, store.clone(), live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = Allowance::parse("tcp://[203.0.113.30/32]:443").unwrap();
+    let record = ProjectRecord::new(store, &project);
+    record.record(&destination, 1_000).await.unwrap();
+    let baseline = handle.record_writes_for_tests();
+
+    let (live, mut observer, session) =
+        start_probed_session(root.path(), &project, Arc::clone(&controller));
+    let id = live.id().clone();
+    let socket = session_socket(&session, &id);
+    let refusals = live.refusals().expect("a live refusal feed");
+    let mut refusal = refusal_record("203.0.113.30", 443);
+    refusal.t = chrono::DateTime::from_timestamp_millis(crate::refusal::feed::now_ms()).unwrap();
+    let mut dirty = false;
+    assert!(
+        refusals
+            .ingest(&refusal, &mut dirty, crate::refusal::feed::now_ms())
+            .is_some()
+    );
+    let refusal_id = refusals.snapshot().entries[0].id.clone();
+
+    let mut gate = controller.arm_writer_gate_for_tests(WriterKind::Forget);
+    let probe = controller.observe_revoke_record_for_tests();
+    let mut completed = probe.completed.clone();
+    let _request_stream = send_request_line(
+        &socket,
+        &v5_request(
+            &controller,
+            &id,
+            &destination,
+            crate::allowances::RevokeRecordScope::Project,
+        ),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the blocking forget writer was entered");
+    drop(live);
+    let handler_cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        observer.wait_for(crate::session_control::HandlerOp::RevokeRecord),
+    )
+    .await
+    .expect("the v5 connection handler cancellation watchdog");
+    assert!(
+        handler_cancelled,
+        "the v5 connection handler drop event was missing before EOF"
+    );
+
+    let mut pending = controller.observe_prompt_lock_pending_for_tests();
+    let mut prompting = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        let refusals = Arc::clone(&refusals);
+        let refusal_id = refusal_id.clone();
+        async move {
+            controller
+                .grant_unless_answered(
+                    &refusals,
+                    &refusal_id,
+                    AllowanceScope::Project,
+                    crate::refusal::feed::now_ms(),
+                )
+                .await
+        }
+    });
+    let pending_seen = tokio::select! {
+        seen = pending.wait() => seen,
+        result = &mut prompting => {
+            panic!(
+                "row:revoke-record-not-detached prompt grant made progress while the revoke still held op_lock: {result:?}"
+            );
+        }
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            panic!("watchdog: neither prompt lock-pending nor completion arrived");
+        }
+    };
+    assert!(
+        pending_seen,
+        "the prompt lock-pending event was missing before EOF"
+    );
+    assert_eq!(
+        handle.record_writes_for_tests(),
+        baseline,
+        "the prompt grant wrote while the revoke still held op_lock"
+    );
+    gate.release();
+    let writer_finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        gate.wait_finished(WriterKind::Forget),
+    )
+    .await
+    .expect("the forget writer completion watchdog");
+    assert!(
+        writer_finished,
+        "the gated forget writer completion event was missing before EOF"
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        completed.wait_for(|value| value.is_some()),
+    )
+    .await
+    .expect("the detached revoke completes")
+    .unwrap()
+    .clone()
+    .unwrap();
+    match &outcome {
+        crate::allowances::RevokeRecordOutcome::Completed { removed, result } => {
+            assert_eq!(*removed, crate::allowances::RemovedRecord::Removed);
+            assert!(
+                matches!(
+                    result,
+                    RevokeResult::Unconfirmed {
+                        reason: UnconfirmedReason::SessionEnding,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let prompted = tokio::time::timeout(Duration::from_secs(5), prompting)
+        .await
+        .expect("the prompt grant completion watchdog")
+        .unwrap();
+    assert!(
+        matches!(prompted, crate::allowances::PromptGrant::Reached(_)),
+        "{prompted:?}"
+    );
+    assert_eq!(
+        handle.record_writes_for_tests(),
+        baseline + 1,
+        "the later authorized prompt grant recorded once"
+    );
+    let view = ProjectView::at_dir_for_tests(&root.path().join("store"), &ProjectId::of(&project));
+    assert_eq!(
+        view.allowances().entries().len(),
+        1,
+        "the later prompt grant's record stands"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_predecessor_grant_can_survive_later_revoke() {
+    let project = live_project("cancelled-predecessor");
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+    let handle = store.clone();
+    let controller = LiveAllowances::new(&project, store.clone(), live_plan(&[], false), &[]);
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+    let destination = Allowance::parse("tcp://[203.0.113.31/32]:443").unwrap();
+
+    let (live, mut observer, session) =
+        start_probed_session(root.path(), &project, Arc::clone(&controller));
+    let id = live.id().clone();
+    let socket = session_socket(&session, &id);
+    let mut probe = controller.observe_revoke_record_for_tests();
+    let mut completed = probe.completed.clone();
+    let mut gate = controller.arm_writer_gate_for_tests(WriterKind::Record);
+
+    let grant = serde_json::json!({
+        "v": 2,
+        "op": "grant",
+        "destination": destination.to_string(),
+        "scope": "project",
+    })
+    .to_string();
+    let _grant_stream = send_request_line(&socket, &grant).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+        .await
+        .expect("the v2 grant writer is blocked before the file lock");
+    let revoke_line = v5_request(
+        &controller,
+        &id,
+        &destination,
+        crate::allowances::RevokeRecordScope::Project,
+    );
+    let _revoke_stream = send_request_line(&socket, &revoke_line).await;
+    let first = tokio::time::timeout(Duration::from_secs(2), probe.events.recv())
+        .await
+        .expect("the revoke task reports lock pending")
+        .unwrap();
+    assert!(
+        matches!(first, crate::allowances::RevokeEvent::LockPending),
+        "{first:?}"
+    );
+    drop(live);
+    let grant_handler_cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        observer.wait_for(crate::session_control::HandlerOp::Grant),
+    )
+    .await
+    .expect("the v2 grant handler cancellation watchdog");
+    assert!(
+        grant_handler_cancelled,
+        "the v2 grant handler drop event was missing before EOF"
+    );
+    let completed_outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        completed.wait_for(|value| value.is_some()),
+    )
+    .await
+    .expect("the v5 revoke completes while the grant writer is still gated")
+    .unwrap()
+    .clone()
+    .unwrap();
+    match &completed_outcome {
+        crate::allowances::RevokeRecordOutcome::Completed { removed, result } => {
+            assert_eq!(*removed, crate::allowances::RemovedRecord::Absent);
+            assert!(
+                matches!(
+                    result,
+                    RevokeResult::Unconfirmed {
+                        reason: UnconfirmedReason::SessionEnding,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    gate.release();
+    let record_finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        gate.wait_finished(WriterKind::Record),
+    )
+    .await
+    .expect("the record writer completion watchdog");
+    assert!(
+        record_finished,
+        "the gated record writer completion event was missing before EOF"
+    );
+    let final_record = ProjectRecord::new(store, &project);
+    let view = ProjectView::at_dir_for_tests(&root.path().join("store"), &ProjectId::of(&project));
+    assert_eq!(
+        view.allowances().entries().len(),
+        1,
+        "the cancelled predecessor's grant landed last"
+    );
+    assert!(final_record.store_identity().is_some());
+    let _ = handle;
 }

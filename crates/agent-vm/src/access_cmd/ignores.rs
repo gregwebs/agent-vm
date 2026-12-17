@@ -13,13 +13,12 @@
 use anyhow::{Context as _, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    Candidate, Row, SessionState, candidates, escape, parse_session_flag, socket_of, write_columns,
-};
+use super::{SessionState, escape, parse_session_flag, socket_of, write_columns};
 use crate::effective_egress::{EffectiveEgress, RowDestination, RowPorts, RowStatus};
 use crate::ignores::{AdoptedIgnore, IgnoredName};
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
+use crate::session_control::access::{Candidate, SessionRoster};
 use crate::session_control::{Discovery, IgnoresAnswer, ProbeIssue};
 
 const HOST_ONLY: &str =
@@ -61,7 +60,7 @@ pub(super) enum Coverage {
 
 pub(super) fn run_ignores(
     dir: Option<&SessionsDir>,
-    sessions: &[Row],
+    roster: &SessionRoster,
     discovery: &Discovery,
     args: &super::IgnoresArgs,
     out: &mut impl std::io::Write,
@@ -79,7 +78,7 @@ pub(super) fn run_ignores(
     if let Some(notice) = &discovery.directory_notice {
         writeln!(err, "warning: {notice}").context("writing the directory notice")?;
     }
-    let candidates = candidates(sessions, discovery);
+    let candidates = roster.candidates(discovery);
     match &wanted {
         Some(wanted) => select_one(dir, discovery, &candidates, wanted, out, err),
         None => report_all(dir, discovery, &candidates, out, err),

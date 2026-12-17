@@ -1406,7 +1406,14 @@ _Avoid_: "all egress", "allow list".
 canonical path, with each record's `path` column as that digest's preimage. It is
 written by `agent-vm access allow --project` and deleted by `agent-vm access
 revoke` in 0.7.45, under `allowances.lock`; the writer refuses to replace a file
-it cannot decode, so a hand-edited or damaged file is never reset. It is an
+it cannot decode, so a hand-edited or damaged file is never reset. For a running
+reachable session, project/all revoke deletes the record inside the controller's
+`op_lock` through the protocol-v5 `revoke-record` operation, bound to the selected
+8-hex SID and a SHA-256 fingerprint of the store-directory spelling; direct
+deletion offline is allowed only when the strict observation is healthy with no
+live writer or unresolved peer (or the project/path-bound absent `SessionsDir::open
+Ok(None)` case). Session allowance semantics are unchanged: memory only, never
+persisted. It is an
 **authority** store, so it refuses rather than heals: an unusable file is not
 applied, is named once, and leaves the launch with its configured authority. The only launch refusals it adds
 are the guard's — a hard link (`nlink != 1`), or a file the guard cannot inspect.

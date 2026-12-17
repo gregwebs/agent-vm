@@ -72,6 +72,19 @@ impl ProjectSession {
         })
     }
 
+    /// The same session layout under an explicit state root, for tests that
+    /// cannot set a process-wide environment variable.
+    #[cfg(test)]
+    pub(crate) fn at_state_root(project: &ProjectDir, state_root: &Path) -> Self {
+        let project_hash = project.digest_hex()[..12].to_owned();
+        Self {
+            project_dir: project.path().to_owned(),
+            state_dir: state_root.join(&project_hash),
+            project_hash,
+            sandbox_name: format!("agent-vm-test-{}", std::process::id()),
+        }
+    }
+
     /// Move a pre-#96 real `<state>/home/.pi` directory to `<state>/pi`, once.
     ///
     /// Before #96 the non-root guest HOME (`<state>/home`, persistent) held

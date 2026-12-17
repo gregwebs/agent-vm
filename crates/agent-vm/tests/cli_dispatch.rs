@@ -742,7 +742,14 @@ fn access_live_operations_use_the_sync_socket_with_zero_records() {
     );
     h.assert_no_load_or_runtime("access ignores");
 
-    let out = h.run(&["access", "revoke", DESTINATION, "--session", SESSION_ID]);
+    let out = h.run(&[
+        "access",
+        "revoke",
+        DESTINATION,
+        "--session",
+        SESSION_ID,
+        "--session-only",
+    ]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),

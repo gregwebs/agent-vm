@@ -5,12 +5,12 @@
 use anyhow::{Context as _, Result};
 
 use super::{
-    Candidate, EgressArgs, Row, SessionState, candidates, escape, parse_session_flag, socket_of,
-    unknown_session, write_columns,
+    EgressArgs, SessionState, escape, parse_session_flag, socket_of, unknown_session, write_columns,
 };
 use crate::effective_egress::EffectiveEgress;
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
+use crate::session_control::access::{Candidate, SessionRoster};
 use crate::session_control::{Discovery, EgressAnswer};
 
 const HOST_ONLY: &str =
@@ -35,13 +35,13 @@ pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
 
 pub(super) fn run_egress(
     dir: Option<&SessionsDir>,
-    sessions: &[Row],
+    roster: &SessionRoster,
     discovery: &Discovery,
     args: &EgressArgs,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    let candidates = candidates(sessions, discovery);
+    let candidates = roster.candidates(discovery);
     let wanted = match parse_session_flag(args.session.as_deref(), err)? {
         Ok(wanted) => wanted,
         Err(code) => return Ok(code),
