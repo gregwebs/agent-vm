@@ -7412,6 +7412,89 @@ async fn project_ignore_partial_store_failure_leaves_session_applied_and_store_b
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_scoped_mutations_name_store_failure_path_once_and_keep_bytes() {
+    use microsandbox::logs::{NameSource, RefusalSite};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let root = tempfile::tempdir().unwrap();
+    let live = start_fixture_with_ignores(
+        root.path(),
+        &[],
+        None,
+        crate::ignores::DeclaredIgnores::default(),
+    )
+    .await;
+    ingest_named(
+        &live,
+        RefusalSite::TlsSni,
+        "named.example",
+        443,
+        NameSource::Sni,
+    );
+    let id = live_row_id(&live, "named.example");
+    let dir = project_ignore_store_dir(root.path());
+    let file = dir.join(crate::ignores::store::FILE);
+    let path_text = file.to_string_lossy().into_owned();
+    for (label, bytes) in [
+        ("damaged", b"not a store".as_slice()),
+        ("newer", br#"{"v":2,"records":[]}"#.as_slice()),
+    ] {
+        std::fs::write(&file, bytes).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+
+        let (status, out, err) = run_command_with_ignores(
+            root.path(),
+            ignore_project_command(&id, None),
+            project_ignore_view(root.path()),
+        )
+        .await;
+        assert_eq!(status, 1, "{label} ignore: {out}{err}");
+        assert!(out.contains("ignored named.example for session"), "{out}");
+        assert!(err.contains("could not record the project ignore"), "{err}");
+        assert_eq!(
+            err.matches(&path_text).count(),
+            1,
+            "{label} ignore names the store once: {err}"
+        );
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(after.ino(), before.ino(), "{label} ignore inode");
+        assert_eq!(
+            after.modified().unwrap(),
+            before.modified().unwrap(),
+            "{label} ignore mtime"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{label} ignore bytes");
+
+        let (status, out, err) = run_command_with_ignores(
+            root.path(),
+            unignore_scoped_command("named.example", true, false, None),
+            project_ignore_view(root.path()),
+        )
+        .await;
+        assert_eq!(status, 1, "{label} unignore: {out}{err}");
+        assert!(err.contains("could not delete the project ignore"), "{err}");
+        assert_eq!(
+            err.matches(&path_text).count(),
+            1,
+            "{label} unignore names the store once: {err}"
+        );
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(after.ino(), before.ino(), "{label} unignore inode");
+        assert_eq!(
+            after.modified().unwrap(),
+            before.modified().unwrap(),
+            "{label} unignore mtime"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "{label} unignore bytes"
+        );
+    }
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unignore_scopes_remove_session_and_project_independently() {
     use microsandbox::logs::{NameSource, RefusalSite};
     let root = tempfile::tempdir().unwrap();

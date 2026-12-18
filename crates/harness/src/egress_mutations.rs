@@ -4288,12 +4288,15 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"lock-unopenable-reported-as-busy"#,
-            path: r#"crates/agent-vm/src/allowances/store.rs"#,
-            old: r#"            Self::LockUnopenable(error) => format!(
-                "the project allowance store's lock file {LOCK_FILE} could not be opened ({error}); nothing was written — waiting will not help, so check that directory's permissions and that {LOCK_FILE} is a regular file this user owns"
-            ),"#,
+            path: r#"crates/agent-vm/src/manifest_store.rs"#,
+            old: r#"            Self::LockUnopenable(error) => {
+                let lock_file = S::LOCK_FILE;
+                format!(
+                    "the {label}'s lock file {lock_file} could not be opened ({error}); nothing was written — waiting will not help, so check that directory's permissions and that {lock_file} is a regular file this user owns"
+                )
+            }"#,
             new: r#"            Self::LockUnopenable(error) => {
-                format!("the project allowance store is busy ({error}); nothing was written")
+                format!("the {label} is busy ({error}); nothing was written")
             }"#,
             run: Run::AgentBin(
                 r#"allowances::store::tests::a_lock_the_host_refuses_to_open_is_not_reported_as_busy"#,

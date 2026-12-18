@@ -73,6 +73,7 @@ mod launch_mounts;
 mod launch_notice;
 mod launch_plan;
 mod launch_target;
+mod manifest_store;
 mod mount;
 mod mount_section;
 mod mount_selection;

@@ -3,40 +3,28 @@
 //! Project ignores are display-side records, not authority (ADR-0088 decision
 //! 5): they decide only whether a refusal is announced, never whether egress is
 //! allowed. The store still follows ADR-0065's contract for the file's
-//! container and replacement so a damaged or foreign file is never rewritten:
-//! a nonblocking no-follow open, version before size, bounded decode, trust
-//! measured on the descriptor and directory, and a read under a separate
-//! `ignores.lock` before every atomic replacement. `authority_manifest` supplies
-//! only the after-open classification half (its policy and proved kernel).
+//! container and replacement through the shared `manifest_store` kernel, so a
+//! damaged or foreign file is never rewritten; this module owns only the ignore
+//! schema, record identity and its wording.
 
-use std::{
-    fs::FileType,
-    io::ErrorKind,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::IgnoredName;
 use super::session::RecordId;
-use crate::authority_manifest::{
-    self, Attempt, Growth, KEY_V, ManifestDamage, ManifestPolicy, ManifestProblem, Measured, Probe,
-    error_line, not_a_file_clause,
-};
-use crate::config;
-use crate::config_authority::{AuthorityRefusal, DirFacts, authority_dir_refusal};
-use crate::host_paths::{
-    FlockWait, atomic_write, current_euid, flock_exclusive_within, open_lock_file,
-    open_regular_no_follow_checkpointed,
-};
+use crate::authority_manifest::{Growth, KEY_V, ManifestPolicy, Probe, error_line};
+use crate::manifest_store;
 
 pub(crate) const FILE: &str = "ignores.json";
 pub(crate) const LOCK_FILE: &str = "ignores.lock";
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-const VERSION: u32 = 1;
-const MAX_BYTES: u64 = 1024 * 1024;
-pub(crate) const MAX_RECORDS: usize = 4096;
+pub(crate) use manifest_store::Damage;
+pub(super) use manifest_store::Problem;
+pub(super) use manifest_store::WriteProbe;
+pub(crate) use manifest_store::{MAX_BYTES, MAX_RECORDS, VERSION};
+pub(crate) type WriteError = manifest_store::WriteError<IgnoreSpec>;
+pub(super) type Read = manifest_store::Read<StoredRecord>;
+use manifest_store::Decision;
 
 const POLICY: ManifestPolicy = ManifestPolicy {
     max_bytes: MAX_BYTES,
@@ -88,294 +76,46 @@ impl StoredRecord {
     }
 }
 
-/// One read's classification, matching the allowance store's states so the
-/// same damaged/foreign/newer distinctions hold for both files.
-pub(super) enum Read {
-    Absent,
-    Current { records: Vec<StoredRecord> },
-    Newer { v: u32 },
-    NotUsed(Problem),
-}
+/// The schema marker that binds this store to the shared container kernel.
+#[derive(Clone, Debug)]
+pub(crate) struct IgnoreSpec;
 
-#[derive(Debug)]
-pub(super) enum Problem {
-    Damaged(Damage),
-    Untrusted(AuthorityRefusal),
-    Unreadable(String),
-    Unsettled,
-}
+impl manifest_store::StoreSpec for IgnoreSpec {
+    type Record = StoredRecord;
 
-#[derive(Debug)]
-pub(crate) enum Damage {
-    NotAFile(FileType),
-    TooLarge,
-    Undecodable,
-    OlderVersion(u32),
-    Invalid(&'static str),
-}
+    const FILE: &'static str = crate::ignores::store::FILE;
+    const LOCK_FILE: &'static str = crate::ignores::store::LOCK_FILE;
+    const LABEL: &'static str = "project ignore store";
+    const STOPPED_LABEL: &'static str = "the project ignore write stopped";
+    const NOT_READ_LABEL: &'static str = "project ignores not read";
+    const MAX_BYTES: u64 = manifest_store::MAX_BYTES;
+    const MAX_RECORDS: usize = manifest_store::MAX_RECORDS;
+    const POLICY: ManifestPolicy = crate::ignores::store::POLICY;
 
-impl Damage {
-    pub(super) fn clause(&self) -> String {
-        match self {
-            Self::NotAFile(kind) => not_a_file_clause(kind.is_dir()),
-            Self::TooLarge => ManifestDamage::TooLarge.clause(MAX_BYTES),
-            Self::Undecodable => ManifestDamage::Undecodable.clause(MAX_BYTES),
-            Self::OlderVersion(v) => ManifestDamage::OlderVersion(*v).clause(MAX_BYTES),
-            Self::Invalid(reason) => (*reason).to_owned(),
-        }
+    fn decode(bytes: &[u8], mode: u32) -> Read {
+        decode(bytes, mode)
     }
-}
 
-impl From<ManifestDamage> for Damage {
-    fn from(damage: ManifestDamage) -> Self {
-        match damage {
-            ManifestDamage::TooLarge => Self::TooLarge,
-            ManifestDamage::Undecodable => Self::Undecodable,
-            ManifestDamage::OlderVersion(v) => Self::OlderVersion(v),
-        }
+    fn encode(records: &[StoredRecord]) -> Result<Vec<u8>, WriteError> {
+        encode(records)
     }
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Store {
-    dir: PathBuf,
-}
+pub(super) struct Store(manifest_store::StoreCore<IgnoreSpec>);
 
 impl Store {
-    pub(super) fn host() -> anyhow::Result<Option<Self>> {
-        Ok(config::host_home_dir()?.map(|home| Self {
-            dir: home.join(config::USER_CONFIG_DIR_RELATIVE),
-        }))
-    }
-
     #[cfg(test)]
     pub(super) fn at(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_owned(),
-        }
+        Self(manifest_store::StoreCore::at(dir))
     }
 
     pub(super) fn file(&self) -> PathBuf {
-        self.dir.join(FILE)
+        self.0.file()
     }
 
     pub(super) fn read(&self) -> Read {
-        self.read_with(current_euid(), || {})
-    }
-
-    fn read_with(&self, euid: u32, mut after_open: impl FnMut()) -> Read {
-        let file = self.file();
-        authority_manifest::read_settled(|| {
-            let stated = match std::fs::symlink_metadata(&file) {
-                Ok(stated) => stated,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Attempt::Done(Read::Absent);
-                }
-                Err(error) => {
-                    return Attempt::Done(Read::NotUsed(Problem::Unreadable(error_line(&error))));
-                }
-            };
-            if stated.file_type().is_symlink() {
-                return Attempt::Done(Read::NotUsed(Problem::Untrusted(
-                    AuthorityRefusal::ThroughSymlink,
-                )));
-            }
-            if !stated.is_file() {
-                return Attempt::Done(Read::NotUsed(Problem::Damaged(Damage::NotAFile(
-                    stated.file_type(),
-                ))));
-            }
-            let opened = match open_regular_no_follow_checkpointed(&file, &mut after_open) {
-                Ok(Some(opened)) => opened,
-                Ok(None) => {
-                    return Attempt::Done(Read::NotUsed(Problem::Untrusted(
-                        AuthorityRefusal::ThroughSymlink,
-                    )));
-                }
-                Err(error) => {
-                    return Attempt::Done(Read::NotUsed(Problem::Unreadable(error_line(&error))));
-                }
-            };
-            let dir = || {
-                std::fs::metadata(&self.dir)
-                    .map(|dir| DirFacts {
-                        is_dir: dir.is_dir(),
-                        uid: dir.uid(),
-                        mode: dir.mode(),
-                    })
-                    .map_err(|error| ManifestProblem::Unreadable(error_line(&error)))
-            };
-            authority_manifest::classify_opened(opened, dir, euid, &POLICY).map(|result| {
-                match result {
-                    Ok(Measured::Bytes { bytes, .. }) => decode(&bytes),
-                    Ok(Measured::OversizedNewer { v }) => Read::Newer { v },
-                    Err(problem) => Read::NotUsed(problem.into()),
-                }
-            })
-        })
-        .unwrap_or(Read::NotUsed(Problem::Unsettled))
-    }
-}
-
-pub(super) struct WriteProbe<C, U, A> {
-    pub(super) euid: u32,
-    pub(super) on_contention: C,
-    pub(super) under_lock: U,
-    pub(super) after_open: A,
-}
-
-fn no_op_contention(_: std::time::Duration) {}
-fn no_op() {}
-
-impl Default for WriteProbe<fn(std::time::Duration), fn(), fn()> {
-    fn default() -> Self {
-        Self {
-            euid: current_euid(),
-            on_contention: no_op_contention,
-            under_lock: no_op,
-            after_open: no_op,
-        }
-    }
-}
-
-enum Decision<D> {
-    Unchanged(D),
-    Replace(D),
-}
-
-fn classify_dir_error(error: &std::io::Error) -> WriteError {
-    if error.kind() == ErrorKind::NotADirectory {
-        WriteError::Untrusted(AuthorityRefusal::DirNotDirectory)
-    } else {
-        WriteError::Unreadable(error_line(error))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RecordOutcome {
-    Recorded(StoredRecord),
-    AlreadyRecorded(StoredRecord),
-}
-
-impl RecordOutcome {
-    pub(crate) fn record(&self) -> &StoredRecord {
-        match self {
-            Self::Recorded(record) | Self::AlreadyRecorded(record) => record,
-        }
-    }
-
-    pub(crate) fn was_recorded(&self) -> bool {
-        matches!(self, Self::Recorded(_))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ForgetOutcome {
-    Removed(StoredRecord),
-    Unchanged,
-}
-
-#[derive(Debug)]
-pub(crate) enum WriteError {
-    NoHome(String),
-    NoStore,
-    NonUtf8ProjectPath,
-    NonAbsoluteProjectPath,
-    ProjectIdentityMismatch,
-    Untrusted(AuthorityRefusal),
-    Damaged(Damage),
-    Newer { v: u32 },
-    Unreadable(String),
-    Unsettled,
-    LockBusy(String),
-    LockUnopenable(String),
-    Full,
-}
-
-impl WriteError {
-    pub(crate) fn line(&self) -> String {
-        let text = match self {
-            Self::NoHome(error) => format!("no project ignore store: {error}"),
-            Self::NoStore => "this command has no project ignore store".to_owned(),
-            Self::NonUtf8ProjectPath => {
-                "the project path is not valid UTF-8, so it cannot name a record".to_owned()
-            }
-            Self::NonAbsoluteProjectPath => {
-                "the project path is not absolute, so it cannot name a record".to_owned()
-            }
-            Self::ProjectIdentityMismatch => {
-                "the project identity is not the SHA-256 of its path".to_owned()
-            }
-            Self::Untrusted(refusal) => format!(
-                "the project ignore store is not trusted: {}",
-                crate::authority_manifest::refusal_clause(refusal)
-            ),
-            Self::Damaged(damage) => format!(
-                "the project ignore store could not be used ({}); this version does not repair it — move it aside to start over",
-                damage.clause()
-            ),
-            Self::Newer { v } => format!(
-                "the project ignore store was written by a newer agent-vm (version {v}) and is not replaced by this version"
-            ),
-            Self::Unreadable(error) => {
-                format!("the project ignore store could not be read ({error})")
-            }
-            Self::Unsettled => {
-                "the project ignore store kept changing while it was read; nothing was written"
-                    .to_owned()
-            }
-            Self::LockBusy(error) => {
-                format!("the project ignore store is busy ({error}); nothing was written")
-            }
-            Self::LockUnopenable(error) => format!(
-                "the project ignore store's lock file {LOCK_FILE} could not be opened ({error}); nothing was written — waiting will not help, so check that directory's permissions and that {LOCK_FILE} is a regular file this user owns"
-            ),
-            Self::Full => format!(
-                "the project ignore store is full (limit {MAX_RECORDS} records or {MAX_BYTES} bytes); nothing was written"
-            ),
-        };
-        crate::one_line::text(&text).to_string()
-    }
-}
-
-impl std::fmt::Display for WriteError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.line())
-    }
-}
-
-impl Problem {
-    fn into_write_error(self) -> WriteError {
-        match self {
-            Self::Untrusted(refusal) => WriteError::Untrusted(refusal),
-            Self::Damaged(damage) => WriteError::Damaged(damage),
-            Self::Unreadable(error) => WriteError::Unreadable(error),
-            Self::Unsettled => WriteError::Unsettled,
-        }
-    }
-}
-
-impl From<ManifestProblem> for Problem {
-    fn from(problem: ManifestProblem) -> Self {
-        match problem {
-            ManifestProblem::Untrusted(refusal) => Self::Untrusted(refusal),
-            ManifestProblem::Damaged(damage) => Self::Damaged(damage.into()),
-            ManifestProblem::Unreadable(error) => Self::Unreadable(error),
-        }
-    }
-}
-
-pub(crate) fn utf8_project_path(path: &Path) -> Result<&str, WriteError> {
-    path.to_str().ok_or(WriteError::NonUtf8ProjectPath)
-}
-
-fn matches_record(record: &StoredRecord, project: &str, destination: &IgnoredName) -> bool {
-    record.project == project && &record.destination == destination
-}
-
-impl Store {
-    fn lock_path(&self) -> PathBuf {
-        self.dir.join(LOCK_FILE)
+        self.0.read()
     }
 
     pub(super) fn record(
@@ -429,8 +169,8 @@ impl Store {
         if project != crate::project::digest_hex_of(path_buf) {
             return Err(WriteError::ProjectIdentityMismatch);
         }
-        self.ensure_directory()?;
-        self.with_records_locked(probe, |records| {
+        self.0.ensure_directory()?;
+        self.0.with_records_locked(probe, |records| {
             if let Some(existing) = records
                 .iter()
                 .find(|record| matches_record(record, project, destination))
@@ -463,14 +203,12 @@ impl Store {
         destination: &IgnoredName,
         probe: WriteProbe<impl FnMut(std::time::Duration), impl FnOnce(), impl FnMut()>,
     ) -> Result<ForgetOutcome, WriteError> {
-        match std::fs::metadata(&self.dir) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(ForgetOutcome::Unchanged);
-            }
-            Err(error) => return Err(classify_dir_error(&error)),
+        // A forget creates nothing: with no directory there is no store, and so
+        // no record to delete. `ENOTDIR` is the directory refusal for both verbs.
+        if !self.0.directory_present()? {
+            return Ok(ForgetOutcome::Unchanged);
         }
-        self.with_records_locked(probe, |records| {
+        self.0.with_records_locked(probe, |records| {
             let mut removed = None;
             records.retain(|record| {
                 if removed.is_none() && matches_record(record, project, destination) {
@@ -486,94 +224,38 @@ impl Store {
             }
         })
     }
+}
 
-    fn with_records_locked<D, C, U, A>(
-        &self,
-        probe: WriteProbe<C, U, A>,
-        decide: impl FnOnce(&mut Vec<StoredRecord>) -> Decision<D>,
-    ) -> Result<D, WriteError>
-    where
-        C: FnMut(std::time::Duration),
-        U: FnOnce(),
-        A: FnMut(),
-    {
-        let WriteProbe {
-            euid,
-            mut on_contention,
-            under_lock,
-            mut after_open,
-        } = probe;
-        self.verify_directory(euid)?;
-        let lock = self.lock(&mut on_contention)?;
-        under_lock();
-        self.verify_directory(euid)?;
-        let mut records = match self.read_with(euid, &mut after_open) {
-            Read::Absent => Vec::new(),
-            Read::Current { records } => records,
-            Read::Newer { v } => return Err(WriteError::Newer { v }),
-            Read::NotUsed(problem) => return Err(problem.into_write_error()),
-        };
-        match decide(&mut records) {
-            Decision::Unchanged(outcome) => {
-                drop(lock);
-                Ok(outcome)
-            }
-            Decision::Replace(outcome) => {
-                let bytes = encode(&records)?;
-                atomic_write(&self.file(), &bytes, 0o600)
-                    .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
-                drop(lock);
-                Ok(outcome)
-            }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordOutcome {
+    Recorded(StoredRecord),
+    AlreadyRecorded(StoredRecord),
+}
+
+impl RecordOutcome {
+    pub(crate) fn record(&self) -> &StoredRecord {
+        match self {
+            Self::Recorded(record) | Self::AlreadyRecorded(record) => record,
         }
     }
 
-    fn ensure_directory(&self) -> Result<(), WriteError> {
-        match std::fs::metadata(&self.dir) {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                use std::os::unix::fs::DirBuilderExt as _;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.dir)
-                    .map_err(|error| classify_dir_error(&error))
-            }
-            Err(error) => Err(classify_dir_error(&error)),
-        }
+    pub(crate) fn was_recorded(&self) -> bool {
+        matches!(self, Self::Recorded(_))
     }
+}
 
-    fn verify_directory(&self, euid: u32) -> Result<(), WriteError> {
-        let metadata = std::fs::metadata(&self.dir).map_err(|error| classify_dir_error(&error))?;
-        match authority_dir_refusal(
-            DirFacts {
-                is_dir: metadata.is_dir(),
-                uid: metadata.uid(),
-                mode: metadata.mode(),
-            },
-            euid,
-        ) {
-            Some(refusal) => Err(WriteError::Untrusted(refusal)),
-            None => Ok(()),
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForgetOutcome {
+    Removed(StoredRecord),
+    Unchanged,
+}
 
-    fn lock(
-        &self,
-        mut on_contention: impl FnMut(std::time::Duration),
-    ) -> Result<std::fs::File, WriteError> {
-        let lock = open_lock_file(&self.lock_path())
-            .map_err(|error| WriteError::LockUnopenable(error_line(&error)))?;
-        match flock_exclusive_within(&lock, LOCK_WAIT, &mut on_contention)
-            .map_err(|error| WriteError::LockBusy(error_line(&error)))?
-        {
-            FlockWait::Acquired => Ok(lock),
-            FlockWait::TimedOut => Err(WriteError::LockBusy(format!(
-                "timed out after {}s waiting for {LOCK_FILE}",
-                LOCK_WAIT.as_secs()
-            ))),
-        }
-    }
+pub(crate) fn utf8_project_path(path: &Path) -> Result<&str, WriteError> {
+    manifest_store::utf8_project_path(path)
+}
+
+fn matches_record(record: &StoredRecord, project: &str, destination: &IgnoredName) -> bool {
+    record.project == project && &record.destination == destination
 }
 
 fn encode(records: &[StoredRecord]) -> Result<Vec<u8>, WriteError> {
@@ -603,13 +285,16 @@ fn encode(records: &[StoredRecord]) -> Result<Vec<u8>, WriteError> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Read {
+fn decode(bytes: &[u8], mode: u32) -> Read {
     let version: Version = match serde_json::from_slice(bytes) {
         Ok(version) => version,
         Err(_) => return Read::NotUsed(Problem::Damaged(Damage::Undecodable)),
     };
     if version.v > VERSION {
-        return Read::Newer { v: version.v };
+        return Read::Newer {
+            v: version.v,
+            records: Vec::new(),
+        };
     }
     if version.v < VERSION {
         return Read::NotUsed(Problem::Damaged(Damage::OlderVersion(version.v)));
@@ -636,7 +321,7 @@ fn decode(bytes: &[u8]) -> Read {
             "two records name the same project and destination",
         )));
     }
-    Read::Current { records }
+    Read::Current { records, mode }
 }
 
 fn check_record(line: RecordLine) -> Result<StoredRecord, &'static str> {
@@ -760,32 +445,16 @@ impl ProjectIgnoreView {
 
 /// The writer's handle: a resolved directory, or why there is none.
 #[derive(Clone, Debug)]
-pub(crate) struct Handle(HandleInner);
-
-#[derive(Clone, Debug)]
-enum HandleInner {
-    Ready(Store),
-    NoStore,
-    HomeUnset,
-    InvalidHome(String),
-}
+pub(crate) struct Handle(manifest_store::StoreHandle<IgnoreSpec>);
 
 impl Handle {
-    pub(super) fn home_unset() -> Self {
-        Self(HandleInner::HomeUnset)
-    }
-
-    pub(super) fn invalid_home(error: &impl std::fmt::Display) -> Self {
-        Self(HandleInner::InvalidHome(error_line(error)))
-    }
-
     pub(super) fn without_a_store() -> Self {
-        Self(HandleInner::NoStore)
+        Self(manifest_store::StoreHandle::without_a_store())
     }
 
     #[cfg(test)]
     pub(crate) fn at_for_tests(dir: &Path) -> Self {
-        Self(HandleInner::Ready(Store::at(dir)))
+        Self(manifest_store::StoreHandle::at_for_tests(dir))
     }
 
     pub(crate) fn record_path(
@@ -796,14 +465,9 @@ impl Handle {
         record_id: &RecordId,
         recorded_ms: i64,
     ) -> Result<RecordOutcome, WriteError> {
-        match &self.0 {
-            HandleInner::Ready(store) => {
-                store.record_path(project, path, destination, record_id, recorded_ms)
-            }
-            HandleInner::NoStore => Err(WriteError::NoStore),
-            HandleInner::HomeUnset => Err(WriteError::NoHome("$HOME is not set".into())),
-            HandleInner::InvalidHome(error) => Err(WriteError::NoHome(error.clone())),
-        }
+        self.0.map_ready(|core| {
+            Store(core.clone()).record_path(project, path, destination, record_id, recorded_ms)
+        })
     }
 
     pub(crate) fn forget(
@@ -811,12 +475,8 @@ impl Handle {
         project: &str,
         destination: &IgnoredName,
     ) -> Result<ForgetOutcome, WriteError> {
-        match &self.0 {
-            HandleInner::Ready(store) => store.forget(project, destination),
-            HandleInner::NoStore => Err(WriteError::NoStore),
-            HandleInner::HomeUnset => Err(WriteError::NoHome("$HOME is not set".into())),
-            HandleInner::InvalidHome(error) => Err(WriteError::NoHome(error.clone())),
-        }
+        self.0
+            .map_ready(|core| Store(core.clone()).forget(project, destination))
     }
 }
 
@@ -827,23 +487,11 @@ pub(crate) fn for_launch(project: &crate::project::ProjectDir) -> ProjectIgnoreV
 }
 
 pub(crate) fn host_view(project: &crate::image_pin::ProjectId) -> ProjectIgnoreView {
-    let (store, host_error) = match Store::host() {
-        Ok(store) => (store, None),
-        Err(error) => (None, Some(error)),
-    };
-    let Some(store) = store else {
-        let (handle, notice) = match host_error {
-            None => (Handle::home_unset(), None),
-            Some(error) => (
-                Handle::invalid_home(&error),
-                Some(format!(
-                    "project ignores not read: {}",
-                    crate::one_line::text(&format!("{error:#}"))
-                )),
-            ),
-        };
+    let mut lookup = manifest_store::HostLookup::<IgnoreSpec>::resolve();
+    let Some(core) = lookup.take_store() else {
+        let notice = lookup.notice().map(str::to_owned);
         return ProjectIgnoreView {
-            handle,
+            handle: Handle(lookup.handle().clone()),
             records: Default::default(),
             state: if notice.is_some() {
                 ViewState::Unavailable
@@ -853,9 +501,10 @@ pub(crate) fn host_view(project: &crate::image_pin::ProjectId) -> ProjectIgnoreV
             notice,
         };
     };
+    let store = Store(core);
     let file = store.file();
     let mut view = from_read(store.read(), file, project);
-    view.handle = Handle(HandleInner::Ready(store));
+    view.handle = Handle(manifest_store::StoreHandle::of(&store.0));
     view
 }
 
@@ -879,7 +528,7 @@ fn from_read(
     let source = file.to_string_lossy().into_owned();
     let (records, state, notice) = match read {
         Read::Absent => (Default::default(), ViewState::Absent, None),
-        Read::Current { records } => {
+        Read::Current { records, .. } => {
             let mut selected = std::collections::BTreeMap::new();
             for record in records
                 .into_iter()
@@ -896,7 +545,7 @@ fn from_read(
             }
             (selected, ViewState::Current, None)
         }
-        Read::Newer { v } => (
+        Read::Newer { v, .. } => (
             Default::default(),
             ViewState::Unavailable,
             Some(format!(
