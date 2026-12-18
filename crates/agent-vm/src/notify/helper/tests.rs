@@ -2575,7 +2575,9 @@ async fn a_mixed_row_posts_only_its_announced_count() {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn fixed_declaration_mixed_post_ack_retry_counts_only_new_owed_attempt() {
+    let _guard = crate::refusal::announcement::counter_test_window();
     let fixture = Fixture::ignoring(&[("mixed.example", "agy")]);
     let refusals = Arc::clone(&fixture.refusals);
     let mut bench = fixture.start(PromptMode::Immediate);
@@ -5905,9 +5907,7 @@ fn assert_zero_projection_spies(context: &str) {
 #[tokio::test(start_paused = true)]
 #[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn unmarked_cold_admission_zero_authority_derivations() {
-    let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::refusal::announcement::counter_test_window();
     a915_counters::reset();
     // Unmarked cold path with no declarations: admission/read/fold/lag/snapshot/
     // flush enter no projection, selection, fixed/authority derivation or scan.
@@ -6030,9 +6030,7 @@ async fn unmarked_cold_admission_zero_authority_derivations() {
 #[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_ack_retry_zero_projection_and_derivation_only_at_admission_receipt()
 {
-    let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::refusal::announcement::counter_test_window();
     a915_counters::reset();
     let fixture = mixed_fixture();
     let refusals = Arc::clone(&fixture.refusals);
@@ -6200,9 +6198,7 @@ async fn cold_fixed_declaration_ack_retry_zero_projection_and_derivation_only_at
 #[tokio::test(start_paused = true)]
 #[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_lag_final_zero_projection() {
-    let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::refusal::announcement::counter_test_window();
     a915_counters::reset();
     let fixture = mixed_fixture();
     let refusals = Arc::clone(&fixture.refusals);
@@ -9625,9 +9621,7 @@ async fn cold_activation_keeps_desktop_observed_unsettled_debt() {
 #[allow(clippy::await_holding_lock)] // serializes global counter assertions
 async fn cold_fixed_declaration_mixed_post_ack_retry_owed_only_no_projection() {
     use crate::refusal::announcement::{AnswerKind, Surface};
-    let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::refusal::announcement::counter_test_window();
     a915_counters::reset();
     let fixture = mixed_fixture();
     let refusals = Arc::clone(&fixture.refusals);
@@ -11326,9 +11320,7 @@ async fn spawn_recheck_evaluates_offer_outside_the_live_lock() {
 
 #[tokio::test(start_paused = true)]
 async fn cold_desktop_mirror_is_updated_only_at_seams_not_every_poll() {
-    let _guard = crate::refusal::announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::refusal::announcement::counter_test_window();
     let fixture = Fixture::new();
     fixture.ingest(FIRST_IP, 1);
     let (_signals, signal_rx) = mpsc::unbounded_channel();

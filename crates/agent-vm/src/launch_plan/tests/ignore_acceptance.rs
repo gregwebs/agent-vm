@@ -450,6 +450,7 @@ async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
     with.live.finish().await;
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITHOUT_CONFIG: &str = r#"{
   "name": "agent-vm-a915b1-1",
   "image": {
@@ -801,8 +802,11 @@ const B1_WITHOUT_CONFIG: &str = r#"{
   "manifest_digest": null,
   "external_mount_policy": "strict"
 }"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITHOUT_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITHOUT_DERIVED_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"cidr":"203.0.113.7/32"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"project.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITH_CONFIG: &str = r#"{
   "name": "agent-vm-a915b1-1",
   "image": {
@@ -1154,7 +1158,9 @@ const B1_WITH_CONFIG: &str = r#"{
   "manifest_digest": null,
   "external_mount_policy": "strict"
 }"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITH_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const B1_WITH_DERIVED_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"cidr":"203.0.113.7/32"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"project.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
 
 /// T-grant-2 / A1 literal baseline: the actual serialized `SandboxConfig`
