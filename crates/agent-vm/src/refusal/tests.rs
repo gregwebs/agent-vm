@@ -7665,6 +7665,7 @@ fn ign(name: &str) -> crate::ignores::IgnoredName {
 
 #[test]
 fn a1_no_declared_no_mutable_mark_fast_path_admits_oversize_with_zero_guard_calls() {
+    let _guard = announcement::counter_test_window();
     let mut session = session();
     let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
     let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
@@ -7699,6 +7700,7 @@ fn a1_no_declared_no_mutable_mark_fast_path_admits_oversize_with_zero_guard_call
 
 #[test]
 fn a2_declared_ignores_keep_the_895_guard_unchanged() {
+    let _guard = announcement::counter_test_window();
     let mut session = session_with_ignores(&[("x.example", "build")]);
     let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
     let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
@@ -7793,6 +7795,7 @@ fn a3_path3_marked_proposal_and_aggregate_update_accounting() {
 
 #[test]
 fn a4_mutable_mark_activation_seeds_book_and_retained_bytes_once() {
+    let _guard = announcement::counter_test_window();
     let mut session = session();
     session.ingest(&sni(1, "x.example", 443));
     assert!(!session.projection_active());
