@@ -2549,10 +2549,7 @@ fn ended_freezes_capture_and_carrier_with_cut_floors() {
 
 #[test]
 fn fixed_derivation_presents_without_constructing_book() {
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     let mut s = session();
     s.ingest(&sni_host(1, "api.example.com", 2));
     s.ingest(&sni_host(2, "api.example.com", 2));
@@ -2809,10 +2806,7 @@ fn fixed_derivation_uses_exact_wait_dispositions_not_immediate() {
 
 #[test]
 fn fixed_derivation_runs_only_at_admission_and_explicit_refresh_seams() {
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     let mut s = session_with_ignores(&[("api.example.com", "agy")]);
     // Admission of an affected row is an allowed fixed-derivation seam.
     s.ingest(&sni_host(1, "api.example.com", 2));
@@ -3814,10 +3808,7 @@ fn never_mutable_does_not_enter_projection() {
     use announcement::{
         ColdQuestion, ColdQuestionState, LaneSet, OpGen, Ordinal, RowPresentation, Surface, ViewGen,
     };
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
 
     // No declarations: cold ingest/read/snapshot/subscribe/hint candidates never
     // enter projection or the mutable Book, and the encoded guard never runs.
@@ -3994,10 +3985,7 @@ fn never_mutable_does_not_enter_projection() {
 #[test]
 fn admission_limits_orthogonal_to_history() {
     use announcement::{Ordinal, Surface};
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     // Positive control: an admitted Host row appends exact history and one
     // by_id write; a same-key update appends a second history record without a
     // second by_id write.
@@ -4162,10 +4150,7 @@ fn admission_limits_orthogonal_to_history() {
 #[test]
 fn cold_declared_mixed_reports_retention_and_derivation_cost() {
     use announcement::{Completeness, Epoch, Ordinal, QuietReason, RowPresentation, Surface};
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     let mut s = session_with_ignores(&[("mixed.example", "agy"), ("ignored.example", "agy")]);
     // Mixed row: ignored SNI #1 at t+40, surviving HTTP #2 at t+30, HTTP #3 at
     // t+20 (inverted timestamps: ordinal order, not timestamp order, selects
@@ -4342,9 +4327,7 @@ fn cold_declared_mixed_reports_retention_and_derivation_cost() {
 #[test]
 fn cold_snapshot_carrier_has_zero_row_pass() {
     use announcement::{Completeness, Epoch, Ordinal, RowPresentation, Surface};
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = announcement::counter_test_window();
     let mut s = session_with_ignores(&[("mixed.example", "agy")]);
     s.ingest(&refusal(
         40,
@@ -4446,10 +4429,7 @@ fn cold_snapshot_carrier_has_zero_row_pass() {
 #[test]
 fn cold_attempt_history_accounting_and_cap() {
     use announcement::{Ordinal, Surface};
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     // 64 admitted attempts on one Host row with inverted (decreasing) times:
     // ordinals stay ingest order, first/witness times are exact; writes/alloc/
     // retained bytes are measured once per admitted attempt/row.
@@ -4540,10 +4520,7 @@ fn cold_attempt_history_accounting_and_cap() {
 #[test]
 fn cold_by_id_cost_measured() {
     use announcement::Surface;
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    announcement::counters::reset();
+    let _guard = announcement::counter_test_window();
     let mut s = session();
     s.ingest(&sni_host(1, "host-row.example", 2));
     s.ingest(&dns_query_rev(1, "dns-row.example", 2));
@@ -4601,6 +4578,7 @@ fn presentation_exact_per_revision_buffered_snapshots_and_versions() {
         Completeness, Epoch, EventPayload, OrdRange, Ordinal, PubSeq, QuietReason, Revision,
         RowPresentation, Surface, ViewGen,
     };
+    let _guard = announcement::counter_test_window();
     let mut seeded = session_with_ignores(&[("mixed.example", "agy"), ("blocked.example", "agy")]);
     // Seed one ignored SNI attempt so the row is affected from the first batch
     // admission: A is the raw count1 surviving HTTP attempt.
@@ -7526,9 +7504,7 @@ fn subscription_installs_baselines_atomically_before_activation() {
 #[test]
 fn typed_snapshot_for_clones_only_requested_surface_and_row_pass_is_counted() {
     use announcement::{MAX_RETAINED_ATTEMPTS_PER_ROW, Surface};
-    let _guard = announcement::COUNTER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = announcement::counter_test_window();
     let mut s = session_with_ignores(&[("mixed.example", "agy")]);
     s.ingest(&refusal(
         40,
@@ -7689,6 +7665,7 @@ fn ign(name: &str) -> crate::ignores::IgnoredName {
 
 #[test]
 fn a1_no_declared_no_mutable_mark_fast_path_admits_oversize_with_zero_guard_calls() {
+    let _guard = announcement::counter_test_window();
     let mut session = session();
     let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
     let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
@@ -7723,6 +7700,7 @@ fn a1_no_declared_no_mutable_mark_fast_path_admits_oversize_with_zero_guard_call
 
 #[test]
 fn a2_declared_ignores_keep_the_895_guard_unchanged() {
+    let _guard = announcement::counter_test_window();
     let mut session = session_with_ignores(&[("x.example", "build")]);
     let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
     let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
@@ -7817,6 +7795,7 @@ fn a3_path3_marked_proposal_and_aggregate_update_accounting() {
 
 #[test]
 fn a4_mutable_mark_activation_seeds_book_and_retained_bytes_once() {
+    let _guard = announcement::counter_test_window();
     let mut session = session();
     session.ingest(&sni(1, "x.example", 443));
     assert!(!session.projection_active());

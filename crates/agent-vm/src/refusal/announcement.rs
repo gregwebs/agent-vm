@@ -3164,6 +3164,37 @@ pub(crate) const MAX_FINAL_JOURNAL_ENTRIES: usize = 64;
 #[cfg(test)]
 pub(crate) static COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Guard for a serialized counter test window. Dropping it disables counter
+/// recording before releasing [`COUNTER_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) struct CounterTestWindow {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous_window: bool,
+}
+
+#[cfg(test)]
+impl Drop for CounterTestWindow {
+    fn drop(&mut self) {
+        counters::end_window(self.previous_window);
+    }
+}
+
+/// Enters a serialized counter test window with recording enabled and counters
+/// reset. Every test that resets or asserts counter values must hold the
+/// returned guard for its whole counter window.
+#[cfg(test)]
+pub(crate) fn counter_test_window() -> CounterTestWindow {
+    let lock = COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous_window = counters::begin_window();
+    counters::reset();
+    CounterTestWindow {
+        _lock: lock,
+        previous_window,
+    }
+}
+
 macro_rules! for_each_counter {
     ($callback:ident) => {
         $callback!(
@@ -3192,43 +3223,60 @@ macro_rules! for_each_counter {
 
 #[cfg(test)]
 pub(crate) mod counters {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     thread_local! {
-    static COUNTERS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+        /// Recording is enabled only on the thread that holds the serialized
+        /// `CounterTestWindow`; instrumentation from unrelated parallel tests
+        /// on other threads is ignored.
+        static IN_WINDOW: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// One test-only counter, thread-local so parallel tests cannot perturb each
-    /// other's absolute assertions. `bump`/`add` are the measurement seams;
-    /// `get` is for assertions. Compiled to no-ops in production builds.
+    pub(crate) fn begin_window() -> bool {
+        IN_WINDOW.with(|in_window| {
+            let previous = in_window.get();
+            in_window.set(true);
+            previous
+        })
+    }
+
+    pub(crate) fn end_window(previous: bool) {
+        IN_WINDOW.with(|in_window| in_window.set(previous));
+    }
+
+    /// One test-only process-global counter. `bump`/`add` are the measurement
+    /// seams; `get` is for assertions. Increments outside a `CounterTestWindow`
+    /// are ignored, and production builds compile this to no-ops.
     #[derive(Debug)]
-    pub(crate) struct Counter;
+    pub(crate) struct Counter {
+        value: AtomicU64,
+    }
 
     impl Counter {
         const fn new() -> Self {
-            Self
+            Self {
+                value: AtomicU64::new(0),
+            }
         }
         pub(crate) fn bump(&self) {
             self.add(1);
         }
         pub(crate) fn add(&self, n: u64) {
-            let key = self as *const Self as usize;
-            COUNTERS.with(|counters| {
-                let mut counters = counters.borrow_mut();
-                let value = counters.entry(key).or_insert(0);
-                *value = value.saturating_add(n);
-            });
+            if !IN_WINDOW.with(|in_window| in_window.get()) {
+                return;
+            }
+            let _ = self
+                .value
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    Some(value.saturating_add(n))
+                });
         }
         pub(crate) fn get(&self) -> u64 {
-            let key = self as *const Self as usize;
-            COUNTERS.with(|counters| counters.borrow().get(&key).copied().unwrap_or(0))
+            self.value.load(Ordering::Relaxed)
         }
         fn reset(&self) {
-            let key = self as *const Self as usize;
-            COUNTERS.with(|counters| {
-                counters.borrow_mut().remove(&key);
-            });
+            self.value.store(0, Ordering::Relaxed);
         }
     }
 
@@ -4894,10 +4942,7 @@ mod tests {
 
     #[test]
     fn fixed_selection_does_not_enter_projection_or_selection() {
-        let _guard = super::COUNTER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counters::reset();
+        let _guard = super::counter_test_window();
         let mut row = AttemptHistoryRow::default();
         row.records.push(snip_record(1, "api.example.com"));
         row.records.push(http_record(2, "api.example.com"));

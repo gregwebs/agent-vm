@@ -7772,12 +7772,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"revoke-record-reachable-at-old-version"#,
             path: r#"crates/agent-vm/src/session_control.rs"#,
-            old: r#"    if version == REVOKE_RECORD_VERSION
-        && serde_json::from_slice::<OpProbe>(&request)
-            .is_ok_and(|probe| probe.op == "revoke-record")"#,
-            new: r#"    if version >= 2
-        && serde_json::from_slice::<OpProbe>(&request)
-            .is_ok_and(|probe| probe.op == "revoke-record")"#,
+            old: r#"        if version == REVOKE_RECORD_VERSION && op_probe.op == "revoke-record" {"#,
+            new: r#"        if version >= 2 && op_probe.op == "revoke-record" {"#,
             run: Run::AgentBin(
                 r#"session_control::tests::protocol_v5_serves_inherited_ops_and_revoke_record"#,
             ),
