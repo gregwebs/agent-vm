@@ -449,10 +449,19 @@ Host-managed authority governing which detected GitHub repositories may receive
 and `.gitmodules` entries are **candidate discoveries** parsed in pure Rust
 without spawning `git` or following symlinks; **authority** lives solely in
 `~/.config/agent-vm/projects/<project-id>/github-repos.json` (plus
-`github-repos.lock`). Unapproved candidates never auto-approve: foreground
-terminal launches prompt `[y/N]`, non-interactive launches fail closed before VM
-creation, and explicit `--repo OWNER/REPO` flags grant single-launch scope
-without writing the store. See [ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md).
+`github-repos.lock`). Each detected repository is either **approved** or
+**declined**; an undecided candidate never auto-approves. Foreground terminal
+launches prompt for a decision on every undecided candidate, non-interactive
+launches fail closed before VM creation while any candidate is undecided, and
+explicit `--repo OWNER/REPO` flags grant single-launch scope without writing the
+store. A launch grants token scope only to approved repositories. See
+[ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md).
+
+**Declined repository**
+A detected GitHub repository the operator chose not to approve for a project.
+It grants no token scope, is recorded in the GitHub repository approval store,
+stops prompting, and becomes **approved** on an explicit approval. _Avoid_
+"ignored" (reserved for ignored destinations), "denied", "skipped".
 
 _Avoid_ the `doctor_label` (`claude` / `codex` / `opencode` / `copilot`) as the
 provider's name: the label names the host CLI that owns the file, while the

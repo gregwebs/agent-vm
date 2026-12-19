@@ -11,6 +11,10 @@ refusal is classified by the typed kind the walk attaches, not by matching its
 sentence, so a path spelling that matches a trigger phrase takes the actual
 failure's classification.
 
+**Amended by [ADR-0090](0090-selective-github-repo-approval.md).** Decision 2's
+all-or-nothing prompt becomes a selector that records approved and declined
+repositories; a launch proceeds with scope only for approved repositories.
+
 ## Context
 
 `agent-vm` scopes GitHub `gh` / `git` credentials per launch using `allowed_repos`, enforced host-side by `credential_injection` and `intercept_hook`. Previously, `run::detect_github_repos` spawned `git -C <dir> remote -v` and `git config -f <dir>/.gitmodules --get-regexp` and immediately granted token scope to every discovered `github.com/<owner>/<repo>` URL.
