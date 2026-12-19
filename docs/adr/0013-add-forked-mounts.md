@@ -1,53 +1,60 @@
-# Add forked mounts
+# ADR-0013: Add directory-scoped forked mounts
 
 ## Status
 
-Accepted. Superseded by [ADR-0014](0014-narrow-fork-mounts-to-directories.md) for file-root forks and live exclusions; the identity, store, locking, publication, and fail-closed recovery decisions remain applicable.
+Accepted.
 
 ## Context
 
-A live bind mount is useful for a working tree but unsuitable for a reusable
-writable import: it leaves guest and host coupled. Users need to seed
-configuration once, then let project state evolve independently.
+A live bind mount keeps host and guest directories coupled, which fits an
+active working tree but is unsuitable for reusable configuration imports that
+should seed project state once and evolve independently afterward.
 
 ## Decision
 
-Add `:fork` to `--mount`. A fork is keyed by a versioned identity over its exact
-source spelling, normalized guest path, follow policy, and normalized exclusion
-list. Its first successful launch copies a regular file or directory into
-host-managed project state; later launches mount the committed `data` entry and
-do not inspect the source.
+Add `:fork` (and `:fork:follow-links`) to `--mount` and config mounts, scoped
+to host directories ([ADR-0014](0014-narrow-fork-mounts-to-directories.md)):
 
-`exclude=REL` is repeatable on a fork, and `REL` is a nonempty normal
-relative path. Fork initialization omits excluded content.
-
-Nested symlinks are copied as links by default. `:fork:follow-links` explicitly
-materializes their targets in owned fork data instead of adding a live external
-bind. The declaration root is resolved once on its first seed and must resolve
-to a regular file or directory.
-
-The mount store is a sibling of guest-visible project state. It contains
-no-follow private `locks`, `staging`, and `forks` directories. An exclusive
-per-identity lock spans the READY recheck, copy, manifest write, and same
-filesystem rename:
+- **Versioned fork identity.** Key each fork by a versioned identity hash over
+  its exact source spelling, normalized guest path, symlink-follow policy, and
+  normalized exclusion list (`exclude=REL`).
+- **Seed once, then mount owned data.** On the first successful launch, copy
+  the resolved host directory into host-managed project state, omitting excluded
+  relative paths, protected host Pi credential files
+  ([ADR-0020](0020-protect-host-pi-credential-files.md)), and special nodes such
+  as sockets, FIFOs, and devices
+  ([ADR-0054](0054-omit-nodes-a-fork-seed-cannot-carry.md)). Later launches
+  mount the committed `data` directory without reading the host source.
+- **Symlink handling.** Copy nested symlinks as symlinks by default.
+  `:fork:follow-links` materializes symlink targets inside owned fork data
+  instead of adding live external binds.
+- **Private store and atomic publication.** Store forks beside guest-visible
+  project state inside `O_NOFOLLOW` private `locks`, `staging`, and `forks`
+  directories. Hold an exclusive per-identity lock across the `READY` recheck,
+  staging copy, manifest write, and same-filesystem atomic rename. Interrupted
+  seeds leave unmounted staging that the next lock holder cleans and retries.
+- **Fail-closed validation.** A `READY` fork requires a matching versioned
+  manifest and a non-symlink `data` directory. Malformed entries fail closed
+  rather than auto-reseeding over existing guest state.
 
 ```text
 ABSENT -- lock --> COPYING (staging) -- atomic rename --> READY
-                         | failure/process death
+                         | failure or process death
                          v
-                    unmounted stale staging; next holder cleans and retries
+                    unmounted stale staging, next holder cleans and retries
 ```
 
-A READY entry requires a matching versioned manifest and correctly typed,
-non-symlink `data`. It fails closed if malformed; agent-vm never auto-reseeds
-what may be valuable guest state. This guarantees process-crash atomic
-publication, not power-loss durability or an atomic snapshot of a source that
-changes during copying.
+## Alternatives
+
+- **Automatically reseed malformed or missing `READY` forks.** Rejected because
+  silent reseeding could overwrite valuable guest-modified state.
 
 ## Consequences
 
-Forks consume space equivalent to their initial copy and deliberately do not
-synchronize in either direction. A user resets one by stopping every launch
-using it, removing the exact reset directory printed by the launcher, and
-launching the same declaration again. Changing an identity input creates a new
-fork.
+- Forks consume disk space equal to their initial copy and never synchronize
+  changes back to or from the host source.
+- Resetting a fork requires stopping launches using it, deleting the reset
+  directory printed by the launcher, and relaunching. Changing any identity
+  input creates a separate fork.
+- Guarantees process-crash atomic publication, not power-loss durability or an
+  atomic snapshot of a host directory modified while copying.

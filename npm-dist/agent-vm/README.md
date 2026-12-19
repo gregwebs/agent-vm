@@ -1,51 +1,37 @@
 # @wirenboard/agent-vm
 
-Sandboxed VMs for AI coding agents — Claude Code, Codex CLI, OpenCode,
-Copilot, Pi, DeepSeek Harness, Antigravity CLI (`agy`) — running inside per-project libkrun microVMs built on
-[microsandbox](https://github.com/wirenboard/microsandbox).
+Run AI coding agents (Claude Code, Codex CLI, OpenCode, Copilot, Pi, DeepSeek Harness, Antigravity CLI) inside per-project `libkrun` microVMs built on [microsandbox](https://github.com/gregwebs/microsandbox).
 
-This package is a thin launcher; the actual native binaries
-(`agent-vm`, `msb`, libkrunfw) ship in the
-platform-specific subpackage installed automatically as an
-`optionalDependency` (e.g. `@wirenboard/agent-vm-linux-x64`).
+This package is a thin launcher. Prebuilt native binaries (`agent-vm`, `msb`, `libkrunfw`) install automatically through a platform-specific `optionalDependency` (for example `@wirenboard/agent-vm-linux-x64`).
 
 ## Install
 
 ```bash
 npm install -g @wirenboard/agent-vm
 # or
-npx @wirenboard/agent-vm <subcommand>
+npx @wirenboard/agent-vm <command>
 ```
 
-Requirements: Linux with `/dev/kvm` (your user must be in the `kvm`
-group) and Node 18+. macOS and Windows aren't supported yet.
+**Requirements:** Linux with `/dev/kvm` (your user must be in the `kvm` group) and Node 18+. The npm package supports Linux only; macOS Apple Silicon users can build from source.
 
 ## Quick start
 
 ```bash
 mkdir -p ~/.config/agent-vm
-agent-vm tools print > ~/.config/agent-vm/config.toml   # makes the tools launchable
-agent-vm setup            # acquire the selected image, verify configured tools
+agent-vm tools print > ~/.config/agent-vm/config.toml
+agent-vm setup
 cd ~/your-project
-agent-vm claude           # or codex / opencode / copilot / pi / shell
+agent-vm claude
 ```
 
-Since 0.8.8 agent-vm launches only tools a config file declares: without one you
-get `shell` and `run`, not the agents. The `tools print` line above writes the
-starter, and `>` is the new-file form. On a machine that already has
-`~/.config/agent-vm/config.toml`, append only the names it lacks with `>>`
-instead — see
-[Generating your tool config](https://github.com/gregwebs/agent-vm/blob/main/USAGE.md#generating-your-tool-config).
+`agent-vm` launches only tools declared in your config (without a config file, only `shell` and `run` are available). If `~/.config/agent-vm/config.toml` already exists, append individual tools with `>>` instead of overwriting it. See [Generating your tool config](https://github.com/gregwebs/agent-vm/blob/main/USAGE.md#generating-your-tool-config).
 
-The starter leaves out `agy`, which prints only by name; add it (on an image
-that ships it) with
-`agent-vm tools print agy >> ~/.config/agent-vm/config.toml` before
-`agent-vm setup`.
+To add `agy` (on an image that includes it):
 
-The compiled immutable standard-image recommendation is retained after successful
-first acquisition; launcher upgrades preserve existing selections. Default launches
-need no Docker or image-source checkout. Archives are explicitly imported through
-`agent-vm image import --input FILE --tag REF`, never a download fallback.
+```bash
+agent-vm tools print agy >> ~/.config/agent-vm/config.toml
+```
 
-Full docs, subcommand reference, and source:
-<https://github.com/wirenboard/agent-vm>.
+Default launches require no Docker installation. To import an offline image archive, run `agent-vm image import --input FILE --tag REF`.
+
+Documentation and source: <https://github.com/gregwebs/agent-vm>.
