@@ -139,15 +139,18 @@ works while the configuration is broken or has unapproved source pins.
   records the named repositories when `--expect OWNER/REPO [--expect OWNER/REPO]...`
   is supplied. Approving a declined repository records it as approved instead.
   Newly discovered repositories in `.git/config`, `.gitmodules`, or mounted scan
-  roots never auto-approve on launch: interactive launches prompt `[y/N]`, and
-  non-interactive launches fail closed before VM creation.
+  roots never auto-approve on launch. When every detected repository is approved
+  or declined, a launch proceeds with token scope only for the approved
+  repositories; declined repositories get no scope and do not prompt. If any
+  detected repository is undecided, an interactive launch prompts `[y/N]` for all
+  undecided repositories, and a non-interactive launch fails closed before VM
+  creation with approve and decline `--expect` commands.
 - `agent-vm config repos decline --expect OWNER/REPO [--expect OWNER/REPO]...`
   records the named repositories as declined without a terminal. A declined
-  repository grants no token scope and is listed by `config repos show` and
-  `agent-vm doctor`. Under the current launch behavior, a detected declined
-  repository is still prompted for interactively or refused non-interactively;
-  approving it replaces the decline. Explicit `--no-git --repo OWNER/REPO`
-  grants single-launch scope without writing the store.
+  repository grants no token scope, stops prompting, and is listed by
+  `config repos show` and `agent-vm doctor`. Approving it replaces the decline.
+  Explicit `--repo OWNER/REPO` grants single-launch scope for a declined
+  repository without writing the store.
 - `agent-vm config repos revoke [--all | OWNER/REPO...]` clears either an
   approval or a decline so the repository is undecided again, or unlinks
   `github-repos.json` (`--all`).

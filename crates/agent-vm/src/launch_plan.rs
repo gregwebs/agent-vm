@@ -3257,12 +3257,13 @@ mod tests {
             false,
         )
         .await;
-        let error = result.err().expect("unapproved repo refusal");
+        let error = result.err().expect("undecided repo refusal");
         let expected_repo_refusal = format!(
-            "unapproved GitHub repositories detected for {} (non-interactive launch refused before \
-             VM creation):\n  new (unapproved, 1):\n    + org/private-repo (remote \"origin\" in \
+            "undecided GitHub repositories detected for {} (non-interactive launch refused before \
+             VM creation):\n  new (undecided, 1):\n    + org/private-repo (remote \"origin\" in \
              .git/config)\nRun `agent-vm config repos approve --expect org/private-repo` to approve, \
-             or pass `--no-git` (optionally with `--repo OWNER/REPO`).",
+             `agent-vm config repos decline --expect org/private-repo` to decline, or pass `--no-git` \
+             (optionally with `--repo OWNER/REPO`).",
             crate::one_line::quoted_path(env.project.path())
         );
         assert_eq!(chain(&error), vec![expected_repo_refusal]);

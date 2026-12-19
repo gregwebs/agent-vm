@@ -12,7 +12,7 @@ use super::parse::DetectedRepo;
 use crate::config_pins::prompt::{Answer, ApprovalTerminal};
 use crate::one_line;
 
-/// Maximum number of unapproved repositories rendered in a single interactive
+/// Maximum number of undecided repositories rendered in a single interactive
 /// prompt. Larger batches fail closed before printing or reading stdin.
 pub(crate) const MAX_PROMPT_REPOS: usize = 64;
 
@@ -53,7 +53,7 @@ pub(crate) fn run(
             .join(", ");
         writeln!(render, "  already approved ({}): {list}", approved.len())?;
     }
-    writeln!(render, "  new (unapproved, {}):", pending.len())?;
+    writeln!(render, "  new (undecided, {}):", pending.len())?;
     for repo in pending {
         writeln!(
             render,

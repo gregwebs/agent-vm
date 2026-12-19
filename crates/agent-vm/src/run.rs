@@ -398,9 +398,10 @@ pub struct Args {
 
     /// Add a repo to the GitHub allow-list for this launch (repeatable).
     ///
-    /// Detected `.git/config` and `.gitmodules` GitHub repositories require host
-    /// approval (`agent-vm config repos approve`) before launching; use this to
-    /// grant an explicit single-launch repo without storing it.
+    /// Detected `.git/config` and `.gitmodules` GitHub repositories need an
+    /// approve or decline decision (`agent-vm config repos approve` / `decline`);
+    /// use this to grant an explicit single-launch repo, even a declined one,
+    /// without storing it.
     #[arg(
         long = "repo",
         value_name = "OWNER/REPO",

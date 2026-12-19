@@ -12,12 +12,12 @@ use super::store::{
     RevokeTarget, WriteError,
 };
 use super::{
-    GITHUB_REPOS_FILE, LaunchRepoInputs, MAX_APPROVED_REPOS_PER_PROJECT, MAX_DETECTED_REPOS,
-    MAX_GIT_CONFIG_LINES, MAX_GIT_METADATA_FILE_BYTES, MAX_GITHUB_REPOS_STORE_BYTES,
-    MAX_OWNER_BYTES, MAX_REPO_NAME_BYTES, MAX_REPO_SLUG_BYTES, RepoGateDecision, RepoGateFacts,
-    RepoSlug, all_detected_approved, ascii_slugs_equal, doctor_section_from,
-    git_config_lines_within_limit, repo_gate_decision, repo_slug_bytes_valid,
-    repo_store_within_limits, resolve_for_launch_with,
+    GITHUB_REPOS_FILE, InteractiveApproveOutcome, LaunchRepoInputs, MAX_APPROVED_REPOS_PER_PROJECT,
+    MAX_DETECTED_REPOS, MAX_GIT_CONFIG_LINES, MAX_GIT_METADATA_FILE_BYTES,
+    MAX_GITHUB_REPOS_STORE_BYTES, MAX_OWNER_BYTES, MAX_REPO_NAME_BYTES, MAX_REPO_SLUG_BYTES,
+    RepoGateDecision, RepoGateFacts, RepoSlug, all_detected_decided, approve_interactive,
+    ascii_slugs_equal, doctor_section_from, git_config_lines_within_limit, repo_gate_decision,
+    repo_slug_bytes_valid, repo_store_within_limits, resolve_for_launch_with,
 };
 use crate::config_authority::AuthorityRefusal;
 use crate::config_pins::prompt::{Answer, ApprovalTerminal};
@@ -60,6 +60,7 @@ struct FakeTerminal {
     answer: io::Result<Answer>,
     foreground_fail_on_call: Option<usize>,
     foreground_calls: usize,
+    read_calls: usize,
     flushed_input: bool,
 }
 
@@ -69,6 +70,7 @@ impl FakeTerminal {
             answer: Ok(answer),
             foreground_fail_on_call: None,
             foreground_calls: 0,
+            read_calls: 0,
             flushed_input: false,
         }
     }
@@ -78,6 +80,7 @@ impl FakeTerminal {
             answer: Ok(Answer::Approve),
             foreground_fail_on_call: Some(call),
             foreground_calls: 0,
+            read_calls: 0,
             flushed_input: false,
         }
     }
@@ -98,6 +101,7 @@ impl ApprovalTerminal for FakeTerminal {
     }
 
     fn read_answer(&mut self) -> io::Result<Answer> {
+        self.read_calls += 1;
         match &self.answer {
             Ok(a) => Ok(*a),
             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
@@ -191,14 +195,14 @@ fn repo_gate_decision_matches_32_row_table() {
         let no_git = (bits & 1) != 0;
         let cap_exceeded = (bits & 2) != 0;
         let detected_count = usize::from((bits & 4) != 0);
-        let unapproved_count = usize::from((bits & 8) != 0);
+        let undecided_count = usize::from((bits & 8) != 0);
         let store_usable = (bits & 16) != 0;
 
         let facts = RepoGateFacts {
             no_git,
             cap_exceeded,
             detected_count,
-            unapproved_count,
+            undecided_count,
             store_usable,
         };
         let expected = if no_git {
@@ -209,22 +213,22 @@ fn repo_gate_decision_matches_32_row_table() {
             RepoGateDecision::NoneDetected
         } else if !store_usable {
             RepoGateDecision::RefuseStoreProblem
-        } else if unapproved_count == 0 {
-            RepoGateDecision::AllowDetected
+        } else if undecided_count == 0 {
+            RepoGateDecision::AllowDecided
         } else {
-            RepoGateDecision::RequireApproval
+            RepoGateDecision::RequireDecision
         };
         assert_eq!(repo_gate_decision(facts), expected, "bits={bits:#07b}");
     }
 }
 
 #[test]
-fn all_detected_approved_and_limits_match_oracle() {
+fn all_detected_decided_and_limits_match_oracle() {
     for mask in 0_u8..16 {
         for len in 0..=4 {
             let flags: Vec<bool> = (0..len).map(|i| (mask & (1 << i)) != 0).collect();
             assert_eq!(
-                all_detected_approved(&flags),
+                all_detected_decided(&flags),
                 flags.iter().all(|&b| b),
                 "flags={flags:?}"
             );
@@ -1501,6 +1505,20 @@ fn store_decide_writes_mixed_decisions_and_handles_lifecycle() {
         }
         other => panic!("expected Present store, got {other:?}"),
     }
+
+    // ApproveOutcome carries the complete decision set committed under the lock.
+    store.decide(&[], &[slug("org/approved")], 6000).unwrap();
+    let approve_outcome = store.approve(&[slug("org/both")], 7000).unwrap();
+    assert!(approve_outcome.added.is_empty());
+    assert!(approve_outcome.decisions.iter().any(|entry| {
+        entry.slug == slug("org/approved") && entry.decision == RepoDecision::Declined
+    }));
+    assert!(approve_outcome.decisions.iter().any(|entry| {
+        entry.slug == slug("org/declined") && entry.decision == RepoDecision::Approved
+    }));
+    assert!(approve_outcome.decisions.iter().any(|entry| {
+        entry.slug == slug("org/both") && entry.decision == RepoDecision::Approved
+    }));
 }
 
 #[test]
@@ -1637,6 +1655,7 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
     let msg = format!("{err:#}");
     assert!(msg.contains("Org/App"));
     assert!(msg.contains("agent-vm config repos approve --expect Org/App"));
+    assert!(msg.contains("agent-vm config repos decline --expect Org/App"));
     assert!(
         !GithubRepoStore::new(home.path(), &project)
             .manifest_path()
@@ -1765,6 +1784,212 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
 }
 
 #[test]
+fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    let git = proj_dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let config_path = git.join("config");
+    let decided_config = "[remote \"a\"]\n\turl = https://github.com/org/approved-1.git\n\
+         [remote \"b\"]\n\turl = https://github.com/org/approved-2.git\n\
+         [remote \"c\"]\n\turl = https://github.com/org/approved-3.git\n\
+         [remote \"d\"]\n\turl = https://github.com/org/declined.git\n";
+    std::fs::write(&config_path, decided_config).unwrap();
+
+    let store = GithubRepoStore::new(home.path(), &project);
+    let approved = [
+        slug("org/approved-1"),
+        slug("org/approved-2"),
+        slug("org/approved-3"),
+    ];
+    store
+        .decide(&approved, &[slug("org/declined")], 1000)
+        .unwrap();
+    let manifest = store.manifest_path();
+    let before_bytes = std::fs::read(&manifest).unwrap();
+    let before_meta = std::fs::metadata(&manifest).unwrap();
+
+    fn inputs<'a>(
+        project: &'a ProjectDir,
+        home: &'a Path,
+        cli_repos: &'a [RepoSlug],
+    ) -> LaunchRepoInputs<'a> {
+        LaunchRepoInputs {
+            no_git: false,
+            cli_repos,
+            project,
+            home: Some(home),
+            repo_scan_roots: &[],
+        }
+    }
+    let mut out = Vec::new();
+
+    // Every detected repository is decided: non-interactive launch narrows to approved only.
+    let narrowed =
+        resolve_for_launch_with(inputs(&project, home.path(), &[]), None, &mut out, 2000).unwrap();
+    assert_eq!(
+        narrowed.allowed_repos,
+        vec!["org/approved-1", "org/approved-2", "org/approved-3"]
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), before_bytes);
+    let after_meta = std::fs::metadata(&manifest).unwrap();
+    assert_eq!(before_meta.ino(), after_meta.ino());
+    assert_eq!(
+        before_meta.modified().unwrap(),
+        after_meta.modified().unwrap()
+    );
+
+    // Explicit --repo grants single-launch scope for a declined repository without writing.
+    let overridden = resolve_for_launch_with(
+        inputs(&project, home.path(), &[slug("org/declined")]),
+        None,
+        &mut out,
+        2000,
+    )
+    .unwrap();
+    assert_eq!(
+        overridden.allowed_repos,
+        vec![
+            "org/approved-1",
+            "org/approved-2",
+            "org/approved-3",
+            "org/declined"
+        ]
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), before_bytes);
+
+    // Interactive launch with every detected repository decided prompts nothing.
+    let mut silent = FakeTerminal::answering(Answer::Approve);
+    let interactive = resolve_for_launch_with(
+        inputs(&project, home.path(), &[]),
+        Some(&mut silent),
+        &mut out,
+        2000,
+    )
+    .unwrap();
+    assert_eq!(
+        interactive.allowed_repos,
+        vec!["org/approved-1", "org/approved-2", "org/approved-3"]
+    );
+    assert_eq!(silent.foreground_calls, 0);
+    assert_eq!(silent.read_calls, 0);
+
+    // A fifth undecided repository refuses non-interactively with both commands.
+    std::fs::write(
+        &config_path,
+        format!("{decided_config}[remote \"e\"]\n\turl = https://github.com/org/undecided.git\n"),
+    )
+    .unwrap();
+    let err = resolve_for_launch_with(inputs(&project, home.path(), &[]), None, &mut out, 3000)
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("undecided GitHub repositories detected"),
+        "{msg}"
+    );
+    assert!(msg.contains("already declined (1): org/declined"), "{msg}");
+    assert!(msg.contains("+ org/undecided"), "{msg}");
+    assert!(
+        msg.contains("agent-vm config repos approve --expect org/undecided"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("agent-vm config repos decline --expect org/undecided"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), before_bytes);
+
+    // Interactive launch prompts for the undecided repository only; approval narrows to
+    // approved repositories and keeps the declined one out of the launch scope.
+    let mut term = FakeTerminal::answering(Answer::Approve);
+    out.clear();
+    let approved_after = resolve_for_launch_with(
+        inputs(&project, home.path(), &[]),
+        Some(&mut term),
+        &mut out,
+        4000,
+    )
+    .unwrap();
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("new (undecided, 1):"), "{rendered}");
+    assert!(rendered.contains("+ org/undecided"), "{rendered}");
+    assert!(!rendered.contains("org/declined"), "{rendered}");
+    assert_eq!(term.read_calls, 1);
+    assert_eq!(
+        approved_after.allowed_repos,
+        vec![
+            "org/approved-1",
+            "org/approved-2",
+            "org/approved-3",
+            "org/undecided"
+        ]
+    );
+    let loaded = match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => loaded,
+        other => panic!("expected present store, got {other:?}"),
+    };
+    assert!(
+        loaded
+            .declined()
+            .any(|entry| entry.slug == slug("org/declined"))
+    );
+}
+
+#[test]
+fn approve_interactive_prompts_only_undecided_and_skips_declined() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    let git = proj_dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[remote \"a\"]\n\turl = https://github.com/org/approved.git\n\
+         [remote \"b\"]\n\turl = https://github.com/org/declined.git\n\
+         [remote \"c\"]\n\turl = https://github.com/org/undecided.git\n",
+    )
+    .unwrap();
+    let store = GithubRepoStore::new(home.path(), &project);
+    store
+        .decide(&[slug("org/approved")], &[slug("org/declined")], 1000)
+        .unwrap();
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::answering(Answer::Approve);
+    let (outcome, _) =
+        approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000).unwrap();
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        rendered.contains("already approved (1): org/approved"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("new (undecided, 1):"), "{rendered}");
+    assert!(rendered.contains("+ org/undecided"), "{rendered}");
+    assert!(!rendered.contains("org/declined"), "{rendered}");
+    assert_eq!(term.read_calls, 1);
+    match outcome {
+        InteractiveApproveOutcome::Approved(approved) => {
+            assert_eq!(approved.added, vec![slug("org/undecided")]);
+        }
+        InteractiveApproveOutcome::NothingPending => panic!("expected the undecided repository"),
+    }
+
+    // Every detected repository is now decided, so no terminal is needed or touched.
+    let mut out = Vec::new();
+    let (outcome, _) = approve_interactive(home.path(), &project, None, &mut out, 3000).unwrap();
+    assert!(matches!(outcome, InteractiveApproveOutcome::NothingPending));
+    assert!(out.is_empty());
+    let loaded = match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => loaded,
+        other => panic!("expected present store, got {other:?}"),
+    };
+    assert!(
+        loaded
+            .declined()
+            .any(|entry| entry.slug == slug("org/declined"))
+    );
+}
+
+#[test]
 fn doctor_section_from_covers_home_store_and_scan_states() {
     let (_proj_dir, project) = temp_project();
 
@@ -1788,7 +2013,7 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     );
     assert!(err.is_none());
 
-    // 4. Absent store with detected unapproved repo
+    // 4. Absent store with detected undecided repo
     std::fs::create_dir(project.path().join(".git")).unwrap();
     std::fs::write(
         project.path().join(".git").join("config"),

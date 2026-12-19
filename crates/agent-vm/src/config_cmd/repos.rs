@@ -217,23 +217,6 @@ fn show_with(
             )
             .context("writing `config repos show` output")?;
         }
-        if let ReadOutcome::Present(loaded) = store_outcome {
-            let declined_detected: Vec<_> = inspection
-                .scan
-                .detected
-                .iter()
-                .filter(|repo| loaded.declined().any(|entry| entry.slug == repo.slug))
-                .cloned()
-                .collect();
-            if !declined_detected.is_empty() {
-                writeln!(
-                    out,
-                    "declined detected repositories still require approval before launch under current launch behavior; approve declined with: {}",
-                    github_repos::expect_command(&declined_detected)
-                )
-                .context("writing `config repos show` output")?;
-            }
-        }
     }
 
     out.flush().context("flushing `config repos show` output")?;
@@ -295,7 +278,7 @@ fn approve(project: Result<crate::project::ProjectDir>, expect: Vec<RepoSlug>) -
     let mut out = std::io::stdout().lock();
     match outcome {
         InteractiveApproveOutcome::NothingPending => {
-            writeln!(out, "no unapproved GitHub repositories detected")
+            writeln!(out, "no undecided GitHub repositories detected")
                 .context("writing `config repos approve` output")?;
         }
         InteractiveApproveOutcome::Approved(approved) => {

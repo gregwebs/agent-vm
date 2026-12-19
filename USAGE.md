@@ -104,9 +104,9 @@ for the project config's Dockerfile; exit 0 unchanged, 1 changed, 2
 failure); `approve [--expect SOURCE=sha256:HEX]` records reviewed bytes; `edit`
 edits the config in `$VISUAL`, `$EDITOR` or `vi` and publishes it; `rm` removes
 the project config and its pins; `repos show | approve [--expect
-OWNER/REPO] | revoke [OWNER/REPO]... [--all]` manages host-approved GitHub
-repositories. Only `image show`, `image pins`, `config show`, `config diff` and
-`tools print` are offline.
+OWNER/REPO] | decline --expect OWNER/REPO | revoke [OWNER/REPO]...
+[--all]` manages host GitHub repository decisions. Only `image show`,
+`image pins`, `config show`, `config diff` and `tools print` are offline.
 
 ### Launch options
 
@@ -143,10 +143,16 @@ so a cache belongs in one of those — see
 | `--no-git` | don't inject host `gh`/`git` credentials; the guest can't `git push` or `gh pr create` |
 | `--repo OWNER/REPO` | add one repository to this launch's GitHub allow-list (repeatable), without storing it |
 
-Detected `.git/config` and `.gitmodules` repositories need host approval
-(`agent-vm config repos approve`) before launching; `agent-vm config repos
-decline --expect OWNER/REPO` records a repository as declined and grants it no
-scope.
+Detected `.git/config` and `.gitmodules` repositories need a host decision:
+`agent-vm config repos approve` or `agent-vm config repos decline --expect
+OWNER/REPO`. When every detected repository is approved or declined, a launch
+proceeds with token scope only for the approved repositories; declined
+repositories get no scope and do not prompt. If any detected repository is
+undecided, an interactive foreground launch prompts `[y/N]` for the undecided
+repositories, and a non-interactive launch refuses before VM creation. Once
+every detected repository is decided, pass `--repo OWNER/REPO` to grant one
+repository scope for that launch without storing a decision, including a
+declined repository; `--repo` does not decide an undecided detected repository.
 
 #### Credentials
 
@@ -1364,10 +1370,14 @@ arrive as a Notification Center banner. Details:
 - **`handshake read id_offset: timed out`** — the VM needs more memory than is
   available. A fresh launch always boots with 512 MiB whatever `--memory` says,
   so raising it does not fix a startup shortage; free host memory.
-- **GitHub 403 from the proxy or an unapproved-repository refusal** — the repo
-  is not in the launch allow-list. Approve it with
-  `agent-vm config repos approve --expect OWNER/REPO`, pass `--repo` for a
-  single launch, or pass `--no-git`.
+- **GitHub 403 from the proxy** — the repo is not in the launch allow-list.
+  Approve it with `agent-vm config repos approve --expect OWNER/REPO`, pass
+  `--repo` for a single launch, or pass `--no-git`.
+- **Undecided-repository refusal** — the repo has no approval or decline
+  decision. Approve it with
+  `agent-vm config repos approve --expect OWNER/REPO`, decline it with
+  `agent-vm config repos decline --expect OWNER/REPO`, or pass `--no-git` to
+  skip detection (optionally with `--repo OWNER/REPO`).
 
 ### Checking what agent-vm can see
 

@@ -62,7 +62,7 @@ Persisting approvals in `github-repos.json` rather than `config.toml` avoids rew
 
 ### 5. Machine-checked Verus boundary contracts
 
-`RepoSlug` byte validation (`repo_slug_bytes_valid`), `ascii_slugs_equal`, `repo_gate_decision`, `all_detected_approved`, `repo_store_within_limits`, and `git_config_lines_within_limit` carry `verus!` contracts per ADR-0018.
+`RepoSlug` byte validation (`repo_slug_bytes_valid`), `ascii_slugs_equal`, `repo_gate_decision`, `all_detected_decided`, `repo_store_within_limits`, and `git_config_lines_within_limit` carry `verus!` contracts per ADR-0018.
 
 ## Consequences
 
