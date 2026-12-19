@@ -680,6 +680,11 @@ fn unavailable_approved_digest_fails_before_create() {
         "an approved digest failure is not a replacement prompt: {}",
         stderr(&out)
     );
+    assert!(
+        stderr(&out).contains(&format!("agent-vm image import --docker {tag} --tag {tag}")),
+        "a registry miss of the approved digest names the re-import of the tag: {}",
+        stderr(&out)
+    );
     assert_eq!(
         create_invocations(&h),
         invoked_before,

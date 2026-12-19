@@ -1,5 +1,6 @@
 //! The import hint attached to a registry acquisition failure (#359). One
-//! predicate, one text, every acquisition call site (launch, pull, setup).
+//! predicate for every acquisition call site (launch, pull, setup); one text for
+//! a selected tag and one for a missing approved digest of that tag.
 //! Text only: no Docker is consulted (ADR-0035).
 
 use crate::boot_image::ImageLabel;
@@ -32,19 +33,37 @@ pub(crate) fn import_hint_is_offered(facts: ImageMissFacts) -> (offered: bool)
 /// beneath it. Returns `error` unchanged when the predicate refuses, so no call
 /// site needs its own condition.
 pub(crate) fn attach(error: anyhow::Error, reference: &str, label: &ImageLabel) -> anyhow::Error {
+    match offered(&error, reference, label) {
+        Some(result) => error.context(render(&result)),
+        None => error,
+    }
+}
+
+/// The hint for a project whose approved digest of `reference` is in neither
+/// the cache nor the registry, or `None` when the predicate refuses.
+///
+/// The acquisition named `repo@digest`, which no import produces, so the
+/// predicate reads the selected tag instead. Re-importing it approves what the
+/// source holds now, which the text says: it is a replacement, not a repair.
+pub(crate) fn approved_hint(
+    error: &anyhow::Error,
+    reference: &str,
+    label: &ImageLabel,
+) -> Option<String> {
+    offered(error, reference, label).map(|result| render_approved(&result))
+}
+
+fn offered(error: &anyhow::Error, reference: &str, label: &ImageLabel) -> Option<ResultReference> {
     // `mutable_tag` is measured as "parses as a result reference": strictly
     // stronger than "has no digest" (a local rootfs path has none but is not
     // importable), and exactly "the printed --tag would be accepted".
     let parsed = reference.parse::<ResultReference>().ok();
     let facts = ImageMissFacts {
-        registry_error: has_registry_error(&error),
+        registry_error: has_registry_error(error),
         mutable_tag: parsed.is_some(),
         reference_may_be_named: !label.is_redacted(),
     };
-    match parsed {
-        Some(result) if import_hint_is_offered(facts) => error.context(render(&result)),
-        _ => error,
-    }
+    parsed.filter(|_| import_hint_is_offered(facts))
 }
 
 /// Downcasts the wrapped `ImageError` anywhere in the chain: `MicrosandboxError::Image`
@@ -56,6 +75,30 @@ fn has_registry_error(error: &anyhow::Error) -> bool {
             Some(microsandbox_image::ImageError::Registry(_))
         )
     })
+}
+
+/// Bash/zsh quoting note for a rendered reference, or empty when plain.
+fn shell_note(shown: &crate::shell::PastedWord) -> String {
+    crate::shell::bash_zsh_note(&[shown])
+        .map(|note| format!("The commands above are {note}.\n"))
+        .unwrap_or_default()
+}
+
+/// The approved-digest hint text for one selected reference.
+fn render_approved(reference: &ResultReference) -> String {
+    let shown = reference.shell_arg();
+    let indent = "  ";
+    let shell_note = shell_note(&shown);
+    format!(
+        "the approved image content is not available: agent-vm's image cache no longer holds\n\
+the digest this project approved for {shown}, and its registry did not supply it\n\n\
+hint: if {shown} came from your local Docker daemon, import it again. This\n\
+approves the content Docker holds now in place of the missing digest:\n\
+{indent}agent-vm image import --docker {shown} --tag {shown}\n\
+{shell_note}\
+Otherwise restore the image cache, or make the approved digest available from\n\
+the registry."
+    )
 }
 
 /// The hint text for one reference.
@@ -71,9 +114,7 @@ fn render(reference: &ResultReference) -> String {
     // The remedy lines are indented by two spaces. A `\`-continuation strips
     // the *next* line's leading whitespace, so the indent must come from here.
     let indent = "  ";
-    let shell_note = crate::shell::bash_zsh_note(&[&shown])
-        .map(|note| format!("The commands above are {note}.\n"))
-        .unwrap_or_default();
+    let shell_note = shell_note(&shown);
     format!(
         "acquiring {shown} from its registry\n\n\
 hint: an image that exists only in your local Docker daemon is not visible to\n\
@@ -131,6 +172,32 @@ mod tests {
         assert!(shown.starts_with(expected), "{shown}");
         // The registry chain stays beneath the hint.
         assert!(shown.contains("Not authorized: url https://x"), "{shown}");
+    }
+
+    #[test]
+    fn missing_approved_digest_gets_the_reimport_hint() {
+        let label = ImageLabel::for_tests("my-image:dev");
+        let shown = approved_hint(&registry(), "my-image:dev", &label).unwrap();
+        let expected = concat!(
+            "the approved image content is not available: agent-vm's image cache no longer holds\n",
+            "the digest this project approved for my-image:dev, and its registry did not supply it\n\n",
+            "hint: if my-image:dev came from your local Docker daemon, import it again. This\n",
+            "approves the content Docker holds now in place of the missing digest:\n",
+            "  agent-vm image import --docker my-image:dev --tag my-image:dev\n",
+            "Otherwise restore the image cache, or make the approved digest available from\n",
+            "the registry."
+        );
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn approved_hint_follows_the_same_predicate() {
+        let plain = anyhow::anyhow!("plain fault");
+        assert!(approved_hint(&plain, "app:dev", &ImageLabel::for_tests("app:dev")).is_none());
+        assert!(approved_hint(&registry(), "./rootfs", &ImageLabel::for_tests("x")).is_none());
+        assert!(
+            approved_hint(&registry(), "app:dev", &ImageLabel::for_default_upgrade()).is_none()
+        );
     }
 
     #[test]

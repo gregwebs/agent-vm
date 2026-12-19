@@ -688,7 +688,14 @@ async fn prepare_selected_in(
     let Some(current) = current else {
         return prepare_first_pin(authority, boot, &target, &key, &selection, &label).await;
     };
-    let prepared = approved_preparation(authority, &current, &label, Rendering::Selection).await?;
+    let prepared = approved_preparation(
+        authority,
+        &current,
+        boot.reference().as_str(),
+        &label,
+        Rendering::Selection,
+    )
+    .await?;
     // Acquisition and validation succeeded, so this warm use is an affirmative
     // Boot claim (plus any eligible S2 default work). Reporting issues after the
     // commit are consumed here, not returned as a failed preparation.
@@ -749,8 +756,14 @@ async fn prepare_first_pin(
             match winner {
                 Some(pin) if pin.digest != candidate.digest => {
                     drop(prepared);
-                    let prepared =
-                        approved_preparation(authority, &pin, label, Rendering::Selection).await?;
+                    let prepared = approved_preparation(
+                        authority,
+                        &pin,
+                        target.source_text(),
+                        label,
+                        Rendering::Selection,
+                    )
+                    .await?;
                     record_prepared(authority, boot, &pin)?;
                     let approved = pin.immutable_reference()?;
                     Ok(PreparedSelection::immutable_content(
@@ -775,6 +788,7 @@ async fn prepare_first_pin(
 async fn approved_preparation(
     authority: &ImageAuthority,
     pin: &ApprovedPin,
+    selected: &str,
     label: &ImageLabel,
     rendering: Rendering,
 ) -> Result<PreparedNativeImage> {
@@ -788,12 +802,15 @@ async fn approved_preparation(
         AcquireMode::CachedOrAcquire,
     )
     .await
-    .map_err(|error| {
-        error.context(
-            "the approved image content is not available; acquire it from its registry \
+    .map_err(
+        |error| match crate::image_miss::approved_hint(&error, selected, label) {
+            Some(hint) => error.context(hint),
+            None => error.context(
+                "the approved image content is not available; acquire it from its registry \
                  (it is requested by digest, never by tag) or restore the image cache",
-        )
-    })?;
+            ),
+        },
+    )?;
     if prepared.image().acquired_digest() != &pin.digest {
         return Err(anyhow!(
             "the approved image content could not be validated: the acquired manifest is not the \
@@ -834,11 +851,12 @@ fn oci_target(text: &str) -> Result<OciTarget> {
 async fn same_guest_content(
     authority: &ImageAuthority,
     pin: &ApprovedPin,
+    selected: &str,
     candidate: &ValidatedCandidate,
     label: &ImageLabel,
     rendering: Rendering,
 ) -> Result<bool> {
-    let prepared = approved_preparation(authority, pin, label, rendering)
+    let prepared = approved_preparation(authority, pin, selected, label, rendering)
         .await
         .map_err(|error| {
             error.context(
