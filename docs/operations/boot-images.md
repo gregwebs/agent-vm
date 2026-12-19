@@ -487,7 +487,10 @@ An approval that carries no content evidence has none until a launch validates
 its content again: if something overwrites that digest key before then, nothing
 on this host recorded what the key held and it cannot be repaired. The launch
 then stops with `the approved image content is not available` and tells you to
-fetch the digest or restore the cache; it never falls back to the tag.
+fetch the digest or restore the cache; it never falls back to the tag. When the
+registry refused a tag selection, it also prints `agent-vm image import --docker
+REF --tag REF`: re-importing a local image approves the content Docker holds now
+in place of the lost digest.
 Reacquiring the approved digest (or moving the cache back) is the only recovery
 for that case; afterwards a launch records the evidence and the same overwrite
 is repairable.

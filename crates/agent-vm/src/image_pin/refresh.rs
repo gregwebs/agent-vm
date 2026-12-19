@@ -486,7 +486,15 @@ async fn refresh_content(
             let equivalent = if stored {
                 true
             } else {
-                same_guest_content(authority, pin, &candidate, label, Rendering::Selection).await?
+                same_guest_content(
+                    authority,
+                    pin,
+                    target.source_text(),
+                    &candidate,
+                    label,
+                    Rendering::Selection,
+                )
+                .await?
             };
             match candidate_authority(stored, equivalent, candidate.key.is_immutable()) {
                 CandidateAuthority::Stored | CandidateAuthority::EquivalentContent => {
