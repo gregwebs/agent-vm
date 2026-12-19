@@ -67,11 +67,17 @@ pub(crate) enum WireSource {
     Session {
         record_id: String,
     },
+    /// A project-store ignore adopted at launch. The record id proves which
+    /// store row the launch fixed before its first refusal.
+    Project {
+        record_id: String,
+    },
 }
 
 impl WireSource {
     /// The cell a reader sees: `tool NAME`, or `tool NAME (label clipped)` when
-    /// the launcher had to cut the name to fit a mark's field, or `session`.
+    /// the launcher had to cut the name to fit a mark's field, `session`, or
+    /// `project`.
     pub(crate) fn cell(&self) -> String {
         match self {
             Self::Tool { label, clipped } => {
@@ -83,13 +89,15 @@ impl WireSource {
                 }
             }
             Self::Session { .. } => "session".to_owned(),
+            Self::Project { .. } => "project".to_owned(),
         }
     }
 
-    /// The ADOPTION cell for this source.
+    /// The ADOPTION cell for this source. Project rows are joined against the
+    /// store by the CLI; the launcher's own cell is `adopted` when it fixed one.
     pub(crate) fn adoption(&self) -> &'static str {
         match self {
-            Self::Tool { .. } => "adopted",
+            Self::Tool { .. } | Self::Project { .. } => "adopted",
             Self::Session { .. } => "session",
         }
     }
@@ -127,7 +135,7 @@ impl DeclaredIgnores {
         };
         let mut rows = Vec::new();
         let mut more = false;
-        for (name, ignore) in self.0.range((start, std::ops::Bound::Unbounded)) {
+        for (name, ignore) in self.tools.range((start, std::ops::Bound::Unbounded)) {
             if rows.len() == PAGE_NAMES {
                 // The peek that makes `more` exact instead of a guess.
                 more = true;
@@ -194,8 +202,8 @@ impl IgnorePage {
             }
             previous = Some(parsed.clone());
             // v4 accepts exactly one displayable tool label per name. v5 accepts
-            // one or two sources: at most one Tool and at most one Session with a
-            // syntactically valid record id.
+            // one to three sources: at most one Tool, one Session and one
+            // Project, each session/project id syntactically valid.
             if version == 4 {
                 let [WireSource::Tool { label, .. }] = row.sources.as_slice() else {
                     bail!("an ignores page carried a source this build does not read");
@@ -204,11 +212,12 @@ impl IgnorePage {
                     bail!("an ignores page carried a label this build does not show");
                 }
             } else {
-                if row.sources.is_empty() || row.sources.len() > 2 {
+                if row.sources.is_empty() || row.sources.len() > 3 {
                     bail!("an ignores page carried a source list this build does not read");
                 }
                 let mut tool_seen = false;
                 let mut session_seen = false;
+                let mut project_seen = false;
                 for source in &row.sources {
                     match source {
                         WireSource::Tool { label, .. } => {
@@ -222,6 +231,12 @@ impl IgnorePage {
                                 bail!("an ignores page carried a record this build does not read");
                             }
                             session_seen = true;
+                        }
+                        WireSource::Project { record_id } => {
+                            if project_seen || RecordId::parse(record_id).is_none() {
+                                bail!("an ignores page carried a record this build does not read");
+                            }
+                            project_seen = true;
                         }
                     }
                 }

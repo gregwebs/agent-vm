@@ -2364,13 +2364,27 @@ mod tests {
         }
     }
 
-    /// Ignore/unignore are session-only: store and record-id flags are refused.
+    /// Ignore/unignore accept their documented scope flags; record-id stays
+    /// internal and `--project`/`--session-only` remain mutually exclusive.
     #[test]
-    fn access_ignore_and_unignore_reject_project_session_only_and_record_id() {
+    fn access_ignore_and_unignore_scope_flags() {
         let _env = crate::test_env::guard();
         use clap::Parser as _;
         for argv in [
             vec!["agent-vm", "access", "ignore", "abcdef01", "--project"],
+            vec!["agent-vm", "access", "unignore", "x.example", "--project"],
+            vec![
+                "agent-vm",
+                "access",
+                "unignore",
+                "x.example",
+                "--session-only",
+            ],
+        ] {
+            Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|error| panic!("{argv:?} must parse: {error}"));
+        }
+        for argv in [
             vec!["agent-vm", "access", "ignore", "abcdef01", "--session-only"],
             vec![
                 "agent-vm",
@@ -2379,14 +2393,6 @@ mod tests {
                 "abcdef01",
                 "--record-id",
                 "aa",
-            ],
-            vec!["agent-vm", "access", "unignore", "x.example", "--project"],
-            vec![
-                "agent-vm",
-                "access",
-                "unignore",
-                "x.example",
-                "--session-only",
             ],
             vec![
                 "agent-vm",
@@ -2406,6 +2412,21 @@ mod tests {
                 "{argv:?}: {error}"
             );
         }
+        let conflict = Cli::try_parse_from([
+            "agent-vm",
+            "access",
+            "unignore",
+            "x.example",
+            "--project",
+            "--session-only",
+        ])
+        .err()
+        .expect("the two scopes conflict");
+        assert_eq!(
+            conflict.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{conflict}"
+        );
     }
 
     /// The published reference is the only place a new flag becomes findable.

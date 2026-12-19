@@ -2416,6 +2416,15 @@ impl SessionRefusals {
                 None,
             );
         }
+        if let Some(project) = self.ignores.project_record(name) {
+            return (
+                crate::ignores::SessionIgnoreResult::Project {
+                    destination: name.as_str().to_owned(),
+                    record_id: project.record_id.as_str().to_owned(),
+                },
+                None,
+            );
+        }
         if let Some(row_id) = row_id
             && let Err(reason) = self.ignorable_name_for_row(row_id, name)
         {

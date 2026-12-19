@@ -257,14 +257,30 @@ pub(crate) struct DeclaredIgnore {
     pub(crate) source: DeclaredSource,
 }
 
-/// A launch's ignored destinations, each with the tool that declared it and its
-/// declaring file.
+/// One project-store ignore adopted by this launch. The record id travels with
+/// the adopted source so a listing can prove which store row it saw in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectIgnore {
+    pub(crate) record_id: RecordId,
+    pub(crate) source: String,
+}
+
+/// A launch's ignored destinations: declared tools and adopted project-store
+/// records, each carrying its own source.
 ///
-/// The label is the *first* declaring tool in fold order, which is what `access`
-/// prints as `ignored (tool <name>)`: a name two tools ignore is still one
-/// destination with one row.
+/// A name may appear in both maps: the fold's first declaring tool still owns
+/// the row's `ignored (tool …)` mark, while the listing shows the project source
+/// beside it. A project-only entry labels its row `project`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DeclaredIgnores(BTreeMap<IgnoredName, DeclaredIgnore>);
+struct ProjectMap(BTreeMap<IgnoredName, ProjectIgnore>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeclaredIgnores {
+    tools: BTreeMap<IgnoredName, DeclaredIgnore>,
+    // Boxed to keep `DeclaredIgnores` itself small: it travels inside
+    // `LaunchTarget::Direct`, whose enum size clippy bounds.
+    projects: Box<ProjectMap>,
+}
 
 impl DeclaredIgnores {
     /// Record `name` as ignored by `tool`, keeping an earlier declarer: the fold
@@ -275,7 +291,7 @@ impl DeclaredIgnores {
         tool: &str,
         source: DeclaredSource,
     ) {
-        self.0
+        self.tools
             .entry(name.clone())
             .or_insert_with(|| DeclaredIgnore {
                 tool: tool.to_owned(),
@@ -292,39 +308,73 @@ impl DeclaredIgnores {
         self.insert_first_with_source(name, tool, DeclaredSource::from_origin(origin));
     }
 
+    /// Adopt one project-store record for this launch.
+    pub(crate) fn insert_project(
+        &mut self,
+        name: &IgnoredName,
+        record_id: RecordId,
+        source: String,
+    ) {
+        self.projects
+            .0
+            .insert(name.clone(), ProjectIgnore { record_id, source });
+    }
+
     pub(crate) fn get(&self, name: &IgnoredName) -> Option<&DeclaredIgnore> {
-        self.0.get(name)
+        self.tools.get(name)
     }
 
+    pub(crate) fn project_record(&self, name: &IgnoredName) -> Option<&ProjectIgnore> {
+        self.projects.0.get(name)
+    }
+
+    /// Declared tool entries, in canonical name order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&IgnoredName, &DeclaredIgnore)> {
-        self.0.iter()
+        self.tools.iter()
     }
 
-    /// The tool that declared `name`, if this set ignores it. The one lookup the
-    /// "is this attempt ignorable" question needs: a match returns the label
-    /// `access` prints for the row.
-    fn tool_for(&self, name: &CanonicalHostname) -> Option<&str> {
-        self.0
-            .get(&IgnoredName(name.clone()))
-            .map(|ignore| ignore.tool.as_str())
+    pub(crate) fn project_iter(&self) -> impl Iterator<Item = (&IgnoredName, &ProjectIgnore)> {
+        self.projects.0.iter()
+    }
+
+    /// The label `access` prints for an ignored attempt: the declaring tool, or
+    /// `project` for a project-store entry.
+    fn label_for(&self, name: &IgnoredName) -> Option<&str> {
+        if let Some(ignore) = self.tools.get(name) {
+            return Some(ignore.tool.as_str());
+        }
+        self.projects.0.contains_key(name).then_some("project")
     }
 
     /// This set then `other`: a carried `default_tools` closure adds destinations
     /// and never relabels one this launch's own closure already names.
     pub(crate) fn union(&self, other: &Self) -> Self {
-        let mut merged = self.0.clone();
-        for (name, ignore) in &other.0 {
-            merged.entry(name.clone()).or_insert_with(|| ignore.clone());
+        let mut merged = Self {
+            tools: self.tools.clone(),
+            projects: self.projects.clone(),
+        };
+        for (name, ignore) in &other.tools {
+            merged
+                .tools
+                .entry(name.clone())
+                .or_insert_with(|| ignore.clone());
         }
-        Self(merged)
+        for (name, ignore) in other.projects.0.iter() {
+            merged
+                .projects
+                .0
+                .entry(name.clone())
+                .or_insert_with(|| ignore.clone());
+        }
+        merged
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.tools.len() + self.projects.0.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.tools.is_empty() && self.projects.0.is_empty()
     }
 
     /// A launch's ignores from `(name, declaring tool)` pairs, for tests in every
@@ -355,7 +405,7 @@ impl DeclaredIgnores {
             return String::new();
         }
         let entries: Vec<String> = self
-            .0
+            .tools
             .iter()
             .take(MAX_REPORTED_REQUESTS)
             .map(|(name, _tool)| {
@@ -408,6 +458,7 @@ fn moot_suffix(ports: &[u16]) -> String {
 
 mod listing;
 pub(crate) mod session;
+pub(crate) mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -415,13 +466,17 @@ pub(crate) mod tests;
 pub(crate) use session::{
     MAX_SESSION_IGNORES, RecordId, SessionIgnoreResult, SessionIgnoreTable, SessionUnignoreResult,
 };
+pub(crate) use store::{
+    ProjectIgnoreView, RecordOutcome as ProjectIgnoreRecordOutcome,
+    ViewState as ProjectIgnoreViewState, for_launch as project_ignores_for_launch,
+};
 
 // The read side of #904 PR 1 — everything a client needs to ask a session what it
 // adopted and to refuse a page it cannot use — is part of this module's public
 // surface, and only these names.
-pub(crate) use listing::{AdoptedIgnore, IgnorePage};
+pub(crate) use listing::{AdoptedIgnore, IgnorePage, WireSource};
 #[cfg(test)]
-pub(crate) use listing::{PAGE_NAMES, WireIgnore, WireSource};
+pub(crate) use listing::{PAGE_NAMES, WireIgnore};
 
 /// One row's mark: how many of its attempts were ignored, and which tool declared
 /// the ignore.
@@ -817,7 +872,7 @@ pub(crate) fn ignored_by<'a>(
     };
     match crate::allowances::grantable_attempt(&attempt) {
         crate::allowances::Grantable::Allowance(Allowance::Hostname(hostname)) => {
-            set.tool_for(&hostname.into_request_parts().0)
+            set.label_for(&IgnoredName(hostname.into_request_parts().0))
         }
         _ => None,
     }
@@ -836,11 +891,25 @@ pub(crate) fn action_prefix(entry: &RefusalEntry) -> String {
     // The label is decoded leniently but is still log text: escaped where it
     // becomes something a reader prints.
     let label = crate::config::escape_str(&ignored.tool);
+    let source = if ignored.tool == "project" {
+        format!("project {}", label)
+    } else {
+        format!("tool {label}")
+    };
     if ignored.count >= entry.count {
-        format!("ignored (tool {label}); ")
+        if ignored.tool == "project" {
+            "ignored (project); ".to_owned()
+        } else {
+            format!("ignored ({source}); ")
+        }
+    } else if ignored.tool == "project" {
+        format!(
+            "ignored (project) for {} of {}; ",
+            ignored.count, entry.count
+        )
     } else {
         format!(
-            "ignored (tool {label}) for {} of {}; ",
+            "ignored ({source}) for {} of {}; ",
             ignored.count, entry.count
         )
     }
