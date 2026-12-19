@@ -24,7 +24,13 @@ All `agent-vm config` subcommands run offline without `msb` or a VM, and work ev
 | `agent-vm config approve --expect SOURCE=sha256:HEX ...` | Non-interactively approve exact digests printed by `config diff` (every declared pinned file must be named once) |
 | `agent-vm config edit` | Edit this project's `config.toml` in `$VISUAL`, `$EDITOR`, or `vi`, validate, save, and review pending pins |
 | `agent-vm config rm` | Delete this project's `config.toml` and revoke its content pins (leaves image approvals, `allowances.json`, and `github-repos.json` intact) |
-| `agent-vm config repos [show \| approve \| revoke]` | Inspect, approve, or revoke host-approved GitHub repositories for this project |
+| `agent-vm config repos [show \| approve \| decline \| revoke]` | Inspect, approve, decline, or revoke host GitHub repository decisions for this project |
+
+### GitHub repository decisions
+
+`config repos show` lists approved and declined repositories with timestamps and detected provenance, plus undecided candidates. `config repos approve --expect OWNER/REPO` records approvals and overrides a decline; `config repos decline --expect OWNER/REPO` records declines without a terminal; `config repos revoke OWNER/REPO` clears either decision so the repository is undecided again, and `revoke --all` unlinks `github-repos.json`.
+
+When every detected repository is approved or declined, a launch proceeds with credentials only for approved repositories. If any repository is undecided, a foreground launch opens the shared selector: **Enter** approves the current row and advances, **Down** declines it and advances, **Up** returns to an earlier row, and `a`/`all` or `n`/`none` plus Enter decide every row. A summary asks for confirmation before writing both sets in one atomic write under `github-repos.lock`; declining the summary, EOF, Ctrl-C, or invalid input writes nothing and starts no VM. Later launches are silent about declined repositories. `github-repos.json` is store version 2; an older version is refused without migration (move the file aside to start over).
 
 ### Editing with `agent-vm config edit`
 

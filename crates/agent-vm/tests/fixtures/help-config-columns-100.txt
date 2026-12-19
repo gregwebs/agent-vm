@@ -8,7 +8,7 @@ Commands:
   edit     Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`
   show     Print this project's effective configuration
   rm       Remove this project's config and its pinned-file approvals
-  repos    Inspect, approve, or revoke host-managed GitHub repository approvals
+  repos    Inspect, approve, decline, or revoke host-managed GitHub repository decisions
   help     Print this message or the help of the given subcommand(s)
 
 Options:

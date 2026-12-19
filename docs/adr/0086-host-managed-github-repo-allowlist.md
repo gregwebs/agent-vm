@@ -4,6 +4,8 @@
 
 Accepted.
 
+Amended by [ADR-0090](0090-selective-github-repo-approval.md): decision 2's all-or-nothing `[y/N]` prompt becomes an approve/decline selector, and a launch proceeds with scope only for approved repositories.
+
 ## Context
 
 `agent-vm` scopes GitHub `gh`/`git` credentials per launch using `allowed_repos`, enforced host-side by `credential_injection` and `intercept_hook`. Previously, `run::detect_github_repos` spawned host `git` on the writable project directory and immediately granted token scope to every `github.com/<owner>/<repo>` URL found in `.git/config` and `.gitmodules`. Because cloned repositories and writable project bind mounts are untrusted inputs, repository-controlled git metadata acted as unreviewed ambient credential authority and exposed host `git` to `[include]`/`[includeIf]` directives and unbounded parent directory walks.
@@ -19,8 +21,8 @@ Repository metadata in `.git/config` and `.gitmodules` (within the project direc
 In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `ensure_msb_home`, `launch_build`, `LiveSession::start`, credential provisioning, or launch banners:
 - `--no-git` skips discovery and store checks (`allowed_repos = cli_repos`).
 - If `D` is empty (and `!cap_exceeded`), no store directory or manifest is required or created.
-- If `D` is a subset of `A` (ASCII case-insensitive), `allowed_repos = deduplicated(D U cli_repos)` with zero store writes, preserving least privilege across branch switches without auto-pruning stored approvals.
-- Otherwise, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it displays approved vs. newly detected repositories with provenance and prompts `[y/N]` (`MAX_PROMPT_REPOS = 64`). Non-interactively or on decline, EOF, or cap exceedance, it fails closed before VM creation with `agent-vm config repos approve --expect ...` and `--no-git` guidance.
+- If every detected repository is approved or declined, `allowed_repos = deduplicated(approved D U cli_repos)` with zero store writes, preserving least privilege across branch switches without auto-pruning stored decisions.
+- Otherwise, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it displays undecided repositories with provenance and opens the ADR-0090 approve/decline selector (`MAX_PROMPT_REPOS = 64`). Non-interactively or on summary decline, abort, EOF, or cap exceedance, it fails closed before VM creation with `agent-vm config repos approve --expect ...` / `decline --expect ...` and `--no-git` guidance.
 
 ### 3. Pure-Rust, symlink-safe, bounded git metadata parser
 
@@ -31,7 +33,7 @@ In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `en
 
 ### 4. Management commands and Verus boundary contracts
 
-`agent-vm config repos [show | approve --expect OWNER/REPO... | revoke --all | OWNER/REPO...]` and `agent-vm doctor` (`==> project github repos`) manage approvals separately from `config.toml`. `RepoSlug` validation, `ascii_slugs_equal`, `repo_gate_decision`, `all_detected_approved`, `repo_store_within_limits`, and `git_config_lines_within_limit` carry `verus!` proofs ([ADR-0018](0018-machine-checked-boundary-contracts.md)).
+`agent-vm config repos [show | approve --expect OWNER/REPO... | decline --expect OWNER/REPO... | revoke --all | OWNER/REPO...]` and `agent-vm doctor` (`==> project github repos`) manage decisions separately from `config.toml`. `RepoSlug` validation, `ascii_slugs_equal`, `repo_gate_decision`, `all_detected_decided`, `repo_store_within_limits`, and `git_config_lines_within_limit` carry `verus!` proofs ([ADR-0018](0018-machine-checked-boundary-contracts.md)).
 
 ## Alternatives
 
@@ -40,6 +42,6 @@ In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `en
 
 ## Consequences
 
-- First launches in unapproved GitHub repositories require explicit `[y/N]` approval, `agent-vm config repos approve --expect ...`, or `--no-git`.
+- First launches with an undecided GitHub repository require an explicit decision through the ADR-0090 selector, `agent-vm config repos approve --expect ...` / `decline --expect ...`, or `--no-git`.
 - Compromised guests can no longer silently widen GitHub token scope across sessions by editing `.git/config` or `.gitmodules`.
 - `run::launch` spawns no `git` subprocess for repository discovery.

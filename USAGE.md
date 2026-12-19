@@ -75,7 +75,7 @@ Running bare `agent-vm` prints help and exits.
 | `config approve [--expect SOURCE=sha256:HEX]` | Review and approve pinned sources or `:dockerfile` |
 | `config edit` | Edit this project's config in `$VISUAL`, `$EDITOR`, or `vi` |
 | `config rm` | Remove this project's config and revoke its content pins |
-| `config repos [show \| approve [--expect OWNER/REPO] \| revoke [OWNER/REPO]... [--all]]` | Inspect, approve, or revoke host-approved GitHub repositories |
+| `config repos [show \| approve [--expect OWNER/REPO] \| decline --expect OWNER/REPO \| revoke [OWNER/REPO]... [--all]]` | Inspect, approve, decline, or revoke host GitHub repository decisions |
 | `clipboard get [--sys]` / `clipboard put [--sys] [VALUE]` | Share text between host and sandbox (`-s` is short for `--sys`) |
 | `msb <args...>` | Forward arguments to the bundled `msb` binary (`msb ls`, `msb status`) |
 | `help [COMMAND]` | Show help for a built-in command or launch verb |
@@ -99,7 +99,7 @@ Place these before `<tool>`, `run`, or `--`.
 | `--no-git` | Disable host `gh` and `git` credential injection |
 | `--repo OWNER/REPO` | Add one GitHub repository to this launch's allow-list (repeatable, not saved) |
 
-Repositories detected from `.git/config` and `.gitmodules` require host approval (`agent-vm config repos approve`) before launch.
+Repositories detected from `.git/config` and `.gitmodules` require a host decision: approve them with `agent-vm config repos approve` or decline them with `agent-vm config repos decline --expect OWNER/REPO`. When every detected repository is approved or declined, a launch proceeds with credentials only for approved repositories; declined repositories get none and do not prompt. If any repository is undecided, a foreground launch opens the repository selector and a non-interactive launch fails closed before VM creation. In the selector, **Enter** approves the current row and advances, **Down** declines it and advances, and **Up** returns to an earlier row; type `a`/`all` or `n`/`none` and press Enter to decide every row. A summary shows both chosen sets and asks for confirmation; confirming writes both in one atomic store write and prints `==> approved GitHub repository X` or `==> declined GitHub repository X`. Declining the summary, EOF, Ctrl-C, or invalid input writes nothing and starts no VM. Later launches with every repository decided are silent about declines; `config repos show` and `doctor` list them. `--repo OWNER/REPO` still grants single-launch scope for a declined repository without storing a decision.
 
 #### Credentials
 
@@ -530,7 +530,8 @@ Boolean switches parse ASCII case-insensitive values listed in their row. Variab
 - **Config file rejected (symlink, permissions, or hard links):** Inspect the file, replace symlinks with a regular file, run `chmod go-w`, and remove extra hard links (`find "$HOME" -xdev -samefile <file>`).
 - **`RegisterNetDevice(IrqsExhausted)`:** Remove an extra `--mount`, or pass `--cpus 1` to free a device slot.
 - **`handshake read id_offset: timed out`:** Free host memory; launches always boot with 512 MiB regardless of `--memory`.
-- **GitHub `403` or unapproved repository:** Run `agent-vm config repos approve`, pass `--repo OWNER/REPO` for one launch, or pass `--no-git`.
+- **GitHub `403`:** The repo is not in the launch allow-list. Run `agent-vm config repos approve --expect OWNER/REPO`, pass `--repo OWNER/REPO` for one launch, or pass `--no-git`.
+- **Undecided repository refusal:** Approve it with `agent-vm config repos approve --expect OWNER/REPO`, decline it with `agent-vm config repos decline --expect OWNER/REPO`, or pass `--no-git` (optionally with `--repo OWNER/REPO`).
 - **Forward-migrated `msb.db`:** Run `agent-vm doctor --reset-msb-db`.
 
 More diagnostics and host integration details: [Troubleshooting](docs/operations/troubleshooting.md).

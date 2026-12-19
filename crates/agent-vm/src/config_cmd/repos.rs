@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use clap::{Args as ClapArgs, Subcommand};
 
 use crate::config_pins::prompt::{ApprovalTerminal, StdTerminal};
-use crate::github_repos::store::{ReadOutcome, RevokeOutcome, RevokeTarget};
+use crate::github_repos::store::{ReadOutcome, RepoDecision, RevokeOutcome, RevokeTarget};
 use crate::github_repos::{self, InteractiveApproveOutcome, RepoSlug, parse_cli_repo};
 use crate::one_line;
 
@@ -22,17 +22,23 @@ pub(crate) struct ReposArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ReposCmd {
-    /// Show host-approved GitHub repositories and cwd detected candidates (default).
+    /// Show host-managed approved/declined GitHub repositories and cwd detected candidates (default).
     Show,
-    /// Approve detected or expected GitHub repositories for this project.
+    /// Approve or decline detected repositories interactively, or approve expected ones.
     Approve {
         /// Approve these exact repositories non-interactively (repeatable).
         #[arg(long = "expect", value_name = "OWNER/REPO", value_parser = parse_cli_repo)]
         expect: Vec<RepoSlug>,
     },
-    /// Revoke approved GitHub repositories from this project's store.
+    /// Decline detected or expected GitHub repositories for this project.
+    Decline {
+        /// Decline these exact repositories non-interactively (repeatable).
+        #[arg(long = "expect", value_name = "OWNER/REPO", value_parser = parse_cli_repo, required = true)]
+        expect: Vec<RepoSlug>,
+    },
+    /// Revoke GitHub repository decisions from this project's store.
     Revoke {
-        /// Revoke all approved repositories and unlink `github-repos.json`.
+        /// Revoke all decisions and unlink `github-repos.json`.
         #[arg(long, conflicts_with = "repos")]
         all: bool,
         /// Specific `OWNER/REPO` slugs to revoke.
@@ -45,6 +51,7 @@ pub(crate) fn run(project: Result<crate::project::ProjectDir>, args: ReposArgs) 
     match args.cmd.unwrap_or(ReposCmd::Show) {
         ReposCmd::Show => show(project),
         ReposCmd::Approve { expect } => approve(project, expect),
+        ReposCmd::Decline { expect } => decline(project, expect),
         ReposCmd::Revoke { all, repos } => revoke(project, all, repos),
     }
 }
@@ -89,20 +96,46 @@ fn show_with(
                 .context("writing `config repos show` output")?;
         }
         Ok(ReadOutcome::Present(loaded)) => {
+            let approved = loaded
+                .repos
+                .iter()
+                .filter(|entry| entry.decision == RepoDecision::Approved)
+                .count();
+            let declined = loaded.repos.len() - approved;
             writeln!(
                 out,
-                "github repos store: {path} (approved: {}, mode {:04o})",
-                loaded.repos.len(),
+                "github repos store: {path} (approved: {approved}, declined: {declined}, mode {:04o})",
                 loaded.mode
             )
             .context("writing `config repos show` output")?;
             for entry in &loaded.repos {
-                writeln!(
-                    out,
-                    "  approved: {} (approved_ms={})",
-                    entry.slug.as_str(),
-                    entry.approved_ms
-                )
+                match entry.decision {
+                    RepoDecision::Approved => writeln!(
+                        out,
+                        "  approved: {} (approved_ms={})",
+                        entry.slug.as_str(),
+                        entry.decided_ms
+                    ),
+                    RepoDecision::Declined => {
+                        let provenance =
+                            github_repos::detected_provenance(&inspection.scan, &entry.slug);
+                        match provenance {
+                            Some(provenance) => writeln!(
+                                out,
+                                "  declined: {} (declined_ms={}, {})",
+                                entry.slug.as_str(),
+                                entry.decided_ms,
+                                one_line::text(provenance)
+                            ),
+                            None => writeln!(
+                                out,
+                                "  declined: {} (declined_ms={})",
+                                entry.slug.as_str(),
+                                entry.decided_ms
+                            ),
+                        }
+                    }
+                }
                 .context("writing `config repos show` output")?;
             }
         }
@@ -166,7 +199,7 @@ fn show_with(
     {
         let pending = github_repos::pending_from_inspection(store_outcome, &inspection.scan);
         if !pending.is_empty() {
-            writeln!(out, "unapproved additions ({}):", pending.len())
+            writeln!(out, "undecided additions ({}):", pending.len())
                 .context("writing `config repos show` output")?;
             for repo in &pending {
                 writeln!(
@@ -202,14 +235,15 @@ fn approve(project: Result<crate::project::ProjectDir>, expect: Vec<RepoSlug>) -
             return Ok(USAGE_ERROR);
         }
         let (home, project) = home_and_project(project, "repos approve")?;
-        let outcome = github_repos::approve_explicit(
+        let outcome = github_repos::decide_explicit(
             &home,
             &project,
             &expect,
+            &[],
             github_repos::current_unix_ms(),
         )?;
         let mut out = std::io::stdout().lock();
-        for slug in &outcome.added {
+        for slug in &outcome.newly_approved {
             writeln!(out, "==> approved GitHub repository {}", slug.as_str())
                 .context("writing `config repos approve` output")?;
         }
@@ -244,18 +278,58 @@ fn approve(project: Result<crate::project::ProjectDir>, expect: Vec<RepoSlug>) -
     let mut out = std::io::stdout().lock();
     match outcome {
         InteractiveApproveOutcome::NothingPending => {
-            writeln!(out, "no unapproved GitHub repositories detected")
+            writeln!(out, "no undecided GitHub repositories detected")
                 .context("writing `config repos approve` output")?;
         }
-        InteractiveApproveOutcome::Approved(approved) => {
-            for slug in &approved.added {
+        InteractiveApproveOutcome::Decided { approved, declined } => {
+            for slug in &approved {
                 writeln!(out, "==> approved GitHub repository {}", slug.as_str())
+                    .context("writing `config repos approve` output")?;
+            }
+            for slug in &declined {
+                writeln!(out, "==> declined GitHub repository {}", slug.as_str())
                     .context("writing `config repos approve` output")?;
             }
         }
     }
     out.flush()
         .context("flushing `config repos approve` output")?;
+    Ok(0)
+}
+
+fn decline(project: Result<crate::project::ProjectDir>, expect: Vec<RepoSlug>) -> Result<i32> {
+    if let Some(dup) = first_duplicate(&expect) {
+        writeln!(
+            std::io::stderr(),
+            "config repos decline: {} is named more than once in --expect; name each repository once",
+            dup.as_str()
+        )
+        .context("writing `config repos decline` output")?;
+        return Ok(USAGE_ERROR);
+    }
+    let (home, project) = home_and_project(project, "repos decline")?;
+    let outcome = github_repos::decide_explicit(
+        &home,
+        &project,
+        &[],
+        &expect,
+        github_repos::current_unix_ms(),
+    )?;
+    let mut out = std::io::stdout().lock();
+    for slug in &outcome.newly_declined {
+        writeln!(out, "==> declined GitHub repository {}", slug.as_str())
+            .context("writing `config repos decline` output")?;
+    }
+    for slug in &outcome.already_declined {
+        writeln!(
+            out,
+            "==> GitHub repository {} is already declined",
+            slug.as_str()
+        )
+        .context("writing `config repos decline` output")?;
+    }
+    out.flush()
+        .context("flushing `config repos decline` output")?;
     Ok(0)
 }
 
@@ -300,7 +374,7 @@ fn revoke_with(
         RevokeOutcome::Unchanged => {
             writeln!(
                 out,
-                "none of the named GitHub repositories were approved for this project"
+                "none of the named GitHub repositories have a recorded decision for this project"
             )
             .context("writing `config repos revoke` output")?;
         }
@@ -311,7 +385,7 @@ fn revoke_with(
             }
             writeln!(
                 out,
-                "{remaining} approved GitHub repository {}",
+                "{remaining} GitHub repository {}",
                 if remaining == 1 {
                     "entry remains"
                 } else {
@@ -323,7 +397,7 @@ fn revoke_with(
         RevokeOutcome::RemovedAll { previous_count } => {
             writeln!(
                 out,
-                "==> revoked all GitHub repository approvals ({previous_count} removed)"
+                "==> revoked all GitHub repository decisions ({previous_count} removed)"
             )
             .context("writing `config repos revoke` output")?;
         }
@@ -367,7 +441,7 @@ mod tests {
         assert_eq!(code, 1);
         let stdout = String::from_utf8(out).unwrap();
         assert!(stdout.contains("exceeds 256 repository cap"), "{stdout}");
-        assert!(!stdout.contains("unapproved additions"), "{stdout}");
+        assert!(!stdout.contains("undecided additions"), "{stdout}");
         assert!(!stdout.contains("approve with:"), "{stdout}");
     }
 
@@ -376,10 +450,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let proj_dir = tempfile::tempdir().unwrap();
         let project = ProjectDir::from_path_for_tests(proj_dir.path()).unwrap();
-        github_repos::approve_explicit(
+        github_repos::decide_explicit(
             home.path(),
             &project,
             &[slug("org/a"), slug("org/b"), slug("org/c")],
+            &[],
             1000,
         )
         .unwrap();
@@ -387,25 +462,16 @@ mod tests {
         let mut out1 = Vec::new();
         revoke_with(home.path(), &project, false, &[slug("org/a")], &mut out1).unwrap();
         let s1 = String::from_utf8(out1).unwrap();
-        assert!(
-            s1.contains("2 approved GitHub repository entries remain"),
-            "{s1}"
-        );
+        assert!(s1.contains("2 GitHub repository entries remain"), "{s1}");
 
         let mut out2 = Vec::new();
         revoke_with(home.path(), &project, false, &[slug("org/b")], &mut out2).unwrap();
         let s2 = String::from_utf8(out2).unwrap();
-        assert!(
-            s2.contains("1 approved GitHub repository entry remains"),
-            "{s2}"
-        );
+        assert!(s2.contains("1 GitHub repository entry remains"), "{s2}");
 
         let mut out3 = Vec::new();
         revoke_with(home.path(), &project, false, &[slug("org/c")], &mut out3).unwrap();
         let s3 = String::from_utf8(out3).unwrap();
-        assert!(
-            s3.contains("0 approved GitHub repository entries remain"),
-            "{s3}"
-        );
+        assert!(s3.contains("0 GitHub repository entries remain"), "{s3}");
     }
 }

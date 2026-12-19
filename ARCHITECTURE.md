@@ -42,7 +42,7 @@ crates/agent-vm/src/
 ├── launch_credentials.rs    # Per-launch credential transaction (provisioning + proxy injection overlay)
 ├── host_credential.rs       # Host Anthropic credential lookup (file + macOS keychain; freshest wins)
 ├── intercept_hook.rs        # Hidden `_intercept-hook` subcommand for OAuth refresh and GitHub policy
-├── github_repos.rs          # Pure-Rust O_NOFOLLOW git remote parser + host-managed repo allow-list store
+├── github_repos.rs          # Pure-Rust O_NOFOLLOW git remote parser + host-managed repo decision store and approve/decline selector
 ├── egress_grammar.rs        # Shared IP/CIDR/hostname/port allowance grammar
 ├── egress_policy.rs         # Default-deny launch egress authority
 ├── egress_hostname.rs       # Exact TLS hostname allowance rules
@@ -144,7 +144,7 @@ Real secrets never enter the VM, its environment, or durable sandbox config.
 - **Built-in providers:** Host credentials are captured into host-only `<state-root>/<hash>.secrets/` (mode `0700`), outside guest mounts. Guest config receives short placeholders; the microsandbox TLS proxy reads token files per connection (`SecretSource::File`) and substitutes on exact allowed hosts in headers only.
 - **OAuth refresh hook:** `_intercept-hook` intercepts `POST` refresh routes for Claude, Codex, and Antigravity. It validates HTTP/1.1 framing, SNI, host, path, and placeholder before taking a per-provider host lock, runs the host CLI in a cleared environment only when the token is near expiry, installs the rotated token under the lock, and returns synthesized placeholder JSON.
 - **YAML credentials (`credentials.yaml`) and `agent-vm secret`:** User-authorized entries map `service` to `keychain` (`dev.agent-vm.credentials`, indexed by names-only `secret-inventory.json`), `env` (captured and removed before Tokio starts), or `secretspec` (`secretspec serve --read-only`). Values resolve host-side at fork over a private launch descriptor; no plaintext is written to `.secrets/`. A YAML entry with a built-in provider name completely replaces that provider's credential handling without fallback.
-- **GitHub allow-list:** Candidate repositories are parsed in pure Rust (`O_NOFOLLOW`) from `.git/config` and `.gitmodules` and checked against host-managed `github-repos.json`. Off-list REST calls receive `403`, off-list smart-HTTP strips `Authorization` (allowing public clones), and GraphQL mutations are denied.
+- **GitHub allow-list:** Candidate repositories are parsed in pure Rust (`O_NOFOLLOW`) from `.git/config` and `.gitmodules` and checked against host-managed `github-repos.json` ([ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md), [ADR-0090](docs/adr/0090-selective-github-repo-approval.md)). Approved repositories get scope; declined repositories are recorded without scope; undecided candidates open the approve/decline selector on a foreground terminal or fail closed before VM creation. Off-list REST calls receive `403`, off-list smart-HTTP strips `Authorization` (allowing public clones), and GraphQL mutations are denied.
 - **Guest-managed Pi inspection:** `pi_credential_inspection` structurally classifies `<state>/pi/agent/{auth,models}.json` via descriptor-anchored no-follow reads for launch notices and `doctor` without exposing values.
 
 ## Egress, refusals, and live approvals
@@ -237,6 +237,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | Content-pinned project config `dockerfile` | [ADR-0087](docs/adr/0087-project-config-dockerfile-pin.md) |
 | Ignored egress destinations | [ADR-0088](docs/adr/0088-ignored-destinations.md) |
 | `agy` shares the Antigravity credential | [ADR-0089](docs/adr/0089-agy-shares-the-antigravity-credential.md) |
+| Selective GitHub repository approval with declined repositories | [ADR-0090](docs/adr/0090-selective-github-repo-approval.md) |
 
 ## Deliberate non-goals
 

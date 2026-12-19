@@ -46,7 +46,7 @@ use crate::project_config_writer::route::{
 
 pub(crate) const LOCK_FILE: &str = "github-repos.lock";
 const GITHUB_REPOS_TMP_PREFIX: &str = ".agent-vm-repos-tmp-";
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
 const COMMIT_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// This store's manifest policy: the shared read, with the strict
 /// `"version"` key the GitHub manifest has always used.
@@ -67,11 +67,19 @@ struct ManifestFile {
     repos: Vec<StoredRepoEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RepoDecision {
+    Approved,
+    Declined,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredRepoEntry {
     slug: String,
-    approved_ms: i64,
+    decision: RepoDecision,
+    decided_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,28 +88,58 @@ struct VersionOnly {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ApprovedRepo {
+pub(crate) struct DecidedRepo {
     pub(crate) slug: RepoSlug,
-    pub(crate) approved_ms: i64,
+    pub(crate) decision: RepoDecision,
+    pub(crate) decided_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ApprovedStore {
-    pub(crate) repos: Vec<ApprovedRepo>,
+pub(crate) struct DecisionStore {
+    pub(crate) repos: Vec<DecidedRepo>,
     pub(crate) mode: u32,
+}
+
+impl DecisionStore {
+    pub(crate) fn approved_slugs(&self) -> Vec<RepoSlug> {
+        self.repos
+            .iter()
+            .filter(|entry| entry.decision == RepoDecision::Approved)
+            .map(|entry| entry.slug.clone())
+            .collect()
+    }
+
+    pub(crate) fn declined(&self) -> impl Iterator<Item = &DecidedRepo> {
+        self.repos
+            .iter()
+            .filter(|entry| entry.decision == RepoDecision::Declined)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReadOutcome {
     Absent,
-    Present(ApprovedStore),
+    Present(DecisionStore),
     Newer { version: u32 },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecisionOutcome {
+    pub(crate) newly_approved: Vec<RepoSlug>,
+    pub(crate) already_approved: Vec<RepoSlug>,
+    pub(crate) newly_declined: Vec<RepoSlug>,
+    pub(crate) already_declined: Vec<RepoSlug>,
+    /// Complete decision set read or written under the store lock.
+    pub(crate) decisions: Vec<DecidedRepo>,
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApproveOutcome {
     pub(crate) added: Vec<RepoSlug>,
     pub(crate) already_approved: Vec<RepoSlug>,
+    /// Complete decision set read or written under the store lock.
+    pub(crate) decisions: Vec<DecidedRepo>,
 }
 
 pub(crate) enum RevokeTarget<'a> {
@@ -350,7 +388,20 @@ impl<'a> GithubRepoStore<'a> {
         )
     }
 
+    /// Record approved and declined decisions in one locked write under
+    /// `github-repos.lock`. A repository named in both sets is recorded as
+    /// approved; approval overrides a prior decline.
+    pub(crate) fn decide(
+        &self,
+        approved: &[RepoSlug],
+        declined: &[RepoSlug],
+        now_ms: i64,
+    ) -> Result<DecisionOutcome, WriteError> {
+        self.decide_with(approved, declined, now_ms, || {}, || {})
+    }
+
     /// Persist approvals for `slugs` atomically under `github-repos.lock`.
+    #[cfg(test)]
     pub(crate) fn approve(
         &self,
         slugs: &[RepoSlug],
@@ -381,6 +432,7 @@ impl<'a> GithubRepoStore<'a> {
         self.approve_with(slugs, now_ms, || {}, after_create_walk)
     }
 
+    #[cfg(test)]
     fn approve_with(
         &self,
         slugs: &[RepoSlug],
@@ -388,11 +440,25 @@ impl<'a> GithubRepoStore<'a> {
         under_lock: impl FnOnce(),
         after_create_walk: impl FnOnce(),
     ) -> Result<ApproveOutcome, WriteError> {
-        if slugs.is_empty() {
-            return Ok(ApproveOutcome {
-                added: Vec::new(),
-                already_approved: Vec::new(),
-            });
+        let outcome = self.decide_with(slugs, &[], now_ms, under_lock, after_create_walk)?;
+        Ok(ApproveOutcome {
+            added: outcome.newly_approved,
+            already_approved: outcome.already_approved,
+            decisions: outcome.decisions,
+        })
+    }
+
+    fn decide_with(
+        &self,
+        approved: &[RepoSlug],
+        declined: &[RepoSlug],
+        now_ms: i64,
+        under_lock: impl FnOnce(),
+        after_create_walk: impl FnOnce(),
+    ) -> Result<DecisionOutcome, WriteError> {
+        let mut outcome = DecisionOutcome::default();
+        if approved.is_empty() && declined.is_empty() {
+            return Ok(outcome);
         }
 
         let project_id_hex = self.project.digest_hex();
@@ -415,34 +481,76 @@ impl<'a> GithubRepoStore<'a> {
 
         let mut repos = match dir.read_manifest(&project_id_hex, || {}, || {})? {
             ReadOutcome::Absent => Vec::new(),
-            ReadOutcome::Present(approved) => approved.repos,
+            ReadOutcome::Present(store) => store.repos,
             ReadOutcome::Newer { version } => return Err(WriteError::Newer { version }),
         };
 
-        let mut added = Vec::new();
-        let mut already_approved = Vec::new();
-        for slug in slugs {
-            if repos.iter().any(|entry| &entry.slug == slug) {
-                if !already_approved.iter().any(|seen| seen == slug) {
-                    already_approved.push(slug.clone());
-                }
+        let approved_requested: BTreeSet<RepoSlug> = approved.iter().cloned().collect();
+        let mut changed = false;
+
+        let mut declined_seen = BTreeSet::new();
+        for slug in declined {
+            if approved_requested.contains(slug) || !declined_seen.insert(slug.clone()) {
                 continue;
             }
-            repos.push(ApprovedRepo {
-                slug: slug.clone(),
-                approved_ms: now_ms,
-            });
-            added.push(slug.clone());
+            match repos.iter_mut().find(|entry| &entry.slug == slug) {
+                Some(entry) if entry.decision == RepoDecision::Declined => {
+                    outcome.already_declined.push(slug.clone());
+                }
+                Some(entry) => {
+                    entry.slug = slug.clone();
+                    entry.decision = RepoDecision::Declined;
+                    entry.decided_ms = now_ms;
+                    outcome.newly_declined.push(slug.clone());
+                    changed = true;
+                }
+                None => {
+                    repos.push(DecidedRepo {
+                        slug: slug.clone(),
+                        decision: RepoDecision::Declined,
+                        decided_ms: now_ms,
+                    });
+                    outcome.newly_declined.push(slug.clone());
+                    changed = true;
+                }
+            }
         }
 
-        if added.is_empty() {
-            return Ok(ApproveOutcome {
-                added,
-                already_approved,
-            });
+        let mut approved_seen = BTreeSet::new();
+        for slug in approved {
+            if !approved_seen.insert(slug.clone()) {
+                continue;
+            }
+            match repos.iter_mut().find(|entry| &entry.slug == slug) {
+                Some(entry) if entry.decision == RepoDecision::Approved => {
+                    outcome.already_approved.push(slug.clone());
+                }
+                Some(entry) => {
+                    entry.slug = slug.clone();
+                    entry.decision = RepoDecision::Approved;
+                    entry.decided_ms = now_ms;
+                    outcome.newly_approved.push(slug.clone());
+                    changed = true;
+                }
+                None => {
+                    repos.push(DecidedRepo {
+                        slug: slug.clone(),
+                        decision: RepoDecision::Approved,
+                        decided_ms: now_ms,
+                    });
+                    outcome.newly_approved.push(slug.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            outcome.decisions = repos;
+            return Ok(outcome);
         }
 
         repos.sort_by(|a, b| a.slug.cmp(&b.slug));
+        outcome.decisions = repos.clone();
         let encoded = encode_manifest(&project_id_hex, &repos)?;
         dir.verify_anchored(Some(&lock))?;
         atomic_write_at_with_prefix(
@@ -455,10 +563,7 @@ impl<'a> GithubRepoStore<'a> {
         )
         .map_err(|error| WriteError::Unreadable(error_line(&error)))?;
 
-        Ok(ApproveOutcome {
-            added,
-            already_approved,
-        })
+        Ok(outcome)
     }
 
     /// Revoke specific approved slugs or all approved slugs (`--all`).
@@ -478,7 +583,7 @@ impl<'a> GithubRepoStore<'a> {
 
         let mut repos = match dir.read_manifest(&project_id_hex, || {}, || {})? {
             ReadOutcome::Absent => return Ok(RevokeOutcome::Absent),
-            ReadOutcome::Present(approved) => approved.repos,
+            ReadOutcome::Present(store) => store.repos,
             ReadOutcome::Newer { version } => return Err(WriteError::Newer { version }),
         };
 
@@ -764,7 +869,7 @@ fn decode_manifest(
     }
     if manifest.repos.len() > MAX_APPROVED_REPOS_PER_PROJECT {
         return Err(Problem::Damaged(Damage::Invalid(
-            "more than 256 approved repositories",
+            "more than 256 repository entries",
         )));
     }
 
@@ -773,31 +878,33 @@ fn decode_manifest(
     for entry in manifest.repos {
         let slug = RepoSlug::parse(&entry.slug)
             .map_err(|_| Problem::Damaged(Damage::Invalid("invalid repository slug")))?;
-        if entry.approved_ms < 0 {
+        if entry.decided_ms < 0 {
             return Err(Problem::Damaged(Damage::Invalid(
-                "negative approval timestamp",
+                "negative decision timestamp",
             )));
         }
         if !seen.insert(slug.clone()) {
             return Err(Problem::Damaged(Damage::Invalid(
-                "duplicate approved repository slug",
+                "duplicate repository slug",
             )));
         }
-        repos.push(ApprovedRepo {
+        repos.push(DecidedRepo {
             slug,
-            approved_ms: entry.approved_ms,
+            decision: entry.decision,
+            decided_ms: entry.decided_ms,
         });
     }
 
-    Ok(ReadOutcome::Present(ApprovedStore { repos, mode }))
+    Ok(ReadOutcome::Present(DecisionStore { repos, mode }))
 }
 
-fn encode_manifest(project_hex: &str, repos: &[ApprovedRepo]) -> Result<Vec<u8>, WriteError> {
+fn encode_manifest(project_hex: &str, repos: &[DecidedRepo]) -> Result<Vec<u8>, WriteError> {
     let entries: Vec<StoredRepoEntry> = repos
         .iter()
         .map(|entry| StoredRepoEntry {
             slug: entry.slug.as_str().to_owned(),
-            approved_ms: entry.approved_ms,
+            decision: entry.decision,
+            decided_ms: entry.decided_ms,
         })
         .collect();
     let encoded = serde_json::to_vec_pretty(&ManifestFile {

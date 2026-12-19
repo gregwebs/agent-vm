@@ -314,7 +314,13 @@ _Avoid_: "secret violation".
 
 ### GitHub repository approval
 
-Host-managed authorization in `projects/<project-id>/github-repos.json` controlling which detected GitHub repositories may receive `gh`/`git` credentials on launch.
+Host-managed authorization in `projects/<project-id>/github-repos.json` controlling which detected GitHub repositories may receive `gh`/`git` credentials on launch. Each detected repository is **approved** or **declined**; an undecided candidate never auto-approves, and a launch grants credentials only to approved repositories.
+
+### Declined repository
+
+A detected GitHub repository the operator chose not to approve for a project. It grants no credentials, is recorded in `github-repos.json`, stops prompting, and becomes **approved** on an explicit approval.
+
+_Avoid_: "ignored" (reserved for ignored destinations), "denied", "skipped".
 
 ## Egress, refusals, and resources
 

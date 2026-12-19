@@ -688,7 +688,7 @@ impl Drop for RawHiddenTerminal {
 /// `SIGKILL` and `SIGSTOP` cannot be caught, so `kill -9` still leaves the
 /// terminal raw; no in-process mechanism can change that, and it is stated here
 /// rather than claimed otherwise.
-struct SignalGuard {
+pub(crate) struct SignalGuard {
     read_fd: std::io::PipeReader,
     /// One arrival flag per caught signal, set by that signal's own action.
     ///
@@ -712,7 +712,7 @@ struct SignalGuard {
 const CAUGHT_SIGNALS: [libc::c_int; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT];
 
 impl SignalGuard {
-    fn enable() -> Result<Self> {
+    pub(crate) fn enable() -> Result<Self> {
         let (read_fd, writer) = std::io::pipe().context("creating the signal pipe")?;
         set_nonblocking(read_fd.as_raw_fd())?;
         set_nonblocking(writer.as_raw_fd())?;
@@ -777,7 +777,7 @@ impl SignalGuard {
     /// flag whose prior disposition was the default is returned. An ignored
     /// signal arriving in the same window therefore cannot mask a
     /// default-disposition one (review finding D1).
-    fn pending(&self) -> Option<libc::c_int> {
+    pub(crate) fn pending(&self) -> Option<libc::c_int> {
         let mut byte = [0_u8; 1];
         loop {
             let read = unsafe { libc::read(self.read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
@@ -790,6 +790,10 @@ impl SignalGuard {
             .filter(|(_, seen)| seen.load(std::sync::atomic::Ordering::SeqCst))
             .map(|(signal, _)| *signal)
             .find(|signal| self.prior_was_default(*signal))
+    }
+
+    pub(crate) fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
     }
 
     /// Whether `signal` had the default action before agent-vm installed its
