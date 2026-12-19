@@ -31,6 +31,11 @@ a source's tools are launch verbs from their own declaration, with no project
 `default_tools`, which contributes only when `allow = true`. The project's
 `use_tools` choice settles which source a bare `default_tools` name means.
 
+Amended by #958: #958 removes Decision 7's legacy in-repo notice and its
+listed-source suppression rule, along with the canonical-equality helper that
+existed only for them. Source string entries remain refused, now as ordinary
+non-table `sources[N]` entries without a tailored migration message.
+
 **Amended in 0.8.7 by
 [ADR-0081](0081-sets-are-inert-declarations-in-every-tier.md) (#738):** a
 `[mount_sets]`/`[egress_sets]` table is a declaration in every tier, a reference
@@ -150,8 +155,9 @@ store. Concurrent host-side directory swaps remain out of scope, as they are for
 ADR-0040.
 
 Lexical admission and canonical comparison are deliberately separate:
-canonical equality is used **only** for `doctor`'s legacy-notice suppression, so
-`~/../home/.config/agent-vm/config.toml` cannot name its way into trust.
+canonical equality was used **only** for `doctor`'s legacy-notice suppression
+(which #958 removed), so `~/../home/.config/agent-vm/config.toml` cannot name
+its way into trust.
 
 ## Decision 4: every other source is declarations-only and unpinned
 
@@ -271,11 +277,12 @@ disagree: the selected image and its override row flip when both declare one, th
 project config's error is reported first when both are broken, and U1/U2 refuse a
 dotfile layout the working directory is an ancestor of.
 
-`doctor`'s in-repo legacy note is suppressed only when a **successfully loaded,
-explicitly listed** source names `<project>/.agent-vm/config.toml` — lexically
-first, then by canonical equality when the list is non-empty. Implicit
-`home:trust` passes no list, so a legacy entry that happens to be a symlink to
-the user config never hides the note.
+**Removed by #958:** `doctor`'s in-repo legacy note was suppressed only when a
+**successfully loaded, explicitly listed** source named
+`<project>/.agent-vm/config.toml` — lexically first, then by canonical
+equality when the list was non-empty. Implicit `home:trust` passed no list, so a
+legacy entry that happened to be a symlink to the user config never hid the
+note.
 
 ## Consequences
 
@@ -309,9 +316,9 @@ the user config never hides the note.
   the ref. Content-hash pinning is #736.
 - **G2. Source identity is the lexical path.** Two spellings through a symlink are
   not detected as duplicates, and `..` is not collapsed for comparison.
-- **G3. The legacy note still prints when the configuration fails to load**, even
-  if the file is sourced: `doctor` cannot know the sources of a load that failed.
-  The `error:` body names the failing file.
+- **G3. Removed by #958.** The legacy note still printed when the configuration
+  failed to load, even if the file was sourced: `doctor` could not know the
+  sources of a load that failed. The `error:` body names the failing file.
 - **G4. With `home` unsourced, a CLI `set:NAME` reports the existing "no user
   config file was found".** (ADR-0075 removed the `tool:NAME` half.) The wording
   is accurate in effect and imprecise in cause; #738's selector work owns it.
@@ -347,6 +354,5 @@ the user config never hides the note.
 - **OCI fallback for an undeclared alias.** A typo would pull a public image.
 - **First-wins for a project-side tool collision.** It pre-empts #735's qualified
   names and makes a duplicated verb depend on source order.
-- **Suppressing the legacy notice inside `doctor`.** `project_config` already owns
-  the legacy location and its `lstat`; the notice needed a fact, not a second
-  probe.
+- **Suppressing the legacy notice inside `doctor`.** Removed by #958 with the
+  notice and its `lstat` probe.

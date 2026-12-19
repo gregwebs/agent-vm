@@ -293,7 +293,7 @@ Command reference:
 ### Editing the project config (agent-vm config edit)
 
 `agent-vm config edit` opens a private copy in `$VISUAL`, `$EDITOR` or `vi`,
-checks it (TOML, retired and misplaced keys, `[[sources]]` shape) and publishes
+checks it (TOML, misplaced keys, `[[sources]]` shape) and publishes
 it only if its bytes changed; an absent config is created. A pinned source that
 still needs approval is then reviewed on a foreground terminal. There is no
 second publication path and no second consent path.
@@ -309,8 +309,8 @@ name = "repo"
 path = "./config/agent-vm.toml"
 ```
 
-The legacy `.agent-vm/config.toml` is never read either; `agent-vm doctor`
-reports it and suggests moving it. See [Sources](#sources) and
+The legacy `.agent-vm/config.toml` is never auto-loaded either; it is read only
+if the project config sources it. See [Sources](#sources) and
 [configuration](docs/operations/configuration.md#in-repo-configagent-vmtoml).
 
 ### Top-level fields
@@ -346,7 +346,7 @@ list still requires the verified read.
 | `command` | yes | the guest command to execute. Never run by `doctor` |
 | `args` | no | default argv prepended to the user's arguments unless the user passed the same flag. Not shell-split |
 | `credentials` | no | credential names this tool **requests** (`anthropic`, `openai`, `opencode-static`, `copilot`, `antigravity`, or a service authorized in `credentials.yaml`). Requests, not grants |
-| `tools` | no | other tools whose facets this launch inherits. Resolves in the same file only. Omitted means `[]`; `"*"` is refused. See [Tool references](#tool-references-are-local-to-their-file) |
+| `tools` | no | other tools whose facets this launch inherits. Resolves in the same file only. Omitted means `[]`. See [Tool references](#tool-references-are-local-to-their-file) |
 | `persist` | no | guest-`$HOME`-relative paths kept across runs under `<state>/persist/`. Absolute paths, `..` and overlapping entries are refused |
 | `env` | no | guest environment variables for this tool only. Keys may not be empty, contain `=`/whitespace/control characters, start with `MSB_`, or be `HOME`/`USER`/`LOGNAME`; values are literal |
 | `interactive_shell` | no | default `false`. When true, the user's arguments are joined into one `bash -c` command line (the shipped `shell` sets it) |
@@ -525,13 +525,6 @@ A `[[tools]]` block **is** the authorization. Declaring it makes
 - **The bare `shell` route is reserved**: a project `shell` claims it, otherwise
   the shipped fallback does. A user or sourced `shell` is `home:shell` /
   `repo:shell`.
-- **`allow_tools` is refused**, at every readable site. Every `[[tools]]`
-  declaration launches itself, so there is no allow list to keep: delete the
-  key, or set `allow = false` on a source that must supply nothing
-  automatically. Move the automatic grants you still want to `default_tools`,
-  authorize one source for a name two sources declare with `use_tools`, launch
-  one file's tool as `<alias>:<tool>`, and approve a pinned source again after
-  editing it.
 - **A shipped template is not a declaration.** Nothing compiled in is
   launchable, so a `default_tools` entry names a tool the declaring file must
   declare.

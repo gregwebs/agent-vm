@@ -4355,20 +4355,6 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
-        // #749: the retired key is refused by presence through one shared helper,
-        // so disabling the classifier's answer loses the migration sentence in
-        // every reader at once — while a keyless file still loads.
-        Row {
-            name: r#"allow-tools-removal-refusal-skipped"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"    for key in RETIRED_KEYS {
-        let Some(site) = crate::config_schema::misplaced_key(document, key) else {"#,
-            new: r#"    for key in RETIRED_KEYS {
-        let Some(site) = None::<crate::config_schema::Site> else {"#,
-            run: Run::AgentBin(r#"allow_tools_is_refused_in_the_project_config"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
         // #749: the project definition outranks every sourced one for the bare
         // spelling. Dropping that rank turns a settled name into a conflict, so
         // the bare verb the control launches stops existing.
@@ -4539,18 +4525,6 @@ fn ledger() -> Vec<Row> {
             new: r#"        let _ = trust.require_for_trusted_tool();
         false.then_some(trust)"#,
             run: Run::AgentBin(r#"a_blocked_default_contributor_refuses_the_shell_launch"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
-        Row {
-            // `*` is retired with the working replacement named. Accepting it as an
-            // ordinary name turns the migration sentence into a dangling-reference
-            // error, which is not the diagnostic the user needs.
-            name: r#"wildcard-migration-diagnostic-dropped"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"        if entry == ALL_TOOLS_WILDCARD {"#,
-            new: r#"        if false {"#,
-            run: Run::AgentBin(r#"a_tools_wildcard_is_refused_with_its_replacement"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
@@ -4770,10 +4744,10 @@ fn ledger() -> Vec<Row> {
             anchors: 1,
         },
         Row {
-            // #749 V3: a retired key is not a valid set name. A bare key after
-            // `[egress_sets]`/`[mount_sets]` becomes a definition *named*
-            // `allow_tools`, which a member-only walk never classifies.
-            name: r#"retired-key-set-name-unclassified"#,
+            // A bare key after `[egress_sets]`/`[mount_sets]` becomes a
+            // definition *named* like a root-only key, which a member-only walk
+            // never classifies, so the root-only placement gate misses it.
+            name: r#"root-only-set-name-unclassified"#,
             path: r#"crates/agent-vm/src/config_schema.rs"#,
             old: r#"            definitions.iter().position(|(name, definition)| {
                 name == key
@@ -4786,7 +4760,7 @@ fn ledger() -> Vec<Row> {
                     .as_table()
                     .is_some_and(|table| table.contains_key(key))
             })"#,
-            run: Run::AgentBin(r#"a_retired_key_is_refused_as_a_set_name"#),
+            run: Run::AgentBin(r#"use_set_keys_are_root_only_and_reserved"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },
@@ -4803,17 +4777,6 @@ fn ledger() -> Vec<Row> {
             new: r#"    None
 }"#,
             run: Run::AgentBin(r#"a_dotted_array_site_is_its_own_site"#),
-            markers: &[r#"test result: FAILED"#],
-            anchors: 1,
-        },
-        Row {
-            // E9: the migration sentence carries the whole migration, in order.
-            // A truncated sentence leaves the user with a deletion and no path.
-            name: r#"retired-key-migration-truncated"#,
-            path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"            "config: {}: {at}: {RETIRED_KEY_MIGRATION}{placement}","#,
-            new: r#"            "config: {}: {at}: allow_tools is retired{placement}","#,
-            run: Run::AgentBin(r#"allow_tools_is_refused_in_the_default_user_config"#),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

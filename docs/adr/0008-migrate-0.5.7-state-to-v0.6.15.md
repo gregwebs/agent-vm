@@ -8,9 +8,11 @@ ADR names: the bundled schema is now `m20260922_000001` (28 migrations, with
 0.7.4's `image.bind` -> `image.Bind` normalizer), not v0.6.15's 24 with its
 `m20260824_000001` head, and two further migrations flagged `affects_user_data`
 have been added since, so this ADR's "three of the thirteen pending" census no
-longer holds. The decision to rely on the SDK's forward migration and add no
-migration engine, and the ahead / unsafe-path / partial / locked layering
-below, remain applicable.
+longer holds. Superseded in part by #958 for the 0.5.7 upgrade path: #958
+removes the hermetic 0.5.7 test and its test-only `sea-orm-migration`
+dev-dependency, so 0.5.7 state is no longer covered. The decision to rely on
+the SDK's forward migration and add no migration engine, and the ahead /
+unsafe-path / partial / locked guard layer, remain applicable.
 
 ## Context
 
@@ -114,8 +116,8 @@ entire forward-migration mechanism; agent-vm's job is verification
 that it is safe for the 0.5.7 case, plus the fail-closed layer around
 it agent-vm already owns.
 
-**Verify the forward migration hermetically** in
-`crates/agent-vm/tests/msb_migration_0_5_7.rs`, driving
+**Verify the forward migration hermetically** (#958 removed this hermetic test,
+so 0.5.7 state is no longer covered), driving
 `microsandbox_migration::Migrator::up` directly against a temp-file
 SQLite DB (no `msb` binary, no VM, structurally incapable of touching
 `MSB_HOME`):

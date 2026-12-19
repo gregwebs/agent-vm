@@ -534,7 +534,7 @@ explicit --mount
   answered through the project scope after every source has been read, so it may
   select the project's own set, the user config's, or a source's by alias. A
   built-in tool declaring one is still a load error. A project tool cannot reach
-  a user mount by naming a user tool, by `*`, or transitively.
+  a user mount by naming a user tool, or transitively.
 - **Presence grants nothing by itself.** Declaring a list is not access; a launch
   must select it. But presence *is* what makes the file authority-bearing, so
   `mounts = []` still requires `config.toml` to be your own regular file.
@@ -558,8 +558,8 @@ explicit --mount
 > unless you write one, so the mounts it carries are its own; the effective
 > `default_tools` grant belongs to the bare shell route (a project entry or the
 > built-in fallback), and that grant is what can expose the host paths and Pi
-> fork your agent tools select. `tools = ["*"]` is refused. `tools = []` and
-> `--no-config-mounts` keep their effects, and the built-in fallback's own list
+> fork your agent tools select. `tools = []` and `--no-config-mounts` keep
+> their effects, and the built-in fallback's own list
 > is empty.
 
 ### Complete copyable catalog

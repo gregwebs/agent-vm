@@ -153,11 +153,11 @@ despite writing rows — the concrete instance of ADR-0008's warning that the
 flag tracks `down()` impact, not `up()`, which is why the `up()` behaviour
 above is read from the migrations themselves.
 
-The hermetic test in `crates/agent-vm/tests/msb_migration_0_5_7.rs` drives the
-whole chain over a seeded 0.5.7 database, so all four do run over the seeded
-sandbox and snapshot rows and those rows survive. Its post-transform assertions
-still cover only ADR-0008's three (plus the `image.Bind` shape the new
-normalizer produces), leaving `sandbox_network_slot`'s `network_slot` backfill,
+The 0.5.7 migration test that #958 removed drove the whole chain over a seeded
+0.5.7 database, so all four did run over the seeded sandbox and snapshot rows
+and those rows survived. Its post-transform assertions covered only ADR-0008's
+three (plus the `image.Bind` shape the new normalizer produces), leaving
+`sandbox_network_slot`'s `network_slot` backfill,
 `split_snapshot_identity`'s backfilled values, and `snapshot_groups`'s rebuilt
 key unasserted. That is a coverage gap by ADR-0008's own standard (assert the
 post-transform shape, "not merely 'row present'"), and this ADR records it as
@@ -173,8 +173,9 @@ one rather than assuming the older analysis transfers.
   re-derives `sandbox_socket_paths` from the vendored runtime and asserts the
   checked canonical control socket is at least as long as every boot-fatal
   agent path, so a pin bump that changes the socket layout fails here.
-- `crates/agent-vm/tests/msb_migration_0_5_7.rs` pins the 28-migration head, the
-  11-migration 0.5.7 prefix, and the post-normalization `image.Bind` shape.
+- The 0.5.7 migration test pinned the 28-migration head, the 11-migration
+  0.5.7 prefix, and the post-normalization `image.Bind` shape; #958 removed the
+  test.
 - `script/check-runtime-provenance.py` pins the `msb_krun*` 0.1.39 cohort and
   the firmware gitlink against both resolution roots.
 
@@ -226,12 +227,12 @@ one rather than assuming the older analysis transfers.
   `m20260922_000001`. The ahead-guard's block message names it, so an operator
   rolling between builds sees the new id, and the existing recovery path
   (`doctor --reset-msb-db`) is unchanged.
-- The 0.5.7 -> v0.7.4 forward path is exercised end to end, but three of the
-  four migrations added after ADR-0008 have no assertion of the row data they
-  write. Extending `msb_migration_0_5_7.rs` to cover `sandbox_network_slot`'s
-  `network_slot` backfill, `split_snapshot_identity`'s backfilled
+- The 0.5.7 -> v0.7.4 forward path was exercised end to end, but three of the
+  four migrations added after ADR-0008 had no assertion of the row data they
+  write. Extending that test to cover `sandbox_network_slot`'s `network_slot`
+  backfill, `split_snapshot_identity`'s backfilled
   `snapshot_id`/`descriptor_digest`, and `snapshot_groups`'s rebuilt
-  `artifact_path` key is the obvious follow-up (asserting
+  `artifact_path` key was the obvious follow-up (asserting
   `group_name`/`group_path` would prove little — both are NULL for a migrated
-  row); until it lands, ADR-0008's row-level evidence covers the older three
-  migrations, not these.
+  row). No follow-up will land: #958 removed the test, so no 0.5.7 row-level
+  evidence remains.

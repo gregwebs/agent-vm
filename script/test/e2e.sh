@@ -220,17 +220,19 @@ or point AGENT_VM_BIN at one."
 
 # #749: the floor above is a version string, and a candidate can carry the new
 # version while still reading the old dialect. Ask the exact binary that will run
-# the fixtures: it must refuse the retired `allow_tools` key with its migration.
-# A reader that still accepts the key would load every fixture as before and the
-# rows below would exercise the old grammar rather than this branch's.
-candidate_refuses_the_retired_key() {
+# the fixtures: it must refuse `allow_tools` as an unknown field or a retired
+# key. A reader that still accepts the key would load every fixture as before
+# and the rows below would exercise the old grammar rather than this branch's.
+candidate_refuses_unknown_keys() {
   local bin="$1" home rc
   home="$(mktemp -d "${TMPDIR:-/tmp}/agent-vm-dialect.XXXXXX")" || return 1
   mkdir -p "$home/.config/agent-vm" || return 1
   printf 'allow_tools = []\n' >"$home/.config/agent-vm/config.toml" || return 1
   HOME="$home" "$bin" doctor >/dev/null 2>"$home/err"
   rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q 'allow_tools is retired' "$home/err"; then
+  if [ "$rc" -eq 0 ] ||
+    ! grep -qE 'invalid TOML or tool schema|allow_tools is retired' \
+      "$home/err"; then
     rm -rf "$home"
     return 1
   fi
@@ -273,8 +275,8 @@ for candidate in "$AGENT_VM" "$AGENT_VM_DEV_BIN" "$AGENT_VM_RELEASE_BIN"; do
   [[ -x "$candidate" ]] || continue
   candidate_reads_host_managed_config "$candidate" ||
     die "the launcher at $candidate is older than 0.8.8; it reads <project>/.agent-vm/config.toml instead of the host-managed project config (ADR-0073), predates explicit tool authorization (ADR-0075), cannot read [[sources]] tables (ADR-0076), does not pin trust = false sources (ADR-0077), has the old set-default host-record setter instead of the verified project-config writer (ADR-0078), still accepts the retired allow_tools key (#749), still launches compiled-in tools with no config (#750), or reads the pre-#738 mount grammar. Rebuild it from this branch."
-  candidate_refuses_the_retired_key "$candidate" ||
-    die "the launcher at $candidate accepts the retired allow_tools key, so it predates #749's cutover however its version string reads; rebuild it from this branch."
+  candidate_refuses_unknown_keys "$candidate" ||
+    die "the launcher at $candidate does not refuse allow_tools as an unknown field or a retired key; rebuild it from this branch."
   candidate_reads_the_738_mount_grammar "$candidate" ||
     die "the launcher at $candidate does not read the #738 mount grammar: it must refuse a bare mount word with the set:/./ migration and load the same list written with set:NAME. Rebuild it from this branch."
 done

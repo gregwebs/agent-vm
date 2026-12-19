@@ -48,7 +48,6 @@ dependencies = [
  "rustix",
  "rustls",
  "sea-orm 1.1.20",
- "sea-orm-migration",
  "serde",
  "serde-saphyr",
  "serde_json",

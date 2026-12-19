@@ -39,10 +39,10 @@ pub(super) const NAMED_ONLY: &[&str] = &["agy"];
 /// only when named.
 ///
 /// The no-argument output is the **complete starter** (#749 E9): it carries the
-/// explicit `default_tools` header — the replacement for a retired `tools = ["*"]`
-/// — above the declarations. A named subset is blocks only and append-only: it
-/// must land under a file that already has its own top-level header, so repeating
-/// `default_tools` there would make the document invalid TOML.
+/// explicit `default_tools` header above the declarations. A named subset is
+/// blocks only and append-only: it must land under a file that already has its
+/// own top-level header, so repeating `default_tools` there would make the
+/// document invalid TOML.
 pub(crate) fn builtin_tools_toml(names: &[String]) -> Result<String> {
     printed_from(DEFAULT_TOOLS_TOML, names)
 }
@@ -56,7 +56,7 @@ pub(crate) fn printed_from(text: &str, names: &[String]) -> Result<String> {
     Ok(render(&selected, defaults.as_deref()))
 }
 
-/// The shipped list that `default_tools` replaces the retired wildcard with: every
+/// The shipped list in the starter's `default_tools` header: every
 /// starter block but the shell itself — six names, five providers, and no
 /// credential requirement (E5).
 fn default_tool_names(tools: &[&RawTool]) -> Vec<String> {
@@ -924,19 +924,16 @@ command = "b"
         );
     }
 
-    /// #749 E9: the complete starter carries the `default_tools` header and names
-    /// no retired grammar — not `allow_tools`, not a `tools = ["*"]` list.
+    /// #749 E9: the complete starter carries the `default_tools` header.
     ///
     /// #750 AC3/AC4: the header key is the first content line, so a reader sees the
     /// grant before any block, and neither output claims a catalog is replaced.
     #[test]
-    fn the_starter_carries_the_defaults_header_and_no_retired_grammar() {
+    fn the_starter_carries_the_defaults_header() {
         let printed = builtin_tools_toml(&[]).unwrap();
-        assert!(!printed.contains("allow_tools"), "{printed}");
         // A named-only template is in neither the blocks nor the header: `setup`
         // probes every declaration, and the recommended image predates agy.
         assert!(!printed.contains("name = \"agy\""), "{printed}");
-        assert!(!printed.contains("\"*\""), "{printed}");
         assert!(
             !printed.contains("replaces the whole built-in catalog"),
             "{printed}"
