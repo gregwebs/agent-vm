@@ -6507,7 +6507,7 @@ mod tests {
 
         // -- the plan reaches the real writer and the real loader ----------------
 
-        const LOAD_FIXTURE: &str = "image = \"example.com/app:old\"\nallow_tools = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n";
+        const LOAD_FIXTURE: &str = "image = \"example.com/app:old\"\nunheard_of = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n";
 
         #[test]
         fn an_unchanged_plan_publishes_nothing() {
@@ -6544,11 +6544,12 @@ mod tests {
         }
 
         /// F1 (#737 × #749): the writer's narrow edit succeeds on a file carrying
-        /// the retired key, leaves those bytes alone, and the **loader** then
-        /// refuses the file with the migration. The insert and replace controls
-        /// below are the pair: neither edit needs the key to be understood.
+        /// an unknown root key, leaves those bytes alone, and the **loader** then
+        /// refuses the file with the schema error. The insert and replace
+        /// controls below are the pair: neither edit needs the key to be
+        /// understood.
         #[test]
-        fn a_planned_update_preserves_a_retired_key_and_the_loader_refuses_it() {
+        fn a_planned_update_preserves_an_unknown_key_and_the_loader_refuses_it() {
             let fixture = Fixture::new();
             fixture.with_config(LOAD_FIXTURE);
             let store = fixture.store();
@@ -6560,7 +6561,7 @@ mod tests {
             };
             assert_eq!(
             bytes,
-            "image = \"example.com/app:new\"\nallow_tools = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n".as_bytes()
+            "image = \"example.com/app:new\"\nunheard_of = [\"probe\"]\n\n[[sources]]\nname = \"home\"\npath = \"~/.config/agent-vm/config.toml\"\ntrust = true\nallow = true\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n".as_bytes()
         );
             assert!(matches!(
                 store.save(&snapshot, plan.bytes().unwrap()).unwrap(),
@@ -6568,41 +6569,28 @@ mod tests {
             ));
             assert_eq!(std::fs::read(fixture.config()).unwrap(), *bytes);
 
-            // The saved bytes keep the retired key verbatim, and the image is the
-            // narrow edit: nothing else moved.
+            // The saved bytes keep the unknown key verbatim, and the image is
+            // the narrow edit: nothing else moved.
             let saved = std::fs::read_to_string(fixture.config()).unwrap();
             assert_eq!(saved, *String::from_utf8(bytes.clone()).unwrap());
-            assert!(saved.contains("allow_tools = [\"probe\"]\n"));
+            assert!(saved.contains("unheard_of = [\"probe\"]\n"));
 
-            // Then the loader refuses exactly that key, with the migration.
+            // Then the loader refuses the file with the schema error.
             let error = crate::config::load(&crate::config::ConfigPaths::for_test_captured(
                 fixture.home.clone(),
                 &fixture.project,
             ))
-            .expect_err("the retired key is refused on the next read");
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "config: {:?}: allow_tools: allow_tools is retired: every [[tools]] \
-                     declaration is launchable, so there is no launch allow list to replace it. \
-                     Delete the key, or set allow = false on a source that must supply nothing \
-                     automatically; move the automatic grants you still want to default_tools = \
-                     [...] before the first table header (the shell always gets them, a direct \
-                     command only when you write the key); settle a bare name two sources \
-                     declare with use_tools in the project config; launch one file's tool as \
-                     <alias>:<tool>; and after editing a pinned source, approve its changed bytes \
-                     again",
-                    fixture.config()
-                )
-            );
+            .expect_err("the unknown key is refused on the next read");
+            let error = error.to_string();
+            assert!(error.contains("invalid TOML or tool schema"), "{error}");
         }
 
         /// The insert half of F1's pair: a file with no root `image` gains one and
-        /// keeps its retired key byte-identically.
+        /// keeps its unknown key byte-identically.
         #[test]
-        fn an_inserted_image_preserves_a_retired_key_and_the_loader_refuses_it() {
+        fn an_inserted_image_preserves_an_unknown_key_and_the_loader_refuses_it() {
             let fixture = Fixture::new();
-            fixture.with_config("allow_tools = [\"probe\"]\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n");
+            fixture.with_config("unheard_of = [\"probe\"]\n\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n");
             let store = fixture.store();
             let snapshot = store.snapshot().unwrap();
 
@@ -6613,9 +6601,9 @@ mod tests {
             assert_eq!(
                 std::str::from_utf8(bytes).unwrap(),
                 // The narrow edit inserts the root key after the file's last
-                // top-level key; the retired line's own bytes are untouched.
+                // top-level key; the unknown line's own bytes are untouched.
                 format!(
-                    "allow_tools = [\"probe\"]\n\nimage = {NEW:?}\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n"
+                    "unheard_of = [\"probe\"]\n\nimage = {NEW:?}\n[[tools]]\nname = \"probe\"\ncommand = \"/bin/true\"\n"
                 )
             );
             assert!(matches!(
@@ -6628,11 +6616,9 @@ mod tests {
                 fixture.home.clone(),
                 &fixture.project,
             ))
-            .expect_err("the retired key is refused on the next read");
-            assert!(
-                error.to_string().contains("allow_tools is retired"),
-                "{error}"
-            );
+            .expect_err("the unknown key is refused on the next read");
+            let error = error.to_string();
+            assert!(error.contains("invalid TOML or tool schema"), "{error}");
         }
 
         #[test]

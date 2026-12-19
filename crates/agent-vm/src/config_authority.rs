@@ -195,11 +195,10 @@ pub(crate) struct AuthorityFields {
     mounts: bool,
     mount_sets: bool,
     egress_sets: bool,
-    /// #735/#749: the fifth trigger. Its presence — `[]` included — means the
+    /// #749: the fifth trigger. Its presence — `[]` included — means the
     /// file decides which declarations become `default_tools`, so it must pass the
-    /// same verified read as the four grant-bearing fields. The arm is renamed
-    /// from #735's `allow_tools`; the launch-verb authority a `[[tools]]`
-    /// declaration carries is judged by the same read at
+    /// same verified read as the four grant-bearing fields. The launch-verb
+    /// authority a `[[tools]]` declaration carries is judged by the same read at
     /// [`ReferenceTrust::require_for_trusted_tool`], not by a load refusal — a
     /// tools-only dotfile keeps ADR-0040's compatibility and its tools stay
     /// unlaunchable while its verdict fails (E8).
@@ -1734,9 +1733,8 @@ mod tests {
     /// disjunction: written as `network || mounts || mount_sets || egress_sets ||
     /// default_tools` it would be the same expression as the contract, so a body
     /// that computed something else could only be caught by the proof. The
-    /// all-false row is the one that keeps the fifth trigger (#749's
-    /// `default_tools`, formerly #735's `allow_tools`) from turning "declares
-    /// nothing" into "authority-bearing".
+    /// all-false row is the one that keeps the fifth trigger (`default_tools`)
+    /// from turning "declares nothing" into "authority-bearing".
     #[test]
     fn authority_required_matches_the_thirty_two_rows() {
         for network in [false, true] {

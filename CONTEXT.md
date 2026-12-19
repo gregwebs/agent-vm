@@ -478,8 +478,7 @@ The tool declarations a tool names in `tools = [...]`: the tools it wants
 **available in its guest**. They name *tools*, never credential providers.
 References stay within the declaring tool's **Tool reference scope**, including
 definitions hidden from launch-verb selection. **An omitted `tools` is `[]` for
-every tool**, and the `"*"` wildcard is refused with its `default_tools`
-replacement (#749): a wide automatic default is the top-level
+every tool**, and a wide automatic default is the top-level
 **`default_tools`** grant, not a `tools` entry. Unknown names and
 cross-tier references are hard config errors, reported with the declaring file,
 declaration index, tool and field. Every definition's references are validated,
@@ -498,8 +497,8 @@ Everything one launch provisions: the least fixed point of
 
     provisioning(t) = credentials(t) ∪ ⋃ { provisioning(u) | u ∈ tools(t) }
 
-over the declaring tool's **Tool reference scope**, where a `"*"` entry expands
-to that scope's tools. It is the **single** gate on every provider-owned facet.
+over the declaring tool's **Tool reference scope**. It is the **single** gate on
+every provider-owned facet.
 The same tool closure also selects `persist` paths and that tool's **Config
 mount** declarations, own and inherited; tool `env` and `network_requests` are
 the launched tool's own and are deliberately not folded. A tool-reference cycle
@@ -753,7 +752,7 @@ catalogue: a dangling `ALIAS:tool`, a bad `ALIAS:image`, a missing trusted sourc
 any other semantic failure. The file is **live** and launches refuse, so the
 message says "saved <path>, but it does not load" and exits 1; it is never
 "nothing was written". Distinct from a **static refusal**, which is decided
-without the store (TOML, retired and misplaced keys, `[[sources]]` shape) and
+without the store (TOML, misplaced keys, `[[sources]]` shape) and
 publishes nothing.
 
 ## Stale config save
@@ -1294,11 +1293,11 @@ authorize DNS.
 a launch verb, bare when it wins its name and always as `<alias>:<name>` for a
 user or sourced one, and launching it activates every one of its fields —
 command, args, `interactive_shell`, env, credentials, `persist`, `mounts` and
-`network_requests` (ADR-0079, superseding ADR-0075's `allow_tools`, which is
-refused). The top-level **`default_tools`** grant is what `agent-vm shell`
-provisions automatically, and what a direct command receives only when a config
-wrote the key; a project `use_tools` list authorizes which source a bare
-`default_tools` name resolves to. A project `use_mounts`/`use_egress` list
+`network_requests` (ADR-0079). The top-level **`default_tools`** grant is what
+`agent-vm shell` provisions automatically, and what a direct command receives
+only when a config wrote the key; a project `use_tools` list authorizes which
+source a bare `default_tools` name resolves to. A project
+`use_mounts`/`use_egress` list
 authorizes the source a bare `set:NAME` resolves to, in the project config and on
 both flags.
 

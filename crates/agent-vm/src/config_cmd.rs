@@ -68,7 +68,7 @@ pub(crate) enum ConfigCmd {
     /// Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`.
     ///
     /// The editor works on a private copy, never on the store. On exit the copy
-    /// is checked without a store (TOML, retired and misplaced keys, the
+    /// is checked without a store (TOML, misplaced keys, the
     /// `[[sources]]` shape) and published only if its bytes differ; an absent
     /// project config is created. The config is then read back with the exact
     /// revision this run holds and its catalog built, and a pinned source that

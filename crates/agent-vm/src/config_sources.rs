@@ -281,13 +281,6 @@ impl DeclaredSources {
         let mut entries: Vec<SourceEntry> = Vec::with_capacity(items.len());
         let mut declared = DeclaredIndex::default();
         for (index, item) in items.iter().enumerate() {
-            if item.is_str() {
-                return Err(list_error(
-                    context.project_config,
-                    index,
-                    STRING_ENTRY_MIGRATION,
-                ));
-            }
             let Some(table) = item.as_table() else {
                 return Err(list_error(
                     context.project_config,
@@ -461,9 +454,6 @@ pub(crate) fn extract_trusted_non_relative_paths(text: &str, home: &Path) -> Vec
     paths
 }
 
-const STRING_ENTRY_MIGRATION: &str = "string entries (\"<alias>[:trust] <path>\") are no longer \
-     supported; declare each source as a [[sources]] table with name = \"...\", path = \"...\", \
-     and optional trust = true / allow = true";
 const NOT_A_SOURCES_TABLE: &str = "must be a [[sources]] table with name and path";
 const UNKNOWN_KEY: &str = "unknown key; supported keys are name, path, trust and allow";
 const INVALID_ALIAS: &str =
@@ -873,25 +863,23 @@ mod tests {
     }
 
     #[test]
-    fn old_string_entries_are_refused_with_the_migration_message() {
+    fn string_entries_are_refused_as_non_tables() {
         let context = TestContext::new();
-        for value in [
-            "sources = [\"home:trust ~/.config/agent-vm/config.toml\"]\n",
-            "sources = [\"repo ./x.toml\"]\n",
-            "sources = [{ name = \"a\", path = \"./a.toml\" }, \"b ./b.toml\"]\n",
+        for (value, index) in [
+            (
+                "sources = [\"home:trust ~/.config/agent-vm/config.toml\"]\n",
+                0,
+            ),
+            ("sources = [\"repo ./x.toml\"]\n", 0),
+            (
+                "sources = [{ name = \"a\", path = \"./a.toml\" }, \"b ./b.toml\"]\n",
+                1,
+            ),
         ] {
-            for marker in [
-                "sources[",
-                "string entries (\"<alias>[:trust] <path>\") are no longer supported",
-                "declare each source as a [[sources]] table with name = \"...\", path = \"...\"",
-                "trust = true / allow = true",
-            ] {
-                assert!(
-                    refusal(&context, value).contains(marker),
-                    "{value:?} missing {marker:?}: {}",
-                    refusal(&context, value)
-                );
-            }
+            let error = refusal(&context, value);
+            let fragment =
+                format!("sources[{index}]: must be a [[sources]] table with name and path");
+            assert!(error.contains(&fragment), "{value:?}: {error}");
         }
     }
 

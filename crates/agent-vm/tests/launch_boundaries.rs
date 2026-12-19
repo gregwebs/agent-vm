@@ -7429,47 +7429,6 @@ fn the_default_tools_trigger_is_verified_before_decoding() {
     }
 }
 
-/// #749: the retired key is refused at any readable site of the user tier, and
-/// the migration wins over ADR-0040's link, mode and hard-link refusals — the
-/// reader is told what to delete, not what is wrong with the file's metadata.
-///
-/// Process legs only (§6): the exit mapping (1), the absent debug marker and the
-/// absent launch state. The migration text, including its precedence over the
-/// mode and link refusals, is asserted in
-/// `driven::authority::the_retired_key_is_refused_before_adr_0040_in_the_user_config`.
-#[test]
-fn the_retired_key_is_refused_before_adr_0040_in_the_user_config() {
-    let bodies = [
-        format!(
-            "allow_tools = [\"x\"]\n{}",
-            requests_tool("x", &["a.example"])
-        ),
-        "allow_tools = []\n".to_owned(),
-        "allow_tools = 7\n".to_owned(),
-    ];
-    for body in bodies {
-        let h = Harness::new();
-        h.write_user_mode(&body, 0o664);
-        let out = h.launch("shell", &[]);
-        assert_eq!(out.status.code(), Some(1), "{body}");
-        assert!(
-            !stderr_of(&out).contains(CONFIG_MARKER),
-            "{body}: {}",
-            stderr_of(&out)
-        );
-        assert!(!h.state_root.join(project_hash(&h.project_root)).exists());
-    }
-
-    // The same through a symlink: migration wins over the link refusal too.
-    let h = Harness::new();
-    let target = h.home_root.join(".config/agent-vm/dotfile");
-    write(&target, "allow_tools = []\n");
-    h.symlink_user_config(&target);
-    let out = h.launch("shell", &[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(!stderr_of(&out).contains(CONFIG_MARKER));
-}
-
 /// A33: every direct spelling accepts and refuses a `set:` reference exactly like
 /// a catalog launch. Only the exit status differs: 125 for a direct route, 1 for
 /// the catalog counterpart.

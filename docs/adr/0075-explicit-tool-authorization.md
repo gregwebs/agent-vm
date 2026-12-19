@@ -35,6 +35,11 @@ migration, the `"*"` wildcard and the shell's implicit one are gone, and
 authored direct route. Read every `allow_tools` sentence below as the retired
 grammar: it records what 0.8.2–0.8.5 did and why.
 
+Amended by #958: #958 removes the custom `allow_tools` refusal and the custom
+`tools = ["*"]` refusal. At the root and in `[[tools]]` declarations, typed
+decode refuses `allow_tools` as an unknown field; other placements use their
+existing parsers. A `tools` `"*"` entry is an ordinary unresolved reference.
+
 ## Context
 
 A `[[tools]]` block *was* a launch verb. Three consequences:

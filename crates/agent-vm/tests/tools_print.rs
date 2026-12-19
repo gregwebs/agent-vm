@@ -649,9 +649,8 @@ fn appending_the_names_a_config_lacks_keeps_the_tools_it_declares() {
 
     let printed = stdout_of(&harness.run(&["tools", "print", "codex"]));
     let document = std::fs::read_to_string(&config).unwrap();
-    // `allow_tools` is a top-level key, so it goes above the file's first table
-    // header, not after it — and it must list the file's own tool too, or the
-    // append would silently retire it.
+    // `default_tools` is a top-level key, so it goes above the file's first
+    // table header, not after it.
     let document = format!("{document}{printed}");
     std::fs::write(&config, document).unwrap();
 

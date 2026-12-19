@@ -20,6 +20,11 @@ the fifth authority trigger is `default_tools` (renamed from ADR-0075's
 comes from a `[[tools]]` declaration or a declared `default_tools` contributor,
 not from an allow list.
 
+Amended by #958: #958 removes the custom `allow_tools` refusal. At the root and
+in `[[tools]]` declarations, typed decode refuses it as an unknown field; other
+placements use their existing parsers. `default_tools` remains the fifth
+trigger.
+
 ## Context
 
 A handful of **pure** functions in `crates/agent-vm` decide what the sandbox boundary allows:
