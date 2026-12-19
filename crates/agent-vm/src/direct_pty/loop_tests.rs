@@ -88,6 +88,8 @@ struct Harness {
     control: StubControl,
     input: Arc<StubInput>,
     refusals: Arc<crate::refusal::feed::LiveRefusals>,
+    /// The session's refusal hint, sharing the live feed's fence.
+    hint: Arc<crate::refusal::feed::Hint>,
     /// What the writer wrote, as the test's terminal emulator sees it.
     seen: Vec<u8>,
 }
@@ -142,6 +144,9 @@ impl Harness {
                 socket: true,
             }),
         );
+        let hint = Arc::new(crate::refusal::feed::Hint::new_with_gate(
+            refusals.hint_gate(),
+        ));
         Self {
             master,
             slave,
@@ -158,6 +163,7 @@ impl Harness {
                 written: Mutex::new(Vec::new()),
             }),
             refusals,
+            hint,
             seen: Vec::new(),
         }
     }
@@ -186,6 +192,21 @@ impl Harness {
         }
     }
 
+    /// Set the terminal geometry before the session starts (a too-small terminal
+    /// declines the prompt question and leaves the relay idle for hint frames).
+    fn set_size(&self, rows: u16, cols: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_ne!(
+            unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            -1
+        );
+    }
+
     /// The prompt's source, over this harness's own live feed.
     fn source(&self, root: &tempfile::TempDir) -> access_prompt::Source {
         let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
@@ -196,7 +217,7 @@ impl Harness {
             refusals: Arc::clone(&self.refusals),
             allowances,
             session: crate::refusal::SessionId::parse("3f9a12c4").unwrap(),
-            hint: Arc::new(crate::refusal::feed::Hint::new()),
+            hint: Arc::clone(&self.hint),
             notifications_off: Arc::new(crate::refusal::feed::Hint::notifications_off()),
             signals: None,
         })
@@ -271,6 +292,76 @@ impl Harness {
                 .ingest(&record, &mut dirty, 1_760_000_000_000)
                 .is_some()
         );
+    }
+
+    /// A Host SNI refusal with explicit IP and revision, published after the
+    /// prompt subscribed.
+    fn ingest_hostname(&self, name: &str, ip: &str, revision: u64) {
+        let at = chrono::DateTime::from_timestamp_millis(1_760_000_000_000).unwrap();
+        let record = NetworkLogRecord {
+            v: 1,
+            t: at,
+            s: LogSource::Network,
+            event: NetworkLogEvent::Refusal(NetworkRefusal {
+                site: RefusalSite::TlsSni,
+                layer: RefusalLayer::Tenant,
+                protocol: Protocol::Tcp,
+                dst_ip: Some(ip.parse().unwrap()),
+                dst_port: Some(443),
+                name: Some(name.to_owned()),
+                name_source: NameSource::Sni,
+                revision,
+                credential: None,
+                location: None,
+                reason: None,
+            }),
+        };
+        let mut dirty = false;
+        assert!(
+            self.refusals
+                .ingest(&record, &mut dirty, 1_760_000_000_000)
+                .is_some()
+        );
+    }
+
+    /// Ingest a hostname refusal and fire its exact ticket through the shared
+    /// fence (the production accept path's hint step), returning the ticket.
+    fn ingest_hostname_ticket(
+        &self,
+        name: &str,
+        ip: &str,
+        revision: u64,
+    ) -> crate::refusal::announcement::HintTicket {
+        let port = 8443;
+        let at = chrono::DateTime::from_timestamp_millis(1_760_000_000_000).unwrap();
+        let record = NetworkLogRecord {
+            v: 1,
+            t: at,
+            s: LogSource::Network,
+            event: NetworkLogEvent::Refusal(NetworkRefusal {
+                site: RefusalSite::TlsSni,
+                layer: RefusalLayer::Tenant,
+                protocol: Protocol::Tcp,
+                dst_ip: Some(ip.parse().unwrap()),
+                dst_port: Some(port),
+                name: Some(name.to_owned()),
+                name_source: NameSource::Sni,
+                revision,
+                credential: None,
+                location: None,
+                reason: None,
+            }),
+        };
+        let mut dirty = false;
+        let outcome = self
+            .refusals
+            .ingest(&record, &mut dirty, 1_760_000_000_000)
+            .expect("the attempt is announced");
+        let crate::refusal::feed::IngestOutcome::Announced(ticket) = outcome else {
+            panic!("expected an announced ticket");
+        };
+        self.hint.fire_ticket(ticket.clone());
+        ticket
     }
 
     fn pump(&mut self) -> Vec<u8> {
@@ -1184,4 +1275,745 @@ async fn a_reply_that_arrives_before_the_enter_is_confirmed_still_reaches_visibi
     let _ = tokio::time::timeout(Duration::from_secs(10), session)
         .await
         .expect("the session ends");
+}
+
+fn host_refusal(name: &str, ip: &str, revision: u64) -> NetworkLogRecord {
+    NetworkLogRecord {
+        v: 1,
+        t: chrono::DateTime::from_timestamp_millis(1_760_000_000_000).unwrap(),
+        s: LogSource::Network,
+        event: NetworkLogEvent::Refusal(NetworkRefusal {
+            site: RefusalSite::TlsSni,
+            layer: RefusalLayer::Tenant,
+            protocol: Protocol::Tcp,
+            dst_ip: Some(ip.parse().unwrap()),
+            dst_port: Some(443),
+            name: Some(name.to_owned()),
+            name_source: NameSource::Sni,
+            revision,
+            credential: None,
+            location: None,
+            reason: None,
+        }),
+    }
+}
+
+fn canonical_host(name: &str) -> crate::egress_hostname::CanonicalHostname {
+    match crate::egress_policy::Allowance::parse(name).unwrap() {
+        crate::egress_policy::Allowance::Hostname(hostname) => hostname.into_request_parts().0,
+        _ => panic!("hostname allowance"),
+    }
+}
+
+/// T5: cut beats ready deadline, held send, queued redraw and tail through the
+/// real PTY pump/writer seams (no sleeps; thread-local pause gates), and a
+/// submitted grant plus next question survive a cut during restore.
+#[tokio::test]
+async fn cut_beats_ready_deadline_held_send_and_tail() {
+    use crate::access_prompt::{Feed, Prompt, Size};
+    use crate::direct_pty::test_gates::{self, Point};
+    use crate::refusal::announcement::Surface;
+
+    // Leg 1: pump paused before Enter; cut without polling the feed; the unsent
+    // Enter is dropped, guest bytes are exact, no prompt bytes and no writer error.
+    {
+        test_gates::clear();
+        let mut harness = Harness::new();
+        let root = tempfile::tempdir().unwrap();
+        let source = harness.source(&root);
+        let before_mode = mode_of(&harness.attributes());
+        let fds = harness.fds();
+        let mut supervision = Supervision::legacy();
+        let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+        let mut guest = harness.take_guest();
+        let start_gate = test_gates::arm(Point::SessionStarted);
+        let session = tokio::spawn(async move {
+            run_with(
+                &mut guest,
+                control,
+                input,
+                fds,
+                parked(),
+                &mut supervision,
+                Some(source),
+                Timings::default(),
+            )
+            .await
+        });
+        start_gate.reached().await;
+        start_gate.release();
+        harness.send(ExecEvent::Stdout(b"GUEST-BEFORE\r\n".to_vec().into()));
+        let pump_gate = test_gates::arm(Point::PumpBeforeTakeover);
+        harness.ingest_hostname("cut.example", "203.0.113.10", 1);
+        pump_gate.reached().await;
+        harness
+            .refusals
+            .cut(Surface::Prompt, &canonical_host("cut.example"));
+        pump_gate.release();
+        harness.send(ExecEvent::Stdout(b"GUEST-AFTER\r\n".to_vec().into()));
+        harness.send(ExecEvent::Exited { code: 0 });
+        let end = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("leg 1 session ends")
+            .expect("task")
+            .expect("leg 1 session result");
+        assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+        let _ = harness.pump();
+        assert_eq!(harness.seen, b"GUEST-BEFORE\r\nGUEST-AFTER\r\n");
+        assert!(harness.input.written.lock().unwrap().is_empty());
+        assert_eq!(mode_of(&harness.attributes()), before_mode);
+    }
+
+    // Leg 2: during Cutting a forced CAN/Enter frame is queued, then cut wins
+    // while the pump is paused: no CAN, no Enter, no Leave; guest bytes exact
+    // (including the partial escape being resumed) and terminal mode restored.
+    {
+        test_gates::clear();
+        let mut harness = Harness::new();
+        let root = tempfile::tempdir().unwrap();
+        let source = harness.source(&root);
+        let before_mode = mode_of(&harness.attributes());
+        let fds = harness.fds();
+        let mut supervision = Supervision::legacy();
+        let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+        let mut guest = harness.take_guest();
+        let timings = Timings {
+            cut: Duration::ZERO,
+            ..Timings::default()
+        };
+        let start_gate = test_gates::arm(Point::SessionStarted);
+        let session = tokio::spawn(async move {
+            run_with(
+                &mut guest,
+                control,
+                input,
+                fds,
+                parked(),
+                &mut supervision,
+                Some(source),
+                timings,
+            )
+            .await
+        });
+        start_gate.reached().await;
+        start_gate.release();
+        harness.send(ExecEvent::Stdout(b"\x1b[".to_vec().into()));
+        let pump_gate = test_gates::arm(Point::PumpBeforeTakeover);
+        harness.ingest_hostname("forced.example", "203.0.113.20", 1);
+        pump_gate.reached().await;
+        harness
+            .refusals
+            .cut(Surface::Prompt, &canonical_host("forced.example"));
+        pump_gate.release();
+        harness.send(ExecEvent::Stdout(b"31mRED\r\n".to_vec().into()));
+        harness.send(ExecEvent::Exited { code: 0 });
+        let end = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("leg 2 session ends")
+            .expect("task")
+            .expect("leg 2 session result");
+        assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+        let _ = harness.pump();
+        assert_eq!(
+            harness.seen, b"\x1b[31mRED\r\n",
+            "exact guest bytes: no CAN/Enter/Leave bytes"
+        );
+        assert!(harness.input.written.lock().unwrap().is_empty());
+        assert_eq!(mode_of(&harness.attributes()), before_mode);
+    }
+
+    // Leg 3: queued redraw with writer permit acquired after the cut check; held
+    // guest output waits behind the paired Leave; the stale redraw never writes.
+    {
+        test_gates::clear();
+        let mut harness = Harness::new();
+        let root = tempfile::tempdir().unwrap();
+        let source = harness.source(&root);
+        let before_mode = mode_of(&harness.attributes());
+        let fds = harness.fds();
+        let mut supervision = Supervision::legacy();
+        let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+        let mut guest = harness.take_guest();
+        let start_gate = test_gates::arm(Point::SessionStarted);
+        let session = tokio::spawn(async move {
+            run_with(
+                &mut guest,
+                control,
+                input,
+                fds,
+                parked(),
+                &mut supervision,
+                Some(source),
+                Timings::default(),
+            )
+            .await
+        });
+        start_gate.reached().await;
+        start_gate.release();
+        let enter_gate = test_gates::arm(Point::AfterEnterQueued);
+        harness.ingest_hostname("redraw.example", "203.0.113.50", 1);
+        enter_gate.reached().await;
+        // Pause at the next prompt-frame permit (the redraw), feed a retry and
+        // hold guest output, then release the Enter-accepted pause.
+        let permit_gate = test_gates::arm(Point::AfterPermit);
+        let leave_gate = test_gates::arm(Point::AfterLeaveQueued);
+        harness.ingest_hostname("redraw.example", "203.0.113.60", 2);
+        harness.send(ExecEvent::Stdout(b"HELD-AFTER\r\n".to_vec().into()));
+        enter_gate.release();
+        permit_gate.reached().await;
+        harness
+            .refusals
+            .cut(Surface::Prompt, &canonical_host("redraw.example"));
+        permit_gate.release();
+        while !leave_gate.is_reached() {
+            harness.pump();
+            tokio::task::yield_now().await;
+        }
+        leave_gate.reached().await;
+        leave_gate.release();
+        harness.send(ExecEvent::Exited { code: 0 });
+        let end = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("leg 3 session ends")
+            .expect("task")
+            .expect("leg 3 session result");
+        assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+        let _ = harness.pump();
+        let seen = harness.seen.clone();
+        let enter_at = seen
+            .windows(8)
+            .position(|w| w == b"\x1b[?1049h")
+            .expect("accepted Enter frame was written");
+        let leave_at = seen
+            .windows(8)
+            .rposition(|w| w == b"\x1b[?1049l")
+            .expect("paired Leave follows the accepted Enter");
+        assert!(enter_at < leave_at);
+        assert_eq!(
+            seen.windows(8).filter(|w| *w == b"\x1b[?1049l").count(),
+            1,
+            "exactly one paired Leave"
+        );
+        let held_at = seen
+            .windows(b"HELD-AFTER\r\n".len())
+            .position(|w| w == b"HELD-AFTER\r\n")
+            .expect("held guest output released");
+        assert!(leave_at < held_at, "held output follows the Leave");
+        assert!(
+            !seen
+                .windows(b"203.0.113.60".len())
+                .any(|w| w == b"203.0.113.60"),
+            "the stale redraw never wrote its new cell/IP"
+        );
+        assert!(
+            !String::from_utf8_lossy(&seen).contains("Refused 2 time(s)"),
+            "the stale redraw never wrote its new count"
+        );
+        assert!(harness.input.written.lock().unwrap().is_empty());
+        assert_eq!(mode_of(&harness.attributes()), before_mode);
+    }
+
+    // Leg 4: after Enter handoff (frame accepted into the writer queue), a cut
+    // pairs exactly one Leave; a repeat cut during restore adds none.
+    {
+        test_gates::clear();
+        let mut harness = Harness::new();
+        let root = tempfile::tempdir().unwrap();
+        let source = harness.source(&root);
+        let before_mode = mode_of(&harness.attributes());
+        let fds = harness.fds();
+        let mut supervision = Supervision::legacy();
+        let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+        let mut guest = harness.take_guest();
+        let start_gate = test_gates::arm(Point::SessionStarted);
+        let session = tokio::spawn(async move {
+            run_with(
+                &mut guest,
+                control,
+                input,
+                fds,
+                parked(),
+                &mut supervision,
+                Some(source),
+                Timings::default(),
+            )
+            .await
+        });
+        start_gate.reached().await;
+        start_gate.release();
+        let enter_gate = test_gates::arm(Point::AfterEnterQueued);
+        let leave_gate = test_gates::arm(Point::AfterLeaveQueued);
+        harness.ingest_hostname("handoff.example", "203.0.113.70", 1);
+        enter_gate.reached().await;
+        harness
+            .refusals
+            .cut(Surface::Prompt, &canonical_host("handoff.example"));
+        enter_gate.release();
+        while !leave_gate.is_reached() {
+            harness.pump();
+            tokio::task::yield_now().await;
+        }
+        leave_gate.reached().await;
+        harness
+            .refusals
+            .cut(Surface::Prompt, &canonical_host("handoff.example"));
+        leave_gate.release();
+        harness.send(ExecEvent::Exited { code: 0 });
+        let end = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("leg 4 session ends")
+            .expect("task")
+            .expect("leg 4 session result");
+        assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+        let _ = harness.pump();
+        let seen = harness.seen.clone();
+        assert!(
+            seen.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "accepted Enter stays in flight"
+        );
+        assert_eq!(
+            seen.windows(8).filter(|w| *w == b"\x1b[?1049l").count(),
+            1,
+            "Enter + exactly one Leave; repeat cut adds none"
+        );
+        assert!(harness.input.written.lock().unwrap().is_empty());
+        assert_eq!(mode_of(&harness.attributes()), before_mode);
+    }
+
+    // Leg 5: a submitted grant is preserved across a cut during restore, and a
+    // queued next question survives and is asked after the Leave.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
+        let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+        let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+        let allowances = Arc::new(crate::allowances::LiveAllowances::new(
+            &project,
+            store,
+            plan,
+            &[],
+        ));
+        let session_id = crate::refusal::SessionId::parse("3f9a12c4").unwrap();
+        let refusals = crate::refusal::feed::LiveRefusals::new(
+            crate::refusal::SessionRefusals::new(crate::refusal::SessionInfo {
+                id: session_id.clone(),
+                pid: 1,
+                started_ms: 0,
+                socket: true,
+            }),
+        );
+        let mut prompt = Prompt::start_with_routes(
+            Feed {
+                refusals: Arc::clone(&refusals),
+                allowances: Arc::clone(&allowances),
+                session: session_id,
+                hint: Arc::new(crate::refusal::feed::Hint::new()),
+                notifications_off: Arc::new(crate::refusal::feed::Hint::notifications_off()),
+                signals: None,
+            },
+            Size { rows: 30, cols: 80 },
+            crate::access_prompt::relay::Timings::default(),
+        );
+        let t0 = tokio::time::Instant::now();
+        let mut dirty = false;
+        let grant_record = host_refusal("grant.example", "203.0.113.80", 1);
+        let next_record = host_refusal("next.example", "203.0.113.90", 1);
+        assert!(refusals.ingest(&grant_record, &mut dirty, 1).is_some());
+        assert!(refusals.ingest(&next_record, &mut dirty, 1).is_some());
+        let snapshot = refusals.snapshot();
+        let grant_id = snapshot
+            .entries
+            .iter()
+            .find(|e| e.last_ip == Some("203.0.113.80".parse().unwrap()))
+            .unwrap()
+            .id
+            .clone();
+        let next_id = snapshot
+            .entries
+            .iter()
+            .find(|e| e.last_ip == Some("203.0.113.90".parse().unwrap()))
+            .unwrap()
+            .id
+            .clone();
+        for entry in snapshot.entries.clone() {
+            prompt.handle_feed(
+                crate::access_prompt::FeedEvent::Refusal(Ok(crate::refusal::Update {
+                    rev: snapshot.rev,
+                    entry: Some(Box::new(entry)),
+                    suppressed: snapshot.suppressed,
+                    lost: snapshot.lost,
+                    gap: snapshot.gap,
+                })),
+                t0,
+            );
+        }
+        // A is shown (or queued head); B waits. Take its Enter, confirm the
+        // writer accepted it, and make it visible via the CPR fallback.
+        let g = prompt.generation();
+        let mut saw_enter = false;
+        while let Some(outbound) = prompt.take_outbound_if(|_| true) {
+            if matches!(
+                outbound,
+                crate::access_prompt::relay::Outbound::Frame(
+                    crate::access_prompt::relay::OutputItem::Takeover {
+                        step: crate::access_prompt::relay::Step::Enter { .. },
+                        ..
+                    }
+                )
+            ) {
+                saw_enter = true;
+            }
+        }
+        assert!(saw_enter, "question A queued Enter");
+        prompt.written(g, t0);
+        let ask_at = t0 + crate::access_prompt::relay::CPR_WAIT + Duration::from_millis(1);
+        prompt.handle_deadline(ask_at);
+        prompt.input_flushed(1, ask_at);
+        assert!(prompt.wants_host_input(), "question A is visible");
+        let keyboard_at =
+            ask_at + crate::access_prompt::relay::SETTLE_MS + Duration::from_millis(1);
+        prompt.host_input(
+            crate::access_prompt::relay::HostChunk {
+                bytes: b"p".to_vec(),
+                epoch: 2,
+            },
+            keyboard_at,
+        );
+        prompt.host_input(
+            crate::access_prompt::relay::HostChunk {
+                bytes: b"\r".to_vec(),
+                epoch: 3,
+            },
+            keyboard_at,
+        );
+        // Cut A while the submitted grant/redraw is in flight, before draining
+        // outbound: the Grant stays queued and the Leave closes the takeover.
+        refusals.cut(Surface::Prompt, &canonical_host("grant.example"));
+        prompt.handle_feed(crate::access_prompt::FeedEvent::Presentation, keyboard_at);
+        let mut grant = None;
+        let mut leave = false;
+        while let Some(outbound) = prompt.take_outbound_if(|_| true) {
+            match outbound {
+                crate::access_prompt::relay::Outbound::Grant(request) => grant = Some(request),
+                crate::access_prompt::relay::Outbound::Frame(
+                    crate::access_prompt::relay::OutputItem::Takeover {
+                        step: crate::access_prompt::relay::Step::Leave,
+                        ..
+                    },
+                ) => leave = true,
+                _ => {}
+            }
+        }
+        let grant = grant.expect("submitted grant is preserved across the cut");
+        assert_eq!(grant.entry_id, grant_id);
+        assert_eq!(grant.destination.to_string(), "tcp://grant.example:443");
+        assert!(leave, "cut during grant queues the paired Leave");
+        // Complete the Leave and open the release gap: the queued next question
+        // B is asked without being cancelled by A's cut.
+        let restore_at = keyboard_at + Duration::from_millis(100);
+        prompt.written(g, restore_at);
+        let open_at =
+            restore_at + crate::access_prompt::relay::RELEASE_GAP + Duration::from_millis(1);
+        prompt.handle_deadline(open_at);
+        let mut enter_next = Vec::new();
+        while let Some(outbound) = prompt.take_outbound_if(|_| true) {
+            if let crate::access_prompt::relay::Outbound::Frame(
+                crate::access_prompt::relay::OutputItem::Takeover {
+                    step: crate::access_prompt::relay::Step::Enter { .. },
+                    bytes,
+                    ..
+                },
+            ) = outbound
+            {
+                enter_next.extend_from_slice(&bytes);
+            }
+        }
+        let _ = next_id;
+        assert!(
+            enter_next
+                .windows(b"next.example".len())
+                .any(|w| w == b"next.example"),
+            "next queued question is asked after the cut/Leave"
+        );
+        // Applying the preserved grant still writes the intended target.
+        let done = tokio::time::timeout(Duration::from_secs(2), prompt.start_grant(grant))
+            .await
+            .expect("grant settles")
+            .expect("grant joins");
+        assert!(matches!(
+            done.outcome,
+            crate::access_prompt::GrantOutcome::Settled(_)
+        ));
+        assert!(
+            allowances.answered(
+                &crate::egress_policy::Allowance::parse("tcp://grant.example:443").unwrap()
+            )
+        );
+    }
+}
+
+/// T6: active routed writer backlog. A's hint frame is held at the real
+/// writer handoff; B is ingested and A's canonical domain is cut while the
+/// writer permit is held. With no further ingest, the replacement generation
+/// wakes/consumes the relay, the stale A permit writes nothing, and the real
+/// routed writer emits B once with literal bytes (never A).
+#[tokio::test]
+async fn hint_replacement_generation_rearms_prompt_and_relay_without_ingest() {
+    use crate::direct_pty::test_gates::{self, Point};
+    test_gates::clear();
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    // A tiny terminal declines the prompt question, keeping the relay idle so the
+    // real routed writer handoff is the surface under test.
+    harness.set_size(1, 10);
+    let source = harness.source(&root).with_routed_hints();
+    let fds = harness.fds();
+    let mut supervision = Supervision::legacy();
+    let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+    let mut guest = harness.take_guest();
+    let start_gate = test_gates::arm(Point::SessionStarted);
+    let session = tokio::spawn(async move {
+        run_with(
+            &mut guest,
+            control,
+            input,
+            fds,
+            parked(),
+            &mut supervision,
+            Some(source),
+            Timings::default(),
+        )
+        .await
+    });
+    start_gate.reached().await;
+    start_gate.release();
+    harness.started().await;
+
+    // Activate the projection (empty activation) before any refusal.
+    harness.refusals.cut(
+        crate::refusal::announcement::Surface::Hint,
+        &canonical_host("unrelated.example"),
+    );
+
+    // Hold the real writer handoff of A's hint frame right before fence commit.
+    let writer_gate = test_gates::arm(Point::HintBeforeCommit);
+    let a = harness.ingest_hostname_ticket("a.example", "203.0.113.10", 1);
+    writer_gate.reached().await;
+    assert_eq!(
+        harness.refusals.hint_state(|g| g.armed_generation()),
+        Some(1)
+    );
+
+    // B is retained while A is armed; cutting A arms B with no further ingest.
+    let b = harness.ingest_hostname_ticket("b.example", "203.0.113.20", 2);
+    assert_eq!(b.generation, 2);
+    harness.refusals.cut(
+        crate::refusal::announcement::Surface::Hint,
+        &canonical_host("a.example"),
+    );
+    assert_eq!(
+        harness.refusals.hint_state(|g| g.armed_generation()),
+        Some(2)
+    );
+    // A late fire for the stale A generation is rejected and changes nothing.
+    harness.hint.fire_ticket(a.clone());
+    assert_eq!(
+        harness.refusals.hint_state(|g| g.armed_generation()),
+        Some(2)
+    );
+
+    // Release the stale A permit: it writes nothing, and generation wake queues
+    // and writes replacement B once through the real routed writer.
+    writer_gate.release();
+    let b_line = format!(
+        "\r{}\r\n",
+        crate::refusal::feed::hint_line(Some("b.example"))
+    );
+    assert!(
+        harness.wait_for(b_line.as_bytes()).await,
+        "the real routed writer emits B's literal line"
+    );
+    assert!(
+        !harness
+            .seen
+            .windows(b"for a.example".len())
+            .any(|w| w == b"for a.example"),
+        "stale A never wrote a line: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    assert_eq!(
+        harness
+            .seen
+            .windows(b_line.len())
+            .filter(|w| *w == b_line.as_bytes())
+            .count(),
+        1,
+        "replacement B is written exactly once: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    // The first delivered generation is terminal: firing it again cannot spend
+    // or print a second line.
+    harness.hint.fire_ticket(b.clone());
+    harness.send(ExecEvent::Exited { code: 0 });
+    let end = tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session ends")
+        .expect("task")
+        .expect("session result");
+    assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+    let _ = harness.pump();
+    assert_eq!(
+        harness
+            .seen
+            .windows(b_line.len())
+            .filter(|w| *w == b_line.as_bytes())
+            .count(),
+        1
+    );
+    test_gates::clear();
+}
+
+/// #916: ignore while an Enter frame waits for a writer permit discards the
+/// frame without marking it writer-accepted or failing the session; the next
+/// refusal still prompts.
+#[tokio::test]
+async fn prompt_ignore_while_enter_waits_for_writer_permit_does_not_fail_or_wedge() {
+    use crate::direct_pty::test_gates::{self, Point};
+    test_gates::clear();
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = harness.source(&root);
+    let fds = harness.fds();
+    let mut supervision = Supervision::legacy();
+    let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+    let mut guest = harness.take_guest();
+    let start_gate = test_gates::arm(Point::SessionStarted);
+    let session = tokio::spawn(async move {
+        run_with(
+            &mut guest,
+            control,
+            input,
+            fds,
+            parked(),
+            &mut supervision,
+            Some(source),
+            Timings::default(),
+        )
+        .await
+    });
+    start_gate.reached().await;
+    start_gate.release();
+    let permit_gate = test_gates::arm(Point::AfterPermit);
+    harness.ingest_hostname("permit-ignore.example", "203.0.113.70", 1);
+    permit_gate.reached().await;
+    let ignored = crate::ignores::IgnoredName::parse("permit-ignore.example").unwrap();
+    let record = crate::ignores::RecordId::parse(&"11".repeat(16)).unwrap();
+    assert!(matches!(
+        harness
+            .refusals
+            .apply_session_ignore(&ignored, &record, None),
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    permit_gate.release();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let queued_gate = test_gates::arm(Point::PumpBeforeTakeover);
+    harness.ingest_hostname("after-ignore.example", "203.0.113.71", 2);
+    let queued = tokio::time::timeout(Duration::from_secs(4), queued_gate.reached())
+        .await
+        .is_ok();
+    if queued {
+        queued_gate.release();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = harness.pump();
+    assert!(
+        queued
+            && harness
+                .seen
+                .windows(b"after-ignore.example".len())
+                .any(|w| w == b"after-ignore.example"),
+        "the prompt still asks the next refusal after the skipped Enter: queued={queued} seen={:?} finished={}",
+        String::from_utf8_lossy(&harness.seen),
+        session.is_finished(),
+    );
+    assert!(
+        !harness
+            .seen
+            .windows(b"permit-ignore.example".len())
+            .any(|w| w == b"permit-ignore.example"),
+        "the skipped Enter never wrote prompt bytes: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    harness.send(ExecEvent::Exited { code: 0 });
+    let end = tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session ends")
+        .expect("task")
+        .expect("session result");
+    assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+    assert!(harness.input.written.lock().unwrap().is_empty());
+    test_gates::clear();
+}
+
+/// #916: ignore after writer acceptance but before its ack keeps the question
+/// visible and answerable instead of withdrawing it on the ack.
+#[tokio::test]
+async fn prompt_ignore_after_writer_acceptance_before_ack_keeps_question_visible() {
+    use crate::direct_pty::test_gates::{self, Point};
+    test_gates::clear();
+    let mut harness = Harness::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = harness.source(&root);
+    let fds = harness.fds();
+    let mut supervision = Supervision::legacy();
+    let (input, control) = (Arc::clone(&harness.input), harness.control.clone());
+    let mut guest = harness.take_guest();
+    let start_gate = test_gates::arm(Point::SessionStarted);
+    let session = tokio::spawn(async move {
+        run_with(
+            &mut guest,
+            control,
+            input,
+            fds,
+            parked(),
+            &mut supervision,
+            Some(source),
+            Timings::default(),
+        )
+        .await
+    });
+    start_gate.reached().await;
+    start_gate.release();
+    let enter_gate = test_gates::arm(Point::AfterEnterQueued);
+    harness.ingest_hostname("accepted-ignore.example", "203.0.113.72", 1);
+    enter_gate.reached().await;
+    let ignored = crate::ignores::IgnoredName::parse("accepted-ignore.example").unwrap();
+    let record = crate::ignores::RecordId::parse(&"22".repeat(16)).unwrap();
+    assert!(matches!(
+        harness
+            .refusals
+            .apply_session_ignore(&ignored, &record, None),
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    enter_gate.release();
+    assert!(
+        harness.wait_for(b"accepted-ignore.example").await,
+        "the accepted question is shown: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = harness.pump();
+    assert!(
+        !harness.seen.windows(8).any(|w| w == b"\x1b[?1049l"),
+        "the accepted question must not be withdrawn: {:?}",
+        String::from_utf8_lossy(&harness.seen)
+    );
+    harness.send(ExecEvent::Exited { code: 0 });
+    let end = tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("session ends")
+        .expect("task")
+        .expect("session result");
+    assert!(matches!(end, SessionEnd::Guest { code: 0, .. }), "{end:?}");
+    test_gates::clear();
 }

@@ -234,11 +234,12 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
 
 /// Assemble one launch of tool `g` with a granted user `[network]` table, so the
 /// A5 case can put a grant in every tier that carries one.
-async fn prepare_with_user_network(
+async fn prepare_with_user_network_pins(
     env: &TestEnv,
     target: LaunchTarget,
     args: Args,
     user_network: &crate::user_network::UserNetwork,
+    pins: Option<LaunchPins>,
 ) -> (Result<LaunchPlan>, Vec<u8>) {
     let mut sink = Vec::new();
     let result = {
@@ -261,6 +262,7 @@ async fn prepare_with_user_network(
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                pins,
             },
             &mut notices,
         )
@@ -287,6 +289,16 @@ async fn assemble(
     user_network: &crate::user_network::UserNetwork,
     with_ignores: bool,
 ) -> Assembly {
+    assemble_with(env, user_network, with_ignores, None, false).await
+}
+
+async fn assemble_with(
+    env: &TestEnv,
+    user_network: &crate::user_network::UserNetwork,
+    with_ignores: bool,
+    pins: Option<LaunchPins>,
+    root_mode: bool,
+) -> Assembly {
     let ignores = if with_ignores {
         "ignore_egress = [\"granted.example\", \"ungranted.example\"]\n"
     } else {
@@ -296,11 +308,17 @@ async fn assemble(
         "[[tools]]\nname = \"g\"\ncommand = \"g\"\nnetwork_requests = [\"api.example.com\"]\n{ignores}"
     );
     let mut report = report_from_user(&body);
-    let (plan, sink) = prepare_with_user_network(
+    let extra: &[&str] = if root_mode {
+        &["--root", "--allow-egress", "cdn.example.net"]
+    } else {
+        &["--allow-egress", "cdn.example.net"]
+    };
+    let (plan, sink) = prepare_with_user_network_pins(
         env,
         target_of(&mut report, "g"),
-        env.args(&["--allow-egress", "cdn.example.net"]),
+        env.args(extra),
         user_network,
+        pins,
     )
     .await;
     assert!(
@@ -308,12 +326,8 @@ async fn assemble(
         "the fixture is a real launch: {sink:?}"
     );
     let plan = plan.expect("the fixture launch prepares");
-    let sandbox_config = plan
-        .notices()
-        .iter()
-        .find_map(|line| line.strip_prefix("[debug] sandbox config JSON: "))
-        .expect("the debug sandbox configuration")
-        .to_owned();
+    let sandbox_config =
+        serde_json::to_string_pretty(plan.config()).expect("a serializable sandbox config");
     let parts = plan.into_boot_parts();
     let network_plan = &parts.network_plan;
     let policy = serde_json::to_string(&network_plan.live_policy_plan(None).policy())
@@ -431,6 +445,823 @@ async fn ignore_egress_cannot_widen_or_narrow_any_grant_tier() {
             row.ignored.as_ref().map(|mark| mark.tool.as_str()),
             Some("g"),
             "{name} is marked with its declaring tool"
+        );
+    }
+    with.live.finish().await;
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITHOUT_CONFIG: &str = r#"{
+  "name": "agent-vm-a915b1-1",
+  "image": {
+    "Oci": {
+      "reference": "example/app:dev",
+      "root_disk": {
+        "kind": "managed",
+        "size_mib": 16384
+      }
+    }
+  },
+  "resources": {
+    "cpus": 1,
+    "memory_mib": 512,
+    "max_cpus": 2,
+    "max_memory_mib": 8192
+  },
+  "runtime": {
+    "workdir": "/private/tmp/a915b1/project",
+    "shell": "/bin/sh",
+    "scripts": {},
+    "entrypoint": null,
+    "cmd": null,
+    "hostname": null,
+    "user": "0:0",
+    "log_level": null,
+    "metrics_sample_interval_ms": 200,
+    "disable_metrics_sample": false
+  },
+  "env": [
+    {
+      "key": "HOME",
+      "value": "/root"
+    },
+    {
+      "key": "USER",
+      "value": "root"
+    },
+    {
+      "key": "LOGNAME",
+      "value": "root"
+    },
+    {
+      "key": "IS_SANDBOX",
+      "value": "1"
+    },
+    {
+      "key": "LANG",
+      "value": "C.UTF-8"
+    }
+  ],
+  "labels": {},
+  "rlimits": [],
+  "mounts": [
+    {
+      "type": "Bind",
+      "host": "/private/tmp/a915b1/state/agent-vm/302830063c2f",
+      "guest": "/agent-vm-state",
+      "options": {
+        "readonly": false,
+        "noexec": false,
+        "nosuid": false,
+        "nodev": false
+      },
+      "stat_virtualization": "strict",
+      "host_permissions": "private",
+      "follow_root_symlinks": false,
+      "quota_mib": null
+    },
+    {
+      "type": "Bind",
+      "host": "/private/tmp/a915b1/project",
+      "guest": "/private/tmp/a915b1/project",
+      "options": {
+        "readonly": false,
+        "noexec": false,
+        "nosuid": false,
+        "nodev": false
+      },
+      "stat_virtualization": "strict",
+      "host_permissions": "private",
+      "follow_root_symlinks": false,
+      "quota_mib": null
+    }
+  ],
+  "patches": [
+    {
+      "Mkdir": {
+        "path": "/private",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp/a915b1",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp/a915b1/project",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.local",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.local/share",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.config",
+        "mode": null
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/claude",
+        "link": "/root/.claude",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/claude.json",
+        "link": "/root/.claude.json",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/opencode",
+        "link": "/root/.local/share/opencode",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/opencode-config",
+        "link": "/root/.config/opencode",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/copilot",
+        "link": "/root/.copilot",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/gitconfig",
+        "link": "/root/.gitconfig",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/gh-config",
+        "link": "/root/.config/gh",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/bash_history",
+        "link": "/root/.bash_history",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/pi",
+        "link": "/root/.pi",
+        "replace": true
+      }
+    }
+  ],
+  "network": {
+    "enabled": true,
+    "interface": {},
+    "ports": [],
+    "policy": {
+      "default_egress": "deny",
+      "default_ingress": "allow",
+      "rules": [
+        {
+          "direction": "egress",
+          "destination": {
+            "cidr": "10.0.0.5/32"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "host"
+          },
+          "protocols": [
+            "udp",
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 53,
+              "end": 53
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "public"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "private"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "granted.example"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "cdn.example.net"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "api.example.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        }
+      ]
+    },
+    "dns": {
+      "rebind_protection": true,
+      "nameservers": [],
+      "query_timeout_ms": 5000
+    },
+    "tls": {
+      "enabled": true,
+      "intercepted_ports": [
+        443
+      ],
+      "bypass": [],
+      "verify_upstream": true,
+      "block_quic_on_intercept": true,
+      "upstream_ca_cert": [],
+      "scoped_upstream_ca_cert": [],
+      "scoped_verify_upstream": [],
+      "intercept_ca": {
+        "cert_path": null,
+        "key_path": null
+      },
+      "cache": {
+        "capacity": 1000,
+        "validity_hours": 24
+      }
+    },
+    "strict": true,
+    "secrets": {
+      "secrets": [],
+      "violation_action": "block-and-log"
+    },
+    "intercept": {
+      "rules": [],
+      "hook": null,
+      "max_request_bytes": 65536
+    },
+    "max_connections": null,
+    "nat64_prefixes": [
+      "64:ff9b::/96"
+    ],
+    "trust_host_cas": false,
+    "http": {
+      "deny_response": true,
+      "deny_response_format": "json"
+    }
+  },
+  "init": null,
+  "pull_policy": "IfMissing",
+  "security_profile": "default",
+  "deployment_profile": "single_tenant",
+  "lifecycle": {
+    "ephemeral": false,
+    "max_duration_secs": null,
+    "idle_timeout_secs": null
+  },
+  "manifest_digest": null,
+  "external_mount_policy": "strict"
+}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITHOUT_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITHOUT_DERIVED_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"cidr":"203.0.113.7/32"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"project.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITH_CONFIG: &str = r#"{
+  "name": "agent-vm-a915b1-1",
+  "image": {
+    "Oci": {
+      "reference": "example/app:dev",
+      "root_disk": {
+        "kind": "managed",
+        "size_mib": 16384
+      }
+    }
+  },
+  "resources": {
+    "cpus": 1,
+    "memory_mib": 512,
+    "max_cpus": 2,
+    "max_memory_mib": 8192
+  },
+  "runtime": {
+    "workdir": "/private/tmp/a915b1/project",
+    "shell": "/bin/sh",
+    "scripts": {},
+    "entrypoint": null,
+    "cmd": null,
+    "hostname": null,
+    "user": "0:0",
+    "log_level": null,
+    "metrics_sample_interval_ms": 200,
+    "disable_metrics_sample": false
+  },
+  "env": [
+    {
+      "key": "HOME",
+      "value": "/root"
+    },
+    {
+      "key": "USER",
+      "value": "root"
+    },
+    {
+      "key": "LOGNAME",
+      "value": "root"
+    },
+    {
+      "key": "IS_SANDBOX",
+      "value": "1"
+    },
+    {
+      "key": "LANG",
+      "value": "C.UTF-8"
+    }
+  ],
+  "labels": {},
+  "rlimits": [],
+  "mounts": [
+    {
+      "type": "Bind",
+      "host": "/private/tmp/a915b1/state/agent-vm/302830063c2f",
+      "guest": "/agent-vm-state",
+      "options": {
+        "readonly": false,
+        "noexec": false,
+        "nosuid": false,
+        "nodev": false
+      },
+      "stat_virtualization": "strict",
+      "host_permissions": "private",
+      "follow_root_symlinks": false,
+      "quota_mib": null
+    },
+    {
+      "type": "Bind",
+      "host": "/private/tmp/a915b1/project",
+      "guest": "/private/tmp/a915b1/project",
+      "options": {
+        "readonly": false,
+        "noexec": false,
+        "nosuid": false,
+        "nodev": false
+      },
+      "stat_virtualization": "strict",
+      "host_permissions": "private",
+      "follow_root_symlinks": false,
+      "quota_mib": null
+    }
+  ],
+  "patches": [
+    {
+      "Mkdir": {
+        "path": "/private",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp/a915b1",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/private/tmp/a915b1/project",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.local",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.local/share",
+        "mode": null
+      }
+    },
+    {
+      "Mkdir": {
+        "path": "/root/.config",
+        "mode": null
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/claude",
+        "link": "/root/.claude",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/claude.json",
+        "link": "/root/.claude.json",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/opencode",
+        "link": "/root/.local/share/opencode",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/opencode-config",
+        "link": "/root/.config/opencode",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/copilot",
+        "link": "/root/.copilot",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/gitconfig",
+        "link": "/root/.gitconfig",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/gh-config",
+        "link": "/root/.config/gh",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/bash_history",
+        "link": "/root/.bash_history",
+        "replace": true
+      }
+    },
+    {
+      "Symlink": {
+        "target": "/agent-vm-state/pi",
+        "link": "/root/.pi",
+        "replace": true
+      }
+    }
+  ],
+  "network": {
+    "enabled": true,
+    "interface": {},
+    "ports": [],
+    "policy": {
+      "default_egress": "deny",
+      "default_ingress": "allow",
+      "rules": [
+        {
+          "direction": "egress",
+          "destination": {
+            "cidr": "10.0.0.5/32"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "host"
+          },
+          "protocols": [
+            "udp",
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 53,
+              "end": 53
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "public"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "group": "private"
+          },
+          "protocols": [],
+          "ports": [],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "granted.example"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "cdn.example.net"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        },
+        {
+          "direction": "egress",
+          "destination": {
+            "domain": "api.example.com"
+          },
+          "protocols": [
+            "tcp"
+          ],
+          "ports": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ],
+          "action": "allow"
+        }
+      ]
+    },
+    "dns": {
+      "rebind_protection": true,
+      "nameservers": [],
+      "query_timeout_ms": 5000
+    },
+    "tls": {
+      "enabled": true,
+      "intercepted_ports": [
+        443
+      ],
+      "bypass": [],
+      "verify_upstream": true,
+      "block_quic_on_intercept": true,
+      "upstream_ca_cert": [],
+      "scoped_upstream_ca_cert": [],
+      "scoped_verify_upstream": [],
+      "intercept_ca": {
+        "cert_path": null,
+        "key_path": null
+      },
+      "cache": {
+        "capacity": 1000,
+        "validity_hours": 24
+      }
+    },
+    "strict": true,
+    "secrets": {
+      "secrets": [],
+      "violation_action": "block-and-log"
+    },
+    "intercept": {
+      "rules": [],
+      "hook": null,
+      "max_request_bytes": 65536
+    },
+    "max_connections": null,
+    "nat64_prefixes": [
+      "64:ff9b::/96"
+    ],
+    "trust_host_cas": false,
+    "http": {
+      "deny_response": true,
+      "deny_response_format": "json"
+    }
+  },
+  "init": null,
+  "pull_policy": "IfMissing",
+  "security_profile": "default",
+  "deployment_profile": "single_tenant",
+  "lifecycle": {
+    "ephemeral": false,
+    "max_duration_secs": null,
+    "idle_timeout_secs": null
+  },
+  "manifest_digest": null,
+  "external_mount_policy": "strict"
+}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITH_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const B1_WITH_DERIVED_POLICY: &str = r#"{"default_egress":"deny","default_ingress":"allow","rules":[{"direction":"egress","destination":{"cidr":"10.0.0.5/32"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"cidr":"203.0.113.7/32"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"group":"host"},"protocols":["udp","tcp"],"ports":[{"start":53,"end":53}],"action":"allow"},{"direction":"egress","destination":{"group":"public"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"group":"private"},"protocols":[],"ports":[],"action":"allow"},{"direction":"egress","destination":{"domain":"granted.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"cdn.example.net"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"api.example.com"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"},{"direction":"egress","destination":{"domain":"project.example"},"protocols":["tcp"],"ports":[{"start":443,"end":443}],"action":"allow"}]}"#;
+
+/// T-grant-2 / A1 literal baseline: the actual serialized `SandboxConfig`
+/// (`serde_json::to_string_pretty(plan.config)`) and both policy strings are
+/// pinned byte-for-byte from two independent base processes. The fixed root is
+/// recreated under a Rust-held advisory lock and every host-derived serialized
+/// input (sandbox name, hook executable, root identity, cache environment) is
+/// pinned at fixture input; no byte is normalized.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+async fn b1_assembled_config_and_policy_bytes_are_literal() {
+    let env = TestEnv::new_fixed(
+        std::path::Path::new("/private/tmp/a915b1"),
+        std::path::Path::new("/private/tmp/a915b1.lock"),
+    );
+    let user_network = crate::user_network::UserNetwork::for_test(
+        "user.toml",
+        crate::user_network::SavedGroups {
+            internet: Some(true),
+            lan: Some(true),
+            host: None,
+        },
+        &["granted.example", "10.0.0.5/32"],
+    );
+    let pins = LaunchPins {
+        sandbox_name: "agent-vm-a915b1-1".to_owned(),
+        credential_hook_executable: PathBuf::from("/private/tmp/a915b1/agent-vm-hook"),
+    };
+
+    let without = assemble_with(&env, &user_network, false, Some(pins.clone()), true).await;
+    drop(without.live);
+    let with = assemble_with(&env, &user_network, true, Some(pins), true).await;
+    assert_eq!(
+        without.sandbox_config, with.sandbox_config,
+        "the whole sandbox configuration is unchanged by an ignore declaration"
+    );
+    assert_eq!(without.policy, with.policy, "so is the launch's policy");
+    assert_eq!(
+        without.derived_policy, with.derived_policy,
+        "and the policy with recorded allowances folded in"
+    );
+    assert!(
+        without
+            .sandbox_config
+            .contains("\"name\": \"agent-vm-a915b1-1\"")
+    );
+    assert!(without.policy.contains("granted.example"));
+    assert!(without.derived_policy.contains("project.example"));
+
+    let captured =
+        crate::test_fixtures::capture_bytes(
+            "without.config.json",
+            without.sandbox_config.as_bytes(),
+        ) | crate::test_fixtures::capture_bytes("without.policy.json", without.policy.as_bytes())
+            | crate::test_fixtures::capture_bytes(
+                "without.derived_policy.json",
+                without.derived_policy.as_bytes(),
+            )
+            | crate::test_fixtures::capture_bytes(
+                "with.config.json",
+                with.sandbox_config.as_bytes(),
+            )
+            | crate::test_fixtures::capture_bytes("with.policy.json", with.policy.as_bytes())
+            | crate::test_fixtures::capture_bytes(
+                "with.derived_policy.json",
+                with.derived_policy.as_bytes(),
+            );
+    if !captured {
+        assert_eq!(without.sandbox_config, B1_WITHOUT_CONFIG);
+        assert_eq!(without.policy, B1_WITHOUT_POLICY);
+        assert_eq!(without.derived_policy, B1_WITHOUT_DERIVED_POLICY);
+        assert_eq!(with.sandbox_config, B1_WITH_CONFIG);
+        assert_eq!(with.policy, B1_WITH_POLICY);
+        assert_eq!(with.derived_policy, B1_WITH_DERIVED_POLICY);
+    }
+
+    // Positive control: the declaration reached the launch's feed, so the
+    // equalities are not two launches that both dropped it.
+    let refusals = with.live.refusals().expect("a live refusal feed");
+    let mut dirty = false;
+    for name in ["granted.example", "ungranted.example"] {
+        assert!(
+            refusals
+                .ingest(
+                    &crate::refusal::tests::dns_query_now(name),
+                    &mut dirty,
+                    crate::refusal::feed::now_ms(),
+                )
+                .is_some()
+        );
+    }
+    let snapshot = refusals.snapshot();
+    for name in ["granted.example", "ungranted.example"] {
+        let row = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.destination_cell().contains(name))
+            .unwrap_or_else(|| panic!("no row for {name}: {snapshot:?}"));
+        assert_eq!(
+            row.ignored.as_ref().map(|mark| mark.tool.as_str()),
+            Some("g")
         );
     }
     with.live.finish().await;

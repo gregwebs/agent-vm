@@ -206,6 +206,9 @@ pub(crate) struct NotifierHandle {
     /// shutdown it asks for can wait on the same task `finish` does.
     task: Option<tokio::task::JoinHandle<()>>,
     finished: bool,
+    /// Test-only controlled-replacement control channel.
+    #[cfg(test)]
+    control: mpsc::UnboundedSender<helper::DriverControl>,
 }
 
 /// A cloneable, non-blocking handle on the driver's signal channel (R12).
@@ -271,6 +274,8 @@ impl NotifierHandle {
                 click,
                 #[cfg(test)]
                 before_commit: None,
+                #[cfg(test)]
+                control: None,
             },
             Box::new(helper::ChildHelperSpawner::new(helper)),
         ))
@@ -285,9 +290,16 @@ impl NotifierHandle {
         Self::spawn(inputs, spawner)
     }
 
-    fn spawn(inputs: helper::DriverInputs, spawner: Box<dyn helper::HelperSpawner>) -> Self {
+    #[allow(unused_mut)]
+    fn spawn(mut inputs: helper::DriverInputs, spawner: Box<dyn helper::HelperSpawner>) -> Self {
         let (signals_tx, signals) = mpsc::unbounded_channel();
         let (requests_tx, requests) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        {
+            inputs.control = Some(control_rx);
+        }
         Self {
             signals: signals_tx,
             requests: requests_tx,
@@ -295,7 +307,31 @@ impl NotifierHandle {
                 inputs, signals, spawner, requests,
             ))),
             finished: false,
+            #[cfg(test)]
+            control: control_tx,
         }
+    }
+
+    /// Test seam: capture the driver's move-only replacement progress.
+    #[cfg(test)]
+    pub(crate) async fn driver_progress(&self) -> crate::refusal::announcement::ReaderProgress {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.control.send(helper::DriverControl::Progress(tx));
+        rx.await.expect("the driver answers progress")
+    }
+
+    /// Test seam: controlled replacement of the driver's typed announcement
+    /// reader, leaving its coalescer/seen/acked/timers/receipts intact.
+    #[cfg(test)]
+    pub(crate) async fn replace_driver_reader(
+        &self,
+        progress: crate::refusal::announcement::ReaderProgress,
+    ) -> crate::refusal::announcement::ConsumerReplacement {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .control
+            .send(helper::DriverControl::Replace(progress, tx));
+        rx.await.expect("the driver answers replacement")
     }
 
     /// The non-blocking sink the prompt's loop forwards its sequenced signals

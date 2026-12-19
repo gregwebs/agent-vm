@@ -107,6 +107,55 @@ const FALLBACK_COLS: u16 = 80;
 /// alternate-screen guest (#494, §5.8): long enough for its resize handler to run.
 const NUDGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
+#[cfg(test)]
+pub(crate) mod test_gates {
+    use crate::test_fixtures::gates::AsyncGate;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        SessionStarted,
+        PumpBeforeTakeover,
+        AfterPermit,
+        AfterEnterQueued,
+        AfterLeaveQueued,
+        HintBeforeCommit,
+    }
+
+    thread_local! {
+    static GATES: RefCell<Vec<(Point, Arc<AsyncGate>)>> = const { RefCell::new(Vec::new()) };
+       }
+
+    pub(crate) fn arm(point: Point) -> Arc<AsyncGate> {
+        let gate = Arc::new(AsyncGate::new());
+        GATES.with(|gates| gates.borrow_mut().push((point, Arc::clone(&gate))));
+        gate
+    }
+
+    pub(crate) async fn hit(point: Point) {
+        let gate = GATES.with(|gates| {
+            let mut gates = gates.borrow_mut();
+            gates
+                .iter()
+                .position(|(p, _)| *p == point)
+                .map(|index| gates.remove(index).1)
+        });
+        if let Some(gate) = gate {
+            gate.hit().await;
+        }
+    }
+
+    pub(crate) fn clear() {
+        GATES.with(|gates| gates.borrow_mut().clear());
+    }
+}
+
+#[cfg(test)]
+async fn test_gate(point: test_gates::Point) {
+    test_gates::hit(point).await;
+}
+
 // ---------------------------------------------------------------------------
 // The session
 // ---------------------------------------------------------------------------
@@ -168,7 +217,7 @@ where
     .await
 }
 
-/// The test seam (§8.5): the same loop, drain and epilogue over a stub guest and an
+/// The test seam: the same loop, drain and epilogue over a stub guest and an
 /// `openpty` pair, so the whole session runs without a VM.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -280,18 +329,20 @@ where
     // loop returned.
     let restored = host.raw.restore();
     let owed = host.output.abort();
+    host.input.stop();
+    if let Some(owed) = owed {
+        owed.wait().await;
+    }
+    // Retain the prompt's typed pending ticket/question state across the writer's
+    // restore wait, then validate it at epilogue dispatch: one line per hint still
+    // owed to stderr (at most two, one per kind). Printed after the writer's host
+    // restore, so a line the drained tail already wrote is not repeated (the tail
+    // marks its lines delivered).
     let owed_lines = host
         .prompt
         .as_mut()
         .map(Prompt::abandon)
         .unwrap_or_default();
-    host.input.stop();
-    if let Some(owed) = owed {
-        owed.wait().await;
-    }
-    // One line per hint still owed to stderr: at most two, one per kind. Printed
-    // after the writer's host restore, so a line the drained tail already wrote is
-    // not repeated (the tail marks its lines delivered).
     for line in owed_lines {
         write_hint_to_stderr(&line);
     }
@@ -373,6 +424,23 @@ async fn poll_pending(pending: &mut Option<PendingSend>) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a held output delivery reached the writer or was discarded before
+/// handoff (a stale takeover frame or hint).
+enum DeliveryOutcome {
+    Sent,
+    Skipped,
+}
+
+type OutputPendingSend =
+    Pin<Box<dyn Future<Output = anyhow::Result<DeliveryOutcome>> + Send + 'static>>;
+
+async fn poll_output(pending: &mut Option<OutputPendingSend>) -> anyhow::Result<DeliveryOutcome> {
+    match pending {
+        Some(sending) => sending.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A local credit-window closure awaiting the SDK's EPIPE/terminal event.
 /// Bounded so an SDK contract breach cannot leave the terminal raw forever.
 struct PendingStdinClosure {
@@ -445,9 +513,16 @@ where
         signalling: None,
         granting: None,
         nudging: false,
+        pending_takeover: None,
     };
     let mut pending_stdin_closure: Option<PendingStdinClosure> = None;
+    #[cfg(test)]
+    test_gate(test_gates::Point::SessionStarted).await;
     let end = loop {
+        #[cfg(test)]
+        if prompt.as_ref().is_some_and(Prompt::has_queued_takeover) {
+            test_gate(test_gates::Point::PumpBeforeTakeover).await;
+        }
         // The pump runs before every wait: it is synchronous, so it cannot hide a
         // branch, and it is the only place a prompt frame becomes a held send.
         pump(prompt, terminal, input, output, control, &mut slots)?;
@@ -462,14 +537,41 @@ where
             biased;
             // Work already accepted first, so a full peer delays the branches
             // below without ever hiding the ones after them.
-            sent = poll_pending(&mut slots.sending_output), if slots.sending_output.is_some() => {
+            sent = poll_output(&mut slots.sending_output), if slots.sending_output.is_some() => {
                 slots.sending_output = None;
-                if let Err(symptom) = sent {
-                    return Err(writer_error(&mut failure, symptom));
+                let accepted = slots.pending_takeover.take();
+                match sent {
+                    Ok(DeliveryOutcome::Sent) => {
+                        if let Some(frame) = accepted
+                            && let Some(prompt) = prompt.as_mut()
+                        {
+                            prompt.frame_accepted(frame.generation, frame.step);
+                            #[cfg(test)]
+                            match frame.step {
+                                access_prompt::relay::Step::Enter { .. } => {
+                                    test_gate(test_gates::Point::AfterEnterQueued).await;
+                                }
+                                access_prompt::relay::Step::Leave => {
+                                    test_gate(test_gates::Point::AfterLeaveQueued).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(DeliveryOutcome::Skipped) => {
+                        // A discarded takeover frame never reached the writer, so
+                        // no writer ack can arrive for it.
+                        if accepted.is_some() {
+                            slots.takeover_ack = None;
+                        }
+                    }
+                    Err(symptom) => {
+                        return Err(writer_error(&mut failure, symptom));
+                    }
                 }
             }
             // The one outstanding `Enter`/`Leave` frame's confirmation. A dropped
-            // sender means the writer refused the frame or failed, which §6.1 makes
+        // sender means the writer refused the frame or failed, which makes
             // a bug worth ending the session for.
             ack = poll_ack(&mut slots.takeover_ack), if slots.takeover_ack.is_some() => {
                 slots.takeover_ack = None;
@@ -517,7 +619,7 @@ where
                 sent?;
                 if slots.nudging {
                     // The nudge's 100 ms is over: measure the host *now*, so a resize
-                    // during the wait is not lost (§5.8).
+        // during the wait is not lost.
                     slots.nudging = false;
                     slots.resizing = Some(resize_send(
                         control.clone(),
@@ -725,16 +827,26 @@ where
 /// The held slots a session loop keeps. One value so the pump and the `select!`
 /// name the same set.
 struct Slots {
-    sending_output: Option<PendingSend>,
+    sending_output: Option<OutputPendingSend>,
     /// The one outstanding `Enter`/`Leave` confirmation (I1).
     takeover_ack: Option<tokio::sync::oneshot::Receiver<u64>>,
+    /// The takeover frame currently held in `sending_output`, if any, so a
+    /// Cut-before-enter can clear the matching pending frame slot and an accepted
+    /// frame can notify the relay (`frame_accepted`) before its writer ack.
+    pending_takeover: Option<PendingTakeover>,
     sending_input: Option<PendingSend>,
     resizing: Option<PendingSend>,
     signalling: Option<PendingSend>,
     granting: Option<GrantSlot>,
     /// Whether the resize in the slot is a nudge, so its completion re-measures the
-    /// host and sends the real size (§5.8).
+    /// host and sends the real size.
     nudging: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingTakeover {
+    generation: u64,
+    step: access_prompt::relay::Step,
 }
 
 /// Move the head of the prompt's outbound queue into an empty slot. Synchronous: it
@@ -750,6 +862,13 @@ fn pump<T: GuestTerminal>(
     let Some(prompt) = prompt.as_mut() else {
         return Ok(());
     };
+    // Consume any typed Cut-before-enter outcome first: clear the matching
+    // pending-frame writer-confirmation slots (a dropped oneshot is not a writer
+    // refusal) before the next dispatch turn.
+    prompt.reconcile(tokio::time::Instant::now());
+    if let Some(cancel) = prompt.take_cancelled_before_enter() {
+        clear_cancelled_takeover(slots, cancel);
+    }
     // Every signal the relay emitted since the last turn goes to the notifier here.
     // The send is non-blocking (R12), and the pump runs before every wait, so this
     // is the one place the sequencing is complete.
@@ -777,35 +896,43 @@ fn pump<T: GuestTerminal>(
             )) => {
                 slots.sending_output = Some(Box::pin(output.frame(bytes)?.deliver()));
             }
-            // A line from the session's hint seam, as its own frame. The kind names
-            // which line and the route frames its bytes, so the notifications-off
-            // line cannot be drained as the refusal line (Phase 3's F7). Its route
-            // is marked written only when the writer accepted the bytes, so an
-            // abandoned delivery still belongs to stderr (M9/N6).
-            access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Hint(kind)) => {
-                let hint = prompt.hint_route(kind);
-                let Some(bytes) = hint.as_ref().map(crate::refusal::feed::HintRelay::bytes) else {
+            // A line from the session's hint seam, as its own frame, stamped with
+            // the ticket generation. Queue capacity is reserved in the
+            // held future, then the permit is validated/committed synchronously:
+            // a stale ticket writes nothing and does not mark delivered (M9/N6).
+            access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Hint {
+                kind,
+                generation,
+            }) => {
+                let Some(hint) = prompt.hint_route(kind) else {
                     // No route: the line already went to stderr.
                     continue;
                 };
-                let send = output.frame(bytes)?;
+                let frames = output.frame_queue()?;
                 slots.sending_output = Some(Box::pin(async move {
-                    let delivered = send.deliver().await;
-                    if delivered.is_ok()
-                        && let Some(hint) = &hint
-                    {
-                        let _ = hint.take();
-                    }
-                    delivered
+                    let permit = frames.reserve_owned().await.map_err(|_| {
+                        anyhow::anyhow!("the guest terminal output writer stopped accepting output")
+                    })?;
+                    #[cfg(test)]
+                    test_gate(test_gates::Point::HintBeforeCommit).await;
+                    // Validate the ticket generation at writer handoff; a stale
+                    // permit writes nothing and does not mark delivered.
+                    let Some(_generation) = hint.take_generation(generation) else {
+                        return Ok(DeliveryOutcome::Skipped);
+                    };
+                    permit.send(OutputFrame::Data(hint.bytes()));
+                    Ok(DeliveryOutcome::Sent)
                 }));
             }
             access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Takeover {
                 generation,
                 step,
                 bytes,
+                validity,
             }) => {
-                let (send, written) = output.takeover(generation, step, bytes)?;
-                slots.sending_output = Some(Box::pin(send.deliver()));
+                let (send, written) = output.takeover(generation, step, bytes, validity)?;
+                slots.pending_takeover = Some(PendingTakeover { generation, step });
+                slots.sending_output = Some(Box::pin(async move { send.deliver().await }));
                 if matches!(step, access_prompt::relay::Step::Redraw) {
                     // The result frame's acceptance starts the 1.5 s it is read for
                     // (R20, M1/N2); no other frame touches the timer.
@@ -827,6 +954,21 @@ fn pump<T: GuestTerminal>(
         }
     }
     Ok(())
+}
+
+/// A cut cancelled this generation's question before its Enter reached the
+/// writer: clear the matching pending-frame delivery and writer-confirmation
+/// slots so the dropped oneshot is not mistaken for a writer refusal. An accepted
+/// frame has no pending delivery slot and is left in flight for its real ack.
+fn clear_cancelled_takeover(slots: &mut Slots, cancel: access_prompt::relay::CancelledBeforeEnter) {
+    if slots
+        .pending_takeover
+        .is_some_and(|frame| frame.generation == cancel.0)
+    {
+        slots.sending_output = None;
+        slots.pending_takeover = None;
+        slots.takeover_ack = None;
+    }
 }
 
 /// Take the confirmation slot only for a frame that owes one.
@@ -886,7 +1028,7 @@ fn resize_send<T: GuestTerminal>(control: T, size: Size, context: &'static str) 
 }
 
 /// The size nudge (#494): one column narrower, then 100 ms, then the loop measures
-/// the host and sends the real size (§5.8). Only an alternate-screen guest needs it.
+/// the host and sends the real size. Only an alternate-screen guest needs it.
 fn nudge_send<T: GuestTerminal>(control: T, size: Size) -> PendingSend {
     Box::pin(async move {
         let narrowed = Size {
@@ -1481,7 +1623,7 @@ fn self_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 enum OutputFrame {
     Data(Vec<u8>),
     /// One prompt frame, tagged with its generation. The writer's ledger decides
-    /// whether it may still be written (§6.1); `written` confirms an `Enter` or a
+    /// whether it may still be written; `written` confirms an `Enter` or a
     /// `Leave` once every byte reached the descriptor.
     Takeover {
         generation: u64,
@@ -1509,7 +1651,7 @@ struct OutputWriter {
     /// Set by [`Self::abort`]: the writer must stop instead of draining what is
     /// still queued.
     cancelled: Arc<AtomicBool>,
-    /// The writer's own record of what reached the terminal (§6.1). Shared with the
+    /// The writer's own record of what reached the terminal. Shared with the
     /// epilogue, which asks it whether the host restore is owed.
     ledger: Arc<TerminalLedger>,
 }
@@ -1561,6 +1703,17 @@ impl OutputWriter {
         })
     }
 
+    /// The writer's frame queue, cloned for a delivery that reserves queue
+    /// capacity in the held future **before** validating a permit: a hint
+    /// frame validates/commits the ticket generation synchronously with the
+    /// reservation, so a stale permit writes nothing and never waits for queue
+    /// space in a `select!` arm.
+    fn frame_queue(&self) -> anyhow::Result<tokio::sync::mpsc::Sender<OutputFrame>> {
+        self.frames
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("the guest terminal output writer was aborted"))
+    }
+
     /// The delivery for one prompt frame. `Enter` and `Leave` return the
     /// confirmation the session waits for; a `Redraw` has none.
     fn takeover(
@@ -1568,6 +1721,7 @@ impl OutputWriter {
         generation: u64,
         step: access_prompt::relay::Step,
         bytes: Vec<u8>,
+        validity: access_prompt::relay::FrameValidity,
     ) -> anyhow::Result<(OutputFrameSend, Option<tokio::sync::oneshot::Receiver<u64>>)> {
         let Some(frames) = self.frames.clone() else {
             return Err(anyhow::anyhow!(
@@ -1593,6 +1747,7 @@ impl OutputWriter {
                     generation,
                     step,
                     written,
+                    validity,
                 },
             },
             ack,
@@ -1612,30 +1767,37 @@ impl OutputWriter {
         let Some(frames) = self.frames.take() else {
             return Ok(());
         };
-        let mut delivered: Vec<access_prompt::relay::HintKind> = Vec::new();
         for item in tail {
             let frame = match item {
                 access_prompt::relay::OutputItem::Data(bytes) => OutputFrame::Data(bytes),
-                access_prompt::relay::OutputItem::Hint(kind) => {
-                    match prompt.and_then(|prompt| prompt.hint_bytes(kind)) {
-                        Some(bytes) => {
-                            delivered.push(kind);
-                            OutputFrame::Data(bytes)
-                        }
+                access_prompt::relay::OutputItem::Hint { kind, generation } => {
+                    let Some(route) = prompt.and_then(|prompt| prompt.hint_route(kind)) else {
                         // No route: the line already went to stderr.
-                        None => continue,
-                    }
+                        continue;
+                    };
+                    // Validate the ticket generation at writer handoff; a stale
+                    // tail frame writes nothing and does not mark delivered.
+                    let Some(_generation) = route.take_generation(generation) else {
+                        continue;
+                    };
+                    OutputFrame::Data(route.bytes())
                 }
                 access_prompt::relay::OutputItem::Takeover {
                     generation,
                     step,
                     bytes,
-                } => OutputFrame::Takeover {
-                    generation,
-                    step,
-                    bytes,
-                    written: None,
-                },
+                    validity,
+                } => {
+                    if !validity.valid() {
+                        continue;
+                    }
+                    OutputFrame::Takeover {
+                        generation,
+                        step,
+                        bytes,
+                        written: None,
+                    }
+                }
             };
             if frames.send(frame).await.is_err() {
                 return Err(anyhow::anyhow!(
@@ -1654,13 +1816,6 @@ impl OutputWriter {
                 "the guest terminal output writer stopped before its final output was written"
             )
         })?;
-        // The ack means every frame above reached the descriptor, so a line in the
-        // tail is delivered: marked here, the epilogue does not print it again.
-        if let Some(prompt) = prompt {
-            for kind in delivered {
-                prompt.hint_delivered(kind);
-            }
-        }
         Ok(())
     }
 
@@ -1671,7 +1826,7 @@ impl OutputWriter {
     /// pending bound of guest output — escape sequences included — would
     /// otherwise reach the host descriptor *after* the terminal was restored and
     /// the failure printed. If a prompt may be on screen, the returned wait is the
-    /// bounded one the epilogue takes for the writer's own host restore (§6.1).
+    /// bounded one the epilogue takes for the writer's own host restore.
     fn abort(&mut self) -> Option<RestoreWait> {
         self.cancelled.store(true, Ordering::Relaxed);
         self.frames = None;
@@ -1686,6 +1841,7 @@ enum SendKind {
         generation: u64,
         step: access_prompt::relay::Step,
         written: Option<tokio::sync::oneshot::Sender<u64>>,
+        validity: access_prompt::relay::FrameValidity,
     },
 }
 
@@ -1704,31 +1860,33 @@ impl OutputFrameSend {
     /// slow consumer applies backpressure to the guest, exactly as a native
     /// terminal would. Only a writer that has stopped accepting output (failed,
     /// or aborted) is an error.
-    async fn deliver(mut self) -> anyhow::Result<()> {
+    async fn deliver(mut self) -> anyhow::Result<DeliveryOutcome> {
         if let SendKind::Takeover {
             generation,
             step,
             written,
+            validity,
         } = self.kind
         {
-            // One prompt frame is one queue entry (§5.4): it is small by
-            // construction, so it is never split.
-            if self
-                .frames
-                .send(OutputFrame::Takeover {
-                    generation,
-                    step,
-                    bytes: std::mem::take(&mut self.bytes),
-                    written,
-                })
-                .await
-                .is_err()
-            {
-                return Err(anyhow::anyhow!(
-                    "the guest terminal output writer stopped accepting output"
-                ));
+            // Reserve queue capacity in the held future, then validate the frame
+            // synchronously before consuming the permit: a stale unsent frame
+            // writes nothing and never makes the writer look like it failed.
+            let permit = self.frames.clone().reserve_owned().await.map_err(|_| {
+                anyhow::anyhow!("the guest terminal output writer stopped accepting output")
+            })?;
+            #[cfg(test)]
+            test_gate(test_gates::Point::AfterPermit).await;
+            if !validity.valid() {
+                drop(permit);
+                return Ok(DeliveryOutcome::Skipped);
             }
-            return Ok(());
+            permit.send(OutputFrame::Takeover {
+                generation,
+                step,
+                bytes: std::mem::take(&mut self.bytes),
+                written,
+            });
+            return Ok(DeliveryOutcome::Sent);
         }
         while self.offset < self.bytes.len() {
             let end = (self.offset + OUTPUT_CHUNK_BYTES).min(self.bytes.len());
@@ -1740,7 +1898,7 @@ impl OutputFrameSend {
             }
             self.offset = end;
         }
-        Ok(())
+        Ok(DeliveryOutcome::Sent)
     }
 }
 
@@ -1827,7 +1985,7 @@ fn writer_loop(
     ledger.restored();
 }
 
-/// The host restore (§5.7): written only by this thread, only while a prompt may be
+/// The host restore: written only by this thread, only while a prompt may be
 /// on screen.
 ///
 /// It contains no erase, so a second copy keeps the main screen, and it is correct
@@ -2382,16 +2540,26 @@ mod tests {
             (off, access_prompt::relay::HintKind::NotificationsOff),
         ] {
             hint.fire_for_test();
-            prompt.handle_feed(access_prompt::FeedEvent::Hint(kind), now);
+            prompt.handle_feed(
+                access_prompt::FeedEvent::Hint {
+                    kind,
+                    generation: 1,
+                },
+                now,
+            );
         }
         let tail = prompt.finish(now);
         assert_eq!(
             tail,
             vec![
-                access_prompt::relay::OutputItem::Hint(access_prompt::relay::HintKind::Refusal),
-                access_prompt::relay::OutputItem::Hint(
-                    access_prompt::relay::HintKind::NotificationsOff
-                ),
+                access_prompt::relay::OutputItem::Hint {
+                    kind: access_prompt::relay::HintKind::Refusal,
+                    generation: 1,
+                },
+                access_prompt::relay::OutputItem::Hint {
+                    kind: access_prompt::relay::HintKind::NotificationsOff,
+                    generation: 1,
+                },
             ],
             "the tail keeps each line's kind"
         );
@@ -2416,6 +2584,71 @@ mod tests {
         assert_eq!(
             captured, expected,
             "each line exactly once, in its own bytes (Phase 3's F7)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_tail_hint_frame_is_skipped_not_written() {
+        // tail validation: `OutputWriter::finish` validates the ticket
+        // generation at writer handoff. A tail frame stamped with a generation the
+        // fence never armed writes nothing and does not mark delivered.
+        let (read_end, write_end) = std::io::pipe().expect("a pipe");
+        let writer_fd = duplicate(write_end.as_raw_fd()).expect("duplicate the pipe");
+        drop(write_end);
+        let mut writer = OutputWriter::start(writer_fd).expect("the writer starts");
+
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::ProjectDir::from_path_for_tests(root.path()).unwrap();
+        let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
+        let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+        let allowances = crate::allowances::LiveAllowances::new(&project, store, plan, &[]);
+        let session = crate::refusal::SessionId::parse("3f9a12c4").unwrap();
+        let refusals = crate::refusal::feed::LiveRefusals::new(
+            crate::refusal::SessionRefusals::new(crate::refusal::SessionInfo {
+                id: session.clone(),
+                pid: 1,
+                started_ms: 0,
+                socket: true,
+            }),
+        );
+        // A gated refusal hint whose fence was never armed: any stamped ticket is
+        // stale, so the tail writes nothing.
+        let hint = Arc::new(crate::refusal::feed::Hint::new_with_gate(
+            refusals.hint_gate(),
+        ));
+        let off = Arc::new(crate::refusal::feed::Hint::notifications_off());
+        let mut prompt = access_prompt::Prompt::start_with_routes(
+            access_prompt::Feed {
+                refusals,
+                allowances,
+                session,
+                hint,
+                notifications_off: off,
+                signals: None,
+            },
+            access_prompt::Size { rows: 30, cols: 80 },
+            access_prompt::relay::Timings::default(),
+        );
+        let tail = vec![access_prompt::relay::OutputItem::Hint {
+            kind: access_prompt::relay::HintKind::Refusal,
+            generation: 1,
+        }];
+        writer
+            .finish(tail, Some(&prompt))
+            .await
+            .expect("the drain writes its (empty) tail");
+        assert!(
+            prompt.abandon().is_empty(),
+            "a stale frame never delivered is not owed to stderr"
+        );
+        use std::io::Read as _;
+        let mut captured = Vec::new();
+        std::io::BufReader::new(read_end)
+            .read_to_end(&mut captured)
+            .expect("read the capture");
+        assert!(
+            captured.is_empty(),
+            "a stale tail frame writes nothing: {captured:?}"
         );
     }
 
@@ -2778,5 +3011,40 @@ mod tests {
                     "the failure must name supervision: {error:#}"
                 );
             });
+    }
+
+    #[test]
+    fn a_cut_before_enter_clears_only_the_matching_pending_frame_slots() {
+        //: a typed CancelledBeforeEnter(g) consumed by the pump clears the
+        // matching pending-frame delivery and writer-confirmation slots, so the
+        // dropped oneshot is never mistaken for a writer refusal. A different
+        // generation's pending frame is untouched.
+        let (ack_tx5, ack_rx5) = tokio::sync::oneshot::channel::<u64>();
+        let pending: OutputPendingSend = Box::pin(std::future::pending());
+        let mut slots = Slots {
+            sending_output: Some(pending),
+            takeover_ack: Some(ack_rx5),
+            pending_takeover: Some(PendingTakeover {
+                generation: 5,
+                step: access_prompt::relay::Step::Leave,
+            }),
+            sending_input: None,
+            resizing: None,
+            signalling: None,
+            granting: None,
+            nudging: false,
+        };
+        clear_cancelled_takeover(&mut slots, access_prompt::relay::CancelledBeforeEnter(4));
+        assert!(slots.sending_output.is_some());
+        assert!(slots.takeover_ack.is_some());
+        assert_eq!(
+            slots.pending_takeover.map(|frame| frame.generation),
+            Some(5)
+        );
+        clear_cancelled_takeover(&mut slots, access_prompt::relay::CancelledBeforeEnter(5));
+        assert!(slots.sending_output.is_none());
+        assert!(slots.takeover_ack.is_none());
+        assert!(slots.pending_takeover.is_none());
+        drop(ack_tx5);
     }
 }

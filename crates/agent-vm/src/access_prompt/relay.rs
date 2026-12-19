@@ -1,4 +1,4 @@
-//! The takeover lifecycle, sans I/O (§6.2): phases, the hold, the queue, the
+//! The takeover lifecycle, sans I/O: phases, the hold, the queue, the
 //! answer line's use and the frames it asks the writer to write.
 //!
 //! Everything here is synchronous and takes an `Instant`, so a test drives exact
@@ -30,6 +30,7 @@ use std::collections::VecDeque;
 
 use tokio::time::Instant;
 
+use crate::access_prompt::Owner;
 use crate::access_prompt::Size;
 use crate::access_prompt::guard::{self, Answer};
 use crate::access_prompt::input::{InputScan, Position};
@@ -38,6 +39,10 @@ use crate::access_prompt::vt::{RestorableModes, Screen, VtState};
 use crate::allowances::{AllowanceScope, Offer, PromptGrant};
 use crate::egress_policy::Allowance;
 use crate::notify::PromptSignal;
+use crate::refusal::announcement::{
+    AnswerCommitOutcome, AnswerKind, ColdPromptState, ColdQuestion, ColdQuestionState,
+    DeclinedReason, DestinationReceiptKind, FrameGen, LaneSet, OpGen, Ordinal, ViewGen,
+};
 
 /// One refusal that may become a question. Built by the facade, which applies
 /// the eligibility rules (R4, R5, R7); the relay only decides *when*.
@@ -50,6 +55,31 @@ pub(crate) struct Candidate {
     pub(crate) offer: Offer,
     /// The port the destination names, for the #491 label.
     pub(crate) port: Option<u16>,
+    /// The typed projection an affected (presented) row carries: exact coverage,
+    /// presentation generation, witness offer side and wait disposition. `None`
+    /// is the legacy raw path, byte-identical (#915).
+    pub(crate) projection: Option<Projection>,
+}
+
+/// The typed presentation facts one affected candidate carries, internal only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Projection {
+    pub(crate) view_gen: ViewGen,
+    pub(crate) coverage: LaneSet,
+    /// The witness side of the offer authority (the `witness` allowance the
+    /// first-frame gate rechecks against the raw row).
+    pub(crate) witness: Option<Allowance>,
+    pub(crate) wait: crate::refusal::announcement::WaitDisposition,
+}
+
+/// The exact coverage of the question whose Enter frame the writer accepted
+///. A blocked redraw never changes this until its frame is accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandedOffQuestion {
+    pub(crate) question_id: u64,
+    pub(crate) op: OpGen,
+    pub(crate) view_gen: ViewGen,
+    pub(crate) coverage: LaneSet,
 }
 
 /// One question, with its latest count.
@@ -61,10 +91,24 @@ pub(crate) struct Item {
     pub(crate) count: u64,
     pub(crate) offer: Offer,
     pub(crate) port: Option<u16>,
+    /// The typed projection an affected question carries (#915).
+    pub(crate) projection: Option<Projection>,
+    /// The question's operation generation (Book-owned; 0 on the legacy path).
+    pub(crate) op: OpGen,
+    /// The question's frame reservation generation (Book-owned; 0 on legacy).
+    pub(crate) fg: FrameGen,
+    /// The relay-local question identity, used to mirror the shown+waiting queue
+    /// into the cold ledger.
+    pub(crate) question_id: u64,
 }
 
 impl Item {
-    pub(super) fn from_candidate(candidate: Candidate) -> Self {
+    pub(super) fn from_candidate(
+        candidate: Candidate,
+        op: OpGen,
+        fg: FrameGen,
+        question_id: u64,
+    ) -> Self {
         Self {
             entry_id: candidate.entry_id,
             destination: candidate.destination,
@@ -72,6 +116,10 @@ impl Item {
             count: candidate.count,
             offer: candidate.offer,
             port: candidate.port,
+            projection: candidate.projection,
+            op,
+            fg,
+            question_id,
         }
     }
 
@@ -125,28 +173,77 @@ impl HintKind {
     }
 }
 
-/// One hint's route and delivery state (R26).
+/// One hint's route and delivery state (R26), generation-aware.
+///
+/// `Idle → Armed { generation } → Queued { generation } → Delivered { generation } | Claimed`;
+/// a replacement ticket with a new generation re-arms from `Armed`/`Queued` (its
+/// stale frame is dropped), while `Delivered`/`Claimed` are terminal.
 struct HintSlot {
     /// The session's route for this line, when stderr is the same terminal. The
     /// relay is what marks the line delivered: it is the only place that knows
     /// when today's bytes were handed to the writer.
     route: Option<crate::refusal::feed::HintRelay>,
-    /// Owed to the relay: fired, not yet queued.
-    pending: bool,
-    /// Queued in `outbound`, not yet handed over.
-    queued: bool,
-    /// Emitted (or had no route here), so a later fire adds nothing.
-    done: bool,
+    state: HintSlotState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HintSlotState {
+    Idle,
+    Armed { generation: u64 },
+    Queued { generation: u64 },
+    Delivered { generation: u64 },
+    Claimed,
 }
 
 impl HintSlot {
     fn new(route: Option<crate::refusal::feed::HintRelay>) -> Self {
         Self {
             route,
-            pending: false,
-            queued: false,
-            done: false,
+            state: HintSlotState::Idle,
         }
+    }
+}
+
+/// A writer-handoff validity token for one prompt frame. A cut/redraw replacement
+/// invalidates an unsent frame; the writer checks it only after reserving queue
+/// capacity, so a stale permit writes nothing and never errors.
+#[derive(Clone)]
+pub(crate) struct FrameValidity {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for FrameValidity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FrameValidity")
+    }
+}
+impl PartialEq for FrameValidity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for FrameValidity {}
+
+impl FrameValidity {
+    fn new() -> Self {
+        Self {
+            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            live: None,
+        }
+    }
+    fn live(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            live: Some(std::sync::Arc::new(check)),
+        }
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+            && self.live.as_ref().is_none_or(|check| check())
+    }
+    fn invalidate(&self) {
+        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -154,15 +251,21 @@ impl HintSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OutputItem {
     Data(Vec<u8>),
-    /// One of the session's two once-per-session lines. A distinct frame so
-    /// nothing has to identify it by comparing bytes (a guest frame could be
-    /// byte-identical), and so the relay can mark it delivered only when the
-    /// writer accepts it (M9/N6).
-    Hint(HintKind),
+    /// One of the session's two once-per-session lines, stamped with the ticket
+    /// generation it was armed for. A distinct frame so nothing has to
+    /// identify it by comparing bytes (a guest frame could be byte-identical),
+    /// and so the relay can mark it delivered only when the writer accepts it
+    /// (M9/N6). The writer validates the generation at handoff; a stale permit
+    /// writes nothing.
+    Hint {
+        kind: HintKind,
+        generation: u64,
+    },
     Takeover {
         generation: u64,
         step: Step,
         bytes: Vec<u8>,
+        validity: FrameValidity,
     },
 }
 
@@ -173,6 +276,13 @@ pub(crate) enum Step {
     Redraw,
     Leave,
 }
+
+/// A cut cancelled the question while its Enter frame was still unsent.
+/// The generation names the cancelled takeover. The session loop clears the
+/// matching writer-confirmation slot and reconsiders survivors instead of
+/// treating the dropped confirmation as a writer refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CancelledBeforeEnter(pub u64);
 
 /// What the session loop must do next, in wire order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +359,9 @@ enum Close {
     AnsweredElsewhere,
     InputEnded,
     TooSmall,
+    /// #915: the answer commit lost the cut-vs-answer race (stale) or the
+    /// first-frame gate rejected the question. Closes without any signal.
+    Stale,
 }
 
 /// Exactly the rows of §6.2.
@@ -369,17 +482,64 @@ pub(crate) struct Relay {
     /// operator adopts D3-b; the rule below never stops prompting.
     unanswered_in_a_row: u8,
     timings: Timings,
+    /// The owner hooks for affected handoff/answer/withdrawal (#915). `None` is
+    /// the standalone relay (legacy path), byte-identical.
+    owner: Option<Owner>,
+    /// Relay-local question identity, assigned per created question, mirrored
+    /// into the cold ledger's shown+waiting queue.
+    next_question_id: u64,
+    /// The pre-forced-cut terminal tracker saved when an Enter frame is queued;
+    /// restored if a cut/exclusion/answer cancels that still-unsent Enter, and
+    /// cleared once the writer accepts the frame.
+    pre_enter_vt: Option<VtState>,
+    /// The generation whose Enter frame the writer has accepted (queued for its
+    /// writer). Accepted frames stay in flight and wait for the real writer ack;
+    /// only an unaccepted Enter may be cancelled before it is written.
+    enter_accepted_generation: Option<u64>,
+    /// Typed cancellation outcome for the session loop: the generation whose
+    /// unsent Enter was removed, so the loop clears the matching writer-confirmation
+    /// and pending-frame slots instead of treating a dropped oneshot as a writer
+    /// refusal.
+    cancelled_before_enter: Option<CancelledBeforeEnter>,
+    /// The handed-off question coverage captured at first-frame acceptance
+    /// (`frame_written`), distinct from a later queued redraw.
+    handed_off: Option<HandedOffQuestion>,
+    /// Coverage of the Enter frame queued for the current generation, before its
+    /// first frame is written. Used to set `handed_off` without including a
+    /// redraw that was still unaccepted.
+    pending_enter_coverage: Option<LaneSet>,
+    /// The outstanding unaccepted redraw's new coverage and its reservation
+    /// generation, released on cancellation/replacement.
+    pending_redraw: Option<(FrameGen, LaneSet)>,
+    /// Validity of the currently queued Enter frame and the latest queued redraw;
+    /// cut/retire invalidates them so a writer permit acquired later drops them.
+    enter_validity: Option<FrameValidity>,
+    active_redraw_validity: Option<FrameValidity>,
 }
 
 impl Relay {
     /// A relay over both hint routes: stderr is this terminal, so each line goes
-    /// out through the writer that owns the screen.
+    /// out through the writer that owns the screen. Test-only now that the facade
+    /// installs the #915 owner hooks via [`Self::new_with_owner`].
+    #[cfg(test)]
     pub(crate) fn new(
         session: String,
         size: Size,
         timings: Timings,
         refusal: Option<crate::refusal::feed::HintRelay>,
         notifications_off: Option<crate::refusal::feed::HintRelay>,
+    ) -> Self {
+        Self::new_with_owner(session, size, timings, refusal, notifications_off, None)
+    }
+
+    /// The same, with the #915 owner hooks installed for the affected path.
+    pub(crate) fn new_with_owner(
+        session: String,
+        size: Size,
+        timings: Timings,
+        refusal: Option<crate::refusal::feed::HintRelay>,
+        notifications_off: Option<crate::refusal::feed::HintRelay>,
+        owner: Option<Owner>,
     ) -> Self {
         Self {
             vt: VtState::new(),
@@ -410,6 +570,16 @@ impl Relay {
             grant_scope: None,
             unanswered_in_a_row: 0,
             timings,
+            owner,
+            next_question_id: 1,
+            pre_enter_vt: None,
+            enter_accepted_generation: None,
+            cancelled_before_enter: None,
+            handed_off: None,
+            pending_enter_coverage: None,
+            pending_redraw: None,
+            enter_validity: None,
+            active_redraw_validity: None,
         }
     }
 
@@ -436,6 +606,225 @@ impl Relay {
         self.held_bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn at_safe_boundary_for_test(&self) -> bool {
+        self.vt.at_safe_boundary()
+    }
+
+    /// Entry IDs of the shown and waiting questions (O(queue length); used to
+    /// reconcile only held rows against the owner's sparse overlay).
+    pub(crate) fn active_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some(item) = &self.shown {
+            ids.push(item.entry_id.clone());
+        }
+        for item in &self.waiting {
+            ids.push(item.entry_id.clone());
+        }
+        ids
+    }
+
+    /// Whether this entry's question has already been handed off to the
+    /// writer (its visible coverage captured); a raw drift later must render a
+    /// refusal result rather than withdraw it as a second raw-agreement gate.
+    pub(crate) fn has_handed_off(&self, entry_id: &str) -> bool {
+        self.handed_off.as_ref().is_some_and(|handed| {
+            self.shown
+                .as_ref()
+                .is_some_and(|item| item.entry_id == entry_id && item.op == handed.op)
+        })
+    }
+
+    /// A held item that has no typed projection yet, with its allocated op and
+    /// destination, for adopting an imported cold question after activation.
+    pub(crate) fn unadopted_item(&self, entry_id: &str) -> Option<(OpGen, Allowance)> {
+        let item = self
+            .shown
+            .as_ref()
+            .filter(|item| item.entry_id == entry_id)
+            .or_else(|| self.waiting.iter().find(|item| item.entry_id == entry_id))?;
+        item.projection
+            .is_none()
+            .then(|| (item.op, item.destination.clone()))
+    }
+
+    pub(crate) fn adopt_imported_projection(
+        &mut self,
+        entry_id: &str,
+        view_gen: ViewGen,
+        coverage: LaneSet,
+        witness: Allowance,
+    ) -> bool {
+        let item = self
+            .shown
+            .as_mut()
+            .filter(|item| item.entry_id == entry_id)
+            .or_else(|| {
+                self.waiting
+                    .iter_mut()
+                    .find(|item| item.entry_id == entry_id)
+            });
+        let Some(item) = item else {
+            return false;
+        };
+        if item.projection.is_some() {
+            return false;
+        }
+        item.projection = Some(Projection {
+            view_gen,
+            coverage,
+            witness: Some(witness),
+            wait: crate::refusal::announcement::WaitDisposition::Immediate,
+        });
+        true
+    }
+
+    /// The current projected view generation held for one entry, if any.
+    pub(crate) fn item_view_gen(&self, entry_id: &str) -> Option<ViewGen> {
+        let projection = self
+            .shown
+            .as_ref()
+            .filter(|item| item.entry_id == entry_id)
+            .or_else(|| self.waiting.iter().find(|item| item.entry_id == entry_id))
+            .and_then(|item| item.projection.as_ref())?;
+        Some(projection.view_gen)
+    }
+
+    /// Reconcile one held affected question with its exact current presentation
+    ///: replace its whole displayed facts/count/coverage and reserve any
+    /// newly added coverage for the redraw, never restaging shared visible work.
+    pub(crate) fn reconcile_affected(
+        &mut self,
+        entry_id: &str,
+        candidate: Candidate,
+        view_gen: ViewGen,
+        coverage: LaneSet,
+        now: Instant,
+    ) -> bool {
+        let _ = (view_gen, &coverage);
+        if let Some(shown) = self.shown.as_mut()
+            && shown.entry_id == entry_id
+        {
+            let (added, _touched) = Self::recompose_affected(shown, candidate);
+            if shown.projection.is_some() {
+                let op = shown.op;
+                let previous = self.pending_redraw.take();
+                if let Some(owner) = &self.owner
+                    && matches!(
+                        self.phase,
+                        Phase::Entering { .. }
+                            | Phase::Confirming { .. }
+                            | Phase::Asking { .. }
+                            | Phase::Granting { .. }
+                            | Phase::Lingering { .. }
+                    )
+                    && !added.is_empty()
+                {
+                    if let Some(fg) =
+                        owner.stage_pending_redraw(&shown.entry_id, op, &added, previous)
+                    {
+                        shown.fg = fg;
+                        self.pending_redraw = Some((fg, added));
+                    }
+                } else if let Some((old_fg, _)) = previous
+                    && let Some(owner) = &self.owner
+                {
+                    owner.release_redraw(op, old_fg);
+                }
+                self.redraw_current();
+            }
+            let _ = now;
+            return true;
+        }
+        if let Some(waiting) = self
+            .waiting
+            .iter_mut()
+            .find(|item| item.entry_id == entry_id)
+        {
+            Self::recompose_affected(waiting, candidate);
+            let _ = now;
+            return true;
+        }
+        false
+    }
+
+    fn frame_validity(&self, item: &Item) -> FrameValidity {
+        let Some(owner) = self.owner.clone() else {
+            return FrameValidity::new();
+        };
+        let row = item.entry_id.clone();
+        let projection = item.projection.clone();
+        FrameValidity::live(move || {
+            owner.refusals.with_live(|session| {
+                use crate::refusal::announcement::RowPresentation;
+                match session
+                    .surface_presentation(crate::refusal::announcement::Surface::Prompt, &row)
+                {
+                    None => projection
+                        .as_ref()
+                        .is_none_or(|projection| projection.view_gen == ViewGen(0)),
+                    Some(entry) => match (&projection, &entry.presentation) {
+                        (Some(expected), RowPresentation::Presented(_)) => {
+                            expected.view_gen == entry.view_gen
+                        }
+                        _ => false,
+                    },
+                }
+            })
+        })
+    }
+
+    fn signal_projection(
+        &self,
+        entry_id: &str,
+    ) -> Option<crate::notify::coalesce::SignalProjection> {
+        let item = self
+            .shown
+            .as_ref()
+            .filter(|item| item.entry_id == entry_id)
+            .or_else(|| self.waiting.iter().find(|item| item.entry_id == entry_id))?;
+        let projection = item.projection.as_ref()?;
+        Some(crate::notify::coalesce::SignalProjection {
+            view_gen: projection.view_gen,
+            op: item.op,
+            coverage: projection.coverage.clone(),
+        })
+    }
+
+    fn item_projection(item: &Item) -> Option<crate::notify::coalesce::SignalProjection> {
+        let projection = item.projection.as_ref()?;
+        Some(crate::notify::coalesce::SignalProjection {
+            view_gen: projection.view_gen,
+            op: item.op,
+            coverage: projection.coverage.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_queued_takeover(&self) -> bool {
+        self.outbound
+            .iter()
+            .any(|outbound| matches!(outbound, Outbound::Frame(OutputItem::Takeover { .. })))
+    }
+
+    fn release_pending_redraw(&mut self) {
+        if let Some((fg, _)) = self.pending_redraw.take()
+            && let Some(owner) = &self.owner
+            && let Some(item) = &self.shown
+        {
+            owner.release_redraw(item.op, fg);
+        }
+        if let Some(validity) = self.active_redraw_validity.take() {
+            validity.invalidate();
+        }
+    }
+
+    fn invalidate_enter_frame(&mut self) {
+        if let Some(validity) = self.enter_validity.take() {
+            validity.invalidate();
+        }
+    }
+
     pub(crate) fn queued_frames(&self) -> usize {
         self.outbound
             .iter()
@@ -446,14 +835,6 @@ impl Relay {
     /// The hint route for one line, for the pump's delivery wrapper (M9).
     pub(crate) fn hint_route(&self, kind: HintKind) -> Option<crate::refusal::feed::HintRelay> {
         self.hints[kind.index()].route.clone()
-    }
-
-    /// The bytes the writer must write for one line, when that line is routed here.
-    pub(crate) fn hint_bytes(&self, kind: HintKind) -> Option<Vec<u8>> {
-        self.hints[kind.index()]
-            .route
-            .as_ref()
-            .map(|hint| hint.bytes())
     }
 
     /// Every signal the relay emitted since the last drain, in the order the
@@ -472,6 +853,7 @@ impl Relay {
             entry_id: entry_id.to_owned(),
             count,
             observed_at: now.into_std(),
+            projection: None,
         });
     }
 
@@ -493,6 +875,187 @@ impl Relay {
         self.waiting.len()
     }
 
+    /// The relay's full shown+waiting prompt queue, mirrored into the owner's
+    /// cold ledger (#915). Shown first, then waiting in order; at most
+    /// `MAX_WAITING + 1`.
+    pub(crate) fn cold_prompt_state(&self) -> ColdPromptState {
+        let mut questions = Vec::new();
+        if let Some(item) = &self.shown {
+            let state = match &self.phase {
+                Phase::Cutting { .. } | Phase::Entering { .. } => {
+                    ColdQuestionState::Reserved(item.fg)
+                }
+                _ => ColdQuestionState::Visible,
+            };
+            questions.push(self.cold_question(item, state));
+        }
+        for item in &self.waiting {
+            questions.push(self.cold_question(item, ColdQuestionState::Queued));
+        }
+        ColdPromptState {
+            questions,
+            suppressed: self.suppressed.clone(),
+            settling: self.settling.clone(),
+            overflowed: self.overflowed.clone(),
+            input_open: self.input_open,
+            cpr_answers: self.cpr_answers,
+        }
+    }
+
+    fn legacy_coverage(item: &Item) -> LaneSet {
+        let mut lanes = LaneSet::default();
+        if item.count > 0 {
+            lanes.other.union_interval(Ordinal(1), Ordinal(item.count));
+        }
+        lanes
+    }
+
+    fn item_coverage(item: &Item) -> LaneSet {
+        item.projection
+            .as_ref()
+            .map_or_else(|| Self::legacy_coverage(item), |p| p.coverage.clone())
+    }
+
+    fn recompose_item(item: &mut Item, remaining: &LaneSet) {
+        if let Some(projection) = item.projection.as_mut() {
+            projection.coverage = remaining.clone();
+        } else {
+            item.projection = Some(Projection {
+                view_gen: ViewGen(0),
+                coverage: remaining.clone(),
+                witness: None,
+                wait: crate::refusal::announcement::WaitDisposition::Immediate,
+            });
+        }
+        item.count = lane_count(remaining);
+    }
+
+    fn cold_question(&self, item: &Item, state: ColdQuestionState) -> ColdQuestion {
+        ColdQuestion {
+            question_id: item.question_id,
+            op: item.op,
+            view_gen: item.projection.as_ref().map_or(ViewGen(0), |p| p.view_gen),
+            row: item.entry_id.clone(),
+            coverage: Self::item_coverage(item),
+            state,
+            enter_accepted: matches!(
+                &self.phase,
+                Phase::Entering { g, .. } if self.enter_accepted_generation == Some(*g)
+            ),
+            deadline: self.deadline().map(|at| at.into_std()),
+        }
+    }
+
+    /// #915 Quiet: retire an affected row with no offer/post. Drops any waiting/
+    /// shown item for this id and releases its reservation, without emitting an
+    /// answer/decline signal.
+    pub(crate) fn retire(&mut self, entry_id: &str, now: Instant) {
+        self.waiting.retain(|item| item.entry_id != entry_id);
+        let Some(item) = self.shown.clone() else {
+            return;
+        };
+        if item.entry_id != entry_id {
+            return;
+        }
+        self.withdraw_shown(now, item);
+    }
+
+    /// Session ignore: cancel only queued/pre-Enter solely-named questions;
+    /// mixed questions stay alive and recompose to their unnamed attempts; a
+    /// question past the Enter writer-acceptance boundary stays answerable.
+    pub(crate) fn ignore_quiet(&mut self, entry_id: &str, now: Instant) {
+        if let Some(owner) = &self.owner {
+            let mut waiting = VecDeque::new();
+            while let Some(mut item) = self.waiting.pop_front() {
+                if item.entry_id != entry_id {
+                    waiting.push_back(item);
+                    continue;
+                }
+                let coverage = Self::item_coverage(&item);
+                if owner.prompt_op_solely_ignored(&item.entry_id, item.op) {
+                    owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    continue;
+                }
+                match owner.prompt_op_remaining_coverage(&item.entry_id, item.op) {
+                    Some(remaining) if !remaining.is_empty() => {
+                        Self::recompose_item(&mut item, &remaining);
+                        waiting.push_back(item);
+                    }
+                    _ => {
+                        owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    }
+                }
+            }
+            self.waiting = waiting;
+            let Some(item) = self.shown.clone() else {
+                return;
+            };
+            if item.entry_id != entry_id {
+                return;
+            }
+            let coverage = Self::item_coverage(&item);
+            let pre_enter = match self.phase {
+                Phase::Cutting { .. } => true,
+                Phase::Entering { g, .. } => self.enter_accepted_generation != Some(g),
+                _ => false,
+            };
+            if !pre_enter {
+                return;
+            }
+            if owner.prompt_op_solely_ignored(&item.entry_id, item.op) {
+                owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                self.cancel_shown_without_receipt(now);
+                return;
+            }
+            match owner.prompt_op_remaining_coverage(&item.entry_id, item.op) {
+                Some(remaining) if !remaining.is_empty() => {
+                    if let Some(shown) = self.shown.as_mut() {
+                        Self::recompose_item(shown, &remaining);
+                    }
+                    self.pending_enter_coverage = Some(remaining);
+                }
+                _ => {
+                    owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    self.cancel_shown_without_receipt(now);
+                }
+            }
+            return;
+        }
+        // Without owner hooks (standalone legacy relay) ignore quiet keeps the
+        // legacy retire behavior for queued questions.
+        self.waiting.retain(|item| item.entry_id != entry_id);
+    }
+
+    fn cancel_shown_without_receipt(&mut self, now: Instant) {
+        match self.phase.clone() {
+            Phase::Cutting { g, .. } => {
+                if let Some(vt) = self.pre_enter_vt.take() {
+                    self.vt = vt;
+                }
+                for frame in std::mem::take(&mut self.held) {
+                    self.release(frame);
+                }
+                self.held_bytes = 0;
+                self.drop_shown(now);
+                self.cancelled_before_enter = Some(CancelledBeforeEnter(g));
+                self.emit_hint_if_due();
+                self.maybe_start(now);
+            }
+            Phase::Entering { g, .. } => {
+                let _ = self.cancel_before_enter(g, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// The shown question's handed-off identity for the first-frame gate and
+    /// answer commit (affected only; `None` on the legacy path).
+    fn shown_handoff(&self) -> Option<(&Item, &Projection)> {
+        let item = self.shown.as_ref()?;
+        let projection = item.projection.as_ref()?;
+        Some((item, projection))
+    }
+
     // ---------------------------------------------------------------- input ---
 
     /// The terminal's pending input was flushed; `epoch` is the reader's read-start
@@ -508,7 +1071,7 @@ impl Relay {
     }
 
     /// One host read. The scan runs in every phase, so paste framing survives a
-    /// takeover's start and end (§4.4).
+    /// takeover's start and end.
     pub(crate) fn host_input(&mut self, chunk: HostChunk, now: Instant) -> InputRoute {
         if chunk.bytes.is_empty() {
             return InputRoute::Consumed;
@@ -525,7 +1088,7 @@ impl Relay {
             return InputRoute::Consumed;
         }
         // Answering is a line, not a keystroke: one clean key stroke edits it, Enter
-        // submits it, and anything else clears it (§4.4). Reads that started before
+        // submits it, and anything else clears it. Reads that started before
         // the flush cannot type, submit or deny either — the guard says so, and its
         // `Clear` is the only thing they can do.
         let answer = match self.phase.clone() {
@@ -626,6 +1189,7 @@ impl Relay {
                     entry_id: item.entry_id.clone(),
                     count: item.count,
                     observed_at: now.into_std(),
+                    projection: Self::item_projection(item),
                 });
             }
             self.status = Status::Asking;
@@ -648,8 +1212,7 @@ impl Relay {
         // Only ADR-0064's line. Answering a question tells the operator nothing
         // about notifications, so a notifications-off line is still owed.
         let slot = &mut self.hints[HintKind::Refusal.index()];
-        slot.done = true;
-        slot.pending = false;
+        slot.state = HintSlotState::Claimed;
         if let Some(hint) = &slot.route {
             hint.claim();
         }
@@ -657,10 +1220,12 @@ impl Relay {
 
     /// `Declined`: the prompt will not ask this attempt.
     fn signal_declined(&mut self, entry_id: &str, count: u64, now: Instant) {
+        let projection = self.signal_projection(entry_id);
         self.signals.push(PromptSignal::Declined {
             entry_id: entry_id.to_owned(),
             count,
             observed_at: now.into_std(),
+            projection,
         });
     }
 
@@ -669,7 +1234,13 @@ impl Relay {
     fn signal_declined_shown(&mut self, now: Instant) {
         if let Some(item) = &self.shown {
             let (entry_id, count) = (item.entry_id.clone(), item.count);
-            self.signal_declined(&entry_id, count, now);
+            let projection = Self::item_projection(item);
+            self.signals.push(PromptSignal::Declined {
+                entry_id,
+                count,
+                observed_at: now.into_std(),
+                projection,
+            });
         }
     }
 
@@ -682,6 +1253,7 @@ impl Relay {
             destination: item.destination.clone(),
             suppress_destination,
             observed_at: now.into_std(),
+            projection: Self::item_projection(item),
         });
     }
 
@@ -689,6 +1261,36 @@ impl Relay {
         let Some(item) = self.shown.clone() else {
             return;
         };
+        let (scope, kind) = match answer {
+            Answer::Session => (AllowanceScope::Session, AnswerKind::CountScoped),
+            Answer::Project => (AllowanceScope::Project, AnswerKind::CountScoped),
+            Answer::Refuse => (AllowanceScope::Session, AnswerKind::CountScoped),
+            Answer::StopAsking => (AllowanceScope::Session, AnswerKind::StopAskingNever),
+        };
+        #[cfg(test)]
+        crate::access_prompt::prompt_test_gates::hit(
+            crate::access_prompt::prompt_test_gates::Point::AnswerBeforeCommit,
+        );
+        // #915: the answer commit (authoritative-answer fence + cut-vs-answer
+        // `try_begin_handoff`) runs **before** hint claim, relay effects and grant
+        // enqueue. No raw/offer recheck happens here (that gate is first-frame).
+        match self.commit_answer(&item, scope, kind) {
+            AnswerCommitOutcome::Committed => {}
+            AnswerCommitOutcome::Stale | AnswerCommitOutcome::NotStaged => {
+                // Stale: drop with no signal/suppression/grant/claim.
+                self.withdraw_shown(now, item);
+                return;
+            }
+            AnswerCommitOutcome::AlreadyCommitted => {
+                // Already answered/committed: close as answered elsewhere.
+                self.dispose_answered(&item.destination, now, None);
+                return;
+            }
+        }
+        #[cfg(test)]
+        crate::access_prompt::prompt_test_gates::hit(
+            crate::access_prompt::prompt_test_gates::Point::AnswerAfterCommit,
+        );
         self.claim_hint();
         match answer {
             Answer::Session | Answer::Project => {
@@ -703,7 +1305,7 @@ impl Relay {
                 // did, the answer is dropped: granting into a closing takeover queued a
                 // second Leave the writer refuses, and the session ended with a writer
                 // error (round 3, A R2-1/B B1). A dropped answer is a decline, not an
-                // answer (§0.2).
+                // answer.
                 //
                 // Unreachable through the public seam, and kept anyway: the status row
                 // is always present, so the only layout that fails is a terminal below
@@ -734,6 +1336,72 @@ impl Relay {
                 self.close(Close::StopAsking);
             }
         }
+    }
+
+    /// The #915 answer commit: fence + `try_begin_handoff` on the handed-off
+    /// visible coverage, then record the exact receipt (affected only).
+    fn commit_answer(
+        &self,
+        item: &Item,
+        scope: AllowanceScope,
+        kind: AnswerKind,
+    ) -> AnswerCommitOutcome {
+        let Some(owner) = &self.owner else {
+            return AnswerCommitOutcome::Committed;
+        };
+        let Some(projection) = &item.projection else {
+            // Legacy/unaffected cold row: record the exact owner-visible receipt
+            // from the question's count coverage; no affected fence/handoff.
+            let coverage = Self::legacy_coverage(item);
+            owner.record_answer(
+                &item.entry_id,
+                &coverage,
+                Some(item.op),
+                scope,
+                kind,
+                Some(item.destination.clone()),
+            );
+            if kind == AnswerKind::StopAskingNever {
+                owner.record_destination(
+                    DestinationReceiptKind::NeverSuppressed,
+                    item.destination.clone(),
+                );
+            }
+            return AnswerCommitOutcome::Committed;
+        };
+        let coverage = self
+            .handed_off
+            .as_ref()
+            .filter(|handed| handed.question_id == item.question_id && handed.op == item.op)
+            .map_or_else(
+                || projection.coverage.clone(),
+                |handed| handed.coverage.clone(),
+            );
+        let outcome = owner.commit_answer(
+            &item.entry_id,
+            item.op,
+            &coverage,
+            scope,
+            kind,
+            std::slice::from_ref(&item.destination),
+        );
+        if matches!(outcome, AnswerCommitOutcome::Committed) {
+            owner.record_answer(
+                &item.entry_id,
+                &coverage,
+                Some(item.op),
+                scope,
+                kind,
+                Some(item.destination.clone()),
+            );
+            if kind == AnswerKind::StopAskingNever {
+                owner.record_destination(
+                    DestinationReceiptKind::NeverSuppressed,
+                    item.destination.clone(),
+                );
+            }
+        }
+        outcome
     }
 
     // --------------------------------------------------------------- output ---
@@ -817,25 +1485,23 @@ impl Relay {
             return;
         }
         for kind in HintKind::ALL {
-            let slot = &mut self.hints[kind.index()];
-            if !slot.pending {
-                continue;
-            }
+            let generation = match self.hints[kind.index()].state {
+                HintSlotState::Armed { generation } => generation,
+                _ => continue,
+            };
             // No route (stderr is not this terminal): the line already went to
             // stderr, so the relay has nothing to do with it.
-            let Some(_) = &slot.route else {
-                slot.pending = false;
-                slot.done = true;
+            let slot = &mut self.hints[kind.index()];
+            if slot.route.is_none() {
+                slot.state = HintSlotState::Delivered { generation };
                 continue;
-            };
-            // Queue it exactly once, as its own frame. It is marked written only when
-            // the writer accepts it; a frame queued and then discarded by a forced end
-            // still belongs to stderr, and the epilogue prints it.
+            }
+            // Queue it exactly once, as its own frame. It is marked written only
+            // when the writer accepts it; a frame queued and then discarded by a
+            // forced end still belongs to stderr, and the epilogue prints it.
             self.outbound
-                .push_back(Outbound::Frame(OutputItem::Hint(kind)));
-            slot.pending = false;
-            slot.queued = true;
-            slot.done = true;
+                .push_back(Outbound::Frame(OutputItem::Hint { kind, generation }));
+            slot.state = HintSlotState::Queued { generation };
         }
     }
 
@@ -852,14 +1518,54 @@ impl Relay {
         if self.settling.contains(&candidate.destination) || !self.input_open {
             // R29 / R23: the session will not ask, so say so rather than let the
             // attempt wait for a question that cannot come.
+            self.record_declined(
+                &candidate,
+                if self.settling.contains(&candidate.destination) {
+                    DeclinedReason::Settling
+                } else {
+                    DeclinedReason::InputClosed
+                },
+            );
             self.signal_declined(&candidate.entry_id, candidate.count, now);
             return;
         }
-        if let Some(shown) = &mut self.shown
-            && shown.destination == candidate.destination
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.destination == candidate.destination)
         {
-            shown.count = candidate.count.max(shown.count);
-            self.redraw_current();
+            if let Some(shown) = self.shown.as_mut() {
+                let (added, _) = Self::recompose(shown, candidate);
+                if shown.projection.is_some() {
+                    let op = shown.op;
+                    let previous = self.pending_redraw.take();
+                    if let Some(owner) = &self.owner
+                        && matches!(
+                            self.phase,
+                            Phase::Entering { .. }
+                                | Phase::Confirming { .. }
+                                | Phase::Asking { .. }
+                                | Phase::Granting { .. }
+                                | Phase::Lingering { .. }
+                        )
+                        && !added.is_empty()
+                    {
+                        if let Some(fg) =
+                            owner.stage_pending_redraw(&shown.entry_id, op, &added, previous)
+                        {
+                            shown.fg = fg;
+                            let row = shown.entry_id.clone();
+                            self.pending_redraw = Some((fg, added));
+                            let _ = row;
+                        }
+                    } else if let Some((old_fg, _)) = previous
+                        && let Some(owner) = &self.owner
+                    {
+                        owner.release_redraw(op, old_fg);
+                    }
+                }
+                self.redraw_current();
+            }
             return;
         }
         if let Some(existing) = self
@@ -867,21 +1573,30 @@ impl Relay {
             .iter_mut()
             .find(|item| item.destination == candidate.destination)
         {
-            existing.count = candidate.count.max(existing.count);
+            Self::recompose(existing, candidate);
             return;
         }
         if guard::may_queue(self.waiting.len()) {
-            let item = Item::from_candidate(candidate);
+            let (op, fg) = self
+                .owner
+                .as_ref()
+                .map_or((OpGen(0), FrameGen(0)), Owner::alloc_question);
+            let question_id = self.next_question_id;
+            self.next_question_id = self.next_question_id.saturating_add(1);
+            let item = Item::from_candidate(candidate, op, fg, question_id);
+            let projection = Self::item_projection(&item);
             self.signals.push(PromptSignal::Queued {
                 entry_id: item.entry_id.clone(),
                 count: item.count,
                 observed_at: now.into_std(),
+                projection,
             });
             self.waiting.push_back(item);
         } else {
             // Overflow: the queue is full, so this attempt will not be asked. Said
             // for every attempt, not only the first one past the cap: each is
             // declined by its own count (R22).
+            self.record_declined(&candidate, DeclinedReason::QueueFull);
             self.signal_declined(&candidate.entry_id, candidate.count, now);
             if !self.overflowed.contains(&candidate.destination) {
                 self.overflowed.push(candidate.destination);
@@ -893,6 +1608,65 @@ impl Relay {
             self.redraw_current();
         }
         self.maybe_start(now);
+    }
+
+    /// #915 recomposition: an affected repeat unions exact coverage and adopts the
+    /// latest witness/count; an unaffected (legacy) repeat keeps the existing
+    /// `count.max` merge byte-for-byte. Returns the newly added coverage (empty on
+    /// legacy rows), so only new attempts are reserved for a redraw.
+    fn recompose(existing: &mut Item, candidate: Candidate) -> (LaneSet, bool) {
+        let mut added = LaneSet::default();
+        let affected = match (&mut existing.projection, &candidate.projection) {
+            (Some(existing), Some(incoming)) => {
+                let old = existing.coverage.clone();
+                // Union exact per-lane coverage without filling holes, then adopt
+                // the latest selected witness/facts.
+                for range in &incoming.coverage.name.ranges {
+                    existing.coverage.name.union_interval(range.lo, range.hi);
+                }
+                for range in &incoming.coverage.other.ranges {
+                    existing.coverage.other.union_interval(range.lo, range.hi);
+                }
+                added = lane_difference(&existing.coverage, &old);
+                existing.view_gen = incoming.view_gen;
+                existing.witness = incoming.witness.clone();
+                existing.wait = incoming.wait;
+                true
+            }
+            _ => {
+                // Legacy: preserve the historical merge.
+                existing.count = candidate.count.max(existing.count);
+                false
+            }
+        };
+        if existing.projection.is_some() {
+            // The presentation count is the selected count, not a running max.
+            existing.count = candidate.count;
+            existing.cell = candidate.cell;
+            existing.destination = candidate.destination;
+            existing.offer = candidate.offer;
+            existing.port = candidate.port;
+        }
+        if affected {
+            (added, true)
+        } else {
+            (added, false)
+        }
+    }
+
+    fn recompose_affected(existing: &mut Item, candidate: Candidate) -> (LaneSet, bool) {
+        Self::recompose(existing, candidate)
+    }
+
+    /// Record one exact decline receipt under the live lock (affected only).
+    fn record_declined(&self, candidate: &Candidate, reason: DeclinedReason) {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let Some(projection) = &candidate.projection else {
+            return;
+        };
+        owner.record_declined(&candidate.entry_id, &projection.coverage, None, reason);
     }
 
     /// The facade could not turn this refusal into a candidate at all (R4, R5,
@@ -942,11 +1716,13 @@ impl Relay {
             // Nothing is on screen for this destination: the attempt is disposed of
             // with the identity the caller carried, and no frame changes.
             if let Some((entry_id, count)) = identity {
+                let projection = self.signal_projection(&entry_id);
                 self.signals.push(PromptSignal::AlreadyAnswered {
                     entry_id,
                     count,
                     destination: destination.clone(),
                     observed_at: now.into_std(),
+                    projection,
                 });
             }
             return;
@@ -962,6 +1738,8 @@ impl Relay {
                 true
             }
             Phase::Entering { g, close: None, .. } => {
+                // Legacy schedule: an answer from elsewhere while Entering waits
+                // for the already-queued Enter to be written, then one Leave.
                 self.close_phase(Close::AnsweredElsewhere, g);
                 true
             }
@@ -976,11 +1754,13 @@ impl Relay {
             _ => false,
         };
         if closed {
+            let projection = Self::item_projection(&item);
             self.signals.push(PromptSignal::AlreadyAnswered {
                 entry_id: item.entry_id,
                 count: item.count,
                 destination: destination.clone(),
                 observed_at: now.into_std(),
+                projection,
             });
         }
     }
@@ -1002,7 +1782,10 @@ impl Relay {
     /// A destination whose grant outlived its 40 s wait is not asked again (R29).
     pub(crate) fn settle(&mut self, destination: Allowance) {
         if !self.settling.contains(&destination) {
-            self.settling.push(destination);
+            self.settling.push(destination.clone());
+            if let Some(owner) = &self.owner {
+                owner.record_destination(DestinationReceiptKind::PromptSettling, destination);
+            }
         }
     }
 
@@ -1032,10 +1815,12 @@ impl Relay {
         let g = self.generation;
         // The backstop starts here: from now on the attempt may sit in `Cutting`
         // without reaching a safe boundary, and its banner must not wait for one.
+        let projection = Self::item_projection(&item);
         self.signals.push(PromptSignal::Cutting {
             entry_id: item.entry_id.clone(),
             count: item.count,
             observed_at: now.into_std(),
+            projection,
         });
         self.shown = Some(item);
         self.phase = Phase::Cutting { g, since: now };
@@ -1077,6 +1862,12 @@ impl Relay {
     }
 
     fn drop_shown(&mut self, now: Instant) {
+        self.pre_enter_vt = None;
+        self.enter_accepted_generation = None;
+        self.handed_off = None;
+        self.pending_enter_coverage = None;
+        self.release_pending_redraw();
+        self.invalidate_enter_frame();
         self.shown = None;
         self.screen = None;
         self.result = None;
@@ -1096,29 +1887,61 @@ impl Relay {
     /// the prompt saves and restores. A state the tracker cannot know, or a question
     /// that no longer fits, declines — and a decline releases every held byte in
     /// order before the relay returns to `Idle` (R8, R10, R25).
-    fn begin_enter(&mut self, g: u64, now: Instant, forced_cut: bool) {
+    ///
+    /// `Some(CancelledBeforeEnter(g))` when the shown question's coverage was
+    /// already cut/excluded/answered before its Enter was written: the
+    /// pre-forced-cut tracker is restored, the unsent takeover is removed, held
+    /// bytes are released in order, and survivors are reconsidered.
+    fn begin_enter(
+        &mut self,
+        g: u64,
+        now: Instant,
+        forced_cut: bool,
+    ) -> Option<CancelledBeforeEnter> {
         let Some(modes) = self.vt.modes().restorable() else {
             self.decline(now);
-            return;
+            return None;
         };
         let view = self.current_view();
         let Some(laid) = screen::layout_with(&view, self.size, self.status) else {
             self.decline(now);
-            return;
+            return None;
         };
         // Only now, with the takeover certain to be queued, does a forced cut abandon
         // the guest's half sequence: the `CAN` that does it is in this frame. Doing it
         // before the decision left the tracker at ground while the real terminal was
         // still inside the sequence (M7/N3).
+        let before_cut = self.vt.clone();
+        self.pre_enter_vt = Some(before_cut.clone());
+        self.enter_accepted_generation = None;
         if forced_cut {
             self.vt.cancelled();
         }
+        // #915: stage the shown question's coverage as `Reserved(fg)` under the
+        // live lock before the Enter frame is queued. If the covered attempts
+        // were already cut/excluded/answered, cancel the unsent Enter (a typed
+        // outcome, not a dropped confirmation) and restore the tracker.
+        if !self.stage_shown_reserved() {
+            self.vt = before_cut;
+            return Some(self.cancel_before_enter(g, now));
+        }
+        self.pending_enter_coverage = self
+            .shown
+            .as_ref()
+            .and_then(|item| item.projection.as_ref())
+            .map(|projection| projection.coverage.clone());
         self.screen = Some(modes);
         let (bytes, _) = screen::enter(&modes, &laid, forced_cut, self.cpr_answers);
         // No hint here: one that fired while the takeover was wanted waits for the
         // question's outcome. Written now it would land on the main screen and be
         // restored under the answer; if the question is withdrawn unread, the leave's
         // confirmation sends it (see `claim_hint`).
+        let validity = self
+            .shown
+            .as_ref()
+            .map(|item| self.frame_validity(item))
+            .unwrap_or_else(FrameValidity::new);
+        self.enter_validity = Some(validity.clone());
         self.outbound
             .push_back(Outbound::Frame(OutputItem::Takeover {
                 generation: g,
@@ -1126,6 +1949,7 @@ impl Relay {
                     screen: modes.screen,
                 },
                 bytes,
+                validity,
             }));
         self.result = None;
         self.linger_started = false;
@@ -1143,6 +1967,118 @@ impl Relay {
             queued_at: now,
             close: None,
         };
+        None
+    }
+
+    /// A cut cancelled the question before its Enter was written: remove
+    /// the unsent Enter/redraw/Leave/nudge for this generation, release held guest
+    /// bytes in order, return to `Idle`, and reconsider survivors. Emits no
+    /// `Declined` signal (a cut is not a decline).
+    fn cancel_before_enter(&mut self, g: u64, now: Instant) -> CancelledBeforeEnter {
+        if let Some((fg, _)) = self.pending_redraw.take()
+            && let Some(owner) = &self.owner
+            && let Some(item) = &self.shown
+        {
+            owner.release_redraw(item.op, fg);
+        }
+        self.pending_enter_coverage = None;
+        self.handed_off = None;
+        self.release_pending_redraw();
+        self.invalidate_enter_frame();
+        self.outbound.retain(|outbound| match outbound {
+            Outbound::Frame(OutputItem::Takeover {
+                generation,
+                validity,
+                ..
+            }) => {
+                if *generation == g {
+                    validity.invalidate();
+                    false
+                } else {
+                    true
+                }
+            }
+            Outbound::Frame(OutputItem::Data(_)) | Outbound::Frame(OutputItem::Hint { .. }) => true,
+            Outbound::Grant(_) => true,
+            Outbound::Nudge => false,
+        });
+        // Restore the pre-forced-cut tracker before releasing held guest bytes, so
+        // they advance the state the terminal actually has (the CAN was never
+        // written).
+        if let Some(vt) = self.pre_enter_vt.take() {
+            self.vt = vt;
+        }
+        self.enter_accepted_generation = None;
+        for frame in std::mem::take(&mut self.held) {
+            self.release(frame);
+        }
+        self.held_bytes = 0;
+        self.drop_shown(now);
+        self.maybe_start(now);
+        if matches!(self.phase, Phase::Idle { .. }) {
+            self.emit_hint_if_due();
+        }
+        self.cancelled_before_enter = Some(CancelledBeforeEnter(g));
+        CancelledBeforeEnter(g)
+    }
+
+    /// #915: the writer accepted this frame into its queue (delivery of
+    /// the held send completed). From now on an Enter is in flight and waits for
+    /// the real writer ack; a cut may only close it so exactly one Leave follows.
+    pub(crate) fn frame_accepted(&mut self, generation: u64, step: Step) {
+        if matches!(step, Step::Enter { .. })
+            && matches!(self.phase, Phase::Entering { g,.. } if g == generation)
+        {
+            if let Some(owner) = &self.owner
+                && let Some(item) = &self.shown
+            {
+                owner.enter_frame_accepted(item.op, item.fg);
+            }
+            self.enter_accepted_generation = Some(generation);
+            self.pre_enter_vt = None;
+        }
+        if matches!(step, Step::Redraw)
+            && self.phase.generation() == Some(generation)
+            && let Some((fg, added)) = self.pending_redraw.take()
+        {
+            self.active_redraw_validity = None;
+            if let Some(item) = &self.shown {
+                if let Some(owner) = &self.owner {
+                    owner.redraw_written(&item.entry_id, item.op, fg);
+                }
+                if let Some(handed) = self.handed_off.as_mut() {
+                    for range in &added.name.ranges {
+                        handed.coverage.name.union_interval(range.lo, range.hi);
+                    }
+                    for range in &added.other.ranges {
+                        handed.coverage.other.union_interval(range.lo, range.hi);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take the typed cancellation outcome for the session loop, if any.
+    pub(crate) fn take_cancelled_before_enter(&mut self) -> Option<CancelledBeforeEnter> {
+        self.cancelled_before_enter.take()
+    }
+
+    /// Cancel an unaccepted Enter frame before it reaches the writer; an accepted
+    /// Enter stays in flight and is closed only after its real writer ack.
+    fn cancel_unsent_enter_or_close(&mut self, why: Close, g: u64, now: Instant) {
+        if matches!(
+                            self.phase,
+                    Phase::Entering {
+                        g: current,
+                    close: None,
+                    ..
+         } if current == g
+        ) && self.enter_accepted_generation != Some(g)
+        {
+            let _ = self.cancel_before_enter(g, now);
+            return;
+        }
+        self.close_phase(why, g);
     }
 
     /// The writer wrote the one outstanding `Enter` or `Leave` of this generation.
@@ -1160,6 +2096,35 @@ impl Relay {
                 close,
             } => match close {
                 None => {
+                    // #915: the first-frame raw/offer agreement gate
+                    // (`Reserved`→`Visible`) runs when the writer accepts the
+                    // Enter frame. On mismatch the reservation is released and the
+                    // question withdrawn with no `Shown`, no grant and no claim.
+                    if !self.first_frame_ok(g) {
+                        self.withdraw_first_frame(now);
+                        return;
+                    }
+                    if let Some(item) = &self.shown
+                        && let Some(owner) = &self.owner
+                    {
+                        owner.first_frame_written(item.op, item.fg);
+                    }
+                    self.pre_enter_vt = None;
+                    self.enter_accepted_generation = Some(g);
+                    if let Some(item) = &self.shown
+                        && let Some(projection) = &item.projection
+                    {
+                        self.handed_off = Some(HandedOffQuestion {
+                            question_id: item.question_id,
+                            op: item.op,
+                            view_gen: projection.view_gen,
+                            coverage: self
+                                .pending_enter_coverage
+                                .clone()
+                                .unwrap_or_else(|| projection.coverage.clone()),
+                        });
+                    }
+                    self.pending_enter_coverage = None;
                     self.phase = Phase::Confirming {
                         g,
                         queued_at,
@@ -1177,10 +2142,109 @@ impl Relay {
                 };
                 self.shown = None;
                 self.screen = None;
+                self.handed_off = None;
+                self.pending_enter_coverage = None;
                 self.emit_hint_if_due();
                 self.maybe_start(now);
             }
             _ => {}
+        }
+    }
+
+    /// #915: stage the shown question's coverage as `Reserved(fg)` under the live
+    /// lock before the Enter frame is queued (affected only).
+    fn stage_shown_reserved(&self) -> bool {
+        let Some(owner) = &self.owner else {
+            return true;
+        };
+        let Some((item, projection)) = self.shown_handoff() else {
+            return true;
+        };
+        owner.stage_reserved(&item.entry_id, item.op, item.fg, &projection.coverage)
+    }
+
+    /// #915: the first-frame raw/offer agreement gate. Rechecks the
+    /// question's witness against the raw row under the live lock; on agreement
+    /// runs `frame_written` (`Reserved`→`Visible`).
+    fn first_frame_ok(&self, g: u64) -> bool {
+        let Some(owner) = &self.owner else {
+            return true;
+        };
+        let Some((item, projection)) = self.shown_handoff() else {
+            return true;
+        };
+        if self.phase.generation() != Some(g) {
+            return true;
+        }
+        owner.first_frame(
+            &item.entry_id,
+            item.op,
+            item.fg,
+            projection.witness.as_ref(),
+        )
+    }
+
+    /// #915: the first-frame gate rejected the question. The reservation was
+    /// already released; emit `Declined`, restore the terminal, and hand nothing
+    /// else out (no grant, no hint claim, no `Shown`).
+    fn withdraw_first_frame(&mut self, now: Instant) {
+        self.signal_declined_shown(now);
+        if let Some(g) = self.phase.generation() {
+            self.invalidate_enter_frame();
+            self.pending_enter_coverage = None;
+            self.handed_off = None;
+            if let Some(vt) = self.pre_enter_vt.take() {
+                self.vt = vt;
+            }
+            // No frame bytes for the rejected first frame: remove any unsent
+            // Enter for this generation and restore through the normal Leave.
+            self.outbound.retain(|outbound| {
+                !matches!(
+                outbound,
+                Outbound::Frame(OutputItem::Takeover {
+                               generation,
+                step: Step::Enter {.. },
+                           ..
+                }) if *generation == g
+                                   )
+            });
+            self.queue_restore(g);
+        }
+    }
+
+    /// #915: withdraw the shown question without an answer/decline signal (Quiet
+    /// retire or a stale answer). Releases the op's reservation, then closes.
+    fn withdraw_shown(&mut self, now: Instant, item: Item) {
+        if let Some(owner) = &self.owner
+            && let Some(projection) = &item.projection
+        {
+            owner.withdraw_prompt(&item.entry_id, item.op, &projection.coverage);
+        }
+        match self.phase.clone() {
+            Phase::Cutting { g, .. } => {
+                // A cut before any Enter was queued: release held guest bytes in
+                // order, send no CAN and no Leave, restore to Idle, and report the
+                // typed cancellation for this generation to the session loop.
+                if let Some(vt) = self.pre_enter_vt.take() {
+                    self.vt = vt;
+                }
+                for frame in std::mem::take(&mut self.held) {
+                    self.release(frame);
+                }
+                self.held_bytes = 0;
+                self.drop_shown(now);
+                self.cancelled_before_enter = Some(CancelledBeforeEnter(g));
+                self.emit_hint_if_due();
+                self.maybe_start(now);
+            }
+            Phase::Idle { .. } => {
+                self.drop_shown(now);
+            }
+            _ => {
+                if let Some(g) = self.phase.generation() {
+                    self.cancel_unsent_enter_or_close(Close::Stale, g, now);
+                }
+            }
         }
     }
 
@@ -1309,6 +2373,24 @@ impl Relay {
     }
 
     fn queue_restore(&mut self, g: u64) {
+        if let Some(owner) = &self.owner
+            && let Some(item) = &self.shown
+        {
+            owner.release_prompt_op(&item.entry_id, item.op);
+        }
+        self.release_pending_redraw();
+        self.enter_validity = None;
+        self.outbound.retain(|outbound| match outbound {
+            Outbound::Frame(OutputItem::Takeover {
+                step: Step::Redraw,
+                validity,
+                ..
+            }) => {
+                validity.invalidate();
+                false
+            }
+            _ => true,
+        });
         let Some(modes) = self.screen else {
             self.phase = Phase::Restoring { g };
             return;
@@ -1319,6 +2401,7 @@ impl Relay {
                 generation: g,
                 step: Step::Leave,
                 bytes: leave,
+                validity: FrameValidity::new(),
             }));
         for frame in std::mem::take(&mut self.held) {
             self.release(frame);
@@ -1384,17 +2467,61 @@ impl Relay {
 
     /// Give one route back to the epilogue. `detach` then says whether that line
     /// fired but never reached the writer, so the epilogue prints exactly that case.
+    #[cfg(test)]
     pub(crate) fn take_hint(&mut self, kind: HintKind) -> Option<crate::refusal::feed::HintRelay> {
         self.hints[kind.index()].route.take()
     }
 
-    /// One of the session's lines fired and is owed to the relay (R26).
-    pub(crate) fn hint_fired(&mut self, kind: HintKind, now: Instant) {
+    /// Epilogue dispatch for one line: validate the typed slot/pending ticket
+    /// state, detach the route, and return only a still-owed line exactly once.
+    /// A delivered or claimed slot is terminal and returns nothing; a replacement
+    /// generation names its own destination from the fence.
+    pub(crate) fn abandon_hint(&mut self, kind: HintKind) -> Option<String> {
         let slot = &mut self.hints[kind.index()];
-        if slot.done {
+        if matches!(
+            slot.state,
+            HintSlotState::Delivered { .. } | HintSlotState::Claimed
+        ) {
+            slot.route.take();
+            return None;
+        }
+        slot.route.take().and_then(|route| route.take_owed_line())
+    }
+
+    /// One of the session's lines fired and is owed to the relay (R26).
+    /// One of the session's lines fired and is owed to the relay (R26), stamped
+    /// with the ticket generation the fence armed. A stale generation
+    /// (cut/cancelled/committed/claimed) is rejected and queues nothing; a
+    /// replacement generation re-arms and drops any queued stale frame. The same
+    /// generation is idempotent (the once-flag lives in the route's consumption).
+    pub(crate) fn hint_fired(&mut self, kind: HintKind, generation: u64, now: Instant) {
+        let state = self.hints[kind.index()].state;
+        match state {
+            HintSlotState::Delivered { .. } | HintSlotState::Claimed => return,
+            HintSlotState::Armed { generation: g } | HintSlotState::Queued { generation: g }
+                if g == generation =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        // Consume this generation on the route; `false` means a newer generation
+        // is already armed (or this one is stale), so queue nothing.
+        let armed = self.hints[kind.index()]
+            .route
+            .as_ref()
+            .is_none_or(|route| route.consume(generation));
+        if !armed {
             return;
         }
-        slot.pending = true;
+        // A replacement generation re-arms: drop any queued stale frame first.
+        self.outbound.retain(|outbound| {
+            !matches!(
+            outbound,
+            Outbound::Frame(OutputItem::Hint { kind: queued,.. }) if *queued == kind
+                               )
+        });
+        self.hints[kind.index()].state = HintSlotState::Armed { generation };
         self.emit_hint_if_due();
         let _ = now;
     }
@@ -1443,8 +2570,9 @@ impl Relay {
                     // `begin_enter` cancels the tracker only once the takeover is
                     // certain: a decline sends no `CAN`, so cancelling here would
                     // leave the tracker at ground while the terminal is still inside
-                    // the guest's sequence (M7/N3).
-                    self.begin_enter(g, now, true);
+                    // the guest's sequence (M7/N3). A cut-cancelled unsent Enter is
+                    // the typed `CancelledBeforeEnter`.
+                    let _ = self.begin_enter(g, now, true);
                 }
             }
             Phase::Entering { close: None, .. } => {
@@ -1493,19 +2621,17 @@ impl Relay {
                 .all(|item| matches!(item, Outbound::Grant(_)))
         })?;
         let item = self.outbound.remove(index)?;
-        if let Outbound::Frame(OutputItem::Hint(kind)) = &item {
-            self.hints[kind.index()].queued = false;
-        }
         Some(item)
     }
 
     /// Guest exited: refuse any open question and return every frame still owed, in
-    /// wire order (§6.3), plus any grant the user already asked for.
+    /// wire order, plus any grant the user already asked for.
     ///
     /// A queued grant is the user's answer, and the session's end does not cancel it
     /// (R29: an authorised grant may finish after its prompt closed). Dropping it
     /// here lost an `s`/`p` the user had given (finding 17).
     pub(crate) fn finish(&mut self) -> (Vec<OutputItem>, Vec<GrantRequest>) {
+        self.release_reservations();
         let open = self.phase.owns_terminal();
         let mut owed: Vec<OutputItem> = Vec::new();
         let mut grants: Vec<GrantRequest> = Vec::new();
@@ -1546,6 +2672,7 @@ impl Relay {
                 generation: self.phase.generation().unwrap_or(self.generation),
                 step: Step::Leave,
                 bytes,
+                validity: FrameValidity::new(),
             });
         }
         for frame in std::mem::take(&mut self.held) {
@@ -1557,6 +2684,25 @@ impl Relay {
         self.screen = None;
         self.phase = Phase::Idle { released_at: None };
         (owed, grants)
+    }
+
+    /// #915: release the shown and waiting questions' own reservations back to
+    /// `Owed` (affected only), so the final carrier never sees a stranded
+    /// `Staged` attempt at session end.
+    fn release_reservations(&self) {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        if let Some(item) = &self.shown
+            && let Some(projection) = &item.projection
+        {
+            owner.withdraw_prompt(&item.entry_id, item.op, &projection.coverage);
+        }
+        for item in &self.waiting {
+            if let Some(projection) = &item.projection {
+                owner.withdraw_prompt(&item.entry_id, item.op, &projection.coverage);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- redraws ---
@@ -1587,13 +2733,23 @@ impl Relay {
             Some(generation) => generation,
             None => return,
         };
+        let validity = self
+            .shown
+            .as_ref()
+            .map(|item| self.frame_validity(item))
+            .unwrap_or_else(FrameValidity::new);
+        if let Some(old) = self.active_redraw_validity.replace(validity.clone()) {
+            old.invalidate();
+        }
         if let Some(Outbound::Frame(OutputItem::Takeover {
             step: Step::Redraw,
             bytes: queued,
+            validity: queued_validity,
             ..
         })) = self.outbound.back_mut()
         {
             *queued = bytes;
+            *queued_validity = validity;
             return;
         }
         self.outbound
@@ -1601,6 +2757,7 @@ impl Relay {
                 generation,
                 step: Step::Redraw,
                 bytes,
+                validity,
             }));
     }
 
@@ -1680,6 +2837,49 @@ fn undo_command(
         }),
         crate::allowances::GrantResult::Refused { .. } => None,
     }
+}
+
+fn lane_count(lanes: &LaneSet) -> u64 {
+    lanes
+        .name
+        .ranges
+        .iter()
+        .chain(lanes.other.ranges.iter())
+        .map(|range| {
+            range
+                .hi
+                .get()
+                .saturating_sub(range.lo.get())
+                .saturating_add(1)
+        })
+        .sum()
+}
+
+/// Ordinals in `new` but not in `old`, preserving lane classification. Bounded by
+/// the retained attempt cap; never fills holes.
+fn lane_difference(new: &LaneSet, old: &LaneSet) -> LaneSet {
+    let mut out = LaneSet::default();
+    let mut add_range = |range: &crate::refusal::announcement::OrdRange, name: bool| {
+        let mut n = range.lo.get();
+        while n <= range.hi.get() {
+            let ordinal = crate::refusal::announcement::Ordinal(n);
+            if !old.contains(ordinal) {
+                if name {
+                    out.name.union_interval(ordinal, ordinal);
+                } else {
+                    out.other.union_interval(ordinal, ordinal);
+                }
+            }
+            n += 1;
+        }
+    };
+    for range in &new.name.ranges {
+        add_range(range, true);
+    }
+    for range in &new.other.ranges {
+        add_range(range, false);
+    }
+    out
 }
 
 #[cfg(test)]

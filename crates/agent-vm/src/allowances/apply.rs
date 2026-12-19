@@ -533,7 +533,7 @@ impl ActiveEntry {
     }
 }
 
-struct State {
+pub(crate) struct State {
     record: ProjectRecord,
     /// Immutable boot baseline: configured ∪ adopted, built once in
     /// [`LiveAllowances::new`]. While a boot queue is pending no accepted swap
@@ -1095,10 +1095,7 @@ impl LiveAllowances {
     /// R5/R19's "already answered": held now, recorded for the next launch by a
     /// grant in this session, or the answer set is full.
     pub(crate) fn answered(&self, destination: &Allowance) -> bool {
-        let state = lock(&self.state);
-        holds_locked(&state, destination)
-            || state.next_launch.contains(destination)
-            || state.next_launch.len() >= super::MAX_RECORDS
+        answered_locked(&lock(&self.state), destination)
     }
 
     /// Whether a grant could offer `s` and `p`, or only a next-launch record.
@@ -1107,18 +1104,15 @@ impl LiveAllowances {
     /// the policy is built here, so the prompt's offer cannot disagree with what a
     /// grant would do.
     pub(crate) fn offer(&self, destination: &Allowance) -> Result<Offer, LivePolicyPrecondition> {
-        let state = lock(&self.state);
-        let mut combined = state.combined();
-        if !combined.contains(destination) {
-            combined.push(destination.clone());
-        }
-        match state.plan.derive_for(combined) {
-            Ok(_) => Ok(Offer::SessionOrProject),
-            Err(LivePolicyPrecondition::InterceptedPortsFixedAtLaunch) => {
-                Ok(Offer::ProjectNextLaunch)
-            }
-            Err(other) => Err(other),
-        }
+        offer_locked(&lock(&self.state), destination)
+    }
+
+    /// Acquire the allowances state lock, for the authoritative-answer
+    /// fence. The caller evaluates [`answered_locked`]/[`offer_locked`] on the
+    /// returned guard and then acquires the live lock (allowances state -> live
+    /// lock, never reverse) before committing.
+    pub(crate) fn state_guard(&self) -> std::sync::MutexGuard<'_, State> {
+        lock(&self.state)
     }
 
     /// Destination spells a grant has left behind, as wakeups. A lagged receiver
@@ -2430,12 +2424,96 @@ fn holds_locked(state: &State, destination: &Allowance) -> bool {
         .any(|entry| entry.destination() == destination)
 }
 
+/// R5/R19's "already answered" over an already-locked state: held now, recorded
+/// for the next launch by a grant in this session, or the answer set is full.
+/// Factored out of [`LiveAllowances::answered`] for the authoritative-answer
+/// fence; same semantics, no authority change.
+pub(crate) fn answered_locked(state: &State, destination: &Allowance) -> bool {
+    holds_locked(state, destination)
+        || state.next_launch.contains(destination)
+        || state.next_launch.len() >= super::MAX_RECORDS
+}
+
+/// The precondition half of [`LiveAllowances::offer`] over an already-locked
+/// state, factored out for the fence. Same derivation, no authority change.
+pub(crate) fn offer_locked(
+    state: &State,
+    destination: &Allowance,
+) -> Result<Offer, LivePolicyPrecondition> {
+    let mut combined = state.combined();
+    if !combined.contains(destination) {
+        combined.push(destination.clone());
+    }
+    match state.plan.derive_for(combined) {
+        Ok(_) => Ok(Offer::SessionOrProject),
+        Err(LivePolicyPrecondition::InterceptedPortsFixedAtLaunch) => Ok(Offer::ProjectNextLaunch),
+        Err(other) => Err(other),
+    }
+}
+
+/// The outcome of the authoritative-answer fence.
+pub(crate) enum FenceOutcome<R> {
+    /// At least one covered destination is already answered; do not hand off.
+    Answered,
+    /// None answered; the commit ran under the live lock and returned `R`.
+    Committed(R),
+}
+
+/// The authoritative-answer fence for an affected handoff.
+///
+/// Lock order is allowances state -> live lock, never reverse. The state guard
+/// is held across the live-lock commit, so a concurrent grant is either observed
+/// here (answered) or ordered after the handoff commit. No grant path is added;
+/// `covered` lists each covered attempt's canonical destination and `commit` runs
+/// under the live lock only when none is answered.
+pub(crate) fn fence_affected_handoff<R>(
+    allowances: &LiveAllowances,
+    live_refusals: &LiveRefusals,
+    covered: &[Allowance],
+    commit: impl FnOnce(&mut crate::refusal::SessionRefusals) -> R,
+) -> FenceOutcome<R> {
+    let state = allowances.state_guard();
+    if covered
+        .iter()
+        .any(|destination| answered_locked(&state, destination))
+    {
+        return FenceOutcome::Answered;
+    }
+    #[cfg(test)]
+    handoff_test_gates::hit(handoff_test_gates::Point::BeforeLiveCommit);
+    let result = live_refusals.with_live(commit);
+    drop(state);
+    FenceOutcome::Committed(result)
+}
+
+#[cfg(test)]
+pub(crate) mod handoff_test_gates {
+    use crate::test_fixtures::gates::{SyncGate, SyncRegistry, arm_sync, hit_sync};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        BeforeLiveCommit,
+    }
+
+    static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(point: Point) -> Arc<SyncGate> {
+        arm_sync(&GATES, point, None)
+    }
+
+    pub(crate) fn hit(point: Point) {
+        hit_sync(&GATES, point, None);
+    }
+}
+
 /// Resolve the destination one refusal ID names in this session's live feed,
 /// through the same [`grantable_destination`] gate.
 ///
 /// The access prompt answers a refusal by ID; the socket's `grant` names a
 /// destination directly.
 fn resolve_entry(live_refusals: &LiveRefusals, id: &str) -> Result<Allowance, GrantRefusalReason> {
+    crate::refusal::announcement::counters::AUTHORITY_LOOKUP_SCAN.bump();
     let snapshot = live_refusals.snapshot();
     let entry: Option<&RefusalEntry> = snapshot.entries.iter().find(|entry| entry.id == id);
     let Some(entry) = entry else {
@@ -2446,6 +2524,14 @@ fn resolve_entry(live_refusals: &LiveRefusals, id: &str) -> Result<Allowance, Gr
     grantable_destination(entry).map_err(|error| GrantRefusalReason::NotAllowable {
         message: error.line(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_entry_for_tests(
+    live_refusals: &LiveRefusals,
+    id: &str,
+) -> Result<Allowance, GrantRefusalReason> {
+    resolve_entry(live_refusals, id)
 }
 
 // ---------------------------------------------------------------------------

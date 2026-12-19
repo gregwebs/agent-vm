@@ -38,7 +38,7 @@
 //! under `#[tokio::test(start_paused = true)]`; the coalescer is synchronous and
 //! takes `std::time::Instant`, so the two meet at [`std_now`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,15 +51,26 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::allowances::{LiveAllowances, Offer, grantable_destination};
+use crate::allowances::{
+    AllowanceScope, FenceOutcome, LiveAllowances, Offer, fence_affected_handoff,
+    grantable_destination,
+};
 use crate::egress_policy::Allowance;
 use crate::notify::FinalWriteStatus;
 use crate::notify::coalesce::{
     Coalescer, DesiredState, EntryOffer, NotificationPayload, PromptMode, PromptSignal,
     SessionMeta, Timings,
 };
+use crate::refusal::announcement::{
+    AnswerKind, AttemptEvidence, ColdAckPresence, ColdDesktopState, ColdPost, ConsumerReplacement,
+    DestinationReceiptKind, Epoch, EventPayload, FinalCarrier, FinalJournal, FinalJournalEntry,
+    FinalTransition, FrozenState, IncompleteReason, LaneKey, LaneSet, OpGen, Ordinal,
+    PresentedEntry, PublishedEvent, QuietReason, Reader, ReaderNext, ReleaseReason, Revision,
+    RowChange, RowCoverage, RowLaneFloors, RowPresentation, Start, Surface, UnknownDeliveryOutcome,
+    ViewGen, WaitDisposition,
+};
 use crate::refusal::feed::{Hint, LiveRefusals};
-use crate::refusal::{RefusalEntry, SessionId, SessionSnapshot, Update};
+use crate::refusal::{RefusalEntry, SessionId, SessionSnapshot};
 
 /// The only protocol version this build speaks (S6).
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
@@ -740,6 +751,10 @@ struct PendingOp {
     /// For a `Post`: the coalescer revision it carried and the entries it spoke
     /// for, so its acknowledgement can settle exactly those.
     post: Option<(u64, Vec<String>)>,
+    /// Exact operation generation and per-row coverage for affected Desktop
+    /// posts (internal only; legacy unaffected rows keep sensible defaults).
+    op: crate::refusal::announcement::OpGen,
+    coverage: Vec<RowCoverage>,
     deadline: Instant,
 }
 
@@ -756,6 +771,20 @@ pub(crate) struct DriverInputs {
     /// F6). `#[cfg(test)]`, so no production build carries a hook at all.
     #[cfg(test)]
     pub(crate) before_commit: Option<Box<dyn FnMut() + Send>>,
+    /// Test-only controlled-replacement/progress control channel.
+    #[cfg(test)]
+    pub(crate) control: Option<mpsc::UnboundedReceiver<DriverControl>>,
+}
+
+/// Internal controlled-replacement control message (no production trigger).
+pub(crate) enum DriverControl {
+    #[allow(dead_code)]
+    Progress(oneshot::Sender<crate::refusal::announcement::ReaderProgress>),
+    #[allow(dead_code)]
+    Replace(
+        crate::refusal::announcement::ReaderProgress,
+        oneshot::Sender<ConsumerReplacement>,
+    ),
 }
 
 /// What a completion request asks for.
@@ -791,11 +820,286 @@ pub(crate) async fn run(
 /// One wakeup.
 enum Tick {
     Finish(Option<FinishRequest>),
+    Control(Option<DriverControl>),
     Signal(Option<PromptSignal>),
     Answer(Result<String, broadcast::error::RecvError>),
-    Refusal(Result<Update, broadcast::error::RecvError>),
+    Refusal(UpdateSignal),
     Event(ClientEvent),
     Timer,
+}
+
+/// One ordered result from the typed refusal reader.
+#[allow(clippy::large_enum_variant)] // one result per loop turn; boxing would allocate per turn
+enum UpdateSignal {
+    Event(PublishedEvent),
+    Reconcile(crate::refusal::announcement::TypedSnapshot),
+    Lagged(u64),
+    Closed,
+}
+
+impl UpdateSignal {
+    fn from_next(next: ReaderNext) -> Self {
+        match next {
+            ReaderNext::Event(event) => Self::Event(event),
+            ReaderNext::Reconcile(snapshot) => Self::Reconcile(snapshot),
+            ReaderNext::Lagged(n) => Self::Lagged(n),
+            ReaderNext::Closed => Self::Closed,
+        }
+    }
+}
+
+/// Result of attempting to commit one Desktop Post.
+enum PostOutcome {
+    Done,
+    Retry,
+}
+
+#[derive(Clone)]
+struct ReconciledAttempt {
+    lane: LaneKey,
+    facts: AttemptEvidence,
+    state: FrozenState,
+    wait: WaitDisposition,
+}
+
+#[derive(Clone)]
+struct ReconciledRow {
+    id: String,
+    surface: Surface,
+    attempts: BTreeMap<Ordinal, ReconciledAttempt>,
+    cut_floors: RowLaneFloors,
+    ignore_floors: RowLaneFloors,
+}
+
+struct ReconciledFinal {
+    rows: Vec<ReconciledRow>,
+    suppressed: Vec<Allowance>,
+}
+
+fn coverage_ordinals(lanes: &LaneSet) -> Vec<Ordinal> {
+    let mut out = Vec::new();
+    for range in lanes.ord_ranges() {
+        let mut n = range.lo.get();
+        while n <= range.hi.get() {
+            out.push(Ordinal(n));
+            n += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn attempt_cut_excluded(lane: &LaneKey, ordinal: Ordinal, floors: &RowLaneFloors) -> bool {
+    matches!(lane, LaneKey::Name(_)) && floors.name.is_some_and(|floor| ordinal <= floor)
+}
+
+fn attempt_ignore_excluded(lane: &LaneKey, ordinal: Ordinal, floors: &RowLaneFloors) -> bool {
+    matches!(lane, LaneKey::Name(_)) && floors.name.is_some_and(|floor| ordinal <= floor)
+}
+
+fn apply_final_journal(
+    carrier: &FinalCarrier,
+    journal: &FinalJournal,
+) -> Result<ReconciledFinal, IncompleteReason> {
+    if journal.overflow {
+        return Err(IncompleteReason::FinalJournalOverflow);
+    }
+    if let crate::refusal::announcement::Completeness::Incomplete(reason) = carrier.complete {
+        return Err(reason);
+    }
+    if journal.capture != carrier.capture {
+        return Err(IncompleteReason::MissingAttemptEvidence);
+    }
+    let mut rows: Vec<ReconciledRow> = Vec::new();
+    for row in &carrier.rows {
+        if row.overflow {
+            return Err(IncompleteReason::AttemptHistoryOverflow);
+        }
+        let mut attempts = BTreeMap::new();
+        for attempt in &row.attempts {
+            attempts.insert(
+                attempt.ordinal,
+                ReconciledAttempt {
+                    lane: attempt.lane.clone(),
+                    facts: attempt.facts.clone(),
+                    state: attempt.state.clone(),
+                    wait: attempt.wait,
+                },
+            );
+        }
+        rows.push(ReconciledRow {
+            id: row.id.clone(),
+            surface: row.surface,
+            attempts,
+            cut_floors: row.cut_floors,
+            ignore_floors: row.ignore_floors,
+        });
+    }
+    let mut suppressed: Vec<Allowance> = Vec::new();
+    let mut entries: Vec<&FinalJournalEntry> = journal.entries.iter().collect();
+    entries.sort_by_key(|entry| entry.seq);
+    for entry in entries {
+        match &entry.transition {
+            FinalTransition::Post { coverage, op, .. } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.surface == Surface::Desktop && row.id == rowcov.id)
+                    {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal) {
+                                let next = match &attempt.state {
+                                    FrozenState::Owed => Some(FrozenState::InFlight(*op)),
+                                    FrozenState::Staged { op: staged, .. } if staged == op => {
+                                        Some(FrozenState::InFlight(*op))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(next) = next {
+                                    attempt.state = next;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            FinalTransition::Ack { coverage, .. } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.surface == Surface::Desktop && row.id == rowcov.id)
+                    {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal)
+                                && let FrozenState::InFlight(op) = attempt.state
+                                && entry.op.is_none_or(|op_gen| op_gen == op)
+                            {
+                                attempt.state = FrozenState::Delivered(op);
+                            }
+                        }
+                    }
+                }
+            }
+            FinalTransition::Failure { coverage, .. }
+            | FinalTransition::Release { coverage, .. } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.surface == Surface::Desktop && row.id == rowcov.id)
+                    {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal) {
+                                let covered_by_op = match (&attempt.state, entry.op) {
+                                    (FrozenState::InFlight(op), Some(entry_op)) => *op == entry_op,
+                                    (FrozenState::Staged { op, .. }, Some(entry_op)) => {
+                                        *op == entry_op
+                                    }
+                                    (FrozenState::InFlight(_), None)
+                                    | (FrozenState::Staged { .. }, None) => true,
+                                    _ => false,
+                                };
+                                if covered_by_op {
+                                    if attempt_cut_excluded(
+                                        &attempt.lane,
+                                        *ordinal,
+                                        &row.cut_floors,
+                                    ) || attempt_ignore_excluded(
+                                        &attempt.lane,
+                                        *ordinal,
+                                        &row.ignore_floors,
+                                    ) {
+                                        attempt.state = FrozenState::Excluded;
+                                    } else {
+                                        attempt.state = FrozenState::Owed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            FinalTransition::Answer {
+                coverage,
+                scope,
+                kind,
+                op,
+                ..
+            } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows.iter_mut().filter(|row| row.id == rowcov.id) {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal) {
+                                if matches!(
+                                    attempt.state,
+                                    FrozenState::Excluded
+                                        | FrozenState::Withdrawn(_)
+                                        | FrozenState::Declined(_)
+                                ) {
+                                    continue;
+                                }
+                                attempt.state = FrozenState::Answered {
+                                    op: op.or(entry.op),
+                                    scope: *scope,
+                                    kind: *kind,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            FinalTransition::Withdraw { surface, coverage } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.surface == *surface && row.id == rowcov.id)
+                    {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal)
+                                && matches!(
+                                    attempt.state,
+                                    FrozenState::Owed | FrozenState::Staged { .. }
+                                )
+                            {
+                                attempt.state =
+                                    FrozenState::Withdrawn(entry.op.unwrap_or(OpGen(0)));
+                            }
+                        }
+                    }
+                }
+            }
+            FinalTransition::Suppress { destination } => {
+                suppressed.push(destination.clone());
+            }
+            FinalTransition::Disposition {
+                surface,
+                coverage,
+                wait,
+            } => {
+                for rowcov in coverage {
+                    let covered = coverage_ordinals(&rowcov.lanes);
+                    for row in rows
+                        .iter_mut()
+                        .filter(|row| row.surface == *surface && row.id == rowcov.id)
+                    {
+                        for ordinal in &covered {
+                            if let Some(attempt) = row.attempts.get_mut(ordinal)
+                                && matches!(attempt.state, FrozenState::Owed)
+                            {
+                                attempt.wait = *wait;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ReconciledFinal { rows, suppressed })
 }
 
 struct Driver {
@@ -803,7 +1107,7 @@ struct Driver {
     allowances: Arc<LiveAllowances>,
     refusals: Arc<LiveRefusals>,
     notifications_off: Arc<Hint>,
-    refusals_rx: broadcast::Receiver<Update>,
+    refusals_rx: Reader,
     answers: broadcast::Receiver<String>,
     signals: mpsc::UnboundedReceiver<PromptSignal>,
     requests: mpsc::UnboundedReceiver<FinishRequest>,
@@ -844,6 +1148,21 @@ struct Driver {
     answers_open: bool,
     refusals_open: bool,
     requests_open: bool,
+    /// Once-per-session typed incomplete notice latch (test-observed only in
+    /// this slice; no production notice route is added).
+    incomplete_notice: Option<IncompleteReason>,
+    /// Last typed reader position consumed by this driver, for move-only
+    /// `ReaderProgress` capture.
+    reader_rev: Revision,
+    reader_pub_seq: crate::refusal::announcement::PubSeq,
+    /// Highest applied `(view_gen, cuts_epoch)` per affected row, so replay and
+    /// snapshot reconciliation never reapply older presentations.
+    applied_versions: HashMap<String, (ViewGen, Epoch)>,
+    /// Test-only controlled replacement channel.
+    #[cfg(test)]
+    control: Option<mpsc::UnboundedReceiver<DriverControl>>,
+    #[cfg(test)]
+    control_open: bool,
 }
 
 /// The coalescer's clock. `tokio`'s clock is the one a virtual-clock test can
@@ -864,7 +1183,10 @@ impl Driver {
         // against or on the answers channel; subscribed the other way round it
         // could be missed by both.
         let answers = inputs.allowances.subscribe_answers();
-        let (snapshot, refusals_rx) = inputs.refusals.subscribe();
+        let (read, refusals_rx) = inputs
+            .refusals
+            .subscribe_announcements(Surface::Desktop, Start::First);
+        let typed_snapshot = read.snapshot;
         let banner_id = format!(
             "agent-vm.{}.{}",
             inputs.meta.project_hash,
@@ -900,10 +1222,68 @@ impl Driver {
             answers_open: true,
             refusals_open: true,
             requests_open: true,
+            incomplete_notice: None,
+            reader_rev: typed_snapshot.rev,
+            reader_pub_seq: typed_snapshot.pub_seq,
+            applied_versions: HashMap::new(),
+            #[cfg(test)]
+            control: inputs.control,
+            #[cfg(test)]
+            control_open: true,
         };
-        driver.intake_snapshot(snapshot);
+        driver.intake_typed_snapshot(&typed_snapshot, true);
         driver
     }
+
+    #[cfg(test)]
+    fn capture_progress(&self) -> crate::refusal::announcement::ReaderProgress {
+        let checkpoint = crate::refusal::announcement::ReaderCheckpoint {
+            rev: self.reader_rev,
+            pub_seq: self.reader_pub_seq,
+        };
+        self.refusals.progress_at(Surface::Desktop, checkpoint)
+    }
+
+    #[cfg(test)]
+    fn replace_receiver(
+        &mut self,
+        progress: crate::refusal::announcement::ReaderProgress,
+    ) -> ConsumerReplacement {
+        let old = std::mem::take(&mut self.refusals_rx);
+        let outcome = self.refusals.replace_reader(progress, old);
+        match outcome {
+            crate::refusal::announcement::ReplacementOutcome::Complete { snapshot, reader } => {
+                self.refusals_rx = reader;
+                self.refusals_open = true;
+                ConsumerReplacement::Complete { snapshot }
+            }
+            crate::refusal::announcement::ReplacementOutcome::Incomplete {
+                snapshot,
+                reader,
+                reason,
+            } => {
+                self.refusals_rx = reader;
+                self.refusals_open = true;
+                ConsumerReplacement::Incomplete { snapshot, reason }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn handle_control(&mut self, control: DriverControl) {
+        match control {
+            DriverControl::Progress(reply) => {
+                let _ = reply.send(self.capture_progress());
+            }
+            DriverControl::Replace(progress, reply) => {
+                let outcome = self.replace_receiver(progress);
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    fn handle_control(&mut self, _control: DriverControl) {}
 
     async fn run(mut self) {
         loop {
@@ -916,7 +1296,14 @@ impl Driver {
                 // A closed channel is parked, never polled again: a ready branch
                 // that never yields would spin the loop.
                 Tick::Finish(None) => self.requests_open = false,
-                Tick::Signal(Some(signal)) => self.coalescer.on_prompt_signal(signal),
+                Tick::Control(Some(control)) => self.handle_control(control),
+                Tick::Control(None) => {
+                    #[cfg(test)]
+                    {
+                        self.control_open = false;
+                    }
+                }
+                Tick::Signal(Some(signal)) => self.handle_signal(signal),
                 Tick::Signal(None) => self.signals_open = false,
                 Tick::Answer(answer) => self.apply_answer(answer),
                 Tick::Refusal(update) => self.apply_update(update),
@@ -924,26 +1311,92 @@ impl Driver {
                 Tick::Event(ClientEvent::Eof) | Tick::Event(ClientEvent::Failed(_)) => {
                     self.child_lost().await;
                 }
-                Tick::Timer => {}
+                Tick::Timer => {
+                    self.refresh_active_pending_presentation();
+                    self.record_cold_desktop();
+                }
             }
+        }
+    }
+
+    /// A timer/deadline fired: for an active projection, refresh the exact
+    /// presentation of pending rows from the owner's Book at this disposition
+    /// seam before the coalescer promotes/posts them. Cold/fixed-declaration
+    /// paths (Book absent) never run this derivation.
+    fn refresh_active_pending_presentation(&mut self) {
+        let active = self
+            .refusals
+            .with_live(|session| session.projection_active());
+        if !active {
+            return;
+        }
+        let ids = self.coalescer.due_pending_ids(std_now());
+        if !ids.is_empty() {
+            self.refresh_affected_rows(&ids);
         }
     }
 
     // -- intake -------------------------------------------------------------
 
-    /// Fold one snapshot in. Every entry goes through the answer filter, so a
-    /// grant that landed before this subscription can never be posted (B3).
+    /// Fold one typed snapshot in (initial subscription or lag). Baseline
+    /// installation is only done by the initial `Driver::new` handoff; lag/final
+    /// snapshots only observe.
+    fn intake_typed_snapshot(
+        &mut self,
+        snapshot: &crate::refusal::announcement::TypedSnapshot,
+        _initial: bool,
+    ) {
+        for entry in &snapshot.raw.entries {
+            let presentation = snapshot.presentation(Surface::Desktop, &entry.id).cloned();
+            let observed_id = entry.id.clone();
+            let observed_ordinal = Ordinal(entry.count);
+            self.refusals.with_live(|session| {
+                session
+                    .cold_ledger_mut(Surface::Desktop)
+                    .observe(&observed_id, observed_ordinal);
+            });
+            self.fold_entry_with_presentation(entry, presentation);
+        }
+        self.record_cold_desktop();
+    }
+
+    /// Legacy raw snapshot intake (used by the untouched final fallback path).
     fn intake_snapshot(&mut self, snapshot: SessionSnapshot) {
         for entry in &snapshot.entries {
             self.fold_entry(entry);
         }
     }
 
-    /// Fold one entry in as [`RefusalEntry::as_announced`] sees it (ADR-0088): the
-    /// `seen` watermark, the coalescer and its replay all work in announced counts,
-    /// which is the same number the prompt's signals carry, so a banner never
-    /// counts an attempt the prompt was told to ignore.
+    /// Fold one live raw entry: observe it under the live lock and consume the
+    /// current O(1) sparse-overlay presentation (miss = raw `Legacy` path).
     fn fold_entry(&mut self, entry: &RefusalEntry) {
+        let observed_id = entry.id.clone();
+        let observed_ordinal = Ordinal(entry.count);
+        let presentation = self.refusals.with_live(|session| {
+            session
+                .cold_ledger_mut(Surface::Desktop)
+                .observe(&observed_id, observed_ordinal);
+            session
+                .surface_presentation(Surface::Desktop, &observed_id)
+                .cloned()
+        });
+        self.fold_entry_with_presentation(entry, presentation);
+        self.record_cold_desktop();
+    }
+
+    fn fold_entry_with_presentation(
+        &mut self,
+        entry: &RefusalEntry,
+        presentation: Option<PresentedEntry>,
+    ) {
+        let Some(presented_entry) = presentation else {
+            self.fold_legacy_entry(entry);
+            return;
+        };
+        self.apply_presentation_entry(&entry.id, Some(presented_entry));
+    }
+
+    fn fold_legacy_entry(&mut self, entry: &RefusalEntry) {
         let entry = entry.as_announced();
         let entry = entry.as_ref();
         let known = self.seen.get(&entry.id).copied().unwrap_or(0);
@@ -957,6 +1410,14 @@ impl Driver {
                 .insert(entry.id.clone(), destination.clone());
             if self.allowances.answered(destination) {
                 // Answered elsewhere: the attempt is disposed of, not shown.
+                self.record_answer_receipt_for(
+                    &entry.id,
+                    Some(destination.clone()),
+                    AllowanceScope::Session,
+                    AnswerKind::AlreadyAnswered,
+                    Some(destination.clone()),
+                    false,
+                );
                 self.coalescer.on_answered_destination(destination);
                 return;
             }
@@ -965,8 +1426,6 @@ impl Driver {
             Some(destination) => match self.allowances.offer(destination) {
                 Ok(Offer::SessionOrProject) => EntryOffer::SessionOrProject,
                 Ok(Offer::ProjectNextLaunch) => EntryOffer::ProjectNextLaunch,
-                // A host proxy in use, or any other precondition failure: no
-                // grant could be offered, so the banner must say so.
                 Err(_) => EntryOffer::NotGrantableOrUnofferable,
             },
             None => EntryOffer::NotGrantableOrUnofferable,
@@ -975,22 +1434,626 @@ impl Driver {
             .on_entry(entry, destination, offer, std_now());
     }
 
-    fn apply_update(&mut self, update: Result<Update, broadcast::error::RecvError>) {
-        match update {
-            Ok(update) => {
-                if let Some(entry) = update.entry.as_deref() {
-                    self.fold_entry(entry);
+    /// Consume one exact sparse-overlay presentation for this Desktop driver.
+    fn apply_presentation_entry(&mut self, id: &str, entry: Option<PresentedEntry>) {
+        let Some(entry) = entry else {
+            return;
+        };
+        let version = (entry.view_gen, entry.cuts_epoch);
+        if self
+            .applied_versions
+            .get(id)
+            .is_some_and(|applied| version <= *applied)
+        {
+            return;
+        }
+        self.applied_versions.insert(id.to_owned(), version);
+        match entry.presentation {
+            RowPresentation::Legacy(raw) => self.fold_legacy_entry(&raw),
+            RowPresentation::Presented(presented) => {
+                self.fold_presented_row(id, &presented, entry.view_gen, entry.cuts_epoch)
+            }
+            RowPresentation::Quiet {
+                id: rid, reason, ..
+            } => {
+                self.retire_affected_row(&rid, Some(reason));
+            }
+            RowPresentation::Incomplete {
+                id: rid, reason, ..
+            } => {
+                self.mark_affected_incomplete(&rid, reason);
+            }
+        }
+    }
+
+    fn fold_presented_row(
+        &mut self,
+        id: &str,
+        presented: &crate::refusal::announcement::PresentedRow,
+        view_gen: crate::refusal::announcement::ViewGen,
+        cuts_epoch: crate::refusal::announcement::Epoch,
+    ) {
+        // Destination map keeps the raw-resolvable allowance (what a grant gate
+        // resolves); offer is actionable only when witness and raw agree and
+        // `LiveAllowances::offer` succeeds.
+        let destination = presented
+            .authority
+            .raw
+            .clone()
+            .or_else(|| presented.authority.witness.clone());
+        if let Some(destination) = &destination {
+            self.destinations.insert(id.to_owned(), destination.clone());
+        }
+        let offer = match &presented.authority.actionable {
+            Some(destination) => match self.allowances.offer(destination) {
+                Ok(Offer::SessionOrProject) => EntryOffer::SessionOrProject,
+                Ok(Offer::ProjectNextLaunch) => EntryOffer::ProjectNextLaunch,
+                Err(_) => EntryOffer::NotGrantableOrUnofferable,
+            },
+            None => EntryOffer::NotGrantableOrUnofferable,
+        };
+        self.coalescer.on_affected_presented(
+            &presented.row,
+            destination,
+            offer,
+            presented.lanes.clone(),
+            Some(presented.witness_ordinal),
+            Some(presented.witness.clone()),
+            view_gen,
+            cuts_epoch,
+            std_now(),
+        );
+        self.seen.insert(id.to_owned(), presented.row.count);
+    }
+
+    fn retire_affected_row(&mut self, id: &str, reason: Option<QuietReason>) {
+        self.seen.remove(id);
+        self.destinations.remove(id);
+        let reason = reason.unwrap_or(QuietReason::Cut);
+        if reason == QuietReason::Ignored {
+            self.retire_affected_row_ignored(id);
+            return;
+        }
+        self.coalescer.on_affected_quiet(id, reason, std_now());
+    }
+
+    fn retire_affected_row_ignored(&mut self, id: &str) {
+        let handed_off_post = self.pending.as_ref().is_some_and(|pending| {
+            pending.kind == OpKind::Post && pending.coverage.iter().any(|row| row.id == id)
+        });
+        let keep_context = handed_off_post || self.coalescer.entry_alerted(id);
+        self.coalescer
+            .on_affected_quiet_ignored(id, keep_context, std_now());
+    }
+
+    fn mark_affected_incomplete(&mut self, id: &str, reason: IncompleteReason) {
+        self.seen.remove(id);
+        self.destinations.remove(id);
+        self.coalescer.on_affected_incomplete(id);
+        let first = self.incomplete_notice.is_none();
+        if first {
+            self.incomplete_notice = Some(reason);
+        }
+        let id_owned = id.to_owned();
+        self.refusals.with_live(|session| {
+            let ledger = session.cold_ledger_mut(Surface::Desktop);
+            if ledger.overflow.is_none() {
+                ledger.overflow = Some(reason);
+            }
+            let _ = id_owned;
+        });
+    }
+
+    /// Refresh every affected row's fixed-declaration presentation under the live
+    /// lock after an exact ledger receipt/disposition update, then consume the
+    /// rebuilt presentations. Legacy unaffected rows are never derived.
+    fn refresh_affected_rows(&mut self, ids: &[String]) {
+        let now = std_now();
+        let mut updates: Vec<(String, Option<PresentedEntry>)> = Vec::new();
+        self.refusals.with_live(|session| {
+            for id in ids {
+                // Fixed-declaration affected rows derive from their ignored mark;
+                // active projected rows refresh after receipt/disposition changes
+                // (including a Prompt answer settling Desktop covered attempts).
+                let _ = session.refresh_affected_presentation(
+                    Surface::Desktop,
+                    id,
+                    now,
+                    crate::notify::coalesce::CUT_BACKSTOP,
+                );
+                if let Some(entry) = session.surface_presentation(Surface::Desktop, id).cloned() {
+                    updates.push((id.clone(), Some(entry)));
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {
+        });
+        let timings = crate::notify::coalesce::Timings::default();
+        for (id, entry) in updates {
+            // A zero-selected presentation caused by an unexpired wait is not a
+            // retirement: the coalescer's pending debt (and its exact deadline)
+            // must survive until promotion/expiry.
+            let waiting = self.coalescer.pending_waiting(&id, now, &timings);
+            if waiting
+                && matches!(
+                 entry.as_ref().map(|entry| &entry.presentation),
+                 Some(RowPresentation::Quiet {
+                 id: quiet_id,
+                 reason: QuietReason::AllExcluded,
+                                        ..
+                 }) if quiet_id == &id
+                )
+            {
+                continue;
+            }
+            self.apply_presentation_entry(&id, entry);
+        }
+        self.record_cold_desktop();
+    }
+
+    fn handle_signal(&mut self, signal: PromptSignal) {
+        if let Some(projection) = signal.projection()
+            && let Some((id, _)) = signal.identity()
+            && let Some(current) = self.coalescer.affected_view_gen(id)
+            && current != projection.view_gen
+        {
+            return;
+        }
+        let identity = signal.identity().map(|(id, _)| id.to_owned());
+        let current_op = identity
+            .as_ref()
+            .and_then(|id| self.coalescer.affected_coverage(id))
+            .and_then(|(_, op)| op);
+        match &signal {
+            PromptSignal::Answered {
+                entry_id,
+                count,
+                destination,
+                suppress_destination,
+                ..
+            } => {
+                let kind = if *suppress_destination {
+                    AnswerKind::StopAskingNever
+                } else {
+                    AnswerKind::CountScoped
+                };
+                let exact = self.prompt_answer_coverage(entry_id);
+                self.record_answer_receipt_with_coverage(
+                    entry_id,
+                    exact.as_ref(),
+                    Some(destination.clone()),
+                    AllowanceScope::Session,
+                    kind,
+                    Some(destination.clone()),
+                    *suppress_destination,
+                );
+                if let Some(coverage) = exact
+                    .clone()
+                    .or_else(|| self.coalescer.row_coverage(entry_id))
+                {
+                    let rows = self.journal_affected_rows(&[RowCoverage {
+                        id: entry_id.clone(),
+                        view_gen: ViewGen(0),
+                        cuts_epoch: Epoch(0),
+                        lanes: coverage,
+                    }]);
+                    if !rows.is_empty() {
+                        self.journal_transition(
+                            current_op,
+                            FinalTransition::Answer {
+                                coverage: rows,
+                                scope: AllowanceScope::Session,
+                                kind,
+                                op: current_op,
+                                destination: Some(destination.clone()),
+                            },
+                        );
+                        if *suppress_destination {
+                            self.journal_transition(
+                                current_op,
+                                FinalTransition::Suppress {
+                                    destination: destination.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+                let _ = count;
+            }
+            PromptSignal::AlreadyAnswered {
+                entry_id,
+                destination,
+                ..
+            } => {
+                let exact = self.prompt_answer_coverage(entry_id);
+                self.record_answer_receipt_with_coverage(
+                    entry_id,
+                    exact.as_ref(),
+                    Some(destination.clone()),
+                    AllowanceScope::Session,
+                    AnswerKind::AlreadyAnswered,
+                    Some(destination.clone()),
+                    false,
+                );
+                if let Some(coverage) = exact
+                    .clone()
+                    .or_else(|| self.coalescer.row_coverage(entry_id))
+                {
+                    let rows = self.journal_affected_rows(&[RowCoverage {
+                        id: entry_id.clone(),
+                        view_gen: ViewGen(0),
+                        cuts_epoch: Epoch(0),
+                        lanes: coverage,
+                    }]);
+                    if !rows.is_empty() {
+                        self.journal_transition(
+                            current_op,
+                            FinalTransition::Answer {
+                                coverage: rows,
+                                scope: AllowanceScope::Session,
+                                kind: AnswerKind::AlreadyAnswered,
+                                op: current_op,
+                                destination: Some(destination.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+            PromptSignal::Queued { entry_id, .. }
+            | PromptSignal::Cutting { entry_id, .. }
+            | PromptSignal::Shown { entry_id, .. }
+            | PromptSignal::Declined { entry_id, .. }
+            | PromptSignal::Baselined { entry_id, .. } => {
+                // Book dispositions are exact per-attempt transfers for projected
+                // signals only; legacy signals keep their existing consumer path.
+                if let Some(coverage) = signal
+                    .projection()
+                    .map(|projection| projection.coverage.clone())
+                {
+                    let wait = match &signal {
+                        PromptSignal::Queued { .. } => WaitDisposition::PromptQueued,
+                        PromptSignal::Cutting { observed_at, .. } => WaitDisposition::Cutting {
+                            deadline: *observed_at + crate::notify::coalesce::CUT_BACKSTOP,
+                        },
+                        PromptSignal::Shown { observed_at, .. } => WaitDisposition::Visible {
+                            deadline: *observed_at + crate::notify::coalesce::PROMPT_GRACE,
+                        },
+                        PromptSignal::Declined { .. } | PromptSignal::Baselined { .. } => {
+                            WaitDisposition::Immediate
+                        }
+                        _ => WaitDisposition::Immediate,
+                    };
+                    let ordinals = coverage_ordinals(&coverage);
+                    let id = entry_id.clone();
+                    self.refusals.with_live(|session| {
+                        if let Some(book) = session.book_mut() {
+                            book.set_disposition(Surface::Desktop, &id, &ordinals, wait);
+                        }
+                    });
+                    let rows = self.journal_affected_rows(&[RowCoverage {
+                        id: entry_id.clone(),
+                        view_gen: ViewGen(0),
+                        cuts_epoch: Epoch(0),
+                        lanes: coverage,
+                    }]);
+                    if !rows.is_empty() {
+                        self.journal_transition(
+                            current_op,
+                            FinalTransition::Disposition {
+                                surface: Surface::Desktop,
+                                coverage: rows,
+                                wait,
+                            },
+                        );
+                    }
+                }
+            }
+            PromptSignal::InputEnded { .. } => {}
+        }
+        // Exact affected answer coverage from the owner's Prompt receipt scopes
+        // settlement to admitted ordinals; standalone/legacy signals keep the
+        // existing count-scoped path.
+        let exact_answer = match &signal {
+            PromptSignal::Answered { entry_id, .. }
+            | PromptSignal::AlreadyAnswered { entry_id, .. }
+                if self.coalescer.entry_is_affected(entry_id) =>
+            {
+                self.prompt_answer_coverage(entry_id)
+            }
+            _ => None,
+        };
+        match (&signal, exact_answer) {
+            (
+                PromptSignal::Answered {
+                    entry_id,
+                    destination,
+                    suppress_destination,
+                    ..
+                },
+                Some(coverage),
+            ) => {
+                self.coalescer.on_answered_affected_exact(
+                    entry_id,
+                    &coverage,
+                    destination,
+                    *suppress_destination,
+                );
+                let _ = entry_id;
+            }
+            (PromptSignal::AlreadyAnswered { entry_id, .. }, Some(coverage)) => {
+                self.coalescer
+                    .on_already_answered_affected_exact(entry_id, &coverage);
+                let _ = entry_id;
+            }
+            _ => self.coalescer.on_prompt_signal(signal),
+        }
+        // Mirror the newly updated coalescer disposition into the ColdLedger
+        // before refreshing the fixed overlay so exact per-attempt waits come from
+        // the updated owner state.
+        self.record_cold_desktop();
+        if let Some(id) = identity {
+            self.refresh_affected_rows(&[id]);
+        }
+    }
+
+    /// Record one exact answer/decline receipt under the live lock from the
+    /// affected row's current exact coverage (or the legacy covered count).
+    fn record_answer_receipt_for(
+        &mut self,
+        entry_id: &str,
+        destination: Option<Allowance>,
+        scope: AllowanceScope,
+        kind: AnswerKind,
+        receipt_destination: Option<Allowance>,
+        suppress_destination: bool,
+    ) {
+        let coverage = self.coalescer.row_coverage(entry_id);
+        let op = self
+            .coalescer
+            .affected_coverage(entry_id)
+            .and_then(|(_, op)| op);
+        let Some(coverage) = coverage else {
+            return;
+        };
+        let ranges = match kind {
+            AnswerKind::AlreadyAnswered => {
+                if let Some(destination) = &destination {
+                    match destination {
+                        Allowance::Hostname(_) => coverage.name.ranges.clone(),
+                        Allowance::Address(_) => coverage.other.ranges.clone(),
+                    }
+                } else {
+                    coverage.ord_ranges()
+                }
+            }
+            _ => coverage.ord_ranges(),
+        };
+        let id = entry_id.to_owned();
+        let destination_clone = destination.clone();
+        self.refusals.with_live(|session| {
+            if kind == AnswerKind::AlreadyAnswered
+                && let (Some(destination), Some(book)) =
+                    (destination_clone.clone(), session.book_mut())
+            {
+                let lanes = match destination {
+                    Allowance::Hostname(_) => crate::refusal::announcement::LaneSet {
+                        name: crate::refusal::announcement::LaneCoverage {
+                            ranges: ranges.clone(),
+                        },
+                        other: Default::default(),
+                    },
+                    Allowance::Address(_) => crate::refusal::announcement::LaneSet {
+                        name: Default::default(),
+                        other: crate::refusal::announcement::LaneCoverage {
+                            ranges: ranges.clone(),
+                        },
+                    },
+                };
+                for surface in Surface::ALL {
+                    book.settle_answer_cross_surface(surface, &id, &lanes, op, scope, kind);
+                }
+            }
+            let ledger = session.cold_ledger_mut(Surface::Desktop);
+            if !ranges.is_empty() {
+                ledger.record_answer(&id, &ranges, op, scope, kind, receipt_destination.clone());
+            }
+            if kind == AnswerKind::AlreadyAnswered
+                && let Some(destination) = destination_clone.clone()
+            {
+                ledger.record_destination(DestinationReceiptKind::AlreadyAnswered, destination);
+            }
+            if suppress_destination && let Some(destination) = destination_clone.clone() {
+                ledger.record_destination(DestinationReceiptKind::NeverSuppressed, destination);
+            }
+        });
+    }
+
+    /// Exact answered coverage observed by the owner's Prompt ledger for this
+    /// row, mapped onto the Desktop row's current lane partition. Used to scope
+    /// affected answer signals to their admitted ordinals (a stale signal never
+    /// settles a newer incarnation).
+    fn prompt_answer_coverage(&self, entry_id: &str) -> Option<LaneSet> {
+        let id = entry_id.to_owned();
+        let ranges: Vec<crate::refusal::announcement::OrdRange> =
+            self.refusals.with_live(|session| {
+                session
+                    .cold_ledger(Surface::Prompt)
+                    .receipts(&id)
+                    .map(|receipts| {
+                        receipts
+                            .answered
+                            .iter()
+                            .flat_map(|receipt| receipt.ranges.iter().copied())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+        if ranges.is_empty() {
+            return None;
+        }
+        let current = self.coalescer.row_coverage(entry_id)?;
+        let mut exact = LaneSet::default();
+        for range in ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                let ordinal = Ordinal(n);
+                if current.name.contains(ordinal) {
+                    exact.name.union_interval(ordinal, ordinal);
+                } else if current.other.contains(ordinal) {
+                    exact.other.union_interval(ordinal, ordinal);
+                }
+                n += 1;
+            }
+        }
+        if exact.is_empty() { None } else { Some(exact) }
+    }
+
+    #[allow(clippy::too_many_arguments)] // exact receipt fields from the answer seam
+    fn record_answer_receipt_with_coverage(
+        &mut self,
+        entry_id: &str,
+        coverage_override: Option<&LaneSet>,
+        destination: Option<Allowance>,
+        scope: AllowanceScope,
+        kind: AnswerKind,
+        receipt_destination: Option<Allowance>,
+        suppress_destination: bool,
+    ) {
+        let coverage = coverage_override
+            .cloned()
+            .or_else(|| self.coalescer.row_coverage(entry_id));
+        let op = self
+            .coalescer
+            .affected_coverage(entry_id)
+            .and_then(|(_, op)| op);
+        let Some(coverage) = coverage else {
+            return;
+        };
+        let ranges = match kind {
+            AnswerKind::AlreadyAnswered => {
+                if let Some(destination) = &destination {
+                    match destination {
+                        Allowance::Hostname(_) => coverage.name.ranges.clone(),
+                        Allowance::Address(_) => coverage.other.ranges.clone(),
+                    }
+                } else {
+                    coverage.ord_ranges()
+                }
+            }
+            _ => coverage.ord_ranges(),
+        };
+        let id = entry_id.to_owned();
+        let destination_clone = destination.clone();
+        self.refusals.with_live(|session| {
+            let ledger = session.cold_ledger_mut(Surface::Desktop);
+            if !ranges.is_empty() {
+                ledger.record_answer(&id, &ranges, op, scope, kind, receipt_destination.clone());
+            }
+            if kind == AnswerKind::AlreadyAnswered
+                && let Some(destination) = destination_clone.clone()
+            {
+                ledger.record_destination(DestinationReceiptKind::AlreadyAnswered, destination);
+            }
+            if suppress_destination && let Some(destination) = destination_clone.clone() {
+                ledger.record_destination(DestinationReceiptKind::NeverSuppressed, destination);
+            }
+        });
+    }
+
+    fn apply_update(&mut self, update: UpdateSignal) {
+        match update {
+            UpdateSignal::Event(published) => {
+                let rev = match &published.payload {
+                    EventPayload::Update { raw, .. } => raw.rev,
+                    EventPayload::CutBatch { rev, .. } => rev.get(),
+                    EventPayload::Withdraw { rev, .. } => rev.get(),
+                    EventPayload::IgnoreBatch { rev, .. } => rev.get(),
+                };
+                self.reader_rev = self.reader_rev.max(Revision(rev));
+                self.reader_pub_seq = self.reader_pub_seq.max(published.pub_seq);
+                match published.payload {
+                    EventPayload::Update { raw, affected } => {
+                        let mut affected_ids = std::collections::HashSet::new();
+                        for change in affected {
+                            if change.surface == Surface::Desktop {
+                                affected_ids.insert(change.id.clone());
+                            }
+                            self.apply_row_change(change);
+                        }
+                        if let Some(entry) = raw.entry.as_deref()
+                            && !affected_ids.contains(&entry.id)
+                        {
+                            self.fold_entry(entry);
+                        }
+                    }
+                    EventPayload::CutBatch { changes, .. } => {
+                        for change in changes {
+                            self.apply_row_change(change);
+                        }
+                    }
+                    EventPayload::Withdraw {
+                        surface, changes, ..
+                    } => {
+                        if surface == Surface::Desktop {
+                            for change in changes {
+                                self.apply_row_change(change);
+                            }
+                        }
+                    }
+                    EventPayload::IgnoreBatch { changes, .. } => {
+                        for change in changes {
+                            self.apply_row_change(change);
+                        }
+                    }
+                }
+            }
+            UpdateSignal::Reconcile(snapshot) => {
+                self.reader_rev = snapshot.rev;
+                self.reader_pub_seq = snapshot.pub_seq;
+                self.reconcile_snapshot(&snapshot);
+            }
+            UpdateSignal::Lagged(missed) => {
+                let _ = missed;
                 // The wakeup list is incomplete, so the snapshot is the truth:
                 // recheck the answers first, then fold every entry from it.
                 self.recheck_answers();
-                let snapshot = self.refusals.snapshot();
-                self.intake_snapshot(snapshot);
+                let snapshot = self.refusals.snapshot_typed_for(Surface::Desktop);
+                self.reader_rev = snapshot.rev;
+                self.reader_pub_seq = snapshot.pub_seq;
+                self.intake_typed_snapshot(&snapshot, false);
             }
-            Err(broadcast::error::RecvError::Closed) => self.refusals_open = false,
+            UpdateSignal::Closed => self.refusals_open = false,
         }
+    }
+
+    /// Reconcile a replacement snapshot at its own `rev`/`epoch`/`pub_seq`:
+    /// fold only sparse affected presentations newer than what replay already
+    /// applied, never re-folding the raw snapshot over live state.
+    fn reconcile_snapshot(&mut self, snapshot: &crate::refusal::announcement::TypedSnapshot) {
+        let mut rows: Vec<(String, PresentedEntry)> = snapshot.surfaces[Surface::Desktop.index()]
+            .rows
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, entry) in rows {
+            self.apply_presentation_entry(&id, Some(entry));
+            self.record_cold_desktop();
+        }
+    }
+
+    fn apply_row_change(&mut self, change: RowChange) {
+        if change.surface != Surface::Desktop {
+            return;
+        }
+        let id = change.id;
+        let entry = PresentedEntry {
+            presentation: change.presentation,
+            view_gen: change.view_gen,
+            cuts_epoch: change.epoch,
+            coverage: change.coverage,
+            provenance: change.provenance,
+        };
+        self.apply_presentation_entry(&id, Some(entry));
+        self.record_cold_desktop();
     }
 
     /// One answers wakeup. The pump that follows it re-checks every destination
@@ -1000,10 +2063,28 @@ impl Driver {
         match answer {
             Ok(spelling) => match Allowance::parse(&spelling) {
                 Ok(destination) => {
+                    let ids: Vec<String> = self
+                        .coalescer
+                        .destination_snapshot()
+                        .into_iter()
+                        .filter(|(_, d)| d == &destination)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for id in &ids {
+                        self.record_answer_receipt_for(
+                            id,
+                            Some(destination.clone()),
+                            AllowanceScope::Session,
+                            AnswerKind::AlreadyAnswered,
+                            Some(destination.clone()),
+                            false,
+                        );
+                    }
                     self.coalescer.on_answered_destination(&destination);
+                    self.record_cold_desktop();
+                    self.refresh_affected_rows(&ids);
+                    self.record_cold_desktop();
                 }
-                // An answer this build cannot spell is one it cannot name:
-                // re-check the whole set rather than assume nothing was answered.
                 Err(_) => {
                     self.recheck_answers();
                 }
@@ -1026,10 +2107,25 @@ impl Driver {
             .map(|(id, destination)| (id.clone(), destination.clone()))
             .collect();
         let mut dropped = false;
+        let mut ids = Vec::new();
         for (id, destination) in answered {
+            self.record_answer_receipt_for(
+                &id,
+                Some(destination.clone()),
+                AllowanceScope::Session,
+                AnswerKind::AlreadyAnswered,
+                Some(destination.clone()),
+                false,
+            );
             self.coalescer.on_answered_destination(&destination);
             self.destinations.remove(&id);
+            ids.push(id);
             dropped = true;
+        }
+        if dropped {
+            self.record_cold_desktop();
+            self.refresh_affected_rows(&ids);
+            self.record_cold_desktop();
         }
         dropped
     }
@@ -1039,7 +2135,7 @@ impl Driver {
     fn drain_intake(&mut self) {
         loop {
             match self.signals.try_recv() {
-                Ok(signal) => self.coalescer.on_prompt_signal(signal),
+                Ok(signal) => self.handle_signal(signal),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.signals_open = false;
@@ -1061,18 +2157,172 @@ impl Driver {
             }
         }
         loop {
-            match self.refusals_rx.try_recv() {
-                Ok(update) => self.apply_update(Ok(update)),
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
-                    self.apply_update(Err(broadcast::error::RecvError::Lagged(missed)));
+            match self.refusals_rx.try_next() {
+                Ok(update) => self.apply_update(UpdateSignal::Event(update)),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
+                    self.apply_update(UpdateSignal::Lagged(missed));
                 }
-                Err(broadcast::error::TryRecvError::Closed) => {
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
                     self.refusals_open = false;
                     break;
                 }
             }
         }
+    }
+
+    // -- cold owner-visible state ------------------------------------
+
+    fn cold_desktop_snapshot_with(
+        &self,
+        session: &crate::refusal::SessionRefusals,
+        pending_op: Option<ColdPost>,
+    ) -> ColdDesktopState {
+        let mut desktop = ColdDesktopState::new();
+        desktop.pending = self
+            .coalescer
+            .cold_pending_map_with(&|id| session.attempt_history_len(id));
+        desktop.notified = self.coalescer.cold_notified_map();
+        desktop.destinations = self.destinations.clone();
+        desktop.acked = Some(match &self.acked {
+            AckedState::Absent => ColdAckPresence::Absent,
+            AckedState::Present { id } => ColdAckPresence::Present { id: id.clone() },
+            AckedState::Ambiguous => ColdAckPresence::Ambiguous,
+        });
+        desktop.pending_op = match pending_op {
+            Some(op) => Some(op),
+            None => self.pending.as_ref().and_then(|pending| {
+                if pending.kind == OpKind::Post {
+                    Some(ColdPost {
+                        op: pending.op,
+                        seq: pending.seq,
+                        kind: crate::refusal::announcement::OpKind::Post,
+                        banner_id: pending.expected_id.clone(),
+                        coverage: pending.coverage.clone(),
+                    })
+                } else {
+                    None
+                }
+            }),
+        };
+        desktop.early_signals = self.coalescer.cold_early_signals();
+        desktop.revision = self.coalescer.revision();
+        desktop.dirty = self.coalescer.dirty();
+        desktop.last_post_at = self.coalescer.last_post_at();
+        desktop
+    }
+
+    fn record_cold_desktop(&self) {
+        self.record_cold_desktop_with(None);
+    }
+
+    fn record_cold_desktop_with(&self, pending_op: Option<ColdPost>) {
+        self.refusals.with_live(|session| {
+            let state = self.cold_desktop_snapshot_with(session, pending_op);
+            crate::refusal::announcement::counters::LEDGER_STATE_UPDATES.bump();
+            let ledger = session.cold_ledger_mut(Surface::Desktop);
+            if let Some(desktop) = &mut ledger.desktop {
+                *desktop = state;
+            }
+        });
+    }
+
+    fn journal_affected_rows(&self, coverage: &[RowCoverage]) -> Vec<RowCoverage> {
+        let checks: Vec<(String, bool)> = self.refusals.with_live(|session| {
+            coverage
+                .iter()
+                .map(|row| {
+                    let overlay = session
+                        .surface_presentation(Surface::Desktop, &row.id)
+                        .is_some()
+                        || session
+                            .raw_entry_by_id(&row.id)
+                            .is_some_and(|entry| entry.ignored.is_some());
+                    (row.id.clone(), overlay)
+                })
+                .collect()
+        });
+        coverage
+            .iter()
+            .filter(|row| {
+                self.coalescer.entry_is_affected(&row.id)
+                    || checks.iter().any(|(id, overlay)| id == &row.id && *overlay)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn journal_transition(&self, op: Option<OpGen>, transition: FinalTransition) {
+        self.refusals.with_live(|session| {
+            session.record_final_transition(op, transition);
+        });
+    }
+
+    fn journal_post_commit(&self, coverage: &[RowCoverage], op: OpGen, seq: u64, banner: &str) {
+        let affected = self.journal_affected_rows(coverage);
+        if affected.is_empty() {
+            return;
+        }
+        self.journal_transition(
+            Some(op),
+            FinalTransition::Post {
+                coverage: affected,
+                op,
+                seq,
+                kind: crate::refusal::announcement::OpKind::Post,
+                banner_id: banner.to_owned(),
+            },
+        );
+    }
+
+    fn journal_ack(&self, coverage: &[RowCoverage], op: OpGen, seq: u64, banner: &str) {
+        let affected = self.journal_affected_rows(coverage);
+        if affected.is_empty() {
+            return;
+        }
+        self.journal_transition(
+            Some(op),
+            FinalTransition::Ack {
+                seq,
+                kind: crate::refusal::announcement::OpKind::Post,
+                banner_id: banner.to_owned(),
+                coverage: affected,
+            },
+        );
+    }
+
+    fn journal_release_unknown(
+        &self,
+        coverage: &[RowCoverage],
+        op: OpGen,
+        outcome: UnknownDeliveryOutcome,
+    ) {
+        let affected = self.journal_affected_rows(coverage);
+        if affected.is_empty() {
+            return;
+        }
+        let transition = match outcome {
+            UnknownDeliveryOutcome::AuthNotDetermined => FinalTransition::Release {
+                coverage: affected,
+                reason: ReleaseReason::AuthNotDetermined,
+                outcome: Some(outcome),
+            },
+            UnknownDeliveryOutcome::Denied => FinalTransition::Release {
+                coverage: affected,
+                reason: ReleaseReason::Denied,
+                outcome: Some(outcome),
+            },
+            UnknownDeliveryOutcome::ChildLost => FinalTransition::Release {
+                coverage: affected,
+                reason: ReleaseReason::ChildLost,
+                outcome: Some(outcome),
+            },
+            _ => FinalTransition::Failure {
+                coverage: affected,
+                outcome,
+            },
+        };
+        self.journal_transition(Some(op), transition);
     }
 
     // -- the loop -----------------------------------------------------------
@@ -1082,6 +2332,7 @@ impl Driver {
     async fn pump(&mut self) {
         let now = Instant::now();
         self.drain_intake();
+        self.refresh_active_pending_presentation();
         // A retry deadline is *consumed* by the pump that reaches it. Whatever
         // happens next — the operation runs, or posting is no longer allowed —
         // nothing is waiting on that instant any more, so a spent deadline can
@@ -1109,14 +2360,30 @@ impl Driver {
             self.op_timed_out().await;
             return;
         }
-        match self.desired(now) {
-            Some(DesiredState::Post {
-                payload,
-                included_ids,
-                revision,
-            }) => self.post(payload, included_ids, revision).await,
-            Some(DesiredState::None) => self.remove().await,
-            None => {}
+        let mut rounds = 0usize;
+        loop {
+            let desired = self.desired(now);
+            match desired {
+                Some(DesiredState::Post {
+                    payload,
+                    included_ids,
+                    revision,
+                    coverage,
+                    op,
+                }) => {
+                    rounds += 1;
+                    let outcome = self
+                        .post(payload, included_ids, revision, coverage, op)
+                        .await;
+                    if matches!(outcome, PostOutcome::Retry) && rounds < 8 {
+                        self.drain_intake();
+                        continue;
+                    }
+                }
+                Some(DesiredState::None) => self.remove().await,
+                None => {}
+            }
+            break;
         }
         if self.process == Process::Ready
             && self.pending.is_none()
@@ -1200,20 +2467,66 @@ impl Driver {
         };
         let (signals_open, answers_open) = (self.signals_open, self.answers_open);
         let (refusals_open, requests_open) = (self.refusals_open, self.requests_open);
-        tokio::select! {
-            // Answers before refusals, matching the subscription order: an
-            // answer always gets to speak before a refusal is considered.
-            biased;
-            request = receive_or_park(requests_open, &mut self.requests) => Tick::Finish(request),
-            answer = broadcast_or_park(answers_open, &mut self.answers) => Tick::Answer(answer),
-            signal = receive_or_park(signals_open, &mut self.signals) => Tick::Signal(signal),
-            update = broadcast_or_park(refusals_open, &mut self.refusals_rx) => Tick::Refusal(update),
-            event = self.client.next_event() => Tick::Event(event),
-            _ = timer => Tick::Timer,
+        #[cfg(test)]
+        let control_open = self.control_open;
+        #[cfg(test)]
+        let mut control_rx = if control_open {
+            self.control.take()
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let mut control_rx: Option<mpsc::UnboundedReceiver<DriverControl>> = None;
+        let control = async {
+            match control_rx.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let tick = tokio::select! {
+         // Answers before refusals, matching the subscription order: an
+         // answer always gets to speak before a refusal is considered.
+         biased;
+         request = receive_or_park(requests_open, &mut self.requests) => Tick::Finish(request),
+        control = control => Tick::Control(control),
+         answer = broadcast_or_park(answers_open, &mut self.answers) => Tick::Answer(answer),
+         signal = receive_or_park(signals_open, &mut self.signals) => Tick::Signal(signal),
+        update = reader_or_park(refusals_open, &mut self.refusals_rx) => Tick::Refusal(UpdateSignal::from_next(update)),
+         event = self.client.next_event() => Tick::Event(event),
+         _ = timer => Tick::Timer,
+               };
+        #[cfg(test)]
+        {
+            self.control = control_rx;
         }
+        tick
     }
 
     // -- operations ---------------------------------------------------------
+
+    /// Final one-shot spawn: unlike normal operation, a retry backoff left by
+    /// an unknown/failed Post in the capture-to-Finish gap must not suppress the
+    /// final reconciled Post. A Broken session still spawns nothing.
+    async fn ensure_spawn_final(&mut self) -> bool {
+        if self.process == Process::Ready && self.client.is_running() {
+            return true;
+        }
+        if self.process == Process::Broken {
+            return false;
+        }
+        match self.client.spawn().await {
+            Ok(()) => {
+                self.process = Process::Ready;
+                self.retry_at = None;
+                self.touch();
+                true
+            }
+            Err(_) => {
+                self.spawn_failed();
+                false
+            }
+        }
+    }
 
     /// Make sure a child is running. `false` means it is not (and this session
     /// has recorded why); the caller must not write anything.
@@ -1243,27 +2556,358 @@ impl Driver {
         }
     }
 
+    fn consume_live_presentations(&mut self, ids: &[String]) {
+        let updates: Vec<(String, Option<PresentedEntry>)> = self.refusals.with_live(|session| {
+            ids.iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        session.surface_presentation(Surface::Desktop, id).cloned(),
+                    )
+                })
+                .collect()
+        });
+        for (id, entry) in updates {
+            self.apply_presentation_entry(&id, entry);
+        }
+        self.record_cold_desktop();
+    }
+
+    fn release_post_op(
+        &mut self,
+        op: crate::refusal::announcement::OpGen,
+        coverage: &[RowCoverage],
+        _outcome: Option<crate::refusal::announcement::UnknownDeliveryOutcome>,
+    ) {
+        let coverage_owned = coverage.to_vec();
+        self.refusals.with_live(|session| {
+            if let Some(book) = session.book_mut() {
+                for row in &coverage_owned {
+                    book.release_post_failure(Surface::Desktop, &row.id, op, &row.lanes);
+                }
+                // Spawn failure/partial cancel happens before handoff: release the
+                // op's still-Staged attempts back to Owed with their retained wait.
+                book.release_op(Surface::Desktop, op);
+            }
+            let ledger = session.cold_ledger_mut(Surface::Desktop);
+            if let Some(desktop) = &mut ledger.desktop {
+                desktop.pending_op = None;
+            }
+        });
+        self.coalescer.on_post_failed(op, coverage);
+        // Clear pending_op in the ColdLedger before the exact re-derivation so
+        // the released attempts are owed again (not still InFlight).
+        self.record_cold_desktop();
+        let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+        self.refresh_affected_rows(&ids);
+    }
+
     async fn post(
         &mut self,
         payload: NotificationPayload,
         included_ids: Vec<String>,
         revision: u64,
-    ) {
+        coverage: Vec<RowCoverage>,
+        op: crate::refusal::announcement::OpGen,
+    ) -> PostOutcome {
         // A denied session stops posting (R6); a broken one has stopped trying.
         if self.denied || self.process == Process::Broken {
-            return;
+            return PostOutcome::Done;
+        }
+        let active_book = self
+            .refusals
+            .with_live(|session| session.projection_active());
+        let mut invalid = false;
+        if active_book {
+            let coverage_stage = coverage.clone();
+            self.refusals.with_live(|session| {
+                for row in &coverage_stage {
+                    if row.lanes.is_empty() {
+                        // Passive displayed context carries no new attempt to stage.
+                        continue;
+                    }
+                    if let Some(entry) = session
+                        .surface_presentation(Surface::Desktop, &row.id)
+                        .cloned()
+                    {
+                        match entry.presentation {
+                            RowPresentation::Presented(presented) => {
+                                if presented.lanes != row.lanes {
+                                    invalid = true;
+                                } else if let Some(book) = session.book_mut()
+                                    && book.stage(
+                                        Surface::Desktop,
+                                        &row.id,
+                                        op,
+                                        &row.lanes,
+                                        crate::refusal::announcement::FrameTag::Visible,
+                                    ) != crate::refusal::announcement::StageOutcome::Staged
+                                {
+                                    invalid = true;
+                                }
+                            }
+                            RowPresentation::Legacy(_) => {}
+                            RowPresentation::Quiet { .. } | RowPresentation::Incomplete { .. } => {
+                                invalid = true;
+                            }
+                        }
+                    }
+                }
+                if invalid && let Some(book) = session.book_mut() {
+                    book.release_op(Surface::Desktop, op);
+                }
+            });
+        }
+        if invalid {
+            let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+            self.coalescer.on_post_failed(op, &coverage);
+            self.consume_live_presentations(&ids);
+            return PostOutcome::Retry;
         }
         if !self.ensure_spawn().await {
-            return;
+            let affected = self.journal_affected_rows(&coverage);
+            if !affected.is_empty() {
+                self.journal_transition(
+                    Some(op),
+                    FinalTransition::Release {
+                        coverage: affected,
+                        reason: ReleaseReason::SpawnFailed,
+                        outcome: None,
+                    },
+                );
+            }
+            self.release_post_op(op, &coverage, None);
+            return PostOutcome::Done;
         }
         debug_assert_eq!(
             payload.id, self.banner_id,
             "one banner per session: the remove path names the same ID"
         );
-        self.seq += 1;
-        let seq = self.seq;
+        #[cfg(test)]
+        helper_test_gates::hit(helper_test_gates::Point::AfterStagingBeforeHandoff).await;
+
+        // Recheck every included row's current presentation via O(1) lookup
+        // after the spawn await (including a row staged Legacy that became
+        // affected during the wait). Unaffected Legacy rows pass unchanged.
+        let mut candidates: Vec<(String, LaneSet, Option<Allowance>, Option<Allowance>)> =
+            Vec::new();
+        let mut legacy_ids: Vec<String> = Vec::new();
+        let mut invalid = false;
+        let now_std = std_now();
+        self.refusals.with_live(|session| {
+            for row in &coverage {
+                if row.lanes.is_empty() {
+                    // Passive delivered context is not a handoff subject.
+                    continue;
+                }
+                let mut entry = session
+                    .surface_presentation(Surface::Desktop, &row.id)
+                    .cloned();
+                if let Some(e) = &entry
+                    && let RowPresentation::Presented(presented) = &e.presentation
+                {
+                    let agrees =
+                        session.raw_offer_agrees(&row.id, presented.authority.raw.as_ref());
+                    if (!agrees || presented.lanes != row.lanes) && !session.projection_active() {
+                        let _ = session.refresh_affected_presentation(
+                            Surface::Desktop,
+                            &row.id,
+                            now_std,
+                            crate::notify::coalesce::CUT_BACKSTOP,
+                        );
+                        entry = session
+                            .surface_presentation(Surface::Desktop, &row.id)
+                            .cloned();
+                    }
+                }
+                match entry.as_ref().map(|entry| &entry.presentation) {
+                    None => {
+                        if self.coalescer.entry_is_affected(&row.id) {
+                            invalid = true;
+                        } else {
+                            legacy_ids.push(row.id.clone());
+                        }
+                    }
+                    Some(RowPresentation::Legacy(_)) => {
+                        if self.coalescer.entry_is_affected(&row.id) {
+                            invalid = true;
+                        } else {
+                            legacy_ids.push(row.id.clone());
+                        }
+                    }
+                    Some(RowPresentation::Presented(presented)) => {
+                        let agrees =
+                            session.raw_offer_agrees(&row.id, presented.authority.raw.as_ref());
+                        if !agrees || presented.lanes != row.lanes {
+                            invalid = true;
+                        } else {
+                            candidates.push((
+                                row.id.clone(),
+                                presented.lanes.clone(),
+                                presented.authority.actionable.clone(),
+                                presented.authority.witness.clone(),
+                            ));
+                        }
+                    }
+                    Some(RowPresentation::Quiet { .. })
+                    | Some(RowPresentation::Incomplete { .. }) => {
+                        invalid = true;
+                    }
+                }
+            }
+        });
+        // Evaluate the locking `LiveAllowances::offer` outside the live lock:
+        // lock order is allowances state -> live lock, never the reverse.
+        let mut handoff: Vec<(String, LaneSet, Option<Allowance>)> = Vec::new();
+        for (id, lanes, actionable, witness) in candidates {
+            let offer_ok = actionable
+                .as_ref()
+                .is_none_or(|destination| self.allowances.offer(destination).is_ok());
+            if !offer_ok {
+                invalid = true;
+            } else {
+                // The authoritative-answer fence checks each covered attempt's
+                // canonical (witness) destination, never the raw aggregate that
+                // may belong to a settled lane; HTTP Other debt has no grantable
+                // destination and must not be blocked by a Name-lane answer.
+                handoff.push((id, lanes, actionable.or(witness)));
+            }
+        }
+        if invalid {
+            let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+            self.refusals.with_live(|session| {
+                if let Some(book) = session.book_mut() {
+                    book.release_op(Surface::Desktop, op);
+                }
+                for id in &ids {
+                    let _ = session.refresh_affected_presentation(
+                        Surface::Desktop,
+                        id,
+                        now_std,
+                        crate::notify::coalesce::CUT_BACKSTOP,
+                    );
+                }
+            });
+            self.coalescer.on_post_failed(op, &coverage);
+            self.consume_live_presentations(&ids);
+            self.record_cold_desktop();
+            return PostOutcome::Retry;
+        }
+
+        #[cfg(test)]
+        helper_test_gates::hit(helper_test_gates::Point::BeforeHandoffCommit).await;
+
+        // One locked handoff for every included row: authoritative-answer fence,
+        // row validation and the atomic batch commit happen under the same live
+        // lock before seq/send. Legacy-only posts take the same fence, so an
+        // ignore cannot land between recheck and send.
+        let destinations: Vec<Allowance> = handoff
+            .iter()
+            .filter_map(|(_, _, destination)| destination.clone())
+            .collect();
+        let handoff_commit = handoff.clone();
+        let legacy_commit = legacy_ids.clone();
+        let expected_lanes: Vec<(String, LaneSet)> = coverage
+            .iter()
+            .map(|row| (row.id.clone(), row.lanes.clone()))
+            .collect();
+        match fence_affected_handoff(&self.allowances, &self.refusals, &destinations, |session| {
+            for (id, lanes) in &expected_lanes {
+                if lanes.is_empty() {
+                    continue;
+                }
+                let entry = session.surface_presentation(Surface::Desktop, id);
+                if legacy_commit.iter().any(|legacy| legacy == id) {
+                    if entry.is_some_and(|entry| {
+                        !matches!(entry.presentation, RowPresentation::Legacy(_))
+                    }) {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(entry) = entry else {
+                    return false;
+                };
+                let RowPresentation::Presented(presented) = &entry.presentation else {
+                    return false;
+                };
+                if presented.lanes != *lanes
+                    || !session.raw_offer_agrees(id, presented.authority.raw.as_ref())
+                {
+                    return false;
+                }
+            }
+            let Some(book) = session.book_mut() else {
+                return true;
+            };
+            let rows: Vec<(String, LaneSet)> = handoff_commit
+                .iter()
+                .map(|(id, lanes, _)| (id.clone(), lanes.clone()))
+                .collect();
+            book.try_begin_handoff_rows(Surface::Desktop, op, &rows)
+        }) {
+            FenceOutcome::Answered => {
+                self.refusals.with_live(|session| {
+                    if let Some(book) = session.book_mut() {
+                        book.release_op(Surface::Desktop, op);
+                    }
+                });
+                self.coalescer.on_post_failed(op, &coverage);
+                for destination in &destinations {
+                    let ids: Vec<String> = self
+                        .coalescer
+                        .destination_snapshot()
+                        .into_iter()
+                        .filter(|(_, d)| d == destination)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for id in &ids {
+                        self.record_answer_receipt_for(
+                            id,
+                            Some(destination.clone()),
+                            AllowanceScope::Session,
+                            AnswerKind::AlreadyAnswered,
+                            Some(destination.clone()),
+                            false,
+                        );
+                    }
+                    self.coalescer.on_answered_destination(destination);
+                }
+                let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+                self.refresh_affected_rows(&ids);
+                return PostOutcome::Retry;
+            }
+            FenceOutcome::Committed(false) => {
+                self.refusals.with_live(|session| {
+                    if let Some(book) = session.book_mut() {
+                        book.release_op(Surface::Desktop, op);
+                    }
+                });
+                self.coalescer.on_post_failed(op, &coverage);
+                let ids: Vec<String> = coverage.iter().map(|row| row.id.clone()).collect();
+                self.refresh_affected_rows(&ids);
+                return PostOutcome::Retry;
+            }
+            FenceOutcome::Committed(true) => {}
+        }
+        #[cfg(test)]
+        helper_test_gates::hit(helper_test_gates::Point::AfterHandoffBeforeSend).await;
+
+        let seq = self.seq + 1;
         let command = HelperCommand::post(seq, &payload, &self.click);
         let expected_id = payload.id.clone();
+        self.coalescer.on_post_committed(op, &coverage);
+        self.journal_post_commit(&coverage, op, seq, &expected_id);
+        // Record the pending op with exact coverage/op/seq/kind under the live
+        // lock before `client.send`.
+        self.record_cold_desktop_with(Some(ColdPost {
+            op,
+            seq,
+            kind: crate::refusal::announcement::OpKind::Post,
+            banner_id: expected_id.clone(),
+            coverage: coverage.clone(),
+        }));
+        self.seq = seq;
         match self.client.send(&command).await {
             Ok(()) => {
                 self.banner_id = payload.id;
@@ -1273,13 +2917,20 @@ impl Driver {
                     kind: OpKind::Post,
                     expected_id,
                     post: Some((revision, included_ids)),
+                    op,
+                    coverage,
                     deadline: Instant::now() + OP_ACK_TIMEOUT,
                 });
             }
             // A write error leaves the outcome unknown, and the child is not
             // trusted with the next operation.
-            Err(_) => self.op_failed().await,
+            Err(_) => {
+                self.journal_release_unknown(&coverage, op, UnknownDeliveryOutcome::WriteError);
+                self.release_post_op(op, &coverage, Some(UnknownDeliveryOutcome::WriteError));
+                self.op_failed().await;
+            }
         }
+        PostOutcome::Done
     }
 
     async fn remove(&mut self) {
@@ -1300,6 +2951,8 @@ impl Driver {
                             kind: OpKind::Remove,
                             expected_id,
                             post: None,
+                            op: crate::refusal::announcement::OpGen(0),
+                            coverage: Vec::new(),
                             deadline: Instant::now() + OP_ACK_TIMEOUT,
                         });
                     }
@@ -1358,6 +3011,7 @@ impl Driver {
         } else {
             self.acked = AckedState::Ambiguous;
         }
+        self.record_cold_desktop();
         self.touch();
     }
 
@@ -1375,8 +3029,29 @@ impl Driver {
     /// The op in flight was never acknowledged: its outcome is unknown, and the
     /// helper is replaced rather than trusted.
     async fn op_timed_out(&mut self) {
-        self.pending = None;
+        let pending = self.pending.take();
+        self.release_pending_unknown(
+            pending,
+            crate::refusal::announcement::UnknownDeliveryOutcome::Timeout,
+        );
         self.op_failed().await;
+    }
+
+    /// Release an abandoned pending op as an unknown outcome: affected attempts
+    /// return to postable `Owed` (or `Excluded` at a cut floor), never settle.
+    fn release_pending_unknown(
+        &mut self,
+        pending: Option<PendingOp>,
+        outcome: crate::refusal::announcement::UnknownDeliveryOutcome,
+    ) {
+        if let Some(pending) = pending
+            && pending.kind == OpKind::Post
+        {
+            self.journal_release_unknown(&pending.coverage, pending.op, outcome);
+            self.release_post_op(pending.op, &pending.coverage, Some(outcome));
+        } else {
+            self.record_cold_desktop();
+        }
     }
 
     async fn op_failed(&mut self) {
@@ -1445,6 +3120,10 @@ impl Driver {
                     // The helper named a banner this driver did not write: it
                     // cannot say what is showing, so this is a protocol failure
                     // on the existing counter, never a silent accept (F4).
+                    self.release_pending_unknown(
+                        Some(pending),
+                        crate::refusal::announcement::UnknownDeliveryOutcome::BadSeqOrId,
+                    );
                     self.ack_failed().await;
                     if denied {
                         self.deny();
@@ -1455,14 +3134,86 @@ impl Driver {
                 if ok {
                     self.failures = 0;
                     self.retry_at = None;
+                    if let Some((revision, included_ids)) = pending.post {
+                        let acked_at = std_now();
+                        self.coalescer.on_post_acked_exact(
+                            &included_ids,
+                            revision,
+                            acked_at,
+                            pending.op,
+                            pending.seq,
+                            crate::refusal::announcement::OpKind::Post,
+                            &id,
+                            &pending.coverage,
+                        );
+                    }
+                    self.journal_ack(&pending.coverage, pending.op, pending.seq, &id);
+                    // Record the exact completed-Post receipt (covered ordinals,
+                    // op/seq/kind/banner) and update Book/overlay under the live
+                    // lock before local ack mutation; presence is not coverage.
+                    let rows = pending.coverage.clone();
+                    let op = pending.op;
+                    let seq_num = pending.seq;
+                    let banner = id.clone();
+                    let mut overlay_updates: Vec<(String, Option<PresentedEntry>)> = Vec::new();
+                    let now_std = std_now();
+                    self.refusals.with_live(|session| {
+                        let mut state_before = self.cold_desktop_snapshot_with(session, None);
+                        state_before.acked = Some(ColdAckPresence::Present { id: id.clone() });
+                        for row in &rows {
+                            let ranges = row.lanes.ord_ranges();
+                            if !ranges.is_empty() {
+                                session.cold_ledger_mut(Surface::Desktop).record_post_acked(
+                                    &row.id,
+                                    &ranges,
+                                    op,
+                                    seq_num,
+                                    crate::refusal::announcement::OpKind::Post,
+                                    &banner,
+                                );
+                            }
+                            if let Some(book) = session.book_mut() {
+                                book.settle_post_ack(Surface::Desktop, &row.id, op, &row.lanes);
+                            }
+                        }
+                        let ledger = session.cold_ledger_mut(Surface::Desktop);
+                        if let Some(desktop) = &mut ledger.desktop {
+                            *desktop = state_before;
+                        }
+                        for row in &rows {
+                            let affected = session
+                                .raw_entry_by_id(&row.id)
+                                .is_some_and(|entry| entry.ignored.is_some());
+                            if affected {
+                                let _ = session.refresh_affected_presentation(
+                                    Surface::Desktop,
+                                    &row.id,
+                                    now_std,
+                                    crate::notify::coalesce::CUT_BACKSTOP,
+                                );
+                                overlay_updates.push((
+                                    row.id.clone(),
+                                    session
+                                        .surface_presentation(Surface::Desktop, &row.id)
+                                        .cloned(),
+                                ));
+                            }
+                        }
+                    });
                     self.acked = AckedState::Present { id: id.clone() };
                     self.banner_id = id;
-                    if let Some((revision, included_ids)) = pending.post {
-                        self.coalescer
-                            .on_post_acked(&included_ids, revision, std_now());
+                    for (row_id, entry) in overlay_updates {
+                        if entry.is_some() {
+                            self.apply_presentation_entry(&row_id, entry);
+                        }
                     }
+                    self.record_cold_desktop();
                 } else {
                     // The helper could not add it: what is showing is unknown.
+                    self.release_pending_unknown(
+                        Some(pending),
+                        crate::refusal::announcement::UnknownDeliveryOutcome::WriteError,
+                    );
                     self.ack_failed().await;
                 }
                 if denied {
@@ -1485,6 +3236,7 @@ impl Driver {
                     self.retry_at = None;
                     self.acked = AckedState::Absent;
                     self.coalescer.on_remove_acked();
+                    self.record_cold_desktop();
                 } else {
                     self.ack_failed().await;
                 }
@@ -1527,7 +3279,11 @@ impl Driver {
     fn deny(&mut self) {
         self.denied = true;
         // Nothing owed can still be posted, so no operation may stay in flight.
-        self.pending = None;
+        let pending = self.pending.take();
+        self.release_pending_unknown(
+            pending,
+            crate::refusal::announcement::UnknownDeliveryOutcome::Denied,
+        );
         self.notifications_off.fire(None);
     }
 
@@ -1555,14 +3311,22 @@ impl Driver {
     /// one.
     fn authorization(&mut self, pending: bool) {
         self.auth_pending = pending;
-        if pending && self.pending.take().is_some() {
-            self.acked = AckedState::Ambiguous;
+        if pending {
+            let taken = self.pending.take();
+            if taken.is_some() {
+                self.acked = AckedState::Ambiguous;
+                self.release_pending_unknown(
+                    taken,
+                    crate::refusal::announcement::UnknownDeliveryOutcome::AuthNotDetermined,
+                );
+            }
         }
     }
 
     /// The child went away without being asked to.
     async fn child_lost(&mut self) {
-        let in_flight = self.pending.take().is_some();
+        let taken = self.pending.take();
+        let in_flight = taken.is_some();
         // The dialog went away with the child, so the phase is re-learned from the
         // next spawn's `auth` rather than held against a helper that is not there
         // (fail-open: nothing may gate posting for ever).
@@ -1572,6 +3336,10 @@ impl Driver {
         // still describes the banner Notification Center is showing.
         if in_flight {
             self.acked = AckedState::Ambiguous;
+            self.release_pending_unknown(
+                taken,
+                crate::refusal::announcement::UnknownDeliveryOutcome::ChildLost,
+            );
         }
         self.failures += 1;
         self.stopped();
@@ -1591,35 +3359,286 @@ impl Driver {
         //    out) before the final one is written.
         self.settle_in_flight().await;
         if let FinishPlan::Session { snapshot, status } = request.plan {
-            // 2. The final snapshot, folded against the authoritative answer set.
-            self.recheck_answers();
-            self.intake_snapshot(snapshot);
-            self.recheck_answers();
-            // 3. The documented exception to flood control, and only when the
-            //    record that claims durability actually landed (R9). No remove: a
-            //    banner that is already delivered stays clickable as an `ended`
-            //    session.
-            if status == FinalWriteStatus::Persisted
-                && !self.denied
-                // A dialog still up would fail the post, so the teardown obeys the
-                // same silence as the rest of the phase.
-                && !self.auth_pending
-                && let Some(DesiredState::Post {
-                    payload,
-                    included_ids,
-                    revision,
-                }) = self
-                    .coalescer
-                    .on_session_end(std_now(), self.acked.maybe_present())
-            {
-                self.post(payload, included_ids, revision).await;
-                self.settle_in_flight().await;
+            // 2. Under the live lock take the frozen carrier + post-settle
+            // journal (never a pre-settle clone), so step-1 transitions are
+            // replayed and a settled/timed-out survivor is not frozen InFlight.
+            let (carrier, journal) = self
+                .refusals
+                .with_live(|session| session.final_carrier_and_journal());
+            if let (Some(carrier), Some(journal)) = (carrier, journal) {
+                self.finish_typed(snapshot, status, carrier, journal).await;
+            } else {
+                // Legacy tests that call NotifierHandle::finish directly keep the
+                // untouched raw fold path byte/order-identical.
+                self.recheck_answers();
+                self.intake_snapshot(snapshot);
+                self.recheck_answers();
+                if status == FinalWriteStatus::Persisted
+                    && !self.denied
+                    && !self.auth_pending
+                    && let Some(DesiredState::Post {
+                        payload,
+                        included_ids,
+                        revision,
+                        coverage,
+                        op,
+                    }) = self
+                        .coalescer
+                        .on_session_end(std_now(), self.acked.maybe_present())
+                {
+                    self.post(payload, included_ids, revision, coverage, op)
+                        .await;
+                    self.settle_in_flight().await;
+                }
             }
         }
         // 4. Quit, wait, kill and reap.
         self.client.graceful_close(QUIT_WAIT).await;
         self.process = Process::Idle;
         let _ = request.done.send(());
+    }
+
+    fn intake_snapshot_excluding(&mut self, snapshot: &SessionSnapshot, exclude: &[String]) {
+        for entry in &snapshot.entries {
+            if exclude.iter().any(|id| id == &entry.id) {
+                continue;
+            }
+            self.fold_entry(entry);
+        }
+    }
+
+    fn reconcile_final_affected(
+        &mut self,
+        reconciled: &ReconciledFinal,
+        carrier: &FinalCarrier,
+        finish_now: std::time::Instant,
+    ) {
+        let timings = Timings::default();
+        for row in &reconciled.rows {
+            if row.surface != Surface::Desktop {
+                continue;
+            }
+            let selected: Vec<(Ordinal, ReconciledAttempt)> = row
+                .attempts
+                .iter()
+                .filter(|(_, attempt)| {
+                    matches!(attempt.state, FrozenState::Owed)
+                        && attempt.wait.postable(finish_now, timings.cut_backstop)
+                })
+                .map(|(ordinal, attempt)| (*ordinal, attempt.clone()))
+                .collect();
+            if selected.is_empty() {
+                // Final compose uses only reconciled postable owed attempts; a
+                // delivered/cut/unexpired row contributes no final post body.
+                self.coalescer
+                    .on_affected_quiet(&row.id, QuietReason::Cut, finish_now);
+                continue;
+            }
+            let raw = self
+                .refusals
+                .with_live(|session| session.raw_entry_by_id(&row.id).cloned());
+            let Some(raw) = raw else {
+                continue;
+            };
+            let raw_allowance = grantable_destination(&raw).ok();
+            let Some(witness) = selected.last().cloned() else {
+                continue;
+            };
+            let first_ms = selected
+                .first()
+                .map(|(_, attempt)| attempt.facts.observed_ms)
+                .unwrap_or(witness.1.facts.observed_ms);
+            let witness_allowance = if matches!(witness.1.lane, LaneKey::Name(_)) {
+                witness
+                    .1
+                    .facts
+                    .name
+                    .as_ref()
+                    .and_then(|name| Allowance::parse(&name.name).ok())
+            } else {
+                None
+            };
+            if let Some(destination) = &witness_allowance
+                && reconciled.suppressed.contains(destination)
+            {
+                self.coalescer
+                    .on_affected_quiet(&row.id, QuietReason::Cut, finish_now);
+                continue;
+            }
+            let mut lanes = LaneSet::default();
+            for (ordinal, attempt) in &selected {
+                match attempt.lane {
+                    LaneKey::Name(_) => lanes.name.union_interval(*ordinal, *ordinal),
+                    LaneKey::Other => lanes.other.union_interval(*ordinal, *ordinal),
+                }
+            }
+            let mut entry = raw.clone();
+            entry.count = selected.len() as u64;
+            entry.ignored = None;
+            entry.first_ms = first_ms;
+            entry.last_ms = witness.1.facts.observed_ms;
+            entry.last_site = witness.1.facts.site.clone();
+            entry.last_ip = witness.1.facts.ip;
+            entry.name = witness.1.facts.name.clone();
+            entry.last_revision = witness.1.facts.policy_revision;
+            let actionable = match (&witness_allowance, &raw_allowance) {
+                (Some(witness), Some(raw)) if witness == raw => Some(witness.clone()),
+                _ => None,
+            };
+            let offer = match &actionable {
+                Some(destination) => match self.allowances.offer(destination) {
+                    Ok(Offer::SessionOrProject) => EntryOffer::SessionOrProject,
+                    Ok(Offer::ProjectNextLaunch) => EntryOffer::ProjectNextLaunch,
+                    Err(_) => EntryOffer::NotGrantableOrUnofferable,
+                },
+                None => EntryOffer::NotGrantableOrUnofferable,
+            };
+            let destination = raw_allowance.or(witness_allowance);
+            self.coalescer.on_affected_final(
+                &entry,
+                destination,
+                offer,
+                lanes,
+                Some(witness.0),
+                Some(witness.1.facts.clone()),
+                ViewGen(0),
+                carrier.capture.epoch,
+                finish_now,
+            );
+        }
+    }
+
+    async fn finish_typed(
+        &mut self,
+        snapshot: SessionSnapshot,
+        status: FinalWriteStatus,
+        carrier: FinalCarrier,
+        journal: FinalJournal,
+    ) {
+        let affected_ids: Vec<String> = carrier
+            .rows
+            .iter()
+            .filter(|row| row.surface == Surface::Desktop)
+            .map(|row| row.id.clone())
+            .collect();
+        // Legacy fold order preserved for unaffected rows; affected IDs are
+        // excluded from the raw cumulative fold.
+        self.recheck_answers();
+        self.intake_snapshot_excluding(&snapshot, &affected_ids);
+        self.recheck_answers();
+        let finish_now = std_now();
+        match apply_final_journal(&carrier, &journal) {
+            Ok(reconciled) => {
+                self.reconcile_final_affected(&reconciled, &carrier, finish_now);
+                self.record_cold_desktop();
+                if status == FinalWriteStatus::Persisted
+                    && !self.denied
+                    && !self.auth_pending
+                    && let Some(DesiredState::Post {
+                        payload,
+                        included_ids,
+                        revision,
+                        coverage,
+                        op,
+                    }) = self
+                        .coalescer
+                        .on_session_end(finish_now, self.acked.maybe_present())
+                {
+                    self.post_final(payload, included_ids, revision, coverage, op)
+                        .await;
+                    self.settle_in_flight().await;
+                }
+            }
+            Err(reason) => {
+                if self.incomplete_notice.is_none() {
+                    self.incomplete_notice = Some(reason);
+                }
+                self.refusals.with_live(|session| {
+                    session.note_incomplete(reason);
+                });
+                for id in &affected_ids {
+                    self.coalescer.on_affected_incomplete(id);
+                }
+                self.record_cold_desktop();
+                if status == FinalWriteStatus::Persisted
+                    && !self.denied
+                    && !self.auth_pending
+                    && let Some(DesiredState::Post {
+                        payload,
+                        included_ids,
+                        revision,
+                        coverage,
+                        op,
+                    }) = self
+                        .coalescer
+                        .on_session_end(finish_now, self.acked.maybe_present())
+                {
+                    self.post_final(payload, included_ids, revision, coverage, op)
+                        .await;
+                    self.settle_in_flight().await;
+                }
+            }
+        }
+    }
+
+    /// Final post: the reconciled payload is already composed; no spawn
+    /// recheck/handoff re-derivation and never a final Remove.
+    async fn post_final(
+        &mut self,
+        payload: NotificationPayload,
+        included_ids: Vec<String>,
+        revision: u64,
+        coverage: Vec<RowCoverage>,
+        op: OpGen,
+    ) {
+        if self.denied || self.process == Process::Broken {
+            return;
+        }
+        // Only the affected final path bypasses a gap failure's retry backoff;
+        // legacy-only final posts keep the existing spawn/backoff behavior.
+        let affected_final = coverage
+            .iter()
+            .any(|row| self.coalescer.entry_is_affected(&row.id));
+        let spawned = if affected_final {
+            self.ensure_spawn_final().await
+        } else {
+            self.ensure_spawn().await
+        };
+        if !spawned {
+            return;
+        }
+        let seq = self.seq + 1;
+        let expected_id = payload.id.clone();
+        self.coalescer.on_post_committed(op, &coverage);
+        self.journal_post_commit(&coverage, op, seq, &expected_id);
+        self.record_cold_desktop_with(Some(ColdPost {
+            op,
+            seq,
+            kind: crate::refusal::announcement::OpKind::Post,
+            banner_id: expected_id.clone(),
+            coverage: coverage.clone(),
+        }));
+        self.seq = seq;
+        let command = HelperCommand::post(seq, &payload, &self.click);
+        match self.client.send(&command).await {
+            Ok(()) => {
+                self.banner_id = payload.id;
+                self.touch();
+                self.pending = Some(PendingOp {
+                    seq,
+                    kind: OpKind::Post,
+                    expected_id,
+                    post: Some((revision, included_ids)),
+                    op,
+                    coverage,
+                    deadline: Instant::now() + OP_ACK_TIMEOUT,
+                });
+            }
+            Err(_) => {
+                self.release_post_op(op, &coverage, Some(UnknownDeliveryOutcome::WriteError));
+                self.op_failed().await;
+            }
+        }
     }
 
     /// Wait for the operation in flight, bounded by its own deadline.
@@ -1648,6 +3667,16 @@ impl Driver {
     }
 }
 
+/// `pending` for a closed reader, so a closed channel cannot spin a `select!`
+/// branch.
+async fn reader_or_park(open: bool, reader: &mut Reader) -> ReaderNext {
+    if open {
+        reader.next().await
+    } else {
+        std::future::pending().await
+    }
+}
+
 /// `pending()` for a closed channel, so a closed receiver cannot spin a
 /// `select!` branch.
 async fn receive_or_park<T>(open: bool, receiver: &mut mpsc::UnboundedReceiver<T>) -> Option<T> {
@@ -1666,6 +3695,37 @@ async fn broadcast_or_park<T: Clone>(
         receiver.recv().await
     } else {
         std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod helper_test_gates {
+    use crate::test_fixtures::gates::{AsyncGate, AsyncRegistry, arm_async, hit_async};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        AfterStagingBeforeHandoff,
+        BeforeHandoffCommit,
+        AfterHandoffBeforeSend,
+    }
+
+    static GATES: AsyncRegistry<Point> = Mutex::new(Vec::new());
+
+    // Keyed by the test thread: #[tokio::test] driver tasks run on the same
+    // current-thread runtime, so parallel tests arming the same point never block
+    // each other's driver.
+    fn thread_target() -> String {
+        format!("{:?}", std::thread::current().id())
+    }
+
+    pub(crate) fn arm(point: Point) -> Arc<AsyncGate> {
+        arm_async(&GATES, point, Some(&thread_target()))
+    }
+
+    pub(crate) async fn hit(point: Point) {
+        let target = thread_target();
+        hit_async(&GATES, point, Some(&target)).await;
     }
 }
 

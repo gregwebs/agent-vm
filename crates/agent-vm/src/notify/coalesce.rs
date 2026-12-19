@@ -10,10 +10,14 @@
 // Phase 4's driver is this module's first caller: that is when this goes.
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::egress_policy::Allowance;
+use crate::refusal::announcement::{
+    AttemptEvidence, ColdNotifiedRow, ColdPendingAttempt, ColdPendingRow, Epoch, LaneKey, LaneSet,
+    OpGen, OpKind, Ordinal, QuietReason, RowCoverage, ViewGen, WaitDisposition,
+};
 use crate::refusal::{Kind, MAX_ENTRIES_PER_SESSION, RefusalEntry, SessionId};
 
 /// #494's grace: how long a visible question has before the banner posts.
@@ -87,6 +91,16 @@ pub(crate) enum EntryOffer {
     NotGrantableOrUnofferable,
 }
 
+/// Internal projected-signal identity (#915): exact presentation view
+/// generation, operation generation and covered ordinals. Legacy signals carry
+/// `None` and keep the count-based matching unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SignalProjection {
+    pub(crate) view_gen: ViewGen,
+    pub(crate) op: OpGen,
+    pub(crate) coverage: LaneSet,
+}
+
 /// One sequenced prompt lifecycle signal: attempt identity, count, and the
 /// monotonic instant the relay observed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +111,7 @@ pub(crate) enum PromptSignal {
         entry_id: String,
         count: u64,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// The prompt accepted the attempt into its waiting queue. It starts no
     /// timer, so it cannot age into a visible question across a release gap.
@@ -104,6 +119,7 @@ pub(crate) enum PromptSignal {
         entry_id: String,
         count: u64,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// The head of the queue began `Cutting`/`Entering`/`Confirming`: the
     /// backstop starts here.
@@ -111,6 +127,7 @@ pub(crate) enum PromptSignal {
         entry_id: String,
         count: u64,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// `Relay::become_visible` (the cursor-position reply, or the 1 s fallback):
     /// the full grace starts here unless the backstop already posted. The
@@ -119,6 +136,7 @@ pub(crate) enum PromptSignal {
         entry_id: String,
         count: u64,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// The prompt cannot show this attempt: unofferable/host proxy, overflow,
     /// settling, VT unknown, too small (below 40×19, at the cut, on resize or on
@@ -127,6 +145,7 @@ pub(crate) enum PromptSignal {
         entry_id: String,
         count: u64,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// Already answered in `LiveAllowances`. Never a `Declined`: it is a real
     /// answer, so it must not read as "the prompt could not ask".
@@ -135,6 +154,7 @@ pub(crate) enum PromptSignal {
         count: u64,
         destination: Allowance,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// The operator submitted an answer: a line (`s`/`session`, `p`/`project`,
     /// `d`/`deny`, empty), Esc or Ctrl-C, or `n`/`never`. Typing, Backspace, an
@@ -149,6 +169,7 @@ pub(crate) enum PromptSignal {
         destination: Allowance,
         suppress_destination: bool,
         observed_at: Instant,
+        projection: Option<SignalProjection>,
     },
     /// Host terminal input ended (`relay::input_ended`): promote the interrupted
     /// and queued attempts, and switch future attempts to [`PromptMode::Immediate`].
@@ -156,8 +177,21 @@ pub(crate) enum PromptSignal {
 }
 
 impl PromptSignal {
+    pub(crate) fn projection(&self) -> Option<&SignalProjection> {
+        match self {
+            Self::Baselined { projection, .. }
+            | Self::Queued { projection, .. }
+            | Self::Cutting { projection, .. }
+            | Self::Shown { projection, .. }
+            | Self::Declined { projection, .. }
+            | Self::AlreadyAnswered { projection, .. }
+            | Self::Answered { projection, .. } => projection.as_ref(),
+            Self::InputEnded { .. } => None,
+        }
+    }
+
     /// The attempt this signal is about, for the signals that name one.
-    fn identity(&self) -> Option<(&str, u64)> {
+    pub(crate) fn identity(&self) -> Option<(&str, u64)> {
         match self {
             Self::Baselined {
                 entry_id, count, ..
@@ -216,6 +250,128 @@ impl AttemptDisposition {
     }
 }
 
+fn wait_deadline(wait: WaitDisposition, timings: &Timings) -> Option<Instant> {
+    match wait {
+        WaitDisposition::Immediate | WaitDisposition::PromptQueued => None,
+        WaitDisposition::AwaitingSignal { since } => Some(since + timings.cut_backstop),
+        WaitDisposition::Cutting { deadline } | WaitDisposition::Visible { deadline } => {
+            Some(deadline)
+        }
+    }
+}
+
+fn wait_from_disposition(disposition: AttemptDisposition) -> WaitDisposition {
+    match disposition {
+        AttemptDisposition::AwaitingSignal { since } => WaitDisposition::AwaitingSignal { since },
+        AttemptDisposition::Queued => WaitDisposition::PromptQueued,
+        AttemptDisposition::Cutting { deadline } => WaitDisposition::Cutting { deadline },
+        AttemptDisposition::Visible { deadline } => WaitDisposition::Visible { deadline },
+    }
+}
+
+fn disposition_from_wait(wait: WaitDisposition) -> AttemptDisposition {
+    match wait {
+        WaitDisposition::Immediate => AttemptDisposition::AwaitingSignal {
+            since: Instant::now(),
+        },
+        WaitDisposition::PromptQueued => AttemptDisposition::Queued,
+        WaitDisposition::AwaitingSignal { since } => AttemptDisposition::AwaitingSignal { since },
+        WaitDisposition::Cutting { deadline } => AttemptDisposition::Cutting { deadline },
+        WaitDisposition::Visible { deadline } => AttemptDisposition::Visible { deadline },
+    }
+}
+
+/// Enumerate the concrete admitted ordinals in a lane set with their lane.
+fn coverage_attempts(
+    coverage: &LaneSet,
+    wait: WaitDisposition,
+    canonical: Option<&crate::egress_hostname::CanonicalHostname>,
+) -> BTreeMap<Ordinal, AttemptDebt> {
+    let mut attempts = BTreeMap::new();
+    for range in &coverage.name.ranges {
+        let mut n = range.lo.get();
+        while n <= range.hi.get() {
+            attempts.insert(
+                Ordinal(n),
+                AttemptDebt {
+                    wait,
+                    lane: match canonical {
+                        Some(canonical) => LaneKey::Name(canonical.clone()),
+                        None => LaneKey::Other,
+                    },
+                },
+            );
+            n += 1;
+        }
+    }
+    for range in &coverage.other.ranges {
+        let mut n = range.lo.get();
+        while n <= range.hi.get() {
+            attempts.insert(
+                Ordinal(n),
+                AttemptDebt {
+                    wait,
+                    lane: LaneKey::Other,
+                },
+            );
+            n += 1;
+        }
+    }
+    // Mark name ordinals with their actual lane classification (the canonical
+    // hostname is not stored in the coalescer; LaneKey::Name requires one, so
+    // callers that need exact lane names use the `attempts` map they already
+    // hold. The coverage ranges carry the exact partition).
+    attempts
+}
+
+fn canonical_for_destination(
+    destination: &Option<Allowance>,
+    witness: &Option<AttemptEvidence>,
+) -> Option<crate::egress_hostname::CanonicalHostname> {
+    let allowance = destination.clone().or_else(|| {
+        witness
+            .as_ref()
+            .and_then(|witness| witness.name.as_ref())
+            .and_then(|name| Allowance::parse(&name.name).ok())
+    });
+    match allowance {
+        Some(Allowance::Hostname(hostname)) => Some(hostname.into_request_parts().0),
+        _ => None,
+    }
+}
+
+fn coverage_ordinals(coverage: &LaneSet) -> Vec<Ordinal> {
+    let mut out: Vec<Ordinal> = coverage
+        .name
+        .ranges
+        .iter()
+        .chain(coverage.other.ranges.iter())
+        .flat_map(|range| {
+            let mut v = Vec::new();
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                v.push(Ordinal(n));
+                n += 1;
+            }
+            v
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn lane_set_from_ordinals(ordinals: &[Ordinal], lane: &LaneKey) -> LaneSet {
+    let mut coverage = LaneSet::default();
+    for ordinal in ordinals {
+        match lane {
+            LaneKey::Name(_) => coverage.name.union_interval(*ordinal, *ordinal),
+            LaneKey::Other => coverage.other.union_interval(*ordinal, *ordinal),
+        }
+    }
+    coverage
+}
+
 /// What the helper is asked to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotificationPayload {
@@ -243,6 +399,10 @@ pub(crate) enum DesiredState {
         /// The [`Coalescer`] revision this payload was built from: the token the
         /// helper's acknowledgement has to echo back for it to settle anything.
         revision: u64,
+        /// Exact covered admitted ordinals this post speaks for (internal only).
+        coverage: Vec<RowCoverage>,
+        /// Operation generation for this post (internal only).
+        op: OpGen,
     },
 }
 
@@ -261,6 +421,9 @@ struct EntryFacts {
     /// check are keyed on it.
     destination: Option<Allowance>,
     offer: EntryOffer,
+    affected: bool,
+    witness_ordinal: Option<Ordinal>,
+    witness: Option<AttemptEvidence>,
 }
 
 impl EntryFacts {
@@ -273,15 +436,54 @@ impl EntryFacts {
             label: sanitize(&entry.destination_cell(), MAX_LABEL_CHARS),
             destination,
             offer,
+            affected: false,
+            witness_ordinal: None,
+            witness: None,
+        }
+    }
+
+    fn presented(
+        entry: &RefusalEntry,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        witness_ordinal: Option<Ordinal>,
+        witness: Option<AttemptEvidence>,
+    ) -> Self {
+        Self {
+            count: entry.count,
+            first_ms: entry.first_ms,
+            last_ms: entry.last_ms,
+            kind: entry.key.kind,
+            label: sanitize(&entry.destination_cell(), MAX_LABEL_CHARS),
+            destination,
+            offer,
+            affected: true,
+            witness_ordinal,
+            witness,
         }
     }
 
     /// Adopt a later report of the same entry. Returns whether anything the
     /// banner shows moved, so an unchanged repeat does not count as news.
     ///
-    /// `kind` and `first_ms` are identity: a coalesced entry's kind and its first
-    /// sighting cannot change.
+    /// `kind` and `first_ms` are identity on the legacy path: a coalesced entry's
+    /// kind and its first sighting cannot change. Affected rows carry an explicit
+    /// selected `first_ms` and adopt their selected supplier even when the
+    /// visible bytes match.
     fn update(&mut self, other: Self) -> bool {
+        if self.affected || other.affected {
+            let changed = self.count != other.count
+                || self.first_ms != other.first_ms
+                || self.last_ms != other.last_ms
+                || self.kind != other.kind
+                || self.label != other.label
+                || self.offer != other.offer
+                || self.destination != other.destination
+                || self.witness_ordinal != other.witness_ordinal
+                || self.witness != other.witness;
+            *self = other;
+            return changed;
+        }
         let changed = self.count != other.count
             || self.last_ms != other.last_ms
             || self.label != other.label
@@ -296,19 +498,45 @@ impl EntryFacts {
     }
 }
 
+/// One exact per-attempt debt entry shared by the affected coalescer structures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptDebt {
+    pub(crate) wait: WaitDisposition,
+    pub(crate) lane: LaneKey,
+}
+
 #[derive(Clone, Debug)]
 struct NotifiedEntry {
     id: String,
     facts: EntryFacts,
+    /// Historical visible banner context kept after an ignore. Excluded from
+    /// ordered()/notified_ids()/payload/next post/ack settlement; cleared by a
+    /// new Presented presentation so a later refusal posts normally.
+    retained_context: bool,
     /// Whether a helper acknowledgement has covered this entry: an entry no
     /// banner has carried yet makes the next post active.
     alerted: bool,
+    /// Exact attempts this outstanding notification speaks for (affected rows).
+    coverage: LaneSet,
+    /// Exact attempts settled by a matched Post ack (passive context).
+    delivered: LaneSet,
+    /// Operation generation that last carried this entry's coverage.
+    op: Option<OpGen>,
+    /// Exact per-ordinal waits/lanes for the remaining owed attempts.
+    attempts: BTreeMap<Ordinal, AttemptDebt>,
+    view_gen: ViewGen,
+    cuts_epoch: Epoch,
 }
 
 #[derive(Clone, Debug)]
 struct PendingEntry {
     facts: EntryFacts,
     disposition: AttemptDisposition,
+    /// Exact covered debt and per-attempt wait (affected rows; empty/legacy otherwise).
+    coverage: LaneSet,
+    attempts: BTreeMap<Ordinal, AttemptDebt>,
+    view_gen: ViewGen,
+    cuts_epoch: Epoch,
 }
 
 /// One session's coalescer.
@@ -346,6 +574,12 @@ pub(crate) struct Coalescer {
     /// stored beside it — it is derived from the surviving entries on every use,
     /// so an entry removed before a flush cannot leave a stale answer behind.
     dirty: bool,
+    /// Monotone operation generation for affected Desktop posts (internal only;
+    /// never serialized).
+    next_post_op: u64,
+    /// The op allocated for the current revision while it waits to be committed,
+    /// so polling the same payload again returns the identical `DesiredState`.
+    pending_post_op: Option<(u64, OpGen)>,
 }
 
 impl Coalescer {
@@ -362,6 +596,8 @@ impl Coalescer {
             last_post_at: None,
             revision: 0,
             dirty: false,
+            next_post_op: 1,
+            pending_post_op: None,
         }
     }
 
@@ -418,9 +654,657 @@ impl Coalescer {
             PendingEntry {
                 facts,
                 disposition: AttemptDisposition::AwaitingSignal { since: now },
+                coverage: LaneSet::default(),
+                attempts: BTreeMap::new(),
+                view_gen: ViewGen(0),
+                cuts_epoch: Epoch(0),
             },
         );
         self.replay(&entry.id, entry.count);
+    }
+
+    /// Fold one exact affected presentation. Replaces facts,
+    /// count, witness and coverage from the selected postable owed set rather
+    /// than accumulating an announced count. Internal only; the legacy path
+    /// (`on_entry`) is untouched.
+    #[allow(clippy::too_many_arguments)] // exact presentation fields from the owner
+    pub(crate) fn on_affected_presented(
+        &mut self,
+        entry: &RefusalEntry,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        coverage: LaneSet,
+        witness_ordinal: Option<Ordinal>,
+        witness: Option<AttemptEvidence>,
+        view_gen: ViewGen,
+        cuts_epoch: Epoch,
+        now: Instant,
+    ) {
+        if let Some(destination) = &destination
+            && self.suppressed_destinations.contains(destination)
+        {
+            self.on_affected_quiet(&entry.id, QuietReason::AllExcluded, now);
+            return;
+        }
+        let canonical = canonical_for_destination(&destination, &witness);
+        let facts = EntryFacts::presented(entry, destination, offer, witness_ordinal, witness);
+        let fresh_attempts = |coverage: &LaneSet, wait: WaitDisposition| {
+            coverage_attempts(coverage, wait, canonical.as_ref())
+        };
+        if let Some(notified) = self.notified.get_mut(&entry.id) {
+            let was_retained = notified.retained_context;
+            if was_retained {
+                notified.retained_context = false;
+            }
+            let coverage_changed = was_retained || notified.coverage != coverage;
+            let changed = notified.facts.update(facts);
+            if coverage_changed {
+                notified.coverage = coverage.clone();
+                notified.attempts = fresh_attempts(&coverage, WaitDisposition::Immediate);
+                notified.delivered = LaneSet::default();
+                notified.op = None;
+            }
+            notified.view_gen = view_gen;
+            notified.cuts_epoch = cuts_epoch;
+            if changed || coverage_changed {
+                self.payload_changed();
+            }
+            return;
+        }
+        if let Some(pending) = self.pending.get_mut(&entry.id) {
+            let coverage_changed = pending.coverage != coverage;
+            let changed = pending.facts.update(facts);
+            if coverage_changed {
+                let default_wait = wait_from_disposition(pending.disposition);
+                let mut attempts = fresh_attempts(&coverage, default_wait);
+                for (ordinal, debt) in attempts.iter_mut() {
+                    if let Some(old) = pending.attempts.get(ordinal) {
+                        debt.wait = old.wait;
+                    }
+                }
+                pending.attempts = attempts;
+                pending.coverage = coverage;
+            }
+            pending.view_gen = view_gen;
+            pending.cuts_epoch = cuts_epoch;
+            let count = self.pending.get(&entry.id).map_or(0, |p| p.facts.count);
+            let _ = changed;
+            self.replay(&entry.id, count);
+            return;
+        }
+        if self.mode == PromptMode::Immediate || offer == EntryOffer::NotGrantableOrUnofferable {
+            let attempts = fresh_attempts(&coverage, WaitDisposition::Immediate);
+            let mut entry = NotifiedEntry {
+                id: entry.id.clone(),
+                facts,
+                retained_context: false,
+                alerted: false,
+                coverage: coverage.clone(),
+                delivered: LaneSet::default(),
+                op: None,
+                attempts,
+                view_gen,
+                cuts_epoch,
+            };
+            // A fresh notification always changes the payload.
+            let id = entry.id.clone();
+            entry.id = id;
+            self.notified.insert(entry.id.clone(), entry);
+            self.payload_changed();
+            return;
+        }
+        let wait = WaitDisposition::AwaitingSignal { since: now };
+        let id = entry.id.clone();
+        let attempts = fresh_attempts(&coverage, wait);
+        self.pending.insert(
+            id.clone(),
+            PendingEntry {
+                facts,
+                disposition: AttemptDisposition::AwaitingSignal { since: now },
+                coverage,
+                attempts,
+                view_gen,
+                cuts_epoch,
+            },
+        );
+        let count = self.pending.get(&id).map_or(0, |p| p.facts.count);
+        self.replay(&id, count);
+    }
+
+    /// Final reconciliation composition seam: the caller already selected only
+    /// reconciled postable `Owed` attempts (`wait.postable(finish_now)`), so the
+    /// row is placed/updated in `notified` ready for the one final post.
+    #[allow(clippy::too_many_arguments)] // exact final presentation fields from the owner
+    pub(crate) fn on_affected_final(
+        &mut self,
+        entry: &RefusalEntry,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        coverage: LaneSet,
+        witness_ordinal: Option<Ordinal>,
+        witness: Option<AttemptEvidence>,
+        view_gen: ViewGen,
+        cuts_epoch: Epoch,
+        now: Instant,
+    ) {
+        let facts = EntryFacts::presented(entry, destination, offer, witness_ordinal, witness);
+        let attempts = coverage_attempts(&coverage, WaitDisposition::Immediate, None);
+        if let Some(notified) = self.notified.get_mut(&entry.id) {
+            notified.facts.update(facts);
+            notified.retained_context = false;
+            notified.delivered = LaneSet::default();
+            notified.op = None;
+            notified.coverage = coverage;
+            notified.attempts = attempts;
+            notified.view_gen = view_gen;
+            notified.cuts_epoch = cuts_epoch;
+            self.payload_changed();
+            return;
+        }
+        self.pending.remove(&entry.id);
+        self.notified.insert(
+            entry.id.clone(),
+            NotifiedEntry {
+                id: entry.id.clone(),
+                facts,
+                retained_context: false,
+                alerted: false,
+                coverage,
+                delivered: LaneSet::default(),
+                op: None,
+                attempts,
+                view_gen,
+                cuts_epoch,
+            },
+        );
+        self.payload_changed();
+        let _ = now;
+    }
+
+    /// Settle only the exact affected coverage (admitted ordinals) from an
+    /// owner-recorded answer receipt; newer/stale incarnations are untouched.
+    pub(crate) fn on_answered_affected_exact(
+        &mut self,
+        entry_id: &str,
+        coverage: &LaneSet,
+        destination: &Allowance,
+        suppress_destination: bool,
+    ) {
+        if suppress_destination {
+            self.suppressed_destinations.insert(destination.clone());
+            let _ = self.drop_destination(destination);
+            self.early_signals.remove(entry_id);
+        }
+        let mut changed = false;
+        if let Some(pending) = self.pending.get_mut(entry_id) {
+            subtract_coverage(&mut pending.coverage, coverage, &mut pending.attempts);
+            if pending.coverage.is_empty() {
+                self.pending.remove(entry_id);
+            }
+        }
+        if let Some(entry) = self.notified.get_mut(entry_id) {
+            subtract_coverage(&mut entry.coverage, coverage, &mut entry.attempts);
+            if entry.coverage.is_empty() {
+                changed = self.notified.remove(entry_id).is_some();
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            self.payload_changed();
+        }
+    }
+
+    /// AlreadyAnswered exact coverage: settle covered Name-lane ordinals only.
+    pub(crate) fn on_already_answered_affected_exact(
+        &mut self,
+        entry_id: &str,
+        coverage: &LaneSet,
+    ) {
+        let name_only = LaneSet {
+            name: coverage.name.clone(),
+            ..Default::default()
+        };
+        let mut changed = false;
+        if let Some(pending) = self.pending.get_mut(entry_id) {
+            subtract_coverage(&mut pending.coverage, &name_only, &mut pending.attempts);
+            if pending.coverage.is_empty() {
+                self.pending.remove(entry_id);
+            }
+        }
+        if let Some(entry) = self.notified.get_mut(entry_id) {
+            subtract_coverage(&mut entry.coverage, &name_only, &mut entry.attempts);
+            if entry.coverage.is_empty() {
+                changed = self.notified.remove(entry_id).is_some();
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            self.payload_changed();
+        }
+    }
+
+    /// Retire an affected row with no selected debt (Quiet/Withdraw). Preserves
+    /// answers/never; Settled keeps only an already-acknowledged passive banner
+    /// context and never creates new debt.
+    pub(crate) fn on_affected_quiet(&mut self, entry_id: &str, reason: QuietReason, now: Instant) {
+        if reason == QuietReason::Ignored {
+            self.on_affected_quiet_ignored(entry_id, false, now);
+            return;
+        }
+        self.early_signals.remove(entry_id);
+        self.pending.remove(entry_id);
+        match reason {
+            QuietReason::Ignored => unreachable!(),
+            QuietReason::Settled => {
+                let remove = self
+                    .notified
+                    .get(entry_id)
+                    .is_some_and(|entry| !entry.alerted);
+                if remove {
+                    self.notified.remove(entry_id);
+                    self.payload_changed();
+                } else if let Some(notified) = self.notified.get_mut(entry_id) {
+                    // Preserve the acknowledged passive banner context; debt
+                    // selection is retired without allocating a new post.
+                    notified.coverage = LaneSet::default();
+                    notified.attempts.clear();
+                }
+            }
+            QuietReason::AllExcluded | QuietReason::Cut => {
+                if self.notified.remove(entry_id).is_some() {
+                    self.payload_changed();
+                }
+            }
+        }
+    }
+
+    /// Quiet `Ignored` retirement: a handed-off/acknowledged banner keeps only
+    /// retained context (never active debt, never a Remove); a pre-handoff or
+    /// unalerted entry is removed so a pending post recomputes without it.
+    pub(crate) fn on_affected_quiet_ignored(
+        &mut self,
+        entry_id: &str,
+        keep_context: bool,
+        _now: Instant,
+    ) {
+        self.early_signals.remove(entry_id);
+        self.pending.remove(entry_id);
+        if keep_context {
+            if let Some(notified) = self.notified.get_mut(entry_id) {
+                notified.retained_context = true;
+                notified.coverage = LaneSet::default();
+                notified.attempts.clear();
+                notified.delivered = LaneSet::default();
+                notified.op = None;
+            }
+        } else if self.notified.remove(entry_id).is_some() {
+            self.pending_post_op = None;
+            self.payload_changed();
+        }
+    }
+
+    /// Whether this entry has an acknowledged banner context.
+    pub(crate) fn entry_alerted(&self, entry_id: &str) -> bool {
+        self.notified
+            .get(entry_id)
+            .is_some_and(|entry| entry.alerted)
+    }
+
+    /// Whether this entry is retained historical context.
+    #[cfg(test)]
+    pub(crate) fn is_retained(&self, entry_id: &str) -> bool {
+        self.notified
+            .get(entry_id)
+            .is_some_and(|entry| entry.retained_context)
+    }
+
+    /// Incomplete presentation: no offer/post for new debt; preserve only
+    /// existing acknowledged context, retire pending/early/timers.
+    pub(crate) fn on_affected_incomplete(&mut self, entry_id: &str) {
+        self.early_signals.remove(entry_id);
+        self.pending.remove(entry_id);
+        let remove = self
+            .notified
+            .get(entry_id)
+            .is_some_and(|entry| !entry.alerted);
+        if remove {
+            self.notified.remove(entry_id);
+            self.payload_changed();
+        } else if let Some(notified) = self.notified.get_mut(entry_id) {
+            notified.coverage = LaneSet::default();
+            notified.attempts.clear();
+        }
+    }
+
+    /// Commit a post's operation/coverage under the coalescer (called after the
+    /// spawn recheck/handoff fence and before `seq += 1`/send).
+    pub(crate) fn on_post_committed(&mut self, op: OpGen, coverage: &[RowCoverage]) {
+        if self.pending_post_op.is_some_and(|(_, o)| o == op) {
+            self.pending_post_op = None;
+        }
+        for row in coverage {
+            if let Some(entry) = self.notified.get_mut(&row.id)
+                && entry.facts.affected
+            {
+                entry.op = Some(op);
+                entry.coverage = row.lanes.clone();
+                entry.view_gen = row.view_gen;
+                entry.cuts_epoch = row.cuts_epoch;
+            }
+        }
+    }
+
+    /// Exact matching Post acknowledgement: settles only the covered
+    /// still-`InFlight(op)` attempts to `Delivered` and removes them from owed
+    /// selection. Presence/ID alone never settles. Legacy rows keep the existing
+    /// `on_post_acked` semantics when no exact op/coverage is supplied.
+    #[allow(clippy::too_many_arguments)] // exact Post receipt identity and coverage
+    pub(crate) fn on_post_acked_exact(
+        &mut self,
+        included_ids: &[String],
+        revision: u64,
+        acked_at: Instant,
+        op: OpGen,
+        seq: u64,
+        kind: OpKind,
+        banner_id: &str,
+        coverage: &[RowCoverage],
+    ) {
+        let _ = (seq, kind, banner_id);
+        for row in coverage {
+            if let Some(entry) = self.notified.get_mut(&row.id) {
+                if !entry.facts.affected || entry.retained_context {
+                    continue;
+                }
+                if entry.op != Some(op) {
+                    continue;
+                }
+                let covered = coverage_ordinals(&row.lanes);
+                let mut settled = LaneSet::default();
+                for ordinal in covered {
+                    if let Some(debt) = entry.attempts.remove(&ordinal) {
+                        match debt.lane {
+                            LaneKey::Name(_) => settled.name.union_interval(ordinal, ordinal),
+                            LaneKey::Other => settled.other.union_interval(ordinal, ordinal),
+                        }
+                    } else if entry.coverage.contains(ordinal) {
+                        // Lane partition is carried in the coverage lanes; keep
+                        // the settled ordinal in the matching lane.
+                        if row.lanes.name.contains(ordinal) {
+                            settled.name.union_interval(ordinal, ordinal);
+                        } else {
+                            settled.other.union_interval(ordinal, ordinal);
+                        }
+                    }
+                }
+                // Remove settled ordinals from remaining coverage.
+                let mut remaining = LaneSet::default();
+                for range in entry.coverage.name.ranges.clone() {
+                    for ordinal in coverage_ordinals(&LaneSet {
+                        name: crate::refusal::announcement::LaneCoverage {
+                            ranges: vec![range],
+                        },
+                        ..Default::default()
+                    }) {
+                        if !settled.contains(ordinal) {
+                            remaining.name.union_interval(ordinal, ordinal);
+                        }
+                    }
+                }
+                for range in entry.coverage.other.ranges.clone() {
+                    for ordinal in coverage_ordinals(&LaneSet {
+                        other: crate::refusal::announcement::LaneCoverage {
+                            ranges: vec![range],
+                        },
+                        ..Default::default()
+                    }) {
+                        if !settled.contains(ordinal) {
+                            remaining.other.union_interval(ordinal, ordinal);
+                        }
+                    }
+                }
+                entry.coverage = remaining;
+                for range in settled.name.ranges {
+                    entry.delivered.name.union_interval(range.lo, range.hi);
+                }
+                for range in settled.other.ranges {
+                    entry.delivered.other.union_interval(range.lo, range.hi);
+                }
+            }
+        }
+        for id in included_ids {
+            if let Some(entry) = self.notified.get_mut(id)
+                && !entry.retained_context
+            {
+                entry.alerted = true;
+            }
+        }
+        self.last_post_at = Some(acked_at);
+        if revision == self.revision {
+            self.dirty = false;
+        }
+    }
+
+    /// A failed/unknown/abandoned Post releases its uncommitted or in-flight
+    /// affected op back to owed selection without settling anything.
+    pub(crate) fn on_post_failed(&mut self, op: OpGen, coverage: &[RowCoverage]) {
+        if self.pending_post_op.is_some_and(|(_, o)| o == op) {
+            self.pending_post_op = None;
+        }
+        for row in coverage {
+            if let Some(entry) = self.notified.get_mut(&row.id)
+                && entry.facts.affected
+                && !entry.retained_context
+                && entry.op == Some(op)
+            {
+                entry.op = None;
+                // Owed debt stays in `coverage`/`attempts`; mark dirty so it
+                // posts again once a helper is available.
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Whether an affected row is currently represented in coalescer state.
+    pub(crate) fn affected_coverage(&self, entry_id: &str) -> Option<(LaneSet, Option<OpGen>)> {
+        if let Some(entry) = self.notified.get(entry_id) {
+            if entry.facts.affected {
+                return Some((entry.coverage.clone(), entry.op));
+            }
+            return Some((self.legacy_coverage(entry.facts.count), entry.op));
+        }
+        if let Some(pending) = self.pending.get(entry_id) {
+            if pending.facts.affected {
+                return Some((pending.coverage.clone(), None));
+            }
+            return Some((self.legacy_coverage(pending.facts.count), None));
+        }
+        None
+    }
+
+    fn legacy_coverage(&self, count: u64) -> LaneSet {
+        let mut coverage = LaneSet::default();
+        if count > 0 {
+            coverage.other.union_interval(Ordinal(1), Ordinal(count));
+        }
+        coverage
+    }
+
+    /// Pending entry IDs whose disposition is postable at `now`, matching
+    /// `promote_expired`'s exact predicate; used by the active driver to refresh
+    /// their exact presentation at the promotion seam.
+    pub(crate) fn due_pending_ids(&self, now: Instant) -> Vec<String> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| {
+                if pending.facts.affected && !pending.attempts.is_empty() {
+                    pending
+                        .attempts
+                        .values()
+                        .any(|attempt| attempt.wait.postable(now, self.timings.cut_backstop))
+                } else {
+                    pending
+                        .disposition
+                        .deadline(&self.timings)
+                        .is_some_and(|deadline| deadline <= now)
+                }
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Exact cold Desktop pending/notified/early-signal state for the owner's
+    /// `ColdLedger`. Internal only; never serialized.
+    pub(crate) fn cold_pending_map(&self) -> HashMap<String, ColdPendingRow> {
+        self.cold_pending_map_with(&|_| None)
+    }
+
+    /// Cold Desktop pending rows with bounded legacy expansion: a legacy row
+    /// only carries per-attempt dispositions for its retained attempt history
+    /// (at most 64), never an unbounded `[1,count]` shadow obligation table and
+    /// never per-attempt rows for non-history destinations.
+    pub(crate) fn cold_pending_map_with(
+        &self,
+        history_len: &impl Fn(&str) -> Option<usize>,
+    ) -> HashMap<String, ColdPendingRow> {
+        let mut out = HashMap::new();
+        for (id, pending) in &self.pending {
+            let mut row = ColdPendingRow::default();
+            if pending.facts.affected || !pending.attempts.is_empty() {
+                row.coverage = pending.coverage.clone();
+                for (ordinal, debt) in &pending.attempts {
+                    row.attempts.insert(
+                        *ordinal,
+                        ColdPendingAttempt {
+                            disposition: debt.wait,
+                            lane: debt.lane.clone(),
+                        },
+                    );
+                }
+            } else {
+                row.coverage = self.legacy_coverage(pending.facts.count);
+                let wait = wait_from_disposition(pending.disposition);
+                if let Some(retained) = history_len(id) {
+                    let capped =
+                        pending.facts.count.min(retained as u64).min(
+                            crate::refusal::announcement::MAX_RETAINED_ATTEMPTS_PER_ROW as u64,
+                        );
+                    for ordinal in 1..=capped {
+                        row.attempts.insert(
+                            Ordinal(ordinal),
+                            ColdPendingAttempt {
+                                disposition: wait,
+                                lane: LaneKey::Other,
+                            },
+                        );
+                    }
+                }
+            }
+            out.insert(id.clone(), row);
+        }
+        out
+    }
+
+    pub(crate) fn cold_notified_map(&self) -> HashMap<String, ColdNotifiedRow> {
+        let mut out = HashMap::new();
+        for (id, entry) in &self.notified {
+            let coverage = if entry.facts.affected {
+                entry.coverage.clone()
+            } else {
+                self.legacy_coverage(entry.facts.count)
+            };
+            out.insert(
+                id.clone(),
+                ColdNotifiedRow {
+                    coverage,
+                    delivered: entry.delivered.clone(),
+                    alerted: entry.alerted,
+                    op: entry.op,
+                },
+            );
+        }
+        out
+    }
+
+    pub(crate) fn cold_early_signals(&self) -> HashMap<String, Vec<PromptSignal>> {
+        self.early_signals.clone()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn last_post_at(&self) -> Option<Instant> {
+        self.last_post_at
+    }
+
+    pub(crate) fn destination_snapshot(&self) -> HashMap<String, Allowance> {
+        let mut out = HashMap::new();
+        for (id, entry) in &self.notified {
+            if let Some(destination) = &entry.facts.destination {
+                out.insert(id.clone(), destination.clone());
+            }
+        }
+        for (id, entry) in &self.pending {
+            if let Some(destination) = &entry.facts.destination {
+                out.insert(id.clone(), destination.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether an affected row's pending entry still has a non-postable wait
+    /// (unexpired Cutting/Visible/AwaitingSignal, or PromptQueued). Used by the
+    /// fixed-declaration overlay refresh so a zero-selected presentation during an
+    /// unexpired wait does not retire the consumer's pending debt.
+    pub(crate) fn pending_waiting(&self, entry_id: &str, now: Instant, timings: &Timings) -> bool {
+        let Some(pending) = self.pending.get(entry_id) else {
+            return false;
+        };
+        if !pending.attempts.is_empty() {
+            pending
+                .attempts
+                .values()
+                .any(|attempt| !attempt.wait.postable(now, timings.cut_backstop))
+        } else {
+            pending
+                .disposition
+                .deadline(timings)
+                .is_some_and(|deadline| deadline > now)
+        }
+    }
+
+    /// Exact coverage currently spoken for by an affected row (for receipts).
+    pub(crate) fn row_coverage(&self, entry_id: &str) -> Option<LaneSet> {
+        self.affected_coverage(entry_id)
+            .map(|(coverage, _)| coverage)
+    }
+
+    pub(crate) fn entry_destination(&self, entry_id: &str) -> Option<Allowance> {
+        self.notified
+            .get(entry_id)
+            .and_then(|entry| entry.facts.destination.clone())
+            .or_else(|| {
+                self.pending
+                    .get(entry_id)
+                    .and_then(|entry| entry.facts.destination.clone())
+            })
+    }
+
+    pub(crate) fn entry_is_affected(&self, entry_id: &str) -> bool {
+        self.notified
+            .get(entry_id)
+            .is_some_and(|entry| entry.facts.affected)
+            || self
+                .pending
+                .get(entry_id)
+                .is_some_and(|entry| entry.facts.affected)
     }
 
     /// One prompt lifecycle signal.
@@ -433,7 +1317,33 @@ impl Coalescer {
     ///
     /// An answer is not buffered or dropped: it disposes of the attempt it names
     /// and is applied whenever it arrives.
+    /// Current presentation view generation for an affected row, if held.
+    pub(crate) fn affected_view_gen(&self, entry_id: &str) -> Option<ViewGen> {
+        if let Some(entry) = self.notified.get(entry_id) {
+            if entry.facts.affected {
+                return Some(entry.view_gen);
+            }
+            return None;
+        }
+        if let Some(entry) = self.pending.get(entry_id)
+            && entry.facts.affected
+        {
+            return Some(entry.view_gen);
+        }
+        None
+    }
+
     pub(crate) fn on_prompt_signal(&mut self, signal: PromptSignal) {
+        if let Some(projection) = signal.projection() {
+            match self.current_view_gen_for_signal(&signal) {
+                Some(current) if current != projection.view_gen => return,
+                None => {
+                    self.buffer(signal);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         match signal {
             PromptSignal::InputEnded { .. } => {
                 self.mode = PromptMode::Immediate;
@@ -533,10 +1443,33 @@ impl Coalescer {
     /// rather than updating one.
     pub(crate) fn on_remove_acked(&mut self) {
         self.last_post_at = None;
+        let mut removed_any = false;
+        // Affected delivered-only entries are passive context: clearing banner
+        // presence must not re-post them or create new debt. Keep only
+        // entries that still carry owed coverage, and re-post those actively.
+        let ids: Vec<String> = self.notified.keys().cloned().collect();
+        for id in ids {
+            let keep = self.notified.get(&id).is_some_and(|entry| {
+                if entry.retained_context {
+                    false
+                } else if entry.facts.affected {
+                    !entry.coverage.is_empty()
+                } else {
+                    true
+                }
+            });
+            if !keep {
+                self.notified.remove(&id);
+                removed_any = true;
+            }
+        }
         for entry in self.notified.values_mut() {
             entry.alerted = false;
         }
         self.dirty = !self.notified.is_empty();
+        if removed_any && self.dirty {
+            self.payload_changed();
+        }
     }
 
     /// The earliest instant at which [`Self::poll_desired`] could have something
@@ -546,19 +1479,32 @@ impl Coalescer {
     /// recomputes its timer before polling would otherwise wait for an unrelated
     /// event to notice work it already has.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let due = self.pending.values().any(|pending| {
-            pending
-                .disposition
-                .deadline(&self.timings)
-                .is_some_and(|deadline| deadline <= now)
-        });
+        let deadlines = |pending: &PendingEntry| -> Vec<Instant> {
+            if pending.facts.affected && !pending.attempts.is_empty() {
+                pending
+                    .attempts
+                    .values()
+                    .filter_map(|attempt| wait_deadline(attempt.wait, &self.timings))
+                    .collect()
+            } else {
+                pending
+                    .disposition
+                    .deadline(&self.timings)
+                    .into_iter()
+                    .collect()
+            }
+        };
+        let due = self
+            .pending
+            .values()
+            .any(|pending| deadlines(pending).iter().any(|d| *d <= now));
         if due {
             return Some(now);
         }
         let waiting = self
             .pending
             .values()
-            .filter_map(|pending| pending.disposition.deadline(&self.timings))
+            .flat_map(deadlines)
             .filter(|deadline| *deadline > now)
             .min();
         let flood = self
@@ -592,6 +1538,10 @@ impl Coalescer {
             self.dirty = false;
             return Option::None;
         }
+        if !self.has_active_notified() {
+            // Only retained historical context: never post, never remove.
+            return Option::None;
+        }
         if !self.dirty {
             return Option::None;
         }
@@ -619,7 +1569,7 @@ impl Coalescer {
         banner_acked_present: bool,
     ) -> Option<DesiredState> {
         self.promote_expired(now);
-        if !self.dirty || self.notified.is_empty() {
+        if !self.dirty || !self.has_active_notified() {
             return Option::None;
         }
         Some(self.post(true, banner_acked_present))
@@ -627,8 +1577,17 @@ impl Coalescer {
 
     /// The payload for the entries held now, carrying the revision it speaks for
     /// so [`Self::on_post_acked`] can tell whether it is still current.
-    fn post(&self, ended: bool, banner_acked_present: bool) -> DesiredState {
+    fn post(&mut self, ended: bool, banner_acked_present: bool) -> DesiredState {
         let passive = banner_acked_present && !self.has_new_destination();
+        let op = match self.pending_post_op {
+            Some((revision, op)) if revision == self.revision => op,
+            _ => {
+                let op = OpGen(self.next_post_op);
+                self.next_post_op = self.next_post_op.saturating_add(1);
+                self.pending_post_op = Some((self.revision, op));
+                op
+            }
+        };
         let ordered = self.ordered();
         let project_name = sanitize(&self.meta.project_name, MAX_LABEL_CHARS);
         let project_hash = sanitize(&self.meta.project_hash, MAX_LABEL_CHARS);
@@ -637,6 +1596,20 @@ impl Coalescer {
             [only] => (single_title(only), single_body(only, ended)),
             many => (multi_title(many.len(), &project_name), multi_body(many)),
         };
+        let mut coverage: Vec<RowCoverage> = Vec::new();
+        for entry in ordered {
+            let lanes = if entry.facts.affected {
+                entry.coverage.clone()
+            } else {
+                self.legacy_coverage(entry.facts.count)
+            };
+            coverage.push(RowCoverage {
+                id: entry.id.clone(),
+                view_gen: entry.view_gen,
+                cuts_epoch: entry.cuts_epoch,
+                lanes,
+            });
+        }
         DesiredState::Post {
             payload: NotificationPayload {
                 id: format!("agent-vm.{project_hash}.{session}"),
@@ -648,6 +1621,8 @@ impl Coalescer {
             },
             included_ids: self.notified_ids(),
             revision: self.revision,
+            coverage,
+            op,
         }
     }
 
@@ -658,16 +1633,27 @@ impl Coalescer {
         self.dirty = true;
     }
 
+    fn has_active_notified(&self) -> bool {
+        self.notified.values().any(|entry| !entry.retained_context)
+    }
+
     /// Whether a surviving entry has never been in an acknowledged banner. Derived
     /// on every call so a removed entry cannot leave a stale answer behind.
     fn has_new_destination(&self) -> bool {
-        self.notified.values().any(|entry| !entry.alerted)
+        self.notified
+            .values()
+            .filter(|entry| !entry.retained_context)
+            .any(|entry| !entry.alerted)
     }
 
     /// The entries in the order the wording uses: most repeated first, then first
     /// seen, then ID so a tie is stable.
     fn ordered(&self) -> Vec<&NotifiedEntry> {
-        let mut ordered: Vec<&NotifiedEntry> = self.notified.values().collect();
+        let mut ordered: Vec<&NotifiedEntry> = self
+            .notified
+            .values()
+            .filter(|entry| !entry.retained_context)
+            .collect();
         ordered.sort_by(|left, right| {
             right
                 .facts
@@ -680,7 +1666,12 @@ impl Coalescer {
     }
 
     fn notified_ids(&self) -> Vec<String> {
-        sorted(self.notified.keys())
+        sorted(
+            self.notified
+                .iter()
+                .filter(|(_, entry)| !entry.retained_context)
+                .map(|(id, _)| id.as_str()),
+        )
     }
 
     fn insert_notified(&mut self, id: String, facts: EntryFacts) {
@@ -689,7 +1680,14 @@ impl Coalescer {
             NotifiedEntry {
                 id,
                 facts,
+                retained_context: false,
                 alerted: false,
+                coverage: LaneSet::default(),
+                delivered: LaneSet::default(),
+                op: None,
+                attempts: BTreeMap::new(),
+                view_gen: ViewGen(0),
+                cuts_epoch: Epoch(0),
             },
         );
         self.payload_changed();
@@ -702,10 +1700,17 @@ impl Coalescer {
             .pending
             .iter()
             .filter(|(_, pending)| {
-                pending
-                    .disposition
-                    .deadline(&self.timings)
-                    .is_some_and(|deadline| deadline <= now)
+                if pending.facts.affected && !pending.attempts.is_empty() {
+                    pending
+                        .attempts
+                        .values()
+                        .any(|attempt| attempt.wait.postable(now, self.timings.cut_backstop))
+                } else {
+                    pending
+                        .disposition
+                        .deadline(&self.timings)
+                        .is_some_and(|deadline| deadline <= now)
+                }
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -718,7 +1723,44 @@ impl Coalescer {
         let Some(pending) = self.pending.remove(entry_id) else {
             return false;
         };
-        self.insert_notified(entry_id.to_owned(), pending.facts);
+        let facts = pending.facts;
+        // A promoted affected attempt is postable now; keep its exact coverage.
+        if facts.affected {
+            // leave facts intact
+        }
+        let id = entry_id.to_owned();
+        let existed = self.notified.contains_key(&id);
+        if existed {
+            if let Some(existing) = self.notified.get_mut(&id) {
+                let changed = existing.facts.update(facts);
+                if existing.coverage != pending.coverage {
+                    existing.coverage = pending.coverage.clone();
+                    existing.attempts = pending.attempts.clone();
+                    existing.view_gen = pending.view_gen;
+                    existing.cuts_epoch = pending.cuts_epoch;
+                    self.payload_changed();
+                } else if changed {
+                    self.payload_changed();
+                }
+            }
+        } else {
+            self.notified.insert(
+                id.clone(),
+                NotifiedEntry {
+                    id,
+                    facts,
+                    retained_context: false,
+                    alerted: false,
+                    coverage: pending.coverage,
+                    delivered: LaneSet::default(),
+                    op: None,
+                    attempts: pending.attempts,
+                    view_gen: pending.view_gen,
+                    cuts_epoch: pending.cuts_epoch,
+                },
+            );
+            self.payload_changed();
+        }
         true
     }
 
@@ -728,6 +1770,43 @@ impl Coalescer {
     /// nothing of this attempt stays owed.
     fn on_already_answered(&mut self, entry_id: &str, count: u64, destination: &Allowance) {
         self.note_handled(entry_id, count);
+        let affected = self.entry_is_affected(entry_id);
+        if affected {
+            let mut changed = false;
+            if let Some(pending) = self.pending.get_mut(entry_id)
+                && count >= pending.facts.count
+            {
+                remove_destination_attempts(
+                    &mut pending.coverage,
+                    &mut pending.attempts,
+                    destination,
+                    pending.facts.destination.as_ref(),
+                );
+                if pending.coverage.is_empty() {
+                    self.pending.remove(entry_id);
+                }
+            }
+            if let Some(entry) = self.notified.get_mut(entry_id)
+                && count >= entry.facts.count
+            {
+                remove_destination_attempts(
+                    &mut entry.coverage,
+                    &mut entry.attempts,
+                    destination,
+                    entry.facts.destination.as_ref(),
+                );
+                if entry.coverage.is_empty() {
+                    changed = self.notified.remove(entry_id).is_some();
+                } else {
+                    changed = true;
+                }
+            }
+            changed |= self.drop_destination(destination);
+            if changed {
+                self.payload_changed();
+            }
+            return;
+        }
         self.pending.remove(entry_id);
         let mut changed = self.notified.remove(entry_id).is_some();
         changed |= self.drop_destination(destination);
@@ -769,11 +1848,50 @@ impl Coalescer {
         suppress_destination: bool,
     ) {
         self.note_handled(entry_id, count);
+        let affected = self.entry_is_affected(entry_id);
         let mut changed = false;
         if suppress_destination {
             self.suppressed_destinations.insert(destination.clone());
             changed |= self.drop_destination(destination);
             self.early_signals.remove(entry_id);
+        }
+        if affected && suppress_destination {
+            if changed {
+                self.payload_changed();
+            }
+            return;
+        }
+        if affected && !suppress_destination {
+            // Affected count-scoped answer settles only the exact covered
+            // admitted ordinals of this incarnation, never a neighboring attempt.
+            let mut settled_any = false;
+            if let Some(pending) = self.pending.get_mut(entry_id)
+                && count >= pending.facts.count
+            {
+                pending.coverage = LaneSet::default();
+                pending.attempts.clear();
+                settled_any = true;
+            }
+            if settled_any {
+                self.pending.remove(entry_id);
+            }
+            if let Some(entry) = self.notified.get_mut(entry_id)
+                && count >= entry.facts.count
+            {
+                entry.coverage = LaneSet::default();
+                entry.attempts.clear();
+                settled_any = true;
+            }
+            if settled_any && self.notified.remove(entry_id).is_some() {
+                changed = true;
+            }
+            if suppress_destination {
+                // Already handled above.
+            }
+            if changed {
+                self.payload_changed();
+            }
+            return;
         }
         let waiting_this_attempt = self
             .pending
@@ -802,10 +1920,75 @@ impl Coalescer {
     ///
     /// The caller has already established that the signal's count equals the
     /// entry's: a signal for another attempt must not move this one.
+    fn current_view_gen_for_signal(&self, signal: &PromptSignal) -> Option<ViewGen> {
+        let (entry_id, _) = signal.identity()?;
+        if let Some(notified) = self.notified.get(entry_id) {
+            if notified.facts.affected {
+                return Some(notified.view_gen);
+            }
+            return None;
+        }
+        if let Some(pending) = self.pending.get(entry_id) {
+            if pending.facts.affected {
+                return Some(pending.view_gen);
+            }
+            return None;
+        }
+        None
+    }
+
     fn apply(&mut self, signal: PromptSignal) {
         let Some((entry_id, _)) = signal.identity().map(|(id, n)| (id.to_owned(), n)) else {
             return;
         };
+        if self.entry_is_affected(&entry_id) {
+            match signal {
+                PromptSignal::Baselined { .. } | PromptSignal::Declined { .. } => {
+                    self.promote(&entry_id);
+                }
+                PromptSignal::Queued { .. } => {
+                    if let Some(pending) = self.pending.get_mut(&entry_id) {
+                        pending.disposition = AttemptDisposition::Queued;
+                        for debt in pending.attempts.values_mut() {
+                            debt.wait = WaitDisposition::PromptQueued;
+                        }
+                    }
+                }
+                PromptSignal::Cutting { observed_at, .. } => {
+                    if let Some(pending) = self.pending.get_mut(&entry_id) {
+                        pending.disposition = AttemptDisposition::Cutting {
+                            deadline: observed_at + self.timings.cut_backstop,
+                        };
+                        for debt in pending.attempts.values_mut() {
+                            debt.wait = WaitDisposition::Cutting {
+                                deadline: observed_at + self.timings.cut_backstop,
+                            };
+                        }
+                    }
+                }
+                PromptSignal::Shown { observed_at, .. } => {
+                    if let Some(pending) = self.pending.get_mut(&entry_id) {
+                        pending.disposition = AttemptDisposition::Visible {
+                            deadline: observed_at + self.timings.prompt_grace,
+                        };
+                        for debt in pending.attempts.values_mut() {
+                            debt.wait = WaitDisposition::Visible {
+                                deadline: observed_at + self.timings.prompt_grace,
+                            };
+                        }
+                    }
+                }
+                PromptSignal::Answered { .. }
+                | PromptSignal::AlreadyAnswered { .. }
+                | PromptSignal::InputEnded { .. } => {
+                    debug_assert!(
+                        false,
+                        "an answer or the end of input is applied before `apply`"
+                    );
+                }
+            }
+            return;
+        }
         match signal {
             PromptSignal::Baselined { .. } | PromptSignal::Declined { .. } => {
                 self.promote(&entry_id);
@@ -878,16 +2061,71 @@ impl Coalescer {
         let Some(buffered) = self.early_signals.remove(entry_id) else {
             return;
         };
+        let current_view = self
+            .notified
+            .get(entry_id)
+            .filter(|e| e.facts.affected)
+            .map(|e| e.view_gen)
+            .or_else(|| {
+                self.pending
+                    .get(entry_id)
+                    .filter(|e| e.facts.affected)
+                    .map(|e| e.view_gen)
+            });
         let mut later = Vec::new();
         for signal in buffered {
+            if let Some(projection) = signal.projection()
+                && let Some(current) = current_view
+                && projection.view_gen != current
+            {
+                continue;
+            }
             match signal.identity() {
-                Some((_, seen)) if seen == count => self.apply(signal),
+                Some((_, seen)) if seen == count => self.apply_buffered(signal),
                 Some((_, seen)) if seen > count => later.push(signal),
                 _ => {}
             }
         }
         if !later.is_empty() {
             self.early_signals.insert(entry_id.to_owned(), later);
+        }
+    }
+
+    fn apply_buffered(&mut self, signal: PromptSignal) {
+        match signal {
+            PromptSignal::Answered {
+                entry_id,
+                count,
+                destination,
+                suppress_destination,
+                projection,
+                ..
+            } => {
+                if let Some(projection) = projection {
+                    self.on_answered_affected_exact(
+                        &entry_id,
+                        &projection.coverage,
+                        &destination,
+                        suppress_destination,
+                    );
+                } else {
+                    self.on_answered(&entry_id, count, &destination, suppress_destination);
+                }
+            }
+            PromptSignal::AlreadyAnswered {
+                entry_id,
+                count,
+                destination,
+                projection,
+                ..
+            } => {
+                if let Some(projection) = projection {
+                    self.on_already_answered_affected_exact(&entry_id, &projection.coverage);
+                } else {
+                    self.on_already_answered(&entry_id, count, &destination);
+                }
+            }
+            other => self.apply(other),
         }
     }
 
@@ -919,27 +2157,194 @@ impl Coalescer {
     }
 
     /// Remove every entry naming `destination`. Returns whether one was showing.
+    /// For affected rows only attempts in the destination's lane are settled, so
+    /// remaining HTTP/Other debt keeps its own witness.
     fn drop_destination(&mut self, destination: &Allowance) -> bool {
-        let showing: Vec<String> = self
+        let mut showing_changed = false;
+        let ids: Vec<String> = self
             .notified
-            .iter()
-            .filter(|(_, entry)| entry.facts.destination.as_ref() == Some(destination))
-            .map(|(id, _)| id.clone())
+            .keys()
+            .chain(self.pending.keys())
+            .cloned()
             .collect();
-        let waiting: Vec<String> = self
-            .pending
-            .iter()
-            .filter(|(_, entry)| entry.facts.destination.as_ref() == Some(destination))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &showing {
-            self.notified.remove(id);
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let affected = self.entry_is_affected(&id);
+            if !affected {
+                let matches = self
+                    .notified
+                    .get(&id)
+                    .and_then(|e| e.facts.destination.as_ref())
+                    .is_some_and(|d| d == destination)
+                    || self
+                        .pending
+                        .get(&id)
+                        .and_then(|e| e.facts.destination.as_ref())
+                        .is_some_and(|d| d == destination);
+                if matches {
+                    if self.notified.remove(&id).is_some() {
+                        showing_changed = true;
+                    }
+                    self.pending.remove(&id);
+                    self.early_signals.remove(&id);
+                }
+                continue;
+            }
+            let mut removed_showing = false;
+            if let Some(entry) = self.notified.get_mut(&id) {
+                let facts_dest = entry.facts.destination.clone();
+                remove_destination_attempts(
+                    &mut entry.coverage,
+                    &mut entry.attempts,
+                    destination,
+                    facts_dest.as_ref(),
+                );
+                if entry.coverage.is_empty() {
+                    removed_showing = true;
+                }
+            }
+            if removed_showing {
+                self.notified.remove(&id);
+                showing_changed = true;
+            }
+            if let Some(pending) = self.pending.get_mut(&id) {
+                let facts_dest = pending.facts.destination.clone();
+                remove_destination_attempts(
+                    &mut pending.coverage,
+                    &mut pending.attempts,
+                    destination,
+                    facts_dest.as_ref(),
+                );
+                if pending.coverage.is_empty() {
+                    self.pending.remove(&id);
+                    self.early_signals.remove(&id);
+                }
+            }
         }
-        for id in &waiting {
-            self.pending.remove(id);
-            self.early_signals.remove(id);
+        showing_changed
+    }
+}
+
+fn subtract_coverage(
+    remaining: &mut LaneSet,
+    remove: &LaneSet,
+    attempts: &mut BTreeMap<Ordinal, AttemptDebt>,
+) {
+    for lane_name in [true, false] {
+        let (target, remove_ranges) = if lane_name {
+            (&mut remaining.name, &remove.name.ranges)
+        } else {
+            (&mut remaining.other, &remove.other.ranges)
+        };
+        let mut ordinals = Vec::new();
+        for range in remove_ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                ordinals.push(Ordinal(n));
+                n += 1;
+            }
         }
-        !showing.is_empty()
+        if ordinals.is_empty() {
+            continue;
+        }
+        let mut kept = crate::refusal::announcement::LaneCoverage::default();
+        for range in &target.ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                let ordinal = Ordinal(n);
+                if !ordinals.contains(&ordinal) {
+                    kept.union_interval(ordinal, ordinal);
+                }
+                n += 1;
+            }
+        }
+        *target = kept;
+        for ordinal in ordinals {
+            attempts.remove(&ordinal);
+        }
+    }
+}
+
+fn remove_destination_attempts(
+    coverage: &mut LaneSet,
+    attempts: &mut BTreeMap<Ordinal, AttemptDebt>,
+    destination: &Allowance,
+    row_destination: Option<&Allowance>,
+) {
+    // A destination receipt settles only its lane: Name for a hostname
+    // allowance, Other for an address allowance. Never the opposite lane.
+    let settle_name = matches!(destination, Allowance::Hostname(_));
+    let settle_other = matches!(destination, Allowance::Address(_));
+    let matched = row_destination.is_none_or(|d| d == destination);
+    if !matched {
+        return;
+    }
+    let mut remove_ordinals: Vec<Ordinal> = Vec::new();
+    if settle_name {
+        for range in &coverage.name.ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                remove_ordinals.push(Ordinal(n));
+                n += 1;
+            }
+        }
+    }
+    if settle_other {
+        for range in &coverage.other.ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                remove_ordinals.push(Ordinal(n));
+                n += 1;
+            }
+        }
+    }
+    if remove_ordinals.is_empty() {
+        // Row destination matched but lane partition unknown: settle covered
+        // attempts whose stored lane matches the allowance kind.
+        for (ordinal, debt) in attempts.iter() {
+            let lane_matches = matches!(
+                (&debt.lane, destination),
+                (LaneKey::Name(_), Allowance::Hostname(_))
+                    | (LaneKey::Other, Allowance::Address(_))
+            );
+            if lane_matches {
+                remove_ordinals.push(*ordinal);
+            }
+        }
+    }
+    for ordinal in &remove_ordinals {
+        attempts.remove(ordinal);
+    }
+    if settle_name {
+        let mut kept = crate::refusal::announcement::LaneCoverage::default();
+        for range in &coverage.name.ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                let o = Ordinal(n);
+                if !remove_ordinals.contains(&o) {
+                    kept.union_interval(o, o);
+                }
+                n += 1;
+            }
+        }
+        coverage.name = kept;
+    }
+    if settle_other {
+        let mut kept = crate::refusal::announcement::LaneCoverage::default();
+        for range in &coverage.other.ranges {
+            let mut n = range.lo.get();
+            while n <= range.hi.get() {
+                let o = Ordinal(n);
+                if !remove_ordinals.contains(&o) {
+                    kept.union_interval(o, o);
+                }
+                n += 1;
+            }
+        }
+        coverage.other = kept;
     }
 }
 
@@ -1159,6 +2564,7 @@ mod tests {
                 payload,
                 included_ids,
                 revision,
+                ..
             }) => (payload, included_ids, revision),
             other => panic!("expected a post, got {other:?}"),
         }
@@ -1221,6 +2627,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E1]);
@@ -1240,6 +2647,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E1]);
@@ -1273,6 +2681,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(coalescer.next_deadline(t), None);
@@ -1296,6 +2705,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(coalescer.next_deadline(t), Some(t + CUT_BACKSTOP));
@@ -1323,6 +2733,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t + milliseconds(200),
+            projection: None,
         });
 
         assert_eq!(
@@ -1352,11 +2763,13 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_prompt_signal(PromptSignal::Shown {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t + milliseconds(3_000),
+            projection: None,
         });
 
         assert_eq!(
@@ -1407,6 +2820,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         // The driver drains the answer first, then polls a moment late.
         coalescer.on_prompt_signal(PromptSignal::Answered {
@@ -1415,6 +2829,7 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline,
+            projection: None,
         });
 
         assert_eq!(
@@ -1442,6 +2857,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_prompt_signal(PromptSignal::Answered {
             entry_id: E1.to_owned(),
@@ -1449,6 +2865,7 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline + milliseconds(1),
+            projection: None,
         });
 
         assert_eq!(
@@ -1473,12 +2890,14 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t + PROMPT_GRACE + milliseconds(1),
+            projection: None,
         };
         let entry = denial(E1, "api.example.com", 1);
         let shown = |t: Instant| PromptSignal::Shown {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         };
 
         // Answer last: the entry and its visibility are known first.
@@ -1525,6 +2944,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         let state = coalescer.poll_desired(deadline, false, false);
         let (_, posted_ids, revision) = owed(state);
@@ -1535,6 +2955,7 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline + milliseconds(200),
+            projection: None,
         });
 
         assert_eq!(
@@ -1555,6 +2976,7 @@ mod tests {
                 destination: destination("api.example.com"),
                 suppress_destination: false,
                 observed_at: t,
+                projection: None,
             };
             if answer_first {
                 coalescer.on_prompt_signal(answer.clone());
@@ -1572,6 +2994,7 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count: 2,
                 observed_at: t,
+                projection: None,
             });
 
             assert_eq!(
@@ -1591,6 +3014,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1610,6 +3034,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1638,6 +3063,7 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1664,6 +3090,7 @@ mod tests {
             count: 1,
             destination: destination("api.example.com"),
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(
@@ -1676,6 +3103,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 2,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 2),
@@ -1703,6 +3131,7 @@ mod tests {
             count: 1,
             destination: destination("api.example.com"),
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(coalescer.poll_desired(t, false, false), None);
@@ -1718,6 +3147,7 @@ mod tests {
             destination: destination("API.Example.com."),
             suppress_destination: true,
             observed_at: t,
+            projection: None,
         });
         // A different spelling of the same destination, as the relay would
         // canonicalize it, and a different destination that must still post.
@@ -1743,6 +3173,7 @@ mod tests {
             entry_id: E2.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E2]);
     }
@@ -1767,6 +3198,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         coalescer.on_prompt_signal(PromptSignal::InputEnded { observed_at: t });
 
@@ -1804,6 +3236,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(
@@ -1835,6 +3268,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         // A post a moment ago must not delay the final flush.
         let (_, first_ids, revision) = owed(coalescer.on_session_end(t, false));
@@ -1867,6 +3301,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(
@@ -2036,6 +3471,7 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t + milliseconds(1),
+            projection: None,
         });
         assert_eq!(
             coalescer.poll_desired(t + milliseconds(1), true, false),
@@ -2186,6 +3622,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
         ack(&mut coalescer, t);
         coalescer.on_entry(
@@ -2221,6 +3658,7 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 },
             ),
             (
@@ -2229,6 +3667,7 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 },
             ),
             (
@@ -2237,6 +3676,7 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 },
             ),
             (
@@ -2245,6 +3685,7 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 },
             ),
             (
@@ -2253,6 +3694,7 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 },
             ),
         ];
@@ -2304,6 +3746,7 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+            projection: None,
         });
 
         assert_eq!(
@@ -2327,6 +3770,7 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count,
                 observed_at: t + milliseconds(count),
+                projection: None,
             });
         }
         let buffered = coalescer
@@ -2369,12 +3813,14 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 }
             } else {
                 PromptSignal::Cutting {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+                    projection: None,
                 }
             });
 
@@ -2772,26 +4218,31 @@ mod tests {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+                    projection: None,
                 }),
                 Some(Step::Queued) => coalescer.on_prompt_signal(PromptSignal::Queued {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+                    projection: None,
                 }),
                 Some(Step::Cutting(at)) => coalescer.on_prompt_signal(PromptSignal::Cutting {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t + milliseconds(at),
+                    projection: None,
                 }),
                 Some(Step::Shown(at)) => coalescer.on_prompt_signal(PromptSignal::Shown {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t + milliseconds(at),
+                    projection: None,
                 }),
                 Some(Step::Declined) => coalescer.on_prompt_signal(PromptSignal::Declined {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+                    projection: None,
                 }),
                 Some(Step::Answered { at, suppress }) => {
                     coalescer.on_prompt_signal(PromptSignal::Answered {
@@ -2800,6 +4251,7 @@ mod tests {
                         destination: destination(&format!("host{index}.example.com")),
                         suppress_destination: suppress,
                         observed_at: t + milliseconds(at),
+                        projection: None,
                     })
                 }
                 None => coalescer.on_entry(
@@ -2858,6 +4310,7 @@ mod tests {
                 destination: destination("host0.example.com"),
                 suppress_destination: true,
                 observed_at: t + milliseconds(at),
+    projection: None,
             });
             for count in 1..=retries + 1 {
                 coalescer.on_entry(
@@ -2870,6 +4323,7 @@ mod tests {
                     entry_id: entry_id(0),
                     count,
                     observed_at: t,
+    projection: None,
                 });
                 let state = coalescer.poll_desired(t + Duration::from_secs(3_600), false, false);
                 if let Some(DesiredState::Post { included_ids, .. }) = state {
@@ -2896,11 +4350,13 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count: 1,
                 observed_at: t + milliseconds(cut_ms),
+    projection: None,
             });
             coalescer.on_prompt_signal(PromptSignal::Shown {
                 entry_id: E1.to_owned(),
                 count: 1,
                 observed_at: t + milliseconds(shown_ms),
+    projection: None,
             });
             coalescer.on_prompt_signal(PromptSignal::Answered {
                 entry_id: E1.to_owned(),
@@ -2908,6 +4364,7 @@ mod tests {
                 destination: destination("api.example.com"),
                 suppress_destination: false,
                 observed_at: t + milliseconds(answer_ms),
+    projection: None,
             });
             let state = coalescer.poll_desired(t + Duration::from_secs(3_600), false, false);
             let posted = matches!(
@@ -2958,5 +4415,580 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn affected_quiet_and_incomplete_retire_pending_notified_early_and_timers() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.other.union_interval(Ordinal(1), Ordinal(1));
+        let mut first = coalescer(PromptMode::AfterPromptGrace);
+        first.on_affected_presented(
+            &denial(E1, "api.example.com", 1),
+            None,
+            EntryOffer::SessionOrProject,
+            coverage.clone(),
+            Some(Ordinal(1)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        assert!(first.cold_pending_map().contains_key(E1));
+        first.on_prompt_signal(PromptSignal::Shown {
+            entry_id: E1.to_owned(),
+            count: 1,
+            observed_at: t,
+            projection: None,
+        });
+        assert!(first.next_deadline(t).is_some());
+        first.on_affected_quiet(E1, QuietReason::Cut, t);
+        assert!(first.cold_pending_map().is_empty());
+        assert!(first.cold_notified_map().is_empty());
+        assert!(first.cold_early_signals().is_empty());
+        assert!(first.next_deadline(t).is_none());
+
+        let mut second = coalescer(PromptMode::Immediate);
+        second.on_affected_presented(
+            &denial(E1, "api.example.com", 1),
+            None,
+            EntryOffer::SessionOrProject,
+            coverage.clone(),
+            Some(Ordinal(1)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        assert!(second.cold_notified_map().contains_key(E1));
+        second.on_affected_incomplete(E1);
+        assert!(second.cold_notified_map().is_empty());
+        assert!(second.poll_desired(t, false, false).is_none());
+    }
+
+    #[test]
+    fn selective_post_ack_settles_only_exact_covered_inflight_op() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.name.union_interval(Ordinal(1), Ordinal(2));
+        let mut coalescer = coalescer(PromptMode::Immediate);
+        coalescer.on_affected_presented(
+            &denial(E1, "api.example.com", 2),
+            None,
+            EntryOffer::SessionOrProject,
+            coverage.clone(),
+            Some(Ordinal(2)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        let op1 = OpGen(1);
+        let mut only_one = coverage.clone();
+        only_one.name.union_interval(Ordinal(1), Ordinal(1));
+        coalescer.on_post_committed(
+            op1,
+            &[RowCoverage {
+                id: E1.to_owned(),
+                view_gen: crate::refusal::announcement::ViewGen(1),
+                cuts_epoch: crate::refusal::announcement::Epoch(0),
+                lanes: only_one.clone(),
+            }],
+        );
+        // An ack for another op settles nothing (still owed/debt).
+        coalescer.on_post_acked_exact(
+            &[E1.to_owned()],
+            0,
+            t,
+            OpGen(9),
+            1,
+            crate::refusal::announcement::OpKind::Post,
+            "banner",
+            &[RowCoverage {
+                id: E1.to_owned(),
+                view_gen: crate::refusal::announcement::ViewGen(1),
+                cuts_epoch: crate::refusal::announcement::Epoch(0),
+                lanes: only_one.clone(),
+            }],
+        );
+        assert_eq!(
+            coalescer.cold_notified_map()[E1].delivered,
+            LaneSet::default()
+        );
+        // The matching op's exact coverage settles only covered ordinals 1? Here
+        // both covered 1..2 were committed; ack only ordinal 1.
+        let mut ack_one = LaneSet::default();
+        ack_one.name.union_interval(Ordinal(1), Ordinal(1));
+        coalescer.on_post_acked_exact(
+            &[E1.to_owned()],
+            0,
+            t,
+            op1,
+            1,
+            crate::refusal::announcement::OpKind::Post,
+            "banner",
+            &[RowCoverage {
+                id: E1.to_owned(),
+                view_gen: crate::refusal::announcement::ViewGen(1),
+                cuts_epoch: crate::refusal::announcement::Epoch(0),
+                lanes: ack_one,
+            }],
+        );
+        let notified = &coalescer.cold_notified_map()[E1];
+        assert!(notified.delivered.contains(Ordinal(1)));
+        assert!(!notified.delivered.contains(Ordinal(2)));
+        assert!(notified.coverage.contains(Ordinal(2)));
+        assert!(!notified.coverage.contains(Ordinal(1)));
+    }
+
+    #[test]
+    fn affected_suppression_preserves_other_lane_debt() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.name.union_interval(Ordinal(1), Ordinal(1));
+        coverage.other.union_interval(Ordinal(2), Ordinal(2));
+        let mut coalescer = coalescer(PromptMode::Immediate);
+        coalescer.on_affected_presented(
+            &denial(E1, "api.example.com", 2),
+            Some(destination("api.example.com")),
+            EntryOffer::SessionOrProject,
+            coverage,
+            Some(Ordinal(2)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        coalescer.on_prompt_signal(PromptSignal::Answered {
+            entry_id: E1.to_owned(),
+            count: 2,
+            destination: destination("api.example.com"),
+            suppress_destination: true,
+            observed_at: t,
+            projection: None,
+        });
+        let notified = &coalescer.cold_notified_map()[E1];
+        assert!(notified.coverage.other.contains(Ordinal(2)));
+        assert!(!notified.coverage.name.contains(Ordinal(1)));
+    }
+
+    #[test]
+    fn affected_remove_ack_clears_presence_not_delivered_ledger() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.other.union_interval(Ordinal(1), Ordinal(1));
+        let mut c = coalescer(PromptMode::Immediate);
+        c.on_affected_presented(
+            &denial(E1, "api.example.com", 1),
+            None,
+            EntryOffer::SessionOrProject,
+            coverage.clone(),
+            Some(Ordinal(1)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        let op = OpGen(1);
+        c.on_post_committed(
+            op,
+            &[RowCoverage {
+                id: E1.to_owned(),
+                view_gen: crate::refusal::announcement::ViewGen(1),
+                cuts_epoch: crate::refusal::announcement::Epoch(0),
+                lanes: coverage.clone(),
+            }],
+        );
+        c.on_post_acked_exact(
+            &[E1.to_owned()],
+            0,
+            t,
+            op,
+            1,
+            crate::refusal::announcement::OpKind::Post,
+            "banner",
+            &[RowCoverage {
+                id: E1.to_owned(),
+                view_gen: crate::refusal::announcement::ViewGen(1),
+                cuts_epoch: crate::refusal::announcement::Epoch(0),
+                lanes: coverage,
+            }],
+        );
+        assert!(c.cold_notified_map()[E1].delivered.contains(Ordinal(1)));
+        c.on_remove_acked();
+        assert!(
+            !c.cold_notified_map().contains_key(E1),
+            "delivered-only context is not re-posted after remove"
+        );
+        assert!(c.poll_desired(t, false, false).is_none());
+    }
+    #[test]
+    fn affected_facts_adopt_supplier_even_when_visible_bytes_match() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.other.union_interval(Ordinal(1), Ordinal(1));
+        let mut c = coalescer(PromptMode::Immediate);
+        let entry = denial(E1, "api.example.com", 1);
+        c.on_affected_presented(
+            &entry,
+            None,
+            EntryOffer::SessionOrProject,
+            coverage.clone(),
+            Some(Ordinal(1)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        let revision = c.revision();
+        c.on_affected_presented(
+            &entry,
+            None,
+            EntryOffer::SessionOrProject,
+            coverage,
+            Some(Ordinal(2)),
+            None,
+            crate::refusal::announcement::ViewGen(2),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        assert!(c.revision() > revision, "supplier ordinal change is news");
+        assert_eq!(c.affected_coverage(E1).map(|(_, _)| ()), Some(()));
+    }
+
+    #[test]
+    fn affected_answer_receipt_scopes_to_exact_ordinals() {
+        let t = Instant::now();
+        let mut coverage = LaneSet::default();
+        coverage.name.union_interval(Ordinal(2), Ordinal(3));
+        let mut c = coalescer(PromptMode::Immediate);
+        c.on_affected_presented(
+            &denial(E1, "api.example.com", 2),
+            Some(destination("api.example.com")),
+            EntryOffer::SessionOrProject,
+            coverage,
+            Some(Ordinal(3)),
+            None,
+            crate::refusal::announcement::ViewGen(1),
+            crate::refusal::announcement::Epoch(0),
+            t,
+        );
+        let mut settled = LaneSet::default();
+        settled.name.union_interval(Ordinal(2), Ordinal(2));
+        c.on_answered_affected_exact(E1, &settled, &destination("api.example.com"), false);
+        let notified = &c.cold_notified_map()[E1];
+        assert!(!notified.coverage.contains(Ordinal(2)));
+        assert!(notified.coverage.contains(Ordinal(3)));
+    }
+    /// T7: a same-incarnation retry keeps the acknowledged banner passive;
+    /// after a Remove ack the reintroduced entry ID is not alerted by the old
+    /// acknowledgment (the next post is active).
+    #[test]
+    fn same_incarnation_retry_passive_reintroduced_id_not_alerted() {
+        let t = Instant::now();
+        let mut c = coalescer(PromptMode::Immediate);
+        c.on_entry(
+            &denial(E1, "api.example.com", 1),
+            Some(destination("api.example.com")),
+            EntryOffer::SessionOrProject,
+            t,
+        );
+        let (first, first_ids, first_revision) = owed(c.poll_desired(t, false, false));
+        assert!(!first.passive);
+        c.on_entry(
+            &denial(E1, "api.example.com", 2),
+            Some(destination("api.example.com")),
+            EntryOffer::SessionOrProject,
+            t + milliseconds(1),
+        );
+        let (_, _, second_revision) = owed(c.poll_desired(t + milliseconds(1), false, false));
+        c.on_post_acked(&first_ids, first_revision, t + milliseconds(2));
+        // Same incarnation retry (new revision) after the first ack: passive.
+        let (retry, retry_ids, retry_revision) =
+            owed(c.poll_desired(t + milliseconds(2) + MIN_POST_INTERVAL, true, false));
+        assert!(retry.passive, "same-incarnation retry must not re-alert");
+        assert_eq!(retry.title, "Blocked: tcp api.example.com:443 (2×)");
+        c.on_post_acked(&retry_ids, retry_revision, t + milliseconds(3));
+        // Remove ack clears presence; a reintroduced same ID with a newer attempt
+        // must not inherit the old alerted flag (next post active).
+        c.on_remove_acked();
+        c.on_entry(
+            &denial(E1, "api.example.com", 3),
+            Some(destination("api.example.com")),
+            EntryOffer::SessionOrProject,
+            t + milliseconds(4),
+        );
+        // An old ack arriving again cannot mark the reintroduced ID alerted.
+        c.on_post_acked(&retry_ids, retry_revision, t + milliseconds(5));
+        let (reintroduced, _, _) = owed(c.poll_desired(t + milliseconds(6), false, false));
+        assert!(
+            !reintroduced.passive,
+            "a reintroduced ID after Remove ack opens actively"
+        );
+        assert_eq!(reintroduced.title, "Blocked: tcp api.example.com:443 (3×)");
+        let _ = second_revision;
+    }
+
+    #[test]
+    fn cold_pending_map_never_expands_non_history_or_beyond_retained_attempts() {
+        use crate::refusal::announcement::{MAX_RETAINED_ATTEMPTS_PER_ROW, OrdRange};
+        let t = Instant::now();
+        let mut c = coalescer(PromptMode::AfterPromptGrace);
+        c.on_entry(
+            &denial(E1, "api.example.com", 1000),
+            None,
+            EntryOffer::SessionOrProject,
+            t,
+        );
+        let non_history = c.cold_pending_map();
+        let row = &non_history[E1];
+        assert_eq!(
+            row.coverage.other.ranges,
+            vec![OrdRange::new(Ordinal(1), Ordinal(1000))]
+        );
+        assert!(
+            row.attempts.is_empty(),
+            "non-history legacy rows keep coverage only, no per-attempt state"
+        );
+        let bounded = c.cold_pending_map_with(&|_| Some(1000));
+        assert_eq!(
+            bounded[E1].attempts.len(),
+            MAX_RETAINED_ATTEMPTS_PER_ROW,
+            "history expansion is capped at the retained-attempt bound"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retained_context_tests {
+    use super::*;
+    use crate::refusal::announcement::{AttemptEvidence, Epoch, ViewGen};
+    use crate::refusal::{Destination, EntryKey};
+
+    fn meta() -> SessionMeta {
+        SessionMeta {
+            project_hash: "9c1f00aa".to_owned(),
+            project_name: "demo".to_owned(),
+            session_id: SessionId::parse("3f9a12c4").unwrap(),
+        }
+    }
+
+    fn denial(id: &str, name: &str) -> RefusalEntry {
+        RefusalEntry {
+            id: id.to_owned(),
+            key: EntryKey {
+                kind: Kind::NetworkDenial,
+                destination: Destination::Host {
+                    protocol: "tcp".to_owned(),
+                    name: name.to_owned(),
+                    port: Some(443),
+                },
+                credential: None,
+            },
+            layer: "tenant".to_owned(),
+            last_site: "tls-sni".to_owned(),
+            last_ip: None,
+            name: None,
+            last_location: None,
+            last_reason: None,
+            last_revision: 1,
+            count: 1,
+            ignored: None,
+            first_ms: 1_000,
+            last_ms: 1_001,
+        }
+    }
+
+    fn name_coverage(ordinal: u64) -> LaneSet {
+        let mut lanes = LaneSet::default();
+        lanes
+            .name
+            .union_interval(Ordinal(ordinal), Ordinal(ordinal));
+        lanes
+    }
+
+    fn evidence(name: &str) -> AttemptEvidence {
+        AttemptEvidence {
+            name: Some(crate::refusal::GuestName {
+                name: name.to_owned(),
+                source: "sni".to_owned(),
+                truncated: false,
+            }),
+            site: "tls-sni".to_owned(),
+            ip: None,
+            observed_ms: 1_000,
+            policy_revision: 1,
+        }
+    }
+
+    fn presented(c: &mut Coalescer, id: &str, name: &str, ordinal: u64, now: Instant) {
+        let allowance =
+            Allowance::parse(&format!("tcp://{name}:443")).expect("a hostname allowance");
+        let mut entry = denial(id, name);
+        entry.count = ordinal;
+        c.on_affected_presented(
+            &entry,
+            Some(allowance),
+            EntryOffer::SessionOrProject,
+            name_coverage(ordinal),
+            Some(Ordinal(ordinal)),
+            Some(evidence(name)),
+            ViewGen(ordinal),
+            Epoch(0),
+            now,
+        );
+    }
+
+    fn post_and_ack(c: &mut Coalescer, now: Instant) -> Vec<String> {
+        let Some(DesiredState::Post {
+            included_ids,
+            revision,
+            coverage,
+            op,
+            ..
+        }) = c.poll_desired(now, false, false)
+        else {
+            panic!("expected a post");
+        };
+        c.on_post_committed(op, &coverage);
+        c.on_post_acked_exact(
+            &included_ids,
+            revision,
+            now,
+            op,
+            1,
+            OpKind::Post,
+            "banner",
+            &coverage,
+        );
+        included_ids
+    }
+
+    #[test]
+    fn d11_coalescer_retained_context_excluded_from_ordered_ids_and_payload() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        let ids = post_and_ack(&mut c, t);
+        assert_eq!(ids, vec!["row-1".to_owned()]);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        assert!(c.is_retained("row-1"));
+        assert!(c.ordered().is_empty());
+        assert!(c.notified_ids().is_empty());
+        assert!(!c.has_new_destination());
+    }
+
+    #[test]
+    fn d12_coalescer_retained_only_never_posts_or_removes() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        assert!(c.poll_desired(t, false, false).is_none());
+        assert!(c.poll_desired(t, true, false).is_none());
+        assert!(c.on_session_end(t, false).is_none());
+        assert!(c.on_session_end(t, true).is_none());
+    }
+
+    #[test]
+    fn d13_coalescer_next_post_omits_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        presented(&mut c, "row-2", "new.example", 1, t);
+        let Some(DesiredState::Post {
+            payload,
+            included_ids,
+            ..
+        }) = c.poll_desired(t + Duration::from_secs(60), true, false)
+        else {
+            panic!("new active entry posts");
+        };
+        assert_eq!(included_ids, vec!["row-2".to_owned()]);
+        assert!(
+            !payload.body.contains("retained.example"),
+            "{}",
+            payload.body
+        );
+        assert!(
+            !payload.title.contains("retained.example"),
+            "{}",
+            payload.title
+        );
+    }
+
+    #[test]
+    fn d14_coalescer_ack_and_failure_settlement_ignores_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        let coverage = vec![RowCoverage {
+            id: "row-1".to_owned(),
+            view_gen: ViewGen(1),
+            cuts_epoch: Epoch(0),
+            lanes: name_coverage(1),
+        }];
+        c.on_post_acked_exact(
+            &["row-1".to_owned()],
+            0,
+            t,
+            OpGen(1),
+            2,
+            OpKind::Post,
+            "banner",
+            &coverage,
+        );
+        c.on_post_failed(OpGen(1), &coverage);
+        assert!(c.is_retained("row-1"));
+        assert!(c.notified.get("row-1").unwrap().coverage.is_empty());
+    }
+
+    #[test]
+    fn d15_coalescer_remove_acked_prunes_retained_context() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        c.on_remove_acked();
+        assert!(!c.notified.contains_key("row-1"));
+        assert!(!c.is_retained("row-1"));
+    }
+
+    #[test]
+    fn d7_quiet_ignored_preserves_acknowledged_context_and_no_remove_later_post_omits_it() {
+        let t = Instant::now();
+        let mut c = Coalescer::new(meta(), PromptMode::Immediate, Timings::default());
+        presented(&mut c, "row-1", "retained.example", 1, t);
+        post_and_ack(&mut c, t);
+        c.on_affected_quiet_ignored("row-1", true, t);
+        // The acknowledged banner stays; no DesiredState::None (Remove) is owed.
+        assert!(c.poll_desired(t, true, false).is_none());
+        presented(&mut c, "row-2", "other.example", 1, t);
+        let Some(DesiredState::Post { included_ids, .. }) =
+            c.poll_desired(t + Duration::from_secs(60), true, false)
+        else {
+            panic!("other row posts");
+        };
+        assert_eq!(included_ids, vec!["row-2".to_owned()]);
+        // A later Presented clears retention and re-enters ordered().
+        presented(
+            &mut c,
+            "row-1",
+            "retained.example",
+            2,
+            t + Duration::from_millis(1),
+        );
+        assert!(!c.is_retained("row-1"));
+        let Some(DesiredState::Post { included_ids, .. }) =
+            c.poll_desired(t + Duration::from_secs(10), true, false)
+        else {
+            panic!("presented after retention posts");
+        };
+        assert!(included_ids.contains(&"row-1".to_owned()));
     }
 }

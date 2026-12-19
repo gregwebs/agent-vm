@@ -860,6 +860,8 @@ pub(crate) async fn launch(
             args,
             project,
             stdin_is_terminal: std::io::stdin().is_terminal(),
+            #[cfg(test)]
+            pins: None,
         },
         &mut notices,
     )

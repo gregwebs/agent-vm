@@ -4208,6 +4208,45 @@ async fn abandonment_at_write_admission_refuses_deferred_project_write() {
 }
 
 // ---------------------------------------------------------------------------
+// #915 authoritative-answer fence helper
+// ---------------------------------------------------------------------------
+
+#[test]
+fn affected_handoff_fence_factors_answered_and_offer_locked() {
+    let project = live_project("fence");
+    let (allowances, _root) = live(&project, live_plan(&[], false));
+    let live_refusals = live_refusals();
+    let destination = crate::egress_policy::Allowance::parse("api.example.com").unwrap();
+
+    // The factored halves agree with the existing `answered`/`offer` semantics:
+    // an unanswered destination is not answered and is offerable. The state guard
+    // must be dropped before re-entering `answered`, which locks the same mutex.
+    let locked_answered = {
+        let state = allowances.state_guard();
+        let answered = crate::allowances::apply::answered_locked(&state, &destination);
+        let offered = crate::allowances::apply::offer_locked(&state, &destination);
+        assert!(offered.is_ok());
+        answered
+    };
+    assert!(!locked_answered);
+    assert_eq!(
+        locked_answered,
+        allowances.answered(&destination),
+        "answered_locked keeps the exact answered() semantics"
+    );
+
+    // No destination is answered, so the commit runs under the live lock.
+    let outcome = crate::allowances::apply::fence_affected_handoff(
+        &allowances,
+        &live_refusals,
+        &[destination],
+        |_session| "committed",
+    );
+    assert!(matches!(
+        outcome,
+        crate::allowances::apply::FenceOutcome::Committed("committed")
+    ));
+}
 // #875: serialized live revoke
 // ---------------------------------------------------------------------------
 

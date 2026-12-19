@@ -40,10 +40,16 @@ mod coverage;
 mod listing;
 mod store;
 
+#[cfg(test)]
+pub(crate) use apply::handoff_test_gates;
+#[cfg(test)]
+pub(crate) use apply::resolve_entry_for_tests;
+/// The live allowance controller: one policy computation, one confirmed swap.
 pub(crate) use apply::{
-    AllowanceNoticeSubmitter, GrantResult, LiveAllowances, Offer, PolicyUpdater, PromptGrant,
-    RemovedRecord, ReportStream, RevokeRecordOutcome, RevokeRecordScope, RevokeResult,
+    AllowanceNoticeSubmitter, FenceOutcome, GrantResult, LiveAllowances, Offer, PolicyUpdater,
+    PromptGrant, RemovedRecord, ReportStream, RevokeRecordOutcome, RevokeRecordScope, RevokeResult,
     SessionAllowancesSnapshot, UnconfirmedReason, WireAllowance, demoted_sentence,
+    fence_affected_handoff,
 };
 #[cfg(test)]
 pub(crate) use apply::{GrantRefusalReason, NextLaunchReason};
@@ -441,10 +447,7 @@ fn view(
             None => (StoreHandle::home_unset(), None),
             Some(error) => (
                 StoreHandle::invalid_home(&error),
-                Some(format!(
-                    "project allowances not read: {}",
-                    crate::one_line::text(&format!("{error:#}"))
-                )),
+                Some(store::host_notice(&error)),
             ),
         };
         return ProjectView {
