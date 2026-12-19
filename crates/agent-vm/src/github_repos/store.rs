@@ -129,12 +129,16 @@ pub(crate) struct DecisionOutcome {
     pub(crate) already_approved: Vec<RepoSlug>,
     pub(crate) newly_declined: Vec<RepoSlug>,
     pub(crate) already_declined: Vec<RepoSlug>,
+    /// Complete decision set read or written under the store lock.
+    pub(crate) decisions: Vec<DecidedRepo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApproveOutcome {
     pub(crate) added: Vec<RepoSlug>,
     pub(crate) already_approved: Vec<RepoSlug>,
+    /// Complete decision set read or written under the store lock.
+    pub(crate) decisions: Vec<DecidedRepo>,
 }
 
 pub(crate) enum RevokeTarget<'a> {
@@ -437,6 +441,7 @@ impl<'a> GithubRepoStore<'a> {
         Ok(ApproveOutcome {
             added: outcome.newly_approved,
             already_approved: outcome.already_approved,
+            decisions: outcome.decisions,
         })
     }
 
@@ -537,10 +542,12 @@ impl<'a> GithubRepoStore<'a> {
         }
 
         if !changed {
+            outcome.decisions = repos;
             return Ok(outcome);
         }
 
         repos.sort_by(|a, b| a.slug.cmp(&b.slug));
+        outcome.decisions = repos.clone();
         let encoded = encode_manifest(&project_id_hex, &repos)?;
         dir.verify_anchored(Some(&lock))?;
         atomic_write_at_with_prefix(

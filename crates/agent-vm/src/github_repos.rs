@@ -10,9 +10,11 @@
 //!   following symlinks, and never expanding `[include]`/`[includeIf]`.
 //! * Authority lives solely in `~/.config/agent-vm/projects/<id>/github-repos.json`
 //!   (verified with ADR-0040 / ADR-0073 checks and protected from live binds).
-//! * Any newly discovered repository beyond the approved set fails closed
-//!   non-interactively or prompts `[y/N]` on a foreground terminal before any
-//!   VM/session/MSB/credential side effects occur.
+//! * Detected repositories need an approved or declined decision. A launch
+//!   narrows token scope to the approved repositories plus `--repo` flags; an
+//!   undecided repository fails closed non-interactively or prompts `[y/N]` on
+//!   a foreground terminal before any VM/session/MSB/credential side effects
+//!   occur.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -54,8 +56,8 @@ pub(crate) enum RepoGateDecision {
     NoneDetected,
     CapExceeded,
     RefuseStoreProblem,
-    AllowDetected,
-    RequireApproval,
+    AllowDecided,
+    RequireDecision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +65,7 @@ pub(crate) struct RepoGateFacts {
     pub(crate) no_git: bool,
     pub(crate) cap_exceeded: bool,
     pub(crate) detected_count: usize,
-    pub(crate) unapproved_count: usize,
+    pub(crate) undecided_count: usize,
     pub(crate) store_usable: bool,
 }
 
@@ -320,18 +322,18 @@ pub(crate) fn repo_gate_decision(facts: RepoGateFacts) -> (d: RepoGateDecision)
                 && !facts.cap_exceeded
                 && facts.detected_count > 0
                 && !facts.store_usable),
-        (d == RepoGateDecision::AllowDetected)
+        (d == RepoGateDecision::AllowDecided)
             == (!facts.no_git
                 && !facts.cap_exceeded
                 && facts.detected_count > 0
                 && facts.store_usable
-                && facts.unapproved_count == 0),
-        (d == RepoGateDecision::RequireApproval)
+                && facts.undecided_count == 0),
+        (d == RepoGateDecision::RequireDecision)
             == (!facts.no_git
                 && !facts.cap_exceeded
                 && facts.detected_count > 0
                 && facts.store_usable
-                && facts.unapproved_count > 0),
+                && facts.undecided_count > 0),
 {
     if facts.no_git {
         RepoGateDecision::SkipDetection
@@ -341,14 +343,14 @@ pub(crate) fn repo_gate_decision(facts: RepoGateFacts) -> (d: RepoGateDecision)
         RepoGateDecision::NoneDetected
     } else if !facts.store_usable {
         RepoGateDecision::RefuseStoreProblem
-    } else if facts.unapproved_count == 0 {
-        RepoGateDecision::AllowDetected
+    } else if facts.undecided_count == 0 {
+        RepoGateDecision::AllowDecided
     } else {
-        RepoGateDecision::RequireApproval
+        RepoGateDecision::RequireDecision
     }
 }
 
-pub(crate) fn all_detected_approved(flags: &[bool]) -> (ok: bool)
+pub(crate) fn all_detected_decided(flags: &[bool]) -> (ok: bool)
     ensures
         ok == (forall|i: int| 0 <= i < flags@.len() ==> flags@[i]),
 {
@@ -521,7 +523,7 @@ pub(crate) fn resolve_for_launch_with(
             no_git: true,
             cap_exceeded: false,
             detected_count: 0,
-            unapproved_count: 0,
+            undecided_count: 0,
             store_usable: true,
         });
         debug_assert_eq!(decision, RepoGateDecision::SkipDetection);
@@ -547,7 +549,7 @@ pub(crate) fn resolve_for_launch_with(
             no_git: false,
             cap_exceeded: true,
             detected_count: scan.detected.len(),
-            unapproved_count: 0,
+            undecided_count: 0,
             store_usable: true,
         });
         debug_assert_eq!(decision, RepoGateDecision::CapExceeded);
@@ -563,7 +565,7 @@ pub(crate) fn resolve_for_launch_with(
             no_git: false,
             cap_exceeded: false,
             detected_count: 0,
-            unapproved_count: 0,
+            undecided_count: 0,
             store_usable: true,
         });
         debug_assert_eq!(decision, RepoGateDecision::NoneDetected);
@@ -590,15 +592,19 @@ pub(crate) fn resolve_for_launch_with(
     };
 
     let store = store::GithubRepoStore::new(home, inputs.project);
-    let approved = match store.read() {
-        Ok(store::ReadOutcome::Absent) => Vec::new(),
-        Ok(store::ReadOutcome::Present(loaded)) => loaded.approved_slugs(),
+    let (approved, declined) = match store.read() {
+        Ok(store::ReadOutcome::Absent) => (Vec::new(), Vec::new()),
+        Ok(store::ReadOutcome::Present(loaded)) => {
+            let approved = loaded.approved_slugs();
+            let declined = loaded.declined().map(|entry| entry.slug.clone()).collect();
+            (approved, declined)
+        }
         Ok(store::ReadOutcome::Newer { version }) => {
             let decision = repo_gate_decision(RepoGateFacts {
                 no_git: false,
                 cap_exceeded: false,
                 detected_count: scan.detected.len(),
-                unapproved_count: scan.detected.len(),
+                undecided_count: scan.detected.len(),
                 store_usable: false,
             });
             debug_assert_eq!(decision, RepoGateDecision::RefuseStoreProblem);
@@ -613,7 +619,7 @@ pub(crate) fn resolve_for_launch_with(
                 no_git: false,
                 cap_exceeded: false,
                 detected_count: scan.detected.len(),
-                unapproved_count: scan.detected.len(),
+                undecided_count: scan.detected.len(),
                 store_usable: false,
             });
             debug_assert_eq!(decision, RepoGateDecision::RefuseStoreProblem);
@@ -625,48 +631,58 @@ pub(crate) fn resolve_for_launch_with(
         }
     };
 
-    let approved_flags: Vec<bool> = scan
+    let decided_flags: Vec<bool> = scan
         .detected
         .iter()
-        .map(|repo| approved.iter().any(|allowed| allowed == &repo.slug))
+        .map(|repo| {
+            approved.iter().any(|entry| entry == &repo.slug)
+                || declined.iter().any(|entry| entry == &repo.slug)
+        })
         .collect();
-    let all_ok = all_detected_approved(&approved_flags);
-    let pending: Vec<parse::DetectedRepo> = scan
+    let all_decided = all_detected_decided(&decided_flags);
+    let undecided: Vec<parse::DetectedRepo> = scan
         .detected
         .iter()
-        .zip(approved_flags.iter())
-        .filter(|(_, ok)| !**ok)
+        .zip(decided_flags.iter())
+        .filter(|(_, decided)| !**decided)
         .map(|(repo, _)| repo.clone())
         .collect();
-    debug_assert_eq!(all_ok, pending.is_empty());
+    debug_assert_eq!(all_decided, undecided.is_empty());
+    let approved_detected: Vec<parse::DetectedRepo> = scan
+        .detected
+        .iter()
+        .filter(|repo| approved.iter().any(|entry| entry == &repo.slug))
+        .cloned()
+        .collect();
 
     match repo_gate_decision(RepoGateFacts {
         no_git: false,
         cap_exceeded: false,
         detected_count: scan.detected.len(),
-        unapproved_count: pending.len(),
+        undecided_count: undecided.len(),
         store_usable: true,
     }) {
-        RepoGateDecision::AllowDetected => {
-            let allowed_repos = merge_allowed_repos(&scan.detected, &cli_strings);
+        RepoGateDecision::AllowDecided => {
+            let allowed_repos = merge_allowed_repos(&approved_detected, &cli_strings);
             Ok(ResolvedGithubRepos {
                 allowed_repos,
                 warnings: scan.warnings,
                 no_git_override_notice: None,
             })
         }
-        RepoGateDecision::RequireApproval => {
+        RepoGateDecision::RequireDecision => {
             let Some(term) = terminal else {
                 return Err(non_interactive_refusal(
                     inputs.project.path(),
                     &approved,
-                    &pending,
+                    &declined,
+                    &undecided,
                 ));
             };
-            match prompt::run(inputs.project.path(), &approved, &pending, term, render)? {
+            match prompt::run(inputs.project.path(), &approved, &undecided, term, render)? {
                 prompt::Outcome::Approved => {
                     let pending_slugs: Vec<RepoSlug> =
-                        pending.iter().map(|repo| repo.slug.clone()).collect();
+                        undecided.iter().map(|repo| repo.slug.clone()).collect();
                     let outcome = store.approve(&pending_slugs, now_ms).map_err(|error| {
                         anyhow!(
                             "{}: {}",
@@ -678,7 +694,54 @@ pub(crate) fn resolve_for_launch_with(
                         let _ =
                             writeln!(render, "==> approved GitHub repository {}", slug.as_str());
                     }
-                    let allowed_repos = merge_allowed_repos(&scan.detected, &cli_strings);
+                    // Use the decision set committed under the store lock so a
+                    // concurrent decline, approval, or revoke while the prompt
+                    // was open is reflected before this launch proceeds.
+                    let newly_undecided: Vec<&parse::DetectedRepo> = scan
+                        .detected
+                        .iter()
+                        .filter(|repo| {
+                            !outcome
+                                .decisions
+                                .iter()
+                                .any(|entry| entry.slug == repo.slug)
+                        })
+                        .collect();
+                    if !newly_undecided.is_empty() {
+                        let names = newly_undecided
+                            .iter()
+                            .map(|repo| repo.slug.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        anyhow::bail!(
+                            "GitHub repository decisions changed while prompting for {}; {} {} \
+                             now undecided and no VM was started. Rerun the launch to review {}",
+                            one_line::quoted_path(inputs.project.path()),
+                            names,
+                            if newly_undecided.len() == 1 {
+                                "is"
+                            } else {
+                                "are"
+                            },
+                            if newly_undecided.len() == 1 {
+                                "it"
+                            } else {
+                                "them"
+                            },
+                        );
+                    }
+                    let allowed_detected: Vec<parse::DetectedRepo> = scan
+                        .detected
+                        .iter()
+                        .filter(|repo| {
+                            outcome.decisions.iter().any(|entry| {
+                                entry.slug == repo.slug
+                                    && entry.decision == store::RepoDecision::Approved
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    let allowed_repos = merge_allowed_repos(&allowed_detected, &cli_strings);
                     Ok(ResolvedGithubRepos {
                         allowed_repos,
                         warnings: scan.warnings,
@@ -686,19 +749,22 @@ pub(crate) fn resolve_for_launch_with(
                     })
                 }
                 prompt::Outcome::TooLarge { count, cap } => {
-                    let expect_cmd = expect_command(&pending);
+                    let approve_cmd = expect_command(&undecided);
+                    let decline_cmd = decline_expect_command(&undecided);
                     anyhow::bail!(
-                        "detected {count} unapproved GitHub repositories for {}, exceeding the \
+                        "detected {count} undecided GitHub repositories for {}, exceeding the \
                          interactive prompt cap of {cap}; nothing was approved. Review them and \
-                         run `{expect_cmd}`, or pass --no-git",
+                         run `{approve_cmd}` or `{decline_cmd}`, or pass --no-git",
                         one_line::quoted_path(inputs.project.path()),
                     );
                 }
                 prompt::Outcome::Declined | prompt::Outcome::NoAnswer => {
-                    let expect_cmd = expect_command(&pending);
+                    let approve_cmd = expect_command(&undecided);
+                    let decline_cmd = decline_expect_command(&undecided);
                     anyhow::bail!(
                         "GitHub repository approval was declined for {}; nothing was approved \
-                         and no VM was started. Approve with `{expect_cmd}` or pass --no-git",
+                         and no VM was started. Approve with `{approve_cmd}`, decline with \
+                         `{decline_cmd}`, or pass --no-git",
                         one_line::quoted_path(inputs.project.path()),
                     );
                 }
@@ -711,10 +777,11 @@ pub(crate) fn resolve_for_launch_with(
 fn non_interactive_refusal(
     project_path: &Path,
     approved: &[RepoSlug],
-    pending: &[parse::DetectedRepo],
+    declined: &[RepoSlug],
+    undecided: &[parse::DetectedRepo],
 ) -> anyhow::Error {
     let mut msg = format!(
-        "unapproved GitHub repositories detected for {} (non-interactive launch refused before VM creation):\n",
+        "undecided GitHub repositories detected for {} (non-interactive launch refused before VM creation):\n",
         one_line::quoted_path(project_path),
     );
     if !approved.is_empty() {
@@ -728,24 +795,46 @@ fn non_interactive_refusal(
             approved.len()
         ));
     }
-    msg.push_str(&format!("  new (unapproved, {}):\n", pending.len()));
-    for repo in pending {
+    if !declined.is_empty() {
+        let list = declined
+            .iter()
+            .map(RepoSlug::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        msg.push_str(&format!(
+            "  already declined ({}): {list}\n",
+            declined.len()
+        ));
+    }
+    msg.push_str(&format!("  new (undecided, {}):\n", undecided.len()));
+    for repo in undecided {
         msg.push_str(&format!(
             "    + {} ({})\n",
             repo.slug.as_str(),
             one_line::text(&repo.provenance),
         ));
     }
-    let expect_cmd = expect_command(pending);
+    let approve_cmd = expect_command(undecided);
+    let decline_cmd = decline_expect_command(undecided);
     msg.push_str(&format!(
-        "Run `{expect_cmd}` to approve, or pass `--no-git` (optionally with `--repo OWNER/REPO`)."
+        "Run `{approve_cmd}` to approve, `{decline_cmd}` to decline, or pass `--no-git` \
+         (optionally with `--repo OWNER/REPO`)."
     ));
     anyhow!(msg)
 }
 
 /// Build a copy-pasteable `agent-vm config repos approve --expect ...` command for `pending`.
 pub(crate) fn expect_command(pending: &[parse::DetectedRepo]) -> String {
-    let mut cmd = String::from("agent-vm config repos approve");
+    expect_command_for("approve", pending)
+}
+
+/// Build a copy-pasteable `agent-vm config repos decline --expect ...` command for `pending`.
+pub(crate) fn decline_expect_command(pending: &[parse::DetectedRepo]) -> String {
+    expect_command_for("decline", pending)
+}
+
+fn expect_command_for(verb: &str, pending: &[parse::DetectedRepo]) -> String {
+    let mut cmd = format!("agent-vm config repos {verb}");
     for repo in pending {
         cmd.push_str(" --expect ");
         cmd.push_str(repo.slug.as_str());
@@ -861,9 +950,13 @@ pub(crate) fn approve_interactive(
     now_ms: i64,
 ) -> Result<(InteractiveApproveOutcome, Vec<String>)> {
     let store = store::GithubRepoStore::new(home, project);
-    let approved = match store.read() {
-        Ok(store::ReadOutcome::Absent) => Vec::new(),
-        Ok(store::ReadOutcome::Present(loaded)) => loaded.approved_slugs(),
+    let (approved, declined) = match store.read() {
+        Ok(store::ReadOutcome::Absent) => (Vec::new(), Vec::new()),
+        Ok(store::ReadOutcome::Present(loaded)) => {
+            let approved = loaded.approved_slugs();
+            let declined = loaded.declined().map(|entry| entry.slug.clone()).collect();
+            (approved, declined)
+        }
         Ok(store::ReadOutcome::Newer { version }) => {
             anyhow::bail!(
                 "{}: GitHub repo approval store was written by a newer agent-vm (version {version})",
@@ -890,15 +983,24 @@ pub(crate) fn approve_interactive(
 
     let pending: Vec<parse::DetectedRepo> = scan
         .detected
-        .into_iter()
-        .filter(|repo| !approved.iter().any(|allowed| allowed == &repo.slug))
+        .iter()
+        .filter(|repo| {
+            !approved.iter().any(|entry| entry == &repo.slug)
+                && !declined.iter().any(|entry| entry == &repo.slug)
+        })
+        .cloned()
         .collect();
     if pending.is_empty() {
         return Ok((InteractiveApproveOutcome::NothingPending, scan.warnings));
     }
 
     let Some(term) = terminal else {
-        return Err(non_interactive_refusal(project.path(), &approved, &pending));
+        return Err(non_interactive_refusal(
+            project.path(),
+            &approved,
+            &declined,
+            &pending,
+        ));
     };
 
     match prompt::run(project.path(), &approved, &pending, term, render)? {
@@ -915,18 +1017,21 @@ pub(crate) fn approve_interactive(
             Ok((InteractiveApproveOutcome::Approved(outcome), scan.warnings))
         }
         prompt::Outcome::TooLarge { count, cap } => {
-            let expect_cmd = expect_command(&pending);
+            let approve_cmd = expect_command(&pending);
+            let decline_cmd = decline_expect_command(&pending);
             anyhow::bail!(
-                "detected {count} unapproved GitHub repositories for {}, exceeding the \
-                 interactive prompt cap of {cap}; nothing was approved. Run `{expect_cmd}`",
+                "detected {count} undecided GitHub repositories for {}, exceeding the \
+                 interactive prompt cap of {cap}; nothing was approved. Run `{approve_cmd}` or \
+                 `{decline_cmd}`",
                 one_line::quoted_path(project.path()),
             );
         }
         prompt::Outcome::Declined | prompt::Outcome::NoAnswer => {
-            let expect_cmd = expect_command(&pending);
+            let approve_cmd = expect_command(&pending);
+            let decline_cmd = decline_expect_command(&pending);
             anyhow::bail!(
                 "GitHub repository approval was declined for {}; nothing was approved. \
-                 Approve non-interactively with `{expect_cmd}`",
+                 Approve non-interactively with `{approve_cmd}` or decline with `{decline_cmd}`",
                 one_line::quoted_path(project.path()),
             );
         }
