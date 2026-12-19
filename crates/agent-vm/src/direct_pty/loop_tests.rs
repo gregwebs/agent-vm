@@ -679,7 +679,7 @@ fn a_redraw_never_takes_the_confirmation_slot_from_an_enter_or_leave() {
     // Finding 3: the pump assigned `takeover_ack = written` unconditionally, so a
     // `Redraw` queued while an `Enter` (or `Leave`) was unconfirmed set the slot to
     // `None` and the takeover waited for a confirmation that could never arrive.
-    let (_pending_tx, pending) = tokio::sync::oneshot::channel::<u64>();
+    let (_pending_tx, pending) = tokio::sync::oneshot::channel::<crate::direct_pty::FrameOutcome>();
     let mut slot = Some(pending);
     hold_confirmation(&mut slot, None);
     assert!(
@@ -687,13 +687,15 @@ fn a_redraw_never_takes_the_confirmation_slot_from_an_enter_or_leave() {
         "a frame with no confirmation must leave the pending one in place"
     );
     // A real confirmation replaces the slot: only one is ever outstanding.
-    let (confirm_tx, confirm) = tokio::sync::oneshot::channel::<u64>();
+    let (confirm_tx, confirm) = tokio::sync::oneshot::channel::<crate::direct_pty::FrameOutcome>();
     hold_confirmation(&mut slot, Some(confirm));
-    confirm_tx.send(7).expect("the replacement is live");
-    assert_eq!(
+    confirm_tx
+        .send(crate::direct_pty::FrameOutcome::Written(7))
+        .expect("the replacement is live");
+    assert!(matches!(
         slot.take().expect("a receiver").blocking_recv().ok(),
-        Some(7)
-    );
+        Some(crate::direct_pty::FrameOutcome::Written(7))
+    ));
 }
 
 #[tokio::test]

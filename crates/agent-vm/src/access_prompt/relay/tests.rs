@@ -42,6 +42,23 @@ fn candidate(destination: &Allowance, count: u64) -> Candidate {
         count,
         offer: Offer::SessionOrProject,
         port: Some(443),
+        attempt_seq: count,
+        ignorable_name: None,
+    }
+}
+
+fn ticket() -> HintTicket {
+    HintTicket {
+        generation: 1,
+        seq: 0,
+        name: None,
+    }
+}
+
+fn hint_item(kind: HintKind) -> OutputItem {
+    OutputItem::Hint {
+        kind,
+        ticket: ticket(),
     }
 }
 
@@ -105,7 +122,17 @@ fn fresh_routed() -> (
 /// Fire the session's hint and hand the relay the event, as the facade does.
 fn fire_hint(hint: &std::sync::Arc<crate::refusal::feed::Hint>, relay: &mut Relay, now: Instant) {
     hint.fire_for_test();
-    relay.hint_fired(HintKind::Refusal, now);
+    if let Some((generation, seq, name)) = hint.pending_ticket() {
+        relay.hint_fired(
+            HintKind::Refusal,
+            HintTicket {
+                generation,
+                seq,
+                name,
+            },
+            now,
+        );
+    }
 }
 
 /// Fire the notifications-off line and hand the relay the event.
@@ -115,7 +142,17 @@ fn fire_notifications_off(
     now: Instant,
 ) {
     off.fire_for_test();
-    relay.hint_fired(HintKind::NotificationsOff, now);
+    if let Some((generation, seq, name)) = off.pending_ticket() {
+        relay.hint_fired(
+            HintKind::NotificationsOff,
+            HintTicket {
+                generation,
+                seq,
+                name,
+            },
+            now,
+        );
+    }
 }
 
 fn chunk(bytes: &[u8], epoch: u64) -> HostChunk {
@@ -141,7 +178,7 @@ fn data_of(items: &[OutputItem]) -> Vec<u8> {
         .flat_map(|item| match item {
             OutputItem::Data(bytes) => bytes.clone(),
             // A line is its own frame type; its bytes are that line's frame.
-            OutputItem::Hint(kind) => framed(*kind),
+            OutputItem::Hint { kind, .. } => framed(*kind),
             OutputItem::Takeover { .. } => Vec::new(),
         })
         .collect()
@@ -409,6 +446,7 @@ fn without_a_reply_visibility_is_the_write_plus_the_wait_and_the_session_stops_a
                 generation,
                 bytes,
                 step: Step::Enter { .. },
+                ..
             } if *generation == next => Some(bytes.clone()),
             _ => None,
         })
@@ -946,7 +984,7 @@ fn a_hint_is_written_at_a_safe_boundary_and_never_during_a_takeover() {
     assert!(data_of(&out).is_empty(), "never between enter and leave");
     // With no route the relay emits nothing: the hint already went to stderr.
     let mut relay = fresh();
-    relay.hint_fired(HintKind::Refusal, now);
+    relay.hint_fired(HintKind::Refusal, ticket(), now);
     assert!(frames(&mut relay).is_empty());
 }
 
@@ -994,7 +1032,7 @@ fn a_forced_cut_does_not_queue_the_hint_inside_the_stalled_sequence() {
     let queued = relay
         .outbound
         .iter()
-        .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_))));
+        .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. })));
     assert!(
         !queued,
         "the visible question replaced the hint: {:?}",
@@ -1019,10 +1057,10 @@ fn one_fire_queues_exactly_one_hint_and_a_queued_hint_is_owed_to_stderr() {
     let queued = relay.outbound.len();
     assert_eq!(queued, 1, "one hint per fire, and one fire per session");
     // Not yet handed over: the epilogue would still print it.
-    relay.hint_fired(HintKind::Refusal, now);
+    relay.hint_fired(HintKind::Refusal, ticket(), now);
     assert_eq!(relay.outbound.len(), 1, "a second fire queues nothing new");
     assert!(
-        relay.hints[HintKind::Refusal.index()].queued,
+        relay.hints[HintKind::Refusal.index()].queued.is_some(),
         "the bytes are queued, not delivered"
     );
     let hint = relay
@@ -1050,7 +1088,7 @@ fn answering_the_question_claims_the_hint_instead_of_printing_it_under_the_answe
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "a hint owed while a question is up waits for its answer: {:?}",
         relay.outbound
     );
@@ -1064,7 +1102,7 @@ fn answering_the_question_claims_the_hint_instead_of_printing_it_under_the_answe
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "the answer must not be followed by the hint: {:?}",
         relay.outbound
     );
@@ -1090,7 +1128,7 @@ fn a_hint_fired_after_the_answer_stays_quiet() {
         !relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "a claimed hint never queues, even if it fires later: {:?}",
         relay.outbound
     );
@@ -1118,7 +1156,7 @@ fn a_question_withdrawn_unanswered_leaves_the_hint_to_stderr() {
         relay
             .outbound
             .iter()
-            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint(_)))),
+            .any(|item| matches!(item, Outbound::Frame(OutputItem::Hint { .. }))),
         "an unanswered question does not claim the hint: {:?}",
         relay.outbound
     );
@@ -1138,7 +1176,7 @@ fn a_guest_frame_identical_to_the_hint_is_not_mistaken_for_it() {
         "the guest's frame is data, not the hint: {first:?}"
     );
     let second = relay.take_outbound_if(|_| true).expect("the hint frame");
-    assert!(matches!(second, Outbound::Frame(OutputItem::Hint(_))));
+    assert!(matches!(second, Outbound::Frame(OutputItem::Hint { .. })));
     // Popped but never accepted by the writer: still owed to stderr.
     let route = relay.take_hint(HintKind::Refusal).expect("a route");
     assert!(
@@ -1154,9 +1192,9 @@ fn a_hint_handed_to_the_writer_is_not_printed_again() {
     fire_hint(&hint, &mut relay, now);
     // The pump hands the frame to the writer.
     let taken = relay.take_outbound_if(|_| true).expect("the hint frame");
-    assert!(matches!(taken, Outbound::Frame(OutputItem::Hint(_))));
+    assert!(matches!(taken, Outbound::Frame(OutputItem::Hint { .. })));
     assert!(
-        !relay.hints[HintKind::Refusal.index()].queued,
+        relay.hints[HintKind::Refusal.index()].queued.is_some(),
         "handed over, so no longer queued"
     );
     // The pump marks the route written when the writer accepts the bytes (M9); this
@@ -2391,7 +2429,7 @@ fn the_facade_s_outcomes_are_distinct_signals() {
     // could not ask about something it was never going to ask.
     let now = Instant::now();
     let mut relay = fresh();
-    relay.already_answered("46d712fd", 4, &allowance(), now);
+    relay.already_answered("46d712fd", 4, 4, &allowance(), now);
     let out = drained(&mut relay);
     assert_eq!(out.len(), 1, "{out:?}");
     assert!(
@@ -2399,7 +2437,7 @@ fn the_facade_s_outcomes_are_distinct_signals() {
         "{out:?}"
     );
     assert_eq!(identity(&out[0]), Some(("46d712fd", 4)));
-    relay.cannot_offer("46d712fd", 5, now);
+    relay.cannot_offer("46d712fd", 5, 5, now);
     let out = drained(&mut relay);
     assert!(matches!(out[0], PromptSignal::Declined { .. }), "{out:?}");
     assert_eq!(identity(&out[0]), Some(("46d712fd", 5)));
@@ -2448,7 +2486,7 @@ fn claiming_a_question_leaves_the_notifications_off_line_owed() {
     let out = frames(&mut relay);
     assert_eq!(
         out,
-        vec![OutputItem::Hint(HintKind::NotificationsOff)],
+        vec![hint_item(HintKind::NotificationsOff)],
         "the second line goes out through the same writer"
     );
     let route = relay
@@ -2467,8 +2505,8 @@ fn each_line_is_drained_with_its_own_bytes() {
     assert_eq!(
         out,
         vec![
-            OutputItem::Hint(HintKind::Refusal),
-            OutputItem::Hint(HintKind::NotificationsOff)
+            hint_item(HintKind::Refusal),
+            hint_item(HintKind::NotificationsOff)
         ]
     );
     // The drain's tail keeps each line's *kind*, so the writer resolves that line's
@@ -2489,8 +2527,8 @@ fn each_line_is_drained_with_its_own_bytes() {
     assert_eq!(
         owed,
         vec![
-            OutputItem::Hint(HintKind::Refusal),
-            OutputItem::Hint(HintKind::NotificationsOff),
+            hint_item(HintKind::Refusal),
+            hint_item(HintKind::NotificationsOff),
         ]
     );
 }
@@ -2518,4 +2556,105 @@ fn both_lines_are_owed_to_stderr_when_neither_reached_the_writer() {
             crate::notify::NOTIFICATIONS_OFF.to_owned()
         ]
     );
+}
+
+#[test]
+fn cutoff_reconciliation_replaces_waiting_and_cutting_counts_with_surviving_count() {
+    let now = Instant::now();
+    let mut relay = fresh();
+    // An unfinished guest escape keeps the takeover in Cutting, so the second
+    // destination remains queued in waiting.
+    relay.guest_output(b"\x1b]0;title".to_vec(), now);
+    let _ = frames(&mut relay);
+    let first_dest = allowance();
+    let second_dest =
+        Allowance::parse("tcp://[203.0.113.11/32]:443").expect("a canonical allowance");
+    let mut first = candidate(&first_dest, 2);
+    first.entry_id = "aaaaaaaa".to_owned();
+    relay.offer(first, now);
+    let mut second = candidate(&second_dest, 2);
+    second.entry_id = "bbbbbbbb".to_owned();
+    relay.offer(second, now);
+    assert_eq!(relay.phase_name(), "cutting");
+    assert_eq!(relay.waiting[0].count, 2);
+    assert_eq!(relay.current_view().count, 2);
+
+    let mut second_fallback = candidate(&second_dest, 1);
+    second_fallback.entry_id = "bbbbbbbb".to_owned();
+    relay.on_ignore_cutoff("bbbbbbbb", Some(second_fallback), now);
+    assert_eq!(relay.waiting[0].count, 1);
+
+    let mut first_fallback = candidate(&first_dest, 1);
+    first_fallback.entry_id = "aaaaaaaa".to_owned();
+    relay.on_ignore_cutoff("aaaaaaaa", Some(first_fallback), now);
+    assert_eq!(relay.current_view().count, 1);
+}
+
+#[test]
+fn a_rejected_forced_cut_restores_the_pre_cut_tracker_and_reprojects() {
+    let mut relay = fresh();
+    let now = Instant::now();
+    relay.guest_output(b"\x1b[3".to_vec(), now);
+    let _ = frames(&mut relay);
+    relay.offer(candidate(&allowance(), 1), now);
+    assert_eq!(relay.phase_name(), "cutting");
+    let generation = relay.generation();
+    let pre = format!("{:?}", relay.vt);
+    relay.handle_deadline(now + CUT_DEADLINE);
+    assert_eq!(relay.phase_name(), "entering");
+    assert!(
+        relay.vt.at_safe_boundary(),
+        "the queued CAN cancelled the tracker inside the partial escape"
+    );
+    relay.frame_rejected(generation, "46d712fd", now + CUT_DEADLINE);
+    assert_eq!(
+        format!("{:?}", relay.vt),
+        pre,
+        "rejection restores the tracker to the terminal's pre-cut state"
+    );
+    assert_eq!(relay.phase_name(), "idle");
+    let follow = b"1mhello".to_vec();
+    let mut expected = relay.vt.clone();
+    expected.advance(&follow);
+    relay.guest_output(follow, now + CUT_DEADLINE);
+    assert_eq!(
+        format!("{:?}", relay.vt),
+        format!("{:?}", expected),
+        "subsequent guest bytes parse identically in tracker and terminal"
+    );
+    let later = now + CUT_DEADLINE + RELEASE_GAP;
+    relay.offer(candidate(&allowance(), 1), later);
+    let out = frames(&mut relay);
+    assert!(
+        take_steps(&out).contains(&Step::Enter {
+            screen: Screen::Main
+        }),
+        "a later prompt still enters cleanly: {out:?}"
+    );
+}
+
+#[test]
+fn cutoff_on_a_visible_question_leaves_it_visible_and_grants_its_allowance() {
+    let mut relay = fresh();
+    let now = Instant::now();
+    let visible = asking(&mut relay, now);
+    let original = allowance();
+    let replacement = Allowance::parse("tcp://[203.0.113.11/32]:443").unwrap();
+    let replacement_candidate = candidate(&replacement, 1);
+    relay.on_ignore_cutoff("46d712fd", Some(replacement_candidate), visible);
+    assert_eq!(
+        relay.phase_name(),
+        "asking",
+        "a visible question is untouched by cutoff reconciliation"
+    );
+    assert_eq!(relay.shown.as_ref().unwrap().destination, original);
+    typed(&mut relay, b"s", settled(visible));
+    let grant = loop {
+        match relay.take_outbound_if(|_| true) {
+            Some(Outbound::Grant(request)) => break request,
+            Some(_) => continue,
+            None => panic!("the answer enqueues a grant with the retained allowance"),
+        }
+    };
+    assert_eq!(grant.destination, original);
 }

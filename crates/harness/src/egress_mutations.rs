@@ -4288,12 +4288,15 @@ fn ledger() -> Vec<Row> {
         },
         Row {
             name: r#"lock-unopenable-reported-as-busy"#,
-            path: r#"crates/agent-vm/src/allowances/store.rs"#,
-            old: r#"            Self::LockUnopenable(error) => format!(
-                "the project allowance store's lock file {LOCK_FILE} could not be opened ({error}); nothing was written — waiting will not help, so check that directory's permissions and that {LOCK_FILE} is a regular file this user owns"
-            ),"#,
+            path: r#"crates/agent-vm/src/manifest_store.rs"#,
+            old: r#"            Self::LockUnopenable(error) => {
+                let lock_file = S::LOCK_FILE;
+                format!(
+                    "the {label}'s lock file {lock_file} could not be opened ({error}); nothing was written — waiting will not help, so check that directory's permissions and that {lock_file} is a regular file this user owns"
+                )
+            }"#,
             new: r#"            Self::LockUnopenable(error) => {
-                format!("the project allowance store is busy ({error}); nothing was written")
+                format!("the {label} is busy ({error}); nothing was written")
             }"#,
             run: Run::AgentBin(
                 r#"allowances::store::tests::a_lock_the_host_refuses_to_open_is_not_reported_as_busy"#,
@@ -7772,12 +7775,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"revoke-record-reachable-at-old-version"#,
             path: r#"crates/agent-vm/src/session_control.rs"#,
-            old: r#"    if version == REVOKE_RECORD_VERSION
-        && serde_json::from_slice::<OpProbe>(&request)
-            .is_ok_and(|probe| probe.op == "revoke-record")"#,
-            new: r#"    if version >= 2
-        && serde_json::from_slice::<OpProbe>(&request)
-            .is_ok_and(|probe| probe.op == "revoke-record")"#,
+            old: r#"        if version == REVOKE_RECORD_VERSION && op_probe.op == "revoke-record" {"#,
+            new: r#"        if version >= 2 && op_probe.op == "revoke-record" {"#,
             run: Run::AgentBin(
                 r#"session_control::tests::protocol_v5_serves_inherited_ops_and_revoke_record"#,
             ),

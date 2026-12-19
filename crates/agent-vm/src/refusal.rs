@@ -16,7 +16,7 @@
 //! `last_revision` so coverage filtering can be added without a second pass over
 //! the runtime's records.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -38,13 +38,27 @@ pub(crate) const MAX_NAME_BYTES: usize = 253;
 /// Every other stored string (protocol, site, layer) is a short wire token.
 const MAX_FIELD_BYTES: usize = 32;
 
-/// The largest encoded entry this build keeps in a session that declared ignores
-/// (ADR-0088 B4).
-///
-/// Well under a 512th of the 1 MiB reply bound, and above every row this build
-/// could write without a forged full name in the key: 254 bytes of key, 253 of
-/// evidence, a 179-byte mark and the longest numbers come to 1,093.
-pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 2_046;
+/// The shared upper bound on one control-socket reply or snapshot envelope.
+pub(crate) const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
+/// Reserve for the session's cutoff map: at most 64 canonical names (253 bytes
+/// each plus JSON punctuation and digits) fit in this many encoded bytes.
+pub(crate) const MAX_ENCODED_CUTOFFS_BYTES: usize = 20_480;
+
+/// Reserve for the snapshot envelope and framing around the entry list.
+pub(crate) const MAX_SNAPSHOT_FRAMING_BYTES: usize = 4_096;
+
+/// The largest encoded entry this build keeps, budgeted from the whole envelope.
+pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize =
+    (MAX_REPLY_BYTES - MAX_SNAPSHOT_FRAMING_BYTES - MAX_ENCODED_CUTOFFS_BYTES)
+        / MAX_ENTRIES_PER_SESSION;
+
+const _: () = assert!(
+    MAX_ENTRIES_PER_SESSION * MAX_ENCODED_ENTRY_BYTES
+        + MAX_ENCODED_CUTOFFS_BYTES
+        + MAX_SNAPSHOT_FRAMING_BYTES
+        <= MAX_REPLY_BYTES
+);
 
 /// The prefix of the ID hash input. Versioned so a later rule can change the
 /// derivation without ever colliding with an ID from this one.
@@ -259,6 +273,17 @@ impl Destination {
     }
 }
 
+#[cfg(test)]
+impl Default for Destination {
+    fn default() -> Self {
+        Self::Address {
+            protocol: String::new(),
+            ip: None,
+            port: None,
+        }
+    }
+}
+
 /// The coalescing key: one entry per kind, destination and — for a credential
 /// refusal — credential. ADR-0064 records why the credential is a coordinate and
 /// what it costs.
@@ -270,6 +295,17 @@ pub(crate) struct EntryKey {
     /// written before this coordinate existed; decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credential: Option<String>,
+}
+
+#[cfg(test)]
+impl Default for EntryKey {
+    fn default() -> Self {
+        Self {
+            kind: Kind::NetworkDenial,
+            destination: Destination::default(),
+            credential: None,
+        }
+    }
 }
 
 /// The bytes an ID is derived from: one field per line, an absent field empty.
@@ -339,6 +375,32 @@ pub(crate) fn floor_char_boundary(text: &str, limit: usize) -> usize {
     end
 }
 
+/// The site facts of one attempt lane on a row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttemptFacts {
+    pub(crate) seq: u64,
+    pub(crate) layer: String,
+    pub(crate) site: String,
+    pub(crate) ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<GuestName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    pub(crate) revision: u64,
+}
+
+/// The surviving announced attempt of one row under the session's cutoffs.
+pub(crate) struct AnnouncedView<'a> {
+    pub(crate) row: &'a RefusalEntry,
+    pub(crate) facts: &'a AttemptFacts,
+    /// Surviving announced count (never counts ignored or cut attempts).
+    pub(crate) announced_count: u64,
+    /// Canonical ignorable name only when `facts` is the surviving ignorable lane.
+    pub(crate) ignorable_name: Option<crate::ignores::IgnoredName>,
+}
+
 /// One coalesced refusal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct RefusalEntry {
@@ -380,6 +442,66 @@ pub(crate) struct RefusalEntry {
     pub(crate) ignored: Option<crate::ignores::Ignored>,
     pub(crate) first_ms: i64,
     pub(crate) last_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_ignorable: Option<AttemptFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_unignorable: Option<AttemptFacts>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) has_ignorable_attempt: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) ignorable_announced_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) unignorable_count: u64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn derived_ignorable_name(
+    key: &EntryKey,
+    has_ignorable_attempt: bool,
+) -> Option<crate::ignores::IgnoredName> {
+    if !has_ignorable_attempt {
+        return None;
+    }
+    match &key.destination {
+        Destination::Host { name, .. } | Destination::DnsName { name } => {
+            crate::ignores::IgnoredName::parse(name).ok()
+        }
+        Destination::Address { .. } => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::derivable_impls)]
+impl Default for RefusalEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            key: EntryKey::default(),
+            layer: String::new(),
+            last_site: String::new(),
+            last_ip: None,
+            name: None,
+            last_location: None,
+            last_reason: None,
+            last_revision: 0,
+            count: 0,
+            ignored: None,
+            first_ms: 0,
+            last_ms: 0,
+            last_ignorable: None,
+            last_unignorable: None,
+            has_ignorable_attempt: false,
+            ignorable_announced_count: 0,
+            unignorable_count: 0,
+        }
+    }
 }
 
 /// One entry's fields, decoded with a chosen mark decoder.
@@ -409,6 +531,16 @@ pub(crate) struct EntryFields<M> {
     ignored: M,
     first_ms: i64,
     last_ms: i64,
+    #[serde(default)]
+    last_ignorable: Option<AttemptFacts>,
+    #[serde(default)]
+    last_unignorable: Option<AttemptFacts>,
+    #[serde(default)]
+    has_ignorable_attempt: bool,
+    #[serde(default)]
+    ignorable_announced_count: u64,
+    #[serde(default)]
+    unignorable_count: u64,
 }
 
 impl<M: Into<Option<crate::ignores::Ignored>>> From<EntryFields<M>> for RefusalEntry {
@@ -427,6 +559,11 @@ impl<M: Into<Option<crate::ignores::Ignored>>> From<EntryFields<M>> for RefusalE
             ignored: fields.ignored.into(),
             first_ms: fields.first_ms,
             last_ms: fields.last_ms,
+            last_ignorable: fields.last_ignorable,
+            last_unignorable: fields.last_unignorable,
+            has_ignorable_attempt: fields.has_ignorable_attempt,
+            ignorable_announced_count: fields.ignorable_announced_count,
+            unignorable_count: fields.unignorable_count,
         }
     }
 }
@@ -449,6 +586,34 @@ pub(crate) struct SnapshotFields<M> {
     lost: u64,
     gap: bool,
     entries: Vec<EntryFields<M>>,
+    #[serde(default, deserialize_with = "deserialize_cutoffs")]
+    ignore_cutoffs: BTreeMap<crate::ignores::IgnoredName, u64>,
+}
+
+fn deserialize_cutoffs<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<crate::ignores::IgnoredName, u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, u64>::deserialize(deserializer)?;
+    if raw.len() > crate::ignores::MAX_SESSION_IGNORES {
+        return Err(serde::de::Error::custom(
+            "a session carries more ignore cutoffs than this build reads",
+        ));
+    }
+    let mut cutoffs = BTreeMap::new();
+    for (text, cutoff) in raw {
+        let name = crate::ignores::IgnoredName::parse(&text)
+            .map_err(|error| serde::de::Error::custom(error.to_string()))?;
+        if name.as_str() != text {
+            return Err(serde::de::Error::custom(
+                "an ignore cutoff named a non-canonical destination",
+            ));
+        }
+        cutoffs.insert(name, cutoff);
+    }
+    Ok(cutoffs)
 }
 
 impl<M: Into<Option<crate::ignores::Ignored>>> From<SnapshotFields<M>> for SessionSnapshot {
@@ -462,6 +627,7 @@ impl<M: Into<Option<crate::ignores::Ignored>>> From<SnapshotFields<M>> for Sessi
             lost: fields.lost,
             gap: fields.gap,
             entries: fields.entries.into_iter().map(Into::into).collect(),
+            ignore_cutoffs: fields.ignore_cutoffs,
         }
     }
 }
@@ -473,35 +639,57 @@ impl<'de> Deserialize<'de> for SessionSnapshot {
 }
 
 impl RefusalEntry {
-    /// How many of [`Self::count`] attempts were **announced**: every one that was
-    /// not ignored.
-    ///
-    /// The one number the three announcement seams read (ADR-0088): a row that
-    /// mixed an ignored attempt with an announced one must be asked about, counted
-    /// and posted only for the latter.
-    pub(crate) fn announced_count(&self) -> u64 {
-        match &self.ignored {
-            Some(mark) => self.count.saturating_sub(mark.count),
-            None => self.count,
-        }
+    /// The surviving announced attempt under `cutoffs`, if any.
+    pub(crate) fn announced_view(
+        &self,
+        cutoffs: &BTreeMap<crate::ignores::IgnoredName, u64>,
+    ) -> Option<AnnouncedView<'_>> {
+        let ignorable_name = derived_ignorable_name(&self.key, self.has_ignorable_attempt);
+        let surviving_ignorable = self.last_ignorable.as_ref().filter(|facts| {
+            ignorable_name
+                .as_ref()
+                .is_some_and(|name| facts.seq > cutoffs.get(name).copied().unwrap_or(0))
+        });
+        let surviving_unignorable = self.last_unignorable.as_ref();
+        let (facts, selected_name) = match (surviving_ignorable, surviving_unignorable) {
+            (Some(ignorable), Some(unignorable)) => {
+                if ignorable.seq > unignorable.seq {
+                    (ignorable, ignorable_name)
+                } else {
+                    (unignorable, None)
+                }
+            }
+            (Some(ignorable), None) => (ignorable, ignorable_name),
+            (None, Some(unignorable)) => (unignorable, None),
+            (None, None) => return None,
+        };
+        let announced_count = (if surviving_ignorable.is_some() {
+            self.ignorable_announced_count
+        } else {
+            0
+        }) + self.unignorable_count;
+        Some(AnnouncedView {
+            row: self,
+            facts,
+            announced_count,
+            ignorable_name: selected_name,
+        })
     }
 
-    /// The entry as the announcement seams see it: unchanged when nothing about it
-    /// was ignored, otherwise a copy whose `count` is
-    /// [`Self::announced_count`].
-    ///
-    /// Borrowed in the common case, because every seam folds whole snapshots: a
-    /// session with no ignores must not pay a clone per row per tick. The
-    /// aggregate facts stay the row's own (its site, its address); only the count
-    /// is the announced one, so a question or a banner still describes the
-    /// destination the table shows.
-    pub(crate) fn as_announced(&self) -> std::borrow::Cow<'_, Self> {
-        if self.ignored.is_none() {
-            return std::borrow::Cow::Borrowed(self);
-        }
-        let mut announced = self.clone();
-        announced.count = self.announced_count();
-        std::borrow::Cow::Owned(announced)
+    /// Projected row for existing grantability/render/offer helpers: surviving
+    /// facts and announced count overwrite row fields; ignored history stays.
+    pub(crate) fn projected(&self, view: &AnnouncedView<'_>) -> RefusalEntry {
+        let facts = view.facts;
+        let mut projected = self.clone();
+        projected.layer = facts.layer.clone();
+        projected.last_site = facts.site.clone();
+        projected.last_ip = facts.ip;
+        projected.name = facts.name.clone().or_else(|| self.name.clone());
+        projected.last_location = facts.location.clone();
+        projected.last_reason = facts.reason.clone();
+        projected.last_revision = facts.revision;
+        projected.count = view.announced_count;
+        projected
     }
 
     /// The table's destination cell (#501 slice 3 §7.4).
@@ -727,6 +915,8 @@ pub(crate) struct SessionSnapshot {
     /// unknown by construction, so it is a flag rather than a count.
     pub(crate) gap: bool,
     pub(crate) entries: Vec<RefusalEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ignore_cutoffs: BTreeMap<crate::ignores::IgnoredName, u64>,
 }
 
 impl SessionSnapshot {
@@ -740,6 +930,7 @@ impl SessionSnapshot {
             lost: 0,
             gap: false,
             entries: Vec::new(),
+            ignore_cutoffs: BTreeMap::new(),
         }
     }
 
@@ -764,21 +955,71 @@ pub(crate) struct Update {
     pub(crate) suppressed: u64,
     pub(crate) lost: u64,
     pub(crate) gap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ignore_cutoff: Option<(crate::ignores::IgnoredName, u64)>,
 }
 
 /// Whether one ingest may be announced, and what the once-per-session hint would
 /// name.
-///
-/// Not `bool`: the hint names a destination, and a caller that must decide
-/// "announce or not" from a loss also needs the record's own destination — an
-/// attempt that could not be kept still happened, and counting `lost` is not a
-/// reason to burn the hint's once-ness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ingested {
     /// Not ignored: the hint may fire, naming this destination.
-    Announced(Option<String>),
+    Announced {
+        seq: u64,
+        destination: Option<String>,
+        canonical: Option<crate::ignores::IgnoredName>,
+    },
     /// Recorded but not announced — an ignored attempt, or a suppressed count.
     Quiet,
+}
+
+/// One prompt takeover's first-write ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromptTicket {
+    pub(crate) entry_id: String,
+    pub(crate) seq: u64,
+    pub(crate) ignorable_name: Option<crate::ignores::IgnoredName>,
+    pub(crate) generation: u64,
+}
+
+/// One desktop helper handoff's first-write ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopTicket {
+    pub(crate) revision: u64,
+    pub(crate) included: Vec<(String, u64, Option<crate::ignores::IgnoredName>)>,
+}
+
+/// The visibility commit ticket shared by Hint, Prompt and Desktop.
+#[derive(Clone, Debug)]
+pub(crate) enum FirstWriteTicket {
+    Hint {
+        generation: u64,
+        seq: u64,
+        name: Option<crate::ignores::IgnoredName>,
+    },
+    Prompt(PromptTicket),
+    Desktop {
+        revision: u64,
+        included: Vec<(String, u64, Option<crate::ignores::IgnoredName>)>,
+    },
+}
+
+/// The outcome of one first-write attempt under the live lock.
+pub(crate) enum FirstWriteOutcome {
+    Committed { written: usize },
+    Cancelled,
+    Stale,
+    Retry,
+    Failed(std::io::Error),
+}
+
+/// One announced attempt kept for authoritative hint recovery even when its row
+/// could not be retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HintAttempt {
+    pub(crate) seq: u64,
+    pub(crate) target: Option<String>,
+    pub(crate) ignorable: Option<crate::ignores::IgnoredName>,
 }
 
 /// One live session's entries, counters and revision.
@@ -786,10 +1027,13 @@ pub(crate) enum Ingested {
 pub(crate) struct SessionRefusals {
     snapshot: SessionSnapshot,
     index: HashMap<EntryKey, usize>,
-    /// This launch's declared ignores, fixed before the first record. Empty
-    /// for a session with no declarations and for every test fixture that has
-    /// none.
+    /// This launch's declared and project ignores, fixed before the first record.
     ignores: crate::ignores::DeclaredIgnores,
+    ingest_seq: u64,
+    ignore_cutoffs: BTreeMap<crate::ignores::IgnoredName, u64>,
+    session_ignores: crate::ignores::SessionIgnores,
+    unignorable_hint: Option<HintAttempt>,
+    unretained_hints: BTreeMap<crate::ignores::IgnoredName, HintAttempt>,
     /// Test-only: how many IDs this session has drawn, so a test can prove the
     /// capacity refusal happens before that work rather than merely giving the
     /// same answer.
@@ -803,15 +1047,17 @@ impl SessionRefusals {
             snapshot: SessionSnapshot::new(info),
             index: HashMap::new(),
             ignores: crate::ignores::DeclaredIgnores::default(),
+            ingest_seq: 0,
+            ignore_cutoffs: BTreeMap::new(),
+            session_ignores: crate::ignores::SessionIgnores::new(),
+            unignorable_hint: None,
+            unretained_hints: BTreeMap::new(),
             #[cfg(test)]
             id_assignments: std::cell::Cell::new(0),
         }
     }
 
     /// Resume from a snapshot read back from the log, rebuilding the index.
-    ///
-    /// A session ID is reserved once and never reused, so a snapshot is only ever
-    /// handed back to the one process that reserved it.
     pub(crate) fn resume(snapshot: SessionSnapshot) -> Self {
         let index = snapshot
             .entries
@@ -819,10 +1065,35 @@ impl SessionRefusals {
             .enumerate()
             .map(|(position, entry)| (entry.key.clone(), position))
             .collect();
+        let ignore_cutoffs = snapshot.ignore_cutoffs.clone();
+        let slot_seq = snapshot
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                [
+                    entry.last_ignorable.as_ref().map(|facts| facts.seq),
+                    entry.last_unignorable.as_ref().map(|facts| facts.seq),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .max()
+            .unwrap_or(0);
+        let ingest_seq = ignore_cutoffs
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(slot_seq);
         Self {
             snapshot,
             index,
             ignores: crate::ignores::DeclaredIgnores::default(),
+            ingest_seq,
+            ignore_cutoffs,
+            session_ignores: crate::ignores::SessionIgnores::new(),
+            unignorable_hint: None,
+            unretained_hints: BTreeMap::new(),
             #[cfg(test)]
             id_assignments: std::cell::Cell::new(0),
         }
@@ -849,7 +1120,209 @@ impl SessionRefusals {
         &self,
         after: Option<&crate::ignores::IgnoredName>,
     ) -> crate::ignores::IgnorePage {
-        self.ignores.page(&self.snapshot.info.id, after)
+        self.session_ignores
+            .page(&self.snapshot.info.id, &self.ignores, after)
+    }
+
+    pub(crate) fn cutoff_for(&self, name: &crate::ignores::IgnoredName) -> u64 {
+        self.ignore_cutoffs.get(name).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn declared_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+    ) -> Option<crate::ignores::DeclaredIgnore> {
+        self.ignores.get(name).cloned()
+    }
+
+    pub(crate) fn project_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+    ) -> Option<crate::ignores::ProjectIgnore> {
+        self.ignores.project_record(name).cloned()
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.snapshot.ended_ms.is_some()
+    }
+
+    /// Whether an announcement ticket for one attempt still names a surviving
+    /// lane on the row: the ignorable lane must not be cut at/after `seq`, and
+    /// the lane's latest attempt seq must be at least `seq`.
+    pub(crate) fn ticket_row_valid(
+        &self,
+        entry_id: &str,
+        seq: u64,
+        ignorable_name: Option<&crate::ignores::IgnoredName>,
+    ) -> bool {
+        let Some(entry) = self
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+        else {
+            return false;
+        };
+        match ignorable_name {
+            Some(name) => {
+                if seq <= self.cutoff_for(name) {
+                    return false;
+                }
+                let derived = derived_ignorable_name(&entry.key, entry.has_ignorable_attempt);
+                derived.as_ref() == Some(name)
+                    && entry
+                        .last_ignorable
+                        .as_ref()
+                        .is_some_and(|facts| facts.seq >= seq)
+            }
+            None => entry
+                .last_unignorable
+                .as_ref()
+                .is_some_and(|facts| facts.seq >= seq),
+        }
+    }
+
+    fn record_hint_obligation(
+        &mut self,
+        seq: u64,
+        target: Option<String>,
+        ignorable: Option<crate::ignores::IgnoredName>,
+    ) {
+        match ignorable {
+            None => {
+                if self.unignorable_hint.is_none() {
+                    self.unignorable_hint = Some(HintAttempt {
+                        seq,
+                        target,
+                        ignorable: None,
+                    });
+                }
+            }
+            Some(name) => {
+                let cutoff = self.cutoff_for(&name);
+                let replace = match self.unretained_hints.get(&name) {
+                    Some(existing) => existing.seq <= cutoff || seq < existing.seq,
+                    None => self.unretained_hints.len() < crate::ignores::MAX_SESSION_IGNORES + 1,
+                };
+                if replace {
+                    self.unretained_hints.insert(
+                        name.clone(),
+                        HintAttempt {
+                            seq,
+                            target,
+                            ignorable: Some(name),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// The earliest announced attempt still surviving every cutoff, combining
+    /// retained rows, compact obligations for unretained attempts and the
+    /// unignorable lane.
+    pub(crate) fn first_surviving_hint(&self) -> Option<HintAttempt> {
+        let mut best: Option<HintAttempt> = None;
+        let mut consider = |candidate: HintAttempt| {
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.seq < current.seq)
+            {
+                best = Some(candidate);
+            }
+        };
+        for entry in &self.snapshot.entries {
+            if let Some(view) = entry.announced_view(&self.ignore_cutoffs) {
+                consider(HintAttempt {
+                    seq: view.facts.seq,
+                    target: entry.key.destination.hint_target(),
+                    ignorable: view.ignorable_name.clone(),
+                });
+            }
+        }
+        for (name, attempt) in &self.unretained_hints {
+            if attempt.seq > self.cutoff_for(name) {
+                consider(attempt.clone());
+            }
+        }
+        if let Some(attempt) = &self.unignorable_hint {
+            consider(attempt.clone());
+        }
+        best
+    }
+
+    pub(crate) fn apply_session_ignore(
+        &mut self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+        row_id: Option<&str>,
+    ) -> (crate::ignores::SessionIgnoreResult, Option<Update>) {
+        use crate::ignores::SessionIgnoreResult;
+        if self.ignores.get(name).is_some() || self.ignores.project_record(name).is_some() {
+            let result = self.session_ignores.apply(name, record_id, &self.ignores);
+            return (result, None);
+        }
+        if let Some(row_id) = row_id {
+            let not_ignorable = |reason: &str| {
+                (
+                    SessionIgnoreResult::NotIgnorable {
+                        destination: name.as_str().to_owned(),
+                        reason: reason.to_owned(),
+                    },
+                    None,
+                )
+            };
+            let Some(row) = self
+                .snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.id == row_id)
+            else {
+                return not_ignorable("no refusal row with that ID exists in this session");
+            };
+            if !row.has_ignorable_attempt {
+                return not_ignorable(
+                    "this refusal has no eligible hostname attempt that a session ignore can cover",
+                );
+            }
+            let canonical = derived_ignorable_name(&row.key, row.has_ignorable_attempt);
+            if canonical.as_ref() != Some(name) {
+                return not_ignorable("the refusal's destination does not match that hostname");
+            }
+        }
+        let result = self.session_ignores.apply(name, record_id, &self.ignores);
+        if !matches!(result, SessionIgnoreResult::Applied { .. }) {
+            return (result, None);
+        }
+        let cutoff = self.cutoff_for(name).max(self.ingest_seq);
+        self.ignore_cutoffs.insert(name.clone(), cutoff);
+        self.snapshot.ignore_cutoffs.insert(name.clone(), cutoff);
+        if self
+            .unretained_hints
+            .get(name)
+            .is_some_and(|attempt| attempt.seq <= cutoff)
+        {
+            self.unretained_hints.remove(name);
+        }
+        let mut update = self.bump(None);
+        update.ignore_cutoff = Some((name.clone(), cutoff));
+        (result, Some(update))
+    }
+
+    pub(crate) fn apply_session_unignore(
+        &mut self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+    ) -> (crate::ignores::SessionUnignoreResult, Option<Update>) {
+        let result = self.session_ignores.remove(name, record_id, &self.ignores);
+        let removed = matches!(
+            result,
+            crate::ignores::SessionUnignoreResult::Removed { .. }
+        );
+        if !removed {
+            return (result, None);
+        }
+        (result, Some(self.bump(None)))
     }
 
     /// Fold one runtime record in: the update to publish, plus whether this
@@ -894,11 +1367,10 @@ impl SessionRefusals {
     }
 
     fn ingest_refusal(&mut self, refusal: &NetworkRefusal, at_ms: i64) -> (Update, Ingested) {
+        self.ingest_seq = self.ingest_seq.saturating_add(1);
+        let seq = self.ingest_seq;
         let layer = wire(refusal.layer);
         let kind = classify(refusal.site, refusal.layer);
-        // The three refusal facts are set on a `secret-violation` record only, and
-        // they are stored for that kind alone: a forged record must not widen a
-        // row of another kind with fields its kind has no meaning for.
         let (credential, last_location, last_reason) = match kind {
             Kind::CredentialRefusal => (
                 refusal
@@ -922,49 +1394,93 @@ impl SessionRefusals {
             .filter(|name| !name.is_empty())
             .map(|name| GuestName::new(name, wire(refusal.name_source)));
         let site = wire(refusal.site);
-        // Asked of this one record, never of the aggregate row: a row keeps its
-        // first `name`, and an SNI attempt and an HTTP `Host` attempt can share one
-        // `Host` row, so a row-level answer would mark attempts it never saw.
+        let ignorable_name = crate::ignores::ignorable_hostname(&key, &layer, &site, name.as_ref());
         let ignored_by =
-            crate::ignores::ignored_by(&self.ignores, &key, &layer, &site, name.as_ref());
-        // The hint's own destination, taken from the record either way: a lost
-        // attempt still happened, and 512 ignored rows must not swallow the first
-        // announcement that is not ignored.
-        let announcement = if ignored_by.is_some() {
+            crate::ignores::ignored_by(&self.ignores, &key, &layer, &site, name.as_ref())
+                .map(str::to_owned);
+        let session_ignored =
+            self.session_ignores
+                .ignores_attempt(&key, &layer, &site, name.as_ref());
+        let ignored_label = match (ignored_by, session_ignored) {
+            (Some(label), _) => Some(label),
+            (None, true) => Some("session".to_owned()),
+            (None, false) => None,
+        };
+        let destination_text = key.destination.hint_target();
+        let announcement = if let Some(label) = ignored_label.as_deref() {
+            let _ = label;
             Ingested::Quiet
         } else {
-            Ingested::Announced(key.destination.hint_target())
+            self.record_hint_obligation(seq, destination_text.clone(), ignorable_name.clone());
+            Ingested::Announced {
+                seq,
+                destination: destination_text,
+                canonical: ignorable_name.clone(),
+            }
         };
 
         if let Some(position) = self.index.get(&key).copied() {
-            // The candidate is built whole and the guard runs before anything is
-            // committed, so a refused update leaves the row exactly as a reader
-            // already sees it.
             let mut candidate = self.snapshot.entries[position].clone();
             candidate.count = candidate.count.saturating_add(1);
             candidate.last_ms = at_ms;
             candidate.last_ip = refusal.dst_ip;
-            candidate.last_site = site;
-            candidate.layer = layer;
+            candidate.last_site = site.clone();
+            candidate.layer = layer.clone();
             candidate.last_revision = refusal.revision;
-            // Only a record that stated a field overwrites it: evidence a later
-            // record stayed silent about is still what the runtime last said.
             if last_location.is_some() {
-                candidate.last_location = last_location;
+                candidate.last_location = last_location.clone();
             }
             if last_reason.is_some() {
-                candidate.last_reason = last_reason;
+                candidate.last_reason = last_reason.clone();
             }
-            // A non-matching attempt leaves the mark alone, so a mixed row's mark
-            // counts exactly the ignored attempts and `count - ignored.count`
-            // counts exactly the announced ones.
-            if let Some(tool) = ignored_by {
+            let cutoff = ignorable_name
+                .as_ref()
+                .map(|canonical| self.cutoff_for(canonical))
+                .unwrap_or(0);
+            if let Some(label) = ignored_label.as_deref() {
                 candidate.ignored = Some(match candidate.ignored.take() {
                     Some(mut mark) => {
                         mark.count = mark.count.saturating_add(1);
                         mark
                     }
-                    None => crate::ignores::Ignored::first(tool),
+                    None => crate::ignores::Ignored::first(label),
+                });
+                if ignorable_name.is_some() {
+                    candidate.has_ignorable_attempt = true;
+                }
+            } else if ignorable_name.is_some() {
+                candidate.has_ignorable_attempt = true;
+                let reset = candidate
+                    .last_ignorable
+                    .as_ref()
+                    .is_none_or(|facts| facts.seq <= cutoff);
+                if reset {
+                    candidate.ignorable_announced_count = 1;
+                } else {
+                    candidate.ignorable_announced_count =
+                        candidate.ignorable_announced_count.saturating_add(1);
+                }
+                candidate.last_ignorable = Some(AttemptFacts {
+                    seq,
+                    layer: layer.clone(),
+                    site: site.clone(),
+                    ip: refusal.dst_ip,
+                    name: slot_name(name.as_ref(), candidate.name.as_ref()),
+                    location: last_location.clone(),
+                    reason: last_reason.clone(),
+                    revision: refusal.revision,
+                });
+            } else {
+                candidate.unignorable_count = candidate.unignorable_count.saturating_add(1);
+                candidate.last_unignorable = Some(AttemptFacts {
+                    seq,
+                    layer: layer.clone(),
+                    site: site.clone(),
+                    ip: refusal.dst_ip,
+                    name: slot_name(name.as_ref(), candidate.name.as_ref()),
+                    location: last_location.clone(),
+                    reason: last_reason.clone(),
+                    revision: refusal.revision,
                 });
             }
             if self.over_encoded_bound(&candidate) {
@@ -974,36 +1490,62 @@ impl SessionRefusals {
             self.snapshot.entries[position] = candidate.clone();
             return (self.bump(Some(candidate)), announcement);
         }
-        // A new row has two bounds, and the capacity one is decided **first, before
-        // any ID is drawn**: on a full table every new key is refused the same way
-        // whatever its size, so hashing the key and scanning for an unused ID would
-        // be work with no outcome — and a launch that declared no ignores did none
-        // on this path before #895. Both refusals count one `lost` and both leave
-        // the announcement to the attempt, so no reader can tell the order.
         if self.snapshot.entries.len() >= MAX_ENTRIES_PER_SESSION {
             self.snapshot.lost = self.snapshot.lost.saturating_add(1);
             return (self.bump(None), announcement);
         }
         let id = self.assign_id(&key);
-        let entry = RefusalEntry {
+        let mut entry = RefusalEntry {
             id,
             key: key.clone(),
-            layer,
-            last_site: site,
+            layer: layer.clone(),
+            last_site: site.clone(),
             last_ip: refusal.dst_ip,
-            name,
-            last_location,
-            last_reason,
+            name: name.clone(),
+            last_location: last_location.clone(),
+            last_reason: last_reason.clone(),
             last_revision: refusal.revision,
             count: 1,
-            ignored: ignored_by.map(crate::ignores::Ignored::first),
+            ignored: ignored_label.as_deref().map(crate::ignores::Ignored::first),
             first_ms: at_ms,
             last_ms: at_ms,
+            last_ignorable: None,
+            last_unignorable: None,
+            has_ignorable_attempt: false,
+            ignorable_announced_count: 0,
+            unignorable_count: 0,
         };
+        if ignored_label.is_some() {
+            if ignorable_name.is_some() {
+                entry.has_ignorable_attempt = true;
+            }
+        } else if ignorable_name.is_some() {
+            entry.has_ignorable_attempt = true;
+            entry.ignorable_announced_count = 1;
+            entry.last_ignorable = Some(AttemptFacts {
+                seq,
+                layer: layer.clone(),
+                site: site.clone(),
+                ip: refusal.dst_ip,
+                name: slot_name(name.as_ref(), name.as_ref()),
+                location: last_location.clone(),
+                reason: last_reason.clone(),
+                revision: refusal.revision,
+            });
+        } else {
+            entry.unignorable_count = 1;
+            entry.last_unignorable = Some(AttemptFacts {
+                seq,
+                layer,
+                site,
+                ip: refusal.dst_ip,
+                name: slot_name(name.as_ref(), name.as_ref()),
+                location: last_location,
+                reason: last_reason,
+                revision: refusal.revision,
+            });
+        }
         if self.over_encoded_bound(&entry) {
-            // A forged full name can make one row cost more than the reply it must
-            // fit in. Count what was not kept, rather than evicting a row a reader
-            // is already looking at.
             self.snapshot.lost = self.snapshot.lost.saturating_add(1);
             return (self.bump(None), announcement);
         }
@@ -1028,9 +1570,6 @@ impl SessionRefusals {
     /// restriction on a launch that declared nothing, and none on reading a
     /// historical log.
     fn over_encoded_bound(&self, entry: &RefusalEntry) -> bool {
-        if self.ignores.is_empty() {
-            return false;
-        }
         serde_json::to_vec(entry).is_ok_and(|encoded| encoded.len() > MAX_ENCODED_ENTRY_BYTES)
     }
 
@@ -1086,7 +1625,15 @@ impl SessionRefusals {
             suppressed: self.snapshot.suppressed,
             lost: self.snapshot.lost,
             gap: self.snapshot.gap,
+            ignore_cutoff: None,
         }
+    }
+}
+
+fn slot_name(evidence: Option<&GuestName>, row_name: Option<&GuestName>) -> Option<GuestName> {
+    match (evidence, row_name) {
+        (Some(evidence), Some(row_name)) if evidence == row_name => None,
+        (evidence, _) => evidence.cloned(),
     }
 }
 

@@ -13,7 +13,6 @@
 //! Nothing here fails a launch (AC14). Every failure is either a gap in the
 //! record (marked, and shown as a footer) or the end of following.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -91,26 +90,60 @@ pub(crate) fn drain_options(cursor: Option<LogCursor>) -> LogStreamOptions {
     }
 }
 
-/// The one shared state a feed has: the entries, and the update channel.
-///
-/// The mutation lock is also the handoff lock. Taking a snapshot and subscribing
-/// under it is what makes `subscribe` race-free: an update can be neither lost
-/// between the two nor delivered twice into the snapshot.
+#[cfg(test)]
+pub(crate) use super::Ingested as IngestOutcome;
+pub(crate) use super::{FirstWriteOutcome, FirstWriteTicket, PromptTicket};
+
+/// How often a blocked hint writer re-polls and checks cancellation.
+const HINT_POLL_SLICE: Duration = Duration::from_millis(20);
+/// Overall bound on one detached hint's wait for writability.
+const HINT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The one shared state a feed has: the entries, the update channel and the
+/// refusal hint fence.
 pub(crate) struct LiveRefusals {
     state: Mutex<LiveState>,
+    hint: std::sync::RwLock<Arc<Hint>>,
 }
 
 struct LiveState {
     session: super::SessionRefusals,
     updates: broadcast::Sender<super::Update>,
+    mutations_closed: bool,
+    committed_prompt: Option<PromptTicket>,
+    committed_desktop: Option<u64>,
 }
 
 impl LiveRefusals {
+    #[allow(dead_code)]
     pub(crate) fn new(session: super::SessionRefusals) -> Arc<Self> {
+        Self::new_with_hint(session, Arc::new(Hint::new()))
+    }
+
+    pub(crate) fn new_with_hint(session: super::SessionRefusals, hint: Arc<Hint>) -> Arc<Self> {
         let (updates, _) = broadcast::channel(UPDATE_BUFFER);
-        Arc::new(Self {
-            state: Mutex::new(LiveState { session, updates }),
-        })
+        let live = Arc::new(Self {
+            state: Mutex::new(LiveState {
+                session,
+                updates,
+                mutations_closed: false,
+                committed_prompt: None,
+                committed_desktop: None,
+            }),
+            hint: std::sync::RwLock::new(hint),
+        });
+        live.hint().attach_live(Arc::downgrade(&live));
+        live
+    }
+
+    pub(crate) fn hint(&self) -> Arc<Hint> {
+        Arc::clone(&self.hint.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hint_for_tests(self: &Arc<Self>, hint: Arc<Hint>) {
+        hint.attach_live(Arc::downgrade(self));
+        *self.hint.write().unwrap_or_else(|p| p.into_inner()) = hint;
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveState> {
@@ -126,13 +159,17 @@ impl LiveRefusals {
         self.lock().session.snapshot()
     }
 
-    /// One bounded page of this launch's adopted ignores, copied under the lock
-    /// and encoded by the caller after it is released (#904 PR 1).
+    /// One bounded page of this launch's ignores, copied under the lock and
+    /// encoded by the caller after it is released.
     pub(crate) fn ignore_page(
         &self,
         after: Option<&crate::ignores::IgnoredName>,
     ) -> crate::ignores::IgnorePage {
         self.lock().session.ignore_page(after)
+    }
+
+    pub(crate) fn close_mutations(&self) {
+        self.lock().mutations_closed = true;
     }
 
     /// A snapshot and a subscription taken together: the one handoff that
@@ -142,27 +179,39 @@ impl LiveRefusals {
         (state.session.snapshot(), state.updates.subscribe())
     }
 
-    /// Fold one record in and publish the result, if it changed anything.
-    ///
-    /// Whether the attempt may be announced comes back so the caller can fire the
-    /// once-per-session hint; `None` is a record that changed nothing. Every update
-    /// is published and marked dirty, quiet and lost ones included, so a session
-    /// whose only activity is ignored refusals still records them.
+    /// Fold one record in and publish the result, if it changed anything. The
+    /// hint is admitted while still holding the live state lock, so an ignore
+    /// cannot arm a hint after committing.
     pub(crate) fn ingest(
         &self,
         record: &NetworkLogRecord,
         dirty: &mut bool,
         now_ms: i64,
     ) -> Option<super::Ingested> {
-        let mut state = self.lock();
-        state.session.beat(now_ms);
-        let (update, ingested) = state.session.ingest_attempt(record)?;
-        // Sent while the lock is held: `broadcast::Sender::send` never blocks, and
-        // sending outside it would let a subscriber take a snapshot that already
-        // contains the entry and then receive it again as an update.
-        let _ = state.updates.send(update);
-        *dirty = true;
+        let ingested = {
+            let mut state = self.lock();
+            state.session.beat(now_ms);
+            let (update, ingested) = state.session.ingest_attempt(record)?;
+            let _ = state.updates.send(update);
+            *dirty = true;
+            if let super::Ingested::Announced {
+                seq,
+                destination,
+                canonical,
+            } = &ingested
+            {
+                self.hint()
+                    .fire_attempt(*seq, canonical.clone(), destination.clone());
+            }
+            ingested
+        };
+        self.drive_capture_hint();
         Some(ingested)
+    }
+
+    fn drive_capture_hint(&self) {
+        let hint = self.hint();
+        hint.commit_capture_pending(self);
     }
 
     fn mark_gap(&self, dirty: &mut bool) {
@@ -173,9 +222,6 @@ impl LiveRefusals {
         }
     }
 
-    /// Record a gap the follower could not record itself: its position is unknown
-    /// because it panicked or would not stop, so what it skipped cannot be
-    /// re-read without counting some records twice.
     pub(crate) fn note_gap(&self) {
         let mut dirty = false;
         self.mark_gap(&mut dirty);
@@ -194,35 +240,328 @@ impl LiveRefusals {
         let _ = state.updates.send(update);
         snapshot
     }
+
+    fn ending_result(state: &LiveState, _destination: &crate::ignores::IgnoredName) -> bool {
+        state.mutations_closed || state.session.is_ended()
+    }
+
+    /// A detached pre-first-byte failure/timeout clears only the matching pending
+    /// generation, leaving the hint armed for a future announced refusal.
+    pub(crate) fn abandon_hint_generation(&self, generation: u64) {
+        let _state = self.lock();
+        let hint = self.hint();
+        let mut inner = hint.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(
+            inner.state,
+            HintState::Pending {
+                generation: current,
+                ..
+            } if current == generation
+        ) {
+            inner.state = HintState::Idle;
+            bump_hint_version(&hint);
+        }
+    }
+
+    pub(crate) fn apply_session_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+        row_id: Option<&str>,
+    ) -> crate::ignores::SessionIgnoreResult {
+        use crate::ignores::SessionIgnoreResult;
+        let result = {
+            let mut state = self.lock();
+            if let Some(declared) = state.session.declared_ignore(name) {
+                return SessionIgnoreResult::Declared {
+                    destination: name.as_str().to_owned(),
+                    tool: declared.tool,
+                    source: declared.source.label(),
+                };
+            }
+            if let Some(project) = state.session.project_ignore(name) {
+                return SessionIgnoreResult::Project {
+                    destination: name.as_str().to_owned(),
+                    record_id: project.record_id.as_str().to_owned(),
+                };
+            }
+            if Self::ending_result(&state, name) {
+                return SessionIgnoreResult::Ending {
+                    destination: name.as_str().to_owned(),
+                };
+            }
+            let (result, update) = state.session.apply_session_ignore(name, record_id, row_id);
+            let Some(update) = update else {
+                return result;
+            };
+            let surviving = state.session.first_surviving_hint();
+            let _ = state.updates.send(update);
+            self.hint().cancel_pending_and_rearm(surviving);
+            result
+        };
+        self.drive_capture_hint();
+        result
+    }
+
+    pub(crate) fn apply_session_unignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+    ) -> crate::ignores::SessionUnignoreResult {
+        use crate::ignores::SessionUnignoreResult;
+        let mut state = self.lock();
+        if let Some(declared) = state.session.declared_ignore(name) {
+            return SessionUnignoreResult::Declared {
+                destination: name.as_str().to_owned(),
+                tool: declared.tool,
+                source: declared.source.label(),
+            };
+        }
+        if let Some(project) = state.session.project_ignore(name) {
+            return SessionUnignoreResult::Project {
+                destination: name.as_str().to_owned(),
+                record_id: project.record_id.as_str().to_owned(),
+            };
+        }
+        if Self::ending_result(&state, name) {
+            return SessionUnignoreResult::Ending {
+                destination: name.as_str().to_owned(),
+            };
+        }
+        let (result, update) = state.session.apply_session_unignore(name, record_id);
+        if let Some(update) = update {
+            let _ = state.updates.send(update);
+        }
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_cancelled(&self, name: &crate::ignores::IgnoredName, seq: u64) -> bool {
+        self.lock().session.cutoff_for(name) >= seq
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cutoff_for(&self, name: &crate::ignores::IgnoredName) -> u64 {
+        self.lock().session.cutoff_for(name)
+    }
+
+    /// Whether a first-write ticket still names a valid, uncancelled target.
+    /// Writers poll this while blocked so an ignore can cancel promptly.
+    pub(crate) fn first_write_is_live(&self, ticket: &FirstWriteTicket) -> bool {
+        let state = self.lock();
+        match ticket {
+            FirstWriteTicket::Hint {
+                generation,
+                seq,
+                name,
+            } => {
+                let hint = self.hint();
+                let inner = hint.inner.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(
+                    &inner.state,
+                    HintState::Pending {
+                        generation: current_generation,
+                        seq: current_seq,
+                        dest,
+                        ..
+                    } if current_generation == generation
+                        && current_seq == seq
+                        && dest == name
+                )
+            }
+            FirstWriteTicket::Prompt(prompt) => state.session.ticket_row_valid(
+                &prompt.entry_id,
+                prompt.seq,
+                prompt.ignorable_name.as_ref(),
+            ),
+            FirstWriteTicket::Desktop { included, .. } => included
+                .iter()
+                .all(|(id, seq, name)| state.session.ticket_row_valid(id, *seq, name.as_ref())),
+        }
+    }
+
+    /// The shared first-write gate. The caller has already polled for
+    /// writability outside the lock; under the fixed live -> hint lock order
+    /// this re-checks the ticket and performs one nonblocking one-byte write.
+    pub(crate) fn commit_first_write(
+        &self,
+        ticket: FirstWriteTicket,
+        bytes: Option<&[u8]>,
+        write_first: impl FnOnce(&[u8]) -> std::io::Result<usize>,
+    ) -> FirstWriteOutcome {
+        let mut state = self.lock();
+        let hint = self.hint();
+        match ticket {
+            FirstWriteTicket::Hint {
+                generation,
+                seq,
+                name,
+            } => {
+                let mut inner = hint.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let current = match &inner.state {
+                    HintState::Pending {
+                        generation: current_generation,
+                        seq: current_seq,
+                        dest,
+                        line,
+                    } => Some((
+                        *current_generation,
+                        *current_seq,
+                        dest.clone(),
+                        line.clone(),
+                    )),
+                    _ => None,
+                };
+                let Some((current_generation, current_seq, current_dest, line)) = current else {
+                    return FirstWriteOutcome::Cancelled;
+                };
+                if current_generation != generation || current_seq != seq || current_dest != name {
+                    return FirstWriteOutcome::Stale;
+                }
+                let derived;
+                let full: &[u8] = match bytes {
+                    Some(bytes) => bytes,
+                    None => {
+                        derived = line.into_bytes();
+                        &derived
+                    }
+                };
+                if full.is_empty() {
+                    return FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    ));
+                }
+                match write_first(full) {
+                    Ok(0) => FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::WriteZero,
+                    )),
+                    Ok(written) => {
+                        inner.state = HintState::Emitted;
+                        inner.route = None;
+                        bump_hint_version(&hint);
+                        FirstWriteOutcome::Committed { written }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        FirstWriteOutcome::Retry
+                    }
+                    Err(error) => FirstWriteOutcome::Failed(error),
+                }
+            }
+            FirstWriteTicket::Prompt(prompt) => {
+                let valid = state.session.ticket_row_valid(
+                    &prompt.entry_id,
+                    prompt.seq,
+                    prompt.ignorable_name.as_ref(),
+                );
+                if !valid {
+                    return FirstWriteOutcome::Cancelled;
+                }
+                let Some(bytes) = bytes else {
+                    return FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    ));
+                };
+                if bytes.is_empty() {
+                    return FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    ));
+                }
+                match write_first(bytes) {
+                    Ok(0) => FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::WriteZero,
+                    )),
+                    Ok(written) => {
+                        state.committed_prompt = Some(prompt);
+                        FirstWriteOutcome::Committed { written }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        FirstWriteOutcome::Retry
+                    }
+                    Err(error) => FirstWriteOutcome::Failed(error),
+                }
+            }
+            FirstWriteTicket::Desktop { revision, included } => {
+                let valid = included
+                    .iter()
+                    .all(|(id, seq, name)| state.session.ticket_row_valid(id, *seq, name.as_ref()));
+                if !valid {
+                    return FirstWriteOutcome::Cancelled;
+                }
+                let Some(bytes) = bytes else {
+                    return FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    ));
+                };
+                if bytes.is_empty() {
+                    return FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    ));
+                }
+                match write_first(bytes) {
+                    Ok(0) => FirstWriteOutcome::Failed(std::io::Error::from(
+                        std::io::ErrorKind::WriteZero,
+                    )),
+                    Ok(written) => {
+                        state.committed_desktop = Some(revision);
+                        FirstWriteOutcome::Committed { written }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        FirstWriteOutcome::Retry
+                    }
+                    Err(error) => FirstWriteOutcome::Failed(error),
+                }
+            }
+        }
+    }
 }
 
-/// The one hint stderr gets (AC7).
-///
-/// A once-flag rather than a rate limit: the ticket asks for one line per
-/// session, at the first refusal, and a refusal storm must not turn into a
-/// notice storm. The flag is per *session*, which is why the follower and the
-/// teardown drain share one `Hint` (owned by `LiveSession`): a second `Hint`
-/// would let a refusal first read at teardown print a second line.
+/// The hint's state machine: one pending line at a time, generation-tagged so a
+/// cancelled frame can be told apart from a newer pending one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HintState {
+    Idle,
+    Pending {
+        generation: u64,
+        seq: u64,
+        dest: Option<crate::ignores::IgnoredName>,
+        line: String,
+    },
+    Emitted,
+}
+
+struct HintInner {
+    state: HintState,
+    route: Option<u64>,
+    destination: Option<String>,
+    line_text: String,
+    generation: u64,
+    next_route: u64,
+}
+
+/// The one hint stderr/PTY gets (ADR-0064).
 pub(crate) struct Hint {
-    fired: AtomicBool,
-    /// What this hint says. ADR-0064's refusal hint is [`Line::Refusal`], rendered
-    /// by [`hint_line`]; the notifications-off line is a fixed sentence
-    /// ([`crate::notify::NOTIFICATIONS_OFF`]) and is delivered by exactly the same
-    /// machinery (#501 slice 4 R6).
+    inner: Mutex<HintInner>,
     line: Line,
-    /// What the first refusal named, for the line that names it. Written once, by
-    /// [`Self::fire`], before the hint is owed to any reader: a reader that can see
-    /// the line owes its text also sees this.
-    destination: Mutex<Option<String>>,
-    /// Where the line goes. Production is stderr; a test captures it, so the
-    /// once-ness can be counted rather than inferred from a flag.
     sink: HintSink,
-    /// The PTY relay a not-yet-fired hint was redirected to (#501 slice 3 R26).
-    ///
-    /// Held and checked under the same lock `fire` uses, so the hint is delivered
-    /// to exactly one of the two surfaces: whichever of `redirect` and `fire` takes
-    /// this lock first decides, and the other observes it.
-    relay: Mutex<Option<Arc<RelayHint>>>,
+    live: std::sync::OnceLock<std::sync::Weak<LiveRefusals>>,
+    version: watch::Sender<u64>,
+    #[cfg(test)]
+    test_fd: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 /// A hint's text: one sentence, or one sentence that names its destination.
@@ -240,32 +579,34 @@ enum HintSink {
     Capture(Arc<Mutex<Vec<String>>>),
 }
 
-/// The relay's end of a redirected hint.
-///
-/// A redirected hint is *owed* to the relay the moment it fires, and *delivered*
-/// when the relay writes it; [`HintRelay::detach`] is the one other way out, so a
-/// hint still owed at session end goes to stderr exactly as it does today.
-struct RelayHint {
-    fired: AtomicBool,
-    written: AtomicBool,
-    notified: tokio::sync::Notify,
+fn bump_hint_version(hint: &Hint) {
+    let next = hint.version.borrow().wrapping_add(1);
+    let _ = hint.version.send(next);
 }
 
-impl RelayHint {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            fired: AtomicBool::new(false),
-            written: AtomicBool::new(false),
-            notified: tokio::sync::Notify::new(),
-        })
+impl Hint {
+    fn attach_live(&self, live: std::sync::Weak<LiveRefusals>) {
+        let _ = self.live.set(live);
     }
 
-    fn owe(&self) {
-        self.fired.store(true, Ordering::SeqCst);
-        // `notify_waiters` wakes only registered waiters; `fired` re-checks the
-        // flag first, so a waiter that was not yet registered when this ran still
-        // sees the hint on its next poll.
-        self.notified.notify_waiters();
+    #[cfg(test)]
+    pub(crate) fn set_test_detached_fd(&self, fd: std::os::fd::OwnedFd) {
+        *self
+            .test_fd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(fd));
+    }
+
+    #[cfg(test)]
+    fn test_detached_fd(&self) -> Option<Arc<std::os::fd::OwnedFd>> {
+        self.test_fd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn live(&self) -> Option<Arc<LiveRefusals>> {
+        self.live.get().and_then(std::sync::Weak::upgrade)
     }
 }
 
@@ -274,16 +615,11 @@ impl RelayHint {
 #[derive(Clone)]
 pub(crate) struct HintRelay {
     hint: Arc<Hint>,
-    relay: Arc<RelayHint>,
+    route_id: u64,
 }
 
 impl HintRelay {
     /// Today's bytes for a terminal: `\r`, this hint's line, `\r\n`.
-    ///
-    /// Instance-specific, not one fixed frame: two hints share this seam
-    /// (#501 slice 4 R6), and framing the refusal line for the notifications-off
-    /// one printed the wrong sentence (Phase 3's F7). Written by the relay's own
-    /// writer, so it can never land inside a guest or prompt sequence.
     pub(crate) fn bytes(&self) -> Vec<u8> {
         let line = self.line();
         let mut bytes = Vec::with_capacity(line.len() + 3);
@@ -293,73 +629,103 @@ impl HintRelay {
         bytes
     }
 
-    /// The line this route delivers, now that a fired hint knows the destination
-    /// it names.
     pub(crate) fn line(&self) -> String {
         self.hint.line()
     }
 
-    /// Resolves once, when the hint fires to this relay. Cancel-safe: the flag is
-    /// checked before every wait, so a missed wakeup only costs one poll.
-    ///
-    /// It parks for good once the hint has been written: the flag stays set for the
-    /// session's lifetime, and a wait that returned for ever would keep its
-    /// `select!` branch ready for ever (finding 5).
-    pub(crate) async fn fired(&self) {
+    /// Resolves when the hint promotes a pending generation newer than
+    /// `seen_generation`. A terminal (emitted/claimed) line parks for ever.
+    pub(crate) async fn fired_after(&self, seen_generation: u64) {
+        let mut version = self.hint.version.subscribe();
         loop {
-            if self.relay.written.load(Ordering::SeqCst) {
-                return std::future::pending().await;
-            }
-            if self.relay.fired.load(Ordering::SeqCst) {
+            let terminal = {
+                let inner = self
+                    .hint
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match &inner.state {
+                    HintState::Emitted => true,
+                    HintState::Pending { generation, .. } if *generation > seen_generation => {
+                        return;
+                    }
+                    _ => false,
+                }
+            };
+            if terminal {
+                std::future::pending::<()>().await;
                 return;
             }
-            self.relay.notified.notified().await;
+            if version.changed().await.is_err() {
+                return;
+            }
         }
     }
 
-    /// Take the hint if it is owed and not yet written: `true` means [`Self::bytes`]
+    #[allow(dead_code)]
+    pub(crate) async fn fired(&self) {
+        self.fired_after(0).await
+    }
+
+    pub(crate) fn pending_ticket(&self) -> Option<(u64, u64, Option<crate::ignores::IgnoredName>)> {
+        self.hint.pending_ticket()
+    }
+
+    /// Take the hint if it is fired and not yet written: `true` means its bytes
     /// must be written exactly once.
+    #[allow(dead_code)]
     pub(crate) fn take(&self) -> bool {
-        self.relay.fired.load(Ordering::SeqCst) && !self.relay.written.swap(true, Ordering::SeqCst)
+        let mut inner = self
+            .hint
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(inner.state, HintState::Pending { .. }) {
+            inner.state = HintState::Emitted;
+            inner.route = None;
+            bump_hint_version(&self.hint);
+            true
+        } else {
+            false
+        }
     }
 
     /// The terminal was told by something better than the line — the access
-    /// prompt's own question. Nothing is owed to stderr, and [`Self::fired`] parks
-    /// for good: the claim is unconditional and order-independent, so a hint that
-    /// fires after the claim stays quiet too.
+    /// prompt's own question. Nothing is owed to stderr.
     pub(crate) fn claim(&self) {
-        self.relay.written.store(true, Ordering::SeqCst);
-        self.relay.notified.notify_waiters();
+        let mut inner = self
+            .hint
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.state = HintState::Emitted;
+        inner.route = None;
+        bump_hint_version(&self.hint);
     }
 
     /// Give the hint back to stderr. Returns whether a hint fired but was never
-    /// written, which the session epilogue must then print as it does today.
+    /// written, which the session epilogue must then print.
     pub(crate) fn detach(self) -> bool {
-        {
-            let mut route = self
-                .hint
-                .relay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if route
-                .as_ref()
-                .is_some_and(|relay| Arc::ptr_eq(relay, &self.relay))
-            {
-                *route = None;
-            }
+        let mut inner = self
+            .hint
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owned = inner.route == Some(self.route_id);
+        if owned {
+            inner.route = None;
         }
-        self.relay.fired.load(Ordering::SeqCst) && !self.relay.written.load(Ordering::SeqCst)
+        let owed = owned && matches!(inner.state, HintState::Pending { .. });
+        if owed {
+            inner.state = HintState::Emitted;
+            bump_hint_version(&self.hint);
+        }
+        owed
     }
 }
 
 /// ADR-0064's line, naming the refused destination when the first refusal said
 /// what it was.
-///
-/// The destination is [`super::Destination::hint_target`]'s rendering: a DNS
-/// name or an address, ASCII and bounded by construction. So this line carries no
-/// guest punctuation — a newline cannot forge a launcher line out of it and a `;`
-/// cannot add a sentence to it — and the framing below (`\r{line}\r\n`) can trust
-/// one byte per char.
 pub(crate) fn hint_line(destination: Option<&str>) -> String {
     let mut line = String::from("==> The sandbox refused a guest network request");
     if let Some(destination) = destination {
@@ -378,19 +744,29 @@ impl Default for Hint {
 
 impl Hint {
     fn with_line(line: Line) -> Self {
-        // The terminal framing below (`\r{line}\r\n`) assumes one byte per char.
-        // A fixed line is a constant in this crate (`notify::tests::
-        // the_notifications_off_line_is_terminal_safe` pins it), and a named
-        // destination is ASCII by construction ([`hint_line`]).
         if let Line::Fixed(text) = line {
             assert!(text.is_ascii(), "a hint line must be ASCII");
         }
+        let initial = match line {
+            Line::Fixed(text) => text.to_owned(),
+            Line::Refusal => hint_line(None),
+        };
+        let (version, _) = watch::channel(0u64);
         Self {
-            fired: AtomicBool::new(false),
+            inner: Mutex::new(HintInner {
+                state: HintState::Idle,
+                route: None,
+                destination: None,
+                line_text: initial,
+                generation: 0,
+                next_route: 1,
+            }),
             line,
-            destination: Mutex::new(None),
             sink: HintSink::Stderr,
-            relay: Mutex::new(None),
+            live: std::sync::OnceLock::new(),
+            version,
+            #[cfg(test)]
+            test_fd: Mutex::new(None),
         }
     }
 
@@ -398,24 +774,15 @@ impl Hint {
         Self::with_line(Line::Refusal)
     }
 
-    /// The session's second hint: macOS notifications are off (#501 slice 4 R6).
-    ///
-    /// A separate `Hint` rather than a second line on this one: the two lines are
-    /// independent facts (a refusal was filed, notifications cannot show it), and
-    /// answering a question claims the refusal hint only.
-    ///
-    /// `LiveSession` builds it, and the driver fires it.
     pub(crate) fn notifications_off() -> Self {
         Self::with_line(Line::Fixed(crate::notify::NOTIFICATIONS_OFF))
     }
 
-    /// A hint that records what it would have printed.
     #[cfg(test)]
     pub(crate) fn capture() -> (Self, Arc<Mutex<Vec<String>>>) {
         Self::capture_line(Line::Refusal)
     }
 
-    /// The same, for the notifications-off line.
     #[cfg(test)]
     pub(crate) fn capture_notifications_off() -> (Self, Arc<Mutex<Vec<String>>>) {
         Self::capture_line(Line::Fixed(crate::notify::NOTIFICATIONS_OFF))
@@ -424,131 +791,437 @@ impl Hint {
     #[cfg(test)]
     fn capture_line(line: Line) -> (Self, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                fired: AtomicBool::new(false),
-                line,
-                destination: Mutex::new(None),
-                sink: HintSink::Capture(Arc::clone(&lines)),
-                relay: Mutex::new(None),
-            },
-            lines,
-        )
+        let mut hint = Self::with_line(line);
+        hint.sink = HintSink::Capture(Arc::clone(&lines));
+        (hint, lines)
     }
 
-    /// The line this hint carries. A destination is only known once the hint
-    /// fires, so an unfired line reads with nothing named.
     pub(crate) fn line(&self) -> String {
-        match self.line {
-            Line::Fixed(text) => text.to_owned(),
-            Line::Refusal => hint_line(
-                self.destination
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_deref(),
-            ),
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.line_text.clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn state(&self) -> HintState {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state
+            .clone()
+    }
+
+    pub(crate) fn pending_ticket(&self) -> Option<(u64, u64, Option<crate::ignores::IgnoredName>)> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &inner.state {
+            HintState::Pending {
+                generation,
+                seq,
+                dest,
+                ..
+            } => Some((*generation, *seq, dest.clone())),
+            _ => None,
         }
     }
 
-    /// Route a not-yet-fired hint to the PTY relay (#501 slice 3 R26).
-    ///
-    /// A hint that already fired stays where it went: stderr. Taking the route
-    /// lock before deciding is what makes "exactly one surface" true rather than
-    /// likely — `fire` decides under the same lock.
     pub(crate) fn redirect(self: &Arc<Self>) -> HintRelay {
-        let mut route = self
-            .relay
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let relay = RelayHint::new();
-        if !self.fired.load(Ordering::SeqCst) {
-            *route = Some(Arc::clone(&relay));
+        let route_id = inner.next_route;
+        inner.next_route = inner.next_route.saturating_add(1);
+        if matches!(inner.state, HintState::Idle) {
+            inner.route = Some(route_id);
         }
         HintRelay {
             hint: Arc::clone(self),
-            relay,
+            route_id,
         }
     }
 
-    /// Deliver the hint at most once, naming `destination` when the hint names
-    /// one. Detached, so a stalled stderr delays no teardown; the delivery handle
-    /// is dropped, so nothing waits for it either.
-    ///
-    /// The route lock is taken before the once-flag, so a hint firing while
-    /// `redirect` runs is either routed or printed, never both and never neither.
-    /// The destination is written after the once-flag and before the line is owed
-    /// anywhere, so whoever may write the line also sees what it names.
-    ///
-    /// `pub(crate)` so the notification driver can fire the session's
-    /// notifications-off hint (#501 slice 4 R6); the once-flag is the only gate,
-    /// so repeated denials are already no-ops.
-    pub(crate) fn fire(&self, destination: Option<String>) {
-        let route = self
-            .relay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.fired.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        match self.line {
-            // A fixed line names nothing; a destination here is a caller's error.
-            Line::Fixed(_) => debug_assert!(destination.is_none(), "a fixed hint names nothing"),
-            Line::Refusal => {
-                *self
-                    .destination
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = destination;
-            }
-        }
-        if let Some(relay) = route.as_ref() {
-            relay.owe();
-            return;
-        }
-        drop(route);
+    fn deliver_sync(&self, line: &str) {
         match &self.sink {
-            HintSink::Stderr => write_hint_to_stderr(&self.line()),
+            HintSink::Stderr => write_fixed_hint(line),
             #[cfg(test)]
             HintSink::Capture(lines) => lines
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(self.line()),
+                .push(line.to_owned()),
         }
     }
 
-    /// Fire as the follower would, for a test that drives the relay directly.
+    #[cfg(test)]
+    fn commit_capture_pending(&self, live: &LiveRefusals) {
+        let lines = match &self.sink {
+            HintSink::Capture(lines) => lines,
+            HintSink::Stderr => return,
+        };
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .route
+            .is_some()
+        {
+            return;
+        }
+        loop {
+            let Some((generation, seq, name)) = self.pending_ticket() else {
+                return;
+            };
+            match live.commit_first_write(
+                FirstWriteTicket::Hint {
+                    generation,
+                    seq,
+                    name,
+                },
+                None,
+                |first| Ok(first.len().min(1)),
+            ) {
+                FirstWriteOutcome::Committed { .. } => {
+                    let line = self.line();
+                    lines
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(line);
+                    return;
+                }
+                FirstWriteOutcome::Retry => continue,
+                FirstWriteOutcome::Cancelled
+                | FirstWriteOutcome::Stale
+                | FirstWriteOutcome::Failed(_) => return,
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    fn commit_capture_pending(&self, _live: &LiveRefusals) {}
+
+    /// Deliver the hint at most once. Must be called while holding
+    /// `LiveRefusals.state` when part of `LiveRefusals::ingest`.
+    pub(crate) fn fire_attempt(
+        &self,
+        seq: u64,
+        canonical: Option<crate::ignores::IgnoredName>,
+        destination: Option<String>,
+    ) {
+        let mut spawn_generation = None;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(inner.state, HintState::Pending { .. } | HintState::Emitted) {
+                return;
+            }
+            let generation = inner.generation.saturating_add(1);
+            inner.generation = generation;
+            inner.destination = destination.clone();
+            let line = match self.line {
+                Line::Fixed(text) => text.to_owned(),
+                Line::Refusal => hint_line(destination.as_deref()),
+            };
+            inner.line_text = line.clone();
+            let has_route = inner.route.is_some();
+            let capture = {
+                #[cfg(test)]
+                {
+                    matches!(self.sink, HintSink::Capture(_))
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            let capture_standalone = capture
+                && !has_route
+                && matches!(self.line, Line::Refusal)
+                && self.live().is_none();
+            if !has_route && (matches!(self.line, Line::Fixed(_)) || capture_standalone) {
+                inner.state = HintState::Emitted;
+                bump_hint_version(self);
+                let line = line.clone();
+                drop(inner);
+                self.deliver_sync(&line);
+                return;
+            }
+            inner.state = HintState::Pending {
+                generation,
+                seq,
+                dest: canonical,
+                line,
+            };
+            if !has_route && !capture {
+                spawn_generation = Some(generation);
+            }
+            bump_hint_version(self);
+        }
+        if let Some(generation) = spawn_generation {
+            let Some(live) = self.live() else {
+                // Standalone test hint without a live feed: deliver directly.
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if matches!(
+                    inner.state,
+                    HintState::Pending { generation: current, .. } if current == generation
+                ) {
+                    inner.state = HintState::Emitted;
+                    let line = inner.line_text.clone();
+                    bump_hint_version(self);
+                    drop(inner);
+                    self.deliver_sync(&line);
+                }
+                return;
+            };
+            spawn_hint_writer(live, generation);
+        }
+    }
+
+    /// Compatibility path for the notifications-off line and direct tests.
+    pub(crate) fn fire(&self, destination: Option<String>) {
+        let canonical = destination
+            .as_deref()
+            .and_then(|text| crate::ignores::IgnoredName::parse(text).ok());
+        self.fire_attempt(0, canonical, destination);
+    }
+
     #[cfg(test)]
     pub(crate) fn fire_for_test(&self) {
         self.fire(None);
     }
 
-    /// The same, naming a destination as a refusal record would.
     #[cfg(test)]
     pub(crate) fn fire_naming_for_test(&self, destination: &str) {
         self.fire(Some(destination.to_owned()));
     }
 
     #[cfg(test)]
-    fn fired(&self) -> bool {
-        self.fired.load(Ordering::SeqCst)
+    pub(crate) fn fired(&self) -> bool {
+        !matches!(self.state(), HintState::Idle)
+    }
+
+    /// Cancel a pending hint and promote the authoritative earliest surviving
+    /// announced attempt, if any. Called under `LiveRefusals.state`.
+    fn cancel_pending_and_rearm(&self, surviving: Option<super::HintAttempt>) {
+        let mut spawn = None;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let HintState::Pending { generation, .. } = inner.state else {
+                return;
+            };
+            match surviving {
+                Some(attempt) => {
+                    let new_generation = inner.generation.saturating_add(1);
+                    inner.generation = new_generation;
+                    inner.destination = attempt.target.clone();
+                    let line = hint_line(attempt.target.as_deref());
+                    inner.line_text = line.clone();
+                    let has_route = inner.route.is_some();
+                    inner.state = HintState::Pending {
+                        generation: new_generation,
+                        seq: attempt.seq,
+                        dest: attempt.ignorable,
+                        line,
+                    };
+                    let capture = {
+                        #[cfg(test)]
+                        {
+                            matches!(self.sink, HintSink::Capture(_))
+                        }
+                        #[cfg(not(test))]
+                        {
+                            false
+                        }
+                    };
+                    if !has_route && !capture {
+                        spawn = Some(new_generation);
+                    }
+                    let _ = generation;
+                }
+                None => {
+                    inner.state = HintState::Idle;
+                }
+            }
+            bump_hint_version(self);
+        }
+        if let Some(generation) = spawn
+            && let Some(live) = self.live()
+        {
+            spawn_hint_writer(live, generation);
+        }
+    }
+}
+
+fn write_fixed_hint(line: &str) {
+    write_hint_to_stderr(line);
+}
+
+fn stderr_hint_frame(line: &str) -> Vec<u8> {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        format!("\r{line}\r").into_bytes()
+    } else {
+        line.as_bytes().to_vec()
+    }
+}
+
+fn spawn_hint_writer(live: Arc<LiveRefusals>, generation: u64) {
+    let hint = live.hint();
+    match &hint.sink {
+        HintSink::Stderr => {
+            let _ = std::thread::Builder::new()
+                .name("agent-vm-hint".into())
+                .spawn(move || stderr_hint_thread(live, hint, generation));
+        }
+        #[cfg(test)]
+        HintSink::Capture(lines) => {
+            let lines = Arc::clone(lines);
+            let _ = std::thread::Builder::new()
+                .name("agent-vm-hint-capture".into())
+                .spawn(move || capture_hint_thread(live, hint, lines, generation));
+        }
+    }
+}
+
+#[cfg(test)]
+fn capture_hint_thread(
+    live: Arc<LiveRefusals>,
+    hint: Arc<Hint>,
+    lines: Arc<Mutex<Vec<String>>>,
+    generation: u64,
+) {
+    loop {
+        let Some((current, seq, name)) = hint.pending_ticket() else {
+            return;
+        };
+        if current != generation {
+            return;
+        }
+        match live.commit_first_write(
+            FirstWriteTicket::Hint {
+                generation: current,
+                seq,
+                name,
+            },
+            None,
+            |first| Ok(first.len()),
+        ) {
+            FirstWriteOutcome::Committed { .. } => {
+                let line = hint.line();
+                lines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(line);
+                return;
+            }
+            FirstWriteOutcome::Retry => continue,
+            FirstWriteOutcome::Cancelled
+            | FirstWriteOutcome::Stale
+            | FirstWriteOutcome::Failed(_) => return,
+        }
+    }
+}
+
+fn stderr_hint_thread(live: Arc<LiveRefusals>, hint: Arc<Hint>, generation: u64) {
+    #[cfg(test)]
+    let test_fd = hint.test_detached_fd();
+    #[cfg(test)]
+    let fd = test_fd
+        .as_ref()
+        .map(|fd| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()))
+        .unwrap_or(libc::STDERR_FILENO);
+    #[cfg(not(test))]
+    let fd = libc::STDERR_FILENO;
+    let settle = || {
+        live.abandon_hint_generation(generation);
+    };
+    let Ok(_guard) = crate::host_stdio::NonBlockingGuard::acquire() else {
+        settle();
+        return;
+    };
+    let deadline = std::time::Instant::now() + HINT_WRITE_TIMEOUT;
+    loop {
+        let Some((current, seq, name)) = hint.pending_ticket() else {
+            return;
+        };
+        if current != generation {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            settle();
+            return;
+        }
+        if !crate::host_stdio::wait_writable(fd, HINT_POLL_SLICE) {
+            continue;
+        }
+        let frame = stderr_hint_frame(&hint.line());
+        let outcome = live.commit_first_write(
+            FirstWriteTicket::Hint {
+                generation: current,
+                seq,
+                name,
+            },
+            Some(&frame),
+            |first| {
+                // SAFETY: `first` is a live slice and the hint sink is open.
+                let written = unsafe { libc::write(fd, first.as_ptr().cast(), 1) };
+                if written < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(written as usize)
+                }
+            },
+        );
+        match outcome {
+            FirstWriteOutcome::Committed { written } => {
+                if written < frame.len()
+                    && let Err(error) = crate::host_stdio::write_all_fd(
+                        fd,
+                        &frame[written..],
+                        Some(std::time::Instant::now() + HINT_WRITE_TIMEOUT),
+                        None,
+                        HINT_POLL_SLICE,
+                    )
+                {
+                    tracing::warn!(
+                        target: "agent_vm::refusal",
+                        %error,
+                        "the committed refusal hint could not finish writing to stderr"
+                    );
+                }
+                return;
+            }
+            FirstWriteOutcome::Retry => continue,
+            FirstWriteOutcome::Cancelled
+            | FirstWriteOutcome::Stale
+            | FirstWriteOutcome::Failed(_) => {
+                if matches!(outcome, FirstWriteOutcome::Failed(_)) {
+                    settle();
+                }
+                return;
+            }
+        }
     }
 }
 
 /// One hint line on stderr, in today's framing.
-///
-/// One function for every stderr path: the ordinary one, and the epilogue's, when a
-/// redirected hint was still owed at session end. Framed on a terminal so a line the
-/// guest is mid-way through cannot swallow it.
-///
-/// The line is [`hint_line`]'s or a constant in [`crate::notify`];
-/// `notify::tests::the_notifications_off_line_is_terminal_safe` asserts the
-/// property the framing relies on.
 pub(crate) fn write_hint_to_stderr(line: &str) {
     let text = if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         format!("\r{line}\r")
     } else {
         line.to_owned()
     };
-    drop(crate::launch_notice::LaunchNotices::to_stderr().emit_detached(text));
+    let _ = crate::launch_notice::LaunchNotices::to_stderr().emit_detached(text);
 }
 
 /// The following stream's options: the refusal log source, from the start, live.
@@ -579,7 +1252,6 @@ pub(crate) async fn follow(
     open: Opener,
     live: Arc<LiveRefusals>,
     persist: PersistHandle,
-    hint: Arc<Hint>,
     mut stop: watch::Receiver<bool>,
     has_socket: bool,
 ) -> Option<LogCursor> {
@@ -658,7 +1330,7 @@ pub(crate) async fn follow(
                 None => break 'follow cursor,
                 Some(Some(Ok(entry))) => {
                     failures = 0;
-                    accept(entry, &live, &hint, &mut dirty, &mut cursor);
+                    accept(entry, &live, &mut dirty, &mut cursor);
                 }
                 Some(Some(Err(error))) => {
                     if !resume_after(
@@ -822,7 +1494,6 @@ fn resume_after(
 pub(crate) fn accept(
     entry: LogEntry,
     live: &Arc<LiveRefusals>,
-    hint: &Arc<Hint>,
     dirty: &mut bool,
     cursor: &mut Option<LogCursor>,
 ) {
@@ -835,12 +1506,8 @@ pub(crate) fn accept(
         live.mark_gap(dirty);
         return;
     };
-    // Only an announced attempt may spend the hint's once-ness: an ignored
-    // refusal is recorded, published and never announced, and 512 of them must not
-    // silence the first refusal of a destination the tool really needs.
-    if let Some(super::Ingested::Announced(destination)) = live.ingest(&record, dirty, now_ms()) {
-        hint.fire(destination);
-    }
+    // The hint is admitted inside `ingest` under the live lock.
+    let _ = live.ingest(&record, dirty, now_ms());
 }
 
 pub(crate) fn now_ms() -> i64 {

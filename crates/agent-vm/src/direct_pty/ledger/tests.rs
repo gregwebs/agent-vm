@@ -2,6 +2,19 @@
 
 use super::*;
 
+fn enter(
+    ledger: &TerminalLedger,
+    generation: u64,
+    screen: crate::access_prompt::vt::Screen,
+) -> Admit {
+    let step = Step::Enter { screen };
+    let decision = ledger.admit(generation, step);
+    if decision == Admit::Write {
+        ledger.commit_owed_after_first_write(generation, step);
+    }
+    decision
+}
+
 fn all_owed() -> Vec<Option<u64>> {
     vec![None, Some(0), Some(1), Some(7)]
 }
@@ -59,12 +72,7 @@ fn an_enter_claims_ownership_and_a_complete_leave_releases_it() {
     let ledger = TerminalLedger::new();
     assert_eq!(ledger.owed(), None);
     assert_eq!(
-        ledger.admit(
-            1,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 1, crate::access_prompt::vt::Screen::Main),
         Admit::Write
     );
     assert_eq!(ledger.owed(), Some(1));
@@ -73,12 +81,7 @@ fn an_enter_claims_ownership_and_a_complete_leave_releases_it() {
     assert_eq!(ledger.admit(1, Step::Redraw), Admit::Write);
     // A second enter cannot claim the terminal.
     assert_eq!(
-        ledger.admit(
-            2,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 2, crate::access_prompt::vt::Screen::Main),
         Admit::Discard
     );
     // A leave of the owning generation is admitted; its completion releases `owed`.
@@ -94,12 +97,7 @@ fn an_enter_claims_ownership_and_a_complete_leave_releases_it() {
     assert_eq!(ledger.admit(1, Step::Leave), Admit::Discard);
     // And the next takeover may claim it.
     assert_eq!(
-        ledger.admit(
-            2,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 2, crate::access_prompt::vt::Screen::Main),
         Admit::Write
     );
 }
@@ -113,7 +111,7 @@ fn a_leave_completed_after_the_abort_does_not_cancel_the_host_restore() {
         crate::access_prompt::vt::Screen::Alternate,
     ] {
         let ledger = TerminalLedger::new();
-        assert_eq!(ledger.admit(1, Step::Enter { screen }), Admit::Write);
+        assert_eq!(enter(&ledger, 1, screen), Admit::Write);
         let wait = ledger.abort().expect("a prompt may be on screen");
         // The in-flight Leave completes now.
         ledger.wrote_completely(1, Step::Leave);
@@ -138,23 +136,13 @@ fn abort_says_whether_a_restore_is_owed_and_nothing_is_admitted_after() {
     assert!(ledger.abort().is_none(), "nothing owns the terminal");
     assert_eq!(ledger.admit_data(), Admit::Discard);
     assert_eq!(
-        ledger.admit(
-            1,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 1, crate::access_prompt::vt::Screen::Main),
         Admit::Discard
     );
 
     let ledger = TerminalLedger::new();
     assert_eq!(
-        ledger.admit(
-            1,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 1, crate::access_prompt::vt::Screen::Main),
         Admit::Write
     );
     let wait = ledger.abort().expect("a restore is owed");
@@ -174,12 +162,7 @@ fn a_check_that_passed_before_the_abandoned_state_starts_at_most_one_more_write(
     // `write(2)` and nothing after it.
     let (ledger, reached, release) = TerminalLedger::armed_for_pause();
     assert_eq!(
-        ledger.admit(
-            1,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 1, crate::access_prompt::vt::Screen::Main),
         Admit::Write,
         "a prompt may be on screen, so a restore is owed"
     );
@@ -238,12 +221,7 @@ fn a_check_that_passed_before_the_abandoned_state_starts_at_most_one_more_write(
 async fn the_wait_is_bounded_and_gives_the_writer_one_more_syscall() {
     let ledger = TerminalLedger::new();
     assert_eq!(
-        ledger.admit(
-            1,
-            Step::Enter {
-                screen: crate::access_prompt::vt::Screen::Main
-            }
-        ),
+        enter(&ledger, 1, crate::access_prompt::vt::Screen::Main),
         Admit::Write
     );
     let wait = ledger.abort().expect("owed");
@@ -256,4 +234,48 @@ async fn the_wait_is_bounded_and_gives_the_writer_one_more_syscall() {
     );
     assert!(!ledger.may_write(), "after the wait no new write starts");
     assert_eq!(HOST_RESTORE_WAIT, Duration::from_millis(250));
+}
+
+#[test]
+fn rejected_enter_leaves_owed_unchanged_and_the_next_enter_works() {
+    let ledger = TerminalLedger::new();
+    let screen = crate::access_prompt::vt::Screen::Main;
+    let step = Step::Enter { screen };
+    let (decision, outcome) =
+        ledger.admit_enter_with_commit(1, step, || crate::refusal::FirstWriteOutcome::Cancelled);
+    assert_eq!(decision, Admit::Write);
+    assert!(matches!(
+        outcome,
+        Some(crate::refusal::FirstWriteOutcome::Cancelled)
+    ));
+    assert_eq!(ledger.owed(), None, "a rejected Enter owns nothing");
+
+    let (decision, outcome) = ledger.admit_enter_with_commit(2, step, || {
+        crate::refusal::FirstWriteOutcome::Committed { written: 1 }
+    });
+    assert_eq!(decision, Admit::Write);
+    assert!(matches!(
+        outcome,
+        Some(crate::refusal::FirstWriteOutcome::Committed { written: 1 })
+    ));
+    assert_eq!(ledger.owed(), Some(2));
+    ledger.wrote_completely(2, Step::Leave);
+    assert_eq!(ledger.owed(), None);
+}
+
+#[test]
+fn pre_first_byte_write_failure_leaves_owed_unchanged() {
+    let ledger = TerminalLedger::new();
+    let screen = crate::access_prompt::vt::Screen::Main;
+    let step = Step::Enter { screen };
+    let (_, outcome) = ledger.admit_enter_with_commit(1, step, || {
+        crate::refusal::FirstWriteOutcome::Failed(std::io::Error::from(
+            std::io::ErrorKind::WouldBlock,
+        ))
+    });
+    assert!(matches!(
+        outcome,
+        Some(crate::refusal::FirstWriteOutcome::Failed(_))
+    ));
+    assert_eq!(ledger.owed(), None);
 }

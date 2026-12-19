@@ -20,10 +20,17 @@ of the grant path, `grant_unless_answered`, and the answers wakeup).
 > rule is what decides whether a banner is owed at all. Nothing in this ADR's own
 > behaviour changes.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
-> destination**'s refusal never becomes a question, and a question's count is the
-> announced attempts only. An all-ignored entry is never even baselined, so nothing
-> about it reaches the notifier through this prompt's signals.
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #916).** An
+> **ignored destination**'s refusal never becomes a question, and a question's
+> count is the announced attempts only. An all-ignored entry is never even
+> baselined, so nothing about it reaches the notifier through this prompt's
+> signals. A session-only ignore cancels a queued or pre-`Enter` question before
+> the writer's first byte of `Enter` is accepted under the live lock: no prompt
+> byte is written, held guest bytes are released in order, and a mixed row
+> re-projects to its surviving unignorable attempt. Once the first `Enter` byte
+> commits, the question is past the visibility boundary and stays visible,
+> answerable, and able to grant its retained validated allowance. No new answer
+> key is added.
 
 > **Annotated by #875 (ADR-0066 protocol v5 amendment).** Live project/all revoke
 > now serializes the durable delete and live revoke under the controller's

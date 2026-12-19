@@ -317,6 +317,9 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let source = crate::ignores::DeclaredSource::from_origin(&crate::config::ToolOrigin::User(
+            user.clone(),
+        ));
         let mut report = crate::config::load(&crate::config::ConfigPaths::for_test(
             Some(user),
             dir.path().join("absent-project.toml"),
@@ -324,7 +327,11 @@ mod tests {
         .unwrap();
         let mut expected = crate::ignores::DeclaredIgnores::default();
         for name in ["x.example", "y.example"] {
-            expected.insert_first(&crate::ignores::IgnoredName::parse(name).unwrap(), "child");
+            expected.insert_first_with_source(
+                &crate::ignores::IgnoredName::parse(name).unwrap(),
+                "child",
+                source.clone(),
+            );
         }
 
         // The tool route: a launch of `t` provisions `child` and inherits its

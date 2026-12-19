@@ -314,6 +314,9 @@ struct Host<T: GuestTerminal, I: GuestStdin> {
     sink: Arc<I>,
     /// The in-terminal access prompt, when this launch may show one (R1, R2).
     prompt: Option<Prompt>,
+    /// Hint commit/skip outcomes from the writer thread.
+    hint_outcomes: tokio::sync::mpsc::UnboundedReceiver<FrameOutcome>,
+    hint_outcomes_open: bool,
 }
 
 impl<T: GuestTerminal, I: GuestStdin> Host<T, I> {
@@ -329,7 +332,8 @@ impl<T: GuestTerminal, I: GuestStdin> Host<T, I> {
         timings: access_prompt::relay::Timings,
     ) -> anyhow::Result<Self> {
         let raw = RawTerminal::enter(&terminal)?;
-        let output = OutputWriter::start(output)?;
+        let live = prompt.as_ref().map(|source| source.refusals());
+        let (output, hint_outcomes) = OutputWriter::start_with_live(output, live)?;
         let input = InputReader::start(&terminal)?;
         let prompt = prompt.map(|source| source.start(size.into(), timings));
         Ok(Self {
@@ -341,6 +345,8 @@ impl<T: GuestTerminal, I: GuestStdin> Host<T, I> {
             control,
             sink,
             prompt,
+            hint_outcomes,
+            hint_outcomes_open: true,
         })
     }
 }
@@ -427,6 +433,8 @@ where
         control,
         sink,
         prompt,
+        hint_outcomes,
+        hint_outcomes_open,
     } = host;
 
     let mut forwarding = true;
@@ -474,15 +482,46 @@ where
             ack = poll_ack(&mut slots.takeover_ack), if slots.takeover_ack.is_some() => {
                 slots.takeover_ack = None;
                 match ack {
-                    Some(generation) => {
+                    Some(FrameOutcome::Written(generation)) => {
                         if let Some(prompt) = prompt.as_mut() {
                             prompt.written(generation, tokio::time::Instant::now());
                         }
                     }
-                    None => return Err(writer_error(
+                    Some(FrameOutcome::Rejected {
+                        generation,
+                        entry_id,
+                    }) => {
+                        if let Some(prompt) = prompt.as_mut() {
+                            prompt.frame_rejected(
+                                generation,
+                                &entry_id,
+                                tokio::time::Instant::now(),
+                            );
+                        }
+                    }
+                    _ => return Err(writer_error(
                         &mut failure,
                         anyhow::anyhow!("the guest terminal output writer refused a prompt frame"),
                     )),
+                }
+            }
+            // Hint frame outcomes from the writer thread.
+            outcome = next_hint_outcome(hint_outcomes, *hint_outcomes_open) => {
+                match outcome {
+                    Some(outcome) => {
+                        if let Some(prompt) = prompt.as_mut() {
+                            match outcome {
+                                FrameOutcome::HintCommitted { kind, ticket } => {
+                                    prompt.hint_committed(kind, ticket);
+                                }
+                                FrameOutcome::HintSkipped { kind, ticket, stale } => {
+                                    prompt.hint_skipped(kind, ticket, stale);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    None => *hint_outcomes_open = false,
                 }
             }
             // The prompt's grant: settled, timed out (the task keeps running), or
@@ -727,7 +766,7 @@ where
 struct Slots {
     sending_output: Option<PendingSend>,
     /// The one outstanding `Enter`/`Leave` confirmation (I1).
-    takeover_ack: Option<tokio::sync::oneshot::Receiver<u64>>,
+    takeover_ack: Option<tokio::sync::oneshot::Receiver<FrameOutcome>>,
     sending_input: Option<PendingSend>,
     resizing: Option<PendingSend>,
     signalling: Option<PendingSend>,
@@ -782,29 +821,23 @@ fn pump<T: GuestTerminal>(
             // line cannot be drained as the refusal line (Phase 3's F7). Its route
             // is marked written only when the writer accepted the bytes, so an
             // abandoned delivery still belongs to stderr (M9/N6).
-            access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Hint(kind)) => {
-                let hint = prompt.hint_route(kind);
-                let Some(bytes) = hint.as_ref().map(crate::refusal::feed::HintRelay::bytes) else {
-                    // No route: the line already went to stderr.
+            access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Hint {
+                kind,
+                ticket,
+            }) => {
+                let Some(bytes) = prompt.hint_frame_bytes(kind) else {
                     continue;
                 };
-                let send = output.frame(bytes)?;
-                slots.sending_output = Some(Box::pin(async move {
-                    let delivered = send.deliver().await;
-                    if delivered.is_ok()
-                        && let Some(hint) = &hint
-                    {
-                        let _ = hint.take();
-                    }
-                    delivered
-                }));
+                let send = output.hint(kind, ticket, bytes)?;
+                slots.sending_output = Some(Box::pin(send.deliver()));
             }
             access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Takeover {
                 generation,
                 step,
                 bytes,
+                ticket,
             }) => {
-                let (send, written) = output.takeover(generation, step, bytes)?;
+                let (send, written) = output.takeover(generation, step, bytes, ticket)?;
                 slots.sending_output = Some(Box::pin(send.deliver()));
                 if matches!(step, access_prompt::relay::Step::Redraw) {
                     // The result frame's acceptance starts the 1.5 s it is read for
@@ -834,8 +867,8 @@ fn pump<T: GuestTerminal>(
 /// A `Redraw` carries no confirmation; setting the slot to its `None` would discard
 /// the `Enter` or `Leave` the relay is waiting for (finding 3).
 fn hold_confirmation(
-    slot: &mut Option<tokio::sync::oneshot::Receiver<u64>>,
-    written: Option<tokio::sync::oneshot::Receiver<u64>>,
+    slot: &mut Option<tokio::sync::oneshot::Receiver<FrameOutcome>>,
+    written: Option<tokio::sync::oneshot::Receiver<FrameOutcome>>,
 ) {
     if written.is_some() {
         *slot = written;
@@ -844,10 +877,26 @@ fn hold_confirmation(
 
 /// Poll a held confirmation. The branch is gated on the slot being occupied, so an
 /// empty slot parks instead of producing an `unreachable!`.
-async fn poll_ack(slot: &mut Option<tokio::sync::oneshot::Receiver<u64>>) -> Option<u64> {
+async fn poll_ack(
+    slot: &mut Option<tokio::sync::oneshot::Receiver<FrameOutcome>>,
+) -> Option<FrameOutcome> {
     match slot {
         Some(receiver) => receiver.await.ok(),
         None => std::future::pending().await,
+    }
+}
+
+async fn next_hint_outcome(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<FrameOutcome>,
+    open: bool,
+) -> Option<FrameOutcome> {
+    if open {
+        match receiver.recv().await {
+            Some(outcome) => Some(outcome),
+            None => std::future::pending().await,
+        }
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -1478,64 +1527,97 @@ fn self_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 // Guest output
 // ---------------------------------------------------------------------------
 
+/// The outcome of one writer frame, delivered to the session loop.
+#[derive(Clone, Debug)]
+pub(crate) enum FrameOutcome {
+    Written(u64),
+    Rejected {
+        generation: u64,
+        entry_id: String,
+    },
+    HintCommitted {
+        kind: access_prompt::relay::HintKind,
+        ticket: access_prompt::relay::HintTicket,
+    },
+    HintSkipped {
+        kind: access_prompt::relay::HintKind,
+        ticket: access_prompt::relay::HintTicket,
+        stale: bool,
+    },
+}
+
 enum OutputFrame {
     Data(Vec<u8>),
-    /// One prompt frame, tagged with its generation. The writer's ledger decides
-    /// whether it may still be written (§6.1); `written` confirms an `Enter` or a
-    /// `Leave` once every byte reached the descriptor.
+    Hint {
+        kind: access_prompt::relay::HintKind,
+        ticket: access_prompt::relay::HintTicket,
+        bytes: Vec<u8>,
+        done: Option<tokio::sync::oneshot::Sender<FrameOutcome>>,
+    },
     Takeover {
         generation: u64,
         step: access_prompt::relay::Step,
         bytes: Vec<u8>,
-        written: Option<tokio::sync::oneshot::Sender<u64>>,
+        ticket: Option<crate::refusal::PromptTicket>,
+        written: Option<tokio::sync::oneshot::Sender<FrameOutcome>>,
     },
-    /// The flush barrier: everything queued before it has been written.
     Finish(tokio::sync::oneshot::Sender<()>),
 }
 
 /// A std-thread writer owning a CLOEXEC duplicate of stdout.
-///
-/// Deliberately **not** `tokio::io::stdout()`: dropping a Tokio write future
-/// cannot cancel a write already dispatched to the blocking pool, and
-/// `Runtime::drop` then waits for it — so a session that fails while a consumer
-/// has stopped reading would hang in runtime destruction instead of reporting
-/// 125. A standalone thread keeps the blocking syscall out of Tokio entirely,
-/// and [`Self::abort`] never waits for it.
 struct OutputWriter {
     frames: Option<tokio::sync::mpsc::Sender<OutputFrame>>,
-    /// Resolves with the writer's first I/O error, so an unwritable stdout ends
-    /// the session instead of being swallowed.
     failure: Option<tokio::sync::oneshot::Receiver<std::io::Error>>,
-    /// Set by [`Self::abort`]: the writer must stop instead of draining what is
-    /// still queued.
     cancelled: Arc<AtomicBool>,
-    /// The writer's own record of what reached the terminal (§6.1). Shared with the
-    /// epilogue, which asks it whether the host restore is owed.
     ledger: Arc<TerminalLedger>,
+    _stdio_guard: crate::host_stdio::NonBlockingGuard,
 }
 
 impl OutputWriter {
+    #[cfg(test)]
     fn start(output: OwnedFd) -> anyhow::Result<Self> {
+        Self::start_with_live(output, None).map(|(writer, _)| writer)
+    }
+
+    fn start_with_live(
+        output: OwnedFd,
+        live: Option<Arc<crate::refusal::feed::LiveRefusals>>,
+    ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<FrameOutcome>)> {
+        let guard = crate::host_stdio::NonBlockingGuard::acquire()
+            .context("making host stdout nonblocking for the terminal writer")?;
         let (frames, queue) = tokio::sync::mpsc::channel(OUTPUT_QUEUE_FRAMES);
         let (failures, failure) = tokio::sync::oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let ledger = TerminalLedger::new();
         let writer_cancelled = Arc::clone(&cancelled);
         let writer_ledger = Arc::clone(&ledger);
+        let (outcome_tx, outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("agent-vm-pty-output".into())
-            .spawn(move || writer_loop(output, queue, failures, writer_cancelled, writer_ledger))
+            .spawn(move || {
+                writer_loop(
+                    output,
+                    queue,
+                    failures,
+                    writer_cancelled,
+                    writer_ledger,
+                    live,
+                    outcome_tx,
+                )
+            })
             .context("starting the guest terminal output writer")?;
-        Ok(Self {
-            frames: Some(frames),
-            failure: Some(failure),
-            cancelled,
-            ledger,
-        })
+        Ok((
+            Self {
+                frames: Some(frames),
+                failure: Some(failure),
+                cancelled,
+                ledger,
+                _stdio_guard: guard,
+            },
+            outcome_rx,
+        ))
     }
 
-    /// Take the failure receipt so a receive loop can poll it while it also
-    /// enqueues output (one `&mut` to the writer would conflict).
     fn take_failure(&mut self) -> tokio::sync::oneshot::Receiver<std::io::Error> {
         self.failure.take().unwrap_or_else(|| {
             let (_sender, receiver) = tokio::sync::oneshot::channel();
@@ -1543,10 +1625,6 @@ impl OutputWriter {
         })
     }
 
-    /// The delivery for one guest frame, owning a sender clone.
-    ///
-    /// Owning it is what lets the delivery be a **held** `select!` branch: a
-    /// future that borrows the session's writer could not outlive an arm.
     fn frame(&self, bytes: Vec<u8>) -> anyhow::Result<OutputFrameSend> {
         let Some(frames) = self.frames.clone() else {
             return Err(anyhow::anyhow!(
@@ -1561,14 +1639,35 @@ impl OutputWriter {
         })
     }
 
-    /// The delivery for one prompt frame. `Enter` and `Leave` return the
-    /// confirmation the session waits for; a `Redraw` has none.
+    fn hint(
+        &self,
+        kind: access_prompt::relay::HintKind,
+        ticket: access_prompt::relay::HintTicket,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<OutputFrameSend> {
+        let Some(frames) = self.frames.clone() else {
+            return Err(anyhow::anyhow!(
+                "the guest terminal output writer was aborted"
+            ));
+        };
+        Ok(OutputFrameSend {
+            frames,
+            bytes,
+            offset: 0,
+            kind: SendKind::Hint { kind, ticket },
+        })
+    }
+
     fn takeover(
         &self,
         generation: u64,
         step: access_prompt::relay::Step,
         bytes: Vec<u8>,
-    ) -> anyhow::Result<(OutputFrameSend, Option<tokio::sync::oneshot::Receiver<u64>>)> {
+        ticket: Option<crate::refusal::PromptTicket>,
+    ) -> anyhow::Result<(
+        OutputFrameSend,
+        Option<tokio::sync::oneshot::Receiver<FrameOutcome>>,
+    )> {
         let Some(frames) = self.frames.clone() else {
             return Err(anyhow::anyhow!(
                 "the guest terminal output writer was aborted"
@@ -1592,6 +1691,7 @@ impl OutputWriter {
                 kind: SendKind::Takeover {
                     generation,
                     step,
+                    ticket,
                     written,
                 },
             },
@@ -1599,11 +1699,6 @@ impl OutputWriter {
         ))
     }
 
-    /// Queue the drain's tail, then wait until every queued byte has reached the
-    /// host descriptor.
-    ///
-    /// `prompt` is the tail's own source of hint bytes: a line's kind names which of
-    /// the session's two lines it is, and that route frames it.
     async fn finish(
         &mut self,
         tail: Vec<access_prompt::relay::OutputItem>,
@@ -1612,17 +1707,29 @@ impl OutputWriter {
         let Some(frames) = self.frames.take() else {
             return Ok(());
         };
-        let mut delivered: Vec<access_prompt::relay::HintKind> = Vec::new();
+        let mut hint_receipts: Vec<(
+            access_prompt::relay::HintKind,
+            access_prompt::relay::HintTicket,
+            tokio::sync::oneshot::Receiver<FrameOutcome>,
+        )> = Vec::new();
         for item in tail {
             let frame = match item {
                 access_prompt::relay::OutputItem::Data(bytes) => OutputFrame::Data(bytes),
-                access_prompt::relay::OutputItem::Hint(kind) => {
-                    match prompt.and_then(|prompt| prompt.hint_bytes(kind)) {
+                access_prompt::relay::OutputItem::Hint { kind, ticket } => {
+                    match prompt
+                        .as_ref()
+                        .and_then(|prompt| prompt.hint_frame_bytes(kind))
+                    {
                         Some(bytes) => {
-                            delivered.push(kind);
-                            OutputFrame::Data(bytes)
+                            let (done, receipt) = tokio::sync::oneshot::channel();
+                            hint_receipts.push((kind, ticket.clone(), receipt));
+                            OutputFrame::Hint {
+                                kind,
+                                ticket,
+                                bytes,
+                                done: Some(done),
+                            }
                         }
-                        // No route: the line already went to stderr.
                         None => continue,
                     }
                 }
@@ -1630,10 +1737,12 @@ impl OutputWriter {
                     generation,
                     step,
                     bytes,
+                    ticket,
                 } => OutputFrame::Takeover {
                     generation,
                     step,
                     bytes,
+                    ticket,
                     written: None,
                 },
             };
@@ -1654,24 +1763,16 @@ impl OutputWriter {
                 "the guest terminal output writer stopped before its final output was written"
             )
         })?;
-        // The ack means every frame above reached the descriptor, so a line in the
-        // tail is delivered: marked here, the epilogue does not print it again.
         if let Some(prompt) = prompt {
-            for kind in delivered {
-                prompt.hint_delivered(kind);
+            for (kind, _ticket, receipt) in hint_receipts {
+                if matches!(receipt.await, Ok(FrameOutcome::HintCommitted { .. })) {
+                    prompt.hint_delivered(kind);
+                }
             }
         }
         Ok(())
     }
 
-    /// Stop the writer without waiting for a write already in progress.
-    ///
-    /// Queued frames are **discarded**, not drained: a dropped sender still
-    /// leaves the receiver with everything it buffered, so up to the full
-    /// pending bound of guest output — escape sequences included — would
-    /// otherwise reach the host descriptor *after* the terminal was restored and
-    /// the failure printed. If a prompt may be on screen, the returned wait is the
-    /// bounded one the epilogue takes for the writer's own host restore (§6.1).
     fn abort(&mut self) -> Option<RestoreWait> {
         self.cancelled.store(true, Ordering::Relaxed);
         self.frames = None;
@@ -1682,14 +1783,18 @@ impl OutputWriter {
 /// Which frame a delivery carries.
 enum SendKind {
     Data,
+    Hint {
+        kind: access_prompt::relay::HintKind,
+        ticket: access_prompt::relay::HintTicket,
+    },
     Takeover {
         generation: u64,
         step: access_prompt::relay::Step,
-        written: Option<tokio::sync::oneshot::Sender<u64>>,
+        ticket: Option<crate::refusal::PromptTicket>,
+        written: Option<tokio::sync::oneshot::Sender<FrameOutcome>>,
     },
 }
 
-/// One output frame, split into ordered chunks and queued with backpressure.
 struct OutputFrameSend {
     frames: tokio::sync::mpsc::Sender<OutputFrame>,
     bytes: Vec<u8>,
@@ -1698,37 +1803,51 @@ struct OutputFrameSend {
 }
 
 impl OutputFrameSend {
-    /// Queue the frame.
-    ///
-    /// Waiting for capacity — never failing on a full queue — is the contract: a
-    /// slow consumer applies backpressure to the guest, exactly as a native
-    /// terminal would. Only a writer that has stopped accepting output (failed,
-    /// or aborted) is an error.
     async fn deliver(mut self) -> anyhow::Result<()> {
-        if let SendKind::Takeover {
-            generation,
-            step,
-            written,
-        } = self.kind
-        {
-            // One prompt frame is one queue entry (§5.4): it is small by
-            // construction, so it is never split.
-            if self
-                .frames
-                .send(OutputFrame::Takeover {
-                    generation,
-                    step,
-                    bytes: std::mem::take(&mut self.bytes),
-                    written,
-                })
-                .await
-                .is_err()
-            {
-                return Err(anyhow::anyhow!(
-                    "the guest terminal output writer stopped accepting output"
-                ));
+        match std::mem::replace(&mut self.kind, SendKind::Data) {
+            SendKind::Takeover {
+                generation,
+                step,
+                ticket,
+                written,
+            } => {
+                if self
+                    .frames
+                    .send(OutputFrame::Takeover {
+                        generation,
+                        step,
+                        bytes: std::mem::take(&mut self.bytes),
+                        ticket,
+                        written,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!(
+                        "the guest terminal output writer stopped accepting output"
+                    ));
+                }
+                return Ok(());
             }
-            return Ok(());
+            SendKind::Hint { kind, ticket } => {
+                if self
+                    .frames
+                    .send(OutputFrame::Hint {
+                        kind,
+                        ticket,
+                        bytes: std::mem::take(&mut self.bytes),
+                        done: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!(
+                        "the guest terminal output writer stopped accepting output"
+                    ));
+                }
+                return Ok(());
+            }
+            SendKind::Data => {}
         }
         while self.offset < self.bytes.len() {
             let end = (self.offset + OUTPUT_CHUNK_BYTES).min(self.bytes.len());
@@ -1744,13 +1863,51 @@ impl OutputFrameSend {
     }
 }
 
+fn raw_write_once(fd: RawFd, bytes: &[u8]) -> std::io::Result<usize> {
+    // SAFETY: fd is the writer thread's descriptor and bytes is a live slice.
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    if written < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
+}
+
+fn wait_writable_or_cancel(fd: RawFd, cancelled: &AtomicBool) -> std::io::Result<bool> {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if crate::host_stdio::wait_writable(fd, std::time::Duration::from_millis(20)) {
+            return Ok(true);
+        }
+    }
+}
+
+fn write_all_managed(fd: RawFd, bytes: &[u8], cancelled: &AtomicBool) -> std::io::Result<bool> {
+    match crate::host_stdio::write_all_fd(
+        fd,
+        bytes,
+        None,
+        Some(cancelled),
+        std::time::Duration::from_millis(20),
+    ) {
+        Ok(Some(written)) => Ok(written == bytes.len()),
+        Ok(None) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn writer_loop(
     stdout: OwnedFd,
     mut frames: tokio::sync::mpsc::Receiver<OutputFrame>,
     failures: tokio::sync::oneshot::Sender<std::io::Error>,
     cancelled: Arc<AtomicBool>,
     ledger: Arc<TerminalLedger>,
+    live: Option<Arc<crate::refusal::feed::LiveRefusals>>,
+    outcome_tx: tokio::sync::mpsc::UnboundedSender<FrameOutcome>,
 ) {
+    let fd = stdout.as_raw_fd();
     loop {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -1763,66 +1920,257 @@ fn writer_loop(
                 if ledger.admit_data() == Admit::Discard {
                     continue;
                 }
-                match write_all(stdout.as_raw_fd(), &bytes, &cancelled) {
+                match write_all_managed(fd, &bytes, &cancelled) {
                     Ok(true) => {}
-                    // Cut short by the abort flag: nothing failed, the frame was
-                    // abandoned, and the loop's own check ends the thread.
                     Ok(false) => break,
                     Err(error) => {
                         let _ = failures.send(error);
                         ledger.restored();
                         return;
                     }
+                }
+            }
+            OutputFrame::Hint {
+                kind,
+                ticket,
+                bytes,
+                done,
+            } => {
+                let outcome = if matches!(kind, access_prompt::relay::HintKind::NotificationsOff) {
+                    match write_all_managed(fd, &bytes, &cancelled) {
+                        Ok(true) => FrameOutcome::HintCommitted {
+                            kind,
+                            ticket: ticket.clone(),
+                        },
+                        Ok(false) => break,
+                        Err(error) => {
+                            let _ = failures.send(error);
+                            ledger.restored();
+                            return;
+                        }
+                    }
+                } else if let Some(live) = &live {
+                    let mut finished = None;
+                    while finished.is_none() {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match wait_writable_or_cancel(fd, &cancelled) {
+                            Ok(false) => break,
+                            Ok(true) => {}
+                            Err(error) => {
+                                let _ = failures.send(error);
+                                ledger.restored();
+                                return;
+                            }
+                        }
+                        match live.commit_first_write(
+                            crate::refusal::FirstWriteTicket::Hint {
+                                generation: ticket.generation,
+                                seq: ticket.seq,
+                                name: ticket.name.clone(),
+                            },
+                            Some(&bytes),
+                            |first| raw_write_once(fd, &first[..1]),
+                        ) {
+                            crate::refusal::FirstWriteOutcome::Committed { written } => {
+                                if written < bytes.len()
+                                    && let Err(error) =
+                                        write_all_managed(fd, &bytes[written..], &cancelled)
+                                {
+                                    let _ = failures.send(error);
+                                    ledger.restored();
+                                    return;
+                                }
+                                finished = Some(FrameOutcome::HintCommitted {
+                                    kind,
+                                    ticket: ticket.clone(),
+                                });
+                            }
+                            crate::refusal::FirstWriteOutcome::Retry => continue,
+                            crate::refusal::FirstWriteOutcome::Cancelled => {
+                                finished = Some(FrameOutcome::HintSkipped {
+                                    kind,
+                                    ticket: ticket.clone(),
+                                    stale: false,
+                                });
+                            }
+                            crate::refusal::FirstWriteOutcome::Stale => {
+                                finished = Some(FrameOutcome::HintSkipped {
+                                    kind,
+                                    ticket: ticket.clone(),
+                                    stale: true,
+                                });
+                            }
+                            crate::refusal::FirstWriteOutcome::Failed(error) => {
+                                let _ = failures.send(error);
+                                ledger.restored();
+                                return;
+                            }
+                        }
+                    }
+                    match finished {
+                        Some(outcome) => outcome,
+                        None => break,
+                    }
+                } else {
+                    match write_all_managed(fd, &bytes, &cancelled) {
+                        Ok(true) => FrameOutcome::HintCommitted {
+                            kind,
+                            ticket: ticket.clone(),
+                        },
+                        Ok(false) => break,
+                        Err(error) => {
+                            let _ = failures.send(error);
+                            ledger.restored();
+                            return;
+                        }
+                    }
+                };
+                let _ = outcome_tx.send(outcome.clone());
+                if let Some(done) = done {
+                    let _ = done.send(outcome);
                 }
             }
             OutputFrame::Takeover {
                 generation,
                 step,
                 bytes,
+                ticket,
                 written,
             } => {
-                if ledger.admit(generation, step) == Admit::Discard {
-                    // Dropping the sender tells the session the writer refused a
-                    // frame, which §6.1 makes a bug worth ending the session for.
-                    tracing::debug!(
-                        target: "agent_vm::access_prompt",
-                        generation,
-                        step = ?step,
-                        "the writer discarded a prompt frame it no longer owns"
-                    );
-                    continue;
-                }
-                match write_all(stdout.as_raw_fd(), &bytes, &cancelled) {
-                    Ok(true) => {
-                        ledger.wrote_completely(generation, step);
-                        if let Some(written) = written {
-                            let _ = written.send(generation);
+                let is_enter = matches!(step, access_prompt::relay::Step::Enter { .. });
+                if is_enter {
+                    let entry_id = ticket
+                        .as_ref()
+                        .map(|ticket| ticket.entry_id.clone())
+                        .unwrap_or_default();
+                    let outcome = match (ticket, &live) {
+                        (Some(ticket), Some(live)) => {
+                            let mut result = None;
+                            loop {
+                                if cancelled.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                match wait_writable_or_cancel(fd, &cancelled) {
+                                    Ok(false) => break,
+                                    Ok(true) => {}
+                                    Err(error) => {
+                                        let _ = failures.send(error);
+                                        ledger.restored();
+                                        return;
+                                    }
+                                }
+                                let (decision, outcome) =
+                                    ledger.admit_enter_with_commit(generation, step, || {
+                                        live.commit_first_write(
+                                            crate::refusal::FirstWriteTicket::Prompt(
+                                                ticket.clone(),
+                                            ),
+                                            Some(&bytes),
+                                            |first| raw_write_once(fd, &first[..1]),
+                                        )
+                                    });
+                                if decision == Admit::Discard {
+                                    result = Some(FrameOutcome::Rejected {
+                                        generation,
+                                        entry_id: entry_id.clone(),
+                                    });
+                                    break;
+                                }
+                                match outcome.expect("an admitted enter has an outcome") {
+                                    crate::refusal::FirstWriteOutcome::Committed { written } => {
+                                        if written < bytes.len()
+                                            && let Err(error) =
+                                                write_all_managed(fd, &bytes[written..], &cancelled)
+                                        {
+                                            let _ = failures.send(error);
+                                            ledger.restored();
+                                            return;
+                                        }
+                                        result = Some(FrameOutcome::Written(generation));
+                                        break;
+                                    }
+                                    crate::refusal::FirstWriteOutcome::Retry => continue,
+                                    crate::refusal::FirstWriteOutcome::Cancelled
+                                    | crate::refusal::FirstWriteOutcome::Stale => {
+                                        result = Some(FrameOutcome::Rejected {
+                                            generation,
+                                            entry_id: entry_id.clone(),
+                                        });
+                                        break;
+                                    }
+                                    crate::refusal::FirstWriteOutcome::Failed(error) => {
+                                        let _ = failures.send(error);
+                                        ledger.restored();
+                                        return;
+                                    }
+                                }
+                            }
+                            result
                         }
+                        _ => {
+                            if ledger.admit(generation, step) == Admit::Discard {
+                                Some(FrameOutcome::Rejected {
+                                    generation,
+                                    entry_id,
+                                })
+                            } else {
+                                match write_all_managed(fd, &bytes, &cancelled) {
+                                    Ok(true) => {
+                                        ledger.commit_owed_after_first_write(generation, step);
+                                        Some(FrameOutcome::Written(generation))
+                                    }
+                                    Ok(false) => break,
+                                    Err(error) => {
+                                        let _ = failures.send(error);
+                                        ledger.restored();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let (Some(outcome), Some(written)) = (outcome, written) {
+                        let _ = written.send(outcome);
                     }
-                    Ok(false) => break,
-                    Err(error) => {
-                        let _ = failures.send(error);
-                        ledger.restored();
-                        return;
+                } else {
+                    if ledger.admit(generation, step) == Admit::Discard {
+                        tracing::debug!(
+                            target: "agent_vm::access_prompt",
+                            generation,
+                            step = ?step,
+                            "the writer discarded a prompt frame it no longer owns"
+                        );
+                        continue;
+                    }
+                    match write_all_managed(fd, &bytes, &cancelled) {
+                        Ok(true) => {
+                            ledger.wrote_completely(generation, step);
+                            if let Some(written) = written {
+                                let _ = written.send(FrameOutcome::Written(generation));
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(error) => {
+                            let _ = failures.send(error);
+                            ledger.restored();
+                            return;
+                        }
                     }
                 }
             }
             OutputFrame::Finish(ack) => {
-                // By construction the last frame. A late prompt frame cannot be
-                // queued behind it, so `owed` here is impossible — defended anyway.
                 if ledger.owed().is_some() {
-                    write_host_restore(stdout.as_raw_fd(), &ledger);
+                    write_host_restore(fd, &ledger);
                 }
                 let _ = ack.send(());
                 return;
             }
         }
     }
-    // Leaving without a barrier: the abort, every sender dropped, or a panic
-    // unwinding the loop. If a prompt may be on screen, the writer itself gives the
-    // terminal back — it is the only thread that knows what reached the descriptor.
     if ledger.owed().is_some() {
-        write_host_restore(stdout.as_raw_fd(), &ledger);
+        write_host_restore(fd, &ledger);
     }
     ledger.restored();
 }
@@ -1867,32 +2215,6 @@ fn write_host_restore(fd: RawFd, ledger: &TerminalLedger) {
 /// `Ok(true)` means every byte reached the descriptor; `Ok(false)` means the abort
 /// cut the frame short — the caller leaves the ledger owed as it was, because the
 /// host restore is correct from every prefix.
-fn write_all(fd: RawFd, mut bytes: &[u8], cancelled: &AtomicBool) -> std::io::Result<bool> {
-    while !bytes.is_empty() {
-        // A frame larger than the consumer's capacity blocks here, and `write(2)`
-        // itself cannot be cancelled, so `abort` reaches a parked writer between
-        // syscalls instead.
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        // SAFETY: `fd` is the writer thread's own duplicate of stdout and
-        // `bytes` is a live slice of `bytes.len()` bytes that `write` only reads.
-        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if written == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        }
-        bytes = &bytes[written as usize..];
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod loop_tests;
 #[cfg(test)]
@@ -2308,9 +2630,20 @@ mod tests {
         let writer_fd = duplicate(write_end.as_raw_fd()).unwrap();
         drop(write_end);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let (outcome_tx, _outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let thread = std::thread::spawn({
             let cancelled = Arc::clone(&cancelled);
-            move || writer_loop(writer_fd, queue, failures, cancelled, TerminalLedger::new())
+            move || {
+                writer_loop(
+                    writer_fd,
+                    queue,
+                    failures,
+                    cancelled,
+                    TerminalLedger::new(),
+                    None,
+                    outcome_tx,
+                )
+            }
         });
         let (ack, acknowledged) = tokio::sync::oneshot::channel();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -2385,13 +2718,15 @@ mod tests {
             prompt.handle_feed(access_prompt::FeedEvent::Hint(kind), now);
         }
         let tail = prompt.finish(now);
+        let kind_of = |item: &access_prompt::relay::OutputItem| match item {
+            access_prompt::relay::OutputItem::Hint { kind, .. } => *kind,
+            _ => panic!("the tail keeps only hint kinds"),
+        };
         assert_eq!(
-            tail,
+            tail.iter().map(kind_of).collect::<Vec<_>>(),
             vec![
-                access_prompt::relay::OutputItem::Hint(access_prompt::relay::HintKind::Refusal),
-                access_prompt::relay::OutputItem::Hint(
-                    access_prompt::relay::HintKind::NotificationsOff
-                ),
+                access_prompt::relay::HintKind::Refusal,
+                access_prompt::relay::HintKind::NotificationsOff,
             ],
             "the tail keeps each line's kind"
         );
@@ -2478,9 +2813,20 @@ mod tests {
             let (frames, queue) = tokio::sync::mpsc::channel(OUTPUT_QUEUE_FRAMES);
             let (failures, failure) = tokio::sync::oneshot::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
+            let (outcome_tx, _outcome_rx) = tokio::sync::mpsc::unbounded_channel();
             let thread = std::thread::spawn({
                 let cancelled = Arc::clone(&cancelled);
-                move || writer_loop(write_end, queue, failures, cancelled, TerminalLedger::new())
+                move || {
+                    writer_loop(
+                        write_end,
+                        queue,
+                        failures,
+                        cancelled,
+                        TerminalLedger::new(),
+                        None,
+                        outcome_tx,
+                    )
+                }
             });
             Self {
                 frames,
@@ -2544,6 +2890,7 @@ mod tests {
             failure: None,
             cancelled: Arc::clone(&test_writer.cancelled),
             ledger: TerminalLedger::new(),
+            _stdio_guard: crate::host_stdio::NonBlockingGuard::acquire().expect("guard"),
         };
         writer.abort();
 
@@ -2778,5 +3125,112 @@ mod tests {
                     "the failure must name supervision: {error:#}"
                 );
             });
+    }
+    #[tokio::test]
+    async fn blocked_pty_enter_rejected_by_ignore_writes_no_bytes_and_leaves_owed_unchanged() {
+        let session_id = crate::refusal::SessionId::parse("3f9a12c4").unwrap();
+        let session = crate::refusal::SessionRefusals::new(crate::refusal::SessionInfo {
+            id: session_id,
+            pid: 1,
+            started_ms: 0,
+            socket: true,
+        });
+        let hint = Arc::new(crate::refusal::feed::Hint::new());
+        let _route = hint.redirect();
+        let live = crate::refusal::feed::LiveRefusals::new_with_hint(session, hint);
+        let mut dirty = false;
+        live.ingest(
+            &crate::refusal::tests::dns_query(1, "blocked.example"),
+            &mut dirty,
+            0,
+        )
+        .expect("the refusal is ingested");
+        let row = live.snapshot().entries[0].clone();
+        let name = crate::ignores::IgnoredName::parse("blocked.example").unwrap();
+        let ticket = crate::refusal::PromptTicket {
+            entry_id: row.id.clone(),
+            seq: 1,
+            ignorable_name: Some(name.clone()),
+            generation: 1,
+        };
+
+        let (read_end, write_end) = std::io::pipe().expect("a pipe");
+        let write_fd = write_end.as_raw_fd();
+        let read_fd = read_end.as_raw_fd();
+        let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        // Fill the pipe so the writer blocks before its first Enter byte.
+        let filler = [b'f'; 4096];
+        loop {
+            // SAFETY: write_fd is the live nonblocking pipe write end.
+            let written = unsafe { libc::write(write_fd, filler.as_ptr().cast(), filler.len()) };
+            if written < 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                break;
+            }
+        }
+        let writer_fd = duplicate(write_fd).expect("duplicate the pipe");
+        drop(write_end);
+        let (mut writer, _outcomes) =
+            OutputWriter::start_with_live(writer_fd, Some(Arc::clone(&live))).expect("writer");
+        let frames = writer.frames.clone().unwrap();
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        frames
+            .send(OutputFrame::Takeover {
+                generation: 1,
+                step: access_prompt::relay::Step::Enter {
+                    screen: access_prompt::vt::Screen::Main,
+                },
+                bytes: b"ENTER".to_vec(),
+                ticket: Some(ticket),
+                written: Some(written_tx),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(matches!(
+            live.apply_session_ignore(&name, &crate::ignores::RecordId::generate(), Some(&row.id)),
+            crate::ignores::SessionIgnoreResult::Applied { .. }
+        ));
+        // Drain the filler with a nonblocking read; the cancelled Enter must
+        // write nothing after the capacity returns.
+        let read_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+        assert!(read_flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, read_flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut scratch = [0u8; 4096];
+        loop {
+            // SAFETY: read_fd is the live read end.
+            let n = unsafe { libc::read(read_fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(2), written_rx)
+            .await
+            .expect("the writer reaches its gate after the drain")
+            .expect("the writer sends the frame outcome");
+        assert!(
+            matches!(outcome, FrameOutcome::Rejected { generation: 1, .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(writer.ledger.owed(), None, "rejected Enter owns no prompt");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            unread_bytes(read_fd),
+            0,
+            "no Enter byte reached the terminal"
+        );
+        drop(frames);
+        writer.abort();
     }
 }

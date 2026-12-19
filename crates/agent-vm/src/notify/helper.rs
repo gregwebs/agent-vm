@@ -40,13 +40,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
@@ -73,6 +74,27 @@ pub(crate) const OP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// How long a graceful quit may take before the child is killed.
 pub(crate) const QUIT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long one helper command write may take, including wait for first byte.
+pub(crate) const HELPER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a Quit write may take before the child is killed.
+pub(crate) const HELPER_QUIT_WRITE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+/// Outcome of one bounded helper command write.
+#[derive(Debug)]
+pub(crate) enum HelperWriteOutcome {
+    Written,
+    /// Ignore won before the first byte; nothing was written, not a failure.
+    Cancelled,
+    TimedOutBeforeFirstByte,
+    Partial {
+        written: usize,
+        timed_out: bool,
+    },
+    FailedBeforeFirstByte(std::io::Error),
+}
 
 /// The whole cleanup-only spawn: spawn, `Remove`, `Quit`, reap.
 pub(crate) const CLEANUP_SPAWN_TIMEOUT: std::time::Duration =
@@ -300,14 +322,68 @@ fn encode(command: &HelperCommand) -> io::Result<Vec<u8>> {
 // Backends
 // ---------------------------------------------------------------------------
 
+impl PartialEq for HelperWriteOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Written, Self::Written) => true,
+            (Self::Cancelled, Self::Cancelled) => true,
+            (Self::TimedOutBeforeFirstByte, Self::TimedOutBeforeFirstByte) => true,
+            (
+                Self::Partial {
+                    written: a,
+                    timed_out: at,
+                },
+                Self::Partial {
+                    written: b,
+                    timed_out: bt,
+                },
+            ) => a == b && at == bt,
+            (Self::FailedBeforeFirstByte(a), Self::FailedBeforeFirstByte(b)) => {
+                a.kind() == b.kind()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The helper process, as the driver sees it: write one line, read one line,
 /// close stdin, go away.
-///
-/// Two implementations: [`ChildHelperBackend`] for the real helper, and
-/// [`tests::FakeHelperBackend`] for the lifecycle tests, which is why the driver
-/// can be exercised under a virtual clock with no child process (S6).
 pub(crate) trait HelperBackend: Send {
-    fn write<'a>(&'a mut self, command: &'a HelperCommand) -> BoxFuture<'a, io::Result<()>>;
+    /// Legacy whole-line write retained as the default seam for tests; the
+    /// driver itself always calls the bounded methods below.
+    fn write<'a>(&'a mut self, command: &'a HelperCommand) -> BoxFuture<'a, io::Result<()>> {
+        let _ = command;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn write_post<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        ticket: crate::refusal::DesktopTicket,
+        live: &'a Arc<LiveRefusals>,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        let _ = (ticket, live, deadline);
+        Box::pin(async move {
+            self.write(command)
+                .await
+                .map(|()| HelperWriteOutcome::Written)
+        })
+    }
+
+    fn write_command<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        let _ = deadline;
+        Box::pin(async move {
+            self.write(command)
+                .await
+                .map(|()| HelperWriteOutcome::Written)
+        })
+    }
+
     /// The next event, or `None` at EOF. Cancel-safe: bytes already read stay
     /// buffered in the backend, so dropping the future loses nothing.
     fn read(&mut self) -> BoxFuture<'_, io::Result<Option<HelperEvent>>>;
@@ -324,20 +400,6 @@ pub(crate) trait HelperSpawner: Send + Sync {
 
 /// The helper process, held so that dropping the driver's future still kills and
 /// reaps it (F3).
-///
-/// `kill_on_drop(true)` only *signals*: it calls `start_kill` and leaves the
-/// reaping to tokio's orphan queue, which a shutting-down runtime never runs. A
-/// dropped [`crate::notify::NotifierHandle`], a timed-out `finish` or a panicked
-/// driver would then leave a child behind. This guard is the whole lifetime
-/// instead of half of it, and it is why the command no longer sets
-/// `kill_on_drop`: the signal is certain (synchronous) and the reap is real
-/// (`wait()` on the current runtime).
-///
-/// Residual window, stated rather than papered over: with no runtime to run
-/// `wait()` — a plain blocking caller, a runtime already shut down — the child is
-/// signalled and `try_wait()` is all that is left, so the kernel may keep a
-/// zombie until this process exits. Nothing here can wait without a runtime, and
-/// a command that *did* block would deadlock a current-thread runtime instead.
 struct ReapingChild {
     child: Option<Child>,
 }
@@ -347,13 +409,10 @@ impl ReapingChild {
         Self { child: Some(child) }
     }
 
-    /// Take the child out, so a bounded caller can kill and reap it itself; the
-    /// guard then has nothing left to do.
     fn take(&mut self) -> Option<Child> {
         self.child.take()
     }
 
-    /// The child's pid, for the test that can only observe its exit from outside.
     #[cfg(test)]
     fn pid(&self) -> Option<u32> {
         self.child.as_ref().and_then(|child| child.id())
@@ -365,9 +424,7 @@ impl Drop for ReapingChild {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        // 1. The signal: synchronous, so it happens even if nothing below runs.
         let _ = child.start_kill();
-        // 2. The reap, on whatever runtime is current.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -381,13 +438,291 @@ impl Drop for ReapingChild {
     }
 }
 
+enum WriterRequest {
+    Write {
+        line: Vec<u8>,
+        ticket: Option<crate::refusal::DesktopTicket>,
+        live: Option<Arc<LiveRefusals>>,
+        deadline: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<io::Result<HelperWriteOutcome>>,
+    },
+}
+
+struct HelperWriter {
+    sender: Option<std::sync::mpsc::Sender<WriterRequest>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn set_child_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: fcntl reads/updates flags on this child-owned descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK == 0 {
+        let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn poll_child_writable(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> io::Result<bool> {
+    let mut polled = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: polled is a live one-element pollfd naming fd.
+    let ready = unsafe { libc::poll(&mut polled, 1, timeout_ms) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    if ready == 0 {
+        return Ok(false);
+    }
+    if polled.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(polled.revents & (libc::POLLOUT | libc::POLLHUP) != 0)
+}
+
+fn raw_write_fd(fd: std::os::fd::RawFd, bytes: &[u8]) -> io::Result<usize> {
+    // SAFETY: fd is the child-owned stdin pipe and bytes is a live slice.
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
+}
+
+fn write_remaining(
+    fd: std::os::fd::RawFd,
+    mut bytes: &[u8],
+    mut total: usize,
+    deadline: std::time::Instant,
+    stop: &std::sync::atomic::AtomicBool,
+) -> HelperWriteOutcome {
+    while !bytes.is_empty() {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return HelperWriteOutcome::Partial {
+                written: total,
+                timed_out: false,
+            };
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return HelperWriteOutcome::Partial {
+                written: total,
+                timed_out: true,
+            };
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match poll_child_writable(fd, remaining.min(std::time::Duration::from_millis(20))) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => {
+                if total == 0 {
+                    return HelperWriteOutcome::FailedBeforeFirstByte(error);
+                }
+                return HelperWriteOutcome::Partial {
+                    written: total,
+                    timed_out: false,
+                };
+            }
+        }
+        match raw_write_fd(fd, bytes) {
+            Ok(0) => {
+                return HelperWriteOutcome::Partial {
+                    written: total,
+                    timed_out: false,
+                };
+            }
+            Ok(count) => {
+                total += count;
+                bytes = &bytes[count..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                if total == 0 {
+                    return HelperWriteOutcome::FailedBeforeFirstByte(error);
+                }
+                return HelperWriteOutcome::Partial {
+                    written: total,
+                    timed_out: false,
+                };
+            }
+        }
+    }
+    HelperWriteOutcome::Written
+}
+
+fn write_line_bounded(
+    fd: std::os::fd::RawFd,
+    line: &[u8],
+    ticket: Option<&crate::refusal::DesktopTicket>,
+    live: Option<&Arc<LiveRefusals>>,
+    deadline: std::time::Instant,
+    stop: &std::sync::atomic::AtomicBool,
+) -> HelperWriteOutcome {
+    if let (Some(ticket), Some(live)) = (ticket, live) {
+        let first_written = loop {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return HelperWriteOutcome::TimedOutBeforeFirstByte;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return HelperWriteOutcome::TimedOutBeforeFirstByte;
+            }
+            let ticket_now = crate::refusal::FirstWriteTicket::Desktop {
+                revision: ticket.revision,
+                included: ticket.included.clone(),
+            };
+            if !live.first_write_is_live(&ticket_now) {
+                return HelperWriteOutcome::Cancelled;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match poll_child_writable(fd, remaining.min(std::time::Duration::from_millis(20))) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => return HelperWriteOutcome::FailedBeforeFirstByte(error),
+            }
+            match live.commit_first_write(ticket_now, Some(line), |first| {
+                raw_write_fd(fd, &first[..1])
+            }) {
+                crate::refusal::FirstWriteOutcome::Committed { written } => break written,
+                crate::refusal::FirstWriteOutcome::Retry => continue,
+                crate::refusal::FirstWriteOutcome::Cancelled
+                | crate::refusal::FirstWriteOutcome::Stale => {
+                    return HelperWriteOutcome::Cancelled;
+                }
+                crate::refusal::FirstWriteOutcome::Failed(error) => {
+                    return HelperWriteOutcome::FailedBeforeFirstByte(error);
+                }
+            }
+        };
+        if first_written >= line.len() {
+            return HelperWriteOutcome::Written;
+        }
+        return write_remaining(fd, &line[first_written..], first_written, deadline, stop);
+    }
+    write_remaining(fd, line, 0, deadline, stop)
+}
+
+fn writer_thread(
+    stdin: ChildStdin,
+    requests: std::sync::mpsc::Receiver<WriterRequest>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ready: std::sync::mpsc::Sender<io::Result<()>>,
+) {
+    let fd = stdin.as_raw_fd();
+    if let Err(error) = set_child_nonblocking(fd) {
+        let _ = ready.send(Err(error));
+        return;
+    }
+    let _ = ready.send(Ok(()));
+    loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        match requests.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(WriterRequest::Write {
+                line,
+                ticket,
+                live,
+                deadline,
+                reply,
+            }) => {
+                let outcome =
+                    write_line_bounded(fd, &line, ticket.as_ref(), live.as_ref(), deadline, &stop);
+                let _ = reply.send(Ok(outcome));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(stdin);
+}
+
+impl HelperWriter {
+    fn start(stdin: ChildStdin) -> io::Result<Self> {
+        let (sender, requests) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("agent-vm-helper-writer".into())
+            .spawn(move || writer_thread(stdin, requests, thread_stop, ready))
+            .map_err(io::Error::other)?;
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(Ok(())) => Ok(Self {
+                sender: Some(sender),
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other("the helper writer thread failed to start"))
+            }
+        }
+    }
+
+    fn submit(
+        &self,
+        line: Vec<u8>,
+        ticket: Option<crate::refusal::DesktopTicket>,
+        live: Option<Arc<LiveRefusals>>,
+        deadline: std::time::Instant,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<HelperWriteOutcome>>> {
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the helper's stdin is closed"))?;
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        sender
+            .send(WriterRequest::Write {
+                line,
+                ticket,
+                live,
+                deadline,
+                reply,
+            })
+            .map_err(|_| io::Error::other("the helper writer thread stopped"))?;
+        Ok(receiver)
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HelperWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// The production helper: a real child process speaking NDJSON on its stdio.
 pub(crate) struct ChildHelperBackend {
     child: ReapingChild,
-    /// `None` once stdin has been dropped: closing the pipe's write end is the
-    /// EOF the helper drains and exits on. `AsyncWrite::shutdown` on a pipe only
-    /// flushes, so the handle itself is what has to go.
-    stdin: Option<ChildStdin>,
+    writer: Option<HelperWriter>,
     frames: Frames<ChildStdout>,
 }
 
@@ -397,8 +732,6 @@ impl ChildHelperBackend {
             .arg(SERVE_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // The helper's diagnostics never reach the operator's terminal: one
-            // line per session is all this feature is allowed to print (R6).
             .stderr(Stdio::null())
             .spawn()?;
         let stdin = child
@@ -409,21 +742,19 @@ impl ChildHelperBackend {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("the helper has no stdout"))?;
+        let writer = HelperWriter::start(stdin)?;
         Ok(Self {
             child: ReapingChild::new(child),
-            stdin: Some(stdin),
+            writer: Some(writer),
             frames: Frames::new(stdout),
         })
     }
 
-    /// The same backend, for Phase 7's `#[ignore]` child-process contract tests,
-    /// which drive this production backend against `harness fake-notifier`.
     #[cfg(test)]
     pub(crate) fn for_binary(binary: &Path) -> io::Result<Self> {
         Self::spawn(binary)
     }
 
-    /// The child's pid, for the test that can only watch from outside.
     #[cfg(test)]
     pub(crate) fn pid(&self) -> Option<u32> {
         self.child.pid()
@@ -433,13 +764,52 @@ impl ChildHelperBackend {
 impl HelperBackend for ChildHelperBackend {
     fn write<'a>(&'a mut self, command: &'a HelperCommand) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            let deadline = std::time::Instant::now() + HELPER_WRITE_TIMEOUT;
+            let outcome = self.write_command(command, deadline).await?;
+            match outcome {
+                HelperWriteOutcome::Written => Ok(()),
+                _ => Err(io::Error::other(
+                    "the helper command write did not complete",
+                )),
+            }
+        })
+    }
+
+    fn write_post<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        ticket: crate::refusal::DesktopTicket,
+        live: &'a Arc<LiveRefusals>,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        Box::pin(async move {
             let line = encode(command)?;
-            let stdin = self
-                .stdin
-                .as_mut()
+            let writer = self
+                .writer
+                .as_ref()
                 .ok_or_else(|| io::Error::other("the helper's stdin is closed"))?;
-            stdin.write_all(&line).await?;
-            stdin.flush().await
+            let receiver = writer.submit(line, Some(ticket), Some(Arc::clone(live)), deadline)?;
+            receiver
+                .await
+                .map_err(|_| io::Error::other("the helper writer thread stopped"))?
+        })
+    }
+
+    fn write_command<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        Box::pin(async move {
+            let line = encode(command)?;
+            let writer = self
+                .writer
+                .as_ref()
+                .ok_or_else(|| io::Error::other("the helper's stdin is closed"))?;
+            let receiver = writer.submit(line, None, None, deadline)?;
+            receiver
+                .await
+                .map_err(|_| io::Error::other("the helper writer thread stopped"))?
         })
     }
 
@@ -449,13 +819,19 @@ impl HelperBackend for ChildHelperBackend {
 
     fn close_stdin(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            // Dropping the pipe's write end is the EOF the helper waits for.
-            self.stdin = None;
+            if let Some(mut writer) = self.writer.take() {
+                let stop = Arc::clone(&writer.stop);
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::task::spawn_blocking(move || writer.shutdown()).await;
+            }
         })
     }
 
     fn terminate(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(mut writer) = self.writer.take() {
+                writer.shutdown();
+            }
             let Some(mut child) = self.child.take() else {
                 return;
             };
@@ -633,12 +1009,30 @@ impl HelperClient {
         Ok(())
     }
 
-    async fn send(&mut self, command: &HelperCommand) -> io::Result<()> {
+    async fn send_post(
+        &mut self,
+        command: &HelperCommand,
+        ticket: crate::refusal::DesktopTicket,
+        live: &Arc<LiveRefusals>,
+        deadline: std::time::Instant,
+    ) -> io::Result<HelperWriteOutcome> {
         let backend = self
             .backend
             .as_mut()
             .ok_or_else(|| io::Error::other("the helper is not running"))?;
-        backend.write(command).await
+        backend.write_post(command, ticket, live, deadline).await
+    }
+
+    async fn send_command(
+        &mut self,
+        command: &HelperCommand,
+        deadline: std::time::Instant,
+    ) -> io::Result<HelperWriteOutcome> {
+        let backend = self
+            .backend
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the helper is not running"))?;
+        backend.write_command(command, deadline).await
     }
 
     /// The next event. Parks for ever with no child, so the driver's `select!`
@@ -673,7 +1067,25 @@ impl HelperClient {
         if !self.is_running() {
             return;
         }
-        let _ = self.send(&HelperCommand::quit()).await;
+        let write_budget = wait.min(HELPER_QUIT_WRITE_TIMEOUT);
+        let deadline = std::time::Instant::now() + write_budget;
+        let quit_line_len = encode(&HelperCommand::quit())
+            .map(|line| line.len())
+            .unwrap_or(usize::MAX);
+        let wrote = match tokio::time::timeout(
+            write_budget + std::time::Duration::from_millis(100),
+            self.send_command(&HelperCommand::quit(), deadline),
+        )
+        .await
+        {
+            Ok(Ok(HelperWriteOutcome::Written)) => true,
+            Ok(Ok(HelperWriteOutcome::Partial { written, .. })) if written >= quit_line_len => true,
+            _ => false,
+        };
+        if !wrote {
+            self.terminate().await;
+            return;
+        }
         self.close_stdin().await;
         let deadline = Instant::now() + wait;
         loop {
@@ -816,9 +1228,15 @@ struct Driver {
     /// launcher can derive this, and a recheck is a query against the session's
     /// own answer set (B3).
     destinations: HashMap<String, Allowance>,
-    /// Entry ID → the highest count folded in, so a lag-recovery snapshot does not
-    /// re-announce what is already known.
+    /// Entry ID → the highest announced attempt seq folded in.
     seen: HashMap<String, u64>,
+    /// Current session ignore cutoffs, refreshed from snapshots and updates.
+    cutoffs: std::collections::BTreeMap<crate::ignores::IgnoredName, u64>,
+    /// Snapshot/processed revision high-water mark; older queued updates are
+    /// already represented by the authoritative snapshot and must not regress it.
+    reconciled_rev: u64,
+    /// In-flight desktop post identity, settled on ack/failure/timeout.
+    handoff: Option<(u64, Vec<String>)>,
     acked: AckedState,
     process: Process,
     /// R5, and the switch that stops a denied session from posting (R6).
@@ -884,6 +1302,9 @@ impl Driver {
             banner_id,
             destinations: HashMap::new(),
             seen: HashMap::new(),
+            cutoffs: std::collections::BTreeMap::new(),
+            reconciled_rev: 0,
+            handoff: None,
             acked: AckedState::Absent,
             process: Process::Idle,
             denied: false,
@@ -931,32 +1352,30 @@ impl Driver {
 
     // -- intake -------------------------------------------------------------
 
-    /// Fold one snapshot in. Every entry goes through the answer filter, so a
-    /// grant that landed before this subscription can never be posted (B3).
+    /// Fold one snapshot in under its cutoffs and reconcile every known row.
     fn intake_snapshot(&mut self, snapshot: SessionSnapshot) {
-        for entry in &snapshot.entries {
-            self.fold_entry(entry);
-        }
+        self.cutoffs = snapshot.ignore_cutoffs.clone();
+        self.reconcile_snapshot(&snapshot);
     }
 
-    /// Fold one entry in as [`RefusalEntry::as_announced`] sees it (ADR-0088): the
-    /// `seen` watermark, the coalescer and its replay all work in announced counts,
-    /// which is the same number the prompt's signals carry, so a banner never
-    /// counts an attempt the prompt was told to ignore.
-    fn fold_entry(&mut self, entry: &RefusalEntry) {
-        let entry = entry.as_announced();
-        let entry = entry.as_ref();
-        let known = self.seen.get(&entry.id).copied().unwrap_or(0);
-        if entry.count <= known {
+    fn view_stack(
+        &mut self,
+        entry_id: &str,
+        view: &crate::refusal::AnnouncedView<'_>,
+        allow_lower: bool,
+    ) {
+        let seq = view.facts.seq;
+        let known = self.seen.get(entry_id).copied().unwrap_or(0);
+        if !allow_lower && seq <= known {
             return;
         }
-        self.seen.insert(entry.id.clone(), entry.count);
-        let destination = grantable_destination(entry).ok();
+        let projected = view.row.projected(view);
+        self.seen.insert(entry_id.to_owned(), seq);
+        let destination = grantable_destination(&projected).ok();
         if let Some(destination) = &destination {
             self.destinations
-                .insert(entry.id.clone(), destination.clone());
+                .insert(entry_id.to_owned(), destination.clone());
             if self.allowances.answered(destination) {
-                // Answered elsewhere: the attempt is disposed of, not shown.
                 self.coalescer.on_answered_destination(destination);
                 return;
             }
@@ -965,28 +1384,101 @@ impl Driver {
             Some(destination) => match self.allowances.offer(destination) {
                 Ok(Offer::SessionOrProject) => EntryOffer::SessionOrProject,
                 Ok(Offer::ProjectNextLaunch) => EntryOffer::ProjectNextLaunch,
-                // A host proxy in use, or any other precondition failure: no
-                // grant could be offered, so the banner must say so.
                 Err(_) => EntryOffer::NotGrantableOrUnofferable,
             },
             None => EntryOffer::NotGrantableOrUnofferable,
         };
-        self.coalescer
-            .on_entry(entry, destination, offer, std_now());
+        let now = std_now();
+        if allow_lower {
+            self.coalescer
+                .reconcile_entry_view(entry_id, Some(view), destination, offer, now);
+        } else {
+            self.coalescer.on_entry_view(view, destination, offer, now);
+        }
+    }
+
+    fn drop_view(&mut self, entry_id: &str) {
+        self.destinations.remove(entry_id);
+        let now = std_now();
+        self.coalescer.on_ignore_cutoff(
+            entry_id,
+            None,
+            None,
+            EntryOffer::NotGrantableOrUnofferable,
+            now,
+        );
+    }
+
+    fn reconcile_snapshot(&mut self, snapshot: &SessionSnapshot) {
+        self.reconciled_rev = self.reconciled_rev.max(snapshot.rev);
+        self.cutoffs = snapshot.ignore_cutoffs.clone();
+        let mut present = std::collections::HashSet::new();
+        let known_ids: Vec<String> = self.seen.keys().cloned().collect();
+        for entry in &snapshot.entries {
+            present.insert(entry.id.clone());
+            if let Some(view) = entry.announced_view(&self.cutoffs) {
+                self.view_stack(&entry.id, &view, true);
+            } else {
+                self.drop_view(&entry.id);
+            }
+        }
+        for id in known_ids {
+            if !present.contains(&id) {
+                self.drop_view(&id);
+            }
+        }
+    }
+
+    fn fold_entry(&mut self, entry: &RefusalEntry) {
+        let cutoffs = self.cutoffs.clone();
+        if let Some(view) = entry.announced_view(&cutoffs) {
+            self.view_stack(&entry.id, &view, false);
+        } else {
+            self.drop_view(&entry.id);
+        }
+    }
+
+    fn settle_desktop_handoff(&mut self, revision: u64, _acked: bool) {
+        if self
+            .handoff
+            .as_ref()
+            .is_some_and(|(current, _)| *current == revision)
+        {
+            self.handoff = None;
+        }
     }
 
     fn apply_update(&mut self, update: Result<Update, broadcast::error::RecvError>) {
         match update {
             Ok(update) => {
-                if let Some(entry) = update.entry.as_deref() {
+                if update.rev <= self.reconciled_rev {
+                    // A snapshot or a newer update already represents this state;
+                    // folding an older ignored entry must not drop a newer row.
+                    return;
+                }
+                if let Some((name, cutoff)) = &update.ignore_cutoff {
+                    let slot = self.cutoffs.entry(name.clone()).or_insert(0);
+                    *slot = (*slot).max(*cutoff);
+                    let snapshot = self.refusals.snapshot();
+                    self.reconcile_snapshot(&snapshot);
+                } else if let Some(entry) = update.entry.as_deref() {
                     self.fold_entry(entry);
                 }
+                self.reconciled_rev = self.reconciled_rev.max(update.rev);
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // The wakeup list is incomplete, so the snapshot is the truth:
-                // recheck the answers first, then fold every entry from it.
+                // recheck the answers first, then reconcile every entry from it.
                 self.recheck_answers();
                 let snapshot = self.refusals.snapshot();
+                if snapshot.gap || snapshot.lost > 0 {
+                    tracing::warn!(
+                        target: "agent_vm::refusal",
+                        gap = snapshot.gap,
+                        lost = snapshot.lost,
+                        "refusal announcements may be incomplete after a lagged update"
+                    );
+                }
                 self.intake_snapshot(snapshot);
             }
             Err(broadcast::error::RecvError::Closed) => self.refusals_open = false,
@@ -1114,6 +1606,7 @@ impl Driver {
                 payload,
                 included_ids,
                 revision,
+                ..
             }) => self.post(payload, included_ids, revision).await,
             Some(DesiredState::None) => self.remove().await,
             None => {}
@@ -1245,17 +1738,42 @@ impl Driver {
 
     async fn post(
         &mut self,
-        payload: NotificationPayload,
-        included_ids: Vec<String>,
+        _payload: NotificationPayload,
+        _included_ids: Vec<String>,
         revision: u64,
     ) {
-        // A denied session stops posting (R6); a broken one has stopped trying.
         if self.denied || self.process == Process::Broken {
             return;
         }
         if !self.ensure_spawn().await {
             return;
         }
+        // Ignore may have arrived while spawning: drain and poll desired again
+        // before building the ticket.
+        self.drain_intake();
+        self.recheck_answers();
+        let Some(DesiredState::Post {
+            payload,
+            included_ids,
+            revision: current_revision,
+        }) = self.poll_desired(Instant::now())
+        else {
+            let _ = revision;
+            return;
+        };
+        let _ = revision;
+        let included_tickets = self.coalescer.included_tickets(&included_ids);
+        self.post_desired(payload, included_ids, included_tickets, current_revision)
+            .await;
+    }
+
+    async fn post_desired(
+        &mut self,
+        payload: NotificationPayload,
+        included_ids: Vec<String>,
+        included_tickets: Vec<(String, u64, Option<crate::ignores::IgnoredName>)>,
+        revision: u64,
+    ) {
         debug_assert_eq!(
             payload.id, self.banner_id,
             "one banner per session: the remove path names the same ID"
@@ -1264,9 +1782,27 @@ impl Driver {
         let seq = self.seq;
         let command = HelperCommand::post(seq, &payload, &self.click);
         let expected_id = payload.id.clone();
-        match self.client.send(&command).await {
-            Ok(()) => {
+        let ticket = crate::refusal::DesktopTicket {
+            revision,
+            included: included_tickets,
+        };
+        let deadline = std::time::Instant::now() + HELPER_WRITE_TIMEOUT;
+        let backstop = HELPER_WRITE_TIMEOUT + std::time::Duration::from_millis(100);
+        let outcome = match tokio::time::timeout(
+            backstop,
+            self.client
+                .send_post(&command, ticket, &self.refusals, deadline),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => HelperWriteOutcome::FailedBeforeFirstByte(error),
+            Err(_) => HelperWriteOutcome::TimedOutBeforeFirstByte,
+        };
+        match outcome {
+            HelperWriteOutcome::Written => {
                 self.banner_id = payload.id;
+                self.handoff = Some((revision, included_ids.clone()));
                 self.touch();
                 self.pending = Some(PendingOp {
                     seq,
@@ -1276,10 +1812,55 @@ impl Driver {
                     deadline: Instant::now() + OP_ACK_TIMEOUT,
                 });
             }
-            // A write error leaves the outcome unknown, and the child is not
-            // trusted with the next operation.
-            Err(_) => self.op_failed().await,
+            HelperWriteOutcome::Cancelled => {
+                // Normal outcome: nothing written, nothing failed, child stays.
+            }
+            HelperWriteOutcome::Partial { written, .. } => {
+                let full = encode(&command)
+                    .map(|line| line.len())
+                    .unwrap_or(usize::MAX);
+                if written >= full {
+                    self.banner_id = payload.id;
+                    self.handoff = Some((revision, included_ids.clone()));
+                    self.touch();
+                    self.pending = Some(PendingOp {
+                        seq,
+                        kind: OpKind::Post,
+                        expected_id,
+                        post: Some((revision, included_ids)),
+                        deadline: Instant::now() + OP_ACK_TIMEOUT,
+                    });
+                } else {
+                    self.partial_post_failed(included_ids, revision).await;
+                }
+            }
+            HelperWriteOutcome::TimedOutBeforeFirstByte
+            | HelperWriteOutcome::FailedBeforeFirstByte(_) => {
+                self.post_failed_before_first_byte().await;
+            }
         }
+    }
+
+    async fn post_failed_before_first_byte(&mut self) {
+        self.failures += 1;
+        self.pending = None;
+        self.client.terminate().await;
+        self.stopped();
+        self.retry_at = Some(Instant::now() + OP_ACK_TIMEOUT);
+        self.touch();
+    }
+
+    async fn partial_post_failed(&mut self, included_ids: Vec<String>, revision: u64) {
+        self.failures += 1;
+        self.pending = None;
+        self.acked = AckedState::Ambiguous;
+        self.client.terminate().await;
+        self.stopped();
+        self.retry_at = Some(Instant::now() + OP_ACK_TIMEOUT);
+        self.coalescer
+            .on_post_unknown(&included_ids, revision, std_now());
+        self.settle_desktop_handoff(revision, false);
+        self.touch();
     }
 
     async fn remove(&mut self) {
@@ -1292,8 +1873,20 @@ impl Driver {
                 let seq = self.seq;
                 let command = HelperCommand::remove(seq, &self.banner_id);
                 let expected_id = self.banner_id.clone();
-                match self.client.send(&command).await {
-                    Ok(()) => {
+                let deadline = std::time::Instant::now() + HELPER_WRITE_TIMEOUT;
+                let backstop = HELPER_WRITE_TIMEOUT + std::time::Duration::from_millis(100);
+                let outcome = match tokio::time::timeout(
+                    backstop,
+                    self.client.send_command(&command, deadline),
+                )
+                .await
+                {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => HelperWriteOutcome::FailedBeforeFirstByte(error),
+                    Err(_) => HelperWriteOutcome::TimedOutBeforeFirstByte,
+                };
+                match outcome {
+                    HelperWriteOutcome::Written => {
                         self.touch();
                         self.pending = Some(PendingOp {
                             seq,
@@ -1303,7 +1896,27 @@ impl Driver {
                             deadline: Instant::now() + OP_ACK_TIMEOUT,
                         });
                     }
-                    Err(_) => self.op_failed().await,
+                    HelperWriteOutcome::Partial { written, .. }
+                        if written
+                            >= encode(&command)
+                                .map(|line| line.len())
+                                .unwrap_or(usize::MAX) =>
+                    {
+                        self.touch();
+                        self.pending = Some(PendingOp {
+                            seq,
+                            kind: OpKind::Remove,
+                            expected_id,
+                            post: None,
+                            deadline: Instant::now() + OP_ACK_TIMEOUT,
+                        });
+                    }
+                    HelperWriteOutcome::Cancelled
+                    | HelperWriteOutcome::TimedOutBeforeFirstByte
+                    | HelperWriteOutcome::FailedBeforeFirstByte(_)
+                    | HelperWriteOutcome::Partial { .. } => {
+                        self.command_write_failed().await;
+                    }
                 }
             }
             // Idle with a banner that may still be up: one bounded cleanup-only
@@ -1312,6 +1925,16 @@ impl Driver {
             Process::Idle if self.cleanup_armed => self.cleanup().await,
             Process::Idle | Process::Broken => {}
         }
+    }
+
+    async fn command_write_failed(&mut self) {
+        self.failures += 1;
+        self.acked = AckedState::Ambiguous;
+        self.pending = None;
+        self.client.terminate().await;
+        self.stopped();
+        self.retry_at = Some(Instant::now() + OP_ACK_TIMEOUT);
+        self.touch();
     }
 
     /// Spawn → `Remove` → `Quit` → reap, all inside [`CLEANUP_SPAWN_TIMEOUT`].
@@ -1324,19 +1947,17 @@ impl Driver {
             if self.client.spawn().await.is_err() {
                 return false;
             }
-            if self
+            let deadline = std::time::Instant::now() + HELPER_WRITE_TIMEOUT;
+            match self
                 .client
-                .send(&HelperCommand::remove(seq, &id))
+                .send_command(&HelperCommand::remove(seq, &id), deadline)
                 .await
-                .is_err()
             {
-                return false;
+                Ok(HelperWriteOutcome::Written) => {}
+                _ => return false,
             }
             loop {
                 match self.client.next_event().await {
-                    // The removal this spawn exists for has to come back naming
-                    // the banner it was asked to take away; anything else leaves
-                    // the outcome unknown, exactly as a mismatch does elsewhere.
                     ClientEvent::Event(HelperEvent::Removed {
                         seq: acked,
                         id: acked_id,
@@ -1376,6 +1997,7 @@ impl Driver {
     /// helper is replaced rather than trusted.
     async fn op_timed_out(&mut self) {
         self.pending = None;
+        self.handoff = None;
         self.op_failed().await;
     }
 
@@ -1460,6 +2082,7 @@ impl Driver {
                     if let Some((revision, included_ids)) = pending.post {
                         self.coalescer
                             .on_post_acked(&included_ids, revision, std_now());
+                        self.settle_desktop_handoff(revision, true);
                     }
                 } else {
                     // The helper could not add it: what is showing is unknown.
@@ -1591,18 +2214,16 @@ impl Driver {
         //    out) before the final one is written.
         self.settle_in_flight().await;
         if let FinishPlan::Session { snapshot, status } = request.plan {
-            // 2. The final snapshot, folded against the authoritative answer set.
+            // 2. Drain the remaining channels and fold the final snapshot under the
+            //    session's cutoffs against the authoritative answer set.
+            self.drain_intake();
             self.recheck_answers();
             self.intake_snapshot(snapshot);
             self.recheck_answers();
             // 3. The documented exception to flood control, and only when the
-            //    record that claims durability actually landed (R9). No remove: a
-            //    banner that is already delivered stays clickable as an `ended`
-            //    session.
+            //    record that claims durability actually landed (R9).
             if status == FinalWriteStatus::Persisted
                 && !self.denied
-                // A dialog still up would fail the post, so the teardown obeys the
-                // same silence as the rest of the phase.
                 && !self.auth_pending
                 && let Some(DesiredState::Post {
                     payload,
@@ -1611,8 +2232,11 @@ impl Driver {
                 }) = self
                     .coalescer
                     .on_session_end(std_now(), self.acked.maybe_present())
+                && self.ensure_spawn().await
             {
-                self.post(payload, included_ids, revision).await;
+                let included_tickets = self.coalescer.included_tickets(&included_ids);
+                self.post_desired(payload, included_ids, included_tickets, revision)
+                    .await;
                 self.settle_in_flight().await;
             }
         }

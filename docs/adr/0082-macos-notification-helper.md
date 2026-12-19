@@ -13,10 +13,15 @@ and [ADR-0069](0069-in-terminal-access-prompt.md) (the prompt's transitions feed
 the banner's grace, and an answer is a submitted line). Builds on
 [ADR-0041](0041-single-binary-embedded-runtime.md), which is untouched.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895).** An **ignored
-> destination**'s refusal is never posted, and a banner that mixes an ignored
-> attempt with an unignored one counts only the announced attempts — the same
-> counts this ADR's prompt grace is keyed on.
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #916).** An
+> **ignored destination**'s refusal is never posted, and a banner that mixes an
+> ignored attempt with an unignored one counts only the surviving announced
+> attempts — the same counts this ADR's prompt grace is keyed on. A session
+> ignore cancels a staged post until the first byte of its NDJSON line reaches
+> the helper stdin; after that byte the post is past visibility and is never
+> retracted or duplicated. Completed helper writes and `Remove`/`Quit` are
+> bounded by the write timeout, and a pre-first-byte cancellation is a normal
+> outcome, not a helper failure.
 
 
 ## Context

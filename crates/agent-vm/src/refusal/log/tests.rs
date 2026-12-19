@@ -46,6 +46,8 @@ fn entry(id: &str, key: &str, last_ms: i64) -> RefusalEntry {
         ignored: None,
         first_ms: last_ms,
         last_ms,
+
+        ..Default::default()
     }
 }
 
@@ -338,7 +340,7 @@ fn serialized_size_never_exceeds_2_mib() {
     let (_mixed_root, mixed_dir) = self::dir();
     let mixed = crate::refusal::tests::near_cap_mixed();
     // Pinned as the documented literal, not read back from the constant.
-    assert_eq!(mixed.row_bound, 2_046);
+    assert_eq!(mixed.row_bound, 2_000);
     assert_eq!(
         mixed.snapshot.entries.len(),
         mixed.intended_rows,

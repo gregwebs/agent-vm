@@ -15,6 +15,7 @@
 //! drives the production line framing over a byte slice, and the pre-commit hook
 //! on [`DriverInputs`], which reaches the one instant no channel can.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +39,22 @@ const PROJECT_HASH: &str = "0f9a";
 const BANNER: &str = "agent-vm.0f9a.3f9a12c4";
 const FIRST_IP: &str = "203.0.113.10";
 const OTHER_IP: &str = "198.51.100.7";
+
+#[derive(Clone, Default)]
+struct ScriptedWrites {
+    post: Arc<Mutex<VecDeque<HelperWriteOutcome>>>,
+    command: Arc<Mutex<VecDeque<HelperWriteOutcome>>>,
+}
+
+impl ScriptedWrites {
+    fn push_post(&self, outcome: HelperWriteOutcome) {
+        self.post.lock().unwrap().push_back(outcome);
+    }
+
+    fn push_command(&self, outcome: HelperWriteOutcome) {
+        self.command.lock().unwrap().push_back(outcome);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The fake helper
@@ -100,6 +117,7 @@ struct FakeHelperBackend {
     events: mpsc::UnboundedReceiver<HelperEvent>,
     closed: mpsc::UnboundedSender<()>,
     killed: mpsc::UnboundedSender<()>,
+    writes: ScriptedWrites,
 }
 
 impl HelperBackend for FakeHelperBackend {
@@ -108,6 +126,42 @@ impl HelperBackend for FakeHelperBackend {
             self.commands
                 .send(command.clone())
                 .map_err(|_| io::Error::other("the test dropped its helper handle"))
+        })
+    }
+
+    fn write_post<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        _ticket: crate::refusal::DesktopTicket,
+        _live: &'a Arc<LiveRefusals>,
+        _deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        let scripted = self.writes.post.lock().unwrap().pop_front();
+        Box::pin(async move {
+            if let Some(outcome) = scripted {
+                return Ok(outcome);
+            }
+            self.commands
+                .send(command.clone())
+                .map_err(|_| io::Error::other("the test dropped its helper handle"))
+                .map(|()| HelperWriteOutcome::Written)
+        })
+    }
+
+    fn write_command<'a>(
+        &'a mut self,
+        command: &'a HelperCommand,
+        _deadline: std::time::Instant,
+    ) -> BoxFuture<'a, io::Result<HelperWriteOutcome>> {
+        let scripted = self.writes.command.lock().unwrap().pop_front();
+        Box::pin(async move {
+            if let Some(outcome) = scripted {
+                return Ok(outcome);
+            }
+            self.commands
+                .send(command.clone())
+                .map_err(|_| io::Error::other("the test dropped its helper handle"))
+                .map(|()| HelperWriteOutcome::Written)
         })
     }
 
@@ -132,6 +186,7 @@ impl HelperBackend for FakeHelperBackend {
 
 struct FakeSpawner {
     spawned: mpsc::UnboundedSender<FakeHelper>,
+    writes: ScriptedWrites,
 }
 
 impl HelperSpawner for FakeSpawner {
@@ -147,6 +202,7 @@ impl HelperSpawner for FakeSpawner {
             killed: killed_rx,
         };
         let spawned = self.spawned.clone();
+        let writes = self.writes.clone();
         Box::pin(async move {
             let _ = spawned.send(helper);
             Ok(Box::new(FakeHelperBackend {
@@ -154,6 +210,7 @@ impl HelperSpawner for FakeSpawner {
                 events,
                 closed,
                 killed,
+                writes,
             }) as Box<dyn HelperBackend>)
         })
     }
@@ -164,6 +221,7 @@ impl HelperSpawner for FakeSpawner {
 struct GatedSpawner {
     spawned: mpsc::UnboundedSender<FakeHelper>,
     gate: Arc<tokio::sync::Notify>,
+    writes: ScriptedWrites,
 }
 
 impl HelperSpawner for GatedSpawner {
@@ -180,6 +238,7 @@ impl HelperSpawner for GatedSpawner {
         };
         let spawned = self.spawned.clone();
         let gate = Arc::clone(&self.gate);
+        let writes = self.writes.clone();
         Box::pin(async move {
             let _ = spawned.send(helper);
             gate.notified().await;
@@ -188,6 +247,7 @@ impl HelperSpawner for GatedSpawner {
                 events,
                 closed,
                 killed,
+                writes,
             }) as Box<dyn HelperBackend>)
         })
     }
@@ -346,7 +406,20 @@ impl Fixture {
         self.start_over(
             mode,
             before_commit,
-            Box::new(FakeSpawner { spawned }),
+            Box::new(FakeSpawner {
+                spawned,
+                writes: ScriptedWrites::default(),
+            }),
+            spawned_rx,
+        )
+    }
+
+    fn start_scripted(self, mode: PromptMode, writes: ScriptedWrites) -> Bench {
+        let (spawned, spawned_rx) = mpsc::unbounded_channel();
+        self.start_over(
+            mode,
+            None,
+            Box::new(FakeSpawner { spawned, writes }),
             spawned_rx,
         )
     }
@@ -363,6 +436,7 @@ impl Fixture {
             Box::new(GatedSpawner {
                 spawned,
                 gate: Arc::clone(&gate),
+                writes: ScriptedWrites::default(),
             }),
             spawned_rx,
         );
@@ -578,6 +652,8 @@ async fn an_answered_destination_arriving_before_the_scheduled_post_suppresses_i
         entry_id: entry,
         count: 1,
         observed_at: super::std_now(),
+
+        seq: 1,
     });
     settle().await;
     advance(4).await;
@@ -604,6 +680,8 @@ async fn an_answered_destination_arriving_before_the_scheduled_post_suppresses_i
         entry_id: other,
         count: 1,
         observed_at: super::std_now(),
+
+        seq: 1,
     });
     advance(6).await;
     let mut helper = bench.next_child().await;
@@ -906,6 +984,8 @@ async fn an_answer_drained_at_the_commit_point_is_never_posted() {
                     destination,
                     suppress_destination: false,
                     observed_at: std_now(),
+
+                    seq: 1,
                 });
             }
         }) as Box<dyn FnMut() + Send>
@@ -1214,12 +1294,9 @@ async fn a_lagged_answer_wakeup_still_disposes_of_the_answered_attempt() {
     gate.notify_one();
     settle().await;
 
-    let retry = retry_child.next_command().await;
-    assert!(matches!(retry, HelperCommand::Post { .. }), "{retry:?}");
-    // Acknowledged, so the driver is not retired by its own failure count: the
-    // answered attempt is what the next operation has to reconcile.
-    retry_child.send(posted(seq_of(&retry), true));
-    settle().await;
+    // The drain after ensure_spawn sees the answer before a ticket is created,
+    // so the answered attempt is not posted again; the next pump reconciles the
+    // acknowledged banner with a Remove.
     let next = retry_child.next_command().await;
     assert!(
         matches!(next, HelperCommand::Remove { .. }),
@@ -1278,6 +1355,8 @@ async fn one_cleanup_spawn_per_idle_period_even_when_the_driver_wakes() {
         entry_id: entry,
         count: 1,
         observed_at: super::std_now(),
+
+        seq: 1,
     });
     settle().await;
     advance(60).await;
@@ -1433,6 +1512,8 @@ async fn a_pending_authorization_that_never_settles_keeps_the_intake_live() {
         entry_id: entry,
         count: 1,
         observed_at: super::std_now(),
+
+        seq: 1,
     });
     settle().await;
     assert!(helper.try_command().is_none(), "still nothing written");
@@ -1466,7 +1547,10 @@ async fn a_pending_authorization_arms_no_timer_even_when_work_is_due() {
     let mut driver = Driver::new(
         inputs,
         signal_rx,
-        Box::new(FakeSpawner { spawned }),
+        Box::new(FakeSpawner {
+            spawned,
+            writes: ScriptedWrites::default(),
+        }),
         requests,
     );
     // A question became visible ten seconds ago, so its grace is long expired: the
@@ -1476,6 +1560,8 @@ async fn a_pending_authorization_arms_no_timer_even_when_work_is_due() {
             entry_id: entry_id(&fixture.refusals, FIRST_IP),
             count: 1,
             observed_at: std_now() - Duration::from_secs(10),
+
+            seq: 1,
         })
         .expect("the driver's signal channel");
     driver.drain_intake();
@@ -2505,4 +2591,290 @@ async fn a_mixed_row_posts_only_its_announced_count() {
         !text.contains('\u{d7}'),
         "the banner counts the one announced attempt: {text}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_ignored_update_after_cutoff_reconcile_keeps_new_announcement() {
+    let fixture = Fixture::new();
+    let mut dirty = false;
+    let quiet = crate::refusal::tests::dns_query(1, "quiet.example");
+    assert!(fixture.refusals.ingest(&quiet, &mut dirty, 0).is_some());
+    let row_id = fixture.refusals.snapshot().entries[0].id.clone();
+    let name = crate::ignores::IgnoredName::parse("quiet.example").unwrap();
+    let (mut bench, gate) = fixture.start_gated(PromptMode::Immediate);
+    // The driver is parked in ensure_spawn: queue ignore, an ignored refusal,
+    // unignore and a new announced refusal before it consumes the cutoff update.
+    let helper = bench.next_child().await;
+    let mut helper = helper;
+    let applied = bench.refusals.apply_session_ignore(
+        &name,
+        &crate::ignores::RecordId::generate(),
+        Some(&row_id),
+    );
+    assert!(matches!(
+        applied,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let ignored = crate::refusal::tests::dns_query(2, "quiet.example");
+    assert!(bench.refusals.ingest(&ignored, &mut dirty, 0).is_some());
+    let removed = bench
+        .refusals
+        .apply_session_unignore(&name, &crate::ignores::RecordId::generate());
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    let newer = crate::refusal::tests::dns_query(3, "new.example");
+    assert!(bench.refusals.ingest(&newer, &mut dirty, 0).is_some());
+
+    gate.notify_one();
+    settle().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    let text = banner_text(&post);
+    assert!(
+        text.contains("new.example"),
+        "the post-unignore announcement survives the stale ignored update: {text}"
+    );
+    assert!(!text.contains("quiet.example"), "{text}");
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    advance(10).await;
+    assert!(
+        helper.try_command().is_none(),
+        "the new announcement posts exactly once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_pre_first_byte_cancellations_are_not_failures() {
+    let fixture = Fixture::new();
+    let writes = ScriptedWrites::default();
+    writes.push_post(HelperWriteOutcome::Cancelled);
+    writes.push_post(HelperWriteOutcome::Cancelled);
+    let mut bench = fixture.start_scripted(PromptMode::Immediate, writes);
+    bench.ingest(FIRST_IP, 1);
+    settle().await;
+    let mut helper = bench.next_child().await;
+    assert!(helper.try_command().is_none());
+    assert!(!helper.was_killed());
+
+    // Same-row cancellation on a retry.
+    bench.ingest(FIRST_IP, 2);
+    settle().await;
+    assert!(helper.try_command().is_none());
+    assert!(!helper.was_killed());
+
+    // Different-row third attempt is eligible and posts on the healthy child.
+    bench.ingest(OTHER_IP, 1);
+    settle().await;
+    let post = helper.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+    assert!(
+        bench.spawned.try_recv().is_err(),
+        "cancellation did not respawn a new helper"
+    );
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_post_timeout_terminates_child_and_retries_bounded() {
+    let fixture = Fixture::new();
+    let writes = ScriptedWrites::default();
+    writes.push_post(HelperWriteOutcome::Partial {
+        written: 1,
+        timed_out: true,
+    });
+    let mut bench = fixture.start_scripted(PromptMode::Immediate, writes);
+    bench.ingest(FIRST_IP, 1);
+    settle().await;
+    let mut first = bench.next_child().await;
+    first.wait_reaped().await;
+
+    advance(4).await;
+    let mut second = bench.next_child().await;
+    let post = second.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_first_byte_timeout_terminates_child_and_is_bounded() {
+    let fixture = Fixture::new();
+    let writes = ScriptedWrites::default();
+    writes.push_post(HelperWriteOutcome::TimedOutBeforeFirstByte);
+    let mut bench = fixture.start_scripted(PromptMode::Immediate, writes);
+    bench.ingest(FIRST_IP, 1);
+    settle().await;
+    let mut first = bench.next_child().await;
+    first.wait_reaped().await;
+    advance(4).await;
+    let mut second = bench.next_child().await;
+    let post = second.next_command().await;
+    assert!(matches!(post, HelperCommand::Post { .. }), "{post:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_remove_and_quit_writes_are_bounded_and_reap_the_child() {
+    // Remove timeout: an acknowledged banner's removal write stalls.
+    let fixture = Fixture::new();
+    let writes = ScriptedWrites::default();
+    let mut bench = fixture.start_scripted(PromptMode::Immediate, writes.clone());
+    bench.ingest(FIRST_IP, 1);
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    writes.push_command(HelperWriteOutcome::TimedOutBeforeFirstByte);
+    bench.grant(FIRST_IP).await;
+    settle().await;
+    helper.wait_reaped().await;
+    let snapshot = bench.refusals.snapshot();
+    bench
+        .handle
+        .finish(snapshot, FinalWriteStatus::Failed)
+        .await;
+
+    // Quit timeout during finish: the driver still completes and reaps.
+    let fixture = Fixture::new();
+    let writes = ScriptedWrites::default();
+    let mut bench = fixture.start_scripted(PromptMode::Immediate, writes.clone());
+    bench.ingest(FIRST_IP, 1);
+    settle().await;
+    let mut helper = bench.next_child().await;
+    let post = helper.next_command().await;
+    helper.send(posted(seq_of(&post), true));
+    settle().await;
+    writes.push_command(HelperWriteOutcome::TimedOutBeforeFirstByte);
+    let snapshot = bench.refusals.snapshot();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        bench.handle.finish(snapshot, FinalWriteStatus::Failed),
+    )
+    .await
+    .expect("finish is bounded on a stalled Quit write");
+    helper.wait_reaped().await;
+}
+
+/// The production helper writer's own first-byte gate on a real,
+/// nonblocking pipe: a full pipe parks the write outside the live lock, an
+/// ignore cancels the ticket before any byte is written, and the writer returns
+/// without waiting for capacity. This drives `write_line_bounded` (the function
+/// `WriterThread` calls) rather than the scripted fake.
+#[test]
+fn production_helper_writer_cancels_before_first_byte_on_a_full_real_pipe() {
+    use crate::ignores::{IgnoredName, RecordId};
+    use crate::refusal::SessionInfo;
+    use crate::refusal::feed::LiveRefusals;
+    use std::os::fd::AsRawFd as _;
+
+    fn set_nonblocking(fd: std::os::fd::RawFd) {
+        // SAFETY: fcntl reads/updates flags on a descriptor this test owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+    }
+
+    let (read_end, write_end) = std::io::pipe().expect("a pipe");
+    let write_fd = write_end.as_raw_fd();
+    let read_fd = read_end.as_raw_fd();
+    set_nonblocking(write_fd);
+    set_nonblocking(read_fd);
+    let filler = [b'f'; 4096];
+    loop {
+        // SAFETY: write_fd is the test pipe's open nonblocking write end.
+        let written = unsafe { libc::write(write_fd, filler.as_ptr().cast(), filler.len()) };
+        if written < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            break;
+        }
+    }
+
+    let live = Arc::new(LiveRefusals::new(SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: 0,
+        socket: true,
+    })));
+    let mut dirty = false;
+    live.ingest(
+        &crate::refusal::tests::dns_query(1, "blocked.example"),
+        &mut dirty,
+        1_000,
+    )
+    .expect("the refusal is ingested");
+    let snapshot = live.snapshot();
+    let row = snapshot.entries[0].clone();
+    let name = IgnoredName::parse("blocked.example").unwrap();
+    let ticket = crate::refusal::DesktopTicket {
+        revision: snapshot.rev,
+        included: vec![(row.id.clone(), 1, Some(name.clone()))],
+    };
+    let line = b"{\"v\":1,\"type\":\"post\"}\n".to_vec();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+    let live_thread = Arc::clone(&live);
+    let stop_thread = Arc::clone(&stop);
+    let line_thread = line.clone();
+    let ticket_thread = ticket.clone();
+    let handle = std::thread::spawn(move || {
+        let outcome = write_line_bounded(
+            write_fd,
+            &line_thread,
+            Some(&ticket_thread),
+            Some(&live_thread),
+            deadline,
+            &stop_thread,
+        );
+        let _ = outcome_tx.send(outcome);
+    });
+
+    // Let the writer reach its poll wait on the full pipe, then cancel it.
+    std::thread::sleep(Duration::from_millis(80));
+    let applied = live.apply_session_ignore(&name, &RecordId::generate(), Some(&row.id));
+    assert!(matches!(
+        applied,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let outcome = outcome_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the writer returns while the pipe is still full");
+    assert!(
+        matches!(outcome, HelperWriteOutcome::Cancelled),
+        "{outcome:?}"
+    );
+    handle.join().expect("the writer thread exits cleanly");
+
+    // Drain the filler; the cancelled post must have written nothing after it.
+    let mut drained = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        // SAFETY: read_fd is the test pipe's open nonblocking read end.
+        let count = unsafe { libc::read(read_fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if count <= 0 {
+            break;
+        }
+        drained.extend_from_slice(&scratch[..count as usize]);
+    }
+    assert!(drained.iter().all(|byte| *byte == b'f'), "filler only");
+    std::thread::sleep(Duration::from_millis(50));
+    let mut extra = Vec::new();
+    loop {
+        // SAFETY: read_fd is still the live nonblocking read end.
+        let count = unsafe { libc::read(read_fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if count <= 0 {
+            break;
+        }
+        extra.extend_from_slice(&scratch[..count as usize]);
+    }
+    assert!(extra.is_empty(), "cancelled post wrote nothing: {extra:?}");
+    drop(read_end);
 }

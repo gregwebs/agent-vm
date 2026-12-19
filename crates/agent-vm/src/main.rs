@@ -53,6 +53,7 @@ mod host_environment;
 mod host_identity;
 mod host_paths;
 mod host_signals;
+mod host_stdio;
 mod ignores;
 mod image_acquire;
 mod image_build;
@@ -73,6 +74,7 @@ mod launch_mounts;
 mod launch_notice;
 mod launch_plan;
 mod launch_target;
+mod manifest_store;
 mod mount;
 mod mount_section;
 mod mount_selection;
@@ -693,7 +695,7 @@ fn init_tracing() {
     tracing_subscriber::registry()
         .with(
             fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(crate::host_stdio::StderrWriter::new)
                 .with_target(true)
                 .compact()
                 .with_filter(filter)

@@ -143,6 +143,7 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
     let refusals = live.refusals().expect("a live refusal feed");
     let (hint, lines) = crate::refusal::feed::Hint::capture();
     let hint = Arc::new(hint);
+    refusals.set_hint_for_tests(Arc::clone(&hint));
     let mut dirty = false;
     let mut cursor = None;
     let mut offset = 0;
@@ -151,7 +152,6 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
         crate::refusal::feed::accept(
             log_entry(&crate::refusal::tests::dns_query_now(name), offset),
             &refusals,
-            &hint,
             &mut dirty,
             &mut cursor,
         );
@@ -181,7 +181,6 @@ async fn agy_declaring_four_ignores_is_quiet_and_the_fifth_is_hinted() {
             offset + 1,
         ),
         &refusals,
-        &hint,
         &mut dirty,
         &mut cursor,
     );

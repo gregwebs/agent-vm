@@ -396,7 +396,7 @@ fn host<'h>(
                 Some(bytes) => Box::new(move || std::io::Cursor::new(bytes)),
                 None => Box::new(|| panic!("this mode must not open host stdin")),
             },
-            outputs: Box::new(move || (&mut *stdout, &mut *stderr)),
+            outputs: Box::new(move || Ok((&mut *stdout, &mut *stderr))),
         },
         terminal: match terminal {
             Terminal::MustNotRun => {

@@ -10,7 +10,10 @@
 //! The cursor is the last returned **canonical name**, exclusive, so a page that
 //! failed to make progress is detectable rather than silently repeating a name.
 
-use super::{DeclaredIgnores, IgnoredName, displayable_label, label_prefix};
+#[cfg(test)]
+use super::label_prefix;
+use super::session::RecordId;
+use super::{DeclaredIgnores, IgnoredName, displayable_label};
 use crate::refusal::SessionId;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,10 +35,9 @@ pub(crate) const MAX_CAPABILITY_BYTES: usize = 32;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IgnorePage {
     pub(crate) session: SessionId,
-    /// `0` means "this set is immutable", which is the only value PR 1 writes.
+    /// The session-ignore table's generation.
     pub(crate) generation: u64,
-    /// Empty means "no mutation capability is advertised". Never inferred from
-    /// `v: 4` alone.
+    /// Advertised mutation capabilities, never inferred from the version alone.
     pub(crate) capabilities: Vec<String>,
     pub(crate) rows: Vec<WireIgnore>,
     pub(crate) more: bool,
@@ -57,12 +59,26 @@ pub(crate) struct WireIgnore {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum WireSource {
-    Tool { label: String, clipped: bool },
+    Tool {
+        label: String,
+        clipped: bool,
+    },
+    /// A live session-only mark. The record id travels on the wire for fence
+    /// validation/idempotency and is deliberately not displayed in the listing.
+    Session {
+        record_id: String,
+    },
+    /// A project-store ignore adopted at launch. The record id proves which
+    /// store row the launch fixed before its first refusal.
+    Project {
+        record_id: String,
+    },
 }
 
 impl WireSource {
     /// The cell a reader sees: `tool NAME`, or `tool NAME (label clipped)` when
-    /// the launcher had to cut the name to fit a mark's field.
+    /// the launcher had to cut the name to fit a mark's field, `session`, or
+    /// `project`.
     pub(crate) fn cell(&self) -> String {
         match self {
             Self::Tool { label, clipped } => {
@@ -73,6 +89,17 @@ impl WireSource {
                     format!("tool {label}")
                 }
             }
+            Self::Session { .. } => "session".to_owned(),
+            Self::Project { .. } => "project".to_owned(),
+        }
+    }
+
+    /// The ADOPTION cell for this source. Project rows are joined against the
+    /// store by the CLI; the launcher's own cell is `adopted` when it fixed one.
+    pub(crate) fn adoption(&self) -> &'static str {
+        match self {
+            Self::Tool { .. } | Self::Project { .. } => "adopted",
+            Self::Session { .. } => "session",
         }
     }
 }
@@ -100,8 +127,8 @@ impl DeclaredIgnores {
     ///
     /// The label is the first declaring tool's, clipped exactly as the mark's
     /// label is, so the listing and `access`'s historical mark agree on the
-    /// spelling. `generation` is `0` and `capabilities` is empty: this release
-    /// exposes no mutation, and a client must never infer one from `v: 4`.
+    /// spelling.
+    #[cfg(test)]
     pub(crate) fn page(&self, session: &SessionId, after: Option<&IgnoredName>) -> IgnorePage {
         let start = match after {
             Some(after) => std::ops::Bound::Excluded(after),
@@ -109,18 +136,18 @@ impl DeclaredIgnores {
         };
         let mut rows = Vec::new();
         let mut more = false;
-        for (name, tool) in self.0.range((start, std::ops::Bound::Unbounded)) {
+        for (name, ignore) in self.tools.range((start, std::ops::Bound::Unbounded)) {
             if rows.len() == PAGE_NAMES {
                 // The peek that makes `more` exact instead of a guess.
                 more = true;
                 break;
             }
-            let label = label_prefix(tool);
+            let label = label_prefix(&ignore.tool);
             rows.push(WireIgnore {
                 name: name.as_str().to_owned(),
                 sources: vec![WireSource::Tool {
                     label: label.to_owned(),
-                    clipped: label.len() != tool.len(),
+                    clipped: label.len() != ignore.tool.len(),
                 }],
             });
         }
@@ -171,14 +198,35 @@ impl IgnorePage {
                 bail!("an ignores page repeated or reordered a name");
             }
             previous = Some(parsed.clone());
-            // Exactly one displayable tool label per name: an empty source list
-            // claims an adoption with no source, and a second source is a version
-            // this build cannot read.
-            let [WireSource::Tool { label, .. }] = row.sources.as_slice() else {
-                bail!("an ignores page carried a source this build does not read");
-            };
-            if !displayable_label(label) {
-                bail!("an ignores page carried a label this build does not show");
+            // v5 accepts one to three sources: at most one Tool, one Session
+            // and one Project, each session/project id syntactically valid.
+            if row.sources.is_empty() || row.sources.len() > 3 {
+                bail!("an ignores page carried a source list this build does not read");
+            }
+            let mut tool_seen = false;
+            let mut session_seen = false;
+            let mut project_seen = false;
+            for source in &row.sources {
+                match source {
+                    WireSource::Tool { label, .. } => {
+                        if tool_seen || !displayable_label(label) {
+                            bail!("an ignores page carried a label this build does not show");
+                        }
+                        tool_seen = true;
+                    }
+                    WireSource::Session { record_id } => {
+                        if session_seen || RecordId::parse(record_id).is_none() {
+                            bail!("an ignores page carried a record this build does not read");
+                        }
+                        session_seen = true;
+                    }
+                    WireSource::Project { record_id } => {
+                        if project_seen || RecordId::parse(record_id).is_none() {
+                            bail!("an ignores page carried a record this build does not read");
+                        }
+                        project_seen = true;
+                    }
+                }
             }
             rows.push(AdoptedIgnore {
                 name: parsed,
