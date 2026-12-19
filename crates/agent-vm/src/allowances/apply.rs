@@ -36,13 +36,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::egress_policy::Allowance;
 use crate::network::{LivePolicyPlan, LivePolicyPrecondition};
 use crate::project::ProjectDir;
-use crate::refusal::RefusalEntry;
-use crate::refusal::feed::LiveRefusals;
 
 use super::store::StoreHandle;
-use super::{
-    AllowanceScope, ProjectAllowance, ProjectRecord, SessionAllowance, grantable_destination,
-};
+use super::{AllowanceScope, ProjectAllowance, ProjectRecord, SessionAllowance};
 
 /// The runtime's policy-replacement call, as the launcher holds it.
 pub(crate) type PolicyUpdater = Arc<
@@ -1068,20 +1064,15 @@ impl LiveAllowances {
     /// late, and the session's own record never claimed it was applied.
     pub(crate) async fn grant_unless_answered(
         &self,
-        live_refusals: &LiveRefusals,
-        id: &str,
+        destination: &Allowance,
         scope: AllowanceScope,
         now_ms: i64,
     ) -> PromptGrant {
         let _op = self.lock_op(LockWho::Prompt).await;
-        let destination = match resolve_entry(live_refusals, id) {
-            Ok(destination) => destination,
-            Err(reason) => return PromptGrant::Reached(GrantResult::Refused { reason }),
-        };
-        if self.answered(&destination) {
+        if self.answered(destination) {
             return PromptGrant::AnsweredElsewhere;
         }
-        PromptGrant::Reached(self.grant_locked(&destination, scope, now_ms, true).await)
+        PromptGrant::Reached(self.grant_locked(destination, scope, now_ms, true).await)
     }
 
     /// Whether this session's live tables hold `destination`, at any scope and
@@ -2428,24 +2419,6 @@ fn holds_locked(state: &State, destination: &Allowance) -> bool {
     state
         .entries()
         .any(|entry| entry.destination() == destination)
-}
-
-/// Resolve the destination one refusal ID names in this session's live feed,
-/// through the same [`grantable_destination`] gate.
-///
-/// The access prompt answers a refusal by ID; the socket's `grant` names a
-/// destination directly.
-fn resolve_entry(live_refusals: &LiveRefusals, id: &str) -> Result<Allowance, GrantRefusalReason> {
-    let snapshot = live_refusals.snapshot();
-    let entry: Option<&RefusalEntry> = snapshot.entries.iter().find(|entry| entry.id == id);
-    let Some(entry) = entry else {
-        return Err(GrantRefusalReason::NotAllowable {
-            message: format!("no refusal {id} in this session"),
-        });
-    };
-    grantable_destination(entry).map_err(|error| GrantRefusalReason::NotAllowable {
-        message: error.line(),
-    })
 }
 
 // ---------------------------------------------------------------------------

@@ -135,7 +135,7 @@ use clap::Args as ClapArgs;
 use crate::boot_image;
 use crate::config::{
     CatalogEntry, ConfigConflict, ConfigReport, ConfiguredImage, ConfiguredImages, LaunchCatalog,
-    SourcesReport, TierReport, TierStatus, ToolOrigin,
+    SourcesReport, TierReport, TierStatus,
 };
 use crate::credential_provider::{CredentialProvider, ProviderSet};
 use crate::credential_resolver;
@@ -144,7 +144,6 @@ use crate::host_credential::{AnthropicHostRead, ReadBudget, Unusable, read_anthr
 use crate::host_paths::RootSource;
 use crate::pi_credential_inspection::{PiCredentialReport, inspect_project};
 use crate::project::ProjectDir;
-use crate::project_config::LegacyProjectConfig;
 use crate::secret_store::{Availability, ServiceName};
 
 #[derive(ClapArgs)]
@@ -270,11 +269,10 @@ fn run_to(
             crate::config::ConfigState::Loaded(report) => report.catalog().is_err(),
             crate::config::ConfigState::LoadFailed { .. } => true,
         };
-        let (config_section, listed) = match &config {
-            crate::config::ConfigState::Loaded(report) => (
-                describe_config(report, |variable| std::env::var(variable).ok()),
-                report.sources().listed_files(),
-            ),
+        let config_section = match &config {
+            crate::config::ConfigState::Loaded(report) => {
+                describe_config(report, |variable| std::env::var(variable).ok())
+            }
             // M8: the load's own classification, not a second unclassified read.
             // A project whose verified document declares `dockerfile` has no
             // fallback image, so the diagnosis says so beside the failure; every
@@ -290,20 +288,9 @@ fn run_to(
                          selected for this project until it loads; nothing was built or proved\n",
                     );
                 }
-                (section, Vec::new())
+                section
             }
         };
-        // ADR-0073: an in-repo `.agent-vm/config.toml` is never read, so its
-        // presence is reported rather than silently ignored — unless the project
-        // config sources it, in which case it *is* read (ADR-0074). Appended after
-        // the section is built so it reads the same whether the configuration
-        // loaded or failed.
-        let legacy = project
-            .as_ref()
-            .ok()
-            .map(|project| crate::project_config::legacy(project, &listed));
-        let config_section = with_legacy_notice(config_section, legacy.as_ref());
-        drop(listed); // end the report borrow before the terminal consume
         // Which variable supplied each root, so a withheld row names that one
         // rather than its sibling root's (#353).
         let roots = ActiveRoots::from_env()?;
@@ -1537,31 +1524,6 @@ fn render_name_conflicts(conflicts: &[crate::config::NameConflict]) -> String {
     out
 }
 
-/// ADR-0073: an in-repo `.agent-vm/config.toml` is never read, so its presence
-/// is reported rather than silently ignored.
-///
-/// Appended last, so it reads the same whether the configuration loaded or the
-/// section is an `error:` body. `<path>` goes through [`crate::one_line::path`],
-/// like every other measured path, so a directory name holding ESC cannot
-/// rewrite the terminal. The note never changes the exit status.
-fn with_legacy_notice(mut section: String, legacy: Option<&LegacyProjectConfig>) -> String {
-    match legacy {
-        Some(LegacyProjectConfig::Present(path)) => section.push_str(&format!(
-            "\nnote: {} is not auto-loaded; a repository config is read only when this\n\
-             project's config sources it. To use it, review its content, move it to\n\
-             ./config/agent-vm.toml, and source that file: run `agent-vm config edit`\n\
-             and add a `[[sources]]` entry for it.",
-            crate::one_line::path(path)
-        )),
-        Some(LegacyProjectConfig::Unexaminable { path, kind }) => section.push_str(&format!(
-            "\nnote: could not check for an in-repo .agent-vm/config.toml at {} ({kind:?}); agent-vm never auto-loads it.",
-            crate::one_line::path(path)
-        )),
-        Some(LegacyProjectConfig::Absent | LegacyProjectConfig::Sourced) | None => {}
-    }
-    section
-}
-
 /// Render one tier row. `label` is the tier's own word, because both tiers are
 /// unavailable for the same reason and the row must say which one is missing.
 pub(crate) fn describe_tier(tier: &TierReport, label: &str) -> String {
@@ -1944,14 +1906,7 @@ fn describe_tool(entry: &CatalogEntry, hostname_grants_blocked: bool) -> String 
     } else {
         format!("{resolved_persist} (own {own_persist})")
     };
-    let source = match tool.origin() {
-        ToolOrigin::BuiltIn => "built-in".to_string(),
-        ToolOrigin::User(file) => format!("user:{}", crate::one_line::path(file)),
-        ToolOrigin::Project(file) => format!("project:{}", crate::one_line::path(file)),
-        ToolOrigin::Source { alias, file } => {
-            format!("sourced:{alias}:{}", crate::one_line::path(file))
-        }
-    };
+    let source = tool.origin().label();
     // Only surfaced when true, so this field leaves the default-config rows for
     // the six agents exactly as they were (`interactive_shell` is
     // `shell`-only; #429 changed the shell row's `persist=`, not this suffix).
@@ -2520,50 +2475,6 @@ mod tests {
             "                       agent-vm shell/run recreates it at the bundled schema\n"
         ));
         assert_eq!(text.matches("==> credential store\n").count(), 1);
-    }
-
-    /// V12: the legacy notice's bytes, for every outcome the probe can report,
-    /// from both a rendered section and an `error:` body.
-    #[test]
-    fn legacy_notice_bytes_are_pinned() {
-        let path = PathBuf::from("/home/u/проект/.agent-vm/config.toml");
-        let present = LegacyProjectConfig::Present(path.clone());
-        let rendered =
-            with_legacy_notice("==> tool configuration\nfiller".to_owned(), Some(&present));
-        assert_eq!(
-            rendered,
-            format!(
-                "==> tool configuration\nfiller\nnote: {} is not auto-loaded; a repository config is read only when this\nproject's config sources it. To use it, review its content, move it to\n./config/agent-vm.toml, and source that file: run `agent-vm config edit`\nand add a `[[sources]]` entry for it.",
-                crate::one_line::path(&path)
-            )
-        );
-        // The same note follows an error body: it must not be swallowed because
-        // the configuration failed.
-        let failed = with_legacy_notice(
-            "==> tool configuration\nerror: boom".to_owned(),
-            Some(&present),
-        );
-        assert!(failed.ends_with(&rendered["==> tool configuration\nfiller".len()..]));
-
-        for kind in [
-            std::io::ErrorKind::PermissionDenied,
-            std::io::ErrorKind::NotADirectory,
-        ] {
-            let unexaminable = LegacyProjectConfig::Unexaminable {
-                path: path.clone(),
-                kind,
-            };
-            assert_eq!(
-                with_legacy_notice("section".to_owned(), Some(&unexaminable)),
-                format!(
-                    "section\nnote: could not check for an in-repo .agent-vm/config.toml at {} ({kind:?}); agent-vm never auto-loads it.",
-                    crate::one_line::path(&path)
-                )
-            );
-        }
-        for absent in [Some(&LegacyProjectConfig::Absent), None] {
-            assert_eq!(with_legacy_notice("section".to_owned(), absent), "section");
-        }
     }
 
     /// V21: `doctor` reads the capture `main` handed it, not a fresh one. A cwd
@@ -6002,15 +5913,6 @@ credentials:
         );
         assert!(!rows.contains('\u{1b}'), "{rows}");
         assert!(rows.contains("\\x1b"), "{rows}");
-
-        // A sourced legacy file adds nothing to the section.
-        assert_eq!(
-            with_legacy_notice(
-                "==> tool configuration\nuser:    x\n".to_string(),
-                Some(&LegacyProjectConfig::Sourced)
-            ),
-            "==> tool configuration\nuser:    x\n"
-        );
     }
 
     /// Every precedence outcome gets its own sentence: the winning fallback, a

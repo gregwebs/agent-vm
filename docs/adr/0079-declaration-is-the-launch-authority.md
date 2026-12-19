@@ -26,6 +26,18 @@ Amended in **0.8.8** by
 record's §2, §3, §8, §10 and *Accepted limits* describe is removed, so a launch
 verb exists only where a declaration does.
 
+Amended by #958: #958 removes Decision 4's custom refusal and ordered migration
+sentence for `allow_tools`. In root position and in `[[tools]]` declarations,
+typed decode refuses `allow_tools` as an unknown field. Other placements are
+handled by their existing parsers: a `[[sources]]` entry reports its own
+unknown-key error, `[network]` reports its own unknown-setting error, and a set
+definition applies its own shape rules. Only `allow_tools`, not every bare key,
+can become an ordinary set name after a set header; reserved top-level names
+such as `use_mounts` are still refused by the placement gate. #958 also removes
+Decision 7's custom `tools = ["*"]` refusal, so a `"*"` entry is an ordinary
+unresolved tool reference. `default_tools` and declaration authority are
+unchanged.
+
 ## Context
 
 ADR-0075 made `allow_tools` the verb list and called a `[[tools]]` block a
@@ -77,13 +89,17 @@ cannot reach.
    read must pass before its bytes are parsed at all, and an unapproved pinned
    source cannot launch until its bytes are approved.
 
-4. **`allow_tools` is retired, refused at every readable site.** Presence alone
-   refuses it, after the document parses and the route/pin gates pass and before
-   any typed decode, so a malformed value is not reported as a schema error. One
-   sentence states the ordered migration — delete the key or set `allow = false`;
-   move automatic grants to `default_tools`; settle a two-source name with
-   `use_tools`; launch one file's tool as `<alias>:<tool>`; reapprove an edited
-   pinned source — and every site prints that same sentence.
+4. **`allow_tools` is retired, refused at every readable site.** **Superseded in
+   part by #958:** #958 removes the custom presence refusal. At the root and in
+   `[[tools]]` declarations, typed decode refuses `allow_tools` as an unknown
+   field; other placements use their existing parsers. The historical rule
+   follows. Presence alone refused it, after the document parses and the
+   route/pin gates pass and before any typed decode, so a malformed value was
+   not reported as a schema error. One sentence states the ordered migration:
+   delete the key or set `allow = false`; move automatic grants to
+   `default_tools`; settle a two-source name with `use_tools`; launch one file's
+   tool as `<alias>:<tool>`; reapprove an edited pinned source. Every site prints
+   that same sentence.
 
 5. **`default_tools` grants the effective closure.** A root-only list, accepted
    from the user config, the project config and every allowed source. Its union
@@ -111,10 +127,12 @@ cannot reach.
    may write either spelling: a source's own list is bare, because a source
    grants only what it declares.
 
-7. **The wildcard is retired, and so is the shell's implicit one.** `tools =
-   ["*"]` is refused with the replacement: write the names, or move automatic
-   provisioning to `default_tools`. An omitted list is now `[]` for every tool,
-   `shell` included — so omission no longer means "everything in my file".
+7. **The wildcard is retired, and so is the shell's implicit one.**
+   **Superseded in part by #958:** `tools = ["*"]` is now an ordinary unresolved
+   tool reference, not a custom refusal; the historical custom refusal named the
+   replacement (write the names, or move automatic provisioning to
+   `default_tools`). An omitted list is `[]` for every tool, `shell` included —
+   so omission no longer means "everything in my file".
 
 8. **The shipped catalog is the shell fallback, and nothing else.** Declaring any
    tool still replaces the whole compiled-in catalog (all-or-nothing, not

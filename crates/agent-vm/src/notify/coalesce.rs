@@ -95,6 +95,7 @@ pub(crate) enum PromptSignal {
     /// prompt will never ask for `<= count`.
     Baselined {
         entry_id: String,
+        seq: u64,
         count: u64,
         observed_at: Instant,
     },
@@ -102,6 +103,7 @@ pub(crate) enum PromptSignal {
     /// timer, so it cannot age into a visible question across a release gap.
     Queued {
         entry_id: String,
+        seq: u64,
         count: u64,
         observed_at: Instant,
     },
@@ -109,6 +111,7 @@ pub(crate) enum PromptSignal {
     /// backstop starts here.
     Cutting {
         entry_id: String,
+        seq: u64,
         count: u64,
         observed_at: Instant,
     },
@@ -117,6 +120,7 @@ pub(crate) enum PromptSignal {
     /// 500 ms settle window is inside it.
     Shown {
         entry_id: String,
+        seq: u64,
         count: u64,
         observed_at: Instant,
     },
@@ -125,6 +129,7 @@ pub(crate) enum PromptSignal {
     /// the `allowing...` redraw), input closed.
     Declined {
         entry_id: String,
+        seq: u64,
         count: u64,
         observed_at: Instant,
     },
@@ -132,6 +137,7 @@ pub(crate) enum PromptSignal {
     /// answer, so it must not read as "the prompt could not ask".
     AlreadyAnswered {
         entry_id: String,
+        seq: u64,
         count: u64,
         destination: Allowance,
         observed_at: Instant,
@@ -145,6 +151,7 @@ pub(crate) enum PromptSignal {
     /// done with that destination for the rest of the session.
     Answered {
         entry_id: String,
+        seq: u64,
         count: u64,
         destination: Allowance,
         suppress_destination: bool,
@@ -159,27 +166,13 @@ impl PromptSignal {
     /// The attempt this signal is about, for the signals that name one.
     fn identity(&self) -> Option<(&str, u64)> {
         match self {
-            Self::Baselined {
-                entry_id, count, ..
-            }
-            | Self::Queued {
-                entry_id, count, ..
-            }
-            | Self::Cutting {
-                entry_id, count, ..
-            }
-            | Self::Shown {
-                entry_id, count, ..
-            }
-            | Self::Declined {
-                entry_id, count, ..
-            }
-            | Self::AlreadyAnswered {
-                entry_id, count, ..
-            }
-            | Self::Answered {
-                entry_id, count, ..
-            } => Some((entry_id, *count)),
+            Self::Baselined { entry_id, seq, .. }
+            | Self::Queued { entry_id, seq, .. }
+            | Self::Cutting { entry_id, seq, .. }
+            | Self::Shown { entry_id, seq, .. }
+            | Self::Declined { entry_id, seq, .. }
+            | Self::AlreadyAnswered { entry_id, seq, .. }
+            | Self::Answered { entry_id, seq, .. } => Some((entry_id, *seq)),
             Self::InputEnded { .. } => None,
         }
     }
@@ -250,6 +243,7 @@ pub(crate) enum DesiredState {
 /// entry is still waiting for the prompt or already shown.
 #[derive(Clone, Debug)]
 struct EntryFacts {
+    seq: u64,
     count: u64,
     first_ms: i64,
     last_ms: i64,
@@ -261,11 +255,13 @@ struct EntryFacts {
     /// check are keyed on it.
     destination: Option<Allowance>,
     offer: EntryOffer,
+    ignorable_name: Option<crate::ignores::IgnoredName>,
 }
 
 impl EntryFacts {
     fn new(entry: &RefusalEntry, destination: Option<Allowance>, offer: EntryOffer) -> Self {
         Self {
+            seq: entry.count,
             count: entry.count,
             first_ms: entry.first_ms,
             last_ms: entry.last_ms,
@@ -273,6 +269,26 @@ impl EntryFacts {
             label: sanitize(&entry.destination_cell(), MAX_LABEL_CHARS),
             destination,
             offer,
+            ignorable_name: None,
+        }
+    }
+
+    fn new_view(
+        view: &crate::refusal::AnnouncedView<'_>,
+        entry: &RefusalEntry,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+    ) -> Self {
+        Self {
+            seq: view.facts.seq,
+            count: view.announced_count,
+            first_ms: entry.first_ms,
+            last_ms: entry.last_ms,
+            kind: entry.key.kind,
+            label: sanitize(&entry.destination_cell(), MAX_LABEL_CHARS),
+            destination,
+            offer,
+            ignorable_name: view.ignorable_name.clone(),
         }
     }
 
@@ -282,16 +298,20 @@ impl EntryFacts {
     /// `kind` and `first_ms` are identity: a coalesced entry's kind and its first
     /// sighting cannot change.
     fn update(&mut self, other: Self) -> bool {
-        let changed = self.count != other.count
+        let changed = self.seq != other.seq
+            || self.count != other.count
             || self.last_ms != other.last_ms
             || self.label != other.label
             || self.offer != other.offer
-            || self.destination != other.destination;
+            || self.destination != other.destination
+            || self.ignorable_name != other.ignorable_name;
+        self.seq = other.seq;
         self.count = other.count;
         self.last_ms = other.last_ms;
         self.label = other.label;
         self.offer = other.offer;
         self.destination = other.destination;
+        self.ignorable_name = other.ignorable_name;
         changed
     }
 }
@@ -326,7 +346,7 @@ pub(crate) struct Coalescer {
     early_signals: HashMap<String, Vec<PromptSignal>>,
     /// Highest answered count per entry. A retry carries a higher count and
     /// re-arms; the same or a lower one stays answered.
-    handled_count: HashMap<String, u64>,
+    handled_seq: HashMap<String, u64>,
     /// Destinations the operator is done with (`n`/`never`), keyed on the
     /// canonical allowance the relay keys on.
     suppressed_destinations: HashSet<Allowance>,
@@ -357,7 +377,7 @@ impl Coalescer {
             notified: HashMap::new(),
             pending: HashMap::new(),
             early_signals: HashMap::new(),
-            handled_count: HashMap::new(),
+            handled_seq: HashMap::new(),
             suppressed_destinations: HashSet::new(),
             last_post_at: None,
             revision: 0,
@@ -366,10 +386,6 @@ impl Coalescer {
     }
 
     /// One refusal, as the refusal feed last reported it.
-    ///
-    /// `destination` is the canonical allowance a grant would name, when the
-    /// launcher could derive one, and `offer` is what `LiveAllowances` says a
-    /// grant could do.
     pub(crate) fn on_entry(
         &mut self,
         entry: &RefusalEntry,
@@ -377,50 +393,131 @@ impl Coalescer {
         offer: EntryOffer,
         now: Instant,
     ) {
-        if let Some(destination) = &destination
+        let facts = EntryFacts::new(entry, destination, offer);
+        self.fold_entry(entry.id.clone(), facts, now, false);
+    }
+
+    /// One announced view as the refusal feed reported it.
+    pub(crate) fn on_entry_view(
+        &mut self,
+        view: &crate::refusal::AnnouncedView<'_>,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        now: Instant,
+    ) {
+        let projected = view.row.projected(view);
+        let facts = EntryFacts::new_view(view, &projected, destination, offer);
+        self.fold_entry(projected.id.clone(), facts, now, false);
+    }
+
+    /// Reconcile one row after an ignore cutoff or lagged snapshot: a surviving
+    /// fallback view may carry a lower seq than the cut attempt, so replacement
+    /// is allowed; `None` drops the row.
+    pub(crate) fn reconcile_entry_view(
+        &mut self,
+        entry_id: &str,
+        view: Option<&crate::refusal::AnnouncedView<'_>>,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        now: Instant,
+    ) {
+        match view {
+            Some(view) => {
+                let projected = view.row.projected(view);
+                let facts = EntryFacts::new_view(view, &projected, destination, offer);
+                self.fold_entry(entry_id.to_owned(), facts, now, true);
+            }
+            None => {
+                let prior = self
+                    .pending
+                    .get(entry_id)
+                    .map(|pending| pending.facts.seq)
+                    .or_else(|| self.notified.get(entry_id).map(|entry| entry.facts.seq))
+                    .unwrap_or(0);
+                self.note_handled(entry_id, prior);
+                self.pending.remove(entry_id);
+                self.discard_through(entry_id, prior);
+                if self.notified.remove(entry_id).is_some() {
+                    self.payload_changed();
+                }
+            }
+        }
+    }
+
+    /// Back-compat alias for callers reconciling a cutoff.
+    pub(crate) fn on_ignore_cutoff(
+        &mut self,
+        entry_id: &str,
+        view: Option<&crate::refusal::AnnouncedView<'_>>,
+        destination: Option<Allowance>,
+        offer: EntryOffer,
+        now: Instant,
+    ) {
+        self.reconcile_entry_view(entry_id, view, destination, offer, now);
+    }
+
+    fn fold_entry(&mut self, entry_id: String, facts: EntryFacts, now: Instant, allow_lower: bool) {
+        if let Some(destination) = &facts.destination
             && self.suppressed_destinations.contains(destination)
         {
-            self.pending.remove(&entry.id);
-            self.discard_through(&entry.id, entry.count);
+            self.pending.remove(&entry_id);
+            self.discard_through(&entry_id, facts.seq);
             return;
         }
-        if self
-            .handled_count
-            .get(&entry.id)
-            .is_some_and(|handled| *handled >= entry.count)
+        if !allow_lower
+            && self
+                .handled_seq
+                .get(&entry_id)
+                .is_some_and(|handled| *handled >= facts.seq)
         {
-            self.pending.remove(&entry.id);
-            self.discard_through(&entry.id, entry.count);
+            self.pending.remove(&entry_id);
+            self.discard_through(&entry_id, facts.seq);
             return;
         }
-        let facts = EntryFacts::new(entry, destination, offer);
-
-        if let Some(notified) = self.notified.get_mut(&entry.id) {
+        let seq = facts.seq;
+        let destination = facts.destination.clone();
+        let offer = facts.offer;
+        if let Some(notified) = self.notified.get_mut(&entry_id) {
             if notified.facts.update(facts) {
                 self.payload_changed();
             }
             return;
         }
-        if let Some(pending) = self.pending.get_mut(&entry.id) {
-            // Not a payload change: the attempt has not been shown, so nothing
-            // is owed for it yet. The count still has to be current, because it
-            // is what decides which signals apply.
+        if let Some(pending) = self.pending.get_mut(&entry_id) {
             pending.facts.update(facts);
-            self.replay(&entry.id, entry.count);
+            self.replay(&entry_id, seq);
             return;
         }
-        if self.mode == PromptMode::Immediate || offer == EntryOffer::NotGrantableOrUnofferable {
-            self.insert_notified(entry.id.clone(), facts);
+        if self.mode == PromptMode::Immediate
+            || offer == EntryOffer::NotGrantableOrUnofferable
+            || entry_id.is_empty()
+        {
+            self.insert_notified(entry_id, facts);
             return;
         }
+        let _ = destination;
         self.pending.insert(
-            entry.id.clone(),
+            entry_id.clone(),
             PendingEntry {
                 facts,
                 disposition: AttemptDisposition::AwaitingSignal { since: now },
             },
         );
-        self.replay(&entry.id, entry.count);
+        self.replay(&entry_id, seq);
+    }
+
+    /// Record a post whose outcome is unknown (partial line timeout/error): the
+    /// entries are settled/alerted, the flood anchor moves, and the payload stays
+    /// dirty so the next pump re-posts or computes a remove.
+    pub(crate) fn on_post_unknown(&mut self, included_ids: &[String], revision: u64, at: Instant) {
+        for id in included_ids {
+            if let Some(entry) = self.notified.get_mut(id) {
+                entry.alerted = true;
+            }
+        }
+        let _ = revision;
+        self.last_post_at = Some(at);
+        self.dirty = true;
     }
 
     /// One prompt lifecycle signal.
@@ -444,35 +541,32 @@ impl Coalescer {
             }
             PromptSignal::Answered {
                 entry_id,
+                seq,
                 count,
                 destination,
                 suppress_destination,
                 ..
             } => {
-                self.on_answered(&entry_id, count, &destination, suppress_destination);
+                self.on_answered(&entry_id, seq, count, &destination, suppress_destination);
             }
             PromptSignal::AlreadyAnswered {
                 entry_id,
+                seq,
                 count,
                 destination,
                 ..
             } => {
-                self.on_already_answered(&entry_id, count, &destination);
+                self.on_already_answered(&entry_id, seq, count, &destination);
             }
             other => {
-                let Some((entry_id, count)) = other.identity().map(|(id, n)| (id.to_owned(), n))
+                let Some((entry_id, seq)) = other.identity().map(|(id, n)| (id.to_owned(), n))
                 else {
                     return;
                 };
-                match self.known_count(&entry_id) {
-                    // The entry has not been reported yet.
+                match self.known_seq(&entry_id) {
                     None => self.buffer(other),
-                    // A retry the refusal feed has not reported yet.
-                    Some(known) if count > known => self.buffer(other),
-                    // A superseded attempt: its disposition would move the
-                    // current attempt's timing (a stale `Shown` would restart the
-                    // grace, a stale `Declined` would post with none).
-                    Some(known) if count < known => {}
+                    Some(known) if seq > known => self.buffer(other),
+                    Some(known) if seq < known => {}
                     Some(_) => self.apply(other),
                 }
             }
@@ -651,6 +745,26 @@ impl Coalescer {
         }
     }
 
+    /// Exact attempt identities for the desktop first-write ticket, aligned with
+    /// the payload's included ids.
+    pub(crate) fn included_tickets(
+        &self,
+        included_ids: &[String],
+    ) -> Vec<(String, u64, Option<crate::ignores::IgnoredName>)> {
+        included_ids
+            .iter()
+            .filter_map(|id| {
+                self.notified.get(id).map(|entry| {
+                    (
+                        id.clone(),
+                        entry.facts.seq,
+                        entry.facts.ignorable_name.clone(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Record a change to what the banner shows. The one place `dirty` and
     /// [`Self::revision`] move.
     fn payload_changed(&mut self) {
@@ -726,8 +840,14 @@ impl Coalescer {
     /// answered elsewhere: it is dropped, never posted. Unlike [`Self::on_answered`]
     /// there is no deadline to compare — the answer is older than the signal — so
     /// nothing of this attempt stays owed.
-    fn on_already_answered(&mut self, entry_id: &str, count: u64, destination: &Allowance) {
-        self.note_handled(entry_id, count);
+    fn on_already_answered(
+        &mut self,
+        entry_id: &str,
+        seq: u64,
+        _count: u64,
+        destination: &Allowance,
+    ) {
+        self.note_handled(entry_id, seq);
         self.pending.remove(entry_id);
         let mut changed = self.notified.remove(entry_id).is_some();
         changed |= self.drop_destination(destination);
@@ -736,13 +856,13 @@ impl Coalescer {
         }
     }
 
-    /// Record the highest answered count for an entry.
-    fn note_handled(&mut self, entry_id: &str, count: u64) {
-        let full = self.handled_count.len() >= MAX_ENTRIES_PER_SESSION;
-        match self.handled_count.get_mut(entry_id) {
-            Some(handled) => *handled = (*handled).max(count),
+    /// Record the highest handled attempt seq for an entry.
+    fn note_handled(&mut self, entry_id: &str, seq: u64) {
+        let full = self.handled_seq.len() >= MAX_ENTRIES_PER_SESSION;
+        match self.handled_seq.get_mut(entry_id) {
+            Some(handled) => *handled = (*handled).max(seq),
             None if !full => {
-                self.handled_count.insert(entry_id.to_owned(), count);
+                self.handled_seq.insert(entry_id.to_owned(), seq);
             }
             // The same bound the refusal table keeps: a session past it has
             // already lost entries, so a count that cannot be recorded protects
@@ -764,11 +884,12 @@ impl Coalescer {
     fn on_answered(
         &mut self,
         entry_id: &str,
-        count: u64,
+        seq: u64,
+        _count: u64,
         destination: &Allowance,
         suppress_destination: bool,
     ) {
-        self.note_handled(entry_id, count);
+        self.note_handled(entry_id, seq);
         let mut changed = false;
         if suppress_destination {
             self.suppressed_destinations.insert(destination.clone());
@@ -778,7 +899,7 @@ impl Coalescer {
         let waiting_this_attempt = self
             .pending
             .get(entry_id)
-            .is_some_and(|pending| pending.facts.count <= count);
+            .is_some_and(|pending| pending.facts.seq <= seq);
         // A waiting attempt owes no post once it is answered, so removing it moves
         // nothing the banner shows (`changed` stays as it is).
         if waiting_this_attempt {
@@ -789,7 +910,7 @@ impl Coalescer {
         let showing_this_attempt = self
             .notified
             .get(entry_id)
-            .is_some_and(|notified| notified.facts.count <= count);
+            .is_some_and(|notified| notified.facts.seq <= seq);
         if showing_this_attempt && self.notified.remove(entry_id).is_some() {
             changed = true;
         }
@@ -907,14 +1028,14 @@ impl Coalescer {
     }
 
     /// The count the entry is currently known at, if it is known at all.
-    fn known_count(&self, entry_id: &str) -> Option<u64> {
+    fn known_seq(&self, entry_id: &str) -> Option<u64> {
         self.pending
             .get(entry_id)
-            .map(|pending| pending.facts.count)
+            .map(|pending| pending.facts.seq)
             .or_else(|| {
                 self.notified
                     .get(entry_id)
-                    .map(|notified| notified.facts.count)
+                    .map(|notified| notified.facts.seq)
             })
     }
 
@@ -1125,6 +1246,8 @@ mod tests {
             ignored: None,
             first_ms: 1_000,
             last_ms: 1_000 + count as i64,
+
+            ..Default::default()
         }
     }
 
@@ -1159,6 +1282,7 @@ mod tests {
                 payload,
                 included_ids,
                 revision,
+                ..
             }) => (payload, included_ids, revision),
             other => panic!("expected a post, got {other:?}"),
         }
@@ -1221,6 +1345,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E1]);
@@ -1240,6 +1366,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E1]);
@@ -1273,6 +1401,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(coalescer.next_deadline(t), None);
@@ -1296,6 +1426,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(coalescer.next_deadline(t), Some(t + CUT_BACKSTOP));
@@ -1323,6 +1455,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t + milliseconds(200),
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1352,11 +1486,15 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_prompt_signal(PromptSignal::Shown {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t + milliseconds(3_000),
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1407,6 +1545,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         // The driver drains the answer first, then polls a moment late.
         coalescer.on_prompt_signal(PromptSignal::Answered {
@@ -1415,6 +1555,8 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline,
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1442,6 +1584,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_prompt_signal(PromptSignal::Answered {
             entry_id: E1.to_owned(),
@@ -1449,6 +1593,8 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline + milliseconds(1),
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1473,12 +1619,16 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t + PROMPT_GRACE + milliseconds(1),
+
+            seq: 1,
         };
         let entry = denial(E1, "api.example.com", 1);
         let shown = |t: Instant| PromptSignal::Shown {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         };
 
         // Answer last: the entry and its visibility are known first.
@@ -1525,6 +1675,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         let state = coalescer.poll_desired(deadline, false, false);
         let (_, posted_ids, revision) = owed(state);
@@ -1535,6 +1687,8 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: deadline + milliseconds(200),
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1555,6 +1709,8 @@ mod tests {
                 destination: destination("api.example.com"),
                 suppress_destination: false,
                 observed_at: t,
+
+                seq: 1,
             };
             if answer_first {
                 coalescer.on_prompt_signal(answer.clone());
@@ -1572,6 +1728,8 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count: 2,
                 observed_at: t,
+
+                seq: 2,
             });
 
             assert_eq!(
@@ -1591,6 +1749,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1610,6 +1770,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1638,6 +1800,8 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 1),
@@ -1664,6 +1828,8 @@ mod tests {
             count: 1,
             destination: destination("api.example.com"),
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1676,6 +1842,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 2,
             observed_at: t,
+
+            seq: 2,
         });
         coalescer.on_entry(
             &denial(E1, "api.example.com", 2),
@@ -1703,6 +1871,8 @@ mod tests {
             count: 1,
             destination: destination("api.example.com"),
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(coalescer.poll_desired(t, false, false), None);
@@ -1718,6 +1888,8 @@ mod tests {
             destination: destination("API.Example.com."),
             suppress_destination: true,
             observed_at: t,
+
+            seq: 1,
         });
         // A different spelling of the same destination, as the relay would
         // canonicalize it, and a different destination that must still post.
@@ -1743,6 +1915,8 @@ mod tests {
             entry_id: E2.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         assert_eq!(posted(coalescer.poll_desired(t, false, false)), [E2]);
     }
@@ -1767,6 +1941,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         coalescer.on_prompt_signal(PromptSignal::InputEnded { observed_at: t });
 
@@ -1804,6 +1980,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -1835,6 +2013,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         // A post a moment ago must not delay the final flush.
         let (_, first_ids, revision) = owed(coalescer.on_session_end(t, false));
@@ -1867,6 +2047,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -2036,6 +2218,8 @@ mod tests {
             destination: destination("api.example.com"),
             suppress_destination: false,
             observed_at: t + milliseconds(1),
+
+            seq: 1,
         });
         assert_eq!(
             coalescer.poll_desired(t + milliseconds(1), true, false),
@@ -2186,6 +2370,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
         ack(&mut coalescer, t);
         coalescer.on_entry(
@@ -2221,6 +2407,8 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 },
             ),
             (
@@ -2229,6 +2417,8 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 },
             ),
             (
@@ -2237,6 +2427,8 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 },
             ),
             (
@@ -2245,6 +2437,8 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 },
             ),
             (
@@ -2253,6 +2447,8 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 },
             ),
         ];
@@ -2304,6 +2500,8 @@ mod tests {
             entry_id: E1.to_owned(),
             count: 1,
             observed_at: t,
+
+            seq: 1,
         });
 
         assert_eq!(
@@ -2327,6 +2525,8 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count,
                 observed_at: t + milliseconds(count),
+
+                seq: count,
             });
         }
         let buffered = coalescer
@@ -2369,12 +2569,16 @@ mod tests {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 }
             } else {
                 PromptSignal::Cutting {
                     entry_id: E1.to_owned(),
                     count: 1,
                     observed_at: t,
+
+                    seq: 1,
                 }
             });
 
@@ -2772,26 +2976,36 @@ mod tests {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+
+                    seq: plans[index].0,
                 }),
                 Some(Step::Queued) => coalescer.on_prompt_signal(PromptSignal::Queued {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+
+                    seq: plans[index].0,
                 }),
                 Some(Step::Cutting(at)) => coalescer.on_prompt_signal(PromptSignal::Cutting {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t + milliseconds(at),
+
+                    seq: plans[index].0,
                 }),
                 Some(Step::Shown(at)) => coalescer.on_prompt_signal(PromptSignal::Shown {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t + milliseconds(at),
+
+                    seq: plans[index].0,
                 }),
                 Some(Step::Declined) => coalescer.on_prompt_signal(PromptSignal::Declined {
                     entry_id: id,
                     count: plans[index].0,
                     observed_at: t,
+
+                    seq: plans[index].0,
                 }),
                 Some(Step::Answered { at, suppress }) => {
                     coalescer.on_prompt_signal(PromptSignal::Answered {
@@ -2800,6 +3014,8 @@ mod tests {
                         destination: destination(&format!("host{index}.example.com")),
                         suppress_destination: suppress,
                         observed_at: t + milliseconds(at),
+
+                        seq: plans[index].0,
                     })
                 }
                 None => coalescer.on_entry(
@@ -2858,6 +3074,8 @@ mod tests {
                 destination: destination("host0.example.com"),
                 suppress_destination: true,
                 observed_at: t + milliseconds(at),
+
+            seq: 1,
             });
             for count in 1..=retries + 1 {
                 coalescer.on_entry(
@@ -2870,6 +3088,8 @@ mod tests {
                     entry_id: entry_id(0),
                     count,
                     observed_at: t,
+
+                seq: count,
                 });
                 let state = coalescer.poll_desired(t + Duration::from_secs(3_600), false, false);
                 if let Some(DesiredState::Post { included_ids, .. }) = state {
@@ -2896,11 +3116,15 @@ mod tests {
                 entry_id: E1.to_owned(),
                 count: 1,
                 observed_at: t + milliseconds(cut_ms),
+
+            seq: 1,
             });
             coalescer.on_prompt_signal(PromptSignal::Shown {
                 entry_id: E1.to_owned(),
                 count: 1,
                 observed_at: t + milliseconds(shown_ms),
+
+            seq: 1,
             });
             coalescer.on_prompt_signal(PromptSignal::Answered {
                 entry_id: E1.to_owned(),
@@ -2908,6 +3132,8 @@ mod tests {
                 destination: destination("api.example.com"),
                 suppress_destination: false,
                 observed_at: t + milliseconds(answer_ms),
+
+            seq: 1,
             });
             let state = coalescer.poll_desired(t + Duration::from_secs(3_600), false, false);
             let posted = matches!(

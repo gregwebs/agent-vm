@@ -20,40 +20,8 @@ path = "./config/agent-vm.toml"
 source's `[[tools]]` declarations is then a launch verb — bare when the name is
 unique, otherwise as `repo:<verb>`.
 
-A repository that still ships the legacy `.agent-vm/config.toml` gets a note at
-the end of `==> tool configuration`, because that path is never read:
-
-```text
-note: /work/repo/.agent-vm/config.toml is not auto-loaded; a repository config is read only when this
-project's config sources it. To use it, review its content, move it to
-./config/agent-vm.toml, and source that file: run `agent-vm config edit`
-and add a `[[sources]]` entry for it.
-```
-
-The note does not change the exit status and appears whether the configuration
-loaded or failed. It disappears once the project config sources that path: either
-the moved `./config/agent-vm.toml` (no legacy file is left to report) or the
-legacy path itself, for a project that already sourced it. To keep a legacy
-catalog:
-
-1. review the file — it may have come from a branch you do not trust;
-2. move it to `./config/agent-vm.toml` (the note is about the legacy path, not
-   about repository configs in general);
-3. run `agent-vm config edit` in that project and add the source entry inside
-   the existing project config. A project with no config yet is created seeded
-   with the `home` source; add one table and leave the rest alone:
-
-   ```toml
-   [[sources]]
-   name = "repo"
-   path = "./config/agent-vm.toml"
-   trust = false
-   allow = false
-   ```
-
-4. answer the review the same run shows for the new `trust = false` source, or
-   run `agent-vm config approve` afterwards;
-5. run `agent-vm doctor` and confirm the verbs appear and the note is gone.
+The in-repo `.agent-vm/config.toml` is never auto-loaded; it is read only if the
+project config sources it.
 
 A `trust = false` sourced file is content-pinned before its bytes are parsed.
 A digest not already approved refuses a non-interactive launch; `config edit`
@@ -267,7 +235,7 @@ approve`.
    publishing this attempt: the bytes are read through the descriptor this run
    holds, and only after the name still verifies as reaching it. The store is
    never the editor's input, and the store's config is never written until the
-   copy has been checked for TOML, retired and misplaced keys and every
+   copy has been checked for TOML, misplaced keys and every
    `[[sources]]` entry's shape. That check needs no store, so an unparseable
    copy is refused without writing — `nothing was written`, or `nothing more was
    written; the config this run saved earlier stands` when an earlier attempt in
@@ -374,13 +342,9 @@ path = "./config/agent-vm.toml"
   written after a table header (`[network]`, `[[tools]]`, `[[sources]]`): TOML
   scopes it into that table, where nothing reads it, so the refusal names the
   header and says the line belongs above the first one.
-- **A string list is refused.** `sources = ["repo
-  ./x.toml"]` and `sources = ["home:trust ~/.config/agent-vm/config.toml"]` do
-  not load; each string entry reports the `[[sources]]` table form instead.
-  Convert `"<alias>:trust <path>"` to a table with `trust = true` (and add
-  `allow = true` if you rely on that file's top-level `image`, `mounts`,
-  `[network]` or `default_tools`), and `"<alias> <path>"` to a table without
-  attributes.
+- **Every `sources` entry must be a `[[sources]]` table.** A string entry,
+  including one in a mixed list, is refused as a non-table element with
+  `sources[N]: must be a [[sources]] table with name and path`.
 - **An omitted `sources` key** means the single implicit entry `{ name = "home",
   path = "~/.config/agent-vm/config.toml", trust = true, allow = true }`, i.e.
   exactly the behaviour before this key existed. `sources = []` sources nothing,
@@ -830,8 +794,8 @@ Copilot login, and an in-guest
 `copilot` works too. The grant belongs to the route, not to the name: a `shell`
 you declare in your user file or a source is `home:shell`/`<alias>:shell` and
 provisions only its own `tools` closure, while a **project** `shell` claims the
-bare route and receives the same grant, and `tools = ["*"]` is refused. A config
-that writes no `default_tools` gives a shell launch nothing to provision.
+bare route and receives the same grant. A config that writes no `default_tools`
+gives a shell launch nothing to provision.
 
 If you declare your own `codex` or `shell` tool in
 `~/.config/agent-vm/config.toml` or this project's config, your definition wins

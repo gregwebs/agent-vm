@@ -95,8 +95,12 @@ Built-in commands:
 `access` subcommands: `allow <ID> [--project] [--session ID]` allows one refused
 destination; `allowances [--session ID]` lists project and session allowances;
 `egress [--session ID]` shows what a running session may reach now; `ignores
-[--session ID]` lists the destinations running sessions ignore; `revoke
-<DESTINATION> [--project] [--session-only] [--session ID]` removes an allowance.
+[--session ID]` lists the destinations running sessions ignore; `ignore <ID>
+[--session ID] [--project]` stops announcing one refused destination for this
+session (in memory) and with `--project` also records it for this project;
+`unignore <DESTINATION> [--session ID] [--project|--session-only]` removes a
+session mark and/or project record; `revoke <DESTINATION> [--project]
+[--session-only] [--session ID]` removes an allowance.
 
 `config` subcommands: `show` prints the effective configuration; `diff
 [SOURCE...]` prints how pinned files changed (a source name, or `:dockerfile`
@@ -310,7 +314,7 @@ Command reference:
 ### Editing the project config (agent-vm config edit)
 
 `agent-vm config edit` opens a private copy in `$VISUAL`, `$EDITOR` or `vi`,
-checks it (TOML, retired and misplaced keys, `[[sources]]` shape) and publishes
+checks it (TOML, misplaced keys, `[[sources]]` shape) and publishes
 it only if its bytes changed; an absent config is created. A pinned source that
 still needs approval is then reviewed on a foreground terminal. There is no
 second publication path and no second consent path.
@@ -326,8 +330,8 @@ name = "repo"
 path = "./config/agent-vm.toml"
 ```
 
-The legacy `.agent-vm/config.toml` is never read either; `agent-vm doctor`
-reports it and suggests moving it. See [Sources](#sources) and
+The legacy `.agent-vm/config.toml` is never auto-loaded either; it is read only
+if the project config sources it. See [Sources](#sources) and
 [configuration](docs/operations/configuration.md#in-repo-configagent-vmtoml).
 
 ### Top-level fields
@@ -363,7 +367,7 @@ list still requires the verified read.
 | `command` | yes | the guest command to execute. Never run by `doctor` |
 | `args` | no | default argv prepended to the user's arguments unless the user passed the same flag. Not shell-split |
 | `credentials` | no | credential names this tool **requests** (`anthropic`, `openai`, `opencode-static`, `copilot`, `antigravity`, or a service authorized in `credentials.yaml`). Requests, not grants |
-| `tools` | no | other tools whose facets this launch inherits. Resolves in the same file only. Omitted means `[]`; `"*"` is refused. See [Tool references](#tool-references-are-local-to-their-file) |
+| `tools` | no | other tools whose facets this launch inherits. Resolves in the same file only. Omitted means `[]`. See [Tool references](#tool-references-are-local-to-their-file) |
 | `persist` | no | guest-`$HOME`-relative paths kept across runs under `<state>/persist/`. Absolute paths, `..` and overlapping entries are refused |
 | `env` | no | guest environment variables for this tool only. Keys may not be empty, contain `=`/whitespace/control characters, start with `MSB_`, or be `HOME`/`USER`/`LOGNAME`; values are literal |
 | `interactive_shell` | no | default `false`. When true, the user's arguments are joined into one `bash -c` command line (the shipped `shell` sets it) |
@@ -542,13 +546,6 @@ A `[[tools]]` block **is** the authorization. Declaring it makes
 - **The bare `shell` route is reserved**: a project `shell` claims it, otherwise
   the shipped fallback does. A user or sourced `shell` is `home:shell` /
   `repo:shell`.
-- **`allow_tools` is refused**, at every readable site. Every `[[tools]]`
-  declaration launches itself, so there is no allow list to keep: delete the
-  key, or set `allow = false` on a source that must supply nothing
-  automatically. Move the automatic grants you still want to `default_tools`,
-  authorize one source for a name two sources declare with `use_tools`, launch
-  one file's tool as `<alias>:<tool>`, and approve a pinned source again after
-  editing it.
 - **A shipped template is not a declaration.** Nothing compiled in is
   launchable, so a `default_tools` entry names a tool the declaring file must
   declare.
@@ -1243,13 +1240,24 @@ access allowances` lists the records. Details:
 ### Seeing what a session ignores
 
 `agent-vm access ignores [--session ID]` lists the destinations a running
-launch **adopted** from `ignore_egress`: one row per session, source and name,
-with the ports an applied grant already covers marked `moot`. It reads adoption,
-not inference — a name is listed even before anything refused it — and it is
-read-only: it opens no allowance store, writes no ignore record and changes
-nothing. Without `--session` it reports the sessions it can observe, and says so:
-a launch with neither a control socket nor a retained heartbeat is invisible, and
-a partial discovery exits 1 rather than claiming a complete answer. Details:
+launch **adopted** from `ignore_egress`, the project ignore store
+(`SOURCE=project`, `ADOPTION=adopted`) or `access ignore` (`SOURCE=session`,
+`ADOPTION=session`): one row per session, source and name, with the ports an
+applied grant already covers marked `moot`. The project join is exact by
+`record_id`: a store row the session did not adopt is `not adopted (next launch)`,
+a store row removed while a session still holds it is `adopted (forgotten in
+store; still in force)`, an unreadable store is `adopted (store unknown)`, and
+an unconfigured store is `not applicable`. `agent-vm access ignore <ID>
+[--project]` adds a session mark and, with `--project`, records it in
+`~/.config/agent-vm/ignores.json` for every next launch of the project after the
+launcher validates the row. `agent-vm access unignore <DESTINATION>` removes
+both the session mark and the project record; `--project` removes only the
+project record and `--session-only` only the session mark. None changes
+effective egress, the assembled network policy or `allowances.json`. A damaged
+or unreadable store is named once, not applied, and never rewritten. Without
+`--session` the report covers the sessions it can observe, and says so: a launch
+with neither a control socket nor a retained heartbeat is invisible, and a
+partial discovery exits 1 rather than claiming a complete answer. Details:
 [Refusals](docs/operations/refusals.md#seeing-what-a-running-session-ignored).
 
 ## Environment variables
@@ -1338,7 +1346,13 @@ and from the project log (`--session ID` narrows to one session; `--all`
 includes entries older than 24 hours). `access allow <ID> [--project]` allows
 one destination for that session, and for the project from then on with
 `--project`; `access revoke <DESTINATION>` removes an allowance. `access ignores`
-lists what running sessions ignore, before any refusal exists.
+lists what running sessions ignore, before any refusal exists. `access ignore
+<ID> [--project]` suppresses one refused destination's announcements for this
+session and, with `--project`, records it in the project ignore store for every
+next launch; `access unignore <DESTINATION> [--project|--session-only]` removes
+the session mark and/or project record. Declared ignores report their config file
+path; an ignore never changes effective egress, and an outcome that could not be
+confirmed says so and advises a fresh re-run.
 
 A direct command launched on a terminal is asked about each refusal in place;
 elsewhere the launch prints the refusal and exits. On macOS a refusal can also

@@ -902,7 +902,7 @@ pub(crate) async fn finish_sdk_return_for_tests<T>(
 
 async fn boot(
     plan: crate::launch_plan::LaunchPlan,
-    notices: &mut LaunchNotices<std::io::Stderr>,
+    notices: &mut LaunchNotices<crate::host_stdio::StderrWriter>,
 ) -> Result<i32> {
     let crate::launch_plan::BootParts {
         config,

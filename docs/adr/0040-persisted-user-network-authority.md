@@ -22,6 +22,10 @@ trigger — it is measured whenever the file is read as authority — and its la
 consults the same stored verdict through `TrustedTool`, so a tools-only file that
 failed the read still loads while its launches are refused.
 
+Amended by #958: at the root and in `[[tools]]` declarations, typed decode
+refuses `allow_tools` as an unknown field rather than by presence; other
+placements use their existing parsers.
+
 Amended by [ADR-0073](0073-host-managed-project-config.md): the project tier's
 file is measured and refused on any failure, with no presence trigger. Decision
 1's project refusals stand, and the user tier's rules — presence as the trigger,

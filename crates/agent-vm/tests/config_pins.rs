@@ -132,8 +132,9 @@ impl Harness {
 }
 
 /// The one-project body the non-interactive rows share. The source declares a
-/// tool and `allow_tools` names it, so a *successful* load would list `lint` as
-/// a verb: an exit 2 "unrecognized subcommand" can never pass for the refusal.
+/// tool, and a declaration is a launch verb, so a *successful* load would list
+/// `lint` as a verb: an exit 2 "unrecognized subcommand" can never pass for the
+/// refusal.
 fn pinned_project(allow: bool) -> String {
     format!(
         "\

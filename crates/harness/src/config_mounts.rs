@@ -2216,19 +2216,15 @@ mod tests {
         ]
     }
 
-    /// #749: a CM document declares the tools its rows launch, and no retired
-    /// key returns. Parsing the real documents is what keeps a fixture from
-    /// silently naming a verb the reader would refuse.
+    /// A CM document declares the tools its rows launch. Parsing the real
+    /// documents is what keeps a fixture from silently naming a verb the reader
+    /// would refuse.
     #[test]
     fn every_cm_document_declares_the_tools_its_rows_launch() {
         for (row, document) in documents() {
             let table: toml::Table = document
                 .parse()
                 .unwrap_or_else(|error| panic!("CM-{row}: the document is not TOML: {error}"));
-            assert!(
-                !table.contains_key("allow_tools"),
-                "CM-{row}: the retired key must not return"
-            );
             let declared: Vec<&str> = table
                 .get("tools")
                 .unwrap_or_else(|| panic!("CM-{row}: no tools"))

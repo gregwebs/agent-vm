@@ -26,6 +26,10 @@ from their own declaration), a source may contribute `default_tools` when
 `allow = true`, and the project's `use_tools` settles which source a bare
 `default_tools` name means. Decision 7's inert list no longer names a retired key.
 
+Amended by #958: #958 removes Decision 1's string-entry migration error; a
+string entry now gets the ordinary non-table diagnostic (`must be a [[sources]]
+table with name and path`). The table grammar and `allow_tools` retirement stand.
+
 Amended by [ADR-0078](0078-project-config-writer.md): `image set-default` may
 narrowly add or replace the root `image` without changing these source
 declarations or their trust/allow semantics.
@@ -87,10 +91,11 @@ duplicate lexical path, and a lexical self-source each fail with a value-free,
 actionable diagnostic that names the escaped project config path and the
 zero-based `sources[N]`.
 
-The old string form is **deliberately broken**: every string element reports the
-`[[sources]]` migration instead of being parsed. A silent upgrade would have to
-guess whether a former `:trust` source also wanted `allow`, and guessing wrong is
-either an ambient-authority grant or a silently inert file.
+The old string form is **deliberately broken**: every string element is refused
+as an ordinary non-table `sources[N]` entry rather than being parsed. A silent
+upgrade would have to guess whether a former `:trust` source also wanted `allow`,
+and guessing wrong is either an ambient-authority grant or a silently inert
+file.
 
 An omitted `sources` key still means the single implicit entry
 `{ name = "home", path = "~/.config/agent-vm/config.toml", trust = true,
@@ -286,8 +291,8 @@ different files.
 - A shared team file outside the repository can be trusted and adopted by writing
   two booleans, and a file whose top-level keys the project does not want can be
   sourced without stripping them first.
-- The `sources` syntax is a breaking config change: string lists are refused with
-  a migration error rather than silently reinterpreted.
+- The `sources` syntax is a breaking config change: string lists are refused as
+  non-table `sources[N]` entries rather than silently reinterpreted.
 - Adoption order is now a multi-file, declaration-ordered merge. It is
   deterministic and covered by named tests, because "which file supplied the
   boot image / this mount / this verb" is exactly the question a reader will ask.

@@ -99,16 +99,16 @@ fn speaks_past_egress_version(supported: Option<&[u32]>) -> bool {
         .is_some_and(|highest| highest > EGRESS_VERSION)
 }
 
-fn unsupported_answer(supported: Option<&[u32]>) -> IgnoresAnswer {
+fn unsupported_answer(supported: Option<&[u32]>, target: u32) -> IgnoresAnswer {
     let Some(versions) = supported else {
         return IgnoresAnswer::Unsupported;
     };
-    if versions.contains(&IGNORES_VERSION) {
+    if versions.contains(&target) {
         return IgnoresAnswer::Unsupported;
     }
     match versions.iter().copied().max() {
-        Some(highest) if highest < IGNORES_VERSION => IgnoresAnswer::Older,
-        Some(highest) if highest > IGNORES_VERSION => IgnoresAnswer::Newer,
+        Some(highest) if highest < target => IgnoresAnswer::Older,
+        Some(highest) if highest > target => IgnoresAnswer::Newer,
         _ => IgnoresAnswer::Unsupported,
     }
 }
@@ -507,7 +507,7 @@ fn ignores_pages_until(
                 Reply::Error {
                     code, supported, ..
                 } if code == "unsupported-version" => {
-                    return Ok(unsupported_answer(supported.as_deref()));
+                    return Ok(unsupported_answer(supported.as_deref(), IGNORES_VERSION));
                 }
                 other => {
                     return Err(anyhow::anyhow!(
@@ -557,6 +557,143 @@ fn ignores_pages_until(
             }
         }
     }
+}
+
+/// Client classification for one v5 session ignore mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MutationAnswer<T> {
+    Reached(T),
+    Older,
+    Newer,
+    Unsupported,
+    Unreachable,
+    Unknown,
+}
+
+pub(crate) type SessionIgnoreAnswer = MutationAnswer<crate::ignores::SessionIgnoreResult>;
+pub(crate) type SessionUnignoreAnswer = MutationAnswer<crate::ignores::SessionUnignoreResult>;
+
+enum MutationExchangeFailure {
+    Connect,
+    AfterWrite,
+}
+
+/// One mutation line: connect failure before any write is `Connect`; anything
+/// after the connect (write, EOF, timeout, malformed/wrong reply) is
+/// `AfterWrite`. Only a well-formed pre-apply error reply is definitive.
+fn mutation_exchange(
+    path: &Path,
+    request: serde_json::Value,
+) -> Result<std::result::Result<Reply, MutationExchangeFailure>> {
+    let connect_deadline = Deadline::after(CONNECT_TIMEOUT, TimeoutKind::Connect);
+    let mut stream = match connect(path, connect_deadline) {
+        Ok(stream) => stream,
+        Err(_) => return Ok(Err(MutationExchangeFailure::Connect)),
+    };
+    let mut line = serde_json::to_vec(&request).context("encoding the request")?;
+    line.push(b'\n');
+    let deadline = Deadline::after(MUTATION_TIMEOUT, TimeoutKind::Receipt);
+    if send_line(path, &mut stream, &line, deadline).is_err() {
+        return Ok(Err(MutationExchangeFailure::AfterWrite));
+    }
+    let answer = match read_answer_sync(path, &mut stream, deadline) {
+        Ok(answer) => answer,
+        Err(_) => return Ok(Err(MutationExchangeFailure::AfterWrite)),
+    };
+    match super::parse_reply(path, &answer) {
+        Ok(reply) => Ok(Ok(reply)),
+        Err(_) => Ok(Err(MutationExchangeFailure::AfterWrite)),
+    }
+}
+
+/// An `unsupported-version` reply carries the answering launcher's own
+/// protocol version in `v`, so it is classified from `supported` regardless of
+/// `v`. A `bad-request` is the v5 operation's rejection and needs `v: 5`.
+fn classify_pre_apply_error(
+    v: u32,
+    code: &str,
+    supported: Option<&[u32]>,
+) -> Option<PreApplyClassification> {
+    if code == "bad-request" {
+        return (v == IGNORES_VERSION).then_some(PreApplyClassification::Unsupported);
+    }
+    if code != "unsupported-version" {
+        return None;
+    }
+    Some(match unsupported_answer(supported, IGNORES_VERSION) {
+        IgnoresAnswer::Older => PreApplyClassification::Older,
+        IgnoresAnswer::Newer => PreApplyClassification::Newer,
+        _ => PreApplyClassification::Unsupported,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreApplyClassification {
+    Older,
+    Newer,
+    Unsupported,
+}
+
+fn mutation_answer<T>(
+    path: &Path,
+    request: serde_json::Value,
+    reached: impl FnOnce(Reply) -> Option<T>,
+) -> Result<MutationAnswer<T>> {
+    let reply = match mutation_exchange(path, request)? {
+        Ok(reply) => reply,
+        Err(MutationExchangeFailure::Connect) => return Ok(MutationAnswer::Unreachable),
+        Err(MutationExchangeFailure::AfterWrite) => return Ok(MutationAnswer::Unknown),
+    };
+    Ok(match reply {
+        Reply::Error {
+            v, code, supported, ..
+        } => match classify_pre_apply_error(v, &code, supported.as_deref()) {
+            Some(PreApplyClassification::Older) => MutationAnswer::Older,
+            Some(PreApplyClassification::Newer) => MutationAnswer::Newer,
+            Some(PreApplyClassification::Unsupported) => MutationAnswer::Unsupported,
+            None => MutationAnswer::Unknown,
+        },
+        other => match reached(other) {
+            Some(result) => MutationAnswer::Reached(result),
+            None => MutationAnswer::Unknown,
+        },
+    })
+}
+
+pub(crate) fn ignore_destination(
+    path: &Path,
+    row_id: &crate::refusal::RefusalId,
+    name: &crate::ignores::IgnoredName,
+    record_id: &crate::ignores::RecordId,
+) -> Result<SessionIgnoreAnswer> {
+    let request = serde_json::json!({
+        "v": IGNORES_VERSION,
+        "op": "ignore",
+        "id": row_id.as_str(),
+        "destination": name.as_str(),
+        "record_id": record_id.as_str(),
+    });
+    mutation_answer(path, request, |reply| match reply {
+        Reply::Ignore { v, result } if v == IGNORES_VERSION => Some(result),
+        _ => None,
+    })
+}
+
+pub(crate) fn unignore_destination(
+    path: &Path,
+    name: &crate::ignores::IgnoredName,
+    record_id: &crate::ignores::RecordId,
+) -> Result<SessionUnignoreAnswer> {
+    let request = serde_json::json!({
+        "v": IGNORES_VERSION,
+        "op": "unignore",
+        "destination": name.as_str(),
+        "record_id": record_id.as_str(),
+    });
+    mutation_answer(path, request, |reply| match reply {
+        Reply::Unignore { v, result } if v == IGNORES_VERSION => Some(result),
+        _ => None,
+    })
 }
 
 /// Ask one session to apply a live grant.
@@ -999,7 +1136,7 @@ mod tests {
             .collect();
         serde_json::json!({
             "reply": "ignores",
-            "v": 4,
+            "v": 5,
             "page": {
                 "session": "0a1b2c3d",
                 "generation": 0,

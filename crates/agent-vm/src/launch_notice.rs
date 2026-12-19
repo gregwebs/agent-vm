@@ -33,15 +33,9 @@ pub(crate) struct LaunchNotices<W> {
     recorded: Option<Vec<String>>,
 }
 
-impl LaunchNotices<std::io::Stderr> {
-    /// The production sink is the `Stderr` *handle*, not a `.lock()` guard:
-    /// `StderrLock<'a>` borrows for `'a` and is `!Send`, so it can neither
-    /// be a long-lived field here nor cross into the spawned update-banner
-    /// task. (Deadlock is not the concern — std's stderr lock is
-    /// reentrant-per-thread.) Each `emit` is a single `write_all`, which
-    /// takes the lock once, so nothing is lost by not holding it.
+impl LaunchNotices<crate::host_stdio::StderrWriter> {
     pub(crate) fn to_stderr() -> Self {
-        Self::new(std::io::stderr())
+        Self::new(crate::host_stdio::StderrWriter::new())
     }
 }
 
@@ -55,9 +49,9 @@ pub(crate) trait NoticeSink: std::io::Write + Send + 'static {
     fn reopened(&self) -> Self;
 }
 
-impl NoticeSink for std::io::Stderr {
+impl NoticeSink for crate::host_stdio::StderrWriter {
     fn reopened(&self) -> Self {
-        std::io::stderr()
+        crate::host_stdio::StderrWriter::new()
     }
 }
 

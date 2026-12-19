@@ -13,6 +13,10 @@ Amended by [ADR-0074](0074-flat-config-sources.md) (#734): the project config ma
 source other files; `doctor`'s legacy note is suppressed when the in-repo file is
 sourced.
 
+Amended by #958, which removes Decision 2's `doctor` legacy note and `lstat`
+probe. The in-repo path is never auto-loaded; it is read only if the project
+config sources it.
+
 Amended by [ADR-0078](0078-project-config-writer.md) (#737): the project config
 can now be written through its verified host-managed route. ADR-0078 owns the
 permanent `config.lock`, stale-save refusal and narrow root-`image` edit.

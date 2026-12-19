@@ -446,6 +446,8 @@ fn entry(
         ignored: None,
         first_ms: 0,
         last_ms: 0,
+
+        ..Default::default()
     }
 }
 
@@ -3235,7 +3237,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan, &[]);
-    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
+    let (_refusals, _id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3256,8 +3258,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     );
     let prompt = controller
         .grant_unless_answered(
-            &refusals,
-            &id,
+            &Allowance::parse(&destination).unwrap(),
             crate::allowances::AllowanceScope::Project,
             0,
         )
@@ -3281,7 +3282,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     let store = crate::allowances::StoreHandle::at_for_tests(&root.path().join("store"));
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan, &[]);
-    let (refusals, id, destination) = feed_with_refusal("203.0.113.10", 443);
+    let (_refusals, _id, destination) = feed_with_refusal("203.0.113.10", 443);
     let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
         Box::pin(async move {
             let _ = policy;
@@ -3291,8 +3292,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     controller.attach_updater(updater);
     let prompt = controller
         .grant_unless_answered(
-            &refusals,
-            &id,
+            &Allowance::parse(&destination).unwrap(),
             crate::allowances::AllowanceScope::Project,
             0,
         )
@@ -3584,10 +3584,14 @@ async fn late_authorized_prompt_grant_after_ended_attachment_records_without_que
     assert_eq!(recorder.calls(), 0);
     assert_eq!(notices.warnings().len(), 1);
 
-    let (feed_a, id_a, _) = feed_with_refusal("203.0.113.26", 443);
-    let (feed_b, id_b, _) = feed_with_refusal("198.51.100.27", 443);
+    let (_feed_a, _id_a, destination_a) = feed_with_refusal("203.0.113.26", 443);
+    let (_feed_b, _id_b, destination_b) = feed_with_refusal("198.51.100.27", 443);
     let project_result = controller
-        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 2_000)
+        .grant_unless_answered(
+            &Allowance::parse(&destination_a).unwrap(),
+            AllowanceScope::Project,
+            2_000,
+        )
         .await;
     match project_result {
         PromptGrant::Reached(GrantResult::NextLaunch {
@@ -3621,7 +3625,11 @@ async fn late_authorized_prompt_grant_after_ended_attachment_records_without_que
     assert_eq!(recorder.calls(), 0, "no updater call");
 
     let session_result = controller
-        .grant_unless_answered(&feed_b, &id_b, AllowanceScope::Session, 3_000)
+        .grant_unless_answered(
+            &Allowance::parse(&destination_b).unwrap(),
+            AllowanceScope::Session,
+            3_000,
+        )
         .await;
     assert_eq!(
         session_result,
@@ -3636,7 +3644,11 @@ async fn late_authorized_prompt_grant_after_ended_attachment_records_without_que
         "the session answer wrote no record"
     );
     let repeated = controller
-        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 4_000)
+        .grant_unless_answered(
+            &Allowance::parse(&destination_a).unwrap(),
+            AllowanceScope::Project,
+            4_000,
+        )
         .await;
     assert_eq!(repeated, PromptGrant::AnsweredElsewhere);
     assert!(controller.snapshot().session.is_empty());
@@ -4005,10 +4017,14 @@ async fn abandoned_controller_keeps_late_authorized_project_prompt_recording() {
         "row:abandonment-ignored-by-socket-revoke an abandoned controller refuses a fresh revoke"
     );
 
-    let (feed_a, id_a, _) = feed_with_refusal("203.0.113.67", 443);
-    let (feed_b, id_b, _) = feed_with_refusal("198.51.100.68", 443);
+    let (_feed_a, _id_a, destination_a) = feed_with_refusal("203.0.113.67", 443);
+    let (_feed_b, _id_b, destination_b) = feed_with_refusal("198.51.100.68", 443);
     let project_result = controller
-        .grant_unless_answered(&feed_a, &id_a, AllowanceScope::Project, 2_000)
+        .grant_unless_answered(
+            &Allowance::parse(&destination_a).unwrap(),
+            AllowanceScope::Project,
+            2_000,
+        )
         .await;
     match project_result {
         PromptGrant::Reached(GrantResult::NextLaunch {
@@ -4027,7 +4043,11 @@ async fn abandoned_controller_keeps_late_authorized_project_prompt_recording() {
     assert!(controller.snapshot().session.is_empty());
     assert!(controller.snapshot().project.is_empty());
     let session_result = controller
-        .grant_unless_answered(&feed_b, &id_b, AllowanceScope::Session, 3_000)
+        .grant_unless_answered(
+            &Allowance::parse(&destination_b).unwrap(),
+            AllowanceScope::Session,
+            3_000,
+        )
         .await;
     assert_eq!(
         session_result,
@@ -4595,7 +4615,7 @@ async fn revoke_record_survives_connection_abort_and_keeps_op_lock() {
             .ingest(&refusal, &mut dirty, crate::refusal::feed::now_ms())
             .is_some()
     );
-    let refusal_id = refusals.snapshot().entries[0].id.clone();
+    let _refusal_id = refusals.snapshot().entries[0].id.clone();
 
     let mut gate = controller.arm_writer_gate_for_tests(WriterKind::Forget);
     let probe = controller.observe_revoke_record_for_tests();
@@ -4628,13 +4648,10 @@ async fn revoke_record_survives_connection_abort_and_keeps_op_lock() {
     let mut pending = controller.observe_prompt_lock_pending_for_tests();
     let mut prompting = tokio::spawn({
         let controller = Arc::clone(&controller);
-        let refusals = Arc::clone(&refusals);
-        let refusal_id = refusal_id.clone();
         async move {
             controller
                 .grant_unless_answered(
-                    &refusals,
-                    &refusal_id,
+                    &destination,
                     AllowanceScope::Project,
                     crate::refusal::feed::now_ms(),
                 )

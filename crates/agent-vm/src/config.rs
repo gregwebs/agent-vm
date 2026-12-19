@@ -46,9 +46,9 @@
 //! required `name` and `path` and optional `trust` (default `false`) and `allow`
 //! (default `false`). An omitted key means the single implicit
 //! `{ name = "home", path = "~/.config/agent-vm/config.toml", trust = true,
-//! allow = true }`; an explicit list — `[]` included — replaces it. The old
-//! `sources = ["<alias>[:trust] <path>"]` string syntax is rejected with a
-//! migration error (a deliberate breaking change).
+//! allow = true }`; an explicit list — `[]` included — replaces it. Every entry
+//! must be a `[[sources]]` table; any non-table entry (including a string) is
+//! refused as `sources[N]: must be a [[sources]] table with name and path`.
 //!
 //! Sourcing is flat (only the project config may declare `sources`). `trust` and
 //! `allow` are independent: `trust` means the file's route is host-controlled and
@@ -420,8 +420,7 @@ impl ConfigReport {
         &self.project
     }
 
-    /// What the project config sourced, so `doctor` can render the source list and
-    /// decide whether the legacy in-repo notice still applies (ADR-0074).
+    /// What the project config sourced, so `doctor` can render the source list.
     pub(crate) fn sources(&self) -> &SourcesReport {
         &self.sources
     }
@@ -814,14 +813,14 @@ impl std::fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-/// The name the built-in `shell` fallback claims, and the one tool name whose
-/// omitted `tools` defaults to the wildcard. One const so the catalog's
-/// fallback and the `tools` default cannot drift apart.
+/// The name the built-in `shell` fallback claims, and the bare route that
+/// receives the `default_tools` grant. One const so the catalog's fallback and
+/// the bare-route check cannot drift apart.
 pub(crate) const SHELL_TOOL_NAME: &str = "shell";
 
-/// The reserved wildcard spelling in `tools = [...]`. Also rejected as a tool
-/// *name* ([`validate_name`]) so the wildcard is unambiguous rather than merely
-/// conventional.
+/// `*` is reserved as a tool *name* so a leftover `tools = ["*"]` (the wildcard
+/// #749 removed) can never resolve to a declared tool and always fails as an
+/// unresolved reference.
 const ALL_TOOLS_WILDCARD: &str = "*";
 
 /// The verbs a launch actually offers, in chain order: the resolved merge
@@ -1477,22 +1476,6 @@ impl SourcesReport {
     pub(crate) fn entries(&self) -> &[SourceReport] {
         &self.entries
     }
-
-    /// The paths the project config **explicitly listed**, which is all that may
-    /// suppress `doctor`'s legacy in-repo notice (ADR-0074 D9).
-    ///
-    /// Empty for implicit sourcing, so an in-repo symlink pointing at the user
-    /// config never hides the notice when no project config exists.
-    pub(crate) fn listed_files(&self) -> Vec<&Path> {
-        match self.sourcing {
-            crate::config_sources::Sourcing::Implicit => Vec::new(),
-            crate::config_sources::Sourcing::Listed => self
-                .entries
-                .iter()
-                .filter_map(|entry| entry.tier.path())
-                .collect(),
-        }
-    }
 }
 
 /// Which top-level adoptable keys were declared by an `allow = false` source
@@ -1589,6 +1572,20 @@ pub(crate) enum ToolOrigin {
         alias: crate::config_sources::SourceAlias,
         file: PathBuf,
     },
+}
+
+impl ToolOrigin {
+    /// The source label shared by `doctor` and session-ignore replies.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::BuiltIn => "built-in".to_owned(),
+            Self::User(file) => format!("user:{}", crate::one_line::path(file)),
+            Self::Project(file) => format!("project:{}", crate::one_line::path(file)),
+            Self::Source { alias, file } => {
+                format!("sourced:{alias}:{}", crate::one_line::path(file))
+            }
+        }
+    }
 }
 
 /// One validated tool definition. All fields are private; readers use the
@@ -3585,57 +3582,6 @@ fn decode_raw_config(path: &Path, text: &str) -> Result<RawConfig> {
     toml::from_str(text).map_err(|error| deserialize_error(path, text, &error))
 }
 
-/// The keys #749 retired. Each is refused by **presence** at every readable site,
-/// after the document parses and the route/pin gates pass, and before any typed
-/// decode — so a malformed value is refused as a retired key rather than reported
-/// as a schema error, and a file that never loads never reaches one.
-///
-/// `use_tools` is not here: it is a live key, refused where it does not belong
-/// (every non-project tier) by [`validate_use_tools`], not as a retired one.
-const RETIRED_KEYS: [&str; 1] = ["allow_tools"];
-
-/// The migration sentence, shared by every site so no reader invents its own.
-///
-/// There is no equivalent launch allow list to migrate to, so the text says what
-/// to delete and then names the whole replacement in the order a user meets it
-/// (#749 E9): the automatic grants move to `default_tools`, a source conflict is
-/// settled by `use_tools`, one file's tool is reached by its qualified
-/// `<alias>:<tool>` verb, and a changed pinned source is approved again.
-const RETIRED_KEY_MIGRATION: &str = "allow_tools is retired: every [[tools]] declaration is \
-     launchable, so there is no launch allow list to replace it. Delete the key, or set allow = \
-     false on a source that must supply nothing automatically; move the automatic grants you \
-     still want to default_tools = [...] before the first table header (the shell always gets \
-     them, a direct command only when you write the key); settle a bare name two sources \
-     declare with use_tools in the project config; launch one file's tool as <alias>:<tool>; \
-     and after editing a pinned source, approve its changed bytes again";
-
-/// Refuse a retired key at any readable site (#749 B/F2).
-///
-/// Placement comes from [`crate::config_schema::misplaced_key`], the one
-/// classifier the writer also reads: this is the reader's policy, and the writer
-/// keeps its own (ADR-0078). Nothing from the file is echoed but the site's
-/// canonical spelling.
-fn refuse_retired_keys(document: &toml::Table, path: &Path) -> Result<()> {
-    for key in RETIRED_KEYS {
-        let Some(site) = crate::config_schema::misplaced_key(document, key) else {
-            continue;
-        };
-        let placement = match site {
-            crate::config_schema::Site::Root => String::new(),
-            site => format!(" ({})", site_placement(site)),
-        };
-        let at = match site {
-            crate::config_schema::Site::Root => key.to_owned(),
-            site => format!("{key} at {}", site.label()),
-        };
-        return Err(anyhow!(
-            "config: {}: {at}: {RETIRED_KEY_MIGRATION}{placement}",
-            crate::one_line::quoted_path(path)
-        ));
-    }
-    Ok(())
-}
-
 /// ADR-0087 R2: only the project config may declare a launch build.
 ///
 /// Read off the parsed root table's **presence**, before typed decoding, so
@@ -3711,14 +3657,11 @@ fn site_placement(site: crate::config_schema::Site) -> &'static str {
 
 /// The top-level keys whose meaning is lost the moment a `[table]` header
 /// swallows them: `sources`. It is read from the document's root only, so a later
-/// assignment is a different key to every reader. `allow_tools` used to be the
-/// second; #749 refuses it everywhere by placement instead (see
-/// [`refuse_retired_keys`]).
+/// assignment is a different key to every reader.
 const ORDER_SENSITIVE_TOP_LEVEL: [&str; 1] = ["sources"];
 
 /// A top-level key written after a table header becomes a member of that table,
-/// where no reader looks for it, so the file silently sources nothing — or
-/// authorizes nothing.
+/// where no reader looks for it, so the file silently sources nothing.
 ///
 /// The document is only syntax-checked: a `sources` member is a *shape* no tool
 /// and no `[network]` setting can legally have, so finding one is proof of the
@@ -3957,9 +3900,6 @@ fn read_default_user_source(
     budget.charge(path, read.bytes().len())?;
     check_not_self_source(project, read.identity(), entry)?;
     let (text, document) = parse_toml_table(path, read.bytes())?;
-    // Before the ADR-0040 verdict: a retired key is told what to delete, even
-    // when the file would also fail the verified read.
-    refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
     // Authority is decided by the *presence* of an authority-bearing field, from
@@ -4438,7 +4378,6 @@ impl std::error::Error for RevisionConflict {}
 /// error, which is what makes them `saved-but-unloadable` rather than pre-save
 /// refusals (`config edit`).
 fn check_project_document(path: &Path, document: &toml::Table) -> Result<()> {
-    refuse_retired_keys(document, path)?;
     refuse_misplaced_root_only_keys(document, path)?;
     refuse_image_with_dockerfile(document, path)?;
     // `[network]` is checked for a misplaced `sources` here: the project config
@@ -4470,7 +4409,7 @@ fn refuse_image_with_dockerfile(document: &toml::Table, path: &Path) -> Result<(
 /// decided without a store?
 ///
 /// `agent-vm config edit` calls this on its buffer before it publishes anything.
-/// It checks TOML validity, the retired and misplaced-key rules and the declared
+/// It checks TOML validity, the misplaced-key rules and the declared
 /// `[[sources]]` shape — the same pure helpers, and the same decoder
 /// ([`declared_sources`]), that the loader uses — and nothing that needs a
 /// revision, a route or an approval. Everything else is deliberately post-save:
@@ -4541,7 +4480,6 @@ fn read_trusted_source(
         .map_err(|error| safe_anyhow_error("reading", path, &error))?;
     budget.charge(path, bytes.len())?;
     let (text, document) = parse_toml_table(path, &bytes)?;
-    refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
     if document.contains_key("sources") {
@@ -4600,7 +4538,6 @@ fn read_source_tier(
         }
         config_authority::ContentApproval::Approved(approved) => {
             let (text, document) = parse_toml_table(path, approved.bytes())?;
-            refuse_retired_keys(&document, path)?;
             refuse_misplaced_root_only_keys(&document, path)?;
             refuse_non_project_dockerfile(&document, path)?;
             if document.contains_key("sources") {
@@ -5797,7 +5734,6 @@ fn builtin_raw_config(text: &str) -> Result<RawConfig> {
     // sourcing by presence first, then the authority refusal, then the placement
     // diagnostics, and only then the typed decode.
     let (text, document) = parse_toml_table(path, text.as_bytes())?;
-    refuse_retired_keys(&document, path)?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
     if document.contains_key("sources") {
@@ -6554,11 +6490,10 @@ struct ResolvedFacets {
 /// ```
 ///
 /// where `tools(t)` names retained definitions in `t`'s **tool reference scope** —
-/// the one configuration file that declares `t` — and a `"*"` entry expands to
-/// every definition in that scope, hidden ones included. Providers, credential
-/// names, `persist` paths, mount declarations, tool environment and
-/// `network_requests` are six facets folded over *one* visited mask, so they
-/// cannot disagree about what a launch provisions (#749 AC2/AC3).
+/// the one configuration file that declares `t`, hidden definitions included.
+/// Providers, credential names, `persist` paths, mount declarations, tool
+/// environment and `network_requests` are six facets folded over *one* visited
+/// mask, so they cannot disagree about what a launch provisions (#749 AC2/AC3).
 ///
 /// Every retained definition's explicit references are checked first, *including*
 /// definitions no launch verb reaches: a dangling reference is an error in the
@@ -6839,7 +6774,7 @@ fn fold_env_and_requests(
             network_requests = network_requests.union(tool.network_requests());
         }
         for name in tool.ignore_egress().iter() {
-            ignore_egress.insert_first(name, tool.name());
+            ignore_egress.insert_first(name, tool.name(), tool.origin());
         }
     }
     OrderedFacets {
@@ -6917,16 +6852,14 @@ fn closure_definitions<'a>(
 }
 
 /// One retained definition's closure: which arena positions a launch of `start`
-/// visits, as a visited-position mask. The least fixed point of `tools`, with `"*"`
-/// closing over every definition in the declaring tool's own reference scope. A
+/// visits, as a visited-position mask. The least fixed point of `tools`. A
 /// cycle is harmless rather than an error: `visited` admits each definition at
-/// most once, so the walk terminates at the fixed point. (`shell`'s wildcard
-/// necessarily includes `shell` itself.)
+/// most once, so the walk terminates at the fixed point.
 ///
-/// Isolation comes from the two lookups: the wildcard measures the scope pair, and
-/// a named edge uses the exact `(origin, name)` key with no bare-name retry. After
-/// that exact lookup the scope measurement on a named edge is redundant; it stays
-/// as local defence so an index built wrong cannot silently cross tiers.
+/// Isolation comes from the lookup: a named edge uses the exact
+/// `(origin, name)` key with no bare-name retry. After that exact lookup the
+/// scope measurement on a named edge is redundant; it stays as local defence so
+/// an index built wrong cannot silently cross tiers.
 fn launch_closure(
     tools: &[Tool],
     index: &ScopedToolIndex<'_>,
@@ -6975,9 +6908,7 @@ fn launch_closure(
 /// `egress_sets` is the sixth (#511) and is reserved for the same reason: a
 /// `[network]` table written after `[egress_sets]` would become a set named
 /// `network` that grants nothing. `sources` (#734) is reserved for the same
-/// reason. `allow_tools` is not a field any more (#749), so it is not in this
-/// list: the retired-key gate refuses it at every readable site, a set name
-/// included ([`crate::config_schema::misplaced_key`]).
+/// reason.
 ///
 /// Held here rather than in `config_mounts` because this module owns the schema the
 /// names come from: the test beside `RawConfig` proves each one is still accepted at
@@ -7086,7 +7017,7 @@ struct RawConfig {
     /// Project config only (ADR-0076): the `[[sources]]` tables this project
     /// reads. Every other tier refuses the key by presence (flat sourcing, S2).
     /// Untyped at this seam so a non-array or a string entry reaches
-    /// `config_sources`'s migration diagnostics, after the project file's
+    /// `config_sources`'s shape diagnostics, after the project file's
     /// verified read.
     #[serde(default)]
     sources: Option<toml::Value>,
@@ -7126,11 +7057,9 @@ struct RawTool {
     args: Vec<String>,
     #[serde(default)]
     credentials: Vec<String>,
-    /// `None` (omitted) is **not** the same as `Some(vec![])`: omitted defaults
-    /// by name (`["*"]` for `shell`, `[]` otherwise), while an explicit
-    /// `tools = []` always means "no other tools" — including for `shell`.
-    /// No `#[serde(default)]`: serde already treats an `Option` field as
-    /// optional, and the attribute would read as load-bearing.
+    /// An omitted list and `tools = []` both mean "no other tools". No
+    /// `#[serde(default)]`: serde already treats an `Option` field as optional,
+    /// and the attribute would read as load-bearing.
     tools: Option<Vec<String>>,
     #[serde(default)]
     persist: Vec<String>,
@@ -7340,7 +7269,7 @@ impl ToolNameRejection {
                 "name must not contain ':' (':' separates a source alias from a tool name)"
             }
             Self::Dots => "name must not be `.` or `..`",
-            Self::Wildcard => "name `*` is reserved: it is the wildcard in a tool's `tools` list",
+            Self::Wildcard => "name `*` is reserved; it cannot name a tool",
             // `run` is reserved for the direct runner, and a generic "reserved"
             // message would leave the user with no migration path (issue #398).
             // This precedes the set check so the rename advice is specific.
@@ -7496,10 +7425,8 @@ fn validate_credentials(
 /// [`resolve_provisioning`], so that a reference error can be a deferred catalog
 /// error (a readable `image` survives it) rather than a load failure.
 ///
-/// #749 retired the `"*"` wildcard and the shell's implicit one: a tool's list
-/// names the tools in its own file, and automatic grants belong to
-/// `default_tools`. The refusal names that replacement, because a user who wrote
-/// `*` wanted provisioning, not a syntax lesson.
+/// A tool's list names the tools in its own file; automatic grants belong to
+/// `default_tools`.
 fn validate_tool_refs(
     raw: Option<Vec<String>>,
     origin: &ToolOrigin,
@@ -7511,19 +7438,6 @@ fn validate_tool_refs(
     };
     let mut names = Vec::with_capacity(raw.len());
     for (position, entry) in raw.into_iter().enumerate() {
-        if entry == ALL_TOOLS_WILDCARD {
-            return Err(tool_error(
-                origin,
-                index,
-                name,
-                format!(
-                    "tools[{position}]: `*` is retired: a `tools` list names the tools in this \
-                     file, so write their names — or, for what a launch should be provisioned \
-                     with automatically, a top-level default_tools = [...] before the first table \
-                     header"
-                ),
-            ));
-        }
         if entry.is_empty() {
             return Err(tool_error(
                 origin,
@@ -9927,9 +9841,9 @@ mod tests {
         );
     }
 
-    /// #396 AC-shell: a declared shell's omitted `tools` is the existing wildcard
-    /// (so it inherits same-tier mounts), `tools = []` suppresses only the
-    /// inheritance, and the built-in fallback is a scope of its own.
+    /// #396 AC-shell: a declared shell's omitted `tools` is the same empty list
+    /// as `tools = []`, so it inherits no same-tier mounts; the built-in
+    /// fallback is a scope of its own.
     #[test]
     fn shell_mount_closure_distinguishes_omitted_empty_and_fallback() {
         let declared = |shell_tail: &str| {
@@ -10781,20 +10695,31 @@ mod tests {
             "name = \"t\"\ncommand = \"t\"\nignore_egress = [\"Quiet.Example.\", \"b.example\"]\n",
         );
         let expected = ignores(&[("quiet.example", "t"), ("b.example", "t")]);
+        let labels = |set: &DeclaredIgnores| -> Vec<(String, String)> {
+            set.iter()
+                .map(|(name, ignore)| (name.as_str().to_owned(), ignore.tool.clone()))
+                .collect()
+        };
 
         // The user tier.
         let fixture = Fixture::new();
         fixture.user(&body);
         let loaded_report = fixture.load().unwrap();
         let catalog = loaded_report.catalog().unwrap();
-        assert_eq!(entry_of(catalog, "t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(catalog, "t").ignore_egress()),
+            labels(&expected)
+        );
 
         // The project tier.
         let fixture = Fixture::new();
         fixture.project(&body);
         let loaded_report = fixture.load().unwrap();
         let catalog = loaded_report.catalog().unwrap();
-        assert_eq!(entry_of(catalog, "t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(catalog, "t").ignore_egress()),
+            labels(&expected)
+        );
 
         // The sourced tier, which is the one a repository can carry. Pinned
         // rather than trusted: a trusted path may not live in the checkout, and
@@ -10805,7 +10730,10 @@ mod tests {
             .with_project(&sources_block(&[&format!("repo:allow {}", repo.display())]))
             .unwrap();
         let catalog = report.catalog().unwrap();
-        assert_eq!(entry_of(catalog, "repo:t").ignore_egress(), &expected);
+        assert_eq!(
+            labels(entry_of(catalog, "repo:t").ignore_egress()),
+            labels(&expected)
+        );
 
         // Every tier reports a bad entry by field name and raw index.
         let bad = tool(
@@ -10897,14 +10825,20 @@ mod tests {
         ));
         let loaded_report = fixture.load().unwrap();
         let catalog = loaded_report.catalog().unwrap();
+        let labels = |set: &DeclaredIgnores| -> Vec<(String, String)> {
+            set.iter()
+                .map(|(name, ignore)| (name.as_str().to_owned(), ignore.tool.clone()))
+                .collect()
+        };
+        let expected = ignores(&[("x.example", "child"), ("y.example", "child")]);
         assert_eq!(
-            entry_of(catalog, "parent").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            labels(entry_of(catalog, "parent").ignore_egress()),
+            labels(&expected),
             "a member's ignores reach the tool that provisions it"
         );
         assert_eq!(
-            entry_of(catalog, "shell").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "child")]),
+            labels(entry_of(catalog, "shell").ignore_egress()),
+            labels(&expected),
             "and the shell affordance through `default_tools`"
         );
         for name in ["parent", "shell"] {
@@ -10927,8 +10861,8 @@ mod tests {
         let loaded_report = fixture.load().unwrap();
         let catalog = loaded_report.catalog().unwrap();
         assert_eq!(
-            entry_of(catalog, "parent").ignore_egress(),
-            &ignores(&[("x.example", "child"), ("y.example", "parent")])
+            labels(entry_of(catalog, "parent").ignore_egress()),
+            labels(&ignores(&[("x.example", "child"), ("y.example", "parent")]))
         );
     }
 
@@ -11529,16 +11463,11 @@ mod tests {
     #[test]
     fn the_candidate_check_refuses_every_static_shape_it_names() {
         let f = SourcesFixture::new();
-        let rows: [(&str, &str, &str); 10] = [
+        let rows: [(&str, &str, &str); 9] = [
             (
                 "invalid TOML",
                 "[[sources]\nname = \"repo\"\n",
                 "invalid TOML",
-            ),
-            (
-                "a retired key",
-                "allow_tools = []\n",
-                "allow_tools is retired",
             ),
             (
                 "a misplaced root-only key",
@@ -11596,7 +11525,6 @@ mod tests {
         let f = SourcesFixture::new();
         for (label, body) in [
             ("invalid TOML", "[[sources]\nname = \"repo\"\n"),
-            ("a retired key", "allow_tools = []\n"),
             (
                 "a misplaced root-only key",
                 "[network]\nallow_lan = true\ndefault_tools = []\n",
@@ -13263,7 +13191,7 @@ args = 7
     }
 
     /// **T3 / §A1.** The synthesized fallback `shell` (BuiltIn) is the only
-    /// BuiltIn tool under a custom catalog, so its wildcard closes over itself
+    /// BuiltIn tool under a custom catalog, so its scope closes over itself
     /// alone and it provisions nothing.
     #[test]
     fn the_fallback_shell_under_a_custom_catalog_provisions_nothing() {
@@ -13301,12 +13229,12 @@ args = 7
     }
 
     /// **T3 / §A1, the review's B3 inverted.** A project tool must **not** widen
-    /// the user's wildcard `shell`: with each file scoped to itself, a project
+    /// the user's `shell`: with each file scoped to itself, a project
     /// `credentials = ["copilot"]` cannot reach the user's shell. The user's
-    /// shell also declares no `credentials`, and its `"*"` closes over its own
-    /// file — which declares only `shell` itself — so the exact provisioned set
-    /// is empty (review M1: the old `!contains(Copilot)` assertion passed for
-    /// both `{}` and the pre-change `{anthropic, openai, opencode-static}`).
+    /// shell also declares no `credentials` and an omitted `tools` list, so the
+    /// exact provisioned set is empty (review M1: the old `!contains(Copilot)`
+    /// assertion passed for both `{}` and the pre-change `{anthropic, openai,
+    /// opencode-static}`).
     #[test]
     fn a_project_tool_does_not_widen_the_users_wildcard_shell() {
         let fixture = Fixture::new();
@@ -13337,19 +13265,6 @@ args = 7
     /// file or declaration index is the regression this catches).
     #[test]
     fn tools_validation_rejects_the_malformed_shapes() {
-        // `*` is retired in any shape, alone or mixed, and the refusal names the
-        // working replacement (#749). A valid named list is the control, below.
-        for body in [
-            "[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"*\", \"claude\"]\n",
-            "[[tools]]\nname = \"t\"\ncommand = \"t\"\ntools = [\"*\"]\n",
-        ] {
-            let fixture = Fixture::new();
-            fixture.user(body);
-            let rendered = format!("{:#}", fixture.load().unwrap_err());
-            assert!(rendered.contains("`*` is retired"), "{body}: {rendered}");
-            assert!(rendered.contains("default_tools"), "{body}: {rendered}");
-        }
-
         // A dangling name in the *user* tier: the full string.
         let fixture = Fixture::new();
         fixture
@@ -16247,10 +16162,10 @@ project config before trusting the file (fixing the mode does not establish auth
             }
         }
 
-        /// **P2b.** A declared `shell`'s omitted `tools` is exactly its own tier's
-        /// declared union; an explicit `[]` is its own definition only. A project
-        /// declaration of the same name is a shadowed target, not something the
-        /// user wildcard sweeps in.
+        /// **P2b.** A declared `shell`'s omitted `tools` is the same empty list
+        /// as an explicit `[]`, so its facets are its own declaration's only. A
+        /// project declaration of the same name is a shadowed target the user
+        /// shell does not reach.
         #[test]
         fn a_declared_shell_provisions_only_its_own_list(
             credentials in proptest::collection::vec(proptest::collection::vec(0u8..4, 0..3), 2..5),
@@ -17021,10 +16936,6 @@ project config before trusting the file (fixing the mode does not establish auth
         assert!(entries[0].is_trusted());
         assert!(entries[0].is_allowed());
         assert_eq!(entries[0].tier().path(), Some(f.user_config().as_path()));
-        assert!(
-            report.sources().listed_files().is_empty(),
-            "an implicit source may not suppress the legacy notice"
-        );
     }
 
     /// V6 (AC4): a missing `home:trust` file is absent, not an error — with no
@@ -17830,166 +17741,21 @@ project config before trusting the file (fixing the mode does not establish auth
         }
     }
 
-    // -- #749: the retired key, refused in every readable tier ----------------
-
-    /// The migration sentence `allow_tools` is refused with, byte for byte. A
-    /// retired key has no replacement, so the refusal must say so once and send
-    /// the reader to the one decision that still exists (`allow = false`).
-    const RETIRED_MIGRATION: &str = "allow_tools is retired: every [[tools]] declaration is \
-         launchable, so there is no launch allow list to replace it. Delete the key, or set \
-         allow = false on a source that must supply nothing automatically; move the automatic \
-         grants you still want to default_tools = [...] before the first table header (the shell \
-         always gets them, a direct command only when you write the key); settle a bare name two \
-         sources declare with use_tools in the project config; launch one file's tool as \
-         <alias>:<tool>; and after editing a pinned source, approve its changed bytes again";
-
-    /// #749: the default user config refuses the retired key, and the migration
-    /// wins over ADR-0040's dotfile refusal — the reader is told what to do with
-    /// the key, not what is wrong with the link, because the key is going away.
+    /// #958: `allow_tools` is an ordinary unknown root key, refused by the
+    /// typed schema decode rather than a custom gate.
     #[test]
-    fn allow_tools_is_refused_in_the_default_user_config() {
+    fn allow_tools_is_refused_as_an_unknown_key() {
         let f = Fixture::new();
-        let error = f.user("allow_tools = []\n").load().unwrap_err().to_string();
-        assert_eq!(
-            error,
-            format!("config: {:?}: allow_tools: {RETIRED_MIGRATION}", f.user)
-        );
-
-        let f = Fixture::new();
-        let error = f
-            .symlinked_user("allow_tools = [\"t\"]\n[[tools]]\nname = \"t\"\ncommand = \"t\"\n")
+        let error = format!("{:#}", f.project("allow_tools = []\n").load().unwrap_err());
+        assert!(error.contains("invalid TOML or tool schema"), "{error}");
+        f.project("")
             .load()
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            format!("config: {:?}: allow_tools: {RETIRED_MIGRATION}", f.user)
-        );
-    }
+            .expect("a keyless project config loads");
 
-    /// #749: the project config refuses the retired key by presence, including
-    /// an empty list and a malformed value: there is nothing left to parse.
-    #[test]
-    fn allow_tools_is_refused_in_the_project_config() {
-        for body in ["allow_tools = []\n", "allow_tools = 7\n"] {
-            let f = Fixture::new();
-            let error = f.project(body).load().unwrap_err().to_string();
-            assert_eq!(
-                error,
-                format!("config: {:?}: allow_tools: {RETIRED_MIGRATION}", f.project),
-                "{body}"
-            );
-        }
-    }
-
-    /// #749: a `trust = true` source refuses the retired key too. Its read is
-    /// unconditional, so this fires before its tools are decoded.
-    #[test]
-    fn allow_tools_is_refused_in_a_trusted_source() {
-        let f = SourcesFixture::new();
-        let path = f.base().join("one.toml");
-        fs::write(&path, "allow_tools = []\n").unwrap();
-        let error = format!(
-            "{:#}",
-            f.with_project(&source_table("one", &path, true, true))
-                .unwrap_err()
-        );
-        assert_eq!(
-            error,
-            format!("config: {:?}: allow_tools: {RETIRED_MIGRATION}", path)
-        );
-    }
-
-    /// #749: an approved pinned source refuses the retired key after its bytes
-    /// are approved and before typed decode; an unapproved one is never parsed,
-    /// so it still reports pending and says nothing about its keys.
-    #[test]
-    fn allow_tools_is_refused_in_an_approved_pinned_source() {
-        let f = SourcesFixture::new();
-        let path = f.base().join("repo.toml");
-        fs::write(&path, "allow_tools = []\n").unwrap();
-        let project = source_table("repo", &path, false, true);
-
-        f.write_project(&project);
-        let error = f
-            .load_unapproved()
-            .expect_err("unapproved bytes are pending");
-        assert!(
-            error
-                .downcast_ref::<crate::config_pins::UnapprovedSources>()
-                .is_some(),
-            "an unapproved source must stay pending, not reach a migration message: {error:#}"
-        );
-
-        let error = format!("{:#}", f.load().expect_err("approved bytes refuse the key"));
-        assert_eq!(
-            error,
-            format!("config: {:?}: allow_tools: {RETIRED_MIGRATION}", path)
-        );
-    }
-
-    /// #749: the embedded catalog refuses the retired key through the same
-    /// two-stage read, naming the built-in file it was read from.
-    #[test]
-    fn allow_tools_is_refused_in_the_embedded_defaults() {
-        let error = format!(
-            "{:#}",
-            builtin_raw_config("allow_tools = []\n")
-                .err()
-                .expect("the shipped templates refuse it")
-        );
-        assert_eq!(
-            error,
-            format!("config: \"default-tools.toml\": allow_tools: {RETIRED_MIGRATION}")
-        );
-    }
-
-    /// #749: the refusal is placement-aware at every readable site. A misplaced
-    /// key that no reader looks at is refused by the site it landed in, never by
-    /// the typed schema's generic sentence.
-    #[test]
-    fn allow_tools_is_refused_at_every_placement() {
-        for (body, site) in [
-            (
-                "[[tools]]\nname = \"t\"\ncommand = \"t\"\nallow_tools = []\n",
-                "allow_tools at tools[0]: ",
-            ),
-            (
-                "[[sources]]\nname = \"repo\"\npath = \"x.toml\"\nallow_tools = []\n",
-                "allow_tools at sources[0]: ",
-            ),
-            (
-                "[network]\nallow_lan = true\nallow_tools = []\n",
-                "allow_tools at [network]: ",
-            ),
-        ] {
-            let f = Fixture::new();
-            let error = f.project(body).load().unwrap_err().to_string();
-            assert!(
-                error.contains(&format!(
-                    "config: {:?}: {site}{RETIRED_MIGRATION}",
-                    f.project
-                )),
-                "{body}: {error}"
-            );
-        }
-        for (body, site) in [
-            (
-                "[mount_sets.one]\nallow_tools = []\n",
-                "allow_tools at [mount_sets] definition 0: ",
-            ),
-            (
-                "[egress_sets.one]\nallow_tools = []\n",
-                "allow_tools at [egress_sets] definition 0: ",
-            ),
-        ] {
-            let f = Fixture::new();
-            let error = f.user(body).load().unwrap_err().to_string();
-            assert!(
-                error.contains(&format!("config: {:?}: {site}{RETIRED_MIGRATION}", f.user)),
-                "{body}: {error}"
-            );
-        }
+        let f = Fixture::new();
+        let error = format!("{:#}", f.user("allow_tools = []\n").load().unwrap_err());
+        assert!(error.contains("invalid TOML or tool schema"), "{error}");
+        f.user("").load().expect("a keyless user config loads");
     }
 
     /// #749: the project's declaration outranks every sourced one for the bare
@@ -19974,46 +19740,6 @@ project config before trusting the file (fixing the mode does not establish auth
         }
     }
 
-    /// #749 V3/E9/F2: a retired key is not a valid set name. A bare key after
-    /// `[mount_sets]`/`[egress_sets]` becomes a definition named `allow_tools`,
-    /// and the reader refused it only when it sat *inside* a definition.
-    #[test]
-    fn a_retired_key_is_refused_as_a_set_name() {
-        for (body, site) in [
-            (
-                "[egress_sets]\nallow_tools = [\"example.com\"]\n",
-                "[egress_sets] definition 0",
-            ),
-            (
-                "[egress_sets.allow_tools]\nexample = [\"example.com\"]\n",
-                "[egress_sets] definition 0",
-            ),
-            (
-                "[mount_sets]\nallow_tools = [\"/a:/b:ro\"]\n",
-                "[mount_sets] definition 0",
-            ),
-            (
-                "[mount_sets.allow_tools]\na = \"/a:/b:ro\"\n",
-                "[mount_sets] definition 0",
-            ),
-        ] {
-            let fixture = Fixture::new();
-            let error = format!("{:#}", fixture.user(body).load().unwrap_err());
-            assert!(
-                error.contains(&format!("allow_tools at {site}")),
-                "{body}: {error}"
-            );
-            assert!(error.contains("allow_tools is retired"), "{body}: {error}");
-        }
-        // The control: another set name loads, and the set grants.
-        let fixture = Fixture::new();
-        let report = fixture
-            .user("[egress_sets]\ncorp = [\"example.com\"]\n\n[network]\nallow_egress = [\"set:corp\"]\n")
-            .load()
-            .expect("a differently named set loads");
-        assert!(report.user_network().is_some());
-    }
-
     #[test]
     fn a_default_tools_entry_must_be_a_tool_name() {
         let f = SourcesFixture::new();
@@ -21145,20 +20871,30 @@ project config before trusting the file (fixing the mode does not establish auth
     // -- #749 G: the wildcard retirement ----------------------------------
 
     #[test]
-    fn a_tools_wildcard_is_refused_with_its_replacement() {
-        let fixture = Fixture::new();
-        let error = format!(
-            "{:#}",
-            fixture
-                .user(
-                    "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\ntools = [\"*\"]\n\
-                     [[tools]]\nname = \"codex\"\ncommand = \"codex\"\n"
+    fn a_tools_wildcard_is_an_unresolved_reference() {
+        for body in [
+            "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\ntools = [\"*\"]\n\
+             [[tools]]\nname = \"codex\"\ncommand = \"codex\"\n",
+            "[[tools]]\nname = \"pi\"\ncommand = \"pi\"\ntools = [\"*\", \"codex\"]\n\
+             [[tools]]\nname = \"codex\"\ncommand = \"codex\"\n",
+        ] {
+            let fixture = Fixture::new();
+            fixture.user(body);
+            let loaded_report = fixture.load().expect("a tools wildcard loads");
+            let error = format!(
+                "{:#}",
+                loaded_report
+                    .catalog()
+                    .expect_err("the wildcard names no tool")
+            );
+            assert_eq!(
+                error,
+                format!(
+                    "config: user config {} declaration [0] tool \"pi\": tools[0]: \"*\" names no tool in this configuration file; declare it in this file or remove the entry",
+                    crate::one_line::quoted_path(&fixture.user)
                 )
-                .load()
-                .unwrap_err()
-        );
-        assert!(error.contains("`*` is retired"), "{error}");
-        assert!(error.contains("default_tools"), "{error}");
+            );
+        }
         // The control: a valid named list still loads and still provisions.
         let fixture = Fixture::new();
         fixture.user(

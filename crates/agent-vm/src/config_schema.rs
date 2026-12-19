@@ -6,10 +6,10 @@
 //! `[network]` setting or a set definition depending only on where it appears.
 //! Two policies ask this question and must answer it the same way:
 //!
-//! * the reader refuses a retired key at any readable site
-//!   ([`crate::config::refuse_retired_keys`]), and
-//! * the project-config writer (#737, ADR-0078) refuses a misplaced key only
-//!   where its own narrow edit is concerned.
+//! * the reader's root-only key placement gate
+//!   ([`crate::config::refuse_misplaced_root_only_keys`]), and
+//! * the project-config writer's misplaced `image` check (#737, ADR-0078,
+//!   `project_config_writer::misplaced_image`).
 //!
 //! This module answers *placement* and nothing else. It holds no policy, names
 //! no field and never echoes a value: a caller decides what a site means.
@@ -63,9 +63,9 @@ impl Site {
 /// iteration order.
 ///
 /// Inline and dotted spellings need no separate case: `tools = [{ … }]`,
-/// `network.allow_tools = 1` and `[mount_sets.NAME]` all produce the same
+/// `network.image = "ref"` and `[mount_sets.NAME]` all produce the same
 /// table-of-tables shape this reads, and a dotted key inside a declaration
-/// (`allow_tools.x = 1`) is still a direct member of that declaration.
+/// (`default_tools.x = 1`) is still a direct member of that declaration.
 pub(crate) fn misplaced_key(document: &toml::Table, key: &str) -> Option<Site> {
     if document.contains_key(key) {
         return Some(Site::Root);
@@ -95,7 +95,7 @@ pub(crate) fn misplaced_key(document: &toml::Table, key: &str) -> Option<Site> {
 /// The first declaration of a table that is normally an array of tables
 /// (`[[tools]]`/`[[sources]]`) and directly declares `key`.
 ///
-/// A dotted spelling (`sources.image = "x"`, `tools.allow_tools = []`) produces
+/// A dotted spelling (`sources.image = "x"`, `tools.default_tools = []`) produces
 /// one *table* rather than an array of tables; it is declaration 0, and the
 /// caller's question — is the key a direct member of this site? — is the same
 /// one, so it must classify rather than slip through as "absent".
@@ -117,11 +117,12 @@ fn array_member_index(value: Option<&toml::Value>, key: &str) -> Option<usize> {
 /// The first definition table of a set table (`[mount_sets]`/`[egress_sets]`)
 /// that directly declares `key` — or whose own name **is** `key`.
 ///
-/// The name half matters for a retired key: a bare key written after the header
-/// (`[egress_sets]` then `allow_tools = [...]`) does not sit inside a
-/// definition, it *becomes* one, so a member-only walk accepted it as a legal
-/// set name (#749 V3). A later bare key assigns to the most recent header, so
-/// every set definition would have the same hole.
+/// The name half matters when a bare key written after the header
+/// (`[egress_sets]` then `default_tools = []`) does not sit inside a
+/// definition: it *becomes* one, so a member-only walk would accept it as a
+/// legal set name and let a root-only key or `image` slip past. A later bare
+/// key assigns to the most recent header, so every set definition would have
+/// the same hole.
 fn table_member_index(value: Option<&toml::Value>, key: &str) -> Option<usize> {
     value
         .and_then(toml::Value::as_table)
@@ -148,17 +149,17 @@ mod tests {
     #[test]
     fn the_root_is_its_own_site() {
         assert_eq!(
-            misplaced_key(&document("allow_tools = [\"t\"]\n"), "allow_tools"),
+            misplaced_key(&document("default_tools = [\"t\"]\n"), "default_tools"),
             Some(Site::Root)
         );
         // A dotted root key creates the same table the plain spelling does.
         assert_eq!(
-            misplaced_key(&document("allow_tools.x = 1\n"), "allow_tools"),
+            misplaced_key(&document("default_tools.x = 1\n"), "default_tools"),
             Some(Site::Root)
         );
         // Empty is present: presence, not contents, is what is classified.
         assert_eq!(
-            misplaced_key(&document("allow_tools = []\n"), "allow_tools"),
+            misplaced_key(&document("default_tools = []\n"), "default_tools"),
             Some(Site::Root)
         );
     }
@@ -166,21 +167,21 @@ mod tests {
     #[test]
     fn a_tool_declaration_is_its_own_site_in_every_spelling() {
         for body in [
-            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nallow_tools = [\"t\"]\n",
-            "tools = [{ name = \"t\", command = \"t\", allow_tools = [\"t\"] }]\n",
-            "[[tools]]\nname = \"t\"\ncommand = \"t\"\nallow_tools.x = 1\n",
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\ndefault_tools = [\"t\"]\n",
+            "tools = [{ name = \"t\", command = \"t\", default_tools = [\"t\"] }]\n",
+            "[[tools]]\nname = \"t\"\ncommand = \"t\"\ndefault_tools.x = 1\n",
         ] {
             assert_eq!(
-                misplaced_key(&document(body), "allow_tools"),
+                misplaced_key(&document(body), "default_tools"),
                 Some(Site::Tool(0)),
                 "{body}"
             );
         }
         // The index is the declaration the key landed in, not the first one.
         let two = "[[tools]]\nname = \"a\"\ncommand = \"a\"\n\
-                   [[tools]]\nname = \"b\"\ncommand = \"b\"\nallow_tools = []\n";
+                   [[tools]]\nname = \"b\"\ncommand = \"b\"\ndefault_tools = []\n";
         assert_eq!(
-            misplaced_key(&document(two), "allow_tools"),
+            misplaced_key(&document(two), "default_tools"),
             Some(Site::Tool(1))
         );
     }
@@ -188,11 +189,11 @@ mod tests {
     #[test]
     fn a_source_entry_is_its_own_site_in_every_spelling() {
         for body in [
-            "[[sources]]\nname = \"repo\"\npath = \"x.toml\"\nallow_tools = []\n",
-            "sources = [{ name = \"repo\", path = \"x.toml\", allow_tools = [] }]\n",
+            "[[sources]]\nname = \"repo\"\npath = \"x.toml\"\nimage = \"ref\"\n",
+            "sources = [{ name = \"repo\", path = \"x.toml\", image = \"ref\" }]\n",
         ] {
             assert_eq!(
-                misplaced_key(&document(body), "allow_tools"),
+                misplaced_key(&document(body), "image"),
                 Some(Site::Source(0)),
                 "{body}"
             );
@@ -203,14 +204,14 @@ mod tests {
     fn the_network_table_is_its_own_site() {
         assert_eq!(
             misplaced_key(
-                &document("[network]\nallow_lan = true\nallow_tools = []\n"),
-                "allow_tools"
+                &document("[network]\nallow_lan = true\ndefault_tools = []\n"),
+                "default_tools"
             ),
             Some(Site::Network)
         );
-        // Dotted: `network.allow_tools` produces the same member.
+        // Dotted: `network.default_tools` produces the same member.
         assert_eq!(
-            misplaced_key(&document("network.allow_tools = []\n"), "allow_tools"),
+            misplaced_key(&document("network.default_tools = []\n"), "default_tools"),
             Some(Site::Network)
         );
         // A `[network]` setting that a tool declares is still not the root's.
@@ -218,8 +219,6 @@ mod tests {
             misplaced_key(&document("[network]\npoison = 1\n"), "mounts"),
             None
         );
-        // ... but a member of the table itself is this site, which is why a
-        // caller asks only about keys it retires.
         assert_eq!(
             misplaced_key(&document("[network]\nallow_lan = true\n"), "allow_lan"),
             Some(Site::Network)
@@ -230,29 +229,29 @@ mod tests {
     fn both_set_tables_are_their_own_site() {
         assert_eq!(
             misplaced_key(
-                &document("[mount_sets.tools]\nallow_tools = []\n"),
-                "allow_tools"
+                &document("[mount_sets.tools]\ndefault_tools = []\n"),
+                "default_tools"
             ),
             Some(Site::MountSet(0))
         );
         assert_eq!(
             misplaced_key(
-                &document("mount_sets = { tools = { allow_tools = [] } }\n"),
-                "allow_tools"
+                &document("mount_sets = { tools = { default_tools = [] } }\n"),
+                "default_tools"
             ),
             Some(Site::MountSet(0))
         );
         assert_eq!(
             misplaced_key(
-                &document("[egress_sets.proxy]\nallow_tools = []\n"),
-                "allow_tools"
+                &document("[egress_sets.proxy]\ndefault_tools = []\n"),
+                "default_tools"
             ),
             Some(Site::EgressSet(0))
         );
         assert_eq!(
             misplaced_key(
-                &document("egress_sets = { proxy = { allow_tools = [] } }\n"),
-                "allow_tools"
+                &document("egress_sets = { proxy = { default_tools = [] } }\n"),
+                "default_tools"
             ),
             Some(Site::EgressSet(0))
         );
@@ -265,7 +264,7 @@ mod tests {
     fn a_dotted_array_site_is_its_own_site() {
         for (body, key, expected) in [
             ("sources.image = \"ref\"\n", "image", Site::Source(0)),
-            ("tools.allow_tools = []\n", "allow_tools", Site::Tool(0)),
+            ("tools.default_tools = []\n", "default_tools", Site::Tool(0)),
         ] {
             assert_eq!(
                 misplaced_key(&document(body), key),
@@ -283,20 +282,20 @@ mod tests {
 
     /// The pinned negatives: a tool's `mounts` and `env` are valid members whose
     /// own grammar owns whatever sits inside them, so neither one can make a
-    /// retired key classify.
+    /// root-only key classify.
     #[test]
     fn a_tools_mounts_and_env_never_classify() {
         let body = "[[tools]]\nname = \"t\"\ncommand = \"t\"\n\
                     mounts = [\"/a:/b:ro\"]\n\
-                    env = { allow_tools = \"not-a-key\", mounts = \"neither\" }\n";
+                    env = { default_tools = \"not-a-key\", mounts = \"neither\" }\n";
         let document = document(body);
         assert_eq!(
-            misplaced_key(&document, "allow_tools"),
+            misplaced_key(&document, "default_tools"),
             None,
             "a tool's own env is not a readable site for the key"
         );
         // The same spellings in a tool definition *are* valid there, which is
-        // why a caller must ask this classifier about a retired key only.
+        // why a caller asks this classifier about a root-only key only.
         assert_eq!(misplaced_key(&document, "mounts"), Some(Site::Tool(0)));
         assert_eq!(misplaced_key(&document, "env"), Some(Site::Tool(0)));
     }
@@ -307,11 +306,11 @@ mod tests {
     #[test]
     fn keys_below_a_site_do_not_classify() {
         let document = document(
-            "[network.foo]\nallow_tools = 1\n\
+            "[network.foo]\ndefault_tools = 1\n\
              [[tools]]\nname = \"t\"\ncommand = \"t\"\n\
-             [tools.env]\nallow_tools = 1\n",
+             [tools.env]\ndefault_tools = 1\n",
         );
-        for key in ["allow_tools", "sources", "mounts"] {
+        for key in ["default_tools", "sources", "mounts"] {
             assert_eq!(misplaced_key(&document, key), None, "{key}");
         }
     }
@@ -321,17 +320,20 @@ mod tests {
     #[test]
     fn a_repeated_plant_reports_the_first_site_in_walk_order() {
         let everywhere = document(
-            "allow_tools = []\n\
-             [network]\nallow_tools = []\n\
-             [[tools]]\nname = \"t\"\ncommand = \"t\"\nallow_tools = []\n",
-        );
-        assert_eq!(misplaced_key(&everywhere, "allow_tools"), Some(Site::Root));
-        let network_before_tools = document(
-            "[network]\nallow_tools = []\n\
-             [mount_sets.one]\nallow_tools = []\n",
+            "default_tools = []\n\
+             [network]\ndefault_tools = []\n\
+             [[tools]]\nname = \"t\"\ncommand = \"t\"\ndefault_tools = []\n",
         );
         assert_eq!(
-            misplaced_key(&network_before_tools, "allow_tools"),
+            misplaced_key(&everywhere, "default_tools"),
+            Some(Site::Root)
+        );
+        let network_before_tools = document(
+            "[network]\ndefault_tools = []\n\
+             [mount_sets.one]\ndefault_tools = []\n",
+        );
+        assert_eq!(
+            misplaced_key(&network_before_tools, "default_tools"),
             Some(Site::Network)
         );
     }

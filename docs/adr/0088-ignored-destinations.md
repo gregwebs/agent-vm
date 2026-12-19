@@ -10,12 +10,11 @@ and 6). Release: **0.8.23**. Annotates
 skips an ignored refusal. Sits beside [ADR-0065](0065-project-allowance-record.md)
 and [ADR-0066](0066-live-egress-allowances-and-writer.md) without changing them.
 
-Decisions 4 and 5 are deferred to
+Decisions 4 and 5 were deferred to
 [#904](https://github.com/gregwebs/agent-vm/issues/904): mutation from a refusal
-row, and the project ignore store. Live mutation races announcements already
-queued — the question, the banner and the coalescer's replay all hold counts from
-before the change — and nearly all the correctness risk sits there. This ADR stays
-the design source for both halves.
+row, and the project ignore store. Both shipped in #956: session and project
+ignores use ingest-ordered attempt facts, monotonic cutoffs, and one shared
+first-write fence on the hint, prompt and desktop surfaces.
 
 ### What shipped, and what is still deferred
 
@@ -27,12 +26,10 @@ the names and TLS ports an applied grant already covers. The page is bounded,
 validated and read-only; it advertises no capability and the client infers none
 from the version.
 
-That release deliberately does **not** read or create `ignores.json`, expose
-either mutation, or change the log, hint, prompt, banner, `doctor` or the
-declaration fold. Decisions 4 and 5 above — in-memory session mutation, the
-project store, `ignore`/`unignore`, and the delivery fences a live change owes
-already-queued output — remain deferred, and the deferred notes below still
-apply.
+That release was read-only. Issue #956 now ships the session mutation, the
+project store, `ignore`/`unignore`, `access ignores` session/project sources, and
+the pre-visibility fences those live changes owe queued output. Declared ignores
+stay config-owned and report their declaring tool and source path.
 
 ## Context
 
@@ -72,18 +69,29 @@ recorded but never announced. It grants nothing.
    `access unignore <DESTINATION> [--project|--session-only]` removes one. A
    declared ignore is owned by its config file and is removed there.
 
-   > **Deferred to [#904](https://github.com/gregwebs/agent-vm/issues/904).** This
-   > release declares ignores only: a session's ignore set is fixed when it
-   > launches, and no command changes it. Mutating it would race announcements
-   > already queued, which is where the correctness risk is.
+   > **Implemented in #956.** `access ignore <ID>` adds an in-memory session
+   > mark under the live lock and `access unignore <DESTINATION>` removes one;
+   > `--project` also writes the project store after the launcher accepts the
+   > row. Every refusal attempt has a session-global `ingest_seq`; an ignore
+   > records a monotonic cutoff so an older `Update` cannot replay a cancelled
+   > attempt after ignore + unignore. Each surface commits only on its first
+   > accepted byte under the live lock: ignored queued work before that byte
+   > writes nothing; after it, output is past visibility and never retracted or
+   > duplicated. Visible prompts keep their validated allowance and stay
+   > answerable.
 5. **A separate, fail-loud store.** Project ignores live in
    `~/.config/agent-vm/ignores.json`, keyed like `allowances.json` by the project
    path's SHA-256. A damaged file is not applied, is named once, and is never
    rewritten, so announcements come back and nothing is lost.
 
-   > **Deferred to [#904](https://github.com/gregwebs/agent-vm/issues/904).** There
-   > is no ignore store yet, and a damaged one cannot be un-applied because nothing
-   > is applied: every ignore in this release is declared in a `[[tools]]` block.
+   > **Implemented in #956.** Project ignores live in
+   > `~/.config/agent-vm/ignores.json` under a separate `ignores.lock` and the
+   > shared `manifest_store` kernel. Launches adopt this project's records beside
+   > declared ignores and mark eligible refusals `ignored (project)`.
+   > `access ignore --project` writes only after launcher acceptance; a partial
+   > store failure preserves the session mark, names the concrete path once and
+   > exits 1. A damaged, newer, untrusted, unreadable or unsettled store is not
+   > applied, is never rewritten, and leaves refusals announced.
 6. **Allow wins.** An ignore never refuses. When a launch's authority grants a
    name something also ignores, the granted traffic is allowed and the ignore is
    moot there — normal under composition, so silent at launch. Both decisions are
@@ -102,6 +110,40 @@ recorded but never announced. It grants nothing.
    > exactly this join for running sessions: the adopted names from every applied
    > tier, with the TLS ports a grant already covers. It adds no rule to this
    > decision; it only makes the decision visible before a refusal exists.
+
+## Amendment: live and project ignores (#956)
+
+- **Row model.** A `RefusalEntry` keeps one unignorable and one ignorable
+  `AttemptFacts` slot, each tagged with the global `ingest_seq`; ignored and
+  cut attempts bump history counts but never overwrite either slot. The
+  announced view selects the surviving lane(s), keeps exact site/IP/name facts
+  for a mixed HTTP `Host` + ignored TLS SNI row, and sums only surviving
+  announced counts. `unignore` never lowers the cutoff.
+- **First-write fence.** Hint (PTY writer and detached stderr), prompt `Enter`
+  and desktop helper NDJSON each wait for writability outside the live lock,
+  then under the live lock re-check the ticket and write the first byte with
+  `O_NONBLOCK`. `WouldBlock` returns `Retry` with no commit. Before the first
+  byte an ignore cancels with nothing written and (for the hint) promotes the
+  earliest surviving announced attempt; after the first byte output is past
+  visibility. Process-wide refcounted `O_NONBLOCK` management keeps aliased
+  stdout/stderr flags coordinated and restores them when the last guard drops.
+- **Prompt and ledger.** Ledger admission is a pure check; `owed` is recorded
+  only after the first `Enter` byte succeeds. A rejected forced-cut `Enter`
+  restores the saved pre-cut `VtState` before releasing held bytes or
+  re-projecting. A visible question retains its validated `Allowance` and answers
+  with it without re-resolving mutable row slots.
+- **Desktop bounds.** Helper stdin writes are nonblocking with a 2 s
+  `HELPER_WRITE_TIMEOUT`; `Remove` uses the same bound and `Quit` uses
+  `min(HELPER_QUIT_WRITE_TIMEOUT, remaining QUIT_WAIT)`. A pre-first-byte ignore
+  cancellation is normal (no failure, child stays healthy); a timeout/error
+  before the first byte terminates the child and preserves acknowledged state;
+  a partial line terminates the child, marks the banner ambiguous, settles via
+  `on_post_unknown`, and the next pump reconciles.
+- **Protocol and CLI.** Protocol v5 carries the combined ignores page with
+  `tool`/`project`/`session` sources plus `ignore`/`unignore` mutations; v4
+  clients asking for ignores are rejected with no fallback. `access ignores`
+  joins project sources by exact `(name, record_id)`. Ignore commands never
+  mutate effective egress, the assembled network policy or `allowances.json`.
 
 ## Considered options
 

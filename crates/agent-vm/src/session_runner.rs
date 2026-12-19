@@ -309,7 +309,7 @@ pub(crate) struct SessionLaunch<'a> {
 /// host's stdin, and a tool launch must not create sinks it will not use.
 struct StreamIo<'h, R, O, E> {
     stdin: Box<dyn FnOnce() -> R + 'h>,
-    outputs: Box<dyn FnOnce() -> (O, E) + 'h>,
+    outputs: Box<dyn FnOnce() -> anyhow::Result<(O, E)> + 'h>,
 }
 
 /// Everything the runner needs from the host: the three factories above, plus the
@@ -325,8 +325,8 @@ impl
     HostIo<
         'static,
         std::io::Stdin,
-        tokio::io::Stdout,
-        tokio::io::Stderr,
+        crate::host_stdio::StreamStdout,
+        crate::host_stdio::StreamStderr,
         crate::host_signals::HostSignalGuard,
     >
 {
@@ -335,7 +335,14 @@ impl
         Self {
             stream: StreamIo {
                 stdin: Box::new(std::io::stdin),
-                outputs: Box::new(|| (tokio::io::stdout(), tokio::io::stderr())),
+                outputs: Box::new(|| {
+                    Ok((
+                        crate::host_stdio::StreamStdout::new()
+                            .context("opening the managed host stdout")?,
+                        crate::host_stdio::StreamStderr::new()
+                            .context("opening the managed host stderr")?,
+                    ))
+                }),
             },
             terminal: Box::new(direct_pty::HostFds::stdio),
             supervise: Box::new(|| crate::host_signals::install(crate::host_signals::GRACE)),
@@ -828,7 +835,18 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
                     .await);
             }
         };
-        let (mut stdout, mut stderr) = (io.outputs)();
+        let (mut stdout, mut stderr) = match (io.outputs)() {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                return Err(self
+                    .exec_failed(
+                        target,
+                        error,
+                        format!("opening host output for {}", target.command_display),
+                    )
+                    .await);
+            }
+        };
         stream_exec_with_cleanup(
             &self.teardown,
             handle,

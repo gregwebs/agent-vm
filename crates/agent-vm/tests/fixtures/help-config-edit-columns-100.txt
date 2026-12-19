@@ -1,10 +1,10 @@
 Edit this project's config in `$VISUAL`, `$EDITOR` or `vi`.
 
 The editor works on a private copy, never on the store. On exit the copy is checked without a store
-(TOML, retired and misplaced keys, the `[[sources]]` shape) and published only if its bytes differ;
-an absent project config is created. The config is then read back with the exact revision this run
-holds and its catalog built, and a pinned source that still needs approval is reviewed on a
-foreground terminal — a declined, unanswerable or overlarge one is reported, not recorded.
+(TOML, misplaced keys, the `[[sources]]` shape) and published only if its bytes differ; an absent
+project config is created. The config is then read back with the exact revision this run holds and
+its catalog built, and a pinned source that still needs approval is reviewed on a foreground
+terminal — a declined, unanswerable or overlarge one is reported, not recorded.
 
 Exit status: 0 when the config this run published, or found already correct, loads with no pending
 *source* left to approve (the project `dockerfile` is never reviewed here; `config diff :dockerfile`

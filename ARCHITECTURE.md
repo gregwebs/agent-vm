@@ -34,6 +34,7 @@ crates/agent-vm/src/
 ├── teardown.rs             # exec teardown: one stop/kill/reap/remove order, ordinary or forced
 ├── launch_notice.rs        # launch notices: checked `emit`, detached notice for a forced end
 ├── direct_input.rs         # host stdin → direct-command stdin: detached reader, bounded pump
+├── host_stdio.rs           # process-wide refcounted O_NONBLOCK coordination for host stdout/stderr
 ├── host_signals.rs         # SIGINT/SIGTERM supervision: handlers, arrival queue, grace rules (#401)
 ├── launch_target.rs        # lower a selected target once: catalog Tool or Direct command
 ├── session.rs              # project hash, state dirs, sandbox name, guest home
@@ -110,16 +111,18 @@ crates/agent-vm/src/
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
 │   └── prompt.rs           #   foreground-terminal multi-select approve/decline selector
-├── access_cmd.rs           # thin `access` CLI parser/renderer; delegates domain decisions (ADR-0064, ADR-0066, ADR-0088)
+├── access_cmd.rs           # thin `access` CLI parser/renderer for allow/allowances/egress/ignores/ignore/unignore/revoke; delegates domain decisions (ADR-0064, ADR-0066, ADR-0088)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path, StoreIdentity spelling digest, refuse-on-damage writer
 │   ├── listing.rs          #   project-record vs live/silent-session allowance rows and SilentReason
 │   └── apply.rs            #   LiveAllowances: session grants, one-computation swap, queued boot flush, op_lock-serialized revoke_record
-├── refusal.rs              # coalescing, entry keys, kinds, refusal IDs (pure)
+├── refusal.rs              # coalescing, entry keys, kinds, refusal IDs, two-slot attempt facts, ingest seq and ignore cutoffs (pure)
 │   ├── log.rs              #   the project refusal log: flock, atomic replace, eviction
 │   └── feed.rs             #   follow network.log, one ordered persister thread, the hint
-├── ignores.rs              # declared ignored destinations, the per-attempt predicate, the adopted set (ADR-0088)
-│   └── listing.rs          #   the bounded, read-only `ignores` page and its validation (#904 PR 1)
+├── ignores.rs              # declared/project ignored destinations, per-attempt predicate, adopted/active sources (ADR-0088)
+│   ├── listing.rs          #   the bounded v5 `ignores` page with tool/session/project sources and its validation (#904, #916, #917)
+│   ├── session.rs          #   session-only ignore table, fresh RecordId fence history, bounded observed rings (#916)
+│   └── store.rs            #   project ignore store: reads/validates ignores.json, separate lock, atomic refuse-on-damage writer (#917)
 ├── session_control.rs      # the per-session control socket, protocol v1–v5, strict discover_revoke, discovery (ADR-0064, ADR-0066, ADR-0088)
 │   ├── client.rs           #   synchronous std Unix-socket client used by `access` (#879)
 │   ├── access.rs           #   session state/offer/roster model, refusal actions, report types; allow/revoke orchestration
@@ -323,8 +326,8 @@ A launch is one pass, and the ordering is load-bearing:
 
 `config.rs` reads the project's own
 `$HOME/.config/agent-vm/projects/<project-id>/config.toml` (host-managed; a
-repository config is read only when this project's config sources it, and the
-legacy `.agent-vm/config.toml` is only reported; see
+repository config, including the legacy `.agent-vm/config.toml`, is read only
+when this project's config sources it; see
 [ADR-0073](docs/adr/0073-host-managed-project-config.md)), then its ordered
 `[[sources]]` catalogs. A `trust = true` source uses the verified route/read;
 every `trust = false` source is route-read once, bounded, hashed and looked up
@@ -2335,9 +2338,9 @@ schema and the older bundled `msb` can never open it again.
 
 `msb_preflight` detects this up front, on both the boot path and the `msb`
 passthrough (any msb subcommand can open the db, so the guard cannot live only
-in `launch`), and its error names the recovery command. Migration of genuine
-0.5.7 state is a separate, supported path:
-[ADR-0008](docs/adr/0008-migrate-0.5.7-state-to-v0.6.15.md).
+in `launch`), and its error names the recovery command. The 0.5.7
+forward-migration path no longer has agent-vm test coverage; #958 superseded
+[ADR-0008](docs/adr/0008-migrate-0.5.7-state-to-v0.6.15.md) for it.
 
 ### State operations: `msb` passthrough and `doctor`
 
@@ -2434,7 +2437,7 @@ directories the user never asked for. The state-root precedence is in
 | Deferring the sea-orm / sqlx major bump (superseded; the bump landed with ADR-0006) | [ADR-0005](docs/adr/0005-defer-sea-orm-sqlx-major-bump.md) |
 | Adopting a clean microsandbox v0.6.15 baseline (dropping the libkrun fork; baseline superseded by ADR-0027) | [ADR-0006](docs/adr/0006-adopt-clean-v0.6.15-baseline.md) |
 | Heartbeat keep-alive and runtime-exit reporting (accepted, but not in the pinned `vendor/microsandbox`; see issue #86) | [ADR-0007](docs/adr/0007-heartbeat-keep-alive-and-runtime-exit-reporting.md) |
-| Migrating 0.5.7 state to v0.6.15 (target restated as the v0.7.4 schema by ADR-0027) | [ADR-0008](docs/adr/0008-migrate-0.5.7-state-to-v0.6.15.md) |
+| Migrating 0.5.7 state to v0.6.15 (target restated as the v0.7.4 schema by ADR-0027; superseded by #958 for the 0.5.7 upgrade path) | [ADR-0008](docs/adr/0008-migrate-0.5.7-state-to-v0.6.15.md) |
 | Adopting `origin/main`'s network features (branch framing superseded by ADR-0027) | [ADR-0009](docs/adr/0009-adopt-origin-main-network-features.md) |
 | Wiring file-backed credential injection | [ADR-0010](docs/adr/0010-wire-file-backed-credential-injection.md) |
 | Pi uses mixed credential ownership (guest-managed report) | [ADR-0011](docs/adr/0011-pi-mixed-credential-ownership.md) |

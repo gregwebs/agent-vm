@@ -601,7 +601,7 @@ fn live_replies(now: i64) -> FakeReplies {
         .to_string(),
         ignores: serde_json::json!({
             "reply": "ignores",
-            "v": 4,
+            "v": 5,
             "page": {
                 "session": SESSION_ID,
                 "generation": 0,

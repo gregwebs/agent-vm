@@ -77,6 +77,8 @@ fn entry(id: &str, destination: Destination, last_ms: i64) -> RefusalEntry {
         ignored: None,
         first_ms: last_ms,
         last_ms,
+
+        ..Default::default()
     }
 }
 
@@ -1512,6 +1514,38 @@ fn ingest_denial(live: &crate::session_control::LiveSession) -> String {
     let mut dirty = false;
     assert!(feed.ingest(&record, &mut dirty, now_ms).is_some());
     feed.snapshot().entries[0].id.clone()
+}
+
+fn ingest_sni_denial(live: &crate::session_control::LiveSession, name: &str) -> String {
+    let now_ms = crate::refusal::feed::now_ms();
+    let record = microsandbox::logs::NetworkLogRecord {
+        v: 1,
+        t: chrono::DateTime::from_timestamp_millis(now_ms).unwrap(),
+        s: microsandbox::logs::LogSource::Network,
+        event: microsandbox::logs::NetworkLogEvent::Refusal(microsandbox::logs::NetworkRefusal {
+            site: microsandbox::logs::RefusalSite::TlsSni,
+            layer: microsandbox::logs::RefusalLayer::Tenant,
+            protocol: microsandbox_types::Protocol::Tcp,
+            dst_ip: Some("203.0.113.10".parse().unwrap()),
+            dst_port: Some(443),
+            name: Some(name.to_owned()),
+            name_source: microsandbox::logs::NameSource::Sni,
+            revision: 1,
+            credential: None,
+            location: None,
+            reason: None,
+        }),
+    };
+    let feed = live.refusals().expect("a live refusal feed");
+    let mut dirty = false;
+    assert!(feed.ingest(&record, &mut dirty, now_ms).is_some());
+    feed.snapshot()
+        .entries
+        .iter()
+        .find(|entry| entry.destination_cell().contains(name))
+        .expect("the refused row exists")
+        .id
+        .clone()
 }
 
 async fn run_command(
@@ -6008,4 +6042,744 @@ async fn unconfirmed_rendering_keeps_v2_bytes_and_scopes_the_absent_suffix() {
         ),
         "non-BootPending absent receipt keeps the historical suffix"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_ignore_unignore_transaction_leaves_authority_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live(root.path()).await;
+    let id = ingest_sni_denial(&live, "quiet.example");
+    let sid = live.id().as_str().to_owned();
+    let name = crate::ignores::IgnoredName::parse("quiet.example").unwrap();
+    let before = format!(
+        "{:?}",
+        live.allowances().effective_egress(Default::default())
+    );
+    let allowances_file = root
+        .path()
+        .join("allowances-store")
+        .join(crate::allowances::FILE);
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: id.clone(),
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("ignored quiet.example"), "{out}");
+    assert!(
+        live.refusals()
+            .unwrap()
+            .snapshot()
+            .ignore_cutoffs
+            .contains_key(&name)
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            live.allowances().effective_egress(Default::default())
+        ),
+        before
+    );
+    assert!(
+        !allowances_file.exists(),
+        "ignore must not create or write allowances.json"
+    );
+
+    let (status, out, err) =
+        run_command(root.path(), ignores_request(Some(&sid)), &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("quiet.example"), "{out}");
+    assert!(out.contains("session"), "{out}");
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "quiet.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("unignored quiet.example"), "{out}");
+    let snapshot = live.refusals().unwrap().snapshot();
+    assert_eq!(snapshot.ignore_cutoffs.get(&name), Some(&1));
+
+    let _ = ingest_sni_denial(&live, "quiet.example");
+    let snapshot = live.refusals().unwrap().snapshot();
+    let row = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.destination_cell().contains("quiet.example"))
+        .expect("the row exists");
+    assert!(
+        row.ignored.is_none(),
+        "the post-cutoff attempt is announced"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            live.allowances().effective_egress(Default::default())
+        ),
+        before
+    );
+    assert!(!allowances_file.exists());
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_ignore_store_write_failure_names_path_once_and_keeps_session_mark() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live(root.path()).await;
+    let id = ingest_sni_denial(&live, "store-failure.example");
+    let sid = live.id().as_str().to_owned();
+    let name = crate::ignores::IgnoredName::parse("store-failure.example").unwrap();
+    let store_dir = root.path().join("ignores-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = live_project(root.path());
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let project_ignores = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    assert!(project_ignores.notice().is_none());
+    // After a healthy/absent read, make the lock path a directory so the write
+    // fails while the launcher has already accepted the session mark.
+    std::fs::create_dir(store_dir.join(crate::ignores::store::LOCK_FILE)).unwrap();
+
+    let args = Args {
+        command: Some(AccessSubcommand::Ignore(IgnoreArgs {
+            id,
+            project: true,
+            session: Some(sid),
+        })),
+        session: None,
+        all: false,
+    };
+    let dir = session_dir(root.path());
+    let route = command_route(&args);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let view = empty_view();
+    let ctx = CommandContext::with_directory(&project, Some(&dir), &view, NOW, route)
+        .unwrap()
+        .with_project_ignores(project_ignores);
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+        .expect("the command returns a status");
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(status, 1, "{err}");
+    let store_file = store_dir.join(crate::ignores::store::FILE);
+    let path_text = store_file.to_string_lossy();
+    assert_eq!(
+        err.matches(path_text.as_ref()).count(),
+        1,
+        "the concrete ignores.json path must be named once: {err}"
+    );
+    assert!(
+        live.refusals()
+            .unwrap()
+            .snapshot()
+            .ignore_cutoffs
+            .contains_key(&name),
+        "the accepted session mark persists despite the store failure"
+    );
+    assert!(
+        !store_file.exists(),
+        "the damaged store must not be created"
+    );
+    live.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// #956: session/project ignore and unignore command surfaces
+// ---------------------------------------------------------------------------
+
+async fn start_live_with_ignores(
+    root: &Path,
+    ignores: crate::ignores::DeclaredIgnores,
+) -> crate::session_control::LiveSession {
+    let session = project(root);
+    let project = live_project(root);
+    let store = crate::allowances::StoreHandle::at_for_tests(&root.join("allowances-store"));
+    let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
+    crate::session_control::LiveSession::start(
+        &session,
+        crate::session_control::LiveSetup {
+            project: &project,
+            store,
+            plan,
+            ignores,
+            adopted: &[],
+            narrowing: crate::effective_egress::EgressNarrowing::default(),
+        },
+    )
+}
+
+async fn run_command_with_project_ignores(
+    root: &Path,
+    command: AccessSubcommand,
+    project_ignores: crate::ignores::ProjectIgnoreView,
+) -> (i32, String, String) {
+    let dir = session_dir(root);
+    let args = Args {
+        command: Some(command),
+        session: None,
+        all: false,
+    };
+    let project = live_project(root);
+    let route = command_route(&args);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let view = empty_view();
+    let ctx = CommandContext::with_directory(&project, Some(&dir), &view, NOW, route)
+        .unwrap()
+        .with_project_ignores(project_ignores);
+    let status = tokio::task::block_in_place(|| run_in(ctx, &args, &mut out, &mut err))
+        .expect("the command succeeds");
+    (
+        status,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn ignore_store_dir(root: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = root.join("ignores-store");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignore_commands_report_declared_and_ending_without_changing_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live_ignoring(root.path(), &[("declared.example", "agy")]).await;
+    let declared_id = ingest_sni_denial(&live, "declared.example");
+    let sid = live.id().as_str().to_owned();
+    let before = format!(
+        "{:?}",
+        live.allowances().effective_egress(Default::default())
+    );
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: declared_id,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("already ignored by tool agy in built-in; nothing changed"),
+        "{out}"
+    );
+    assert!(err.is_empty(), "{err}");
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "declared.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(
+        err.contains("declared by tool agy in built-in; remove it from that tool's ignore_egress"),
+        "{err}"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            live.allowances().effective_egress(Default::default())
+        ),
+        before
+    );
+
+    // A row that is not ignorable is refused before any project store write.
+    let _ = ingest_denial(&live);
+    let address_id = live
+        .refusals()
+        .unwrap()
+        .snapshot()
+        .entries
+        .iter()
+        .find(|entry| entry.last_site == "tcp-syn")
+        .expect("the address row exists")
+        .id
+        .clone();
+    let store_dir = ignore_store_dir(root.path());
+    let project = live_project(root.path());
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, _, err) = run_command_with_project_ignores(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: address_id,
+            project: true,
+            session: Some(sid.clone()),
+        }),
+        view,
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("cannot ignore"), "{err}");
+    assert!(
+        !store_dir.join(crate::ignores::store::FILE).exists(),
+        "a rejected ignore --project wrote no record"
+    );
+
+    // An ending session cannot mutate its ignores.
+    let ending_id = ingest_sni_denial(&live, "ending.example");
+    live.refusals().unwrap().close_mutations();
+    let (status, _, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: ending_id,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("is ending and cannot change its ignores; nothing changed"),
+        "{err}"
+    );
+    let (status, _, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "ending.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("is ending and cannot change its ignores; nothing changed"),
+        "{err}"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_owned_ignore_is_reported_and_removed_without_unignoring_the_live_session() {
+    use crate::ignores::store::{ForgetOutcome, Handle};
+    use crate::ignores::{DeclaredIgnores, IgnoredName, RecordId};
+
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let store_dir = ignore_store_dir(root.path());
+    let name = IgnoredName::parse("project.example").unwrap();
+    let project_record = RecordId::generate();
+    let handle = Handle::at_for_tests(&store_dir);
+    handle
+        .record_path(
+            project_id.as_str(),
+            project.path(),
+            &name,
+            &project_record,
+            NOW,
+        )
+        .unwrap();
+    let mut ignores = DeclaredIgnores::default();
+    ignores.insert_project(
+        &name,
+        project_record.clone(),
+        store_dir
+            .join(crate::ignores::store::FILE)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let live = start_live_with_ignores(root.path(), ignores).await;
+    let row_id = ingest_sni_denial(&live, "project.example");
+    let sid = live.id().as_str().to_owned();
+
+    // `ignore --project` on an already project-owned name is accepted and
+    // idempotently records nothing new.
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: row_id,
+            project: true,
+            session: Some(sid.clone()),
+        }),
+        view,
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("already ignored for session") && out.contains("by the project store"),
+        "{out}"
+    );
+    assert!(
+        out.contains("project ignore project.example already recorded"),
+        "{out}"
+    );
+
+    // Default unignore removes the project record while the running session
+    // keeps its adopted copy.
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "project.example".to_owned(),
+            project: false,
+            session_only: false,
+            session: Some(sid.clone()),
+        }),
+        view,
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("the running session keeps it until relaunch"),
+        "{out}"
+    );
+    assert!(
+        out.contains("removed project ignore project.example"),
+        "{out}"
+    );
+    assert!(matches!(
+        handle.forget(project_id.as_str(), &name),
+        Ok(ForgetOutcome::Unchanged)
+    ));
+    assert!(
+        !store_dir.join(crate::ignores::store::FILE).exists()
+            || !std::fs::read_to_string(store_dir.join(crate::ignores::store::FILE))
+                .unwrap()
+                .contains("project.example"),
+        "the project record is gone"
+    );
+
+    // The live session still holds the adopted project ignore, so session-only
+    // unignore reports the owner rather than mutating it.
+    let (status, _, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "project.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("owned by the project ignore store") && err.contains("relaunch"),
+        "{err}"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_ignore_retries_are_idempotent_and_leave_allowances_bytes_identical() {
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let view = live_view(root.path());
+    let destination =
+        crate::egress_policy::Allowance::parse("tcp://[203.0.113.20/32]:443").unwrap();
+    crate::allowances::ProjectRecord::new(view.store_handle(), &project)
+        .record(&destination, NOW)
+        .await
+        .expect("seeded allowances record");
+    let allowances_file = root.path().join("allowances-store/allowances.json");
+    let before_bytes = std::fs::read(&allowances_file).unwrap();
+
+    let live = start_live(root.path()).await;
+    let before_egress = format!(
+        "{:?}",
+        live.allowances().effective_egress(Default::default())
+    );
+    let row_id = ingest_sni_denial(&live, "quiet.example");
+    let sid = live.id().as_str().to_owned();
+    let ignore = |id: String| {
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id,
+            project: false,
+            session: Some(sid.clone()),
+        })
+    };
+    let unignore = AccessSubcommand::Unignore(UnignoreArgs {
+        destination: "quiet.example".to_owned(),
+        project: false,
+        session_only: true,
+        session: Some(sid.clone()),
+    });
+
+    let (status, out, err) = run_command(root.path(), ignore(row_id.clone()), &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("ignored quiet.example for session"), "{out}");
+    let (status, out, err) = run_command(root.path(), ignore(row_id), &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("is already ignored for session") && out.contains("nothing changed"),
+        "{out}"
+    );
+    let (status, out, err) = run_command(root.path(), unignore, &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("unignored quiet.example for session"), "{out}");
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "quiet.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("is not ignored in session"), "{out}");
+
+    assert_eq!(
+        std::fs::read(&allowances_file).unwrap(),
+        before_bytes,
+        "allowances.json is byte-identical before and after ignore/unignore"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            live.allowances().effective_egress(Default::default())
+        ),
+        before_egress,
+        "effective egress is unchanged by ignore/unignore"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_project_store_is_named_once_untouched_and_blocks_project_writes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let store_dir = ignore_store_dir(root.path());
+    let file = store_dir.join(crate::ignores::store::FILE);
+    let corrupt = b"{not a store";
+    std::fs::write(&file, corrupt).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path_text = file.to_string_lossy().into_owned();
+
+    let live = start_live(root.path()).await;
+    let row_id = ingest_sni_denial(&live, "damaged.example");
+    let sid = live.id().as_str().to_owned();
+    let name = crate::ignores::IgnoredName::parse("damaged.example").unwrap();
+
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    assert!(view.notice().is_some());
+    let (status, _, err) = run_command_with_project_ignores(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: row_id,
+            project: true,
+            session: Some(sid.clone()),
+        }),
+        view,
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        live.refusals()
+            .unwrap()
+            .snapshot()
+            .ignore_cutoffs
+            .contains_key(&name),
+        "the accepted session mark persists after the store failure"
+    );
+    assert!(err.contains("could not record the project ignore"), "{err}");
+    assert_eq!(
+        err.matches(path_text.as_str()).count(),
+        1,
+        "the damaged store is named once: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), corrupt);
+
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, _, err) = run_command_with_project_ignores(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "damaged.example".to_owned(),
+            project: true,
+            session_only: false,
+            session: Some(sid.clone()),
+        }),
+        view,
+    )
+    .await;
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("could not delete the project ignore"), "{err}");
+    assert_eq!(
+        err.matches(path_text.as_str()).count(),
+        1,
+        "the damaged store is named once: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), corrupt);
+
+    // A session that had adopted a project record still lists it as store
+    // unknown, with one warning and no rewrite.
+    let adopted = crate::ignores::IgnoredName::parse("adopted.example").unwrap();
+    let mut ignores = crate::ignores::DeclaredIgnores::default();
+    ignores.insert_project(
+        &adopted,
+        crate::ignores::RecordId::generate(),
+        path_text.clone(),
+    );
+    let live2 = start_live_with_ignores(root.path(), ignores).await;
+    let sid2 = live2.id().as_str().to_owned();
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, out, err) =
+        run_command_with_project_ignores(root.path(), ignores_request(Some(&sid2)), view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("adopted (store unknown)"), "{out}");
+    assert_eq!(
+        err.matches(path_text.as_str()).count(),
+        1,
+        "the damaged store is named once: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), corrupt);
+    live2.finish().await;
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_ignores_project_join_uses_exact_record_id_and_lists_unadopted_store_rows() {
+    use crate::ignores::store::Handle;
+    use crate::ignores::{DeclaredIgnores, IgnoredName, RecordId};
+
+    let root = tempfile::tempdir().unwrap();
+    let project = live_project(root.path());
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let store_dir = ignore_store_dir(root.path());
+    let handle = Handle::at_for_tests(&store_dir);
+    let adopted_name = IgnoredName::parse("adopted.example").unwrap();
+    let adopted_record = RecordId::generate();
+    handle
+        .record_path(
+            project_id.as_str(),
+            project.path(),
+            &adopted_name,
+            &adopted_record,
+            NOW,
+        )
+        .unwrap();
+    let extra_name = IgnoredName::parse("extra.example").unwrap();
+    handle
+        .record_path(
+            project_id.as_str(),
+            project.path(),
+            &extra_name,
+            &RecordId::generate(),
+            NOW,
+        )
+        .unwrap();
+
+    let mut ignores = DeclaredIgnores::default();
+    ignores.insert_project(&adopted_name, adopted_record.clone(), "store".to_owned());
+    ignores.insert_project(
+        &IgnoredName::parse("forgotten.example").unwrap(),
+        RecordId::generate(),
+        "store".to_owned(),
+    );
+    let live = start_live_with_ignores(root.path(), ignores).await;
+    let sid = live.id().as_str().to_owned();
+    let view = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
+    let (status, out, err) =
+        run_command_with_project_ignores(root.path(), ignores_request(Some(&sid)), view).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    let row = |name: &str| -> String {
+        out.lines()
+            .find(|line| line.ends_with(name))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no row for {name}: {out}"))
+    };
+    let adopted_row = row("adopted.example");
+    assert!(
+        adopted_row.contains("project")
+            && adopted_row.contains("adopted")
+            && !adopted_row.contains("unknown"),
+        "the exact record-id join is adopted: {adopted_row}"
+    );
+    let forgotten_row = row("forgotten.example");
+    assert!(
+        forgotten_row.contains("adopted (forgotten in store; still in force)"),
+        "{forgotten_row}"
+    );
+    let extra_row = row("extra.example");
+    assert!(
+        extra_row.contains("not adopted (next launch)"),
+        "{extra_row}"
+    );
+    live.finish().await;
+}
+
+/// A historical mark labelled `session` or `project` is not a declaring tool:
+/// when the launcher cannot answer, the fallback must not claim the name is
+/// declared in a tool config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_session_with_session_or_project_mark_is_not_a_declared_tool_ignore() {
+    for label in ["session", "project"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session_dir(root.path());
+        let mut row = entry(
+            "46d712fd",
+            Destination::Host {
+                protocol: "tcp".into(),
+                name: "quiet.example".into(),
+                port: Some(443),
+            },
+            NOW - 1_000,
+        );
+        row.ignored = Some(crate::ignores::Ignored {
+            tool: label.to_owned(),
+            count: 1,
+        });
+        let mut snap = snapshot("0a1b2c3d", NOW - 5_000, vec![row]);
+        snap.ended_ms = Some(NOW - 2_000);
+        snap.heartbeat_ms = Some(NOW - 2_000);
+        dir.write(&snap, NOW).unwrap();
+        let args = Args {
+            command: Some(AccessSubcommand::Ignore(IgnoreArgs {
+                id: "46d712fd".to_owned(),
+                project: false,
+                session: Some("0a1b2c3d".to_owned()),
+            })),
+            session: None,
+            all: false,
+        };
+        let (status, _out, err) = run_logged(&dir, args).await;
+        assert_eq!(status, 1, "{label}: {err}");
+        assert!(
+            err.contains("has ended, so quiet.example cannot be ignored"),
+            "{label}: {err}"
+        );
+        assert!(
+            !err.contains("already ignored by tool"),
+            "{label}: a historical mark is not a declared tool: {err}"
+        );
+    }
 }
