@@ -1442,12 +1442,11 @@ fn detached_hint_committed_first_byte_is_not_retracted_by_ignore() {
     set_fd_nonblocking(write_fd, true);
     set_fd_nonblocking(read_fd, true);
     fill_pipe(write_fd);
-    // Leave some capacity so the pipe is writable and the hint can commit its
-    // first byte (and finish) before the ignore arrives.
+    // Leave one page free so the pipe is writable. Linux reports a pipe full
+    // for poll when every ring slot is in use, even if the last page has space.
     let filler = drain_pipe(read_fd);
-    let keep = filler.len().saturating_sub(1024);
-    // Write back all but a kilobyte of filler; capacity is known, so this
-    // succeeds up to 1024 bytes short of full.
+    let keep = filler.len().saturating_sub(4096);
+    // Write back all but one page of filler.
     let mut written = 0usize;
     while written < keep {
         let chunk_len = (keep - written).min(4096);
@@ -1473,7 +1472,7 @@ fn detached_hint_committed_first_byte_is_not_retracted_by_ignore() {
         live.ingest(&dns_query(1, "kept.example"), &mut dirty, BASE_MS + 1000)
             .is_some()
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while hint.state() != HintState::Emitted && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

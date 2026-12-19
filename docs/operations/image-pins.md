@@ -1,11 +1,10 @@
 # Approved images and the pin store
 
-Inspecting this project's approvals, and upgrading from the host-wide v1 store.
+Inspecting project image approvals and migrating from a v1 host-wide pin store.
 
 ## Inspecting approved images
 
-`agent-vm image pins` lists the invoking project's approvals across all
-platforms, independently of configuration or the next-launch selection:
+`agent-vm image pins` lists this project's approved images across all platforms (offline, read-only):
 
 ```console
 $ agent-vm image pins
@@ -13,68 +12,23 @@ REFERENCE	PLATFORM	DIGEST	REVISION	ROLES	UNRESOLVED
 registry.example/team/app:dev	linux/arm64	sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	7	boot	output
 ```
 
-Output is tab-separated, sorted by canonical reference then rendered
-platform, with one approval per row. DIGEST is the full approved child
-digest; REVISION is its opaque global approval token, not a replacement
-count. ROLES and UNRESOLVED each use `boot`, `output`, `boot+output` or
-`none`, joined in boot/output order. An approval whose roles were never recorded
-can show `none` with
-`boot+output` unresolved, or with one slot unresolved after the other slot
-was claimed. **No held role does not mean safe to drop.** Only both
-known-absent roles justify retirement; listing changes nothing.
+- Output is tab-separated, sorted by canonical reference then platform.
+- `DIGEST` is the approved child digest; `REVISION` is an opaque global approval token.
+- `ROLES` and `UNRESOLVED` show `boot`, `output`, `boot+output`, or `none`. An approval is retired only once both roles are known absent.
+- This command prints full registry references to stdout (diagnostic logs keep them redacted). Exits `0` when empty or valid, `1` if the pin store is damaged or unreadable, and `2` on extra arguments.
 
-References and rendered platforms are terminal-escaped: backslashes are
-doubled, double quotes escaped, and control/non-ASCII bytes printed as
-`\xNN`. The header and every row end with a newline. An absent/empty store,
-or a project with no approvals, prints just the header and exits 0. A damaged,
-unreadable or unavailable authority prints no listing, explains the failure
-safely on stderr and exits 1. A present store missing its regular stable
-coordination file is damaged; inspection never creates it. Absolute non-UTF-8
-HOME paths are supported; doctor escapes invalid path bytes as `\xNN`.
-Unset, empty or relative HOME cannot locate approvals and makes listing exit 1.
-Extra arguments exit 2. Only `-h`/`--help` is accepted; there are no
-filtering/JSON options.
-
-This is a deliberate private-reference disclosure surface. Its stdout may
-contain private registry names; its diagnostic logs never include the
-listing. It is offline, needs no healthy configuration, runtime or cache,
-and creates no file, directory or lock. It reports recorded approvals, not
-availability, running guests or the source a new launch would select;
-`image show` reports that last one.
-
-In the boot-image section, `doctor` reports this project's host platform only:
+`agent-vm doctor` summarizes host-platform approvals in one line without printing private references:
 
 ```text
 active images: boot=recorded, output=not recorded, unclaimed=2 [<pin-store path>]
 ```
 
-The expanded pin-store path is escaped for one terminal line, preserving
-printable non-ASCII. The row contains counts/role presence, no reference or
-digest. `not recorded` does not assert a slot is resolved. Unclaimed counts
-every approval holding neither role, including approvals protected by an
-unknown slot. A fresh/empty store reports both roles not recorded and zero
-unclaimed, with the same path suffix. Store failure prints
-`active images: error: <safe message>`; an uncapturable project prints
-`active images: unknown (the project directory could not be captured)`.
-Neither error nor unknown has a path suffix. Located authority damage makes
-doctor exit nonzero; an unlocatable store adds no failure beyond doctor's
-existing diagnostics. With invalid-Unicode AGENT_VM_IMAGE_TAG, the row still
-renders, but the existing environment refusal remains the single trailing
-diagnostic (exit 1), even when the active row reports store damage. The row
-is available even with broken configuration. Host-default-only damage does
-not prevent listing approvals or rendering this available active-images row.
-
 
 ## Upgrading from host-wide approvals
 
-A host-wide `image-pins.json` (version 1) holds approvals with no project
-attribution, and agent-vm refuses it instead of guessing which project each
-approval belonged to. While one is in place, OCI launches, `setup`,
-`image pull`, `image set-default`, `image build` and `image import` fail; local
-rootfs/disk launches bypass approval.
+`agent-vm` stores image approvals per project (version 2). If an older host-wide version-1 `$HOME/.config/agent-vm/image-pins.json` exists, OCI image commands refuse until you archive it.
 
-Close every agent-vm session and command, then run (needs `jq`, `cmp`, `pgrep`,
-`mktemp`):
+Close every running `agent-vm` session, then run (requires `jq`, `cmp`, `pgrep`, `mktemp`):
 
 <!-- pin-store-upgrade -->
 ```sh
@@ -154,95 +108,15 @@ EOF
 ```
 <!-- /pin-store-upgrade -->
 
-Any failing command stops the block. It refuses while any command whose name
-starts with `agent-vm` runs — `agent-vm`, `agent-vm-dev`, `agent-vm-0.7.38` or a
-copy on any path. Two blind spots are known and closed by hand: a copy renamed
-to something unrelated, and a copy on a path containing a space, which
-`pgrep -f` cannot tell from an argument boundary (tracked separately; the
-pattern is not widened here). It decodes nothing: the store is asked only
-whether it is a version 1 file and whether it carries an interrupted
-`set-default` journal, and then both files are copied byte for byte — no
-approval, digest or default is ever re-derived, rewritten or installed from
-JSON here. What it refuses is anything it cannot copy exactly: a store that is
-not version 1, an interrupted `image set-default` (below), a symlink (counted
-as present even when its target does not exist, so it is reported rather than
-read as a missing file), and a `v1-archive/` that is not a plain directory. A
-file is only ever replaced by renaming a freshly created one into place, so a
-pre-placed name is never written through. It keeps the exact old pair in
-`v1-archive/` and then removes the old store. If it stops part-way, fix the
-reported problem and run it again: it resumes only if the live pair still
-matches the archive, and otherwise stops without changes.
+This script copies `image-pins.json` (and `default-image.json` if present) into `~/.config/agent-vm/v1-archive/` and removes the v1 file so each project pins images afresh on its next launch. If an interrupted `image set-default` (`pending_default`) stops the script, finish it once with `agent-vm 0.7.38` using the digest printed by the error, or move both `image-pins.json` and `default-image.json` into `v1-archive/` by hand to reset.
 
-**An interrupted `image set-default` stops it.** That command journals its
-intent in the store (`pending_default`) before it writes the default, so a
-crash or a kill leaves both files half-finished. Which of the two defaults
-takes effect is a decision the previous release already knows how to make and
-shell cannot reliably repeat, so the block refuses that state untouched and
-tells you to hand it back.
-
-Hand it back by running the release that wrote the store — agent-vm 0.7.38 —
-against it once. That release finishes or discards the journal inside its next
-image transaction, and no transaction begins until its image has been acquired,
-so the run needs **network access** and a reference the registry still serves.
-Get 0.7.38 from the npm distribution
-(`npm install -g @wirenboard/agent-vm@0.7.38`), or from the copy you were
-running before this upgrade, and repeat the interrupted `set-default` with the
-exact digest the journal already holds rather than the tag you typed:
-
-```sh
-cd ~/.config/agent-vm
-digest="$(jq -r '.pending_default.proposed | fromjson | .image' image-pins.json)"
-agent-vm image set-default --image "$digest"
-```
-
-A tag that has moved since resolves different content: it may prompt for a new
-approval, and even when it does not it records that other intent instead of
-finishing this one. The digest above is exactly what the interrupted run was
-setting, so repeating it completes the journal. Then run the upgrade block
-again against the finished store.
-
-One state 0.7.38 will not adopt: a physical `default-image.json` that matches
-neither side of the journal (hand-edited, deleted while the journal names a
-previous default, or written by something else after the interruption). That
-release checks the pair before any registry request and refuses it with "image
-pin default transaction requires recovery", so no amount of network access
-helps. Only the hand-archive route below remains, and it takes the default
-along with the store.
-
-If you would rather reset than run the older release, archive the **pair**
-yourself and accept it: `mkdir -p ~/.config/agent-vm/v1-archive`, then move
-both `image-pins.json` and `default-image.json` into it. Move the store alone
-only when there is no `default-image.json` at all: the journal names the default
-it was replacing, and the rollback refuses an archived store whose journal names
-a default that was not archived with it, because the older release would refuse
-that pair. Approvals are then gone, and the default stays whatever the
-interrupted `set-default` had already written — the journal in the archived
-store still records both sides if you want to put the older one back by hand.
-
-**This resets approvals.** Each project's next launch of a reference makes a
-first pin, cache-first: with a warm cache it usually reuses the content you
-had; after a cache loss or a moved alias a mutable tag resolves to whatever its
-registry serves now, which may be newer. To keep exact earlier content, launch
-the digest from the archive:
+To inspect previously approved digests from the archive:
 
 ```sh
 jq -r '.pins[] | "\(.reference)  \(.manifest_digest)"' ~/.config/agent-vm/v1-archive/image-pins.json
 ```
 
-To return to an older agent-vm, close every agent-vm process — the rollback runs
-the same quiescence check as the upgrade, with the same two blind spots (a
-renamed copy, a path containing a space), so close those by hand — and run the
-rollback block. It keeps the current approvals and default in `v2-archive/`
-and restores the archived pair byte for byte, so the older agent-vm sees what
-it last wrote, even if `image set-default` changed the default since the
-upgrade. It checks that the archived store is a version 1 file, and that an
-archived store carrying an interrupted `image set-default` journal naming a
-previous default was archived together with that default — it never interprets
-the records or the default it restores — and renames each restored file into
-place. Both archive directories must be plain directories, and a symlink in
-either is refused rather than followed or read as absence. If it stops
-part-way, run it again: it resumes when the pair it archived is still live (or
-there was no live store to archive), and otherwise stops without changes:
+To roll back to a v1 `agent-vm` release, close every `agent-vm` process and run:
 
 <!-- pin-store-rollback -->
 ```sh

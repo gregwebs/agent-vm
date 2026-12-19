@@ -1,97 +1,34 @@
-# ADR-0072: No host Python — repo tooling is Rust, or shell for straightforward automation
+# ADR-0072: No host Python in repository tooling
 
 ## Status
 
-**Accepted and implemented.** No tracked `.py` file remains; the ledger's five
-rows excuse 20 occurrences, all guest code, upstream `pyelftools` or a stub
-*name* ([#682](https://github.com/gregwebs/agent-vm/issues/682), closed by
-[#701](https://github.com/gregwebs/agent-vm/issues/701)). The starting point was
-about 14k lines of test tooling in Python (21 tracked `.py` files, about 120
-inline `python3` calls in shell, and two Rust tests that run `python3`), ported
-one area at a time.
+Accepted.
+
+## Context
+
+Repository test and automation tooling previously spanned ~14,000 lines of Python across tracked scripts, inline `python3` calls in shell, and Rust test helpers. Maintaining a second host language created runtime-only failures and duplicated parsing and protocol logic, especially around PTYs, signals, sockets, and timing races.
 
 ## Decision
 
-Building and testing the repository must not need `python3` on the host.
-Everything that is Python today becomes either Rust or shell.
+Building and testing the repository requires no host `python3`. All host tooling is Rust or shell:
 
-- **Shell is limited to straightforward automation.** That means sequencing
-  commands, checking exit codes, setting environment variables and paths, simple
-  `grep`/`sed`, and `jq` one-liners that pull out fields. Anything involving PTYs,
-  signals, timing races, sockets, servers, concurrency, non-trivial parsing,
-  hashing or building structured data, or branching worth testing goes to Rust.
-  `CODING_STANDARDS.md` states this rule.
-- **The Rust lives in one crate, `crates/harness` (`agent-vm-harness`,
-  `publish = false`).** It has a shared library and one `harness` binary whose
-  subcommands replace the Python drivers, so shell calls one prebuilt path
-  (`$HARNESS_BIN_DIR/harness`) and never `cargo run`. Boot-free **harness
-  checks** are `#[test]`s, run from `script/test/ci-contracts.sh`.
-- **The harness is an independent oracle.** It does not depend on the `agent-vm`
-  crate, and it keeps its own minimal model of every format it reads or writes.
-  A format change that breaks the harness is supposed to fail; it is not
-  duplication to remove. In the other direction, `agent-vm` may dev-depend on
-  the harness.
-- **The harness is synchronous.** It uses std threads and sockets, `rustix`, and
-  `rusqlite` linking the workspace's existing `libsqlite3-sys`. It uses no
-  async runtime and no HTTP crate, because the fixtures deliberately control
-  wire bytes.
-- **A CI guard keeps Python out.** `script/test/no-host-python.sh` fails on a
-  tracked `*.py` file, on a `python` call in a `*.sh` or `*.rs`, and on a
-  `*.sh`/`*.rs` that reaches a `.py` file, unless
-  `script/test/host-python-allowlist.txt` excuses it. It also fails on a `*.md`
-  line that says the build or tests require host Python; that rule has no
-  allowlist, because a false prerequisite is not debt. The ledger records how many
-  occurrences each listed file is allowed, so a new call in an already-listed
-  file fails, and an entry that excuses too much or nothing fails as well: the
-  list cannot outlive the Python it excuses.
+- **Shell for straightforward automation**: shell scripts handle command sequencing, exit-code checks, environment variables, simple `grep`/`sed`, and `jq` field extraction. Anything involving PTYs, signals, timing races, sockets, servers, concurrency, structured parsing, hashing, or testable branching lives in Rust.
+- **One harness crate (`crates/harness`)**: package `agent-vm-harness` (`publish = false`) provides a shared library and a prebuilt `harness` binary (`$HARNESS_BIN_DIR/harness`, never `cargo run`). Boot-free checks run as `#[test]` units from `script/test/ci-contracts.sh`.
+- **Independent synchronous oracle**: `crates/harness` does not depend on `agent-vm` and keeps its own minimal models of every wire and file format it tests so format breaks fail loudly. It uses standard threads and sockets, `rustix`, and `rusqlite` without an async runtime or HTTP crate so fixtures control exact wire bytes. `agent-vm` may dev-depend on `agent-vm-harness`.
+- **CI guard**: `script/test/no-host-python.sh` fails on any tracked `*.py` file, any `python` call or `.py` reference in `*.sh` or `*.rs` exceeding the exact per-file entry counts in `script/test/host-python-allowlist.txt`, and any `*.md` line claiming that building or testing requires host Python (with no allowlist).
 
-## Exceptions
+### Allowlisted exceptions
 
-Python that runs inside the guest stays, and is on the guard's allowlist:
+- **Guest-side workloads**: the CPU-evidence `WORKLOAD_SCRIPT` in `crates/agent-vm/src/cpu_evidence/native.rs` and guest-side probes in `script/test/fixtures/egress-probe.sh` execute inside the guest image rather than on the host. Boot-free host controls drive the bash primitives of `egress-probe.sh` via `harness egress-probe`.
+- **Test stub names**: harness tests that place a deliberately broken `python3` stub name on a scratch `PATH` mention the name without invoking an interpreter and carry an exact occurrence count in the allowlist.
+- **Third-party vendored scripts**: upstream `pyelftools` (`profiling/*.sh` running `libkrunfw`'s `bin2cbundle.py`) is external to this repository.
 
-- the CPU-evidence workload (`WORKLOAD_SCRIPT` in
-  `crates/agent-vm/src/cpu_evidence/native.rs`), because shell can't hold a
-  precise duty cycle;
-- the guest side of `script/test/fixtures/egress-probe.sh`, which uses Python
-  for its TLS and socket probes and falls back to `node`.
+## Alternatives
 
-In both cases a Rust replacement would need a guest cross-compile target.
-Revisit these if the guest image drops Python.
+- **Keep Python for test tooling**: rejected because it forces a second toolchain and pushes PTY, signal, and socket bugs to runtime.
+- **Place the harness inside `crates/agent-vm`**: rejected because test tooling would risk shipping in release builds and grading production code against its own types.
 
-The one hole this record left open is closed (#693). The boot-free probe
-controls used to call `tls_probe`, `opaque_send`, `server_first`, `listen` and
-`tls_held_two_requests` from `egress-probe.sh` **on the host**, and each of those
-runs `python3`. `harness egress-probe` runs the library's pure-bash primitives
-and its case dispatcher through `bash` — so the guest's own code is still what
-the controls drive — and the rows whose subject is the probe's Python are the
-guest suite's: IN1/IN2 run `listen`, the HN and OP rows run `tls_probe`,
-`opaque_send` and `server_first`, and HP2/HP2c run the held pair. The probe
-file's ten `python3` occurrences are therefore guest code, and no host-only
-`python3` hides in it.
+## Consequences
 
-A third allowlisted category is a *name*, not an invocation: a harness check
-that writes a deliberately broken `python3` stub onto a scratch `PATH` to prove a
-preflight refuses an unusable runtime mentions the name without running an
-interpreter. The guard cannot tell that from a call, so such a file carries a
-count, and one more mention — which is what a real call looks like — fails.
-
-Upstream's own Python is out of scope, like the libkrunfw build's `pyelftools`:
-`profiling/*.sh` run libkrunfw's `bin2cbundle.py`, which this repository does not
-own.
-
-## Migration
-
-The port was bottom-up: when a shared Python module was ported, its Python copy
-stayed, still on the allowlist, until its last Python caller was ported. There
-was no glue from Python to the new Rust. The last three files were imported only
-by each other, so the closing ticket deleted them together.
-
-## Considered options
-
-- **Keep Python for test tooling.** It is terse and has a rich stdlib. Rejected:
-  it adds a second language and toolchain that reviewers must know. Its
-  failures show up at runtime rather than at compile time. And the PTY, signal
-  and socket code is exactly where Rust's types catch mistakes.
-- **Put the harness inside `crates/agent-vm`.** Rejected: test tooling would
-  ship in release builds, and the tests would grade production code against
-  production's own definitions.
+- Host builds and CI test suites run without `python3` installed on the host.
+- The strict count-matched allowlist prevents new host Python calls from sneaking in while guest workloads remain isolated until guest images drop Python.
