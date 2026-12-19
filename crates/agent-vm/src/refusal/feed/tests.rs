@@ -64,18 +64,15 @@ fn live() -> Arc<LiveRefusals> {
 
 /// A live feed whose session declared `pairs` (ADR-0088).
 fn live_with_ignores(pairs: &[(&str, &str)]) -> Arc<LiveRefusals> {
-    Arc::new(LiveRefusals {
-        state: Mutex::new(LiveState {
-            session: SessionRefusals::new(SessionInfo {
-                id: SessionId::parse(SID).unwrap(),
-                pid: 1,
-                started_ms: BASE_MS,
-                socket: true,
-            })
-            .with_ignores(crate::ignores::DeclaredIgnores::for_tests(pairs)),
-            updates: broadcast::channel(UPDATE_BUFFER).0,
-        }),
-    })
+    LiveRefusals::new(
+        SessionRefusals::new(SessionInfo {
+            id: SessionId::parse(SID).unwrap(),
+            pid: 1,
+            started_ms: BASE_MS,
+            socket: true,
+        })
+        .with_ignores(crate::ignores::DeclaredIgnores::for_tests(pairs)),
+    )
 }
 
 /// One SDK log entry holding `record`, as the runtime would write it.
@@ -127,11 +124,11 @@ async fn drive(
     settle: Duration,
 ) -> Option<LogCursor> {
     let (stop, receiver) = watch::channel(false);
+    live.set_hint_for_tests(Arc::clone(&hint));
     let task = tokio::spawn(follow(
         opener,
         Arc::clone(&live),
         persist.handle(),
-        hint,
         receiver,
         true,
     ));
@@ -446,13 +443,11 @@ async fn open_failure_degrades_without_error() {
         async move { Err(MicrosandboxError::InvalidCursor("no stream".to_owned())) }.boxed()
     });
     let live = live();
-    let hint = Arc::new(Hint::new());
     let (stop, receiver) = watch::channel(false);
     let task = tokio::spawn(follow(
         opener,
         Arc::clone(&live),
         persist.handle(),
-        hint,
         receiver,
         true,
     ));
@@ -494,11 +489,11 @@ async fn a_dirty_record_is_persisted_within_two_seconds_however_the_stream_fails
         .boxed()
     });
     let (stop, receiver) = watch::channel(false);
+    live.set_hint_for_tests(Arc::clone(&hint));
     let task = tokio::spawn(follow(
         opener,
         Arc::clone(&live),
         persist.handle(),
-        hint,
         receiver,
         true,
     ));
@@ -792,7 +787,6 @@ async fn missed_rotation_reopens_without_double_counting() {
     let (home, logs) = real_engine_home(NAME);
     let backend = backend(home.path());
     let live = live();
-    let hint = Arc::new(Hint::new());
     let (_root, dir) = dir();
     let persist = Persister::new(dir.clone());
 
@@ -811,7 +805,6 @@ async fn missed_rotation_reopens_without_double_counting() {
             public_opener(NAME, Arc::clone(&backend)),
             Arc::clone(&live),
             persist.handle(),
-            Arc::clone(&hint),
             receiver,
             true,
         ));
@@ -882,7 +875,6 @@ async fn finish_drains_lines_written_after_the_last_poll() {
             public_opener(NAME, Arc::clone(&backend)),
             Arc::clone(&live),
             persist.handle(),
-            Arc::new(Hint::new()),
             receiver,
             true,
         ));
@@ -964,7 +956,6 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
             public_opener(NAME, Arc::clone(&backend)),
             Arc::clone(&live),
             persist.handle(),
-            Arc::new(Hint::new()),
             receiver,
             true,
         ));
@@ -1030,6 +1021,7 @@ async fn ignored_refusals_are_quiet_and_the_first_other_refusal_is_hinted() {
     let live = live_with_ignores(&[(names[0], "agy"), (names[1], "agy")]);
     let (hint, lines) = Hint::capture();
     let hint = Arc::new(hint);
+    live.set_hint_for_tests(Arc::clone(&hint));
     let mut dirty = false;
     let mut cursor = None;
     let mut offset = 0u64;
@@ -1038,7 +1030,6 @@ async fn ignored_refusals_are_quiet_and_the_first_other_refusal_is_hinted() {
             accept(
                 log_entry(&dns_query(offset as i64 + 1, name), offset),
                 &live,
-                &hint,
                 &mut dirty,
                 &mut cursor,
             );
@@ -1067,7 +1058,6 @@ async fn ignored_refusals_are_quiet_and_the_first_other_refusal_is_hinted() {
     accept(
         log_entry(&dns_query(offset as i64 + 1, "fifth.example"), offset),
         &live,
-        &hint,
         &mut dirty,
         &mut cursor,
     );
@@ -1081,7 +1071,6 @@ async fn ignored_refusals_are_quiet_and_the_first_other_refusal_is_hinted() {
     accept(
         log_entry(&dns_query(offset as i64 + 2, "sixth.example"), offset + 1),
         &live,
-        &hint,
         &mut dirty,
         &mut cursor,
     );
@@ -1097,6 +1086,7 @@ async fn a_lost_refusal_that_is_not_ignored_still_fires_the_hint() {
     let live = live_with_ignores(&[("x.example", "agy")]);
     let (hint, lines) = Hint::capture();
     let hint = Arc::new(hint);
+    live.set_hint_for_tests(Arc::clone(&hint));
     let mut dirty = false;
     let mut cursor = None;
     for offset in 0..crate::refusal::MAX_ENTRIES_PER_SESSION as u64 {
@@ -1106,7 +1096,6 @@ async fn a_lost_refusal_that_is_not_ignored_still_fires_the_hint() {
                 offset,
             ),
             &live,
-            &hint,
             &mut dirty,
             &mut cursor,
         );
@@ -1125,7 +1114,6 @@ async fn a_lost_refusal_that_is_not_ignored_still_fires_the_hint() {
     accept(
         log_entry(&sni(600, "y.example", 443), 600),
         &live,
-        &hint,
         &mut dirty,
         &mut cursor,
     );
@@ -1136,4 +1124,381 @@ async fn a_lost_refusal_that_is_not_ignored_still_fires_the_hint() {
         crate::refusal::MAX_ENTRIES_PER_SESSION
     );
     assert_eq!(lines.lock().unwrap()[..], [hint_line(Some("y.example"))]);
+}
+
+#[test]
+fn first_write_retry_then_ignore_rearms_surviving_hint_and_rejects_stale_frame() {
+    use crate::refusal::tests::refusal as record;
+    use microsandbox::logs::{NameSource, RefusalLayer, RefusalSite};
+    use microsandbox_types::Protocol;
+    let session = SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: BASE_MS,
+        socket: true,
+    });
+    let hint = Arc::new(Hint::new());
+    let route = hint.redirect();
+    let live = LiveRefusals::new_with_hint(session, Arc::clone(&hint));
+    let mut dirty = false;
+    let http = record(
+        1,
+        RefusalSite::HttpAuthority,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::HttpHost,
+        1,
+    );
+    let sni = record(
+        2,
+        RefusalSite::TlsSni,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::Sni,
+        1,
+    );
+    assert!(live.ingest(&http, &mut dirty, BASE_MS + 1000).is_some());
+    assert!(live.ingest(&sni, &mut dirty, BASE_MS + 2000).is_some());
+    let (generation, seq, name) = hint.pending_ticket().expect("pending hint");
+    // The first announced attempt is the HTTP Host lane, so the pending hint is
+    // generation 1 at seq 1; the later SNI attempt stays recorded while pending.
+    assert_eq!((generation, seq), (1, 1));
+    let ticket = FirstWriteTicket::Hint {
+        generation,
+        seq,
+        name: name.clone(),
+    };
+    let retry = live.commit_first_write(ticket.clone(), Some(b"hello"), |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    });
+    assert!(matches!(retry, FirstWriteOutcome::Retry));
+    assert!(matches!(
+        hint.state(),
+        HintState::Pending { generation: 1, .. }
+    ));
+
+    let name = crate::ignores::IgnoredName::parse("api.example.com").unwrap();
+    let record_id = crate::ignores::RecordId::generate();
+    let result = live.apply_session_ignore(&name, &record_id, None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let (new_generation, new_seq, new_name) =
+        hint.pending_ticket().expect("http fallback promoted");
+    assert_eq!(new_generation, 2);
+    assert_eq!(new_seq, 1);
+    assert!(new_name.is_none());
+    let mut called = false;
+    let stale = live.commit_first_write(ticket, Some(b"hello"), |_| {
+        called = true;
+        Ok(1)
+    });
+    assert!(matches!(stale, FirstWriteOutcome::Stale));
+    assert!(!called, "a stale ticket writes nothing");
+    let new_ticket = FirstWriteTicket::Hint {
+        generation: new_generation,
+        seq: new_seq,
+        name: new_name,
+    };
+    let committed = live.commit_first_write(new_ticket, Some(b"hello"), |first| {
+        assert_eq!(first, b"hello");
+        Ok(1)
+    });
+    assert!(matches!(
+        committed,
+        FirstWriteOutcome::Committed { written: 1 }
+    ));
+    assert!(matches!(hint.state(), HintState::Emitted));
+    let _ = route;
+}
+
+#[test]
+fn cancelled_only_sni_hint_returns_idle_and_writes_nothing() {
+    use crate::refusal::tests::dns_query;
+    let mut session = SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: BASE_MS,
+        socket: true,
+    });
+    session = session.with_ignores(crate::ignores::DeclaredIgnores::default());
+    let hint = Arc::new(Hint::new());
+    let _route = hint.redirect();
+    let live = LiveRefusals::new_with_hint(session, Arc::clone(&hint));
+    let mut dirty = false;
+    let record = dns_query(1, "quiet.example");
+    assert!(live.ingest(&record, &mut dirty, BASE_MS + 1000).is_some());
+    let (generation, seq, name) = hint.pending_ticket().expect("pending");
+    let name = name.expect("canonical");
+    let ticket = FirstWriteTicket::Hint {
+        generation,
+        seq,
+        name: Some(name.clone()),
+    };
+    let ignored = live.apply_session_ignore(&name, &crate::ignores::RecordId::generate(), None);
+    assert!(matches!(
+        ignored,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(matches!(hint.state(), HintState::Idle));
+    let mut called = false;
+    let outcome = live.commit_first_write(ticket, Some(b"x"), |_| {
+        called = true;
+        Ok(1)
+    });
+    assert!(matches!(outcome, FirstWriteOutcome::Cancelled));
+    assert!(!called);
+}
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd, nonblocking: bool) {
+    // SAFETY: fcntl reads/writes flags on a live descriptor the test owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    let flags = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+}
+
+#[test]
+fn detached_stderr_hint_full_pipe_times_out_to_idle_then_rearms() {
+    use crate::refusal::tests::dns_query;
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let (mut read_end, write_end) = std::io::pipe().unwrap();
+    let write_fd = write_end.as_raw_fd();
+    set_fd_nonblocking(write_fd, true);
+    // Fill the pipe completely so the detached writer blocks before its first byte.
+    let filler = [b'f'; 4096];
+    loop {
+        // SAFETY: write_fd is the test pipe's open write end.
+        let written = unsafe { libc::write(write_fd, filler.as_ptr().cast(), filler.len()) };
+        if written < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            break;
+        }
+    }
+    // SAFETY: dup produces a fresh owned descriptor for the hint writer.
+    let hint_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(write_fd)) };
+    drop(write_end);
+    let session = SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: BASE_MS,
+        socket: true,
+    });
+    let hint = Arc::new(Hint::new());
+    hint.set_test_detached_fd(hint_fd);
+    let live = LiveRefusals::new_with_hint(session, Arc::clone(&hint));
+    let mut dirty = false;
+    assert!(
+        live.ingest(&dns_query(1, "blocked.example"), &mut dirty, BASE_MS + 1000)
+            .is_some()
+    );
+    let deadline = std::time::Instant::now() + HINT_WRITE_TIMEOUT + Duration::from_secs(3);
+    while hint.state() != HintState::Idle && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        hint.state(),
+        HintState::Idle,
+        "a pre-first-byte timeout leaves the hint armed rather than stuck Pending"
+    );
+
+    // Drain the filler, then a later announced refusal must fire the hint.
+    set_fd_nonblocking(read_end.as_raw_fd(), true);
+    let mut scratch = [0u8; 4096];
+    loop {
+        // SAFETY: read_end is the test pipe's open read end.
+        let count = unsafe {
+            libc::read(
+                read_end.as_raw_fd(),
+                scratch.as_mut_ptr().cast(),
+                scratch.len(),
+            )
+        };
+        if count <= 0 {
+            break;
+        }
+    }
+    assert!(
+        live.ingest(&dns_query(2, "wanted.example"), &mut dirty, BASE_MS + 2000)
+            .is_some()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while hint.state() != HintState::Emitted && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hint.state(), HintState::Emitted);
+    drop(live);
+    drop(hint);
+    set_fd_nonblocking(read_end.as_raw_fd(), false);
+    let mut captured = Vec::new();
+    read_end.read_to_end(&mut captured).unwrap();
+    let text = String::from_utf8_lossy(&captured);
+    assert!(
+        text.contains(&hint_line(Some("wanted.example"))),
+        "the later refusal delivered the hint: {text:?}"
+    );
+    assert!(
+        !text.contains("blocked.example"),
+        "the timed-out first hint wrote nothing: {text:?}"
+    );
+}
+
+fn fill_pipe(fd: std::os::fd::RawFd) {
+    let filler = [b'f'; 4096];
+    loop {
+        // SAFETY: fd is a live nonblocking pipe write end owned by the test.
+        let written = unsafe { libc::write(fd, filler.as_ptr().cast(), filler.len()) };
+        if written < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            return;
+        }
+    }
+}
+
+fn drain_pipe(fd: std::os::fd::RawFd) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        // SAFETY: fd is a live nonblocking pipe read end owned by the test.
+        let count = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if count <= 0 {
+            return out;
+        }
+        out.extend_from_slice(&scratch[..count as usize]);
+    }
+}
+
+#[test]
+fn detached_hint_blocked_before_first_byte_is_cancelled_with_no_bytes() {
+    use crate::refusal::tests::dns_query;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let write_fd = std::os::fd::AsRawFd::as_raw_fd(&write_end);
+    let read_fd = std::os::fd::AsRawFd::as_raw_fd(&read_end);
+    set_fd_nonblocking(write_fd, true);
+    set_fd_nonblocking(read_fd, true);
+    fill_pipe(write_fd);
+    // SAFETY: dup creates a fresh owned descriptor for the hint sink.
+    let hint_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(write_fd)) };
+    drop(write_end);
+    let session = SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: BASE_MS,
+        socket: true,
+    });
+    let hint = Arc::new(Hint::new());
+    hint.set_test_detached_fd(hint_fd);
+    let live = LiveRefusals::new_with_hint(session, Arc::clone(&hint));
+    let mut dirty = false;
+    assert!(
+        live.ingest(&dns_query(1, "blocked.example"), &mut dirty, BASE_MS + 1000)
+            .is_some()
+    );
+    // Give the detached writer time to reach its poll wait outside the live lock.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let name = crate::ignores::IgnoredName::parse("blocked.example").unwrap();
+    let result = live.apply_session_ignore(&name, &crate::ignores::RecordId::generate(), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert_eq!(hint.state(), HintState::Idle);
+    let drained = drain_pipe(read_fd);
+    assert!(drained.iter().all(|&byte| byte == b'f'));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let after = drain_pipe(read_fd);
+    assert!(
+        after.is_empty(),
+        "cancelled hint writes nothing after the pipe drains: {after:?}"
+    );
+    drop(live);
+    drop(hint);
+}
+
+#[test]
+fn detached_hint_committed_first_byte_is_not_retracted_by_ignore() {
+    use crate::refusal::tests::dns_query;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let write_fd = std::os::fd::AsRawFd::as_raw_fd(&write_end);
+    let read_fd = std::os::fd::AsRawFd::as_raw_fd(&read_end);
+    set_fd_nonblocking(write_fd, true);
+    set_fd_nonblocking(read_fd, true);
+    fill_pipe(write_fd);
+    // Leave some capacity so the pipe is writable and the hint can commit its
+    // first byte (and finish) before the ignore arrives.
+    let filler = drain_pipe(read_fd);
+    let keep = filler.len().saturating_sub(1024);
+    // Write back all but a kilobyte of filler; capacity is known, so this
+    // succeeds up to 1024 bytes short of full.
+    let mut written = 0usize;
+    while written < keep {
+        let chunk_len = (keep - written).min(4096);
+        // SAFETY: write_fd is the test pipe write end.
+        let n = unsafe { libc::write(write_fd, filler.as_ptr().cast(), chunk_len) };
+        assert!(n > 0);
+        written += n as usize;
+    }
+    // SAFETY: dup creates a fresh owned descriptor for the hint sink.
+    let hint_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(write_fd)) };
+    drop(write_end);
+    let session = SessionRefusals::new(SessionInfo {
+        id: SessionId::parse(SID).unwrap(),
+        pid: 1,
+        started_ms: BASE_MS,
+        socket: true,
+    });
+    let hint = Arc::new(Hint::new());
+    hint.set_test_detached_fd(hint_fd);
+    let live = LiveRefusals::new_with_hint(session, Arc::clone(&hint));
+    let mut dirty = false;
+    assert!(
+        live.ingest(&dns_query(1, "kept.example"), &mut dirty, BASE_MS + 1000)
+            .is_some()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while hint.state() != HintState::Emitted && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(hint.state(), HintState::Emitted, "first byte committed");
+    let name = crate::ignores::IgnoredName::parse("kept.example").unwrap();
+    assert!(matches!(
+        live.apply_session_ignore(&name, &crate::ignores::RecordId::generate(), None),
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let drained = drain_pipe(read_fd);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let rest = drain_pipe(read_fd);
+    let mut all = drained;
+    all.extend_from_slice(&rest);
+    // Drop the leading filler and inspect the committed hint bytes.
+    let text = String::from_utf8_lossy(&all[keep..]).to_string();
+    assert!(
+        text.contains(&hint_line(Some("kept.example"))),
+        "committed output stays visible and completes: {text:?}"
+    );
+    assert_eq!(
+        text.matches(&hint_line(Some("kept.example"))).count(),
+        1,
+        "no duplicate copy is emitted: {text:?}"
+    );
+    drop(live);
+    drop(hint);
 }

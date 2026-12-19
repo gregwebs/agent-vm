@@ -1299,6 +1299,8 @@ pub(crate) fn maximal_entry(
         ignored,
         first_ms: i64::MIN,
         last_ms: i64::MAX,
+
+        ..Default::default()
     }
 }
 
@@ -1320,28 +1322,32 @@ pub(crate) fn maximal_marked_snapshot() -> SessionSnapshot {
     snapshot
 }
 
-/// The encoded size of one *unmarked* `Host` row whose record name is `len` bytes.
-///
-/// Only the evidence name is clipped, so this row grows one byte per byte of the
-/// guest's own name: it is exactly the mixed input B4's guard exists for.
-fn encoded_unmarked_host_row(port: u16, len: usize) -> usize {
+/// A record name whose unmarked row, on `port`, encodes to `target` bytes.
+fn name_for_encoded_size(port: u16, target: usize) -> String {
+    name_for_encoded_size_at(port, target, 1)
+}
+
+fn encoded_unmarked_host_row_at(port: u16, len: usize, seq: u64) -> usize {
     let mut session = self::session();
+    session.ingest_seq = seq.saturating_sub(1);
     session.ingest(&sni(1, &"n".repeat(len), port));
     serde_json::to_vec(&session.snapshot().entries[0])
         .unwrap()
         .len()
 }
 
-/// A record name whose unmarked row, on `port`, encodes to `target` bytes.
-fn name_for_encoded_size(port: u16, target: usize) -> String {
-    let slope = encoded_unmarked_host_row(port, 301) - encoded_unmarked_host_row(port, 300);
-    let base = encoded_unmarked_host_row(port, 300) - 300 * slope;
+fn name_for_encoded_size_at(port: u16, target: usize, seq: u64) -> String {
+    let slope =
+        encoded_unmarked_host_row_at(port, 301, seq) - encoded_unmarked_host_row_at(port, 300, seq);
+    let base = encoded_unmarked_host_row_at(port, 300, seq) - 300 * slope;
     let len = (target - base) / slope;
-    assert_eq!(
-        encoded_unmarked_host_row(port, len),
-        target,
-        "the fixture name must encode to exactly {target} bytes"
-    );
+    if target <= MAX_ENCODED_ENTRY_BYTES {
+        assert_eq!(
+            encoded_unmarked_host_row_at(port, len, seq),
+            target,
+            "the fixture name must encode to exactly {target} bytes"
+        );
+    }
     "n".repeat(len)
 }
 
@@ -1419,7 +1425,8 @@ pub(crate) fn near_cap_mixed() -> NearCapMixed {
     let huge_rows = MAX_ENTRIES_PER_SESSION - 8;
     for index in 0..huge_rows {
         let port = 1000 + index as u16;
-        session.ingest(&sni(1, &name_for_encoded_size(port, bound), port));
+        let seq = index as u64 + 1;
+        session.ingest(&sni(1, &name_for_encoded_size_at(port, bound, seq), port));
     }
     // The one row that can carry a maximal mark: an ignorable key is a hostname,
     // so this is the largest marked row this build can produce.
@@ -1438,7 +1445,12 @@ pub(crate) fn near_cap_mixed() -> NearCapMixed {
         .len();
 
     // A row whose unmarked encoding fits the bound.
-    session.ingest(&sni(1, &name_for_encoded_size(900, counterfactual), 900));
+    let next_seq = session.ingest_seq + 1;
+    session.ingest(&sni(
+        1,
+        &name_for_encoded_size_at(900, counterfactual, next_seq),
+        900,
+    ));
     let accepted = session.snapshot().entries;
     let accepted_before = accepted.clone();
     let lost_before = session.snapshot().lost;
@@ -1453,7 +1465,8 @@ pub(crate) fn near_cap_mixed() -> NearCapMixed {
 
     // With room for one more row, an over-limit *new* proposal is refused by the
     // size guard itself and changes nothing.
-    session.ingest(&sni(1, &name_for_encoded_size(901, over), 901));
+    let next_seq = session.ingest_seq + 1;
+    session.ingest(&sni(1, &name_for_encoded_size_at(901, over, next_seq), 901));
 
     // The update guard: the same key, with `last_revision` widened from one digit
     // to twenty, which pushes its encoded row past the bound.
@@ -1532,7 +1545,7 @@ fn a_full_table_refuses_a_new_key_before_allocating_its_id() {
     assert!(update.entry.is_none());
     assert_eq!(session.snapshot().lost, 1);
     assert!(
-        matches!(ingested, Ingested::Announced(_)),
+        matches!(ingested, Ingested::Announced { .. }),
         "a full table does not spend the hint: the attempt is still announced"
     );
 }
@@ -1821,4 +1834,168 @@ fn a_malformed_ignored_field_decodes_as_absent() {
             count: 7
         })
     );
+}
+
+#[test]
+fn mixed_http_and_ignored_sni_keeps_http_facts_and_counts() {
+    let mut session = session();
+    let http = refusal(
+        1,
+        RefusalSite::HttpAuthority,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::HttpHost,
+        1,
+    );
+    let sni = refusal(
+        2,
+        RefusalSite::TlsSni,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::Sni,
+        1,
+    );
+    let (_, first) = session.ingest_attempt(&http).expect("http");
+    assert!(matches!(first, Ingested::Announced { seq: 1, .. }));
+    let (_, second) = session.ingest_attempt(&sni).expect("sni");
+    assert!(matches!(
+        second,
+        Ingested::Announced {
+            seq: 2,
+            canonical: Some(_),
+            ..
+        }
+    ));
+    let snapshot = session.snapshot();
+    let entry = &snapshot.entries[0];
+    let cutoffs = snapshot.ignore_cutoffs.clone();
+    let before = entry.announced_view(&cutoffs).expect("announced");
+    assert_eq!(before.facts.site, "tls-sni");
+    assert_eq!(before.facts.seq, 2);
+    assert_eq!(before.announced_count, 2);
+
+    let name = crate::ignores::IgnoredName::parse("api.example.com").unwrap();
+    let record_id = crate::ignores::RecordId::generate();
+    let (result, update) = session.apply_session_ignore(&name, &record_id, Some(&entry.id));
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert_eq!(
+        update.expect("update").ignore_cutoff,
+        Some((name.clone(), 2))
+    );
+    let snapshot = session.snapshot();
+    let entry = &snapshot.entries[0];
+    let after_ignore = entry
+        .announced_view(&snapshot.ignore_cutoffs)
+        .expect("http survives");
+    assert_eq!(after_ignore.facts.site, "http-authority");
+    assert_eq!(after_ignore.facts.seq, 1);
+    assert_eq!(after_ignore.announced_count, 1);
+    assert!(after_ignore.ignorable_name.is_none());
+
+    let sni_again = refusal(
+        3,
+        RefusalSite::TlsSni,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::Sni,
+        1,
+    );
+    let (_, ignored) = session.ingest_attempt(&sni_again).expect("ignored sni");
+    assert_eq!(ignored, Ingested::Quiet);
+    let snapshot = session.snapshot();
+    let entry = &snapshot.entries[0];
+    assert_eq!(
+        entry
+            .ignored
+            .as_ref()
+            .map(|mark| (mark.tool.as_str(), mark.count)),
+        Some(("session", 1))
+    );
+    let still_http = entry
+        .announced_view(&snapshot.ignore_cutoffs)
+        .expect("http still survives");
+    assert_eq!(still_http.facts.site, "http-authority");
+    assert_eq!(still_http.announced_count, 1);
+
+    let removal = crate::ignores::RecordId::generate();
+    let (removed, update) = session.apply_session_unignore(&name, &removal);
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    assert!(update.is_some());
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.ignore_cutoffs.get(&name), Some(&2));
+    let entry = &snapshot.entries[0];
+    assert_eq!(
+        entry
+            .announced_view(&snapshot.ignore_cutoffs)
+            .expect("http still survives")
+            .facts
+            .site,
+        "http-authority"
+    );
+
+    let sni_after = refusal(
+        4,
+        RefusalSite::TlsSni,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "203.0.113.10",
+        Some(443),
+        Some("api.example.com"),
+        NameSource::Sni,
+        1,
+    );
+    let (_, announced) = session.ingest_attempt(&sni_after).expect("new sni");
+    assert!(matches!(announced, Ingested::Announced { seq: 4, .. }));
+    let snapshot = session.snapshot();
+    let view = snapshot.entries[0]
+        .announced_view(&snapshot.ignore_cutoffs)
+        .expect("new sni survives");
+    assert_eq!(view.facts.site, "tls-sni");
+    assert_eq!(view.facts.seq, 4);
+    assert_eq!(view.announced_count, 2);
+    assert!(view.ignorable_name.is_some());
+}
+
+#[test]
+fn snapshot_cutoff_map_rejects_overflow_and_noncanonical_names() {
+    let snapshot = session().snapshot();
+    let mut value = serde_json::to_value(&snapshot).unwrap();
+    let mut map = serde_json::Map::new();
+    for index in 0..=crate::ignores::MAX_SESSION_IGNORES {
+        map.insert(format!("n{index}.example"), serde_json::Value::from(1u64));
+    }
+    value["ignore_cutoffs"] = serde_json::Value::Object(map);
+    assert!(serde_json::from_value::<SessionSnapshot>(value).is_err());
+
+    let mut value = serde_json::to_value(&snapshot).unwrap();
+    let mut map = serde_json::Map::new();
+    map.insert("UPPER.example".to_owned(), serde_json::Value::from(1u64));
+    value["ignore_cutoffs"] = serde_json::Value::Object(map);
+    assert!(serde_json::from_value::<SessionSnapshot>(value).is_err());
+
+    let mut value = serde_json::to_value(&snapshot).unwrap();
+    let mut map = serde_json::Map::new();
+    for index in 0..crate::ignores::MAX_SESSION_IGNORES {
+        map.insert(
+            format!("n{index}.example"),
+            serde_json::Value::from(index as u64),
+        );
+    }
+    value["ignore_cutoffs"] = serde_json::Value::Object(map);
+    assert!(serde_json::from_value::<SessionSnapshot>(value).is_ok());
 }

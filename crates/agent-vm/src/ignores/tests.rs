@@ -236,7 +236,7 @@ fn an_attempt_is_ignored_exactly_when_access_allow_would_grant_its_name() {
     let mut guarded = session_with_ignores(&[("x.example", "agy")]);
     let (update, ingested) = guarded.ingest_attempt(&deeper).unwrap();
     assert!(update.entry.unwrap().ignored.is_none());
-    assert!(matches!(ingested, Ingested::Announced(_)));
+    assert!(matches!(ingested, Ingested::Announced { .. }));
 }
 
 /// #904 PR 1: the paginated read is the whole map, once, in canonical order, and
@@ -305,7 +305,7 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
         for (spelling, tool) in &declarations {
             let name = IgnoredName::parse(spelling).unwrap();
             if keep.contains(name.as_str()) {
-                declared.insert_first(&name, tool);
+                declared.insert_first_with_source(&name, tool, super::DeclaredSource::built_in());
             }
         }
         declared
@@ -382,6 +382,9 @@ fn adopted_pages_preserve_first_declarer_and_canonical_order() {
                     };
                     assert_eq!(label, cut, "{size}: the first declarer's label");
                     assert_eq!(*clipped, tool.len() != cut.len(), "{size}: clipping");
+                }
+                WireSource::Session { .. } | WireSource::Project { .. } => {
+                    unreachable!("a declared-only page carries tool sources only")
                 }
             }
         }

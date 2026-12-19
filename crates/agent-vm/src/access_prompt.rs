@@ -33,7 +33,7 @@ use tokio::time::Instant;
 use crate::allowances::LiveAllowances;
 use crate::env_flag::{self, FlagValue};
 use crate::refusal::feed::{Hint, HintRelay, LiveRefusals};
-use crate::refusal::{SessionId, Update};
+use crate::refusal::{SessionId, SessionSnapshot, Update};
 
 /// The setting that turns the prompt off (R3).
 pub(crate) const SETTING: &str = "AGENT_VM_NO_ACCESS_PROMPT";
@@ -97,6 +97,10 @@ pub(crate) fn can_prompt(setting: &FlagValue) -> bool {
 }
 
 impl Source {
+    pub(crate) fn refusals(&self) -> Arc<LiveRefusals> {
+        Arc::clone(&self.feed.refusals)
+    }
+
     /// A source over an already-built feed. Production goes through
     /// [`Source::for_pty_launch`]; the full-loop tests build the feed themselves, so
     /// they can keep the `LiveRefusals` and inject a refusal after subscribing.
@@ -219,6 +223,8 @@ pub(crate) enum CandidateOutcome {
 /// One refusal worth asking about (§7.2's `candidate`).
 fn candidate_for(
     entry: &crate::refusal::RefusalEntry,
+    attempt_seq: u64,
+    ignorable_name: Option<crate::ignores::IgnoredName>,
     allowances: &LiveAllowances,
 ) -> CandidateOutcome {
     // R4: exactly what `agent-vm access allow <ID>` would accept.
@@ -240,13 +246,13 @@ fn candidate_for(
     };
     CandidateOutcome::Offer(relay::Candidate {
         entry_id: entry.id.clone(),
-        // Already escaped to printable ASCII by the table that renders it (R24:
-        // the prompt names the destination exactly as `access` does).
         cell: screen::Cell::from_table(entry.destination_cell()),
         count: entry.count,
         offer,
         port,
         destination,
+        attempt_seq,
+        ignorable_name,
     })
 }
 
@@ -278,8 +284,12 @@ pub(crate) struct Prompt {
     feed: Feed,
     refusals: broadcast::Receiver<Update>,
     answers: broadcast::Receiver<String>,
-    /// R6: entry id → count, from the subscription's own snapshot.
+    /// R6: entry id → announced attempt seq, from the subscription's snapshot.
     baseline: HashMap<String, u64>,
+    /// Current session ignore cutoffs.
+    cutoffs: std::collections::BTreeMap<crate::ignores::IgnoredName, u64>,
+    seen_refusal_hint_generation: u64,
+    seen_notifications_hint_generation: u64,
     /// A feed half that reported `Closed` cannot happen while the session's `Arc`s
     /// live, but a closed receiver would be ready for ever and spin the loop, so a
     /// closed half is parked instead.
@@ -312,14 +322,13 @@ impl Prompt {
 
     fn build(feed: Feed, size: Size, timings: relay::Timings, route_hints: bool) -> Self {
         let (snapshot, refusals) = feed.refusals.subscribe();
-        // The announced counts, for the same reason the signals below use them: a
-        // row that is all ignored has announced nothing, and baselining its full
-        // count would let a later announced attempt look already announced.
-        let baseline = snapshot
-            .entries
-            .iter()
-            .map(|entry| (entry.id.clone(), entry.announced_count()))
-            .collect();
+        let cutoffs = snapshot.ignore_cutoffs.clone();
+        let mut baseline = HashMap::new();
+        for entry in &snapshot.entries {
+            if let Some(view) = entry.announced_view(&cutoffs) {
+                baseline.insert(entry.id.clone(), view.facts.seq);
+            }
+        }
         let answers = feed.allowances.subscribe_answers();
         // Both lines are routed only when stderr is the same terminal the prompt
         // draws on; elsewhere today's stderr line is already right.
@@ -344,6 +353,9 @@ impl Prompt {
             refusals,
             answers,
             baseline,
+            cutoffs,
+            seen_refusal_hint_generation: 0,
+            seen_notifications_hint_generation: 0,
             refusals_open: true,
             answers_open: true,
             refusal_hint_open: true,
@@ -359,41 +371,130 @@ impl Prompt {
         // the notifier a zero was seen.
         let now = Instant::now();
         for entry in &snapshot.entries {
-            let announced = entry.announced_count();
-            if announced > 0 {
-                prompt.relay.baseline(&entry.id, announced, now);
+            if let Some(view) = entry.announced_view(&prompt.cutoffs) {
+                prompt
+                    .relay
+                    .baseline(&entry.id, view.facts.seq, view.announced_count, now);
             }
         }
         prompt
     }
 
     /// Fold one refusal in: baseline it, or ask about it.
-    ///
-    /// The entry is taken as [`crate::refusal::RefusalEntry::as_announced`] sees it,
-    /// so an ignored attempt never advances the watermark, never offers a question
-    /// and never creates one (ADR-0088): the counts this seam compares, queues and
-    /// signals are all announced counts.
     fn consider(&mut self, entry: &crate::refusal::RefusalEntry, now: Instant) {
-        let entry = entry.as_announced();
-        let entry = entry.as_ref();
-        let previous = self.baseline.get(&entry.id).copied().unwrap_or(0);
-        if entry.count <= previous {
-            return;
+        let cutoffs = self.cutoffs.clone();
+        if let Some(view) = entry.announced_view(&cutoffs) {
+            let seq = view.facts.seq;
+            let previous = self.baseline.get(&entry.id).copied().unwrap_or(0);
+            if seq <= previous {
+                return;
+            }
+            self.baseline.insert(entry.id.clone(), seq);
+            self.offer_view(entry, &view, now);
         }
-        self.baseline.insert(entry.id.clone(), entry.count);
-        match candidate_for(entry, &self.feed.allowances) {
+    }
+
+    fn offer_view(
+        &mut self,
+        entry: &crate::refusal::RefusalEntry,
+        view: &crate::refusal::AnnouncedView<'_>,
+        now: Instant,
+    ) {
+        let projected = entry.projected(view);
+        let seq = view.facts.seq;
+        let count = view.announced_count;
+        let ignorable_name = view.ignorable_name.clone();
+        match candidate_for(&projected, seq, ignorable_name, &self.feed.allowances) {
             CandidateOutcome::Offer(candidate) => self.relay.offer(candidate, now),
-            // R5: this session already answered the destination, so the attempt is
-            // disposed of as an answer (B3).
             CandidateOutcome::AlreadyAnswered(destination) => {
                 self.relay
-                    .already_answered(&entry.id, entry.count, &destination, now);
+                    .already_answered(&entry.id, seq, count, &destination, now);
             }
-            // R4/R7: nothing can be granted here, so nothing is asked.
             CandidateOutcome::NotGrantable | CandidateOutcome::Unofferable => {
-                self.relay.cannot_offer(&entry.id, entry.count, now);
+                self.relay.cannot_offer(&entry.id, seq, count, now);
             }
         }
+    }
+
+    fn replacement_candidate(
+        &self,
+        entry: &crate::refusal::RefusalEntry,
+        view: &crate::refusal::AnnouncedView<'_>,
+    ) -> Option<relay::Candidate> {
+        let projected = entry.projected(view);
+        match candidate_for(
+            &projected,
+            view.facts.seq,
+            view.ignorable_name.clone(),
+            &self.feed.allowances,
+        ) {
+            CandidateOutcome::Offer(candidate) => Some(candidate),
+            _ => None,
+        }
+    }
+
+    fn reconcile_snapshot(&mut self, snapshot: &SessionSnapshot, now: Instant) {
+        self.cutoffs = snapshot.ignore_cutoffs.clone();
+        let previous_ids: Vec<String> = self.baseline.keys().cloned().collect();
+        let mut present = std::collections::HashSet::new();
+        for entry in &snapshot.entries {
+            present.insert(entry.id.clone());
+            if let Some(view) = entry.announced_view(&self.cutoffs) {
+                let replacement = self.replacement_candidate(entry, &view);
+                let current_seq = self.baseline.get(&entry.id).copied();
+                self.baseline.insert(entry.id.clone(), view.facts.seq);
+                self.relay
+                    .on_ignore_cutoff(&entry.id, replacement.clone(), now);
+                if current_seq != Some(view.facts.seq) && !self.relay.is_visible_entry(&entry.id) {
+                    match &replacement {
+                        Some(candidate) => {
+                            let already_answered =
+                                self.feed.allowances.answered(&candidate.destination);
+                            if already_answered {
+                                self.relay.already_answered(
+                                    &entry.id,
+                                    view.facts.seq,
+                                    view.announced_count,
+                                    &candidate.destination,
+                                    now,
+                                );
+                            } else {
+                                self.relay.offer_reconciled(&entry.id, replacement, now);
+                            }
+                        }
+                        None => {
+                            self.relay.offer_reconciled(&entry.id, None, now);
+                        }
+                    }
+                }
+            } else {
+                self.relay.on_ignore_cutoff(&entry.id, None, now);
+            }
+        }
+        for id in previous_ids {
+            if !present.contains(&id) {
+                self.relay.on_ignore_cutoff(&id, None, now);
+            }
+        }
+    }
+
+    pub(crate) fn frame_rejected(&mut self, generation: u64, entry_id: &str, now: Instant) {
+        self.relay.frame_rejected(generation, entry_id, now);
+        let snapshot = self.feed.refusals.snapshot();
+        self.cutoffs = snapshot.ignore_cutoffs.clone();
+        if let Some(entry) = snapshot.entries.iter().find(|entry| entry.id == entry_id)
+            && let Some(view) = entry.announced_view(&self.cutoffs)
+        {
+            let replacement = self.replacement_candidate(entry, &view);
+            self.relay.offer_reconciled(entry_id, replacement, now);
+        }
+        self.reconcile_snapshot(&snapshot, now);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_ignore_cutoff_snapshot(&mut self, now: Instant) {
+        let snapshot = self.feed.refusals.snapshot();
+        self.reconcile_snapshot(&snapshot, now);
     }
 
     /// Hand every signal the relay emitted since the last call to the notifier.
@@ -439,19 +540,18 @@ impl Prompt {
     /// Cancel-safe: answers, then refusals, then the hint, each of which consumes
     /// nothing when the future is dropped. Polled at the lowest priority.
     pub(crate) async fn next_feed_event(&mut self) -> FeedEvent {
-        // The hint handles are cloned from the relay so the four waits borrow
-        // disjoint things: a `select!` over `self` twice would not compile, and none
-        // of these receivers consumes anything when its future is dropped.
         let refusal_hint = self.relay.hint_handle(relay::HintKind::Refusal);
         let notifications_off = self.relay.hint_handle(relay::HintKind::NotificationsOff);
+        let seen_refusal = self.seen_refusal_hint_generation;
+        let seen_notifications = self.seen_notifications_hint_generation;
         tokio::select! {
             biased;
             answer = recv_or_park(self.answers_open, &mut self.answers) => FeedEvent::Answered(answer),
             refusal = recv_or_park(self.refusals_open, &mut self.refusals) => FeedEvent::Refusal(refusal),
-            _ = wait_for_hint(if self.refusal_hint_open { refusal_hint } else { None }) => {
+            _ = wait_for_hint(if self.refusal_hint_open { refusal_hint } else { None }, seen_refusal) => {
                 FeedEvent::Hint(relay::HintKind::Refusal)
             }
-            _ = wait_for_hint(if self.notifications_off_open { notifications_off } else { None }) => {
+            _ = wait_for_hint(if self.notifications_off_open { notifications_off } else { None }, seen_notifications) => {
                 FeedEvent::Hint(relay::HintKind::NotificationsOff)
             }
         }
@@ -482,7 +582,10 @@ impl Prompt {
                 self.trace_phase();
             }
             FeedEvent::Refusal(Ok(update)) => {
-                if let Some(entry) = update.entry.as_deref() {
+                if update.ignore_cutoff.is_some() {
+                    let snapshot = self.feed.refusals.snapshot();
+                    self.reconcile_snapshot(&snapshot, now);
+                } else if let Some(entry) = update.entry.as_deref() {
                     self.consider(entry, now);
                 }
                 self.trace_phase();
@@ -491,25 +594,42 @@ impl Prompt {
                 if matches!(error, broadcast::error::RecvError::Closed) {
                     self.refusals_open = false;
                 }
-                // R6's lag rule: compare a fresh snapshot with the baseline, then the
-                // snapshot becomes the baseline.
                 let snapshot = self.feed.refusals.snapshot();
-                for entry in &snapshot.entries {
-                    self.consider(entry, now);
+                if snapshot.gap || snapshot.lost > 0 {
+                    tracing::warn!(
+                        target: "agent_vm::refusal",
+                        gap = snapshot.gap,
+                        lost = snapshot.lost,
+                        "refusal announcements may be incomplete after a lagged update"
+                    );
                 }
-                self.baseline = snapshot
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.id.clone(), entry.announced_count()))
-                    .collect();
+                self.reconcile_snapshot(&snapshot, now);
                 self.trace_phase();
             }
             FeedEvent::Hint(kind) => {
-                match kind {
-                    relay::HintKind::Refusal => self.refusal_hint_open = false,
-                    relay::HintKind::NotificationsOff => self.notifications_off_open = false,
+                let route = self.relay.hint_handle(kind);
+                if let Some(route) = route
+                    && let Some((generation, seq, name)) = route.pending_ticket()
+                {
+                    let seen = match kind {
+                        relay::HintKind::Refusal => &mut self.seen_refusal_hint_generation,
+                        relay::HintKind::NotificationsOff => {
+                            &mut self.seen_notifications_hint_generation
+                        }
+                    };
+                    if generation > *seen {
+                        *seen = generation;
+                        self.relay.hint_fired(
+                            kind,
+                            relay::HintTicket {
+                                generation,
+                                seq,
+                                name,
+                            },
+                            now,
+                        );
+                    }
                 }
-                self.relay.hint_fired(kind, now);
             }
         }
     }
@@ -533,13 +653,12 @@ impl Prompt {
         request: relay::GrantRequest,
     ) -> tokio::task::JoinHandle<GrantDone> {
         let allowances = Arc::clone(&self.feed.allowances);
-        let refusals = Arc::clone(&self.feed.refusals);
         let generation = self.relay.generation();
         let now_ms = crate::refusal::feed::now_ms();
         tokio::spawn(async move {
             let task = tokio::spawn(async move {
                 allowances
-                    .grant_unless_answered(&refusals, &request.entry_id, request.scope, now_ms)
+                    .grant_unless_answered(&request.destination, request.scope, now_ms)
                     .await
             });
             let outcome = match tokio::time::timeout(PROMPT_GRANT_WAIT, task).await {
@@ -586,22 +705,53 @@ impl Prompt {
 
     /// The hint route for one line, for the pump's delivery wrapper: the relay marks
     /// the line written when the writer accepts its frame (M9).
+    #[allow(dead_code)]
     pub(crate) fn hint_route(&self, kind: relay::HintKind) -> Option<HintRelay> {
         self.relay.hint_route(kind)
     }
 
     /// The bytes of one line, for the drain's tail: the kind names which line, and
     /// the route frames it.
+    #[allow(dead_code)]
     pub(crate) fn hint_bytes(&self, kind: relay::HintKind) -> Option<Vec<u8>> {
         self.relay.hint_bytes(kind)
     }
 
     /// The writer took one line's bytes and confirmed them: nothing is owed to
     /// stderr for it, so the epilogue must not print it again.
+    #[allow(dead_code)]
     pub(crate) fn hint_delivered(&self, kind: relay::HintKind) {
         if let Some(hint) = self.relay.hint_route(kind) {
             let _ = hint.take();
         }
+    }
+
+    pub(crate) fn hint_committed(&mut self, kind: relay::HintKind, ticket: relay::HintTicket) {
+        self.relay.hint_committed(kind, ticket);
+    }
+
+    pub(crate) fn hint_skipped(
+        &mut self,
+        kind: relay::HintKind,
+        ticket: relay::HintTicket,
+        stale: bool,
+    ) {
+        self.relay.hint_skipped(kind, ticket, stale);
+    }
+
+    pub(crate) fn hint_frame_bytes(&self, kind: relay::HintKind) -> Option<Vec<u8>> {
+        self.relay.hint_route(kind).map(|hint| hint.bytes())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn pending_hint_ticket(&self, kind: relay::HintKind) -> Option<relay::HintTicket> {
+        let route = self.relay.hint_handle(kind)?;
+        let (generation, seq, name) = route.pending_ticket()?;
+        Some(relay::HintTicket {
+            generation,
+            seq,
+            name,
+        })
     }
 
     /// The pump handed one outbound item to the writer. Only a result frame cares:
@@ -699,9 +849,9 @@ async fn recv_or_park<T: Clone>(
     }
 }
 
-async fn wait_for_hint(hint: Option<crate::refusal::feed::HintRelay>) {
+async fn wait_for_hint(hint: Option<crate::refusal::feed::HintRelay>, seen_generation: u64) {
     match hint {
-        Some(hint) => hint.fired().await,
+        Some(hint) => hint.fired_after(seen_generation).await,
         None => std::future::pending().await,
     }
 }

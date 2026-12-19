@@ -48,8 +48,9 @@ pub(crate) struct Candidate {
     pub(crate) cell: screen::Cell,
     pub(crate) count: u64,
     pub(crate) offer: Offer,
-    /// The port the destination names, for the #491 label.
     pub(crate) port: Option<u16>,
+    pub(crate) attempt_seq: u64,
+    pub(crate) ignorable_name: Option<crate::ignores::IgnoredName>,
 }
 
 /// One question, with its latest count.
@@ -61,6 +62,8 @@ pub(crate) struct Item {
     pub(crate) count: u64,
     pub(crate) offer: Offer,
     pub(crate) port: Option<u16>,
+    pub(crate) attempt_seq: u64,
+    pub(crate) ignorable_name: Option<crate::ignores::IgnoredName>,
 }
 
 impl Item {
@@ -72,6 +75,8 @@ impl Item {
             count: candidate.count,
             offer: candidate.offer,
             port: candidate.port,
+            attempt_seq: candidate.attempt_seq,
+            ignorable_name: candidate.ignorable_name,
         }
     }
 
@@ -101,6 +106,14 @@ pub(crate) struct GrantRequest {
     pub(crate) destination: Allowance,
 }
 
+/// The generation-tagged hint ticket the writer commits or skips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HintTicket {
+    pub(crate) generation: u64,
+    pub(crate) seq: u64,
+    pub(crate) name: Option<crate::ignores::IgnoredName>,
+}
+
 /// Which of the session's two once-per-session lines a hint frame carries.
 ///
 /// Two lines, two kinds, one seam (#501 slice 4 §0.3): the notifications-off line
@@ -127,25 +140,19 @@ impl HintKind {
 
 /// One hint's route and delivery state (R26).
 struct HintSlot {
-    /// The session's route for this line, when stderr is the same terminal. The
-    /// relay is what marks the line delivered: it is the only place that knows
-    /// when today's bytes were handed to the writer.
     route: Option<crate::refusal::feed::HintRelay>,
-    /// Owed to the relay: fired, not yet queued.
-    pending: bool,
-    /// Queued in `outbound`, not yet handed over.
-    queued: bool,
-    /// Emitted (or had no route here), so a later fire adds nothing.
-    done: bool,
+    pending: Option<HintTicket>,
+    queued: Option<HintTicket>,
+    committed: bool,
 }
 
 impl HintSlot {
     fn new(route: Option<crate::refusal::feed::HintRelay>) -> Self {
         Self {
             route,
-            pending: false,
-            queued: false,
-            done: false,
+            pending: None,
+            queued: None,
+            committed: false,
         }
     }
 }
@@ -154,15 +161,15 @@ impl HintSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OutputItem {
     Data(Vec<u8>),
-    /// One of the session's two once-per-session lines. A distinct frame so
-    /// nothing has to identify it by comparing bytes (a guest frame could be
-    /// byte-identical), and so the relay can mark it delivered only when the
-    /// writer accepts it (M9/N6).
-    Hint(HintKind),
+    Hint {
+        kind: HintKind,
+        ticket: HintTicket,
+    },
     Takeover {
         generation: u64,
         step: Step,
         bytes: Vec<u8>,
+        ticket: Option<crate::refusal::PromptTicket>,
     },
 }
 
@@ -365,6 +372,9 @@ pub(crate) struct Relay {
     /// The scope the shown question's grant was asked for, so its sentence reads as
     /// the CLI's would.
     grant_scope: Option<AllowanceScope>,
+    /// Saved tracker state before a forced cut emitted CAN, restored if the
+    /// Enter frame is rejected before its first byte.
+    forced_cut_pre_state: Option<(u64, VtState)>,
     /// D3-b's counter: consecutive timeouts with no host input. Inert until the
     /// operator adopts D3-b; the rule below never stops prompting.
     unanswered_in_a_row: u8,
@@ -408,6 +418,7 @@ impl Relay {
             signals: Vec::new(),
             flush_pending: false,
             grant_scope: None,
+            forced_cut_pre_state: None,
             unanswered_in_a_row: 0,
             timings,
         }
@@ -445,15 +456,18 @@ impl Relay {
 
     /// The hint route for one line, for the pump's delivery wrapper (M9).
     pub(crate) fn hint_route(&self, kind: HintKind) -> Option<crate::refusal::feed::HintRelay> {
-        self.hints[kind.index()].route.clone()
+        let slot = &self.hints[kind.index()];
+        if slot.committed {
+            None
+        } else {
+            slot.route.clone()
+        }
     }
 
     /// The bytes the writer must write for one line, when that line is routed here.
+    #[allow(dead_code)]
     pub(crate) fn hint_bytes(&self, kind: HintKind) -> Option<Vec<u8>> {
-        self.hints[kind.index()]
-            .route
-            .as_ref()
-            .map(|hint| hint.bytes())
+        self.hint_route(kind).map(|hint| hint.bytes())
     }
 
     /// Every signal the relay emitted since the last drain, in the order the
@@ -467,9 +481,10 @@ impl Relay {
     /// `Baselined`: an entry the prompt started with, so it will never ask for
     /// `<= count` (R6, B1). Named for every entry in the subscription's snapshot,
     /// not only the ones this launch could ask about.
-    pub(crate) fn baseline(&mut self, entry_id: &str, count: u64, now: Instant) {
+    pub(crate) fn baseline(&mut self, entry_id: &str, seq: u64, count: u64, now: Instant) {
         self.signals.push(PromptSignal::Baselined {
             entry_id: entry_id.to_owned(),
+            seq,
             count,
             observed_at: now.into_std(),
         });
@@ -624,6 +639,7 @@ impl Relay {
             if let Some(item) = &self.shown {
                 self.signals.push(PromptSignal::Shown {
                     entry_id: item.entry_id.clone(),
+                    seq: item.attempt_seq,
                     count: item.count,
                     observed_at: now.into_std(),
                 });
@@ -648,17 +664,19 @@ impl Relay {
         // Only ADR-0064's line. Answering a question tells the operator nothing
         // about notifications, so a notifications-off line is still owed.
         let slot = &mut self.hints[HintKind::Refusal.index()];
-        slot.done = true;
-        slot.pending = false;
+        slot.committed = true;
+        slot.pending = None;
+        slot.queued = None;
         if let Some(hint) = &slot.route {
             hint.claim();
         }
     }
 
     /// `Declined`: the prompt will not ask this attempt.
-    fn signal_declined(&mut self, entry_id: &str, count: u64, now: Instant) {
+    fn signal_declined(&mut self, entry_id: &str, seq: u64, count: u64, now: Instant) {
         self.signals.push(PromptSignal::Declined {
             entry_id: entry_id.to_owned(),
+            seq,
             count,
             observed_at: now.into_std(),
         });
@@ -668,8 +686,8 @@ impl Relay {
     /// own (a decline, a resize).
     fn signal_declined_shown(&mut self, now: Instant) {
         if let Some(item) = &self.shown {
-            let (entry_id, count) = (item.entry_id.clone(), item.count);
-            self.signal_declined(&entry_id, count, now);
+            let (entry_id, seq, count) = (item.entry_id.clone(), item.attempt_seq, item.count);
+            self.signal_declined(&entry_id, seq, count, now);
         }
     }
 
@@ -678,6 +696,7 @@ impl Relay {
     fn signal_answered(&mut self, item: &Item, suppress_destination: bool, now: Instant) {
         self.signals.push(PromptSignal::Answered {
             entry_id: item.entry_id.clone(),
+            seq: item.attempt_seq,
             count: item.count,
             destination: item.destination.clone(),
             suppress_destination,
@@ -711,7 +730,7 @@ impl Relay {
                 // There is deliberately no test for this arm; it is the guard that
                 // keeps a future status row from re-opening the writer-error defect.
                 if !self.redraw_status(Status::Allowing) {
-                    self.signal_declined(&item.entry_id, item.count, now);
+                    self.signal_declined(&item.entry_id, item.attempt_seq, item.count, now);
                     return;
                 }
                 self.outbound.push_back(Outbound::Grant(GrantRequest {
@@ -809,33 +828,28 @@ impl Relay {
     }
 
     fn emit_hint_if_due(&mut self) {
-        // Only with no question in flight. A hint written while a takeover is being
-        // prepared lands on the main screen, which the leave restores — so it would
-        // appear *under* the operator's answer, the very thing the claim prevents.
-        // `written` retries this when the leave returns the relay to `Idle`.
         if !matches!(self.phase, Phase::Idle { .. }) || !self.vt.at_safe_boundary() {
             return;
         }
         for kind in HintKind::ALL {
             let slot = &mut self.hints[kind.index()];
-            if !slot.pending {
+            if slot.committed || slot.queued.is_some() {
                 continue;
             }
-            // No route (stderr is not this terminal): the line already went to
-            // stderr, so the relay has nothing to do with it.
-            let Some(_) = &slot.route else {
-                slot.pending = false;
-                slot.done = true;
+            let Some(ticket) = slot.pending.clone() else {
                 continue;
             };
-            // Queue it exactly once, as its own frame. It is marked written only when
-            // the writer accepts it; a frame queued and then discarded by a forced end
-            // still belongs to stderr, and the epilogue prints it.
+            // No route (stderr is not this terminal): the line already went to
+            // stderr.
+            if slot.route.is_none() {
+                slot.pending = None;
+                slot.committed = true;
+                continue;
+            }
+            slot.pending = None;
+            slot.queued = Some(ticket.clone());
             self.outbound
-                .push_back(Outbound::Frame(OutputItem::Hint(kind)));
-            slot.pending = false;
-            slot.queued = true;
-            slot.done = true;
+                .push_back(Outbound::Frame(OutputItem::Hint { kind, ticket }));
         }
     }
 
@@ -852,7 +866,12 @@ impl Relay {
         if self.settling.contains(&candidate.destination) || !self.input_open {
             // R29 / R23: the session will not ask, so say so rather than let the
             // attempt wait for a question that cannot come.
-            self.signal_declined(&candidate.entry_id, candidate.count, now);
+            self.signal_declined(
+                &candidate.entry_id,
+                candidate.attempt_seq,
+                candidate.count,
+                now,
+            );
             return;
         }
         if let Some(shown) = &mut self.shown
@@ -874,6 +893,7 @@ impl Relay {
             let item = Item::from_candidate(candidate);
             self.signals.push(PromptSignal::Queued {
                 entry_id: item.entry_id.clone(),
+                seq: item.attempt_seq,
                 count: item.count,
                 observed_at: now.into_std(),
             });
@@ -882,7 +902,12 @@ impl Relay {
             // Overflow: the queue is full, so this attempt will not be asked. Said
             // for every attempt, not only the first one past the cap: each is
             // declined by its own count (R22).
-            self.signal_declined(&candidate.entry_id, candidate.count, now);
+            self.signal_declined(
+                &candidate.entry_id,
+                candidate.attempt_seq,
+                candidate.count,
+                now,
+            );
             if !self.overflowed.contains(&candidate.destination) {
                 self.overflowed.push(candidate.destination);
             }
@@ -898,8 +923,8 @@ impl Relay {
     /// The facade could not turn this refusal into a candidate at all (R4, R5,
     /// R7): non-grantable, or a host proxy in use. Nothing is asked, so the
     /// attempt is declined and the banner route may carry it.
-    pub(crate) fn cannot_offer(&mut self, entry_id: &str, count: u64, now: Instant) {
-        self.signal_declined(entry_id, count, now);
+    pub(crate) fn cannot_offer(&mut self, entry_id: &str, seq: u64, count: u64, now: Instant) {
+        self.signal_declined(entry_id, seq, count, now);
     }
 
     /// An answer given elsewhere reached the relay (a wakeup or a lag case).
@@ -914,11 +939,12 @@ impl Relay {
     pub(crate) fn already_answered(
         &mut self,
         entry_id: &str,
+        seq: u64,
         count: u64,
         destination: &Allowance,
         now: Instant,
     ) {
-        self.dispose_answered(destination, now, Some((entry_id.to_owned(), count)));
+        self.dispose_answered(destination, now, Some((entry_id.to_owned(), seq, count)));
     }
 
     /// Drop `destination` from the queue and, if it is the question on screen, close
@@ -928,7 +954,7 @@ impl Relay {
         &mut self,
         destination: &Allowance,
         now: Instant,
-        identity: Option<(String, u64)>,
+        identity: Option<(String, u64, u64)>,
     ) {
         self.waiting.retain(|item| item.destination != *destination);
         // `settling` is deliberately **not** pruned: R29 says a destination whose
@@ -941,9 +967,10 @@ impl Relay {
         let Some(item) = shown else {
             // Nothing is on screen for this destination: the attempt is disposed of
             // with the identity the caller carried, and no frame changes.
-            if let Some((entry_id, count)) = identity {
+            if let Some((entry_id, seq, count)) = identity {
                 self.signals.push(PromptSignal::AlreadyAnswered {
                     entry_id,
+                    seq,
                     count,
                     destination: destination.clone(),
                     observed_at: now.into_std(),
@@ -978,6 +1005,7 @@ impl Relay {
         if closed {
             self.signals.push(PromptSignal::AlreadyAnswered {
                 entry_id: item.entry_id,
+                seq: item.attempt_seq,
                 count: item.count,
                 destination: destination.clone(),
                 observed_at: now.into_std(),
@@ -1034,6 +1062,7 @@ impl Relay {
         // without reaching a safe boundary, and its banner must not wait for one.
         self.signals.push(PromptSignal::Cutting {
             entry_id: item.entry_id.clone(),
+            seq: item.attempt_seq,
             count: item.count,
             observed_at: now.into_std(),
         });
@@ -1111,14 +1140,20 @@ impl Relay {
         // before the decision left the tracker at ground while the real terminal was
         // still inside the sequence (M7/N3).
         if forced_cut {
+            self.forced_cut_pre_state = Some((g, self.vt.clone()));
             self.vt.cancelled();
         }
         self.screen = Some(modes);
         let (bytes, _) = screen::enter(&modes, &laid, forced_cut, self.cpr_answers);
-        // No hint here: one that fired while the takeover was wanted waits for the
-        // question's outcome. Written now it would land on the main screen and be
-        // restored under the answer; if the question is withdrawn unread, the leave's
-        // confirmation sends it (see `claim_hint`).
+        let ticket = self
+            .shown
+            .as_ref()
+            .map(|item| crate::refusal::PromptTicket {
+                entry_id: item.entry_id.clone(),
+                seq: item.attempt_seq,
+                ignorable_name: item.ignorable_name.clone(),
+                generation: g,
+            });
         self.outbound
             .push_back(Outbound::Frame(OutputItem::Takeover {
                 generation: g,
@@ -1126,6 +1161,7 @@ impl Relay {
                     screen: modes.screen,
                 },
                 bytes,
+                ticket,
             }));
         self.result = None;
         self.linger_started = false;
@@ -1158,19 +1194,26 @@ impl Relay {
                 g,
                 queued_at,
                 close,
-            } => match close {
-                None => {
-                    self.phase = Phase::Confirming {
-                        g,
-                        queued_at,
-                        written_at: now,
-                        close: None,
-                    };
+            } => {
+                if self
+                    .forced_cut_pre_state
+                    .as_ref()
+                    .is_some_and(|(saved_g, _)| *saved_g == g)
+                {
+                    self.forced_cut_pre_state = None;
                 }
-                // Something closed the question while its enter was queued: the
-                // leave follows the enter the writer just confirmed.
-                Some(_) => self.queue_restore(g),
-            },
+                match close {
+                    None => {
+                        self.phase = Phase::Confirming {
+                            g,
+                            queued_at,
+                            written_at: now,
+                            close: None,
+                        };
+                    }
+                    Some(_) => self.queue_restore(g),
+                }
+            }
             Phase::Restoring { .. } => {
                 self.phase = Phase::Idle {
                     released_at: Some(now),
@@ -1319,6 +1362,7 @@ impl Relay {
                 generation: g,
                 step: Step::Leave,
                 bytes: leave,
+                ticket: None,
             }));
         for frame in std::mem::take(&mut self.held) {
             self.release(frame);
@@ -1379,24 +1423,179 @@ impl Relay {
 
     /// The hint route for one line, cloned for the facade's cancel-safe wait.
     pub(crate) fn hint_handle(&self, kind: HintKind) -> Option<crate::refusal::feed::HintRelay> {
-        self.hints[kind.index()].route.clone()
+        self.hint_route(kind)
     }
 
-    /// Give one route back to the epilogue. `detach` then says whether that line
-    /// fired but never reached the writer, so the epilogue prints exactly that case.
+    /// Give one route back to the epilogue.
     pub(crate) fn take_hint(&mut self, kind: HintKind) -> Option<crate::refusal::feed::HintRelay> {
         self.hints[kind.index()].route.take()
     }
 
     /// One of the session's lines fired and is owed to the relay (R26).
-    pub(crate) fn hint_fired(&mut self, kind: HintKind, now: Instant) {
+    pub(crate) fn hint_fired(&mut self, kind: HintKind, ticket: HintTicket, _now: Instant) {
         let slot = &mut self.hints[kind.index()];
-        if slot.done {
+        if slot.committed {
             return;
         }
-        slot.pending = true;
+        slot.pending = Some(ticket);
         self.emit_hint_if_due();
-        let _ = now;
+    }
+
+    pub(crate) fn hint_committed(&mut self, kind: HintKind, ticket: HintTicket) {
+        let slot = &mut self.hints[kind.index()];
+        if slot.queued.as_ref() != Some(&ticket) && slot.pending.as_ref() != Some(&ticket) {
+            return;
+        }
+        slot.committed = true;
+        slot.pending = None;
+        slot.queued = None;
+        slot.route = None;
+        self.emit_hint_if_due();
+    }
+
+    pub(crate) fn hint_skipped(&mut self, kind: HintKind, ticket: HintTicket, stale: bool) {
+        let slot = &mut self.hints[kind.index()];
+        if slot.queued.as_ref() == Some(&ticket) {
+            slot.queued = None;
+        }
+        let _ = stale;
+        self.emit_hint_if_due();
+    }
+
+    /// A prompt `Enter` frame was rejected before its first byte: restore any
+    /// forced-cut tracker, drop the stale question and release held guest bytes.
+    pub(crate) fn frame_rejected(&mut self, generation: u64, entry_id: &str, now: Instant) {
+        if self
+            .forced_cut_pre_state
+            .as_ref()
+            .is_some_and(|(saved_g, _)| *saved_g == generation)
+            && let Some((_, saved_vt)) = self.forced_cut_pre_state.take()
+        {
+            self.vt = saved_vt;
+        }
+        let current = self.phase.generation() == Some(generation)
+            || self
+                .shown
+                .as_ref()
+                .is_some_and(|item| item.entry_id == entry_id);
+        if !current {
+            return;
+        }
+        self.shown = None;
+        self.screen = None;
+        self.result = None;
+        self.linger_started = false;
+        self.status = Status::Asking;
+        self.answer_line.clear();
+        self.asked_position = None;
+        self.phase = Phase::Idle {
+            released_at: Some(now),
+        };
+        for frame in std::mem::take(&mut self.held) {
+            self.release(frame);
+        }
+        self.held_bytes = 0;
+        self.emit_hint_if_due();
+    }
+
+    /// Whether `entry_id` is the question in a visible or post-Enter phase, which
+    /// cutoff reconciliation must leave untouched.
+    pub(crate) fn is_visible_entry(&self, entry_id: &str) -> bool {
+        matches!(
+            self.phase,
+            Phase::Entering { .. }
+                | Phase::Confirming { .. }
+                | Phase::Asking { .. }
+                | Phase::Granting { .. }
+                | Phase::Lingering { .. }
+        ) && self
+            .shown
+            .as_ref()
+            .is_some_and(|item| item.entry_id == entry_id)
+    }
+
+    /// Reconcile one row after an ignore cutoff: update waiting items and a
+    /// question still `Cutting`, leave every visible/committed phase untouched.
+    pub(crate) fn on_ignore_cutoff(
+        &mut self,
+        entry_id: &str,
+        replacement: Option<Candidate>,
+        now: Instant,
+    ) {
+        if let Some(candidate) = &replacement {
+            for item in &mut self.waiting {
+                if item.entry_id == entry_id {
+                    item.destination = candidate.destination.clone();
+                    item.cell = candidate.cell.clone();
+                    item.count = candidate.count;
+                    item.offer = candidate.offer;
+                    item.port = candidate.port;
+                    item.attempt_seq = candidate.attempt_seq;
+                    item.ignorable_name = candidate.ignorable_name.clone();
+                }
+            }
+        }
+        match self.phase.clone() {
+            Phase::Cutting { g, .. } => {
+                if self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|item| item.entry_id == entry_id)
+                {
+                    match replacement {
+                        Some(candidate) => {
+                            if let Some(item) = &mut self.shown {
+                                item.destination = candidate.destination;
+                                item.cell = candidate.cell;
+                                item.count = candidate.count;
+                                item.offer = candidate.offer;
+                                item.port = candidate.port;
+                                item.attempt_seq = candidate.attempt_seq;
+                                item.ignorable_name = candidate.ignorable_name;
+                            }
+                            self.redraw_current();
+                        }
+                        None => {
+                            self.shown = None;
+                            self.screen = None;
+                            self.result = None;
+                            self.linger_started = false;
+                            self.status = Status::Asking;
+                            self.answer_line.clear();
+                            self.asked_position = None;
+                            self.phase = Phase::Idle {
+                                released_at: Some(now),
+                            };
+                            for frame in std::mem::take(&mut self.held) {
+                                self.release(frame);
+                            }
+                            self.held_bytes = 0;
+                            let _ = g;
+                            self.emit_hint_if_due();
+                        }
+                    }
+                }
+            }
+            _ => {
+                if replacement.is_none() {
+                    self.waiting.retain(|item| item.entry_id != entry_id);
+                }
+            }
+        }
+    }
+
+    /// Re-offer one entry's current view as a question.
+    pub(crate) fn offer_reconciled(
+        &mut self,
+        entry_id: &str,
+        replacement: Option<Candidate>,
+        now: Instant,
+    ) {
+        if let Some(candidate) = replacement {
+            self.offer(candidate, now);
+        } else {
+            self.waiting.retain(|item| item.entry_id != entry_id);
+        }
     }
 
     // ------------------------------------------------------------- deadlines ---
@@ -1493,9 +1692,6 @@ impl Relay {
                 .all(|item| matches!(item, Outbound::Grant(_)))
         })?;
         let item = self.outbound.remove(index)?;
-        if let Outbound::Frame(OutputItem::Hint(kind)) = &item {
-            self.hints[kind.index()].queued = false;
-        }
         Some(item)
     }
 
@@ -1546,6 +1742,7 @@ impl Relay {
                 generation: self.phase.generation().unwrap_or(self.generation),
                 step: Step::Leave,
                 bytes,
+                ticket: None,
             });
         }
         for frame in std::mem::take(&mut self.held) {
@@ -1601,6 +1798,7 @@ impl Relay {
                 generation,
                 step: Step::Redraw,
                 bytes,
+                ticket: None,
             }));
     }
 

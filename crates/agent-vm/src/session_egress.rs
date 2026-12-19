@@ -34,14 +34,33 @@ pub(crate) struct SessionEgressInputs<'a> {
 
 impl SessionEgress {
     pub(crate) fn boot(inputs: SessionEgressInputs<'_>) -> Self {
-        Self::boot_with(inputs, crate::allowances::for_launch)
+        Self::boot_with_stores(
+            inputs,
+            crate::allowances::for_launch,
+            crate::ignores::project_ignores_for_launch,
+        )
     }
 
-    /// Test seam: gate the store read while the published socket is already
+    /// Test seam: gate the store reads while the published socket is already
     /// listening. Production uses [`Self::boot`].
+    #[cfg(test)]
     fn boot_with<F>(inputs: SessionEgressInputs<'_>, read_allowances: F) -> Self
     where
         F: FnOnce(&ProjectDir) -> ProjectView,
+    {
+        Self::boot_with_stores(inputs, read_allowances, |_| {
+            crate::ignores::ProjectIgnoreView::empty()
+        })
+    }
+
+    fn boot_with_stores<F, G>(
+        inputs: SessionEgressInputs<'_>,
+        read_allowances: F,
+        read_ignores: G,
+    ) -> Self
+    where
+        F: FnOnce(&ProjectDir) -> ProjectView,
+        G: FnOnce(&ProjectDir) -> crate::ignores::ProjectIgnoreView,
     {
         let SessionEgressInputs {
             session,
@@ -51,7 +70,7 @@ impl SessionEgress {
             credential_narrowing,
         } = inputs;
         let mut warnings = Vec::new();
-        let live = LiveSession::start_with(session, ignores, || {
+        let live = LiveSession::start_with_prepared(session, || {
             let recorded = read_allowances(project);
             if let Some(notice) = recorded.notice() {
                 warnings.push(format!("warning: {notice}"));
@@ -66,10 +85,22 @@ impl SessionEgress {
                 }
                 None => Vec::new(),
             };
+            let mut merged_ignores = ignores;
+            let project_ignores = read_ignores(project);
+            if let Some(notice) = project_ignores.notice() {
+                warnings.push(format!("warning: {notice}"));
+            }
+            for record in project_ignores.records() {
+                merged_ignores.insert_project(
+                    record.destination(),
+                    record.record_id().clone(),
+                    record.source().to_owned(),
+                );
+            }
             let baseline = plan.live_policy_plan(recorded.file());
             let allowances =
                 LiveAllowances::new(project, recorded.store_handle(), baseline, &adopted);
-            (allowances, credential_narrowing)
+            (allowances, credential_narrowing, merged_ignores)
         });
         Self {
             live,
@@ -693,5 +724,210 @@ mod tests {
         );
         let (_, _, warnings) = egress.into_parts();
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    fn ignore_store_dir(root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = root.join("ignore-store");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn seed_project_ignore(
+        store: &Path,
+        project: &ProjectDir,
+        name: &str,
+        id: &crate::ignores::RecordId,
+    ) {
+        let project_id = crate::image_pin::ProjectId::of(project);
+        handle_at(store)
+            .record_path(
+                project_id.as_str(),
+                project.path(),
+                &crate::ignores::IgnoredName::parse(name).unwrap(),
+                id,
+                1_000,
+            )
+            .unwrap();
+    }
+
+    fn handle_at(store: &Path) -> crate::ignores::store::Handle {
+        crate::ignores::store::Handle::at_for_tests(store)
+    }
+
+    fn project_view_at(store: &Path, project: &ProjectDir) -> crate::ignores::ProjectIgnoreView {
+        crate::ignores::store::view_at_for_tests(store, &crate::image_pin::ProjectId::of(project))
+    }
+
+    fn ingest_named_egress(live: &LiveSession, name: &str) -> crate::refusal::feed::IngestOutcome {
+        use microsandbox::logs::{
+            LogSource, NameSource, NetworkLogEvent, NetworkLogRecord, NetworkRefusal, RefusalLayer,
+            RefusalSite,
+        };
+        let now_ms = crate::refusal::feed::now_ms();
+        let record = NetworkLogRecord {
+            v: 1,
+            t: chrono::DateTime::from_timestamp_millis(now_ms).unwrap(),
+            s: LogSource::Network,
+            event: NetworkLogEvent::Refusal(NetworkRefusal {
+                site: RefusalSite::TlsSni,
+                layer: RefusalLayer::Tenant,
+                protocol: microsandbox_types::Protocol::Tcp,
+                dst_ip: Some("198.51.100.7".parse().unwrap()),
+                dst_port: Some(443),
+                name: Some(name.to_owned()),
+                name_source: NameSource::Sni,
+                revision: 1,
+                credential: None,
+                location: None,
+                reason: None,
+            }),
+        };
+        let feed = live.refusals().expect("a live refusal feed");
+        let mut dirty = false;
+        feed.ingest(&record, &mut dirty, now_ms)
+            .expect("the refusal was ingested")
+    }
+
+    #[tokio::test]
+    async fn project_ignore_applies_to_another_tool_and_not_to_another_project() {
+        let root = short_root();
+        let project = project_at(root.path(), "project");
+        let other = project_at(root.path(), "other");
+        let store = ignore_store_dir(root.path());
+        let id = crate::ignores::RecordId::generate();
+        seed_project_ignore(&store, &project, "quiet.example", &id);
+
+        // First tool launch has a declaration for a different name; the project
+        // store's record still applies to this tool.
+        let mut declared = DeclaredIgnores::default();
+        declared.insert_first_with_source(
+            &crate::ignores::IgnoredName::parse("declared.example").unwrap(),
+            "build",
+            crate::ignores::DeclaredSource::built_in(),
+        );
+        let session_a = session_for(root.path(), &project, "aaaaaaaaaaaa");
+        let egress = SessionEgress::boot_with_stores(
+            SessionEgressInputs {
+                session: &session_a,
+                project: &project,
+                plan: crate::network::plan_for_tests(&[], false),
+                ignores: declared,
+                credential_narrowing: credential_narrowing(),
+            },
+            |_| ProjectView::empty(),
+            |project_arg| project_view_at(&store, project_arg),
+        );
+        assert!(matches!(
+            ingest_named_egress(egress.live(), "quiet.example"),
+            crate::refusal::feed::IngestOutcome::Quiet
+        ));
+        let snapshot = egress.live().refusals().unwrap().snapshot();
+        let row = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.destination_cell().contains("quiet.example"))
+            .expect("the ignored row is recorded");
+        assert_eq!(
+            row.ignored.as_ref().map(|mark| mark.tool.as_str()),
+            Some("project")
+        );
+        let page = egress.live().refusals().unwrap().ignore_page(None);
+        assert!(
+            page.rows.iter().any(|row| row.name == "quiet.example"
+                && row.sources.iter().any(|source| matches!(
+                    source,
+                    crate::ignores::WireSource::Project { record_id } if record_id == id.as_str()
+                ))),
+            "the page carries the adopted project record: {page:?}"
+        );
+        egress.live().finish().await;
+
+        // A different tool with no declarations also adopts the same row.
+        let session_b = session_for(root.path(), &project, "bbbbbbbbbbbb");
+        let egress = SessionEgress::boot_with_stores(
+            SessionEgressInputs {
+                session: &session_b,
+                project: &project,
+                plan: crate::network::plan_for_tests(&[], false),
+                ignores: DeclaredIgnores::default(),
+                credential_narrowing: credential_narrowing(),
+            },
+            |_| ProjectView::empty(),
+            |project_arg| project_view_at(&store, project_arg),
+        );
+        assert!(matches!(
+            ingest_named_egress(egress.live(), "quiet.example"),
+            crate::refusal::feed::IngestOutcome::Quiet
+        ));
+        egress.live().finish().await;
+
+        // Another project in the same store inherits nothing.
+        let session_c = session_for(root.path(), &other, "cccccccccccc");
+        let egress = SessionEgress::boot_with_stores(
+            SessionEgressInputs {
+                session: &session_c,
+                project: &other,
+                plan: crate::network::plan_for_tests(&[], false),
+                ignores: DeclaredIgnores::default(),
+                credential_narrowing: credential_narrowing(),
+            },
+            |_| ProjectView::empty(),
+            |project_arg| project_view_at(&store, project_arg),
+        );
+        assert!(matches!(
+            ingest_named_egress(egress.live(), "quiet.example"),
+            crate::refusal::feed::IngestOutcome::Announced { .. }
+        ));
+        let snapshot = egress.live().refusals().unwrap().snapshot();
+        assert!(snapshot.entries.iter().all(|entry| entry.ignored.is_none()));
+        egress.live().finish().await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_project_ignore_store_is_not_applied_named_once_and_untouched() {
+        let root = short_root();
+        let project = project_at(root.path(), "project");
+        let store = ignore_store_dir(root.path());
+        let file = store.join(crate::ignores::store::FILE);
+        let corrupt = b"{not a store";
+        std::fs::write(&file, corrupt).unwrap();
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        let before_ino = before.ino();
+        let before_modified = before.modified().unwrap();
+
+        let session = session_for(root.path(), &project, "dddddddddddd");
+        let egress = SessionEgress::boot_with_stores(
+            SessionEgressInputs {
+                session: &session,
+                project: &project,
+                plan: crate::network::plan_for_tests(&[], false),
+                ignores: DeclaredIgnores::default(),
+                credential_narrowing: credential_narrowing(),
+            },
+            |_| ProjectView::empty(),
+            |project_arg| project_view_at(&store, project_arg),
+        );
+        assert!(matches!(
+            ingest_named_egress(egress.live(), "quiet.example"),
+            crate::refusal::feed::IngestOutcome::Announced { .. }
+        ));
+        let snapshot = egress.live().refusals().unwrap().snapshot();
+        assert!(snapshot.entries.iter().all(|entry| entry.ignored.is_none()));
+        let (_, _, warnings) = egress.into_parts();
+        let joined = warnings.join("\n");
+        assert!(joined.contains("project ignores not applied"), "{joined}");
+        assert_eq!(
+            joined.matches(file.to_string_lossy().as_ref()).count(),
+            1,
+            "the file is named once: {joined}"
+        );
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(after.ino(), before_ino);
+        assert_eq!(after.modified().unwrap(), before_modified);
+        assert_eq!(std::fs::read(&file).unwrap(), corrupt);
     }
 }

@@ -15,14 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{SessionState, escape, parse_session_flag, socket_of, write_columns};
 use crate::effective_egress::{EffectiveEgress, RowDestination, RowPorts, RowStatus};
-use crate::ignores::{AdoptedIgnore, IgnoredName};
+use crate::ignores::{
+    AdoptedIgnore, IgnoredName, ProjectIgnoreView, ProjectIgnoreViewState, WireSource,
+};
 use crate::refusal::SessionId;
 use crate::refusal::log::SessionsDir;
 use crate::session_control::access::{Candidate, SessionRoster};
 use crate::session_control::{Discovery, IgnoresAnswer, ProbeIssue};
-
-const HOST_ONLY: &str =
-    "agent-vm access ignores runs on the host: run it there, in this project's directory";
 
 /// The one qualification every unqualified report carries.
 ///
@@ -40,8 +39,7 @@ const HEADERS: [&str; 5] = ["SESSION", "SOURCE", "ADOPTION", "COVERAGE", "DESTIN
 
 /// The launcher's own guest marker (`run.rs` `GUEST_ALWAYS_ENV`).
 pub(super) fn print_host_only(err: &mut impl std::io::Write) -> Result<i32> {
-    writeln!(err, "{HOST_ONLY}").context("writing the host-only message")?;
-    Ok(1)
+    super::print_host_only_verb("ignores", err)
 }
 
 /// What one selected session's coverage authority says.
@@ -63,6 +61,7 @@ pub(super) fn run_ignores(
     roster: &SessionRoster,
     discovery: &Discovery,
     args: &super::IgnoresArgs,
+    project_ignores: &ProjectIgnoreView,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
@@ -80,8 +79,16 @@ pub(super) fn run_ignores(
     }
     let candidates = roster.candidates(discovery);
     match &wanted {
-        Some(wanted) => select_one(dir, discovery, &candidates, wanted, out, err),
-        None => report_all(dir, discovery, &candidates, out, err),
+        Some(wanted) => select_one(
+            dir,
+            discovery,
+            &candidates,
+            wanted,
+            project_ignores,
+            out,
+            err,
+        ),
+        None => report_all(dir, discovery, &candidates, project_ignores, out, err),
     }
 }
 
@@ -91,6 +98,7 @@ fn report_all(
     dir: Option<&SessionsDir>,
     discovery: &Discovery,
     candidates: &[Candidate],
+    project_ignores: &ProjectIgnoreView,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
@@ -114,7 +122,14 @@ fn report_all(
     }
     let mut code = 0;
     for candidate in &selected {
-        code = code.max(resolve_one(dir, discovery, candidate, out, err)?);
+        code = code.max(resolve_one(
+            dir,
+            discovery,
+            candidate,
+            project_ignores,
+            out,
+            err,
+        )?);
     }
     if discovery.uncertain() {
         writeln!(err, "{INCOMPLETE}").context("writing the incomplete line")?;
@@ -135,6 +150,7 @@ fn select_one(
     discovery: &Discovery,
     candidates: &[Candidate],
     wanted: &SessionId,
+    project_ignores: &ProjectIgnoreView,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
@@ -176,7 +192,7 @@ fn select_one(
         .context("writing the unknown line")?;
         return Ok(1);
     }
-    resolve_one(dir, discovery, candidate, out, err)
+    resolve_one(dir, discovery, candidate, project_ignores, out, err)
 }
 
 fn cannot_establish(err: &mut impl std::io::Write, wanted: &SessionId) -> Result<i32> {
@@ -210,12 +226,13 @@ fn resolve_one(
     dir: Option<&SessionsDir>,
     discovery: &Discovery,
     candidate: &Candidate,
+    project_ignores: &ProjectIgnoreView,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
     if candidate.state != SessionState::Running {
         // The unresolved peers are this session's only evidence, and they are not
-        // a live answer: no v4 request is made for it.
+        // a live answer: no older-version request is made for it.
         if let Some((_, issue)) = discovery
             .unresolved
             .iter()
@@ -266,14 +283,16 @@ fn resolve_one(
             return unknown(
                 err,
                 &candidate.id,
-                "it refused `v: 4` without a consistent list of the versions it speaks",
+                "it refused `v: 5` without a consistent list of the versions it speaks",
             );
         }
         Err(error) => {
             return unknown(err, &candidate.id, &escape(&format!("{error:#}")));
         }
     };
-    if entries.is_empty() {
+    let has_pending_project = project_ignores.state() == ProjectIgnoreViewState::Current
+        && project_ignores.records().next().is_some();
+    if entries.is_empty() && !has_pending_project {
         // A confirmed empty set. Coverage is not asked: there is nothing to mark
         // moot, so a v3 failure could not change the answer.
         writeln!(
@@ -288,7 +307,7 @@ fn resolve_one(
         Ok(egress) => coverage_and_reason(&egress),
         Err(error) => (Coverage::Unknown, Some(escape(&format!("{error:#}")))),
     };
-    render_session(&candidate.id, &entries, &coverage, out)?;
+    render_session(&candidate.id, &entries, &coverage, project_ignores, out)?;
     if let Some(reason) = unknown {
         // The rows stand: losing coverage loses the moot labels, never the
         // adoption the launcher just confirmed. The reason is named, because
@@ -417,24 +436,72 @@ pub(super) fn coverage_of(view: &EffectiveEgress) -> Coverage {
 
 /// The whole printed answer for one session, so the renderer is testable without
 /// a socket.
+fn project_adoption_cell(name: &IgnoredName, record_id: &str, view: &ProjectIgnoreView) -> String {
+    match view.state() {
+        ProjectIgnoreViewState::NotConfigured | ProjectIgnoreViewState::NoHome => {
+            "adopted (store not applicable)".to_owned()
+        }
+        ProjectIgnoreViewState::Current => match view.get(name) {
+            Some(record) if record.record_id().as_str() == record_id => "adopted".to_owned(),
+            _ => "adopted (forgotten in store; still in force)".to_owned(),
+        },
+        ProjectIgnoreViewState::Absent => "adopted (forgotten in store; still in force)".to_owned(),
+        ProjectIgnoreViewState::Unavailable => "adopted (store unknown)".to_owned(),
+    }
+}
+
 fn render_session(
     id: &SessionId,
     entries: &[AdoptedIgnore],
     coverage: &Coverage,
+    view: &ProjectIgnoreView,
     out: &mut impl std::io::Write,
 ) -> Result<()> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for entry in entries {
         let moot = coverage_cell(entry.name(), coverage);
         for source in entry.sources() {
+            let adoption = match source {
+                WireSource::Project { record_id } => {
+                    project_adoption_cell(entry.name(), record_id, view)
+                }
+                other => other.adoption().to_owned(),
+            };
             rows.push(vec![
                 escape(id.as_str()),
                 source.cell(),
-                "adopted".to_owned(),
+                adoption,
                 moot.clone(),
                 // The last column, unpadded: a whole canonical name stays
                 // readable and copyable.
                 escape(entry.name().as_str()),
+            ]);
+        }
+    }
+    // Store rows the launch did not adopt are listed under the project source
+    // with a not-adopted status: a tool's adoption of the same name never proves
+    // the newly recorded project source is in force.
+    if view.state() == ProjectIgnoreViewState::Current {
+        for record in view.records() {
+            let adopted = entries.iter().any(|entry| {
+                entry.name() == record.destination()
+                    && entry.sources().iter().any(|source| {
+                        matches!(source, WireSource::Project { record_id }
+                            if record_id == record.record_id().as_str())
+                    })
+            });
+            if adopted {
+                continue;
+            }
+            rows.push(vec![
+                escape(id.as_str()),
+                WireSource::Project {
+                    record_id: record.record_id().as_str().to_owned(),
+                }
+                .cell(),
+                "not adopted (next launch)".to_owned(),
+                coverage_cell(record.destination(), coverage),
+                escape(record.destination().as_str()),
             ]);
         }
     }

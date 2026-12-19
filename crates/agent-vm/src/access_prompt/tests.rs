@@ -184,6 +184,18 @@ fn refusal() -> crate::refusal::RefusalEntry {
         ignored: None,
         first_ms: 0,
         last_ms: 0,
+        last_unignorable: Some(crate::refusal::AttemptFacts {
+            seq: 1,
+            layer: "tenant".to_owned(),
+            site: "tcp-syn".to_owned(),
+            ip: Some(address),
+            name: None,
+            location: None,
+            reason: None,
+            revision: 1,
+        }),
+        unignorable_count: 1,
+        ..Default::default()
     }
 }
 
@@ -191,7 +203,8 @@ fn refusal() -> crate::refusal::RefusalEntry {
 fn a_grantable_unanswered_refusal_becomes_a_candidate() {
     let (feed, _root) = feed();
     let entry = refusal();
-    let CandidateOutcome::Offer(candidate) = candidate_for(&entry, &feed.allowances) else {
+    let CandidateOutcome::Offer(candidate) = candidate_for(&entry, 1, None, &feed.allowances)
+    else {
         panic!("a grantable, unanswered refusal is a candidate");
     };
     assert_eq!(candidate.entry_id, "46d712fd");
@@ -216,7 +229,7 @@ fn a_grantable_unanswered_refusal_becomes_a_candidate() {
         let mut entry = refusal();
         mutate(&mut entry);
         assert!(matches!(
-            candidate_for(&entry, &feed.allowances),
+            candidate_for(&entry, 1, None, &feed.allowances),
             CandidateOutcome::NotGrantable
         ));
     }
@@ -229,24 +242,23 @@ async fn an_answered_destination_is_never_a_candidate() {
     let destination = crate::allowances::grantable_destination(&entry).expect("grantable");
     assert!(!feed.allowances.answered(&destination));
     assert!(matches!(
-        candidate_for(&entry, &feed.allowances),
+        candidate_for(&entry, 1, None, &feed.allowances),
         CandidateOutcome::Offer(_)
     ));
-    // An answer given elsewhere under the handler's own lock.
-    let grant = feed
+    // An answer given elsewhere under the handler's own lock, with the validated
+    // allowance retained by the question (no row re-resolution).
+    let _ = feed
         .allowances
-        .grant_unless_answered(
-            &feed.refusals,
-            &entry.id,
+        .grant(
+            Some(&destination.to_string()),
             crate::allowances::AllowanceScope::Session,
             0,
         )
         .await;
-    // The refusal is not in the live feed, so the handler cannot resolve it: what
-    // this asserts is that an unresolvable ID is reported, not granted.
+    assert!(feed.allowances.answered(&destination));
     assert!(matches!(
-        grant,
-        crate::allowances::PromptGrant::Reached(crate::allowances::GrantResult::Refused { .. })
+        candidate_for(&entry, 1, None, &feed.allowances),
+        CandidateOutcome::AlreadyAnswered(_)
     ));
 }
 
@@ -268,6 +280,8 @@ async fn a_lagged_answers_channel_closes_only_what_was_actually_answered() {
             suppressed: 0,
             lost: 0,
             gap: false,
+
+            ignore_cutoff: None,
         })),
         now,
     );
@@ -365,6 +379,22 @@ fn dns_refusal(id: &str, name: &str, count: u64, ignored: u64) -> crate::refusal
         tool: "agy".to_owned(),
         count: ignored,
     });
+    entry.has_ignorable_attempt = true;
+    entry.ignorable_announced_count = count.saturating_sub(ignored);
+    if count > ignored {
+        entry.last_ignorable = Some(crate::refusal::AttemptFacts {
+            seq: count,
+            layer: "tenant".to_owned(),
+            site: "dns-query".to_owned(),
+            ip: None,
+            name: None,
+            location: None,
+            reason: None,
+            revision: 1,
+        });
+    }
+    entry.last_unignorable = None;
+    entry.unignorable_count = 0;
     entry
 }
 
@@ -375,6 +405,8 @@ fn update(entry: crate::refusal::RefusalEntry) -> FeedEvent {
         suppressed: 0,
         lost: 0,
         gap: false,
+
+        ignore_cutoff: None,
     }))
 }
 
@@ -586,6 +618,10 @@ fn every_snapshot_entry_is_baselined_when_the_prompt_starts() {
     // (a retry of an old entry) posted a banner for an attempt nobody could answer.
     let mut entry = refusal();
     entry.count = 4;
+    entry.unignorable_count = 4;
+    if let Some(facts) = entry.last_unignorable.as_mut() {
+        facts.seq = 4;
+    }
     let (feed, _root) = feed_with(vec![entry]);
     let mut prompt = Prompt::start(feed, Size { rows: 30, cols: 80 }, relay::Timings::default());
     let signals = prompt.relay.drain_signals();
@@ -618,6 +654,8 @@ async fn an_ungrantable_refusal_is_declined_and_an_answered_one_is_answered() {
             suppressed: 0,
             lost: 0,
             gap: false,
+
+            ignore_cutoff: None,
         })),
         now,
     );
@@ -635,6 +673,10 @@ async fn an_ungrantable_refusal_is_declined_and_an_answered_one_is_answered() {
     // lock: R6's baseline is per count, so this is a new attempt.
     let mut entry = refusal();
     entry.count = 2;
+    entry.unignorable_count = 2;
+    if let Some(facts) = entry.last_unignorable.as_mut() {
+        facts.seq = 2;
+    }
     let destination = crate::allowances::grantable_destination(&entry).expect("grantable");
     prompt
         .feed
@@ -652,6 +694,8 @@ async fn an_ungrantable_refusal_is_declined_and_an_answered_one_is_answered() {
             suppressed: 0,
             lost: 0,
             gap: false,
+
+            ignore_cutoff: None,
         })),
         now,
     );
@@ -682,6 +726,8 @@ fn the_prompt_hands_its_signals_to_the_notifier_and_drops_them_without_one() {
             suppressed: 0,
             lost: 0,
             gap: false,
+
+            ignore_cutoff: None,
         })),
         now,
     );
@@ -722,6 +768,8 @@ fn a_launch_with_no_notifier_still_releases_its_signals() {
             suppressed: 0,
             lost: 0,
             gap: false,
+
+            ignore_cutoff: None,
         })),
         now,
     );
@@ -730,5 +778,95 @@ fn a_launch_with_no_notifier_still_releases_its_signals() {
     assert!(
         prompt.relay.drain_signals().is_empty(),
         "the relay's vector is taken even when nothing is listening"
+    );
+}
+
+#[tokio::test]
+async fn a_visible_question_grants_its_retained_allowance_after_row_slot_overwrite() {
+    let (feed, _root) = feed();
+    let size = Size { rows: 30, cols: 80 };
+    let mut prompt = Prompt::start(feed, size, relay::Timings::default());
+    let now = Instant::now();
+    let entry = refusal();
+    let original_destination =
+        crate::allowances::grantable_destination(&entry).expect("grantable at question creation");
+    prompt.handle_feed(
+        FeedEvent::Refusal(Ok(Update {
+            rev: 1,
+            entry: Some(Box::new(entry.clone())),
+            suppressed: 0,
+            lost: 0,
+            gap: false,
+            ignore_cutoff: None,
+        })),
+        now,
+    );
+    assert_eq!(prompt.relay.phase_name(), "entering");
+    let generation = prompt.relay.generation();
+    prompt.written(generation, now);
+    let laid =
+        crate::access_prompt::screen::layout(&prompt.relay.current_view(), size).expect("fits");
+    let reply = format!("\x1b[{};{}R", laid.input_row() + 1, laid.cursor_col());
+    prompt.host_input(
+        relay::HostChunk {
+            bytes: reply.into_bytes(),
+            epoch: 1,
+        },
+        now,
+    );
+    prompt.input_flushed(1, now);
+    assert_eq!(prompt.relay.phase_name(), "asking");
+    while prompt.take_outbound_if(|_| true).is_some() {}
+
+    // Same lane overwritten by a non-grantable `tcp-hostname` attempt on the
+    // same address row: the visible question's validated allowance is retained.
+    let mut overwritten = entry;
+    overwritten.count = 2;
+    overwritten.unignorable_count = 2;
+    if let Some(facts) = overwritten.last_unignorable.as_mut() {
+        facts.seq = 2;
+        facts.site = "tcp-hostname".to_owned();
+    }
+    let quiet = now + Duration::from_millis(600);
+    prompt.handle_feed(
+        FeedEvent::Refusal(Ok(Update {
+            rev: 2,
+            entry: Some(Box::new(overwritten)),
+            suppressed: 0,
+            lost: 0,
+            gap: false,
+            ignore_cutoff: None,
+        })),
+        quiet,
+    );
+    assert_eq!(prompt.relay.phase_name(), "asking");
+    for (epoch, byte) in [(2, b's'), (3, b'\r')] {
+        prompt.host_input(
+            relay::HostChunk {
+                bytes: vec![byte],
+                epoch,
+            },
+            quiet,
+        );
+    }
+    let request = loop {
+        match prompt.take_outbound_if(|_| true) {
+            Some(relay::Outbound::Grant(request)) => break request,
+            Some(_) => continue,
+            None => panic!("the visible question enqueues a GrantRequest"),
+        }
+    };
+    assert_eq!(request.destination, original_destination);
+    let done = prompt.start_grant(request).await.expect("grant task");
+    assert!(
+        matches!(
+            done.outcome,
+            GrantOutcome::Settled(crate::allowances::PromptGrant::Reached(
+                crate::allowances::GrantResult::Applied { .. }
+                    | crate::allowances::GrantResult::QueuedForBoot { .. }
+                    | crate::allowances::GrantResult::NextLaunch { .. }
+            ))
+        ),
+        "the retained allowance grants without re-resolving the overwritten row"
     );
 }

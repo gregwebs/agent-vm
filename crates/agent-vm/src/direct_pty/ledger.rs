@@ -206,14 +206,46 @@ impl TerminalLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Admit one takeover frame, and take the ownership an `Enter` claims.
+    /// Pure admission check: no ownership is claimed before the first byte.
     pub(crate) fn admit(&self, generation: u64, step: Step) -> Admit {
+        let state = self.lock();
+        admit(state.owed, state.writer, frame_of(step, generation))
+    }
+
+    /// Record `eligible` ownership after the first byte of an `Enter` succeeded.
+    pub(crate) fn commit_owed_after_first_write(&self, generation: u64, step: Step) {
+        if !matches!(step, Step::Enter { .. }) {
+            return;
+        }
         let mut state = self.lock();
-        let admit = admit(state.owed, state.writer, frame_of(step, generation));
-        if admit == Admit::Write && matches!(step, Step::Enter { .. }) {
+        if state.writer == WriterState::Running {
             state.owed = Some(generation);
         }
-        admit
+    }
+
+    /// Pure admission check plus a caller's first-write commit while the ledger
+    /// lock is held, recording `owed` only when that commit wrote a byte.
+    pub(crate) fn admit_enter_with_commit<F>(
+        &self,
+        generation: u64,
+        step: Step,
+        commit: F,
+    ) -> (Admit, Option<crate::refusal::FirstWriteOutcome>)
+    where
+        F: FnOnce() -> crate::refusal::FirstWriteOutcome,
+    {
+        let mut state = self.lock();
+        let decision = admit(state.owed, state.writer, frame_of(step, generation));
+        if decision != Admit::Write || !matches!(step, Step::Enter { .. }) {
+            return (decision, None);
+        }
+        let outcome = commit();
+        if matches!(outcome, crate::refusal::FirstWriteOutcome::Committed { .. })
+            && state.writer == WriterState::Running
+        {
+            state.owed = Some(generation);
+        }
+        (decision, Some(outcome))
     }
 
     /// Admit one guest data frame.

@@ -45,6 +45,8 @@ fn entry(id: &str, ms: i64) -> RefusalEntry {
         ignored: None,
         first_ms: ms,
         last_ms: ms,
+
+        ..Default::default()
     }
 }
 
