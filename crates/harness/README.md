@@ -1,57 +1,27 @@
 # agent-vm-harness
 
-Test-harness tooling (ADR-0072). The shell suites run this binary instead of
-Python, so building and testing the repository needs no `python3` on the host.
+Rust test-harness tooling ([ADR-0072](../../docs/adr/0072-no-host-python.md)). Shell test suites call this compiled `harness` binary instead of host Python.
 
-- **Independent oracle.** This crate does not depend on `agent-vm` and keeps its
-  own model of every format it reads or writes. A format change that breaks it
-  is meant to fail, not to be deduplicated away. `agent-vm` may dev-depend on
-  this crate, not the other way round.
-- **One `harness` binary, one subcommand per port.** Scripts never call `cargo
-  run`.
-- **Boot-free checks are `#[test]`s**, run by `script/test/ci-contracts.sh` via
-  `cargo test -p agent-vm-harness --locked`.
-- **The mutation ledger has three modes.** `--check-anchors` (in
-  `ci-contracts.sh`) proves each row's find text is still present.
-  `--check-compiles` builds what each selected row mutates, so a replacement that
-  has stopped compiling fails instead of reading as healthy (#826): a seeded
-  `--sample` in each contracts run, every row on a schedule in
-  `.github/workflows/mutation-ledger.yml` (`--shard`ed, `workflow_dispatch`-able).
-  Its total names each row's coverage — compiled, compiled rust-only (a proof
-  row, which only the Verus gate verifies) or shell-parsed — and says nothing
-  about whether a mutant still fails the assertion it names. The full matrix
-  (`--evidence DIR`) answers that, requires each control to fail, and is a manual
-  native run, not a CI gate.
-- **PTY, terminal-mode and signal primitives live in `src/pty.rs`.** Three drivers
-  run on them now (`detached-run`, `launcher-standin`, `direct-terminal`), all on
-  the same interface: open a pseudoterminal, save/raw/restore
-  modes, read with a deadline, relay a signal, spawn detached, and own a child
-  (`OwnedChild`: a bounded wait plus a group stop, so no control can hang a run
-  or leave a session behind). A driver keeps its
-  own process graph and verdict; only the operating-system calls are shared.
-  `pty::raw` is deliberately the launcher's raw mode (four local flags and two
-  control codes), not `cfmakeraw(3)`: clearing `ICRNL` would rewrite every
-  fixture's output.
+## Design principles
 
-## Calling the binary from shell
+- **Independent oracle:** Does not depend on `agent-vm` and maintains its own parsers/models so format regressions break tests visibly. (`agent-vm` may dev-depend on `agent-vm-harness`, never the reverse.)
+- **One binary, subcommand per harness:** Build once and invoke by path; scripts never run `cargo run`.
+- **Unit tests in CI:** `script/test/ci-contracts.sh` runs `cargo test -p agent-vm-harness --locked`.
+- **Mutation ledger (`egress-mutations`):**
+  - `--check-anchors` verifies every mutation's find text still exists (runs in `ci-contracts.sh`).
+  - `--check-compiles` compiles mutated targets (seeded sample in `ci-contracts.sh`; full ledger nightly in `.github/workflows/mutation-ledger.yml`).
+  - `--evidence DIR` runs the full manual native mutation matrix verifying each control catches its mutant.
+- **Shared PTY/signal primitives (`src/pty.rs`):** Used by `detached-run`, `launcher-standin`, and `direct-terminal` for pseudoterminal raw mode, signal relay, deadlines, and process-group cleanup (`OwnedChild`).
 
-Build once, then call it by path:
+## Calling from shell
 
 ```sh
 cargo build --locked -p agent-vm-harness --bins
 "${HARNESS_BIN_DIR:-$REPO_ROOT/target/debug}/harness" --version
 ```
 
-`HARNESS_BIN_DIR` overrides where the binary is looked up; `ci-contracts.sh`
-exports it, read from `cargo metadata`, because `CARGO_TARGET_DIR` and a
-configured `build.target` both move the binary. A script that cannot find it
-should fail with a message naming the build command above, rather than falling
-back to `cargo run`.
+`ci-contracts.sh` exports `HARNESS_BIN_DIR` from `cargo metadata` so custom `CARGO_TARGET_DIR` or `build.target` settings resolve cleanly.
 
-## Shell or Rust?
+## Shell vs. Rust boundary
 
-Shell sequences commands, checks exit codes, sets environment and paths, runs
-simple `grep`/`sed`, and uses `jq` one-liners. Anything involving PTYs, signals,
-timing, sockets, servers, concurrency, non-trivial parsing, hashing or building
-structured data, or branching worth testing belongs here in Rust. The rule lives
-in `CODING_STANDARDS.md`.
+Use shell only to sequence commands, check exit codes, set env vars, or run simple `grep`/`sed`/`jq` one-liners. Put PTYs, signals, sockets, concurrency, non-trivial parsing, hashing, and branching logic here in Rust (see [CODING_STANDARDS.md](../../CODING_STANDARDS.md)).

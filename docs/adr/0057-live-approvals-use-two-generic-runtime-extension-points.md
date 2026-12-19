@@ -2,52 +2,28 @@
 
 ## Status
 
-Accepted. This is the runtime boundary for [Live network approvals on
-macOS](https://github.com/gregwebs/agent-vm/issues/501). Both extension points
-have landed in the fork: [record egress
-refusals](https://github.com/gregwebs/agent-vm/issues/502) as refusal log out, and
-[replace a running sandbox's network
-policy](https://github.com/gregwebs/agent-vm/issues/503) as policy replace in.
-agent-vm calls neither; the `vendor/microsandbox` pin (fork main `dee2001c`,
-0.7.13) carries both, and #501 slice 1 adds the first reader of the refusal log.
+Accepted.
+
+## Context
+
+Live network approvals and revocations require observing guest egress denials and swapping a running sandbox's policy without coupling the `msb` runtime to agent-vm's allowance model or configuration stores.
 
 ## Decision
 
-The runtime (`msb`, in the `gregwebs/microsandbox` fork) gains only two extension
-points. Neither knows about allowances.
+The vendored `msb` runtime exposes two generic extension points that know nothing about allowances:
 
-1. **Refusal log, out.** `msb` writes a JSONL record for each egress denial and secret
-   violation. Each record holds facts only: the destination, the guest-supplied name
-   evidence and its source, the layer (tenant or platform), the decision site and the
-   policy revision. The launcher follows the file through the SDK's existing log
-   stream. `msb` rate-limits only to protect its disk.
-2. **Policy replace, in.** A control op replaces the running sandbox's whole tenant
-   policy and replies with a monotonic revision. Every policy reader loads it at
-   decision time, and the platform floor is unreachable through it.
+1. **Refusal log out.** `msb` writes one JSONL record per egress denial and secret violation to `<MSB_HOME>/sandboxes/<name>/logs/network.log`. Each record contains facts only: destination, guest-supplied name evidence and its source, layer (`tenant` or `platform`), decision site, and policy revision. The launcher tails this file via the SDK log stream.
+2. **Policy replace in.** A control operation replaces the running sandbox's entire tenant policy atomically and returns a monotonic revision. Policy readers load the latest revision per decision, and the platform floor remains unreachable through it.
 
-agent-vm owns everything else:
-- session and project allowances, and composing the full policy it sends;
-- refusal kinds, IDs, coalescing, and the durable project refusal log;
-- interception-aware validation (ADR-0037);
-- the fallback to next-launch grants when `msb` lacks the capability.
+agent-vm owns all policy semantics: session and project allowances, composing the full tenant policy, refusal IDs and coalescing, durable project refusal storage, interception-aware port checks ([ADR-0037](0037-hostname-egress-allowances.md)), and next-launch fallback when a runtime lacks policy replacement.
 
-## Considered options
+## Alternatives
 
-- **Delegated decisions.** `msb` would ask the launcher about each unmatched flow.
-  Rejected: it puts an IPC round trip on every such connection and DNS query, needs a
-  new reverse channel, and forces `msb` to pick a default when the launcher hangs or
-  dies.
-- **A watched policy file.** Rejected: it has no acknowledgement, so the CLI could not
-  confirm a revoke.
-- **A control-socket event stream.** Rejected: control is request/response today. A
-  log file reuses tested cursor and rotation machinery, and outlives a crashed
-  launcher.
+- **Ask the launcher on every unmatched flow.** Rejected: puts an IPC round trip on every unmatched connection and DNS query and creates a hang failure mode.
+- **Watch a policy file on disk.** Rejected: lacks an acknowledgement revision to confirm revocation.
+- **Stream events over the control socket.** Rejected: control is request/response, whereas a log file reuses existing cursor and rotation code and outlives a crashed launcher.
 
 ## Consequences
 
-- Both extension points are generic enough to offer upstream. Nothing in agent-vm
-  depends on upstream accepting them.
-- A replace affects new flows only. Open connections keep the revision they were
-  admitted under, which is why the revoke guarantee covers new connections only.
-- `msb`'s refusal file lives as long as the sandbox, so the launcher copies records
-  into agent-vm's host-only project refusal log.
+- Policy replacements affect new flows only. Open connections keep the revision under which they were admitted.
+- Because `msb`'s refusal log lives only as long as the sandbox, the launcher copies records into its own host-only project refusal store.

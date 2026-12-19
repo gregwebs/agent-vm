@@ -1,89 +1,63 @@
-# Pi uses mixed credential ownership
+# ADR-0011: Mixed credential ownership for Pi
 
-Pi supports many model providers and can enroll additional providers during a guest session. Agent-vm therefore keeps imported host credentials outside guest-visible storage and represents them with request-scoped placeholders, while allowing Pi credentials created inside the sandbox to remain as guest-managed credentials in that project's persistent state. Guest-managed credentials take precedence over a host-held credential for the same provider; agent-vm warns about them on every launch because any process in the project guest can read them. This trades strict isolation for Pi's normal multi-provider login workflow without weakening the protection of credentials imported from the host.
+## Status
 
-## Reporting and consequences
+Accepted.
 
-Implemented by [#93](https://github.com/gregwebs/agent-vm/issues/93); the
-*import and precedence* half of this ADR was deferred to
-[#94](https://github.com/gregwebs/agent-vm/issues/94) and
-[#91](https://github.com/gregwebs/agent-vm/issues/91). **#94 is now closed** as
-superseded by [#164](https://github.com/gregwebs/agent-vm/issues/164), which
-does not import Pi's own `auth.json` at all — it points Pi at Claude Code's
-credential through the existing Anthropic provider, a different credential in a
-different file (see
-[ADR-0023](0023-image-owned-pi-extension-packages.md)). **#91 is closed for its
-route, not on merit.**
-[#360](https://github.com/gregwebs/agent-vm/issues/360) adopts the #164 route:
-PR B makes `pi` provision `openai`; ADR-0044's PR A contract requires an
-image-owned extension to register a **distinct** provider id, `agent-vm-codex`,
-so no same-provider *precedence* or *replacement* arises to reserve a clause
-for. Pi's own `~/.pi/agent/auth.json` is still never imported. See
-[ADR-0044](0044-pi-reaches-host-codex-through-an-image-owned-provider.md).
+## Context
 
-**Precedence is not the only interaction, and #360 makes that concrete.** The
-`auth.openai.com` intercept route that a host Codex login installs is shared by
-every OpenAI client in the guest, and it answers placeholder refresh grants
-only. So on a `pi` launch from a host with a Codex login, a guest-managed
-`openai-codex` login can neither complete nor refresh (403). The distinct
-provider id keeps the two credentials apart; it does **not** keep the guest one
-working. This is a documented consequence with a stated workaround
-(`agent-vm-codex/*`, or launch from a host with no Codex login), not a silent
-override. The `agent-vm-codex/*` workaround requires an image carrying PR A.
-The pinned v0.1.3 image has neither that extension/activation nor the warning's
-host-import clause. Under PR A's contract, that clause appears only when
-`agent-vm-codex` is registered.
+Pi supports many model providers and can enroll new providers during a guest
+session. Blocking guest-side logins would break Pi's normal multi-provider
+workflow, while mounting host credential files into the guest would expose them
+to any process running in the sandbox.
 
-**Two complementary advisories, not one.** The mandatory Pi image extension
-([images/tools/pi/extensions/guest-credential-warning.js](https://github.com/gregwebs/agent-vm-images/tree/main/images/tools/pi/extensions/guest-credential-warning.js)) warns about a
-*future* in-guest sign-in and is gated on Pi's own `hasUI`. A host-side
-report of *existing* state runs on **every** launch (`claude`, `codex`,
-`opencode`, `copilot`, `pi`, `shell`, and any custom tool) and shows the same
-facts from `agent-vm doctor` without starting Pi. The two do not contradict each
-other and neither suppresses the other: the extension's `hasUI` gate is not
-inherited by the launcher warning. A host-*precedence* clause stays out: no
-host credential shares a provider id with a guest one. On an image carrying
-PR A, ADR-0044 requires a host-*import* clause gated on the `agent-vm-codex`
-provider actually being registered; it describes the imported Codex credential,
-never Pi's own `auth.json`. That clause is absent from the current pin.
+## Decision
 
-**Structure, not resolution.** `pi_credential_inspection` classifies the shape
-of project-scoped `pi/agent/auth.json` and `pi/agent/models.json` (plus any real
-pre-#96 `home/.pi` a launch has not yet moved). It reads them with the existing
-descriptor-anchored, no-follow, size-bounded `GuestStateDir` reader and reports
-only a validated provider identifier, a closed credential kind, closed field
-labels (`key`, `access`, `env`, `headers.Authorization`, …) and fixed reason
-labels. It never runs `!command` values, expands environment references,
-refreshes OAuth, imports a host credential, or writes/renames/removes anything.
-An exact agent-vm placeholder is quiet; a real, malformed, oversized, unsafe or
-unrecognized entry is potentially sensitive. A clean report is **not** a
-security guarantee, and it is explicitly **not** ownership authorization —
-"contains no secret bytes" is weaker than "this exact provider entry was
-generated by agent-vm", so a reconciliation that overwrote guest state would
-need a stronger per-provider predicate rather than treating a clean report as
-permission to overwrite or delete it. (Nothing consumes this report as
-authorization: #94, the reconciliation it was written for, is closed.)
+Split credential ownership between host-imported credentials and guest-managed
+Pi state:
 
-**Read-only, and observational `doctor`.** The acceptance criterion "file bytes
-and metadata unchanged" is satisfied **as amended** (the amendment is published
-as a comment on
-[#93](https://github.com/gregwebs/agent-vm/issues/93)): the scan performs no
-explicit mutation and preserves bytes, size, inode, mode, uid, gid, link count,
-mtime and ctime; kernel-managed **access-time** effects are excluded, because an
-ordinary read updates atime on the supported hosts and restoring timestamps
-afterwards would itself mutate metadata (moving ctime) and race concurrent
-writers. This branch asserts **no** atime preservation — the scan tests compare
-mtime and ctime only, on whatever filesystem the host provides — and therefore
-reports **no** atime. This metadata class already exists on every current launch
-(`secrets.rs` reads the same state through `GuestStateDir::read`). Linux
-`O_NOATIME` could suppress
-access-time effects for owned files but does not exist on Darwin, so adopting it
-would add a platform-specific acquisition path to a portable advisory without
-closing the criterion — the trade-off is recorded here rather than presented as
-a mechanism that does not exist.
+- **Host-imported credentials use placeholders.** Credentials imported for Pi
+  (`anthropic` via the Claude bridge, `openai` via the `agent-vm-codex`
+  extension, and `antigravity`) stay outside guest-visible storage and are
+  injected by the TLS proxy in place of request-scoped placeholders. Pi's own
+  host `~/.pi/agent/auth.json` is never mounted or imported wholesale
+  (Antigravity extracts only its own entry host-side).
+- **Guest-created credentials remain in project state.** Credentials written
+  inside the sandbox (such as via `/login` or `models.json`) persist in that
+  project's `<state>/pi/agent/` directory. Because `auth.openai.com` intercepts
+  refresh requests for placeholder tokens only, a guest-managed `openai-codex`
+  login cannot complete or refresh (`403`) when host Codex credentials are
+  provisioned. `agent-vm-codex` therefore registers a distinct provider ID
+  (`agent-vm-codex`) so host and guest entries stay separate.
+- **Two complementary warnings.** The mandatory image extension
+  (`guest-credential-warning.js`) warns interactively inside Pi UI sessions
+  (`hasUI`) about future guest logins and prints the host-import clause when
+  `agent-vm-codex` is registered. On the host, `pi_credential_inspection` warns
+  on every launch and in `agent-vm doctor` when existing guest state holds
+  non-placeholder credentials.
+- **Read-only structural inspection.** `pi_credential_inspection` reads
+  `<state>/pi/agent/auth.json` and `models.json` via descriptor-anchored,
+  `O_NOFOLLOW`, size-bounded reads without mutating files, executing `!command`
+  values, expanding env vars, or refreshing tokens. It reports only validated
+  provider IDs, closed credential kinds, and fixed field/reason labels,
+  suppressing exact `agent-vm` placeholders.
 
-`doctor` is dispatched before msb setup, so it performs no initialization: it
-neither spawns `msb --version` nor creates or rewrites `MSB_HOME`. It therefore
-works on a missing or unpatched `msb`, reports computed paths and state rather
-than runtime health, and never validates that binary. `agent-vm doctor
---reset-msb-db` keeps its deliberate, explicit mutation.
+## Alternatives
+
+- **Block in-guest Pi authentication completely.** Rejected because it breaks
+  Pi's multi-provider enrollment workflow.
+- **Import host `~/.pi/agent/auth.json` into the sandbox.** Rejected because
+  guest-readable files expose host credentials to any process in the VM.
+
+## Consequences
+
+- Any process in the project's guest VM can read guest-managed credentials
+  stored in `<state>/pi/agent/`. A clean inspection report is advisory and never
+  serves as ownership or authorization proof.
+- Inspection preserves bytes, size, inode, mode, uid, gid, link count, `mtime`,
+  and `ctime`. Kernel `atime` updates on read are accepted because `O_NOATIME` is
+  unavailable on macOS and restoring timestamps would advance `ctime` and race
+  concurrent writers.
+- `agent-vm doctor` dispatches before microsandbox setup, inspecting computed
+  paths and credential state offline without spawning `msb --version` or
+  initializing `MSB_HOME` (except `doctor --reset-msb-db`).

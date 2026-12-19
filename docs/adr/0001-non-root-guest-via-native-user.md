@@ -6,85 +6,61 @@ Accepted.
 
 ## Context
 
-Historically the agent-vm guest process ran as root (uid 0) inside the
-microVM. The original motivation attributed to that choice — "a root guest
-would write root-owned files onto the host" — is **false** under
-microsandbox's default stat-virtualization: its virtiofs daemon
-(passthroughfs) runs on the host as the unprivileged launching user and
-cannot `chown(2)` a physical file. It instead stores the guest's requested
-uid/gid in a per-file `user.containers.override_stat` xattr while the
-physical file stays owned by the launching user. So host-side ownership of
-guest-created files is already correct today, regardless of the in-guest
-uid — there is no uid *map* to get right, only a guest-visible xattr
-overlay.
+The microsandbox virtiofs daemon (`passthroughfs`) runs on the host as the
+unprivileged launching user and cannot `chown(2)` physical files. Instead, it
+stores guest-requested uid and gid values in `user.containers.override_stat`
+xattrs while keeping physical files owned by the launching user. Host-side
+ownership of guest-created files is therefore already correct regardless of the
+in-guest uid.
 
-Two things this correction surfaces:
-
-- **Pre-existing bind files carry no override xattr.** The project dir and
-  the state dir are bind-mounted, not guest-created, so the guest sees
-  their *real* host uid. passthroughfs's access check only grants owner
-  bits when the guest uid equals the host uid on that file; root bypasses
-  the check entirely, a non-root uid does not. So a non-root guest can only
-  read/write the binds if its uid *matches* the host uid — this is a
-  functional requirement, not cosmetics.
-- The **surviving justification** for changing the default is the
-  non-root security posture inside the guest — defense-in-depth on top of
-  the microVM boundary itself — not file-ownership parity.
+Pre-existing bind-mounted files (the project directory and state directory)
+carry no override xattr, so the guest observes their real host uid. Because
+`passthroughfs` grants owner permission bits to a non-root uid only when the
+guest uid equals the file's host uid, running as a non-root guest requires
+matching the host uid. Running non-root by default provides defense-in-depth on
+top of the microVM boundary.
 
 ## Decision
 
-agent-vm runs the in-guest agent as the invoking host user (`uid:gid`) by
-default, using microsandbox's native `.user("uid:gid")` support on the
-per-exec attach/exec builders. `agentd` (the guest's PID 1) natively
-`initgroups`+`setgid`+`setuid`s before each exec, so this needs no gosu, no
-image `dev` user, and no root-then-drop entrypoint — unlike the sibling
-`claude-contained` project, which uses Apple's `container` runtime and
-therefore *does* need a gosu-style entrypoint to drop root.
+Run the in-guest agent as the invoking host user (`uid:gid`) by default using
+microsandbox's native `.user("uid:gid")` support. `agentd` (PID 1) stays root
+and calls `initgroups`, `setgid`, and `setuid` before each exec, so no `gosu` or
+root-then-drop entrypoint is needed.
 
-`.user(...)` is set in **two** places, both load-bearing for different
-reasons, neither a substitute for the other:
+`.user(...)` is set in two places, both required:
 
-- On the **per-exec attach/exec builders** — governs the actual `setuid`
-  of the exec'd process. PID 1 (`agentd`) itself must stay root so it
-  *can* `setuid` per exec.
-- On the **sandbox builder itself** (`MSB_USER`) — drives agentd's
-  `InitResolved.default_user`, which the host installs as passthroughfs's
-  `BindIdentityMap { guest_uid, guest_gid, .. }`. This is what makes every
-  bind-mounted file (project/state/HOME) stat with owner bits matching the
-  guest's real uid via passthroughfs's `do_access`, instead of uid 0.
-  Without it, bind-mounted files would stat as uid 0 to the guest even
-  though the exec'd process runs as the real host uid, breaking write
-  access.
+- On per-exec attach and exec builders: governs the `setuid` of the exec'd
+  process while PID 1 remains root.
+- On the sandbox builder (`MSB_USER`): drives `InitResolved.default_user`, which
+  installs `BindIdentityMap { guest_uid, guest_gid, .. }` in `passthroughfs`.
+  Without this, bind-mounted files stat as uid 0 and fail owner write checks
+  under a non-root process.
 
-Because `/agent-vm-state` is a *runtime bind mount* that shadows the
-rootfs upper layer where `.patch()` writes (patches bake into `upper.ext4`
-before the VM boots; the bind mount then covers whatever a patch wrote at
-that path), the non-root guest's `$HOME` (the mirrored host home, ADR-0002)
-and its dotfile symlinks are provisioned **host-side**, in the project's
-state dir, not via `.patch()`. Root mode is unaffected: its `/root/...` symlinks
-target un-shadowed rootfs, so `.patch()` remains correct there. Only
-`/etc/passwd`/`/etc/group` (real rootfs, not under the bind) are still
-patched, to give the appended uid a resolvable passwd entry.
+Because runtime bind mounts (`/agent-vm-state` and guest `$HOME`) shadow the
+rootfs upper layer where `.patch()` writes, non-root `$HOME` and dotfile
+symlinks are provisioned host-side in the project state directory. Root mode
+(`--root` or `AGENT_VM_ROOT`) uses `.patch()` for `/root/...` symlinks, and
+`/etc/passwd` and `/etc/group` are patched in both modes so the uid resolves
+cleanly.
 
-`--root` / `AGENT_VM_ROOT` selects the root guest for cases that
-need it.
+## Alternatives
+
+- **`gosu`-style root-then-drop entrypoint.** Rejected because `agentd` already
+  drops privileges per exec natively.
+- **Keep root as the default guest user.** Rejected because non-root execution
+  adds defense-in-depth inside the microVM without breaking host bind access.
 
 ## Consequences
 
-- Matching the host uid is **required**, not optional, for a non-root
-  guest to keep write access to the project/state bind mounts.
-- Docker-in-VM needs root (dockerd needs root), so it requires `--root`.
-- When the optional Chrome DevTools layer is installed, its MCP wrapper runs
-  chromium directly as the agent user in non-root mode instead of `sudo -u chrome` —
-  the sudoers rule only grants
-  `root -> chrome`, so a non-root agent has no sudo path to that user
-  anyway, and a non-root uid already satisfies chromium's user-namespace
-  sandbox precondition on its own.
-- Agent binaries relocate to a shared, world-readable prefix
-  (`/opt/agent`, `chmod -R a+rX`) so both guest-user modes resolve them at
-  the same PATH entries, and `/root` (mode 0700) stays private. This also
-  moves codex's `packages/` tree out of root's home — codex resolves
-  `packages/` relative to its install location, not via the runtime
-  `CODEX_HOME` env, so leaving it under `/root/.codex` would make it
-  unreadable to a non-root guest even though `CODEX_HOME` itself points
-  elsewhere for config/auth.
+- Matching the invoking host uid is mandatory for non-root write access to
+  project and state bind mounts.
+- Workloads that require UID 0 inside the guest (such as Docker-in-VM) must
+  pass `--root`.
+- When Chrome DevTools MCP is installed, its wrapper runs Chromium directly as
+  the agent user in non-root mode instead of `sudo -u chrome`, because sudoers
+  only permits `root -> chrome` and non-root already satisfies Chromium's
+  user-namespace preconditions.
+- Agent binaries live in a shared world-readable prefix (`/opt/agent`,
+  `chmod -R a+rX`) so both modes resolve the same `PATH` entries while `/root`
+  stays `0700` and tools such as Codex can read their install-relative
+  `packages/` tree.

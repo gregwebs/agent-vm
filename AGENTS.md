@@ -11,7 +11,7 @@ If AGENTS.local.md exists, read and follow it.
 
 When writing something intended for human consumption, (comment, commit message, reply to prompt):
 * Pick every word meticulously to reduce the volume of output. Less is more.
-* Things must still be explained well. Try this approach: get to the point first and then add addtiional detail.
+* Things must still be explained well. Try this approach: get to the point first and then add additional detail.
 
 ## Versioning
 
