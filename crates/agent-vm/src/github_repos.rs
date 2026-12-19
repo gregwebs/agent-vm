@@ -12,9 +12,9 @@
 //!   (verified with ADR-0040 / ADR-0073 checks and protected from live binds).
 //! * Detected repositories need an approved or declined decision. A launch
 //!   narrows token scope to the approved repositories plus `--repo` flags; an
-//!   undecided repository fails closed non-interactively or prompts `[y/N]` on
-//!   a foreground terminal before any VM/session/MSB/credential side effects
-//!   occur.
+//!   undecided repository fails closed non-interactively or opens the
+//!   interactive per-repository selector on a foreground terminal before any
+//!   VM/session/MSB/credential side effects occur.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -680,19 +680,24 @@ pub(crate) fn resolve_for_launch_with(
                 ));
             };
             match prompt::run(inputs.project.path(), &approved, &undecided, term, render)? {
-                prompt::Outcome::Approved => {
-                    let pending_slugs: Vec<RepoSlug> =
-                        undecided.iter().map(|repo| repo.slug.clone()).collect();
-                    let outcome = store.approve(&pending_slugs, now_ms).map_err(|error| {
-                        anyhow!(
-                            "{}: {}",
-                            one_line::quoted_path(&store.manifest_path()),
-                            error.line()
-                        )
-                    })?;
-                    for slug in outcome.added {
-                        let _ =
-                            writeln!(render, "==> approved GitHub repository {}", slug.as_str());
+                prompt::Outcome::Decided {
+                    approved: selected_approved,
+                    declined: selected_declined,
+                } => {
+                    let outcome = store
+                        .decide(&selected_approved, &selected_declined, now_ms)
+                        .map_err(|error| {
+                            anyhow!(
+                                "{}: {}",
+                                one_line::quoted_path(&store.manifest_path()),
+                                error.line()
+                            )
+                        })?;
+                    for slug in &selected_approved {
+                        writeln!(render, "==> approved GitHub repository {}", slug.as_str())?;
+                    }
+                    for slug in &selected_declined {
+                        writeln!(render, "==> declined GitHub repository {}", slug.as_str())?;
                     }
                     // Use the decision set committed under the store lock so a
                     // concurrent decline, approval, or revoke while the prompt
@@ -753,18 +758,20 @@ pub(crate) fn resolve_for_launch_with(
                     let decline_cmd = decline_expect_command(&undecided);
                     anyhow::bail!(
                         "detected {count} undecided GitHub repositories for {}, exceeding the \
-                         interactive prompt cap of {cap}; nothing was approved. Review them and \
+                         interactive prompt cap of {cap}; nothing was approved or declined. Review them and \
                          run `{approve_cmd}` or `{decline_cmd}`, or pass --no-git",
                         one_line::quoted_path(inputs.project.path()),
                     );
                 }
-                prompt::Outcome::Declined | prompt::Outcome::NoAnswer => {
+                prompt::Outcome::Cancelled
+                | prompt::Outcome::Aborted
+                | prompt::Outcome::NoAnswer => {
                     let approve_cmd = expect_command(&undecided);
                     let decline_cmd = decline_expect_command(&undecided);
                     anyhow::bail!(
-                        "GitHub repository approval was declined for {}; nothing was approved \
-                         and no VM was started. Approve with `{approve_cmd}`, decline with \
-                         `{decline_cmd}`, or pass --no-git",
+                        "GitHub repository approval was declined or aborted for {}; nothing was \
+                         approved or declined and no VM was started. Approve with `{approve_cmd}`, \
+                         decline with `{decline_cmd}`, or pass --no-git",
                         one_line::quoted_path(inputs.project.path()),
                     );
                 }
@@ -938,7 +945,10 @@ pub(crate) fn decide_explicit(
 /// Result of `agent-vm config repos approve` without `--expect`.
 pub(crate) enum InteractiveApproveOutcome {
     NothingPending,
-    Approved(store::ApproveOutcome),
+    Decided {
+        approved: Vec<RepoSlug>,
+        declined: Vec<RepoSlug>,
+    },
 }
 
 /// Prompt on an eligible terminal to approve newly detected project repositories.
@@ -1004,34 +1014,44 @@ pub(crate) fn approve_interactive(
     };
 
     match prompt::run(project.path(), &approved, &pending, term, render)? {
-        prompt::Outcome::Approved => {
-            let pending_slugs: Vec<RepoSlug> =
-                pending.iter().map(|repo| repo.slug.clone()).collect();
-            let outcome = store.approve(&pending_slugs, now_ms).map_err(|error| {
-                anyhow!(
-                    "{}: {}",
-                    one_line::quoted_path(&store.manifest_path()),
-                    error.line()
-                )
-            })?;
-            Ok((InteractiveApproveOutcome::Approved(outcome), scan.warnings))
+        prompt::Outcome::Decided {
+            approved: selected_approved,
+            declined: selected_declined,
+        } => {
+            store
+                .decide(&selected_approved, &selected_declined, now_ms)
+                .map_err(|error| {
+                    anyhow!(
+                        "{}: {}",
+                        one_line::quoted_path(&store.manifest_path()),
+                        error.line()
+                    )
+                })?;
+            Ok((
+                InteractiveApproveOutcome::Decided {
+                    approved: selected_approved,
+                    declined: selected_declined,
+                },
+                scan.warnings,
+            ))
         }
         prompt::Outcome::TooLarge { count, cap } => {
             let approve_cmd = expect_command(&pending);
             let decline_cmd = decline_expect_command(&pending);
             anyhow::bail!(
                 "detected {count} undecided GitHub repositories for {}, exceeding the \
-                 interactive prompt cap of {cap}; nothing was approved. Run `{approve_cmd}` or \
+                 interactive prompt cap of {cap}; nothing was approved or declined. Run `{approve_cmd}` or \
                  `{decline_cmd}`",
                 one_line::quoted_path(project.path()),
             );
         }
-        prompt::Outcome::Declined | prompt::Outcome::NoAnswer => {
+        prompt::Outcome::Cancelled | prompt::Outcome::Aborted | prompt::Outcome::NoAnswer => {
             let approve_cmd = expect_command(&pending);
             let decline_cmd = decline_expect_command(&pending);
             anyhow::bail!(
-                "GitHub repository approval was declined for {}; nothing was approved. \
-                 Approve non-interactively with `{approve_cmd}` or decline with `{decline_cmd}`",
+                "GitHub repository approval was declined or aborted for {}; nothing was \
+                 approved or declined. Approve non-interactively with `{approve_cmd}` or \
+                 decline with `{decline_cmd}`",
                 one_line::quoted_path(project.path()),
             );
         }

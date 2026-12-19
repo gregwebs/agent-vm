@@ -148,11 +148,20 @@ Detected `.git/config` and `.gitmodules` repositories need a host decision:
 OWNER/REPO`. When every detected repository is approved or declined, a launch
 proceeds with token scope only for the approved repositories; declined
 repositories get no scope and do not prompt. If any detected repository is
-undecided, an interactive foreground launch prompts `[y/N]` for the undecided
-repositories, and a non-interactive launch refuses before VM creation. Once
-every detected repository is decided, pass `--repo OWNER/REPO` to grant one
-repository scope for that launch without storing a decision, including a
-declined repository; `--repo` does not decide an undecided detected repository.
+undecided, an interactive foreground launch opens the repository selector, and a
+non-interactive launch refuses before VM creation. In the selector, **Enter**
+approves the current row and advances, **Down** declines it and advances, and
+**Up** returns to an earlier row to change its decision. Type `a` or `all` and
+press Enter to approve every row; type `n` or `none` and press Enter to decline
+every row. A summary lists both chosen sets and asks for confirmation. Confirming
+writes both sets in one atomic decision store write and prints `==> approved
+GitHub repository X` or `==> declined GitHub repository X` per repository.
+Declining the summary, EOF, Ctrl-C, or invalid input writes nothing and starts no
+VM. Later launches with every detected repository decided are silent about
+declined repositories; `agent-vm config repos show` and `agent-vm doctor` list
+them. Once every detected repository is decided, pass `--repo OWNER/REPO` to
+grant one repository scope for that launch without storing a decision, including
+a declined repository; `--repo` does not decide an undecided detected repository.
 
 #### Credentials
 

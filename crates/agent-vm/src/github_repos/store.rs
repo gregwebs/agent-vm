@@ -133,6 +133,7 @@ pub(crate) struct DecisionOutcome {
     pub(crate) decisions: Vec<DecidedRepo>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApproveOutcome {
     pub(crate) added: Vec<RepoSlug>,
@@ -400,6 +401,7 @@ impl<'a> GithubRepoStore<'a> {
     }
 
     /// Persist approvals for `slugs` atomically under `github-repos.lock`.
+    #[cfg(test)]
     pub(crate) fn approve(
         &self,
         slugs: &[RepoSlug],
@@ -430,6 +432,7 @@ impl<'a> GithubRepoStore<'a> {
         self.approve_with(slugs, now_ms, || {}, after_create_walk)
     }
 
+    #[cfg(test)]
     fn approve_with(
         &self,
         slugs: &[RepoSlug],

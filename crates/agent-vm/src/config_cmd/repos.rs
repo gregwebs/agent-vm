@@ -22,9 +22,9 @@ pub(crate) struct ReposArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ReposCmd {
-    /// Show host-approved GitHub repositories and cwd detected candidates (default).
+    /// Show host-managed approved/declined GitHub repositories and cwd detected candidates (default).
     Show,
-    /// Approve detected or expected GitHub repositories for this project.
+    /// Approve or decline detected repositories interactively, or approve expected ones.
     Approve {
         /// Approve these exact repositories non-interactively (repeatable).
         #[arg(long = "expect", value_name = "OWNER/REPO", value_parser = parse_cli_repo)]
@@ -281,9 +281,13 @@ fn approve(project: Result<crate::project::ProjectDir>, expect: Vec<RepoSlug>) -
             writeln!(out, "no undecided GitHub repositories detected")
                 .context("writing `config repos approve` output")?;
         }
-        InteractiveApproveOutcome::Approved(approved) => {
-            for slug in &approved.added {
+        InteractiveApproveOutcome::Decided { approved, declined } => {
+            for slug in &approved {
                 writeln!(out, "==> approved GitHub repository {}", slug.as_str())
+                    .context("writing `config repos approve` output")?;
+            }
+            for slug in &declined {
+                writeln!(out, "==> declined GitHub repository {}", slug.as_str())
                     .context("writing `config repos approve` output")?;
             }
         }

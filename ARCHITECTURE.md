@@ -109,7 +109,7 @@ crates/agent-vm/src/
 ├── github_repos.rs         # host-managed GitHub repo allow-list authority + Verus boundary kernels (ADR-0086)
 │   ├── parse.rs            #   pure-Rust O_NOFOLLOW bounded parser for `.git/config`, worktrees, `.gitmodules`
 │   ├── store.rs            #   descriptor-anchored `github-repos.json` + `github-repos.lock`
-│   └── prompt.rs           #   foreground-terminal `[y/N]` approval prompt
+│   └── prompt.rs           #   foreground-terminal multi-select approve/decline selector
 ├── access_cmd.rs           # thin `access` CLI parser/renderer; delegates domain decisions (ADR-0064, ADR-0066, ADR-0088)
 ├── allowances.rs           # project allowances: view, `covers`, `Coverage::Applied`, writer facade (ADR-0065, ADR-0066)
 │   ├── store.rs            #   the record's read path, StoreIdentity spelling digest, refuse-on-damage writer
@@ -2211,10 +2211,12 @@ Candidate repositories are discovered without spawning `git` by
 and `config.worktree`), `.gitmodules`, and prepared `repo_scan_roots` using
 `O_NOFOLLOW` bounded reads. Discovered candidates are checked against the
 host-managed per-project store `~/.config/agent-vm/projects/<id>/github-repos.json`
-([ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md)): unapproved
-candidates prompt `[y/N]` on a foreground terminal or fail closed before VM
-creation, and explicit `--repo OWNER/REPO` overrides add single-launch scope
-without modifying the store.
+([ADR-0086](docs/adr/0086-host-managed-github-repo-allowlist.md),
+[ADR-0090](docs/adr/0090-selective-github-repo-approval.md)): approved
+candidates get scope, declined candidates are recorded without scope, and
+undecided candidates open the interactive approve/decline selector on a
+foreground terminal or fail closed before VM creation. Explicit `--repo
+OWNER/REPO` overrides add single-launch scope without modifying the store.
 
 Allow-listed REST routes receive the bearer; off-list, malformed, and unknown
 REST routes get a synthesized 403. Off-list smart-HTTP alone may continue

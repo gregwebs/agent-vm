@@ -134,17 +134,29 @@ works while the configuration is broken or has unapproved source pins.
   their approval timestamp; declined repositories are listed with their decline
   timestamp and, when detected, provenance. Undecided detected repositories are
   listed separately.
-- `agent-vm config repos approve [--expect OWNER/REPO]...` approves detected
-  repositories interactively on a foreground terminal, or non-interactively
-  records the named repositories when `--expect OWNER/REPO [--expect OWNER/REPO]...`
-  is supplied. Approving a declined repository records it as approved instead.
-  Newly discovered repositories in `.git/config`, `.gitmodules`, or mounted scan
-  roots never auto-approve on launch. When every detected repository is approved
-  or declined, a launch proceeds with token scope only for the approved
-  repositories; declined repositories get no scope and do not prompt. If any
-  detected repository is undecided, an interactive launch prompts `[y/N]` for all
-  undecided repositories, and a non-interactive launch fails closed before VM
-  creation with approve and decline `--expect` commands.
+- `agent-vm config repos approve [--expect OWNER/REPO]...` selects approve and
+  decline decisions for detected repositories interactively on a foreground
+  terminal, or non-interactively records the named repositories as approved when
+  `--expect OWNER/REPO [--expect OWNER/REPO]...` is supplied. Approving a declined
+  repository records it as approved instead. Newly discovered repositories in
+  `.git/config`, `.gitmodules`, or mounted scan roots never auto-approve on
+  launch. When every detected repository is approved or declined, a launch
+  proceeds with token scope only for the approved repositories; declined
+  repositories get no scope and do not prompt. If any detected repository is
+  undecided, an interactive launch opens the shared repository selector, and a
+  non-interactive launch fails closed before VM creation with approve and decline
+  `--expect` commands. The selector walks each undecided repository: **Enter**
+  approves the current row and advances, **Down** declines the current row and
+  advances, and **Up** returns to an earlier row to change its decision. Type `a`
+  or `all` and press Enter to approve every row; type `n` or `none` and press
+  Enter to decline every row. After the walk, a summary lists the chosen approved
+  and declined sets and asks for confirmation. Confirming records both sets in
+  one atomic write under `github-repos.lock` and prints `==> approved GitHub
+  repository X` or `==> declined GitHub repository X` per repository. Declining
+  the summary, EOF, Ctrl-C, or invalid input writes nothing and starts no VM.
+  Later launches with every detected repository decided are silent about declined
+  repositories; `config repos show` and `agent-vm doctor` list them. The prompt
+  enforces the interactive repository cap before rendering or reading input.
 - `agent-vm config repos decline --expect OWNER/REPO [--expect OWNER/REPO]...`
   records the named repositories as declined without a terminal. A declined
   repository grants no token scope, stops prompting, and is listed by

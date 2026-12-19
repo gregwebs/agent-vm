@@ -38,6 +38,7 @@ use std::io::{self, Read, Write};
 use super::PendingSource;
 use super::diff::{PendingReview, TooLarge, render_review};
 use super::store::DiffState;
+use crate::secret::SignalGuard;
 
 /// Longest answer line accepted, **including** its terminating LF, so a long
 /// whitespace-padded prefix can never be truncated down to its first byte.
@@ -85,6 +86,19 @@ pub(crate) enum Outcome {
     NoAnswer,
 }
 
+/// One key read by an interactive selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Enter,
+    Up,
+    Down,
+    Backspace,
+    Char(char),
+    Abort,
+    Eof,
+    Invalid,
+}
+
 /// The terminal operations approval needs, faked in unit tests.
 pub(crate) trait ApprovalTerminal {
     /// Fails unless stdin and stderr are the same terminal and this process is
@@ -98,6 +112,21 @@ pub(crate) trait ApprovalTerminal {
 
     /// Reads one answer line without consuming anything past it.
     fn read_answer(&mut self) -> io::Result<Answer>;
+
+    /// Enters raw single-key mode. Defaults to a no-op for line-based fakes.
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Restores the terminal attributes saved by [`Self::enter_raw_mode`].
+    fn leave_raw_mode(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Reads one key in raw mode. Terminal implementations override this.
+    fn read_key(&mut self) -> io::Result<Key> {
+        Err(io::Error::other("terminal does not support key input"))
+    }
 }
 
 /// Render one review and ask about it.
@@ -312,13 +341,73 @@ pub(crate) fn read_answer(input: &mut impl Read) -> io::Result<Answer> {
 }
 
 /// The real terminal: this process's own stdin and stderr.
-pub(crate) struct StdTerminal;
+pub(crate) struct StdTerminal {
+    saved_termios: Option<libc::termios>,
+    signal_guard: Option<SignalGuard>,
+}
+
+impl Drop for StdTerminal {
+    fn drop(&mut self) {
+        let _ = self.restore_raw_mode();
+    }
+}
 
 impl StdTerminal {
     /// The preflight gate: `Some` only when a review here can be asked and
     /// answered on this process's foreground terminal.
     pub(crate) fn detect() -> Option<Self> {
-        foreground_terminal().ok().map(|()| Self)
+        foreground_terminal().ok().map(|()| Self {
+            saved_termios: None,
+            signal_guard: None,
+        })
+    }
+
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        if self.saved_termios.is_some() {
+            return Ok(());
+        }
+        // Arm the termination-signal guard first so a caught signal restores the
+        // terminal before reproducing the signal's default disposition.
+        let signals = SignalGuard::enable().map_err(|error| io::Error::other(error.to_string()))?;
+        // SAFETY: `tcgetattr` initializes `attrs`, a live local of the right type.
+        let mut attrs: libc::termios = unsafe {
+            let mut attrs = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut attrs) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            attrs
+        };
+        let original = attrs;
+        attrs.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+        attrs.c_cc[libc::VMIN] = 1;
+        attrs.c_cc[libc::VTIME] = 0;
+        // SAFETY: `attrs` is a valid termios for the terminal verified by
+        // `verify_foreground`.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &attrs) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.saved_termios = Some(original);
+        self.signal_guard = Some(signals);
+        Ok(())
+    }
+
+    fn restore_raw_mode(&mut self) -> io::Result<()> {
+        let Some(original) = self.saved_termios else {
+            return Ok(());
+        };
+        // Discard unread input before and after restoring canonical mode so a
+        // tail past the abort/error byte is never echoed or replayed to the shell.
+        // SAFETY: `STDIN_FILENO` is the terminal this raw mode was entered on.
+        unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+        // SAFETY: `original` is the termios saved from the same descriptor.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: as above; clears the pending-retype state after the mode change.
+        unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+        self.saved_termios = None;
+        self.signal_guard = None;
+        Ok(())
     }
 }
 
@@ -340,6 +429,156 @@ impl ApprovalTerminal for StdTerminal {
     fn read_answer(&mut self) -> io::Result<Answer> {
         read_answer(&mut StdinBytes)
     }
+
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        StdTerminal::enter_raw_mode(self)
+    }
+
+    fn leave_raw_mode(&mut self) -> io::Result<()> {
+        self.restore_raw_mode()
+    }
+
+    fn read_key(&mut self) -> io::Result<Key> {
+        match read_key(self.signal_guard.as_ref())? {
+            KeyRead::Key(key) => Ok(key),
+            KeyRead::Signal(signal) => match self.restore_raw_mode() {
+                Ok(()) => {
+                    // The terminal is restored and the previous signal
+                    // dispositions are back; emulate the default action the
+                    // process had before the guard was installed.
+                    let _ = signal_hook::low_level::emulate_default_handler(signal);
+                    Err(io::Error::other(format!(
+                        "terminal input was interrupted by signal {signal}"
+                    )))
+                }
+                Err(restore) => Err(io::Error::new(
+                    restore.kind(),
+                    format!(
+                        "terminal input was interrupted by signal {signal}, and restoring the \
+                         terminal failed: {restore}"
+                    ),
+                )),
+            },
+        }
+    }
+}
+
+enum Ready {
+    Input,
+    Signal(libc::c_int),
+    Timeout,
+}
+
+enum ByteRead {
+    Byte(u8),
+    Eof,
+    Timeout,
+    Signal(libc::c_int),
+}
+
+enum KeyRead {
+    Key(Key),
+    Signal(libc::c_int),
+}
+
+fn wait_for_input(signals: Option<&SignalGuard>, timeout_ms: i32) -> io::Result<Ready> {
+    loop {
+        if let Some(signals) = signals
+            && let Some(signal) = signals.pending()
+        {
+            return Ok(Ready::Signal(signal));
+        }
+        let mut pollfds = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: signals.map_or(-1, SignalGuard::read_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let count = if signals.is_some() { 2 } else { 1 };
+        // SAFETY: `poll` reads the initialized pollfd entries in this slice.
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), count, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Ok(Ready::Timeout);
+        }
+        if count == 2
+            && pollfds[1].revents != 0
+            && let Some(signals) = signals
+            && let Some(signal) = signals.pending()
+        {
+            return Ok(Ready::Signal(signal));
+        }
+        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(Ready::Input);
+        }
+    }
+}
+
+fn read_byte(signals: Option<&SignalGuard>, timeout_ms: i32) -> io::Result<ByteRead> {
+    loop {
+        match wait_for_input(signals, timeout_ms)? {
+            Ready::Timeout => return Ok(ByteRead::Timeout),
+            Ready::Signal(signal) => return Ok(ByteRead::Signal(signal)),
+            Ready::Input => {
+                let mut byte = [0_u8; 1];
+                // SAFETY: the pointer and length describe `byte`, a live local.
+                let count = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
+                if count == 1 {
+                    return Ok(ByteRead::Byte(byte[0]));
+                }
+                if count == 0 {
+                    return Ok(ByteRead::Eof);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::EIO) {
+                    return Ok(ByteRead::Eof);
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn read_key(signals: Option<&SignalGuard>) -> io::Result<KeyRead> {
+    let byte = match read_byte(signals, -1)? {
+        ByteRead::Byte(byte) => byte,
+        ByteRead::Eof | ByteRead::Timeout => return Ok(KeyRead::Key(Key::Eof)),
+        ByteRead::Signal(signal) => return Ok(KeyRead::Signal(signal)),
+    };
+    let key = match byte {
+        b'\r' | b'\n' => Key::Enter,
+        0x03 => Key::Abort,
+        0x04 => Key::Eof,
+        0x7f | 0x08 => Key::Backspace,
+        0x1b => match read_byte(signals, 100)? {
+            ByteRead::Byte(b'[' | b'O') => match read_byte(signals, 100)? {
+                ByteRead::Byte(b'A') => Key::Up,
+                ByteRead::Byte(b'B') => Key::Down,
+                ByteRead::Signal(signal) => return Ok(KeyRead::Signal(signal)),
+                _ => Key::Invalid,
+            },
+            ByteRead::Signal(signal) => return Ok(KeyRead::Signal(signal)),
+            _ => Key::Invalid,
+        },
+        0x20..=0x7e => Key::Char(byte as char),
+        _ => Key::Invalid,
+    };
+    Ok(KeyRead::Key(key))
 }
 
 /// Descriptors 0 and 2 as one foreground terminal.

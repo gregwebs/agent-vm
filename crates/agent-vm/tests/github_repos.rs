@@ -2,6 +2,7 @@
 //! allow-list authority and pure-Rust git metadata scanning (#801).
 
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -95,8 +96,8 @@ impl Harness {
         );
     }
 
-    fn base_cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
+    fn base_command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.home_root)
@@ -106,6 +107,10 @@ impl Harness {
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .current_dir(&self.project_root);
         cmd
+    }
+
+    fn base_cmd(&self) -> Command {
+        self.base_command(env!("CARGO_BIN_EXE_agent-vm"))
     }
 
     fn launch(&self, extra_args: &[&str]) -> Output {
@@ -270,22 +275,43 @@ fn cross_session_guest_mutation_refuses_without_widening() {
     assert_eq!(h.msb_invocations(), format!("{msb_before}--version\n"));
 }
 
-fn answer_pty(pty: &mut Pty, reply: &str) -> (std::process::ExitStatus, String) {
-    let mut output = Vec::new();
-    let start = std::time::Instant::now();
-    loop {
-        pty.write_all(reply.as_bytes());
-        match pty.wait_for_exit(&mut output, Duration::from_millis(50)) {
-            Ok(status) => return (status, String::from_utf8_lossy(&output).into_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                assert!(
-                    start.elapsed() < INTERACTION,
-                    "the child never consumed the answer within {INTERACTION:?}: {error}"
-                );
-            }
-            Err(error) => panic!("driving the pty answer: {error}"),
-        }
+const SELECTOR_PROMPT: &str = "Selector:";
+const SUMMARY_PROMPT: &str = "Record these GitHub repository decisions? [y/N] ";
+
+fn selector_stdio() -> PtyStdio {
+    PtyStdio {
+        stdout: PtyOutput::Terminal,
+        stderr: PtyOutput::Terminal,
     }
+}
+
+fn wait_selector_prompt(pty: &mut Pty) -> String {
+    let text = pty.wait_for_text(SELECTOR_PROMPT, INTERACTION);
+    let start = std::time::Instant::now();
+    while start.elapsed() <= INTERACTION {
+        if pty.terminal_flags() != pty.baseline_flags() {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the selector never entered raw mode after printing the prompt: {text}");
+}
+
+fn finish_summary(pty: &mut Pty, reply: &[u8]) -> (std::process::ExitStatus, String) {
+    pty.wait_for_text(SUMMARY_PROMPT, INTERACTION);
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the selector must restore the terminal before the summary confirmation"
+    );
+    pty.write_all(reply);
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("selector child exits");
+    let mut all = pty.transcript();
+    all.push_str(&String::from_utf8_lossy(&output));
+    (status, all)
 }
 
 #[test]
@@ -293,20 +319,20 @@ fn interactive_pty_decline_and_approve_flow() {
     let h = Harness::new();
     write_git_remote(&h.project_root, "https://github.com/org/app.git");
 
-    // 1. Decline on PTY: nothing saved, no boot banner.
+    // 1. Decline the summary on PTY: nothing saved, no boot banner, terminal restored.
     let mut decline_cmd = h.base_cmd();
     decline_cmd.args(["--image", &h.image, "shell"]);
-    let stdio = PtyStdio {
-        stdout: PtyOutput::Terminal,
-        stderr: PtyOutput::Terminal,
-    };
-    let mut pty =
-        Pty::spawn_controlling(&mut decline_cmd, b"[y/N] ", stdio.clone()).expect("spawn pty");
-    let printed = pty.wait_for_prompt(INTERACTION).expect("prompt appears");
-    let printed_str = String::from_utf8_lossy(&printed).into_owned();
-    assert!(printed_str.contains("org/app"), "{printed_str}");
-    assert!(!printed_str.contains(BOOT_BANNER), "{printed_str}");
-    let (status, rest) = answer_pty(&mut pty, "n\n");
+    let mut pty = Pty::spawn_controlling(
+        &mut decline_cmd,
+        SELECTOR_PROMPT.as_bytes(),
+        selector_stdio(),
+    )
+    .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains("org/app"), "{printed}");
+    assert!(!printed.contains(BOOT_BANNER), "{printed}");
+    pty.write_all(b"\r");
+    let (status, rest) = finish_summary(&mut pty, b"n\n");
     assert!(!status.success());
     assert!(!rest.contains(BOOT_BANNER), "{rest}");
     assert!(!rest.contains(CONFIG_MARKER), "{rest}");
@@ -315,9 +341,15 @@ fn interactive_pty_decline_and_approve_flow() {
     // 2. Approve on PTY: persists github-repos.json and continues past CONFIG_MARKER.
     let mut approve_cmd = h.base_cmd();
     approve_cmd.args(["--image", &h.image, "shell"]);
-    let mut pty = Pty::spawn_controlling(&mut approve_cmd, b"[y/N] ", stdio).expect("spawn pty");
-    let _ = pty.wait_for_prompt(INTERACTION).expect("prompt appears");
-    let (_, rest_str) = answer_pty(&mut pty, "y\n");
+    let mut pty = Pty::spawn_controlling(
+        &mut approve_cmd,
+        SELECTOR_PROMPT.as_bytes(),
+        selector_stdio(),
+    )
+    .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    pty.write_all(b"\r");
+    let (_, rest_str) = finish_summary(&mut pty, b"y\n");
     assert!(
         rest_str.contains("==> approved GitHub repository org/app"),
         "{rest_str}"
@@ -340,6 +372,257 @@ fn interactive_pty_decline_and_approve_flow() {
         "{warm_err}"
     );
     assert!(warm_err.contains(CONFIG_MARKER), "{warm_err}");
+}
+
+#[test]
+fn interactive_pty_four_repos_pick_three_prompt_scope_and_announcements() {
+    let h = Harness::new();
+    write_git_remotes(
+        &h.project_root,
+        &[
+            ("a", "org/a"),
+            ("b", "org/b"),
+            ("c", "org/c"),
+            ("d", "org/d"),
+        ],
+    );
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains("new (undecided, 4):"), "{printed}");
+    for repo in ["org/a", "org/b", "org/c", "org/d"] {
+        assert!(printed.contains(repo), "{printed}");
+    }
+
+    // Enter approves rows a, b and d; Down declines row c.
+    pty.write_all(b"\r\r\x1b[B\r");
+    let (status, text) = finish_summary(&mut pty, b"y\n");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/a"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/b"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/d"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> declined GitHub repository org/c"),
+        "{text}"
+    );
+    assert_eq!(
+        repo_scope_line(&text),
+        "==> GitHub repo scope (3): org/a, org/b, org/d"
+    );
+    assert!(text.contains(CONFIG_MARKER), "{text}");
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["version"], 2);
+    let repos = manifest["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 4);
+    assert_eq!(repos[0]["slug"], "org/a");
+    assert_eq!(repos[0]["decision"], "approved");
+    assert_eq!(repos[1]["slug"], "org/b");
+    assert_eq!(repos[1]["decision"], "approved");
+    assert_eq!(repos[2]["slug"], "org/c");
+    assert_eq!(repos[2]["decision"], "declined");
+    assert_eq!(repos[3]["slug"], "org/d");
+    assert_eq!(repos[3]["decision"], "approved");
+
+    // A second launch in the same project is silent about the declined repo.
+    let second = h.launch(&[]);
+    let second_err = stderr_of(&second);
+    assert!(second_err.contains(CONFIG_MARKER), "{second_err}");
+    assert_eq!(
+        repo_scope_line(&second_err),
+        "==> GitHub repo scope (3): org/a, org/b, org/d"
+    );
+    assert!(!second_err.contains("org/c"), "{second_err}");
+    assert!(
+        !second_err.contains("declined GitHub repository"),
+        "{second_err}"
+    );
+    assert!(
+        !second_err.contains("require host approval"),
+        "{second_err}"
+    );
+    assert!(!second_err.contains("Selector:"), "{second_err}");
+}
+
+#[test]
+fn interactive_pty_ctrl_c_aborts_writes_nothing_and_restores_terminal() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    // The wrapper keeps the session leader alive after agent-vm aborts so the
+    // terminal flags remain observable instead of being revoked on exit.
+    let mut cmd = h.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &h.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_ABORT_DONE; read _dummy; echo WRAPPER_READ:[$_dummy]",
+        ]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    assert_ne!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the selector should hold raw mode while waiting for keys"
+    );
+    pty.write_all(b"\x03SHOULD_NOT_REACH_SHELL\n");
+    let text = pty.wait_for_text("SELECTOR_ABORT_DONE", INTERACTION);
+    assert!(!text.contains(BOOT_BANNER), "{text}");
+    assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!h.github_repos_json().exists());
+    assert!(!h.github_repos_lock().exists());
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the abort path must restore the terminal attributes"
+    );
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after the terminal is restored");
+    assert!(status.success(), "{status:?}");
+    let mut all = pty.transcript();
+    all.push_str(&String::from_utf8_lossy(&output));
+    assert!(!all.contains("SHOULD_NOT_REACH_SHELL"), "{all}");
+    assert!(all.contains("WRAPPER_READ:[]"), "{all}");
+}
+
+#[test]
+fn interactive_pty_external_sigterm_restores_terminal_and_writes_nothing() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    // Direct child exits with the signal's default disposition.
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    let selector_pid: libc::pid_t = pty.id().expect("selector pid").try_into().unwrap();
+    assert_eq!(unsafe { libc::kill(selector_pid, libc::SIGTERM) }, 0);
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("signalled selector exits");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "status {status:?}");
+    assert!(!h.github_repos_json().exists());
+    assert!(!h.github_repos_lock().exists());
+
+    // Wrapper keeps the session leader alive so the restored terminal flags
+    // remain observable after the selector child exits.
+    let mut cmd = h.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &h.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_SIGNAL_DONE; read _dummy",
+        ]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    let shell_pid = pty.id().expect("pty child pid");
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+        .expect("list processes");
+    let selector_pid: libc::pid_t = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let ppid: u32 = parts.next()?.parse().ok()?;
+            (ppid == shell_pid).then_some(pid)
+        })
+        .next()
+        .expect("the selector child of the wrapper shell")
+        .try_into()
+        .unwrap();
+    assert_ne!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the selector should hold raw mode while waiting for keys"
+    );
+    assert_eq!(unsafe { libc::kill(selector_pid, libc::SIGTERM) }, 0);
+    let text = pty.wait_for_text("SELECTOR_SIGNAL_DONE", INTERACTION);
+    assert!(!text.contains(BOOT_BANNER), "{text}");
+    assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!h.github_repos_json().exists());
+    assert!(!h.github_repos_lock().exists());
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "an external termination signal must restore the terminal attributes"
+    );
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let _ = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after the terminal is restored");
+}
+
+#[test]
+fn config_repos_approve_without_expect_uses_selector_for_mixed_decisions() {
+    let h = Harness::new();
+    write_git_remotes(
+        &h.project_root,
+        &[("a", "org/a"), ("b", "org/b"), ("c", "org/c")],
+    );
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["config", "repos", "approve"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    pty.write_all(b"\r\x1b[B\r");
+    let (status, text) = finish_summary(&mut pty, b"y\n");
+    assert!(status.success(), "{text}");
+    assert!(
+        text.contains("==> approved GitHub repository org/a"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> declined GitHub repository org/b"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/c"),
+        "{text}"
+    );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    let repos = manifest["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 3);
+    assert_eq!(repos[0]["slug"], "org/a");
+    assert_eq!(repos[0]["decision"], "approved");
+    assert_eq!(repos[1]["slug"], "org/b");
+    assert_eq!(repos[1]["decision"], "declined");
+    assert_eq!(repos[2]["slug"], "org/c");
+    assert_eq!(repos[2]["decision"], "approved");
+
+    let show = stdout_of(&h.config_repos(&["show"]));
+    assert!(show.contains("(approved: 2, declined: 1"), "{show}");
+    assert!(show.contains("declined: org/b"), "{show}");
 }
 
 #[test]
@@ -661,11 +944,8 @@ fn interactive_launch_with_all_decided_shows_no_prompt_and_grants_approved_scope
 
     let mut cmd = h.base_cmd();
     cmd.args(["--image", &h.image, "shell"]);
-    let stdio = PtyStdio {
-        stdout: PtyOutput::Terminal,
-        stderr: PtyOutput::Terminal,
-    };
-    let mut pty = Pty::spawn_controlling(&mut cmd, b"[y/N] ", stdio).expect("spawn pty");
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
     let mut output = Vec::new();
     let status = pty
         .wait_for_exit(&mut output, INTERACTION)
@@ -675,8 +955,10 @@ fn interactive_launch_with_all_decided_shows_no_prompt_and_grants_approved_scope
         !status.success(),
         "fake runtime never completes a VM: {text}"
     );
-    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(!text.contains("Selector:"), "{text}");
     assert!(!text.contains("require host approval"), "{text}");
+    assert!(!text.contains("org/declined"), "{text}");
+    assert!(!text.contains("declined GitHub repository"), "{text}");
     assert!(text.contains(CONFIG_MARKER), "{text}");
     assert_eq!(
         repo_scope_line(&text),
@@ -708,23 +990,19 @@ fn interactive_launch_prompts_undecided_only_and_keeps_declined_out_of_scope() {
 
     let mut cmd = h.base_cmd();
     cmd.args(["--image", &h.image, "shell"]);
-    let stdio = PtyStdio {
-        stdout: PtyOutput::Terminal,
-        stderr: PtyOutput::Terminal,
-    };
-    let mut pty = Pty::spawn_controlling(&mut cmd, b"[y/N] ", stdio).expect("spawn pty");
-    let printed = pty.wait_for_prompt(INTERACTION).expect("prompt appears");
-    let printed_str = String::from_utf8_lossy(&printed);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
     assert!(
-        printed_str.contains("already approved (1): org/approved"),
-        "{printed_str}"
+        printed.contains("already approved (1): org/approved"),
+        "{printed}"
     );
-    assert!(printed_str.contains("new (undecided, 1):"), "{printed_str}");
-    assert!(printed_str.contains("+ org/undecided"), "{printed_str}");
-    assert!(!printed_str.contains("org/declined"), "{printed_str}");
+    assert!(printed.contains("new (undecided, 1):"), "{printed}");
+    assert!(printed.contains("+ org/undecided"), "{printed}");
+    assert!(!printed.contains("org/declined"), "{printed}");
 
-    let (status, rest) = answer_pty(&mut pty, "y\n");
-    let rest_str = rest;
+    pty.write_all(b"\r");
+    let (status, rest_str) = finish_summary(&mut pty, b"y\n");
     assert!(
         !status.success(),
         "fake runtime never completes a VM: {rest_str}"
@@ -737,7 +1015,7 @@ fn interactive_launch_prompts_undecided_only_and_keeps_declined_out_of_scope() {
         repo_scope_line(&rest_str),
         "==> GitHub repo scope (2): org/approved, org/undecided"
     );
-    assert!(!rest_str.contains("[y/N]"), "{rest_str}");
+    assert!(rest_str.contains(SELECTOR_PROMPT), "{rest_str}");
 }
 
 #[test]
@@ -772,19 +1050,17 @@ fn interactive_prompt_reconciles_decisions_changed_while_prompting() {
     // While the launch prompt is open, decline an approved repository.
     let mut cmd = h.base_cmd();
     cmd.args(["--image", &h.image, "shell"]);
-    let stdio = PtyStdio {
-        stdout: PtyOutput::Terminal,
-        stderr: PtyOutput::Terminal,
-    };
-    let mut pty = Pty::spawn_controlling(&mut cmd, b"[y/N] ", stdio).expect("spawn pty");
-    let _ = pty.wait_for_prompt(INTERACTION).expect("prompt appears");
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
     let declined_during_prompt = h.config_repos(&["decline", "--expect", "org/approved-2"]);
     assert!(
         declined_during_prompt.status.success(),
         "{}",
         stderr_of(&declined_during_prompt)
     );
-    let (_, output) = answer_pty(&mut pty, "y\n");
+    pty.write_all(b"\r");
+    let (_, output) = finish_summary(&mut pty, b"y\n");
     assert!(
         output.contains("==> approved GitHub repository org/undecided"),
         "{output}"
@@ -804,19 +1080,17 @@ fn interactive_prompt_reconciles_decisions_changed_while_prompting() {
 
     let mut cmd = h.base_cmd();
     cmd.args(["--image", &h.image, "shell"]);
-    let stdio = PtyStdio {
-        stdout: PtyOutput::Terminal,
-        stderr: PtyOutput::Terminal,
-    };
-    let mut pty = Pty::spawn_controlling(&mut cmd, b"[y/N] ", stdio).expect("spawn pty");
-    let _ = pty.wait_for_prompt(INTERACTION).expect("prompt appears");
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
     let revoked_during_prompt = h.config_repos(&["revoke", "org/approved-1"]);
     assert!(
         revoked_during_prompt.status.success(),
         "{}",
         stderr_of(&revoked_during_prompt)
     );
-    let (_, output) = answer_pty(&mut pty, "y\n");
+    pty.write_all(b"\r");
+    let (_, output) = finish_summary(&mut pty, b"y\n");
     assert!(
         output.contains("GitHub repository decisions changed while prompting"),
         "{output}"

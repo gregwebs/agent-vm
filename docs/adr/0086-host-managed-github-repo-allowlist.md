@@ -44,7 +44,7 @@ In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `en
 - `--no-git` skips discovery and store checks (`allowed_repos = cli_repos`).
 - If `D = ∅` (and `!cap_exceeded`), no store directory or manifest is required or created.
 - If `D ⊆ A` (ASCII case-insensitive), `allowed_repos = deduplicated(D ∪ cli_repos)` with zero store writes — preserving least privilege across branch switches without auto-pruning stored approvals.
-- If `D ⊈ A`, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it shows approved vs. newly detected repositories with provenance and prompts `[y/N]` (`MAX_PROMPT_REPOS = 64`). Non-interactively or on decline/EOF/cap exceedance, it fails closed before VM creation with actionable `agent-vm config repos approve --expect ...` and `--no-git` guidance.
+- If `D ⊈ A`, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it shows approved vs. newly detected repositories with provenance and prompts (`[y/N]` per ADR-0086, now the approve/decline selector of [ADR-0090](0090-selective-github-repo-approval.md); `MAX_PROMPT_REPOS = 64`). Non-interactively or on summary decline/abort/EOF/cap exceedance, it fails closed before VM creation with actionable `agent-vm config repos approve --expect ...` and `--no-git` guidance.
 
 ### 3. Pure-Rust, symlink-safe, bounded git metadata parser
 
@@ -66,6 +66,6 @@ Persisting approvals in `github-repos.json` rather than `config.toml` avoids rew
 
 ## Consequences
 
-- First launch in an unapproved GitHub repository requires explicit operator approval (`[y/N]` interactively or `agent-vm config repos approve --expect ...` non-interactively) or `--no-git`.
+- First launch with an undecided GitHub repository requires an explicit operator decision (interactively through the ADR-0090 selector, formerly `[y/N]`, or `agent-vm config repos approve --expect ...` / `decline --expect ...` non-interactively) or `--no-git`.
 - Compromised guests can no longer silently widen next-session GitHub token scope by editing `.git/config` or `.gitmodules`.
 - `run::launch` no longer spawns `git` for repository discovery.

@@ -20,7 +20,7 @@ use super::{
     repo_slug_bytes_valid, repo_store_within_limits, resolve_for_launch_with,
 };
 use crate::config_authority::AuthorityRefusal;
-use crate::config_pins::prompt::{Answer, ApprovalTerminal};
+use crate::config_pins::prompt::{Answer, ApprovalTerminal, Key};
 use crate::mount::{self, MountContext};
 use crate::one_line;
 use crate::project::ProjectDir;
@@ -58,9 +58,16 @@ fn test_mount_context(mount_store: &std::path::Path, home: &std::path::Path) -> 
 
 struct FakeTerminal {
     answer: io::Result<Answer>,
+    keys: std::collections::VecDeque<Key>,
+    key_error_on_call: Option<usize>,
     foreground_fail_on_call: Option<usize>,
     foreground_calls: usize,
     read_calls: usize,
+    key_reads: usize,
+    raw_enters: usize,
+    raw_leaves: usize,
+    raw_active: bool,
+    raw_leave_fails: bool,
     flushed_input: bool,
 }
 
@@ -68,21 +75,40 @@ impl FakeTerminal {
     fn answering(answer: Answer) -> Self {
         Self {
             answer: Ok(answer),
+            keys: std::collections::VecDeque::new(),
+            key_error_on_call: None,
             foreground_fail_on_call: None,
             foreground_calls: 0,
             read_calls: 0,
+            key_reads: 0,
+            raw_enters: 0,
+            raw_leaves: 0,
+            raw_active: false,
+            raw_leave_fails: false,
             flushed_input: false,
         }
     }
 
+    fn with_keys(mut self, keys: &[Key]) -> Self {
+        self.keys = keys.iter().copied().collect();
+        self
+    }
+
     fn failing_foreground_at(call: usize) -> Self {
         Self {
-            answer: Ok(Answer::Approve),
             foreground_fail_on_call: Some(call),
-            foreground_calls: 0,
-            read_calls: 0,
-            flushed_input: false,
+            ..Self::answering(Answer::Approve)
         }
+    }
+
+    fn failing_key_at(mut self, call: usize) -> Self {
+        self.key_error_on_call = Some(call);
+        self
+    }
+
+    fn failing_raw_restore(mut self) -> Self {
+        self.raw_leave_fails = true;
+        self
     }
 }
 
@@ -106,6 +132,30 @@ impl ApprovalTerminal for FakeTerminal {
             Ok(a) => Ok(*a),
             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
         }
+    }
+
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        assert!(!self.raw_active, "raw mode entered twice without restore");
+        self.raw_enters += 1;
+        self.raw_active = true;
+        Ok(())
+    }
+
+    fn leave_raw_mode(&mut self) -> io::Result<()> {
+        self.raw_leaves += 1;
+        self.raw_active = false;
+        if self.raw_leave_fails {
+            return Err(io::Error::other("restore failed"));
+        }
+        Ok(())
+    }
+
+    fn read_key(&mut self) -> io::Result<Key> {
+        self.key_reads += 1;
+        if self.key_error_on_call == Some(self.key_reads) {
+            return Err(io::Error::other("key read failed"));
+        }
+        Ok(self.keys.pop_front().unwrap_or(Key::Eof))
     }
 }
 
@@ -1572,41 +1622,191 @@ fn store_v1_is_refused_without_rewriting_and_cap_spans_both_decisions() {
 
 // ── Prompt & launch gate unit tests ──────────────────────────────────────────
 
+fn pending_repos(names: &[&str]) -> Vec<DetectedRepo> {
+    names
+        .iter()
+        .map(|name| DetectedRepo {
+            slug: slug(name),
+            provenance: format!("remote \"{name}\" in .git/config"),
+        })
+        .collect()
+}
+
 #[test]
-fn prompt_handles_approve_decline_eof_foreground_and_too_large() {
+fn selector_enter_down_and_up_toggle_earlier_row_with_summary() {
     let (_proj_dir, project) = temp_project();
-    let pending = vec![DetectedRepo {
-        slug: slug("org/app"),
-        provenance: "remote \"origin\" in .git/config".to_owned(),
-    }];
+    let pending = pending_repos(&["org/a", "org/b", "org/c", "org/d"]);
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve);
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[
+        Key::Enter,
+        Key::Up,
+        Key::Down,
+        Key::Enter,
+        Key::Down,
+        Key::Enter,
+    ]);
     assert_eq!(
         prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-        prompt::Outcome::Approved
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/b"), slug("org/d")],
+            declined: vec![slug("org/a"), slug("org/c")],
+        }
     );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("Selector:"), "{rendered}");
+    assert!(rendered.contains("approve (2):"), "{rendered}");
+    assert!(rendered.contains("decline (2):"), "{rendered}");
+    assert!(rendered.contains("+ org/b"), "{rendered}");
+    assert!(rendered.contains("- org/a"), "{rendered}");
+    assert!(
+        rendered.contains("Record these GitHub repository decisions? [y/N] "),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Current row 1/4: org/a [undecided]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Row 1/4 org/a: approved"), "{rendered}");
+    assert!(
+        rendered.contains("Current row 1/4: org/a [approved]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Row 3/4 org/c: declined"), "{rendered}");
+    assert!(rendered.contains("All rows decided."), "{rendered}");
     assert!(term.flushed_input);
-    assert_eq!(term.foreground_calls, 2);
+    assert_eq!(term.foreground_calls, 4);
+    assert_eq!(term.raw_enters, 1);
+    assert_eq!(term.raw_leaves, 1);
+    assert!(!term.raw_active);
+}
+
+#[test]
+fn selector_accepts_letter_and_word_all_none_forms() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b"]);
+
+    let all_cases: [&[Key]; 2] = [
+        &[Key::Char('a'), Key::Enter],
+        &[Key::Char('A'), Key::Char('L'), Key::Char('L'), Key::Enter],
+    ];
+    for keys in all_cases {
+        let mut out = Vec::new();
+        let mut term = FakeTerminal::answering(Answer::Approve).with_keys(keys);
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Decided {
+                approved: vec![slug("org/a"), slug("org/b")],
+                declined: Vec::new(),
+            }
+        );
+        assert_eq!(term.key_reads, keys.len());
+    }
+
+    let none_cases: [&[Key]; 2] = [
+        &[Key::Char('n'), Key::Enter],
+        &[
+            Key::Char('n'),
+            Key::Char('o'),
+            Key::Char('n'),
+            Key::Char('e'),
+            Key::Enter,
+        ],
+    ];
+    for keys in none_cases {
+        let mut out = Vec::new();
+        let mut term = FakeTerminal::answering(Answer::Approve).with_keys(keys);
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Decided {
+                approved: Vec::new(),
+                declined: vec![slug("org/a"), slug("org/b")],
+            }
+        );
+    }
+}
+
+#[test]
+fn selector_summary_decline_abort_eof_invalid_and_no_answer() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Decline);
+    let mut term = FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]);
     assert_eq!(
         prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-        prompt::Outcome::Declined
+        prompt::Outcome::Cancelled
     );
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::NoAnswer);
+    let mut term = FakeTerminal::answering(Answer::NoAnswer).with_keys(&[Key::Enter]);
     assert_eq!(
         prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
         prompt::Outcome::NoAnswer
     );
 
-    let mut out = Vec::new();
-    let mut term = FakeTerminal::failing_foreground_at(2);
-    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    for aborted in [
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]),
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Eof]),
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Invalid]),
+        FakeTerminal::answering(Answer::Approve).with_keys(&[
+            Key::Char('b'),
+            Key::Char('o'),
+            Key::Char('g'),
+            Key::Char('u'),
+            Key::Char('s'),
+            Key::Enter,
+        ]),
+    ] {
+        let mut out = Vec::new();
+        let mut term = aborted;
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Aborted
+        );
+        assert_eq!(
+            term.read_calls, 0,
+            "abort must not reach summary confirmation"
+        );
+        assert!(!term.raw_active, "raw mode must be restored on abort");
+    }
+}
 
+#[test]
+fn selector_restores_raw_mode_on_read_error_and_restore_error() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::answering(Answer::Approve)
+        .with_keys(&[Key::Enter])
+        .failing_key_at(1);
+    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    assert_eq!(term.raw_enters, 1);
+    assert_eq!(term.raw_leaves, 1);
+    assert!(!term.raw_active);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::answering(Answer::Approve)
+        .with_keys(&[Key::Enter])
+        .failing_raw_restore();
+    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    assert_eq!(term.raw_leaves, 1);
+    assert_eq!(term.read_calls, 0);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::failing_foreground_at(2).with_keys(&[Key::Enter]);
+    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    assert_eq!(term.foreground_calls, 2);
+    assert_eq!(term.raw_enters, 0);
+    assert_eq!(term.raw_leaves, 0);
+    assert_eq!(term.key_reads, 0);
+    assert_eq!(term.read_calls, 0);
+}
+
+#[test]
+fn selector_cap_refuses_before_render_or_input() {
+    let (_proj_dir, project) = temp_project();
     let too_many: Vec<DetectedRepo> = (0..=MAX_PROMPT_REPOS)
         .map(|i| DetectedRepo {
             slug: slug(&format!("org/r{i}")),
@@ -1624,6 +1824,9 @@ fn prompt_handles_approve_decline_eof_foreground_and_too_large() {
     );
     assert!(out.is_empty());
     assert_eq!(term.foreground_calls, 0);
+    assert_eq!(term.raw_enters, 0);
+    assert_eq!(term.key_reads, 0);
+    assert_eq!(term.read_calls, 0);
 }
 
 #[test]
@@ -1721,8 +1924,8 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
         )
     );
 
-    // 3. Interactive decline writes nothing.
-    let mut term = FakeTerminal::answering(Answer::Decline);
+    // 3. Declining the summary writes nothing.
+    let mut term = FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]);
     let err_declined = resolve_for_launch_with(
         LaunchRepoInputs {
             no_git: false,
@@ -1744,7 +1947,7 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
     );
 
     // 4. Interactive approve persists and allows subsequent non-interactive launch (case-insensitive).
-    let mut term = FakeTerminal::answering(Answer::Approve);
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
     let approved = resolve_for_launch_with(
         LaunchRepoInputs {
             no_git: false,
@@ -1901,7 +2104,7 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
 
     // Interactive launch prompts for the undecided repository only; approval narrows to
     // approved repositories and keeps the declined one out of the launch scope.
-    let mut term = FakeTerminal::answering(Answer::Approve);
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
     out.clear();
     let approved_after = resolve_for_launch_with(
         inputs(&project, home.path(), &[]),
@@ -1936,6 +2139,67 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
 }
 
 #[test]
+fn launch_selector_abort_eof_invalid_and_summary_decline_leave_store_unchanged() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    let git = proj_dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[remote \"a\"]\n\turl = https://github.com/org/a.git\n\
+         [remote \"u\"]\n\turl = https://github.com/org/undecided.git\n",
+    )
+    .unwrap();
+    let store = GithubRepoStore::new(home.path(), &project);
+    store
+        .decide(&[slug("org/a")], &[slug("org/declined")], 1000)
+        .unwrap();
+    let manifest = store.manifest_path();
+    let before = std::fs::read(&manifest).unwrap();
+
+    let cases = [
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]),
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Eof]),
+        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Invalid]),
+        FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]),
+    ];
+    for mut term in cases {
+        let mut out = Vec::new();
+        let err = resolve_for_launch_with(
+            LaunchRepoInputs {
+                no_git: false,
+                cli_repos: &[],
+                project: &project,
+                home: Some(home.path()),
+                repo_scan_roots: &[],
+            },
+            Some(&mut term),
+            &mut out,
+            2000,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no VM was started"), "{err:#}");
+        assert!(!term.raw_active, "raw mode must be restored");
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    }
+    let loaded = match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => loaded,
+        other => panic!("expected Present store, got {other:?}"),
+    };
+    assert!(
+        loaded
+            .declined()
+            .any(|entry| entry.slug == slug("org/declined"))
+    );
+    assert!(
+        !loaded
+            .repos
+            .iter()
+            .any(|entry| entry.slug == slug("org/undecided"))
+    );
+}
+
+#[test]
 fn approve_interactive_prompts_only_undecided_and_skips_declined() {
     let home = tempfile::tempdir().unwrap();
     let (proj_dir, project) = temp_project();
@@ -1954,7 +2218,7 @@ fn approve_interactive_prompts_only_undecided_and_skips_declined() {
         .unwrap();
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve);
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
     let (outcome, _) =
         approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000).unwrap();
     let rendered = String::from_utf8_lossy(&out);
@@ -1967,8 +2231,9 @@ fn approve_interactive_prompts_only_undecided_and_skips_declined() {
     assert!(!rendered.contains("org/declined"), "{rendered}");
     assert_eq!(term.read_calls, 1);
     match outcome {
-        InteractiveApproveOutcome::Approved(approved) => {
-            assert_eq!(approved.added, vec![slug("org/undecided")]);
+        InteractiveApproveOutcome::Decided { approved, declined } => {
+            assert_eq!(approved, vec![slug("org/undecided")]);
+            assert!(declined.is_empty());
         }
         InteractiveApproveOutcome::NothingPending => panic!("expected the undecided repository"),
     }
@@ -1987,6 +2252,71 @@ fn approve_interactive_prompts_only_undecided_and_skips_declined() {
             .declined()
             .any(|entry| entry.slug == slug("org/declined"))
     );
+}
+
+#[test]
+fn approve_interactive_records_mixed_selector_decisions_and_abort_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    let git = proj_dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[remote \"a\"]\n\turl = https://github.com/org/a.git\n\
+         [remote \"b\"]\n\turl = https://github.com/org/b.git\n",
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter, Key::Down]);
+    let (outcome, _) =
+        approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000).unwrap();
+    match outcome {
+        InteractiveApproveOutcome::Decided { approved, declined } => {
+            assert_eq!(approved, vec![slug("org/a")]);
+            assert_eq!(declined, vec![slug("org/b")]);
+        }
+        InteractiveApproveOutcome::NothingPending => panic!("expected pending repositories"),
+    }
+    let loaded = match GithubRepoStore::new(home.path(), &project).read().unwrap() {
+        ReadOutcome::Present(loaded) => loaded,
+        other => panic!("expected Present store, got {other:?}"),
+    };
+    let approved: Vec<_> = loaded
+        .repos
+        .iter()
+        .filter(|entry| entry.decision == RepoDecision::Approved)
+        .map(|entry| entry.slug.clone())
+        .collect();
+    let declined: Vec<_> = loaded.declined().map(|entry| entry.slug.clone()).collect();
+    assert_eq!(approved, vec![slug("org/a")]);
+    assert_eq!(declined, vec![slug("org/b")]);
+
+    // A fresh project aborts on Ctrl-C and creates no store or lock.
+    let abort_home = tempfile::tempdir().unwrap();
+    let (abort_dir, abort_project) = temp_project();
+    std::fs::create_dir(abort_dir.path().join(".git")).unwrap();
+    std::fs::write(
+        abort_dir.path().join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/org/a.git\n",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]);
+    assert!(
+        approve_interactive(
+            abort_home.path(),
+            &abort_project,
+            Some(&mut term),
+            &mut out,
+            3000
+        )
+        .is_err()
+    );
+    let abort_store = GithubRepoStore::new(abort_home.path(), &abort_project);
+    assert!(!abort_store.manifest_path().exists());
+    assert!(!abort_store.store_dir().join(LOCK_FILE).exists());
+    assert!(!term.raw_active);
 }
 
 #[test]
