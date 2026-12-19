@@ -144,7 +144,9 @@ so a cache belongs in one of those — see
 | `--repo OWNER/REPO` | add one repository to this launch's GitHub allow-list (repeatable), without storing it |
 
 Detected `.git/config` and `.gitmodules` repositories need host approval
-(`agent-vm config repos approve`) before launching.
+(`agent-vm config repos approve`) before launching; `agent-vm config repos
+decline --expect OWNER/REPO` records a repository as declined and grants it no
+scope.
 
 #### Credentials
 

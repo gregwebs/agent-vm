@@ -8,8 +8,8 @@ use std::sync::{Arc, Barrier};
 use super::parse::{DetectedRepo, parse_github_slug, scan_dir, scan_roots};
 use super::prompt::{self, MAX_PROMPT_REPOS};
 use super::store::{
-    Damage, GithubRepoStore, LOCK_FILE, Problem, ReadOutcome, RevokeOutcome, RevokeTarget,
-    WriteError,
+    Damage, GithubRepoStore, LOCK_FILE, Problem, ReadOutcome, RepoDecision, RevokeOutcome,
+    RevokeTarget, WriteError,
 };
 use super::{
     GITHUB_REPOS_FILE, LaunchRepoInputs, MAX_APPROVED_REPOS_PER_PROJECT, MAX_DETECTED_REPOS,
@@ -1049,7 +1049,7 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
     // Mismatched project ID
     std::fs::write(
         &manifest,
-        r#"{"version":1,"project":"0000000000000000000000000000000000000000000000000000000000000000","repos":[]}"#,
+        r#"{"version":2,"project":"0000000000000000000000000000000000000000000000000000000000000000","repos":[]}"#,
     )
     .unwrap();
     assert!(matches!(
@@ -1061,7 +1061,7 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":1,"project":"{}","repos":[],"extra":true}}"#,
+            r#"{{"version":2,"project":"{}","repos":[],"extra":true}}"#,
             project.digest_hex()
         ),
     )
@@ -1075,7 +1075,7 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":1,"project":"{}","repos":[]}} trailing"#,
+            r#"{{"version":2,"project":"{}","repos":[]}} trailing"#,
             project.digest_hex()
         ),
     )
@@ -1089,8 +1089,68 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":1,"project":"{}","repos":[{{"slug":"../bad","approved_ms":1}}]}}"#,
+            r#"{{"version":2,"project":"{}","repos":[{{"slug":"../bad","decision":"approved","decided_ms":1}}]}}"#,
             project.digest_hex()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.read(),
+        Err(Problem::Damaged(Damage::Invalid(_)))
+    ));
+
+    // Negative decision timestamp
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":2,"project":"{}","repos":[{{"slug":"org/app","decision":"declined","decided_ms":-1}}]}}"#,
+            project.digest_hex()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.read(),
+        Err(Problem::Damaged(Damage::Invalid(_)))
+    ));
+
+    // Unknown decision value
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":2,"project":"{}","repos":[{{"slug":"org/app","decision":"ignored","decided_ms":1}}]}}"#,
+            project.digest_hex()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.read(),
+        Err(Problem::Damaged(Damage::Undecodable))
+    ));
+
+    // Duplicate slug across approved and declined
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":2,"project":"{}","repos":[{{"slug":"org/App","decision":"approved","decided_ms":1}},{{"slug":"org/app","decision":"declined","decided_ms":2}}]}}"#,
+            project.digest_hex()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.read(),
+        Err(Problem::Damaged(Damage::Invalid(_)))
+    ));
+
+    // More than the entry-count cap
+    let too_many: Vec<String> = (0..=MAX_APPROVED_REPOS_PER_PROJECT)
+        .map(|i| format!(r#"{{"slug":"org/repo-{i}","decision":"declined","decided_ms":1}}"#))
+        .collect();
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":2,"project":"{}","repos":[{}]}}"#,
+            project.digest_hex(),
+            too_many.join(",")
         ),
     )
     .unwrap();
@@ -1113,18 +1173,60 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
         Err(Problem::Damaged(Damage::OlderVersion(0)))
     ));
 
-    // Version 2 within cap
+    // Version 1 -> OlderVersion(1) and tells the operator to move the file aside
+    let v1 = format!(
+        r#"{{"version":1,"project":"{}","repos":[]}}"#,
+        project.digest_hex()
+    );
+    std::fs::write(&manifest, &v1).unwrap();
+    let problem = store.read().unwrap_err();
+    assert!(matches!(
+        &problem,
+        Problem::Damaged(Damage::OlderVersion(1))
+    ));
+    let line = problem.line();
+    assert!(line.contains("move github-repos.json aside"), "{line}");
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), v1);
+
+    // Version 2 is current: a valid empty manifest reads as Present
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":2,"project":"{}","repos":[],"future":1}}"#,
+            r#"{{"version":2,"project":"{}","repos":[]}}"#,
             project.digest_hex()
         ),
     )
     .unwrap();
-    assert_eq!(store.read().unwrap(), ReadOutcome::Newer { version: 2 });
+    match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => assert!(loaded.repos.is_empty()),
+        other => panic!("expected Present for version 2, got {other:?}"),
+    }
 
-    // Oversized (> 256 KiB) version 2 via leading_version
+    // Version 3 within cap -> Newer { version: 3 }
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":3,"project":"{}","repos":[],"future":1}}"#,
+            project.digest_hex()
+        ),
+    )
+    .unwrap();
+    assert_eq!(store.read().unwrap(), ReadOutcome::Newer { version: 3 });
+
+    // Oversized (> 256 KiB) version 3 via leading_version
+    let mut big_v3 = format!(
+        r#"{{"version":3,"project":"{}","padding":""#,
+        project.digest_hex()
+    );
+    big_v3.extend(std::iter::repeat_n(
+        'x',
+        MAX_GITHUB_REPOS_STORE_BYTES as usize + 64,
+    ));
+    big_v3.push_str(r#""}"#);
+    std::fs::write(&manifest, big_v3).unwrap();
+    assert_eq!(store.read().unwrap(), ReadOutcome::Newer { version: 3 });
+
+    // Oversized version 2 -> TooLarge
     let mut big_v2 = format!(
         r#"{{"version":2,"project":"{}","padding":""#,
         project.digest_hex()
@@ -1135,19 +1237,6 @@ fn store_classifies_damaged_and_newer_and_oversized_versions() {
     ));
     big_v2.push_str(r#""}"#);
     std::fs::write(&manifest, big_v2).unwrap();
-    assert_eq!(store.read().unwrap(), ReadOutcome::Newer { version: 2 });
-
-    // Oversized version 1 -> TooLarge
-    let mut big_v1 = format!(
-        r#"{{"version":1,"project":"{}","padding":""#,
-        project.digest_hex()
-    );
-    big_v1.extend(std::iter::repeat_n(
-        'x',
-        MAX_GITHUB_REPOS_STORE_BYTES as usize + 64,
-    ));
-    big_v1.push_str(r#""}"#);
-    std::fs::write(&manifest, big_v1).unwrap();
     assert!(matches!(
         store.read(),
         Err(Problem::Damaged(Damage::TooLarge))
@@ -1225,7 +1314,7 @@ fn store_enforces_256_repo_cap_reopen_retry_and_concurrent_approve_and_revoke() 
             std::fs::write(
                 &manifest,
                 format!(
-                    r#"{{"version":1,"project":"{}","repos":[]}}"#,
+                    r#"{{"version":2,"project":"{}","repos":[]}}"#,
                     project.digest_hex()
                 ),
             )
@@ -1293,6 +1382,174 @@ fn store_enforces_256_repo_cap_reopen_retry_and_concurrent_approve_and_revoke() 
         matches!(ro_err, WriteError::Unreadable(_)),
         "expected Unreadable for 0500 store dir, got {ro_err:?}"
     );
+}
+
+#[test]
+fn store_decide_writes_mixed_decisions_and_handles_lifecycle() {
+    let home = tempfile::tempdir().unwrap();
+    let (_proj_dir, project) = temp_project();
+    let store = GithubRepoStore::new(home.path(), &project);
+
+    // An absent store with no decisions creates nothing.
+    let empty = store.decide(&[], &[], 1000).unwrap();
+    assert_eq!(empty, super::store::DecisionOutcome::default());
+    assert!(!home.path().join(".config").exists());
+
+    let outcome = store
+        .decide(&[slug("org/approved")], &[slug("org/declined")], 1000)
+        .unwrap();
+    assert_eq!(outcome.newly_approved, vec![slug("org/approved")]);
+    assert_eq!(outcome.newly_declined, vec![slug("org/declined")]);
+
+    let manifest = store.manifest_path();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(json["version"], 2);
+    assert_eq!(json["project"], project.digest_hex());
+    assert_eq!(
+        json["repos"],
+        serde_json::json!([
+            {"slug": "org/approved", "decision": "approved", "decided_ms": 1000},
+            {"slug": "org/declined", "decision": "declined", "decided_ms": 1000}
+        ])
+    );
+
+    // Repeating a decision is a no-op that keeps the stored timestamp and file.
+    let before = std::fs::metadata(&manifest).unwrap();
+    let noop = store.decide(&[], &[slug("org/declined")], 1500).unwrap();
+    assert_eq!(noop.already_declined, vec![slug("org/declined")]);
+    let after = std::fs::metadata(&manifest).unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+    // Decline overrides an approval and keeps exactly one entry per slug.
+    let declined = store.decide(&[], &[slug("org/approved")], 2000).unwrap();
+    assert_eq!(declined.newly_declined, vec![slug("org/approved")]);
+    match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => {
+            assert_eq!(loaded.repos.len(), 2);
+            let entry = loaded
+                .repos
+                .iter()
+                .find(|entry| entry.slug == slug("org/approved"))
+                .unwrap();
+            assert_eq!(entry.decision, RepoDecision::Declined);
+            assert_eq!(entry.decided_ms, 2000);
+        }
+        other => panic!("expected Present store, got {other:?}"),
+    }
+
+    // Approve overrides a decline and removes the declined entry.
+    let approved = store
+        .decide(&[slug("org/declined"), slug("org/approved")], &[], 3000)
+        .unwrap();
+    assert_eq!(
+        approved.newly_approved,
+        vec![slug("org/declined"), slug("org/approved")]
+    );
+    match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => {
+            assert_eq!(loaded.repos.len(), 2);
+            assert!(loaded.repos.iter().all(|entry| {
+                entry.decision == RepoDecision::Approved && entry.decided_ms == 3000
+            }));
+        }
+        other => panic!("expected Present store, got {other:?}"),
+    }
+
+    // Revoking a declined slug removes its entry so it is undecided again.
+    store
+        .decide(&[], &[slug("org/only-declined")], 4000)
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke(RevokeTarget::Slugs(&[slug("org/only-declined")]))
+            .unwrap(),
+        RevokeOutcome::Removed {
+            removed: vec![slug("org/only-declined")],
+            remaining: 2,
+        }
+    );
+    match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => {
+            assert_eq!(loaded.repos.len(), 2);
+            assert!(
+                !loaded
+                    .repos
+                    .iter()
+                    .any(|entry| entry.slug == slug("org/only-declined"))
+            );
+        }
+        other => panic!("expected Present store, got {other:?}"),
+    }
+
+    // The same slug in both sets is recorded once, as approved.
+    let both = store
+        .decide(&[slug("org/both")], &[slug("org/both")], 5000)
+        .unwrap();
+    assert_eq!(both.newly_approved, vec![slug("org/both")]);
+    assert!(both.newly_declined.is_empty());
+    match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => {
+            let entries: Vec<_> = loaded
+                .repos
+                .iter()
+                .filter(|entry| entry.slug == slug("org/both"))
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].decision, RepoDecision::Approved);
+        }
+        other => panic!("expected Present store, got {other:?}"),
+    }
+}
+
+#[test]
+fn store_v1_is_refused_without_rewriting_and_cap_spans_both_decisions() {
+    let home = tempfile::tempdir().unwrap();
+    let (_proj_dir, project) = temp_project();
+    let store = GithubRepoStore::new(home.path(), &project);
+    store.approve(&[slug("org/seed")], 1000).unwrap();
+    let manifest = store.manifest_path();
+    let v1 = format!(
+        r#"{{"version":1,"project":"{}","repos":[{{"slug":"org/old","approved_ms":1}}]}}"#,
+        project.digest_hex()
+    );
+    std::fs::write(&manifest, &v1).unwrap();
+
+    let problem = store.read().unwrap_err();
+    assert!(matches!(
+        &problem,
+        Problem::Damaged(Damage::OlderVersion(1))
+    ));
+    assert!(problem.line().contains("move github-repos.json aside"));
+    assert!(matches!(
+        store.decide(&[slug("org/new")], &[], 2000),
+        Err(WriteError::Damaged(Damage::OlderVersion(1)))
+    ));
+    assert!(matches!(
+        store.decide(&[], &[slug("org/new")], 2000),
+        Err(WriteError::Damaged(Damage::OlderVersion(1)))
+    ));
+    assert!(matches!(
+        store.revoke(RevokeTarget::Slugs(&[slug("org/old")])),
+        Err(WriteError::Damaged(Damage::OlderVersion(1)))
+    ));
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), v1);
+    std::fs::remove_file(&manifest).unwrap();
+
+    // The entry-count cap counts approved and declined entries together.
+    let batch_256: Vec<RepoSlug> = (0..MAX_APPROVED_REPOS_PER_PROJECT)
+        .map(|i| slug(&format!("org/repo-{i}")))
+        .collect();
+    store.decide(&[], &batch_256, 3000).unwrap();
+    assert!(matches!(
+        store.decide(&[slug("org/repo-extra")], &[], 4000),
+        Err(WriteError::Full)
+    ));
+    assert!(matches!(
+        store.decide(&[], &[slug("org/repo-extra")], 4000),
+        Err(WriteError::Full)
+    ));
 }
 
 // ── Prompt & launch gate unit tests ──────────────────────────────────────────
@@ -1540,7 +1797,7 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     .unwrap();
     let (sec, err) = doctor_section_from(Ok(Some(home.path().to_path_buf())), Some(&project));
     assert!(sec.contains("(absent; nothing approved)"), "{sec}");
-    assert!(sec.contains("detected (unapproved): org/one"), "{sec}");
+    assert!(sec.contains("detected (undecided): org/one"), "{sec}");
     assert!(err.is_none());
 
     // 5. Present store with partial approval + new detected unapproved
@@ -1552,9 +1809,34 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     )
     .unwrap();
     let (sec, err) = doctor_section_from(Ok(Some(home.path().to_path_buf())), Some(&project));
-    assert!(sec.contains("(approved: 1, mode 0600)"), "{sec}");
+    assert!(
+        sec.contains("(approved: 1, declined: 0, mode 0600)"),
+        "{sec}"
+    );
     assert!(sec.contains("approved: org/one"), "{sec}");
-    assert!(sec.contains("detected (unapproved): org/two"), "{sec}");
+    assert!(sec.contains("detected (undecided): org/two"), "{sec}");
+    assert!(err.is_none());
+
+    // 5b. Declined entry is listed with provenance; undecided additions remain listed.
+    store.decide(&[], &[slug("org/two")], 2000).unwrap();
+    std::fs::write(
+        project.path().join(".gitmodules"),
+        "[submodule \"s\"]\n\tpath = s\n\turl = https://github.com/org/two.git\n\
+         [submodule \"u\"]\n\tpath = u\n\turl = https://github.com/org/three.git\n",
+    )
+    .unwrap();
+    let (sec, err) = doctor_section_from(Ok(Some(home.path().to_path_buf())), Some(&project));
+    assert!(
+        sec.contains("(approved: 1, declined: 1, mode 0600)"),
+        "{sec}"
+    );
+    assert!(sec.contains("approved: org/one"), "{sec}");
+    assert!(
+        sec.contains("declined: org/two (declined_ms=2000, submodule \"s\" in .gitmodules)"),
+        "{sec}"
+    );
+    assert!(sec.contains("detected (undecided): org/three"), "{sec}");
+    assert!(!sec.contains("detected (undecided): org/two"), "{sec}");
     assert!(err.is_none());
 
     // 6. Cap exceeded scan
@@ -1574,13 +1856,13 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":2,"project":"{}","repos":[]}}"#,
+            r#"{{"version":3,"project":"{}","repos":[]}}"#,
             project.digest_hex()
         ),
     )
     .unwrap();
     let (sec, err) = doctor_section_from(Ok(Some(home.path().to_path_buf())), Some(&project));
-    assert!(sec.contains("newer agent-vm, version 2"), "{sec}");
+    assert!(sec.contains("newer agent-vm, version 3"), "{sec}");
     assert!(err.is_some());
 
     // 8. Damaged store
@@ -1593,7 +1875,7 @@ fn doctor_section_from_covers_home_store_and_scan_states() {
     std::fs::write(
         &manifest,
         format!(
-            r#"{{"version":1,"project":"{}","repos":[]}}"#,
+            r#"{{"version":2,"project":"{}","repos":[]}}"#,
             project.digest_hex()
         ),
     )
@@ -2228,9 +2510,10 @@ fn a_read_creates_no_lock() {
     match f.store().read() {
         Ok(ReadOutcome::Present(approved)) => assert_eq!(
             approved.repos,
-            vec![super::store::ApprovedRepo {
+            vec![super::store::DecidedRepo {
                 slug: slug("org/app"),
-                approved_ms: 1000,
+                decision: RepoDecision::Approved,
+                decided_ms: 1000,
             }]
         ),
         other => panic!("a healthy store without a lock reads, got {other:?}"),

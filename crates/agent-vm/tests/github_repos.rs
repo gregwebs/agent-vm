@@ -493,3 +493,164 @@ fn linked_worktree_end_to_end_approval_and_no_git_spawn() {
         "launch must never spawn git for repo discovery, saw: {logged}"
     );
 }
+
+#[test]
+fn config_repos_decline_lifecycle_show_doctor_and_v1_refusal() {
+    let h = Harness::new();
+    let git = h.project_root.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[remote \"a\"]\n\turl = https://github.com/org/approved.git\n\
+         [remote \"d\"]\n\turl = https://github.com/org/declined.git\n\
+         [remote \"u\"]\n\turl = https://github.com/org/undecided.git\n",
+    )
+    .unwrap();
+
+    // A duplicate --expect is a usage error and creates nothing.
+    let dup = h.config_repos(&[
+        "decline",
+        "--expect",
+        "org/declined",
+        "--expect",
+        "ORG/DECLINED",
+    ]);
+    assert_eq!(dup.status.code(), Some(2));
+    assert!(!h.github_repos_json().exists());
+
+    // Decline requires --expect.
+    let missing = h.config_repos(&["decline"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(!h.github_repos_json().exists());
+
+    // Decline two slugs, one detected and one not; each is announced.
+    let decline = h.config_repos(&[
+        "decline",
+        "--expect",
+        "org/declined",
+        "--expect",
+        "org/extra-declined",
+    ]);
+    assert!(decline.status.success(), "{}", stderr_of(&decline));
+    let decline_out = stdout_of(&decline);
+    assert!(
+        decline_out.contains("==> declined GitHub repository org/declined"),
+        "{decline_out}"
+    );
+    assert!(
+        decline_out.contains("==> declined GitHub repository org/extra-declined"),
+        "{decline_out}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(
+        manifest["repos"],
+        serde_json::json!([
+            {"slug": "org/declined", "decision": "declined", "decided_ms": manifest["repos"][0]["decided_ms"]},
+            {"slug": "org/extra-declined", "decision": "declined", "decided_ms": manifest["repos"][1]["decided_ms"]}
+        ])
+    );
+
+    // show lists declined entries with provenance and keeps undecided additions.
+    let show = h.config_repos(&["show"]);
+    assert!(show.status.success(), "{}", stderr_of(&show));
+    let show_out = stdout_of(&show);
+    assert!(
+        show_out.contains("(approved: 0, declined: 2, mode 0600)"),
+        "{show_out}"
+    );
+    assert!(
+        show_out.contains("declined: org/declined (declined_ms=")
+            && show_out.contains("remote \"d\" in .git/config"),
+        "{show_out}"
+    );
+    assert!(
+        show_out.contains("declined: org/extra-declined"),
+        "{show_out}"
+    );
+    let additions_show = show_out
+        .split_once("undecided additions")
+        .map(|(_, rest)| {
+            rest.split_once("declined detected")
+                .map_or(rest, |(before, _)| before)
+        })
+        .unwrap_or("");
+    assert!(additions_show.contains("org/approved"), "{show_out}");
+    assert!(additions_show.contains("org/undecided"), "{show_out}");
+    assert!(!additions_show.contains("org/declined"), "{show_out}");
+    assert!(
+        show_out.contains("declined detected repositories still require approval before launch")
+            && show_out.contains("agent-vm config repos approve --expect org/declined"),
+        "{show_out}"
+    );
+
+    // doctor lists declined entries with provenance and undecided additions.
+    let mut doc_cmd = h.base_cmd();
+    doc_cmd.arg("doctor");
+    let doc = run_with_timeout(doc_cmd, Duration::from_secs(60));
+    assert!(doc.status.success(), "{}", stderr_of(&doc));
+    let doc_out = stdout_of(&doc);
+    assert!(
+        doc_out.contains("(approved: 0, declined: 2, mode 0600)"),
+        "{doc_out}"
+    );
+    assert!(
+        doc_out.contains("declined: org/declined (declined_ms=")
+            && doc_out.contains("remote \"d\" in .git/config"),
+        "{doc_out}"
+    );
+    let detected_line = doc_out
+        .lines()
+        .find(|line| line.starts_with("detected (undecided):"))
+        .unwrap_or("");
+    assert!(detected_line.contains("org/approved"), "{doc_out}");
+    assert!(detected_line.contains("org/undecided"), "{doc_out}");
+    assert!(!detected_line.contains("org/declined"), "{doc_out}");
+
+    // approve overrides a prior decline and removes the declined entry.
+    let approve = h.config_repos(&["approve", "--expect", "org/declined"]);
+    assert!(approve.status.success(), "{}", stderr_of(&approve));
+    assert!(
+        stdout_of(&approve).contains("==> approved GitHub repository org/declined"),
+        "{}",
+        stdout_of(&approve)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    let declined: Vec<_> = manifest["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["slug"] == "org/declined")
+        .collect();
+    assert_eq!(declined.len(), 1);
+    assert_eq!(declined[0]["decision"], "approved");
+
+    // revoke clears a declined entry, making a detected repo undecided again.
+    let decline_u = h.config_repos(&["decline", "--expect", "org/undecided"]);
+    assert!(decline_u.status.success(), "{}", stderr_of(&decline_u));
+    let revoke_u = h.config_repos(&["revoke", "org/undecided"]);
+    assert!(revoke_u.status.success(), "{}", stderr_of(&revoke_u));
+    let show_after = stdout_of(&h.config_repos(&["show"]));
+    assert!(show_after.contains("undecided additions"), "{show_after}");
+    assert!(show_after.contains("org/undecided"), "{show_after}");
+
+    // A v1 manifest is refused as older and is not rewritten.
+    let v2_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    let v1 = format!(
+        r#"{{"version":1,"project":"{}","repos":[{{"slug":"org/old","approved_ms":1}}]}}"#,
+        v2_manifest["project"].as_str().unwrap()
+    );
+    std::fs::write(h.github_repos_json(), &v1).unwrap();
+    let refused = h.config_repos(&["approve", "--expect", "org/new"]);
+    assert!(!refused.status.success());
+    let refused_err = stderr_of(&refused);
+    assert!(refused_err.contains("version 1"), "{refused_err}");
+    assert!(
+        refused_err.contains("move github-repos.json aside"),
+        "{refused_err}"
+    );
+    assert_eq!(std::fs::read_to_string(h.github_repos_json()).unwrap(), v1);
+}

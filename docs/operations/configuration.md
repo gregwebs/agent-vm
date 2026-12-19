@@ -128,17 +128,32 @@ works while the configuration is broken or has unapproved source pins.
   nothing, so a directory padded with names this cleanup does not own can leave
   snapshot bytes on disk after a completed removal.
 - `agent-vm config repos [show]` inspects this project's host-managed GitHub
-  repository approvals (`~/.config/agent-vm/projects/<project-id>/github-repos.json`)
+  repository decisions (`~/.config/agent-vm/projects/<project-id>/github-repos.json`)
   and compares them against `.git/config` / `.gitmodules` candidates in the
-  current project directory (read-only).
+  current project directory (read-only). Approved repositories are listed with
+  their approval timestamp; declined repositories are listed with their decline
+  timestamp and, when detected, provenance. Undecided detected repositories are
+  listed separately.
 - `agent-vm config repos approve [--expect OWNER/REPO]...` approves detected
-  repositories interactively on a foreground terminal, or non-interactively when
-  `--expect OWNER/REPO` is supplied. Newly discovered repositories in
-  `.git/config`, `.gitmodules`, or mounted scan roots never auto-approve on
-  launch: interactive launches prompt `[y/N]`, and non-interactive launches fail
-  closed before VM creation.
-- `agent-vm config repos revoke [--all | OWNER/REPO...]` revokes specific
-  approved repositories or unlinks `github-repos.json` (`--all`).
+  repositories interactively on a foreground terminal, or non-interactively
+  records the named repositories when `--expect OWNER/REPO [--expect OWNER/REPO]...`
+  is supplied. Approving a declined repository records it as approved instead.
+  Newly discovered repositories in `.git/config`, `.gitmodules`, or mounted scan
+  roots never auto-approve on launch: interactive launches prompt `[y/N]`, and
+  non-interactive launches fail closed before VM creation.
+- `agent-vm config repos decline --expect OWNER/REPO [--expect OWNER/REPO]...`
+  records the named repositories as declined without a terminal. A declined
+  repository grants no token scope and is listed by `config repos show` and
+  `agent-vm doctor`. Under the current launch behavior, a detected declined
+  repository is still prompted for interactively or refused non-interactively;
+  approving it replaces the decline. Explicit `--no-git --repo OWNER/REPO`
+  grants single-launch scope without writing the store.
+- `agent-vm config repos revoke [--all | OWNER/REPO...]` clears either an
+  approval or a decline so the repository is undecided again, or unlinks
+  `github-repos.json` (`--all`).
+
+`github-repos.json` is store version 2. An older version is refused without
+migration; move the file aside to start over.
 
 Removal is a revocation barrier, not an unlink. Under `config.lock`, `rm` first
 writes the pin store's removal marker — a `rotating` record whose manifest still

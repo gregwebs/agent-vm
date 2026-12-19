@@ -592,9 +592,7 @@ pub(crate) fn resolve_for_launch_with(
     let store = store::GithubRepoStore::new(home, inputs.project);
     let approved = match store.read() {
         Ok(store::ReadOutcome::Absent) => Vec::new(),
-        Ok(store::ReadOutcome::Present(loaded)) => {
-            loaded.repos.into_iter().map(|r| r.slug).collect()
-        }
+        Ok(store::ReadOutcome::Present(loaded)) => loaded.approved_slugs(),
         Ok(store::ReadOutcome::Newer { version }) => {
             let decision = repo_gate_decision(RepoGateFacts {
                 no_git: false,
@@ -803,31 +801,43 @@ pub(crate) fn inspect_project(home: &Path, project: &ProjectDir) -> ProjectInspe
     }
 }
 
-/// Filter `scan.detected` to candidate repositories not yet present in `store`.
+/// Filter `scan.detected` to candidate repositories without a decision in `store`.
 pub(crate) fn pending_from_inspection(
     store: &store::ReadOutcome,
     scan: &parse::ScanResult,
 ) -> Vec<parse::DetectedRepo> {
-    let approved: &[store::ApprovedRepo] = match store {
+    let decided: &[store::DecidedRepo] = match store {
         store::ReadOutcome::Present(loaded) => &loaded.repos,
         store::ReadOutcome::Absent | store::ReadOutcome::Newer { .. } => &[],
     };
     scan.detected
         .iter()
-        .filter(|repo| !approved.iter().any(|entry| entry.slug == repo.slug))
+        .filter(|repo| !decided.iter().any(|entry| entry.slug == repo.slug))
         .cloned()
         .collect()
 }
 
-/// Persist explicit `--expect` repository approvals in the project's store.
-pub(crate) fn approve_explicit(
+/// The detected candidate's provenance, when the scan found `slug`.
+pub(crate) fn detected_provenance<'a>(
+    scan: &'a parse::ScanResult,
+    slug: &RepoSlug,
+) -> Option<&'a str> {
+    scan.detected
+        .iter()
+        .find(|repo| &repo.slug == slug)
+        .map(|repo| repo.provenance.as_str())
+}
+
+/// Persist explicit `--expect` repository decisions in the project's store.
+pub(crate) fn decide_explicit(
     home: &Path,
     project: &ProjectDir,
-    slugs: &[RepoSlug],
+    approved: &[RepoSlug],
+    declined: &[RepoSlug],
     now_ms: i64,
-) -> Result<store::ApproveOutcome> {
+) -> Result<store::DecisionOutcome> {
     let store = store::GithubRepoStore::new(home, project);
-    store.approve(slugs, now_ms).map_err(|error| {
+    store.decide(approved, declined, now_ms).map_err(|error| {
         anyhow!(
             "{}: {}",
             one_line::quoted_path(&store.manifest_path()),
@@ -853,9 +863,7 @@ pub(crate) fn approve_interactive(
     let store = store::GithubRepoStore::new(home, project);
     let approved = match store.read() {
         Ok(store::ReadOutcome::Absent) => Vec::new(),
-        Ok(store::ReadOutcome::Present(loaded)) => {
-            loaded.repos.into_iter().map(|r| r.slug).collect()
-        }
+        Ok(store::ReadOutcome::Present(loaded)) => loaded.approved_slugs(),
         Ok(store::ReadOutcome::Newer { version }) => {
             anyhow::bail!(
                 "{}: GitHub repo approval store was written by a newer agent-vm (version {version})",
@@ -981,25 +989,50 @@ fn doctor_section_from(
     match inspection.store {
         Ok(store::ReadOutcome::Absent) => {
             section.push_str(&format!("file: {path} (absent; nothing approved)"));
-            append_detected_unapproved(&mut section, &[], &inspection.scan);
+            append_detected_undecided(&mut section, &[], &inspection.scan);
             (section, None)
         }
         Ok(store::ReadOutcome::Present(loaded)) => {
+            let approved: Vec<&str> = loaded
+                .repos
+                .iter()
+                .filter(|entry| entry.decision == store::RepoDecision::Approved)
+                .map(|entry| entry.slug.as_str())
+                .collect();
+            let declined: Vec<&store::DecidedRepo> = loaded.declined().collect();
             section.push_str(&format!(
-                "file: {path} (approved: {}, mode {:04o})",
-                loaded.repos.len(),
+                "file: {path} (approved: {}, declined: {}, mode {:04o})",
+                approved.len(),
+                declined.len(),
                 loaded.mode
             ));
-            if !loaded.repos.is_empty() {
-                let list = loaded
-                    .repos
+            if !approved.is_empty() {
+                section.push_str(&format!("\napproved: {}", approved.join(", ")));
+            }
+            if !declined.is_empty() {
+                let list = declined
                     .iter()
-                    .map(|r| r.slug.as_str())
+                    .map(|entry| {
+                        let provenance = detected_provenance(&inspection.scan, &entry.slug);
+                        match provenance {
+                            Some(provenance) => format!(
+                                "{} (declined_ms={}, {})",
+                                entry.slug.as_str(),
+                                entry.decided_ms,
+                                one_line::text(provenance)
+                            ),
+                            None => format!(
+                                "{} (declined_ms={})",
+                                entry.slug.as_str(),
+                                entry.decided_ms
+                            ),
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
-                section.push_str(&format!("\napproved: {list}"));
+                section.push_str(&format!("\ndeclined: {list}"));
             }
-            append_detected_unapproved(&mut section, &loaded.repos, &inspection.scan);
+            append_detected_undecided(&mut section, &loaded.repos, &inspection.scan);
             (section, None)
         }
         Ok(store::ReadOutcome::Newer { version }) => {
@@ -1025,9 +1058,9 @@ fn doctor_section_from(
     }
 }
 
-fn append_detected_unapproved(
+fn append_detected_undecided(
     section: &mut String,
-    approved: &[store::ApprovedRepo],
+    decided: &[store::DecidedRepo],
     scan: &parse::ScanResult,
 ) {
     if scan.cap_exceeded {
@@ -1036,16 +1069,13 @@ fn append_detected_unapproved(
         ));
         return;
     }
-    let unapproved: Vec<&str> = scan
+    let undecided: Vec<&str> = scan
         .detected
         .iter()
-        .filter(|repo| !approved.iter().any(|entry| entry.slug == repo.slug))
+        .filter(|repo| !decided.iter().any(|entry| entry.slug == repo.slug))
         .map(|repo| repo.slug.as_str())
         .collect();
-    if !unapproved.is_empty() {
-        section.push_str(&format!(
-            "\ndetected (unapproved): {}",
-            unapproved.join(", ")
-        ));
+    if !undecided.is_empty() {
+        section.push_str(&format!("\ndetected (undecided): {}", undecided.join(", ")));
     }
 }

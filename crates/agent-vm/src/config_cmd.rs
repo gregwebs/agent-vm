@@ -102,7 +102,7 @@ pub(crate) enum ConfigCmd {
     /// `agent-vm config repos revoke --all`) are untouched — they are not project
     /// configuration.
     Rm,
-    /// Inspect, approve, or revoke host-managed GitHub repository approvals.
+    /// Inspect, approve, decline, or revoke host-managed GitHub repository decisions.
     Repos(repos::ReposArgs),
 }
 
