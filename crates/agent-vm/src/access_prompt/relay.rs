@@ -760,7 +760,9 @@ impl Relay {
                 match session
                     .surface_presentation(crate::refusal::announcement::Surface::Prompt, &row)
                 {
-                    None => projection.is_none(),
+                    None => projection
+                        .as_ref()
+                        .is_none_or(|projection| projection.view_gen == ViewGen(0)),
                     Some(entry) => match (&projection, &entry.presentation) {
                         (Some(expected), RowPresentation::Presented(_)) => {
                             expected.view_gen == entry.view_gen
@@ -914,6 +916,20 @@ impl Relay {
             .map_or_else(|| Self::legacy_coverage(item), |p| p.coverage.clone())
     }
 
+    fn recompose_item(item: &mut Item, remaining: &LaneSet) {
+        if let Some(projection) = item.projection.as_mut() {
+            projection.coverage = remaining.clone();
+        } else {
+            item.projection = Some(Projection {
+                view_gen: ViewGen(0),
+                coverage: remaining.clone(),
+                witness: None,
+                wait: crate::refusal::announcement::WaitDisposition::Immediate,
+            });
+        }
+        item.count = lane_count(remaining);
+    }
+
     fn cold_question(&self, item: &Item, state: ColdQuestionState) -> ColdQuestion {
         ColdQuestion {
             question_id: item.question_id,
@@ -922,6 +938,10 @@ impl Relay {
             row: item.entry_id.clone(),
             coverage: Self::item_coverage(item),
             state,
+            enter_accepted: matches!(
+                &self.phase,
+                Phase::Entering { g, .. } if self.enter_accepted_generation == Some(*g)
+            ),
             deadline: self.deadline().map(|at| at.into_std()),
         }
     }
@@ -938,6 +958,94 @@ impl Relay {
             return;
         }
         self.withdraw_shown(now, item);
+    }
+
+    /// Session ignore: cancel only queued/pre-Enter solely-named questions;
+    /// mixed questions stay alive and recompose to their unnamed attempts; a
+    /// question past the Enter writer-acceptance boundary stays answerable.
+    pub(crate) fn ignore_quiet(&mut self, entry_id: &str, now: Instant) {
+        if let Some(owner) = &self.owner {
+            let mut waiting = VecDeque::new();
+            while let Some(mut item) = self.waiting.pop_front() {
+                if item.entry_id != entry_id {
+                    waiting.push_back(item);
+                    continue;
+                }
+                let coverage = Self::item_coverage(&item);
+                if owner.prompt_op_solely_ignored(&item.entry_id, item.op) {
+                    owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    continue;
+                }
+                match owner.prompt_op_remaining_coverage(&item.entry_id, item.op) {
+                    Some(remaining) if !remaining.is_empty() => {
+                        Self::recompose_item(&mut item, &remaining);
+                        waiting.push_back(item);
+                    }
+                    _ => {
+                        owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    }
+                }
+            }
+            self.waiting = waiting;
+            let Some(item) = self.shown.clone() else {
+                return;
+            };
+            if item.entry_id != entry_id {
+                return;
+            }
+            let coverage = Self::item_coverage(&item);
+            let pre_enter = match self.phase {
+                Phase::Cutting { .. } => true,
+                Phase::Entering { g, .. } => self.enter_accepted_generation != Some(g),
+                _ => false,
+            };
+            if !pre_enter {
+                return;
+            }
+            if owner.prompt_op_solely_ignored(&item.entry_id, item.op) {
+                owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                self.cancel_shown_without_receipt(now);
+                return;
+            }
+            match owner.prompt_op_remaining_coverage(&item.entry_id, item.op) {
+                Some(remaining) if !remaining.is_empty() => {
+                    if let Some(shown) = self.shown.as_mut() {
+                        Self::recompose_item(shown, &remaining);
+                    }
+                    self.pending_enter_coverage = Some(remaining);
+                }
+                _ => {
+                    owner.release_ignored_prompt(&item.entry_id, item.op, &coverage);
+                    self.cancel_shown_without_receipt(now);
+                }
+            }
+            return;
+        }
+        // Without owner hooks (standalone legacy relay) ignore quiet keeps the
+        // legacy retire behavior for queued questions.
+        self.waiting.retain(|item| item.entry_id != entry_id);
+    }
+
+    fn cancel_shown_without_receipt(&mut self, now: Instant) {
+        match self.phase.clone() {
+            Phase::Cutting { g, .. } => {
+                if let Some(vt) = self.pre_enter_vt.take() {
+                    self.vt = vt;
+                }
+                for frame in std::mem::take(&mut self.held) {
+                    self.release(frame);
+                }
+                self.held_bytes = 0;
+                self.drop_shown(now);
+                self.cancelled_before_enter = Some(CancelledBeforeEnter(g));
+                self.emit_hint_if_due();
+                self.maybe_start(now);
+            }
+            Phase::Entering { g, .. } => {
+                let _ = self.cancel_before_enter(g, now);
+            }
+            _ => {}
+        }
     }
 
     /// The shown question's handed-off identity for the first-frame gate and
@@ -1921,6 +2029,11 @@ impl Relay {
         if matches!(step, Step::Enter { .. })
             && matches!(self.phase, Phase::Entering { g,.. } if g == generation)
         {
+            if let Some(owner) = &self.owner
+                && let Some(item) = &self.shown
+            {
+                owner.enter_frame_accepted(item.op, item.fg);
+            }
             self.enter_accepted_generation = Some(generation);
             self.pre_enter_vt = None;
         }
@@ -1990,6 +2103,11 @@ impl Relay {
                     if !self.first_frame_ok(g) {
                         self.withdraw_first_frame(now);
                         return;
+                    }
+                    if let Some(item) = &self.shown
+                        && let Some(owner) = &self.owner
+                    {
+                        owner.first_frame_written(item.op, item.fg);
                     }
                     self.pre_enter_vt = None;
                     self.enter_accepted_generation = Some(g);
@@ -2255,6 +2373,11 @@ impl Relay {
     }
 
     fn queue_restore(&mut self, g: u64) {
+        if let Some(owner) = &self.owner
+            && let Some(item) = &self.shown
+        {
+            owner.release_prompt_op(&item.entry_id, item.op);
+        }
         self.release_pending_redraw();
         self.enter_validity = None;
         self.outbound.retain(|outbound| match outbound {
@@ -2714,6 +2837,22 @@ fn undo_command(
         }),
         crate::allowances::GrantResult::Refused { .. } => None,
     }
+}
+
+fn lane_count(lanes: &LaneSet) -> u64 {
+    lanes
+        .name
+        .ranges
+        .iter()
+        .chain(lanes.other.ranges.iter())
+        .map(|range| {
+            range
+                .hi
+                .get()
+                .saturating_sub(range.lo.get())
+                .saturating_add(1)
+        })
+        .sum()
 }
 
 /// Ordinals in `new` but not in `old`, preserving lane classification. Bounded by

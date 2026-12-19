@@ -2536,7 +2536,7 @@ async fn marked_and_mixed_snapshots_fit_the_reply_bound() {
 fn refuses_reply(page: serde_json::Value) -> String {
     format!(
         "{}\n",
-        serde_json::json!({"reply": "ignores", "v": IGNORES_VERSION, "page": page})
+        serde_json::json!({"reply": "ignores", "v": SESSION_IGNORE_VERSION, "page": page})
     )
 }
 
@@ -2741,9 +2741,10 @@ async fn v4_ignores_is_read_only_and_older_versions_reject_it() {
     // that ignored it) returns the first page twice or stops at 512.
     let mut declared = crate::ignores::DeclaredIgnores::default();
     for index in 0..=crate::ignores::PAGE_NAMES {
-        declared.insert_first(
+        declared.insert_first_with_source(
             &crate::ignores::IgnoredName::parse(&format!("host{index:04}.example")).unwrap(),
             "agy",
+            crate::ignores::DeclaredSource::built_in(),
         );
     }
     let harness = Harness::with_ignores(declared).await;
@@ -2786,7 +2787,11 @@ async fn worst_ignore_page_fits_one_reply() {
         // A label that expands twofold in JSON: 64 bytes of quote and backslash.
         let label = format!("{}{}", "\"".repeat(32), "\\".repeat(32));
         assert_eq!(label.len(), 64);
-        declared.insert_first(&crate::ignores::IgnoredName::parse(&name).unwrap(), &label);
+        declared.insert_first_with_source(
+            &crate::ignores::IgnoredName::parse(&name).unwrap(),
+            &label,
+            crate::ignores::DeclaredSource::built_in(),
+        );
     }
     let id = SessionId::parse(SID).unwrap();
     let page = declared.page(&id, None);
@@ -2809,7 +2814,7 @@ async fn worst_ignore_page_fits_one_reply() {
         "one newline-framed reply"
     );
     // The page this build wrote is a page it reads.
-    let (rows, more) = page.checked(&id, None).expect("a page this build wrote");
+    let (rows, more) = page.checked(&id, None, 4).expect("a page this build wrote");
     assert_eq!(rows.len(), crate::ignores::PAGE_NAMES);
     assert!(!more);
 }
@@ -3063,7 +3068,7 @@ async fn ignore_pages_fail_closed_on_incomplete_or_mixed_snapshots() {
     }
     // Four pages, and the cursor is the last name of each page actually returned.
     assert_eq!(seen.len(), 4, "one restart re-read the set: {seen:?}");
-    assert_eq!(seen[0], "{\"v\":4,\"op\":\"ignores\"}");
+    assert_eq!(seen[0], "{\"v\":5,\"op\":\"ignores\"}");
     assert!(
         seen[1].contains(&format!("\"after\":\"{}\"", gen_one_names[full - 1])),
         "{}",
@@ -5650,6 +5655,712 @@ async fn final_capture_to_finish_gap_ack_of_x_keeps_b_owed_not_duplicated() {
     };
     tokio::join!(finish, gap);
 }
+
+// ---------------------------------------------------------------------------
+// #916: protocol v5 session ignore/unignore and retry identity
+// ---------------------------------------------------------------------------
+
+fn s_rid(seed: u8) -> crate::ignores::RecordId {
+    crate::ignores::RecordId::parse(&format!("{seed:02x}").repeat(16)).unwrap()
+}
+
+fn s_name(name: &str) -> crate::ignores::IgnoredName {
+    crate::ignores::IgnoredName::parse(name).unwrap()
+}
+
+fn s_row_id(harness: &Harness, name: &str) -> String {
+    harness
+        .live
+        .snapshot()
+        .entries
+        .iter()
+        .find(|entry| entry.destination_cell().contains(name))
+        .expect("the refusal row exists")
+        .id
+        .clone()
+}
+
+async fn s_harness_with_refusal(name: &str) -> (Harness, String, crate::refusal::RefusalId) {
+    let harness = Harness::new().await;
+    let mut dirty = false;
+    assert!(
+        harness
+            .live
+            .ingest(
+                &crate::refusal::tests::sni(1, name, 443),
+                &mut dirty,
+                BASE_MS
+            )
+            .is_some()
+    );
+    let id = s_row_id(&harness, name);
+    let refusal_id = crate::refusal::RefusalId::parse(&id).unwrap();
+    (harness, id, refusal_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1_v5_ignore_and_unignore_round_trip_under_live_lock() {
+    use crate::ignores::{SessionIgnoreResult as IR, SessionUnignoreResult as UR};
+    use crate::session_control::{
+        SessionIgnoreAnswer as IA, SessionUnignoreAnswer as UA, ignore_destination,
+        unignore_destination,
+    };
+    let (harness, _id, refusal_id) = s_harness_with_refusal("s1.example").await;
+    let name = s_name("s1.example");
+    let r1 = s_rid(1);
+    let first = ignore_destination(&harness.socket, &refusal_id, &name, &r1).unwrap();
+    match first {
+        IA::Reached(IR::Applied {
+            destination,
+            record_id,
+            generation,
+        }) => {
+            assert_eq!(destination, "s1.example");
+            assert_eq!(record_id, r1.as_str());
+            assert_eq!(generation, 1);
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    let again = ignore_destination(&harness.socket, &refusal_id, &name, &r1).unwrap();
+    assert!(matches!(
+        again,
+        IA::Reached(IR::AlreadyApplied { generation: 1, .. })
+    ));
+    let u1 = s_rid(2);
+    let removed = unignore_destination(&harness.socket, &name, &u1).unwrap();
+    assert!(matches!(
+        removed,
+        UA::Reached(UR::Removed {
+            ref removed_record_id,
+            generation: 2,
+            ..
+        }) if removed_record_id == r1.as_str()
+    ));
+    let retry = unignore_destination(&harness.socket, &name, &u1).unwrap();
+    assert!(matches!(
+        retry,
+        UA::Reached(UR::AlreadyRemoved { generation: 2, .. })
+    ));
+    let r2 = s_rid(3);
+    let readd = ignore_destination(&harness.socket, &refusal_id, &name, &r2).unwrap();
+    assert!(matches!(
+        readd,
+        IA::Reached(IR::Applied {
+            ref record_id,
+            generation: 3,
+            ..
+        }) if record_id == r2.as_str()
+    ));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_v5_multi_cycle_retry_old_ids_never_acknowledge_newer_fence() {
+    use crate::ignores::{SessionIgnoreResult as IR, SessionUnignoreResult as UR};
+    use crate::session_control::{
+        SessionIgnoreAnswer as IA, SessionUnignoreAnswer as UA, ignore_destination,
+        unignore_destination,
+    };
+    let (harness, _id, refusal_id) = s_harness_with_refusal("s2.example").await;
+    let name = s_name("s2.example");
+    let (r1, u1, r2, u2, r3) = (s_rid(1), s_rid(2), s_rid(3), s_rid(4), s_rid(5));
+    for (record, removal) in [(&r1, Some(&u1)), (&r2, Some(&u2)), (&r3, None)] {
+        let answer = ignore_destination(&harness.socket, &refusal_id, &name, record).unwrap();
+        assert!(matches!(answer, IA::Reached(IR::Applied { .. })));
+        if let Some(removal) = removal {
+            let answer = unignore_destination(&harness.socket, &name, removal).unwrap();
+            assert!(matches!(answer, UA::Reached(UR::Removed { .. })));
+        }
+    }
+    let old_remove = unignore_destination(&harness.socket, &name, &u1).unwrap();
+    assert!(matches!(old_remove, UA::Reached(UR::Superseded { .. })));
+    let old_add = ignore_destination(&harness.socket, &refusal_id, &name, &r1).unwrap();
+    assert!(matches!(old_add, IA::Reached(IR::Superseded { .. })));
+    let old_remove2 = unignore_destination(&harness.socket, &name, &u2).unwrap();
+    assert!(matches!(old_remove2, UA::Reached(UR::Superseded { .. })));
+    let current_retry = ignore_destination(&harness.socket, &refusal_id, &name, &r3).unwrap();
+    assert!(matches!(
+        current_retry,
+        IA::Reached(IR::AlreadyApplied { .. })
+    ));
+    // U == active mark's record id is Superseded and keeps the active mark.
+    let remove_active_id = unignore_destination(&harness.socket, &name, &r3).unwrap();
+    assert!(matches!(
+        remove_active_id,
+        UA::Reached(UR::Superseded { .. })
+    ));
+    let fresh_on_active =
+        ignore_destination(&harness.socket, &refusal_id, &name, &s_rid(9)).unwrap();
+    assert!(matches!(
+        fresh_on_active,
+        IA::Reached(IR::AlreadyPresent { ref record_id, .. }) if record_id == r3.as_str()
+    ));
+    assert!(
+        harness
+            .live
+            .with_session(|session| session.session_ignores().active_record(&name).cloned())
+            == Some(r3.clone())
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_v5_strict_requests_and_v4_rejection() {
+    let (harness, _id, refusal_id) = s_harness_with_refusal("s3.example").await;
+    let mut client = Client::connect(&harness.socket).await;
+    // v4 cannot reach v5 session ignore.
+    client
+        .send(&format!(
+            "{{\"v\":4,\"op\":\"ignore\",\"id\":\"{}\",\"destination\":\"s3.example\",\"record_id\":\"{}\"}}",
+            refusal_id.as_str(),
+            s_rid(1).as_str()
+        ))
+        .await;
+    assert!(matches!(
+        client.reply().await,
+        Reply::Error { code, .. } if code == "bad-request"
+    ));
+    drop(client);
+    // v5 rejects unknown fields, bad destination spelling, bad record id, bad id.
+    for line in [
+        format!(
+            "{{\"v\":5,\"op\":\"ignore\",\"id\":\"{}\",\"destination\":\"s3.example\",\"record_id\":\"{}\",\"extra\":1}}",
+            refusal_id.as_str(),
+            s_rid(1).as_str()
+        ),
+        format!(
+            "{{\"v\":5,\"op\":\"ignore\",\"id\":\"{}\",\"destination\":\"S3.example\",\"record_id\":\"{}\"}}",
+            refusal_id.as_str(),
+            s_rid(1).as_str()
+        ),
+        format!(
+            "{{\"v\":5,\"op\":\"ignore\",\"id\":\"{}\",\"destination\":\"s3.example\",\"record_id\":\"abcd\"}}",
+            refusal_id.as_str()
+        ),
+        "{\"v\":5,\"op\":\"ignore\",\"id\":\"nothex\",\"destination\":\"s3.example\",\"record_id\":\"01010101010101010101010101010101\"}".to_owned(),
+    ] {
+        let mut client = Client::connect(&harness.socket).await;
+        client.send(&line).await;
+        match client.reply().await {
+            Reply::Error { v, code, .. } => {
+                assert_eq!(code, "bad-request");
+                assert_eq!(v, 5);
+            }
+            other => panic!("expected bad-request v5, got {other:?}"),
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_v4_ignores_page_stays_tool_only_and_v5_lists_session_source() {
+    use crate::ignores::{AdoptedIgnore, IgnoredName, WireSource};
+    let declared = crate::ignores::DeclaredIgnores::for_tests(&[("s4.example", "build")]);
+    let harness = Harness::with_ignores(declared).await;
+    let mut dirty = false;
+    assert!(
+        harness
+            .live
+            .ingest(
+                &crate::refusal::tests::sni(1, "s4.example", 443),
+                &mut dirty,
+                BASE_MS
+            )
+            .is_some()
+    );
+    let id = s_row_id(&harness, "s4.example");
+    let refusal_id = crate::refusal::RefusalId::parse(&id).unwrap();
+    let name = s_name("s4.example");
+    // Declared name: ignore reports Declared and leaves the session table empty;
+    // apply a session mark on a second, undeclared row for the v5 session source.
+    let declared_answer =
+        crate::session_control::ignore_destination(&harness.socket, &refusal_id, &name, &s_rid(1))
+            .unwrap();
+    assert!(matches!(
+        declared_answer,
+        crate::session_control::SessionIgnoreAnswer::Reached(
+            crate::ignores::SessionIgnoreResult::Declared { .. }
+        )
+    ));
+    assert!(
+        harness
+            .live
+            .ingest(
+                &crate::refusal::tests::sni(2, "sess.example", 443),
+                &mut dirty,
+                BASE_MS + 1000
+            )
+            .is_some()
+    );
+    let session_id = s_row_id(&harness, "sess.example");
+    let session_refusal = crate::refusal::RefusalId::parse(&session_id).unwrap();
+    let applied = crate::session_control::ignore_destination(
+        &harness.socket,
+        &session_refusal,
+        &s_name("sess.example"),
+        &s_rid(2),
+    )
+    .unwrap();
+    assert!(matches!(
+        applied,
+        crate::session_control::SessionIgnoreAnswer::Reached(
+            crate::ignores::SessionIgnoreResult::Applied { .. }
+        )
+    ));
+    let session = SessionId::parse(SID).unwrap();
+    // Raw v4 page: tool-only, byte-identical contract shape.
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":4,\"op\":\"ignores\"}").await;
+    let Reply::Ignores { v, page } = client.reply().await else {
+        panic!("expected v4 ignores page");
+    };
+    assert_eq!(v, 4);
+    assert_eq!(page.generation, 0);
+    assert!(page.capabilities.is_empty());
+    let (rows, more): (Vec<AdoptedIgnore>, bool) =
+        page.checked(&session, None, 4).expect("v4 page accepted");
+    assert!(!more);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].sources(),
+        &[WireSource::Tool {
+            label: "build".to_owned(),
+            clipped: false
+        }]
+    );
+    // v5 page carries the session source (and the tool-only declared row).
+    let mut client = Client::connect(&harness.socket).await;
+    client.send("{\"v\":5,\"op\":\"ignores\"}").await;
+    let Reply::Ignores { v, page } = client.reply().await else {
+        panic!("expected v5 ignores page");
+    };
+    assert_eq!(v, 5);
+    let (rows, _) = page.checked(&session, None, 5).expect("v5 page accepted");
+    let names: Vec<&str> = rows.iter().map(|row| row.name().as_str()).collect();
+    assert_eq!(names, vec!["s4.example", "sess.example"]);
+    assert_eq!(
+        rows[1].sources(),
+        &[WireSource::Session {
+            record_id: s_rid(2).as_str().to_owned()
+        }]
+    );
+    let _ = IgnoredName::parse("s4.example").unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s5_close_mutations_gate_returns_ending_declared_still_declared() {
+    use crate::ignores::{DeclaredSource, SessionIgnoreResult as IR, SessionUnignoreResult as UR};
+    let mut declared = crate::ignores::DeclaredIgnores::default();
+    declared.insert_first_with_source(
+        &s_name("decl.example"),
+        "build",
+        DeclaredSource::user(PathBuf::from("/tmp/agent-vm-user.toml")),
+    );
+    let harness = Harness::with_ignores(declared).await;
+    let name = s_name("fresh.example");
+    let before = harness.live.snapshot();
+    let pub_before = harness.live.with_session(|session| session.pub_seq().0);
+    harness.live.close_mutations();
+    let result = harness.live.apply_session_ignore(&name, &s_rid(1), None);
+    assert_eq!(
+        result,
+        IR::Ending {
+            destination: "fresh.example".to_owned()
+        }
+    );
+    let removed = harness.live.remove_session_ignore(&name, &s_rid(2));
+    assert_eq!(
+        removed,
+        UR::Ending {
+            destination: "fresh.example".to_owned()
+        }
+    );
+    assert_eq!(harness.live.snapshot(), before);
+    assert_eq!(
+        harness.live.with_session(|session| session.pub_seq().0),
+        pub_before
+    );
+    // Declared precedence survives teardown.
+    let declared_result =
+        harness
+            .live
+            .apply_session_ignore(&s_name("decl.example"), &s_rid(3), None);
+    assert!(matches!(
+        declared_result,
+        IR::Declared { ref tool, ref source, .. }
+            if tool == "build" && source == "user:/tmp/agent-vm-user.toml"
+    ));
+    let declared_remove = harness
+        .live
+        .remove_session_ignore(&s_name("decl.example"), &s_rid(4));
+    assert!(matches!(
+        declared_remove,
+        UR::Declared { ref tool, ref source, .. }
+            if tool == "build" && source == "user:/tmp/agent-vm-user.toml"
+    ));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s9_declared_reply_carries_literal_source_path_from_launcher() {
+    use crate::ignores::{DeclaredSource, SessionIgnoreResult as IR, SessionUnignoreResult as UR};
+    let mut declared = crate::ignores::DeclaredIgnores::default();
+    declared.insert_first_with_source(
+        &s_name("home.example"),
+        "build",
+        DeclaredSource::user(PathBuf::from("/home/me/.config/agent-vm/config.toml")),
+    );
+    declared.insert_first_with_source(
+        &s_name("proj.example"),
+        "test",
+        DeclaredSource::project(PathBuf::from("/work/proj/agent-vm.toml")),
+    );
+    let harness = Harness::with_ignores(declared).await;
+    let mut dirty = false;
+    assert!(
+        harness
+            .live
+            .ingest(
+                &crate::refusal::tests::sni(1, "home.example", 443),
+                &mut dirty,
+                BASE_MS
+            )
+            .is_some()
+    );
+    let id = s_row_id(&harness, "home.example");
+    let refusal_id = crate::refusal::RefusalId::parse(&id).unwrap();
+    let answer = crate::session_control::ignore_destination(
+        &harness.socket,
+        &refusal_id,
+        &s_name("home.example"),
+        &s_rid(1),
+    )
+    .unwrap();
+    match answer {
+        crate::session_control::SessionIgnoreAnswer::Reached(IR::Declared {
+            tool, source, ..
+        }) => {
+            assert_eq!(tool, "build");
+            assert_eq!(source, "user:/home/me/.config/agent-vm/config.toml");
+        }
+        other => panic!("expected Declared, got {other:?}"),
+    }
+    let removed = crate::session_control::unignore_destination(
+        &harness.socket,
+        &s_name("proj.example"),
+        &s_rid(2),
+    )
+    .unwrap();
+    match removed {
+        crate::session_control::SessionUnignoreAnswer::Reached(UR::Declared {
+            tool,
+            source,
+            ..
+        }) => {
+            assert_eq!(tool, "test");
+            assert_eq!(source, "project:/work/proj/agent-vm.toml");
+        }
+        other => panic!("expected Declared, got {other:?}"),
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_client_ignores_falls_back_to_v4_on_older_launcher() {
+    // A scripted v4-only peer: v5 answers unsupported-version [1,2,3,4], v4
+    // answers the tool-only page.
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("v4.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let session = SessionId::parse(SID).unwrap();
+    let page = crate::ignores::IgnorePage {
+        session: session.clone(),
+        generation: 0,
+        capabilities: Vec::new(),
+        rows: vec![crate::ignores::WireIgnore {
+            name: "v4.example".to_owned(),
+            sources: vec![crate::ignores::WireSource::Tool {
+                label: "build".to_owned(),
+                clipped: false,
+            }],
+        }],
+        more: false,
+    };
+    let page_line = serde_json::to_string(&Reply::Ignores { v: 4, page }).unwrap();
+    let task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok(stream) = listener.accept().await.map(|(stream, _)| stream) else {
+                break;
+            };
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .unwrap();
+            let reply = if line.contains("\"v\":5") {
+                serde_json::to_string(&Reply::Error {
+                    v: 2,
+                    code: "unsupported-version".to_owned(),
+                    supported: Some(vec![1, 2, 3, 4]),
+                })
+                .unwrap()
+            } else {
+                page_line.clone()
+            };
+            let mut stream = reader.into_inner();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes())
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"\n")
+                .await
+                .unwrap();
+        }
+    });
+    let answer = ignores(&socket, &session).await.expect("v4 fallback");
+    let IgnoresAnswer::Adopted(rows) = answer else {
+        panic!("expected adopted rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name().as_str(), "v4.example");
+    task.await.unwrap();
+}
+
+/// #916 transport matrix: only a well-formed pre-apply error at the supported
+/// reply version is definitive; every post-write failure or wrong-version error
+/// is `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedMutationAnswer {
+    Reached,
+    Older,
+    Newer,
+    Unsupported,
+    Unreachable,
+    Unknown,
+}
+
+async fn scripted_mutation_answer(reply: Option<String>, unignore: bool) -> ExpectedMutationAnswer {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("m.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+        let mut stream = reader.into_inner();
+        if let Some(reply) = reply {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes()).await;
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    });
+    let name = s_name("x.example");
+    let record = s_rid(1);
+    let row = crate::refusal::RefusalId::parse("12345678").unwrap();
+    let answer = if unignore {
+        match unignore_destination(&socket, &name, &record).unwrap() {
+            crate::session_control::SessionUnignoreAnswer::Reached(_) => {
+                ExpectedMutationAnswer::Reached
+            }
+            crate::session_control::SessionUnignoreAnswer::Older => ExpectedMutationAnswer::Older,
+            crate::session_control::SessionUnignoreAnswer::Newer => ExpectedMutationAnswer::Newer,
+            crate::session_control::SessionUnignoreAnswer::Unsupported => {
+                ExpectedMutationAnswer::Unsupported
+            }
+            crate::session_control::SessionUnignoreAnswer::Unreachable => {
+                ExpectedMutationAnswer::Unreachable
+            }
+            crate::session_control::SessionUnignoreAnswer::Unknown => {
+                ExpectedMutationAnswer::Unknown
+            }
+        }
+    } else {
+        match ignore_destination(&socket, &row, &name, &record).unwrap() {
+            crate::session_control::SessionIgnoreAnswer::Reached(_) => {
+                ExpectedMutationAnswer::Reached
+            }
+            crate::session_control::SessionIgnoreAnswer::Older => ExpectedMutationAnswer::Older,
+            crate::session_control::SessionIgnoreAnswer::Newer => ExpectedMutationAnswer::Newer,
+            crate::session_control::SessionIgnoreAnswer::Unsupported => {
+                ExpectedMutationAnswer::Unsupported
+            }
+            crate::session_control::SessionIgnoreAnswer::Unreachable => {
+                ExpectedMutationAnswer::Unreachable
+            }
+            crate::session_control::SessionIgnoreAnswer::Unknown => ExpectedMutationAnswer::Unknown,
+        }
+    };
+    task.abort();
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s10_mutation_transport_matrix_classifies_wrong_version_as_unknown() {
+    let line = |reply: Reply| format!("{}\n", serde_json::to_string(&reply).unwrap());
+    let error = |v: u32, code: &str, supported: Option<Vec<u32>>| {
+        line(Reply::Error {
+            v,
+            code: code.to_owned(),
+            supported,
+        })
+    };
+    let mut cases: Vec<(Option<String>, ExpectedMutationAnswer)> = vec![
+        (None, ExpectedMutationAnswer::Unknown),
+        (
+            Some("not json\n".to_owned()),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(error(4, "bad-request", None)),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(error(4, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            ExpectedMutationAnswer::Older,
+        ),
+        (
+            Some(error(2, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            ExpectedMutationAnswer::Older,
+        ),
+        (
+            Some(error(2, "unsupported-version", Some(vec![1, 2, 3, 4, 6]))),
+            ExpectedMutationAnswer::Newer,
+        ),
+        (
+            Some(error(2, "unsupported-version", Some(vec![1, 2, 3, 4, 5]))),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(2, "bad-request", None)),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(error(5, "bad-request", None)),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            ExpectedMutationAnswer::Older,
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4, 6]))),
+            ExpectedMutationAnswer::Newer,
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4, 5]))),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(5, "unsupported-version", None)),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(5, "other-code", None)),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(line(Reply::Ignore {
+                v: 4,
+                result: crate::ignores::SessionIgnoreResult::Full {
+                    destination: "x.example".to_owned(),
+                    max: 64,
+                },
+            })),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(line(Reply::Unignore {
+                v: 4,
+                result: crate::ignores::SessionUnignoreResult::NotIgnored {
+                    destination: "x.example".to_owned(),
+                    generation: 0,
+                },
+            })),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(line(Reply::Ended { v: 5 })),
+            ExpectedMutationAnswer::Unknown,
+        ),
+    ];
+    for (reply, expected) in cases.clone() {
+        assert_eq!(
+            scripted_mutation_answer(reply.clone(), false).await,
+            expected,
+            "ignore reply {reply:?}"
+        );
+    }
+    let unignore_cases = vec![
+        (None, ExpectedMutationAnswer::Unknown),
+        (
+            Some(line(Reply::Unignore {
+                v: 5,
+                result: crate::ignores::SessionUnignoreResult::NotIgnored {
+                    destination: "x.example".to_owned(),
+                    generation: 0,
+                },
+            })),
+            ExpectedMutationAnswer::Reached,
+        ),
+        (
+            Some(error(4, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            ExpectedMutationAnswer::Older,
+        ),
+        (
+            Some(error(2, "unsupported-version", Some(vec![1, 2, 3, 4, 6]))),
+            ExpectedMutationAnswer::Newer,
+        ),
+        (
+            Some(error(2, "unsupported-version", Some(vec![1, 2, 3, 4, 5]))),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(2, "bad-request", None)),
+            ExpectedMutationAnswer::Unknown,
+        ),
+        (
+            Some(error(5, "bad-request", None)),
+            ExpectedMutationAnswer::Unsupported,
+        ),
+        (
+            Some(error(5, "unsupported-version", Some(vec![1, 2, 3, 4]))),
+            ExpectedMutationAnswer::Older,
+        ),
+        (
+            Some(line(Reply::Ignore {
+                v: 5,
+                result: crate::ignores::SessionIgnoreResult::Full {
+                    destination: "x.example".to_owned(),
+                    max: 64,
+                },
+            })),
+            ExpectedMutationAnswer::Unknown,
+        ),
+    ];
+    for (reply, expected) in unignore_cases {
+        assert_eq!(
+            scripted_mutation_answer(reply.clone(), true).await,
+            expected,
+            "unignore reply {reply:?}"
+        );
+    }
+    let missing = tempfile::tempdir().unwrap().path().join("missing.sock");
+    let name = s_name("x.example");
+    let record = s_rid(1);
+    let row = crate::refusal::RefusalId::parse("12345678").unwrap();
+    assert!(matches!(
+        ignore_destination(&missing, &row, &name, &record).unwrap(),
+        crate::session_control::SessionIgnoreAnswer::Unreachable
+    ));
+    assert!(matches!(
+        unignore_destination(&missing, &name, &record).unwrap(),
+        crate::session_control::SessionUnignoreAnswer::Unreachable
+    ));
+    cases.clear();
+}
+
 // ---------------------------------------------------------------------------
 // #875: protocol v5 and classified revoke clients
 // ---------------------------------------------------------------------------

@@ -2364,6 +2364,71 @@ mod tests {
         }
     }
 
+    /// Ignore/unignore accept their documented scope flags; record-id stays
+    /// internal and `--project`/`--session-only` remain mutually exclusive.
+    #[test]
+    fn access_ignore_and_unignore_scope_flags() {
+        let _env = crate::test_env::guard();
+        use clap::Parser as _;
+        for argv in [
+            vec!["agent-vm", "access", "ignore", "abcdef01", "--project"],
+            vec!["agent-vm", "access", "unignore", "x.example", "--project"],
+            vec![
+                "agent-vm",
+                "access",
+                "unignore",
+                "x.example",
+                "--session-only",
+            ],
+        ] {
+            Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|error| panic!("{argv:?} must parse: {error}"));
+        }
+        for argv in [
+            vec!["agent-vm", "access", "ignore", "abcdef01", "--session-only"],
+            vec![
+                "agent-vm",
+                "access",
+                "ignore",
+                "abcdef01",
+                "--record-id",
+                "aa",
+            ],
+            vec![
+                "agent-vm",
+                "access",
+                "unignore",
+                "x.example",
+                "--record-id",
+                "aa",
+            ],
+        ] {
+            let error = Cli::try_parse_from(argv.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{argv:?} must be refused"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{argv:?}: {error}"
+            );
+        }
+        let conflict = Cli::try_parse_from([
+            "agent-vm",
+            "access",
+            "unignore",
+            "x.example",
+            "--project",
+            "--session-only",
+        ])
+        .err()
+        .expect("the two scopes conflict");
+        assert_eq!(
+            conflict.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{conflict}"
+        );
+    }
+
     /// The published reference is the only place a new flag becomes findable.
     ///
     /// Every long option clap accepts, on any command and at any depth, must be

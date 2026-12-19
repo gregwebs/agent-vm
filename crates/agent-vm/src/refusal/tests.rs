@@ -2781,6 +2781,7 @@ fn fixed_derivation_uses_exact_wait_dispositions_not_immediate() {
             row: id.clone(),
             coverage,
             state: announcement::ColdQuestionState::Visible,
+            enter_accepted: false,
             deadline: Some(now),
         });
     let prompt = s
@@ -3935,6 +3936,7 @@ fn never_mutable_does_not_enter_projection() {
             row: other_id.clone(),
             coverage,
             state: ColdQuestionState::Visible,
+            enter_accepted: false,
             deadline: None,
         });
     let payload = active.cut(Surface::Hint, &hostname("unrelated.example"));
@@ -4288,7 +4290,7 @@ fn cold_declared_mixed_reports_retention_and_derivation_cost() {
         assert!(matches!(
             &ignored_entry.presentation,
             RowPresentation::Quiet {
-                reason: QuietReason::AllExcluded,
+                reason: QuietReason::Ignored,
                 ..
             }
         ));
@@ -4744,7 +4746,7 @@ fn presentation_exact_per_revision_buffered_snapshots_and_versions() {
         assert!(matches!(
             &blocked_entry.presentation,
             RowPresentation::Quiet {
-                reason: QuietReason::AllExcluded,
+                reason: QuietReason::Ignored,
                 ..
             }
         ));
@@ -7647,4 +7649,409 @@ fn reader_progress_is_surface_and_owner_pointer_bound_and_preserves_unread() {
             panic!("owner-pointer mismatch must be typed incomplete")
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// #916: session-only ignore/unignore, admission path 3, surface floors
+// ---------------------------------------------------------------------------
+
+fn rec_id(seed: u8) -> crate::ignores::RecordId {
+    crate::ignores::RecordId::parse(&format!("{seed:02x}").repeat(16)).unwrap()
+}
+
+fn ign(name: &str) -> crate::ignores::IgnoredName {
+    crate::ignores::IgnoredName::parse(name).unwrap()
+}
+
+#[test]
+fn a1_no_declared_no_mutable_mark_fast_path_admits_oversize_with_zero_guard_calls() {
+    let _guard = announcement::counter_test_window();
+    let mut session = session();
+    let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
+    let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
+    let probes_before = announcement::counters::ADMISSION_MUTABLE_PROBES.get();
+    let (update, ingested) = session
+        .ingest_attempt(&sni(1, &name, 443))
+        .expect("an admitted oversized fast-path row still publishes");
+    assert!(
+        announcement::counters::ENCODER_GUARD_CALLS.get() == guard_before,
+        "path 2 must not encode or bump the guard counter"
+    );
+    assert_eq!(
+        announcement::counters::ADMISSION_MUTABLE_PROBES.get(),
+        probes_before,
+        "path 2 must not derive mutable eligibility, reparse names or probe floors"
+    );
+    assert!(update.entry.is_some());
+    assert!(matches!(ingested, Ingested::Announced(_)));
+    assert_eq!(session.snapshot().lost, 0);
+    assert_eq!(session.snapshot().entries.len(), 1);
+
+    // Positive control: after a mutable mark enters, the same ingest path does
+    // probe mutable eligibility and the counter records it.
+    session.apply_session_ignore(&ign("x.example"), &rec_id(9), None);
+    let probes_marked = announcement::counters::ADMISSION_MUTABLE_PROBES.get();
+    session.ingest(&sni(2, "y.example", 443));
+    assert!(
+        announcement::counters::ADMISSION_MUTABLE_PROBES.get() > probes_marked,
+        "path 3 probes mutable ignore state"
+    );
+}
+
+#[test]
+fn a2_declared_ignores_keep_the_895_guard_unchanged() {
+    let _guard = announcement::counter_test_window();
+    let mut session = session_with_ignores(&[("x.example", "build")]);
+    let name = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
+    let guard_before = announcement::counters::ENCODER_GUARD_CALLS.get();
+    let (update, ingested) = session
+        .ingest_attempt(&sni(1, &name, 443))
+        .expect("a rejected row still publishes lost");
+    assert!(update.entry.is_none());
+    assert!(matches!(ingested, Ingested::Announced(_)));
+    assert_eq!(session.snapshot().lost, 1);
+    assert!(session.snapshot().entries.is_empty());
+    assert_eq!(
+        announcement::counters::ENCODER_GUARD_CALLS.get(),
+        guard_before + 1
+    );
+}
+
+#[test]
+fn a3_path3_marked_proposal_and_aggregate_update_accounting() {
+    // Seed once from an oversized fast-path row, then mark that row's floor and
+    // reject an oversized update without new history/ordinal.
+    let mut session = session();
+    let big = name_for_encoded_size(443, MAX_ENCODED_ENTRY_BYTES + 1);
+    session.ingest(&sni(1, &big, 443));
+    let row_id = session.snapshot().entries[0].id.clone();
+    let big_len = serde_json::to_vec(&session.snapshot().entries[0])
+        .unwrap()
+        .len() as u64;
+    let (result, event) = session.apply_session_ignore(&ign("other.example"), &rec_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(event.is_some());
+    assert_eq!(session.retained_encoded_bytes, Some(big_len));
+    session
+        .book_mut()
+        .unwrap()
+        .ignore_floors
+        .entry((announcement::Surface::Desktop, row_id.clone()))
+        .or_default()
+        .name = Some(Ordinal(1));
+    let (update, _) = session.ingest_attempt(&sni(2, &big, 443)).unwrap();
+    assert!(update.entry.is_none());
+    assert_eq!(session.snapshot().lost, 1);
+    assert_eq!(session.attempts().get(&row_id).unwrap().records.len(), 1);
+
+    // Aggregate budget: unmarked proposal over the budget is refused; within it
+    // is admitted and retained accounting is exact.
+    let mut budget = self::session();
+    let (result, _) = budget.apply_session_ignore(&ign("other.example"), &rec_id(2), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    budget.retained_encoded_bytes = Some(MAX_RETAINED_ENTRY_BYTES as u64 - 10);
+    let (update, _) = budget
+        .ingest_attempt(&sni(1, "small.example", 443))
+        .unwrap();
+    assert!(update.entry.is_none(), "over the aggregate budget");
+    assert_eq!(budget.snapshot().lost, 1);
+    budget.retained_encoded_bytes = Some(MAX_RETAINED_ENTRY_BYTES as u64 - 1000);
+    budget.ingest(&sni(2, "small.example", 443));
+    assert_eq!(budget.snapshot().entries.len(), 1);
+    let row = budget.snapshot().entries[0].clone();
+    let old_len = serde_json::to_vec(&row).unwrap().len() as u64;
+    let retained_after_insert = budget.retained_encoded_bytes.unwrap();
+    assert_eq!(
+        retained_after_insert,
+        MAX_RETAINED_ENTRY_BYTES as u64 - 1000 + old_len
+    );
+
+    // Update accounting: retained - old + candidate (no double count). An
+    // update growing the row past the budget is refused; a smaller one is exact.
+    budget.retained_encoded_bytes = Some(MAX_RETAINED_ENTRY_BYTES as u64);
+    let mut grown = sni(3, "small.example", 443);
+    if let NetworkLogEvent::Refusal(refusal) = &mut grown.event {
+        refusal.revision = u64::MAX;
+    }
+    let (update, _) = budget.ingest_attempt(&grown).unwrap();
+    assert!(update.entry.is_none(), "update past the aggregate budget");
+    assert_eq!(budget.snapshot().lost, 2);
+    budget.retained_encoded_bytes = Some(MAX_RETAINED_ENTRY_BYTES as u64 - 1000);
+    budget.ingest(&grown);
+    let new_row = budget.snapshot().entries[0].clone();
+    let new_len = serde_json::to_vec(&new_row).unwrap().len() as u64;
+    assert!(new_len > old_len);
+    assert_eq!(
+        budget.retained_encoded_bytes,
+        Some(MAX_RETAINED_ENTRY_BYTES as u64 - 1000 - old_len + new_len)
+    );
+}
+
+#[test]
+fn a4_mutable_mark_activation_seeds_book_and_retained_bytes_once() {
+    let _guard = announcement::counter_test_window();
+    let mut session = session();
+    session.ingest(&sni(1, "x.example", 443));
+    assert!(!session.projection_active());
+    let encoded = serde_json::to_vec(&session.snapshot().entries[0])
+        .unwrap()
+        .len() as u64;
+    let imports_before = announcement::counters::COLD_IMPORT_ATTEMPTS.get();
+    let (result, event) = session.apply_session_ignore(&ign("x.example"), &rec_id(3), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(event.is_some());
+    assert!(session.projection_active());
+    assert_eq!(session.retained_encoded_bytes, Some(encoded));
+    let imports_after = announcement::counters::COLD_IMPORT_ATTEMPTS.get();
+    let (result, _) = session.apply_session_ignore(&ign("y.example"), &rec_id(4), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert_eq!(session.retained_encoded_bytes, Some(encoded));
+    assert_eq!(
+        announcement::counters::COLD_IMPORT_ATTEMPTS.get(),
+        imports_after,
+        "a second ignore does not re-import"
+    );
+    let _ = imports_before;
+    let removed = session.remove_session_ignore(&ign("x.example"), &rec_id(5));
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    assert!(session.projection_active());
+    assert!(session.book().unwrap().ignore_floors.contains_key(&(
+        announcement::Surface::Desktop,
+        session.snapshot().entries[0].id.clone()
+    )));
+}
+
+#[test]
+fn a6_unignore_does_not_resurrect_cancelled_attempts_and_next_attempt_is_owed() {
+    use announcement::{AttemptState, ExcludeReason, QuietReason, RowPresentation, Surface};
+    let mut session = session();
+    session.ingest(&sni(1, "x.example", 443));
+    let id = session.snapshot().entries[0].id.clone();
+    session.apply_session_ignore(&ign("x.example"), &rec_id(1), None);
+    assert!(matches!(
+        session
+            .surface_presentation(Surface::Desktop, &id)
+            .unwrap()
+            .presentation,
+        RowPresentation::Quiet {
+            reason: QuietReason::Ignored,
+            ..
+        }
+    ));
+    let removed = session.remove_session_ignore(&ign("x.example"), &rec_id(2));
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    session.ingest(&sni(2, "x.example", 443));
+    let book = session.book().unwrap();
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(1))),
+        Some(AttemptState::Excluded {
+            reason: ExcludeReason::Ignore
+        })
+    ));
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+        Some(AttemptState::Owed { .. })
+    ));
+    let presentation = &session
+        .surface_presentation(Surface::Desktop, &id)
+        .unwrap()
+        .presentation;
+    let RowPresentation::Presented(presented) = presentation else {
+        panic!("new attempt after unignore is presented: {presentation:?}");
+    };
+    assert_eq!(presented.row.count, 1);
+    assert_eq!(presented.witness_ordinal, Ordinal(2));
+    assert_eq!(session.raw_entry_by_id(&id).unwrap().count, 2);
+}
+
+#[test]
+fn a8_session_ignore_never_changes_raw_ignored_mark_or_log_bytes() {
+    let mut session = session();
+    session.ingest(&sni(1, "x.example", 443));
+    let before = serde_json::to_vec(&session.snapshot()).unwrap();
+    let rev_before = session.snapshot().rev;
+    let (result, _) = session.apply_session_ignore(&ign("x.example"), &rec_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let after = serde_json::to_vec(&session.snapshot()).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(session.snapshot().rev, rev_before);
+    assert!(session.snapshot().entries[0].ignored.is_none());
+}
+
+#[test]
+fn a9_mixed_http_first_later_sni_row_excludes_only_name_lane() {
+    use announcement::{AttemptState, ExcludeReason, RowPresentation, Surface};
+    let mut session = session();
+    session.ingest(&refusal(
+        1,
+        RefusalSite::HttpAuthority,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "198.51.100.7",
+        Some(443),
+        Some("x.example"),
+        NameSource::HttpHost,
+        2,
+    ));
+    session.ingest(&sni(2, "x.example", 443));
+    assert_eq!(session.snapshot().entries.len(), 1);
+    let id = session.snapshot().entries[0].id.clone();
+    assert_eq!(
+        session
+            .ignorable_name_for_row(&id, &ign("x.example"))
+            .unwrap()
+            .as_str(),
+        "x.example"
+    );
+    let (result, _) = session.apply_session_ignore(&ign("x.example"), &rec_id(1), Some(&id));
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let book = session.book().unwrap();
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(1))),
+        Some(AttemptState::Owed { .. })
+    ));
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+        Some(AttemptState::Excluded {
+            reason: ExcludeReason::Ignore
+        })
+    ));
+    let presentation = &session
+        .surface_presentation(Surface::Desktop, &id)
+        .unwrap()
+        .presentation;
+    let RowPresentation::Presented(presented) = presentation else {
+        panic!("plain HTTP survives as announced: {presentation:?}");
+    };
+    assert_eq!(presented.row.count, 1);
+    assert_eq!(presented.witness_ordinal, Ordinal(1));
+    session.remove_session_ignore(&ign("x.example"), &rec_id(2));
+    session.ingest(&sni(3, "x.example", 443));
+    let book = session.book().unwrap();
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(2))),
+        Some(AttemptState::Excluded {
+            reason: ExcludeReason::Ignore
+        })
+    ));
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(1))),
+        Some(AttemptState::Owed { .. })
+    ));
+    assert!(matches!(
+        book.states.get(&(Surface::Desktop, id.clone(), Ordinal(3))),
+        Some(AttemptState::Owed { .. })
+    ));
+}
+
+#[test]
+fn a12_session_ignore_does_not_touch_declared_set_or_raw_ignored_count() {
+    let mut session = session_with_ignores(&[("x.example", "build")]);
+    session.ingest(&sni(1, "x.example", 443));
+    let id = session.snapshot().entries[0].id.clone();
+    let mark_before = session.raw_entry_by_id(&id).unwrap().ignored.clone();
+    assert_eq!(mark_before.as_ref().unwrap().tool, "build");
+    let (result, event) = session.apply_session_ignore(&ign("x.example"), &rec_id(1), Some(&id));
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Declared { ref tool, ref source, .. }
+            if tool == "build" && source == "built-in"
+    ));
+    assert!(event.is_none());
+    assert!(!session.session_ignores().ever_entered());
+    let mark_after = session.raw_entry_by_id(&id).unwrap().ignored.clone();
+    assert_eq!(mark_before, mark_after);
+    let removed = session.remove_session_ignore(&ign("x.example"), &rec_id(2));
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Declared { .. }
+    ));
+    assert!(!session.session_ignores().ever_entered());
+}
+
+#[test]
+fn a13_plain_http_only_resumed_fallback_and_overflow_policy() {
+    let http = refusal(
+        1,
+        RefusalSite::HttpAuthority,
+        RefusalLayer::Tenant,
+        Protocol::Tcp,
+        "198.51.100.7",
+        Some(443),
+        Some("x.example"),
+        NameSource::HttpHost,
+        2,
+    );
+    let mut live = session();
+    live.ingest(&http);
+    let id = live.snapshot().entries[0].id.clone();
+    let (result, event) = live.apply_session_ignore(&ign("x.example"), &rec_id(1), Some(&id));
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::NotIgnorable { .. }
+    ));
+    assert!(event.is_none());
+    assert!(!live.projection_active());
+    assert_eq!(live.snapshot().entries[0].ignored, None);
+
+    // Resumed/cold row with no attempt history uses row facts and rejects plain HTTP.
+    let resumed = SessionRefusals::resume(live.snapshot());
+    assert!(
+        resumed
+            .ignorable_name_for_row(&id, &ign("x.example"))
+            .is_err()
+    );
+
+    // Overflowed row: the eligible Name-lane 65th record may be the dropped one,
+    // so the row's destination name is accepted while another name is not.
+    let mut overflowed = session();
+    for offset in 1..=65 {
+        overflowed.ingest(&refusal(
+            offset,
+            RefusalSite::HttpAuthority,
+            RefusalLayer::Tenant,
+            Protocol::Tcp,
+            "198.51.100.7",
+            Some(443),
+            Some("x.example"),
+            NameSource::HttpHost,
+            2,
+        ));
+    }
+    let oid = overflowed.snapshot().entries[0].id.clone();
+    assert!(overflowed.attempts().get(&oid).unwrap().overflow);
+    assert!(
+        overflowed
+            .ignorable_name_for_row(&oid, &ign("x.example"))
+            .is_ok()
+    );
+    assert!(
+        overflowed
+            .ignorable_name_for_row(&oid, &ign("y.example"))
+            .is_err()
+    );
 }

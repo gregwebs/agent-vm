@@ -95,8 +95,12 @@ Built-in commands:
 `access` subcommands: `allow <ID> [--project] [--session ID]` allows one refused
 destination; `allowances [--session ID]` lists project and session allowances;
 `egress [--session ID]` shows what a running session may reach now; `ignores
-[--session ID]` lists the destinations running sessions ignore; `revoke
-<DESTINATION> [--project] [--session-only] [--session ID]` removes an allowance.
+[--session ID]` lists the destinations running sessions ignore; `ignore <ID>
+[--session ID] [--project]` stops announcing one refused destination for this
+session (in memory) and with `--project` also records it for this project;
+`unignore <DESTINATION> [--session ID] [--project|--session-only]` removes a
+session mark and/or project record; `revoke <DESTINATION> [--project]
+[--session-only] [--session ID]` removes an allowance.
 
 `config` subcommands: `show` prints the effective configuration; `diff
 [SOURCE...]` prints how pinned files changed (a source name, or `:dockerfile`
@@ -1226,13 +1230,24 @@ access allowances` lists the records. Details:
 ### Seeing what a session ignores
 
 `agent-vm access ignores [--session ID]` lists the destinations a running
-launch **adopted** from `ignore_egress`: one row per session, source and name,
-with the ports an applied grant already covers marked `moot`. It reads adoption,
-not inference — a name is listed even before anything refused it — and it is
-read-only: it opens no allowance store, writes no ignore record and changes
-nothing. Without `--session` it reports the sessions it can observe, and says so:
-a launch with neither a control socket nor a retained heartbeat is invisible, and
-a partial discovery exits 1 rather than claiming a complete answer. Details:
+launch **adopted** from `ignore_egress`, the project ignore store
+(`SOURCE=project`, `ADOPTION=adopted`) or `access ignore` (`SOURCE=session`,
+`ADOPTION=session`): one row per session, source and name, with the ports an
+applied grant already covers marked `moot`. The project join is exact by
+`record_id`: a store row the session did not adopt is `not adopted (next launch)`,
+a store row removed while a session still holds it is `adopted (forgotten in
+store; still in force)`, an unreadable store is `adopted (store unknown)`, and
+an unconfigured store is `not applicable`. `agent-vm access ignore <ID>
+[--project]` adds a session mark and, with `--project`, records it in
+`~/.config/agent-vm/ignores.json` for every next launch of the project after the
+launcher validates the row. `agent-vm access unignore <DESTINATION>` removes
+both the session mark and the project record; `--project` removes only the
+project record and `--session-only` only the session mark. None changes
+effective egress, the assembled network policy or `allowances.json`. A damaged
+or unreadable store is named once, not applied, and never rewritten. Without
+`--session` the report covers the sessions it can observe, and says so: a launch
+with neither a control socket nor a retained heartbeat is invisible, and a
+partial discovery exits 1 rather than claiming a complete answer. Details:
 [Refusals](docs/operations/refusals.md#seeing-what-a-running-session-ignored).
 
 ## Environment variables
@@ -1321,7 +1336,13 @@ and from the project log (`--session ID` narrows to one session; `--all`
 includes entries older than 24 hours). `access allow <ID> [--project]` allows
 one destination for that session, and for the project from then on with
 `--project`; `access revoke <DESTINATION>` removes an allowance. `access ignores`
-lists what running sessions ignore, before any refusal exists.
+lists what running sessions ignore, before any refusal exists. `access ignore
+<ID> [--project]` suppresses one refused destination's announcements for this
+session and, with `--project`, records it in the project ignore store for every
+next launch; `access unignore <DESTINATION> [--project|--session-only]` removes
+the session mark and/or project record. Declared ignores report their config file
+path; an ignore never changes effective egress, and an outcome that could not be
+confirmed says so and advises a fresh re-run.
 
 A direct command launched on a terminal is asked about each refusal in place;
 elsewhere the launch prints the refusal and exits. On macOS a refusal can also

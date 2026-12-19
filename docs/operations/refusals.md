@@ -223,6 +223,92 @@ What that changes, and what it does not:
   sessions lose their marks; the rows and their counts survive, and a running new
   build's live view is unaffected.
 
+#### Session and project ignore and unignore
+
+For a refusal already recorded, ignore its destination for this session, and
+with `--project` for every next launch of this project:
+
+```text
+agent-vm access ignore <ID> [--session ID] [--project]
+agent-vm access unignore <DESTINATION> [--session ID] [--project|--session-only]
+```
+
+`ignore` defaults to this session's in-memory mark; `--project` applies it to
+the session at once and records it in `~/.config/agent-vm/ignores.json` for
+every next launch in this project (any tool), after the launcher validates the
+row. `unignore` defaults to removing both the session mark and the project
+record; `--project` removes only the project record and `--session-only` removes
+only the live mark. Neither verb changes effective egress, the assembled network
+policy, or `allowances.json`. `ignore` accepts a refusal ID (the same ID and
+`--session` disambiguation as `access allow`) and derives the canonical hostname
+from the row; invalid rows and plain-HTTP-only rows are refused
+(`NotIgnorable`, exit 1). A mixed HTTP-first/later-SNI row resolves to its
+eligible hostname attempt; only Name-lane attempts are excluded and plain HTTP
+stays announced.
+
+**Project store contract.** The store is version 1 JSON, keyed by the project
+path's SHA-256 (`project::digest_hex_of`) with the absolute `path` as its
+preimage, at most 4,096 records and 1 MiB, unique by `(project, canonical name)`,
+with fresh 32-hex `record_id` values and nonnegative display-only timestamps. A
+read uses a nonblocking no-follow descriptor, classifies version before size,
+decodes bounded, retries a replaced descriptor to `Unsettled`, and is validated
+before filtering to this project. A write takes the separate `ignores.lock`,
+verifies the directory, re-reads the whole store under the lock, and replaces
+the file atomically at 0600. A damaged, untrusted, newer, unreadable or unsettled
+store is not applied, is named once, and is never rewritten; launches then
+announce every refusal from it. The CLI writes a project record only after the
+launcher accepts the row: invalid rows, older/newer/unsupported/ending/
+unreachable/unknown launcher outcomes and ended/socketless/no-socket sessions
+write nothing. If the store write fails after the session mark applies, the
+session mark stands, the store is unchanged, and the command exits 1. Removing a
+project record never changes a running session's adopted copy: that session
+keeps ignoring until relaunch.
+
+Side effects by reachable state (session mark / project store):
+
+| state | `ignore --project` | `unignore` (default) | `unignore --project` | `unignore --session-only` |
+|---|---|---|---|---|
+| reachable v5 launcher, accepted row | session applied, then record written | session removed, then record removed | record removed | session removed only |
+| already present / already applied | session unchanged, record written idempotently | session removed, record removed | record removed | session removed only |
+| invalid row, not ignorable, full, declared, ending, superseded | no session change, no record written | no change | config/store untouched | no change |
+| older / newer / unsupported launcher | no record written | no store change (session outcome refused) | record removed independently | no store change |
+| unknown transport (post-write EOF/timeout) | no record written | no store change | record removed independently | no store change |
+| ended / socketless / no socket | no record written | store removed, session reported unconfirmed (exit 1) | record removed independently | session reported unconfirmed (exit 1) |
+| no active session | n/a (needs a live row) | record removed, no session change | record removed | no change (exit 0) |
+| store failure after session mutation | session mark stands, store bytes untouched, exit 1 | record failure reported, exit 1 | record failure reported, exit 1 | n/a |
+| damaged / unreadable / newer store | session mark may apply, record write refused, bytes untouched, exit 1 | record write refused, bytes untouched, exit 1 | record write refused, bytes untouched, exit 1 | n/a |
+
+A declared ignore (`[[tools]] ignore_egress`) is owned by its config file:
+`ignore` prints `already ignored by tool <tool> in <source>; nothing changed`
+(exit 0), and `unignore` exits 1 pointing at that tool's `ignore_egress` in that
+literal source path. The CLI stays offline; the source path comes from the
+launcher. `unignore` removes only a session mark; old excluded attempts stay
+excluded and the next refusal of that name is announced normally.
+
+A session ignore cancels only queued, not-yet-visible work made solely of named
+attempts. Commit boundaries: Hint — an owed ticket is cancelled unspent, a
+committed/claimed line is untouched. Prompt — a queued or pre-Enter question is
+cancelled (held bytes released, no decline signal); once the writer accepts the
+Enter frame the visible question stays answerable, and a close without answer
+maps ignored attempts to `Excluded{Ignore}`. Desktop — a staged pre-handoff post
+is cancelled with no `Post`; a sent Post is never cancelled, and on ack failure or
+timeout named attempts become `Excluded{Ignore}` without retry. A sent but
+unacknowledged Post therefore may already be showing: an acknowledged banner is
+kept as context with no `Remove`, excluded from later banners until a new refusal.
+
+Retry identity is a fresh `RecordId` per invocation; retrying an observed old
+record id after unignore/re-add is `Superseded` and never re-applies or removes a
+newer mark. Client transport outcomes: failure before any request byte is
+`Unreachable` (nothing changed); any post-write EOF/timeout/malformed or
+unrecognized reply is `Unknown` (`may have been applied`; re-running with a
+fresh record is safe). Only well-formed pre-apply errors are definitive
+refusals: `unsupported-version` is classified by its `supported` list regardless
+of the reply's `v` (older launchers answer at their own protocol version), and a
+v5 `bad-request` is `Unsupported`; a wrong-version `bad-request` is `Unknown`.
+Live mutations are refused while a session is ending. `--record-id` is internal
+and rejected by clap; `--project` and `--session-only` are accepted where
+documented and conflict on `unignore`.
+
 See [ADR-0088](../adr/0088-ignored-destinations.md), and
 [`ignore_egress`](../../USAGE.md#tools) for the field.
 
@@ -258,13 +344,28 @@ declaration (ignore_egress, folded at launch)   applied authority (the runtime)
                      ADOPTION + COVERAGE
 ```
 
-- **Adoption** is what the launch fixed before its first refusal. The tool label
-  is the **first declaring tool in fold order**, clipped visibly
-  (`tool agy (label clipped)`) when it has to be shortened, and a name two tools
-  ignore is still one destination under the first declarer. A config edit made
-  after the launch prepared changes nothing here: relaunch to change it. Two
-  launches can therefore give different answers, and naming one never imports the
-  other's sources.
+- **Adoption** is what a launch declared or adopted from the project store plus
+  its active session marks. Tool and session sources always print `adopted` and
+  `session`; the record id travels on the wire for fence validation and join
+  identity but is not displayed. Older v4 launchers fall back to the tool-only
+  page. The tool label is the **first declaring tool in fold order**, clipped
+  visibly (`tool agy (label clipped)`) when it has to be shortened, and a name
+  two tools ignore is still one destination under the first declarer. A config
+  edit made after the launch prepared changes nothing here: relaunch to change
+  it. Two launches can therefore give different answers, and naming one never
+  imports the other's sources.
+- **Project source join rules.** The launcher reports a `project` source with the
+  exact `record_id` it adopted at launch. The CLI joins that against the current
+  store by `(canonical name, record_id)`: the matching row is `adopted`; an
+  adopted record absent or replaced in the store is `adopted (forgotten in store;
+  still in force)`; a damaged, unreadable or newer store is `adopted (store
+  unknown)` with one warning naming the file; a store row this session did not
+  adopt (for example added after launch) is a `project` row marked `not adopted
+  (next launch)`; when no store is configured (`$HOME` unset) the join is `not
+  applicable` (`adopted (store not applicable)`). Tool and session sources never
+  use the store join. A tool's adoption of a name therefore never proves a newly
+  recorded project source was adopted, and a forgotten row still in force is
+  reported rather than omitted.
 - **Coverage** is that session's **applied** authority, per port. `moot: TLS port
   443` means the runtime holds an applied **hostname grant** for that name on TLS
   port 443, so an ignore has nothing of its own to act on there. `no applied name
@@ -307,11 +408,11 @@ launcher is still running. So:
   log.
 
 **Read-only.** Listing an ignore creates and changes nothing: no
-`allowances.json`, no `ignores.json`, no refusal snapshot, no assembled policy,
-and no VM, image, valid tool config or credential lookup is needed to run it. This
-release ships only the read; stopping announcements from a refusal ID, and
-remembering that choice per project, remain
-[#904](https://github.com/gregwebs/agent-vm/issues/904) itself.
+`allowances.json`, no new `ignores.json`, no refusal snapshot, no assembled
+policy, and no VM, image, valid tool config or credential lookup is needed to
+run it. It reads `ignores.json` only to join the project source; a damaged store
+is named once and never rewritten. `access ignore`/`access unignore` change only
+the live session marks and, when the project scope applies, the project store.
 
 ### Answering a refusal in the terminal
 

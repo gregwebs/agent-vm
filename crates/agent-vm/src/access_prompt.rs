@@ -60,6 +60,7 @@ pub(crate) mod vt;
 #[cfg(test)]
 pub(crate) mod prompt_test_gates {
     use crate::test_fixtures::gates::{SyncGate, SyncRegistry, arm_sync, hit_sync};
+    use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +71,28 @@ pub(crate) mod prompt_test_gates {
 
     static GATES: SyncRegistry<Point> = Mutex::new(Vec::new());
 
+    thread_local! {
+        static TARGET: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn thread_target() -> String {
+        format!("{:?}", std::thread::current().id())
+    }
+
     pub(crate) fn arm(point: Point) -> Arc<SyncGate> {
-        arm_sync(&GATES, point, None)
+        arm_sync(&GATES, point, Some(&thread_target()))
+    }
+
+    /// A worker thread spawned by the arming test carries its target.
+    pub(crate) fn set_thread_target(target: String) {
+        TARGET.with(|slot| *slot.borrow_mut() = Some(target));
     }
 
     pub(crate) fn hit(point: Point) {
-        hit_sync(&GATES, point, None);
+        let target = TARGET
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(thread_target);
+        hit_sync(&GATES, point, Some(&target));
     }
 }
 
@@ -153,6 +170,27 @@ impl Owner {
                 crate::refusal::announcement::StageOutcome::Staged
             )
         })
+    }
+
+    /// The writer accepted the Enter frame into its queue: mark it past the
+    /// pre-Enter ignore cancel boundary in the Book without promoting `Reserved`
+    /// to `Visible` (the write ack's first-frame gate still owns that).
+    pub(crate) fn enter_frame_accepted(&self, op: OpGen, fg: FrameGen) {
+        self.refusals.with_live(|session| {
+            if let Some(book) = session.book_mut() {
+                book.mark_enter_accepted(Surface::Prompt, op, fg);
+            }
+        });
+    }
+
+    /// Promote an already-reserved Prompt frame to `Visible` for a legacy
+    /// question that has no projection gate to call [`Self::first_frame`].
+    pub(crate) fn first_frame_written(&self, op: OpGen, fg: FrameGen) {
+        self.refusals.with_live(|session| {
+            if let Some(book) = session.book_mut() {
+                book.frame_written(Surface::Prompt, op, fg);
+            }
+        });
     }
 
     /// The first-frame raw/offer agreement gate: under the live lock,
@@ -265,6 +303,59 @@ impl Owner {
                 crate::notify::coalesce::CUT_BACKSTOP,
             );
         });
+    }
+
+    /// Prompt pre-Enter ignore cancel: covered Prompt staged attempts become
+    /// `Excluded { Ignore }` (never `Withdrawn`/`Owed`) and floor-aware release
+    /// returns unnamed survivors to `Owed`. No withdrawal receipt is recorded.
+    pub(crate) fn release_ignored_prompt(&self, row: &str, op: OpGen, coverage: &LaneSet) {
+        self.refusals.with_live(|session| {
+            if let Some(book) = session.book_mut() {
+                book.release_ignored_prompt(row, op, coverage);
+            }
+            let _ = session.refresh_affected_presentation(
+                Surface::Prompt,
+                row,
+                std::time::Instant::now(),
+                crate::notify::coalesce::CUT_BACKSTOP,
+            );
+        });
+    }
+
+    /// Release a closing Prompt op without withdrawal receipts: ignore-pending
+    /// named attempts become `Excluded { Ignore }`, unnamed survivors `Owed`.
+    pub(crate) fn release_prompt_op(&self, row: &str, op: OpGen) {
+        self.refusals.with_live(|session| {
+            if let Some(book) = session.book_mut() {
+                book.release_op(Surface::Prompt, op);
+            }
+            let _ = session.refresh_affected_presentation(
+                Surface::Prompt,
+                row,
+                std::time::Instant::now(),
+                crate::notify::coalesce::CUT_BACKSTOP,
+            );
+        });
+    }
+
+    /// Whether every Prompt attempt staged by `op` on `row` is named by the
+    /// ignore floor/pending flag or already `Excluded { Ignore }`.
+    pub(crate) fn prompt_op_solely_ignored(&self, row: &str, op: OpGen) -> bool {
+        self.refusals.with_live(|session| {
+            session
+                .book()
+                .is_some_and(|book| book.prompt_op_solely_ignored(row, op))
+        })
+    }
+
+    /// Remaining unnamed staged coverage for one Prompt op, for mixed-question
+    /// recomposition.
+    pub(crate) fn prompt_op_remaining_coverage(&self, row: &str, op: OpGen) -> Option<LaneSet> {
+        self.refusals.with_live(|session| {
+            session
+                .book()
+                .and_then(|book| book.prompt_op_remaining_coverage(row, op))
+        })
     }
 
     /// Stage the added coverage of a visible/queued redraw as `Reserved(fg)` and
@@ -963,8 +1054,12 @@ impl Prompt {
                         }
                     }
                 }
-                RowPresentation::Quiet { id, .. } => {
-                    self.relay.retire(id, now);
+                RowPresentation::Quiet { id, reason, .. } => {
+                    if *reason == crate::refusal::announcement::QuietReason::Ignored {
+                        self.relay.ignore_quiet(id, now);
+                    } else {
+                        self.relay.retire(id, now);
+                    }
                     changed = true;
                 }
                 RowPresentation::Incomplete { id, reason, .. } => {
@@ -1036,9 +1131,13 @@ impl Prompt {
                     }
                 }
             }
-            RowPresentation::Quiet { id, .. } => {
+            RowPresentation::Quiet { id, reason, .. } => {
                 self.presented_views.remove(id);
-                self.relay.retire(id, now);
+                if *reason == crate::refusal::announcement::QuietReason::Ignored {
+                    self.relay.ignore_quiet(id, now);
+                } else {
+                    self.relay.retire(id, now);
+                }
             }
             RowPresentation::Incomplete { id, reason, .. } => {
                 self.presented_views.remove(id);
@@ -1097,6 +1196,7 @@ impl Prompt {
             EventPayload::Update { raw, .. } => raw.rev,
             EventPayload::CutBatch { rev, .. } => rev.get(),
             EventPayload::Withdraw { rev, .. } => rev.get(),
+            EventPayload::IgnoreBatch { rev, .. } => rev.get(),
         };
         self.reader_rev = self.reader_rev.max(Revision(rev));
         self.reader_pub_seq = self.reader_pub_seq.max(event.pub_seq);
@@ -1130,6 +1230,12 @@ impl Prompt {
                     }
                     self.reconcile(now);
                 }
+            }
+            EventPayload::IgnoreBatch { changes, .. } => {
+                for change in changes {
+                    self.apply_row_change(change, now);
+                }
+                self.reconcile(now);
             }
         }
     }

@@ -13,12 +13,21 @@ and [ADR-0069](0069-in-terminal-access-prompt.md) (the prompt's transitions feed
 the banner's grace, and an answer is a submitted line). Builds on
 [ADR-0041](0041-single-binary-embedded-runtime.md), which is untouched.
 
-> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #915).** An
+> **Annotated by [ADR-0088](0088-ignored-destinations.md) (#895, #915, #916).** An
 > **ignored destination**'s refusal is never posted, and a banner that mixes an
 > ignored attempt with an unignored one counts only the announced attempts — the
 > same counts this ADR's prompt grace is keyed on. #915 adds exact per-attempt
 > coverage, operation generations and a frozen final carrier; see *Announcement
-> identities and final capture* below.
+> identities and final capture* below. #916 adds session ignore/unignore: a
+> Desktop `Staged{Visible}` attempt is staged for handoff and still cancellable
+> (`Excluded{Ignore}`) by an ignore arriving before the handoff fence, while only
+> `InFlight` after handoff is non-cancellable. A sent-but-unacknowledged Post that
+> fails or times out maps named attempts to `Excluded{Ignore}` (never retried) and
+> unnamed survivors back to owed; an acknowledged banner is kept as retained
+> context with no `Remove`, excluded from later payloads until a new `Presented`
+> clears retention. Mixed operations stay alive and recompose rather than cancel
+> whole; `QuietReason::Ignored` uses the pinned precedence `Incomplete > Cut >
+> Ignored > Settled > AllExcluded`.
 
 
 ## Context
@@ -190,6 +199,15 @@ Tokio:
   every 3 s while a guest retries a blocked host; an audible one would make the
   noise the operator is trying to be free of. `script/test/notifier-contract.sh`
   pins both source lines, since silence is not observable without a GUI session.
+
+**Session ignore and retained context (#916).** `NotifiedEntry.retained_context`
+holds historical visible banner context after an ignore: it is excluded from
+`ordered()`, `notified_ids()`, payload, `post()` coverage and ack settlement, and
+never issues a `Remove`; a retained-only state posts and removes nothing. A new
+`Presented` presentation for the same row clears retention and re-enters the
+banner normally. A pre-handoff ignore removes an unalerted entry instead of
+retaining phantom context. The driver's ignored path keeps context only when a
+Post was handed off or the entry was acknowledged.
 
 **Announcement identities and final capture (#915).** The coalescer's displayed
 count is not an attempt identity. For affected rows the owner supplies exact

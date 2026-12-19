@@ -40,8 +40,9 @@ mod mutations;
 #[cfg(test)]
 pub(crate) use client::list;
 pub(crate) use client::{
-    EgressAnswer, IgnoresAnswer, discover, discover_ignores, egress, grant, ignore_coverage,
-    ignores,
+    EgressAnswer, IgnoresAnswer, SessionIgnoreAnswer, SessionUnignoreAnswer, discover,
+    discover_ignores, egress, grant, ignore_coverage, ignore_destination, ignores,
+    unignore_destination,
 };
 pub(crate) use mutations::{RevokeAnswer, RevokeRecordAnswer, revoke_classified, revoke_record};
 
@@ -64,9 +65,12 @@ pub(crate) const CLIENT_READ_VERSION: u32 = 1;
 /// answers `unsupported-version`, which is how `access egress` reports a session
 /// it cannot ask.
 pub(crate) const EGRESS_VERSION: u32 = 3;
-/// The version `access ignores` asks for (#904 PR 1). Read-only: the page
-/// advertises no capability and the client must never infer one from `v: 4`.
+/// The version `access ignores` asks for at the old read-only contract
+/// (#904 PR 1). v4 pages carry tool sources only.
 pub(crate) const IGNORES_VERSION: u32 = 4;
+/// Session-only mutable ignore/unignore and the v5 `ignores` page with session
+/// sources (#916).
+pub(crate) const SESSION_IGNORE_VERSION: u32 = 5;
 /// The version of the private `revoke-record` operation: serialized project
 /// record deletion and live revoke under the controller's `op_lock`.
 pub(crate) const REVOKE_RECORD_VERSION: u32 = 5;
@@ -74,6 +78,7 @@ pub(crate) const REVOKE_RECORD_VERSION: u32 = 5;
 pub(crate) const REVOKE_RECORD_TIMEOUT: Duration = Duration::from_secs(75);
 /// Every version this build serves. `v: 2` adds `grant`, `revoke`, `allowances`;
 /// `v: 3` adds `egress`; `v: 4` adds the read-only `ignores` page; `v: 5` adds
+/// session-only `ignore`/`unignore` and the session-source `ignores` page, and
 /// the private `revoke-record` operation.
 const SUPPORTED_VERSIONS: &[u32] = &[1, 2, 3, 4, 5];
 
@@ -291,6 +296,7 @@ impl LiveSession {
     /// visible name if any later step unwinds or fails. A pre-handoff unwind
     /// guarantees that unlink only, not socket-last order relative to the outer
     /// image and credential resources.
+    #[cfg(test)]
     pub(crate) fn start_with(
         session: &ProjectSession,
         ignores: crate::ignores::DeclaredIgnores,
@@ -299,7 +305,24 @@ impl LiveSession {
             crate::effective_egress::EgressNarrowing,
         ),
     ) -> Self {
-        Self::start_with_probe(session, ignores, prepare, None)
+        Self::start_with_prepared(session, move || {
+            let (allowances, narrowing) = prepare();
+            (allowances, narrowing, ignores)
+        })
+    }
+
+    /// Like [`Self::start_with`], but the prepare closure returns the launch's
+    /// final ignore set: declared ignores plus adopted project-store records,
+    /// read after the socket is published with the allowance store.
+    pub(crate) fn start_with_prepared(
+        session: &ProjectSession,
+        prepare: impl FnOnce() -> (
+            Arc<crate::allowances::LiveAllowances>,
+            crate::effective_egress::EgressNarrowing,
+            crate::ignores::DeclaredIgnores,
+        ),
+    ) -> Self {
+        Self::start_with_probe(session, prepare, None)
     }
 
     #[cfg(test)]
@@ -313,17 +336,24 @@ impl LiveSession {
     ) -> (Self, ConnectionDropObserver) {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         (
-            Self::start_with_probe(session, ignores, prepare, Some(sender)),
+            Self::start_with_probe(
+                session,
+                move || {
+                    let (allowances, narrowing) = prepare();
+                    (allowances, narrowing, ignores)
+                },
+                Some(sender),
+            ),
             ConnectionDropObserver { receiver },
         )
     }
 
     fn start_with_probe(
         session: &ProjectSession,
-        ignores: crate::ignores::DeclaredIgnores,
         prepare: impl FnOnce() -> (
             Arc<crate::allowances::LiveAllowances>,
             crate::effective_egress::EgressNarrowing,
+            crate::ignores::DeclaredIgnores,
         ),
         probe: Option<ConnectionDropProbe>,
     ) -> Self {
@@ -335,7 +365,7 @@ impl LiveSession {
             socket: false,
         };
         let outcome = Self::bind_outcome(&path, info);
-        let (allowances, narrowing) = prepare();
+        let (allowances, narrowing, ignores) = prepare();
         match outcome {
             BindingOutcome::Published {
                 dir,
@@ -698,7 +728,11 @@ impl LiveSession {
         // refused after it — and the final record below can then only describe
         // acceptances the session actually made. The cost of taking the lock is
         // bounded by an in-flight runtime swap, which is the wait the operator's own
-        // `access allow` already has.
+        // `access allow` already has. The synchronous live lock closes session
+        // ignore mutations in the same step, before followers/drain/persist.
+        if let Some(live) = &self.live {
+            live.close_mutations();
+        }
         let mut settlement = SettlementAbandon {
             live: self,
             settled: false,
@@ -1064,6 +1098,9 @@ impl Drop for LiveSession {
     fn drop(&mut self) {
         self.finished.store(true, Ordering::SeqCst);
         self.abandon_attachment();
+        if let Some(live) = &self.live {
+            live.close_mutations();
+        }
         if let (Some(live), Some(persister)) = (&self.live, &self.persister) {
             // The final record, so a launch that never reaches a teardown still
             // leaves one that says the session ended. Not waited for: `Drop` may
@@ -1186,7 +1223,30 @@ struct PageRequest {
     after: Option<String>,
 }
 
-/// The lenient `op` peek that routes a `v: 4` line before [`Request`] sees it.
+/// A `v: 5` session ignore request (#916). Strict: a malformed line is
+/// `bad-request` rather than a relaxed shared decode.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IgnoreRequest {
+    v: u32,
+    op: String,
+    id: String,
+    destination: String,
+    record_id: String,
+}
+
+/// A `v: 5` session unignore request (#916).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnignoreRequest {
+    v: u32,
+    op: String,
+    destination: String,
+    record_id: String,
+}
+
+/// The lenient `op` peek that routes a `v: 4`/`v: 5` line before [`Request`]
+/// sees it.
 #[derive(Debug, Deserialize)]
 struct OpProbe {
     op: String,
@@ -1225,10 +1285,20 @@ pub(crate) enum Reply {
         v: u32,
         egress: crate::effective_egress::EffectiveEgress,
     },
-    /// An `ignores` answer (`v: 4`): one bounded page of adopted ignores.
+    /// An `ignores` answer (`v: 4` tool-only or `v: 5` with session sources).
     Ignores {
         v: u32,
         page: crate::ignores::IgnorePage,
+    },
+    /// A `v: 5` session ignore answer.
+    Ignore {
+        v: u32,
+        result: crate::ignores::SessionIgnoreResult,
+    },
+    /// A `v: 5` session unignore answer.
+    Unignore {
+        v: u32,
+        result: crate::ignores::SessionUnignoreResult,
     },
     /// A `v: 5` private `revoke-record` answer.
     RevokeRecord {
@@ -1269,6 +1339,8 @@ impl Reply {
             Reply::Allowances { .. } => "an allowances reply".to_owned(),
             Reply::Egress { .. } => "an egress reply".to_owned(),
             Reply::Ignores { .. } => "an ignores reply".to_owned(),
+            Reply::Ignore { .. } => "an ignore reply".to_owned(),
+            Reply::Unignore { .. } => "an unignore reply".to_owned(),
             Reply::RevokeRecord { .. } => "a revoke-record reply".to_owned(),
             Reply::Error { code, .. } => {
                 format!("an error reply (code {})", truncated(code, MAX_CAUSE_BYTES))
@@ -1478,22 +1550,27 @@ async fn handle_connection(
             _ => HandlerOp::Other,
         });
     }
-    if version == REVOKE_RECORD_VERSION
-        && serde_json::from_slice::<OpProbe>(&request)
-            .is_ok_and(|probe| probe.op == "revoke-record")
-    {
-        let reply = serve_revoke_record(&live, &allowances, version, &request).await;
-        let _ = write_reply(&mut writer, &reply).await;
-        return;
-    }
-    // `v: 4`'s `ignores` line has its own field set, so it is routed by a small
-    // `op` peek and decoded strictly on its own. Every other operation, including
-    // every inherited one at `v: 4`, still uses the shared `Request`.
-    if version >= IGNORES_VERSION
-        && serde_json::from_slice::<OpProbe>(&request).is_ok_and(|probe| probe.op == "ignores")
-    {
-        serve_ignores(&mut writer, &live, version, &request).await;
-        return;
+    // `revoke-record`, `ignores`, `ignore` and `unignore` have their own strict
+    // field sets and are routed by a small `op` peek before the shared
+    // `Request` decoder.
+    if let Ok(op_probe) = serde_json::from_slice::<OpProbe>(&request) {
+        if version == REVOKE_RECORD_VERSION && op_probe.op == "revoke-record" {
+            let reply = serve_revoke_record(&live, &allowances, version, &request).await;
+            let _ = write_reply(&mut writer, &reply).await;
+            return;
+        }
+        if version >= IGNORES_VERSION && op_probe.op == "ignores" {
+            serve_ignores(&mut writer, &live, version, &request).await;
+            return;
+        }
+        if version == SESSION_IGNORE_VERSION && op_probe.op == "ignore" {
+            serve_ignore(&mut writer, &live, &request).await;
+            return;
+        }
+        if version == SESSION_IGNORE_VERSION && op_probe.op == "unignore" {
+            serve_unignore(&mut writer, &live, &request).await;
+            return;
+        }
     }
     let Ok(request) = serde_json::from_slice::<Request>(&request) else {
         let _ = write_reply(&mut writer, &error("bad-request")).await;
@@ -1520,8 +1597,12 @@ async fn handle_connection(
         }
         // An operation is part of the version that introduced it and of every
         // later one, so `v: 1` cannot reach a `v: 2` operation, `v: 2` cannot
-        // reach the `v: 3` one and `v: 3` cannot reach the `v: 4` one.
-        (1, "grant" | "revoke" | "allowances" | "egress") | (2, "egress") | (3, "ignores") => {
+        // reach the `v: 3` one, `v: 3` cannot reach the `v: 4` one, and
+        // `v: 1..=4` cannot reach the `v: 5` session-ignore operations.
+        (1, "grant" | "revoke" | "allowances" | "egress")
+        | (2, "egress")
+        | (3, "ignores")
+        | (1..=4, "ignore" | "unignore") => {
             let _ = write_reply(&mut writer, &error("bad-request")).await;
         }
         (2..=5, "grant" | "revoke" | "allowances") => {
@@ -1610,8 +1691,86 @@ async fn serve_ignores(stream: &mut UnixStream, live: &LiveRefusals, version: u3
         },
     };
     // The page is copied under the ingest lock and encoded after it is released.
-    let page = live.ignore_page(after.as_ref());
+    let page = if version == SESSION_IGNORE_VERSION {
+        live.ignore_page_v5(after.as_ref())
+    } else {
+        live.ignore_page(after.as_ref())
+    };
     let _ = write_reply(stream, &Reply::Ignores { v: version, page }).await;
+}
+
+fn bad_request_v5() -> Reply {
+    Reply::Error {
+        v: SESSION_IGNORE_VERSION,
+        code: "bad-request".to_owned(),
+        supported: None,
+    }
+}
+
+async fn serve_ignore(stream: &mut UnixStream, live: &LiveRefusals, raw: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<IgnoreRequest>(raw) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    if request.v != SESSION_IGNORE_VERSION || request.op != "ignore" {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    }
+    let Some(refusal_id) = crate::refusal::RefusalId::parse(&request.id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let Some(record_id) = crate::ignores::RecordId::parse(&request.record_id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let name = match crate::ignores::IgnoredName::parse(&request.destination) {
+        Ok(name) if name.as_str() == request.destination => name,
+        _ => {
+            let _ = write_reply(stream, &bad_request_v5()).await;
+            return;
+        }
+    };
+    let result = live.apply_session_ignore(&name, &record_id, Some(refusal_id.as_str()));
+    let _ = write_reply(
+        stream,
+        &Reply::Ignore {
+            v: SESSION_IGNORE_VERSION,
+            result,
+        },
+    )
+    .await;
+}
+
+async fn serve_unignore(stream: &mut UnixStream, live: &LiveRefusals, raw: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<UnignoreRequest>(raw) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    if request.v != SESSION_IGNORE_VERSION || request.op != "unignore" {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    }
+    let Some(record_id) = crate::ignores::RecordId::parse(&request.record_id) else {
+        let _ = write_reply(stream, &bad_request_v5()).await;
+        return;
+    };
+    let name = match crate::ignores::IgnoredName::parse(&request.destination) {
+        Ok(name) if name.as_str() == request.destination => name,
+        _ => {
+            let _ = write_reply(stream, &bad_request_v5()).await;
+            return;
+        }
+    };
+    let result = live.remove_session_ignore(&name, &record_id);
+    let _ = write_reply(
+        stream,
+        &Reply::Unignore {
+            v: SESSION_IGNORE_VERSION,
+            result,
+        },
+    )
+    .await;
 }
 
 async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {

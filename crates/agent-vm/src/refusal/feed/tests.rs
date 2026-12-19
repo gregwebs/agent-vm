@@ -79,6 +79,7 @@ fn live_with_ignores(pairs: &[(&str, &str)]) -> Arc<LiveRefusals> {
             events: broadcast::channel(UPDATE_BUFFER).0,
             hint: Arc::new(announcement::HintGate::new()),
             owner_nonce: super::next_owner_nonce(),
+            mutations_closed: false,
         }),
     })
 }
@@ -2943,4 +2944,240 @@ fn hint_cut_matches_exact_canonical_lane_facts_not_changed_row_id() {
         };
         assert_eq!(armed, &http_ticket);
     });
+}
+
+// ---------------------------------------------------------------------------
+// #916: session ignore under the live lock — hint fence and raw-less event
+// ---------------------------------------------------------------------------
+
+fn s916_record_id(seed: u8) -> crate::ignores::RecordId {
+    crate::ignores::RecordId::parse(&format!("{seed:02x}").repeat(16)).unwrap()
+}
+
+fn s916_name(name: &str) -> crate::ignores::IgnoredName {
+    crate::ignores::IgnoredName::parse(name).unwrap()
+}
+
+#[test]
+fn h1_session_ignore_cancels_owed_hint_ticket_and_keeps_hint_available() {
+    let live = live();
+    let mut dirty = false;
+    assert!(matches!(
+        live.ingest(
+            &crate::refusal::tests::sni(1, "x.example", 443),
+            &mut dirty,
+            BASE_MS,
+        ),
+        Some(IngestOutcome::Announced(_))
+    ));
+    assert!(matches!(
+        live.hint_state(|gate| gate.phase.clone()),
+        announcement::HintPhase::Owed(_)
+    ));
+    let result = live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert_eq!(
+        live.hint_state(|gate| gate.phase.clone()),
+        announcement::HintPhase::Available,
+        "a cancelled uncommitted ticket is unspent"
+    );
+    let Some(IngestOutcome::Announced(ticket)) = live.ingest(
+        &crate::refusal::tests::sni(2, "y.example", 443),
+        &mut dirty,
+        BASE_MS + 1000,
+    ) else {
+        panic!("next non-ignored refusal arms a fresh hint ticket");
+    };
+    let (hint, lines) = Hint::capture_with_gate(live.hint_gate());
+    Arc::new(hint).fire_ticket(ticket.clone());
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("y.example"), "{lines:?}");
+    let (hint2, _) = Hint::capture_with_gate(live.hint_gate());
+    Arc::new(hint2).fire_ticket(ticket);
+    assert_eq!(lines.len(), 1);
+}
+
+#[test]
+fn h2_session_ignore_does_not_cancel_committed_hint() {
+    let live = live();
+    let mut dirty = false;
+    let Some(IngestOutcome::Announced(ticket)) = live.ingest(
+        &crate::refusal::tests::sni(1, "x.example", 443),
+        &mut dirty,
+        BASE_MS,
+    ) else {
+        panic!("first refusal is announced");
+    };
+    let (hint, lines) = Hint::capture_with_gate(live.hint_gate());
+    let hint = Arc::new(hint);
+    hint.fire_ticket(ticket);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    let result = live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(matches!(
+        live.hint_state(|gate| gate.phase.clone()),
+        announcement::HintPhase::Committed(_)
+    ));
+    assert_eq!(lines.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn h3_routed_hint_cancelled_before_generation_take_writes_no_bytes() {
+    let live = live();
+    let mut dirty = false;
+    let (hint, _lines) = Hint::capture_with_gate(live.hint_gate());
+    let hint = Arc::new(hint);
+    // Redirect before the first refusal fires: once armed the hint's gate counts
+    // as fired and redirect leaves it on stderr.
+    let route = hint.redirect();
+    let Some(IngestOutcome::Announced(ticket)) = live.ingest(
+        &crate::refusal::tests::sni(1, "x.example", 443),
+        &mut dirty,
+        BASE_MS,
+    ) else {
+        panic!("first refusal is announced");
+    };
+    hint.fire_ticket(ticket.clone());
+    let result = live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(route.take_generation(ticket.generation).is_none());
+    assert!(route.take_owed_line().is_none());
+    assert_eq!(
+        live.hint_state(|gate| gate.phase.clone()),
+        announcement::HintPhase::Available
+    );
+    let Some(IngestOutcome::Announced(next)) = live.ingest(
+        &crate::refusal::tests::sni(2, "y.example", 443),
+        &mut dirty,
+        BASE_MS + 1000,
+    ) else {
+        panic!("next refusal re-arms");
+    };
+    assert_eq!(
+        live.hint_state(|gate| gate.armed_generation()),
+        Some(next.generation)
+    );
+}
+
+#[test]
+fn h4_unignore_then_next_refusal_hints_once() {
+    let live = live();
+    let mut dirty = false;
+    assert!(
+        live.ingest(
+            &crate::refusal::tests::sni(1, "x.example", 443),
+            &mut dirty,
+            BASE_MS,
+        )
+        .is_some()
+    );
+    live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    let removed = live.remove_session_ignore(&s916_name("x.example"), &s916_record_id(2));
+    assert!(matches!(
+        removed,
+        crate::ignores::SessionUnignoreResult::Removed { .. }
+    ));
+    let Some(IngestOutcome::Announced(ticket)) = live.ingest(
+        &crate::refusal::tests::sni(2, "x.example", 443),
+        &mut dirty,
+        BASE_MS + 1000,
+    ) else {
+        panic!("next refusal after unignore is announced");
+    };
+    let (hint, lines) = Hint::capture_with_gate(live.hint_gate());
+    Arc::new(hint).fire_ticket(ticket);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn h5_ignore_on_claimed_hint_does_nothing() {
+    let live = live();
+    let mut dirty = false;
+    assert!(
+        live.ingest(
+            &crate::refusal::tests::sni(1, "x.example", 443),
+            &mut dirty,
+            BASE_MS,
+        )
+        .is_some()
+    );
+    live.hint_gate().with(|gate| gate.claim());
+    let result = live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    assert!(matches!(
+        live.hint_state(|gate| gate.phase.clone()),
+        announcement::HintPhase::Claimed
+    ));
+}
+
+#[test]
+fn a10_session_ignore_event_is_one_raw_less_ignore_batch_with_monotone_pub_seq() {
+    use crate::refusal::announcement::{EventPayload, Start, Surface};
+    let live = live();
+    let mut dirty = false;
+    live.ingest(
+        &crate::refusal::tests::sni(1, "x.example", 443),
+        &mut dirty,
+        BASE_MS,
+    );
+    let raw_before = serde_json::to_vec(&live.snapshot()).unwrap();
+    let (_read, mut reader) = live.subscribe_announcements(Surface::Desktop, Start::First);
+    let pub_before = live.with_session(|session| session.pub_seq().0);
+    let result = live.apply_session_ignore(&s916_name("x.example"), &s916_record_id(1), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Applied { .. }
+    ));
+    let event = reader.try_next().expect("one ignore event");
+    assert_eq!(event.pub_seq.0, pub_before + 1);
+    match event.payload {
+        EventPayload::IgnoreBatch {
+            record_id, changes, ..
+        } => {
+            assert_eq!(record_id, s916_record_id(1).as_str());
+            assert!(
+                changes
+                    .iter()
+                    .any(|change| change.surface == Surface::Desktop)
+            );
+        }
+        other => panic!("expected IgnoreBatch, got {other:?}"),
+    }
+    assert_eq!(serde_json::to_vec(&live.snapshot()).unwrap(), raw_before);
+    assert!(matches!(
+        reader.try_next(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Failed outcomes publish nothing.
+    let declared_live = live_with_ignores(&[("d.example", "build")]);
+    let (_read, mut reader) = declared_live.subscribe_announcements(Surface::Desktop, Start::First);
+    let pub_before = declared_live.with_session(|session| session.pub_seq().0);
+    let result =
+        declared_live.apply_session_ignore(&s916_name("d.example"), &s916_record_id(2), None);
+    assert!(matches!(
+        result,
+        crate::ignores::SessionIgnoreResult::Declared { .. }
+    ));
+    assert_eq!(
+        declared_live.with_session(|session| session.pub_seq().0),
+        pub_before
+    );
+    assert!(matches!(
+        reader.try_next(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }

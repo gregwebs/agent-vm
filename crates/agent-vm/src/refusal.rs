@@ -46,6 +46,37 @@ const MAX_FIELD_BYTES: usize = 32;
 /// evidence, a 179-byte mark and the longest numbers come to 1,093.
 pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 2_046;
 
+/// The aggregate encoded-entry budget path 3 enforces after a mutable session
+/// mark has entered: 512 retained rows at the per-entry bound, derived rather
+/// than widened.
+pub(crate) const MAX_RETAINED_ENTRY_BYTES: usize =
+    MAX_ENTRIES_PER_SESSION * MAX_ENCODED_ENTRY_BYTES;
+
+/// Which admission guard path applies to one proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionPath {
+    /// Declared ignores present: #895's per-entry guard unchanged.
+    Declared,
+    /// No declared ignores and no mutable mark has ever entered: no guard work.
+    Fast,
+    /// A mutable mark has entered: marked per-entry check plus aggregate budget.
+    Mutable,
+}
+
+fn guarded_encoded_len(entry: &RefusalEntry) -> Result<u64, ()> {
+    announcement::counters::ENCODER_GUARD_CALLS.bump();
+    serde_json::to_vec(entry)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|_| ())
+}
+
+fn declared_over_bound(candidate: &RefusalEntry) -> bool {
+    match guarded_encoded_len(candidate) {
+        Ok(len) => len > MAX_ENCODED_ENTRY_BYTES as u64,
+        Err(()) => true,
+    }
+}
+
 /// The prefix of the ID hash input. Versioned so a later rule can change the
 /// derivation without ever colliding with an ID from this one.
 const ID_DOMAIN: &str = "agent-vm/refusal-id/v1";
@@ -792,6 +823,11 @@ pub(crate) struct SessionRefusals {
     /// for a session with no declarations and for every test fixture that has
     /// none.
     ignores: crate::ignores::DeclaredIgnores,
+    /// Session-only mutable ignores and their bounded observed history.
+    session_ignores: crate::ignores::SessionIgnoreTable,
+    /// Seeded once from every retained raw row when the first mutable mark
+    /// enters; path 3 bounds updates and inserts against it.
+    retained_encoded_bytes: Option<u64>,
     /// Non-serialized bounded attempt history, keyed only by admitted Host/
     /// DnsName rows (#915). Rebuilt empty by `resume`.
     attempts: announcement::AttemptHistoryStore,
@@ -834,6 +870,8 @@ impl SessionRefusals {
             snapshot: SessionSnapshot::new(info),
             index: HashMap::new(),
             ignores: crate::ignores::DeclaredIgnores::default(),
+            session_ignores: crate::ignores::SessionIgnoreTable::new(),
+            retained_encoded_bytes: None,
             attempts: announcement::AttemptHistoryStore::new(),
             by_id: HashMap::new(),
             surfaces: announcement::Surface::ALL.map(announcement::SurfaceSnapshot::new),
@@ -873,6 +911,8 @@ impl SessionRefusals {
             snapshot,
             index,
             ignores: crate::ignores::DeclaredIgnores::default(),
+            session_ignores: crate::ignores::SessionIgnoreTable::new(),
+            retained_encoded_bytes: None,
             attempts: announcement::AttemptHistoryStore::new(),
             by_id,
             surfaces: announcement::Surface::ALL.map(announcement::SurfaceSnapshot::new),
@@ -1207,6 +1247,11 @@ impl SessionRefusals {
                     row_ids.insert(row.clone());
                 }
             }
+            for (s, row) in book.ignore_floors.keys() {
+                if *s == surface {
+                    row_ids.insert(row.clone());
+                }
+            }
             for id in row_ids {
                 let history = self.attempts.get(&id);
                 let ordinals: std::collections::BTreeSet<announcement::Ordinal> = book
@@ -1285,6 +1330,11 @@ impl SessionRefusals {
                     .get(&(surface, id.clone()))
                     .copied()
                     .unwrap_or_default();
+                let ignore_floors = book
+                    .ignore_floors
+                    .get(&(surface, id.clone()))
+                    .copied()
+                    .unwrap_or_default();
                 let overflow = history.map(|h| h.overflow).unwrap_or(false);
                 rows.push(announcement::FinalRow {
                     id,
@@ -1292,6 +1342,7 @@ impl SessionRefusals {
                     attempts,
                     overflow,
                     cut_floors,
+                    ignore_floors,
                 });
             }
         }
@@ -1444,6 +1495,7 @@ impl SessionRefusals {
                     attempts,
                     overflow: history.overflow,
                     cut_floors: announcement::RowLaneFloors::default(),
+                    ignore_floors: announcement::RowLaneFloors::default(),
                 });
             }
         }
@@ -1493,7 +1545,6 @@ impl SessionRefusals {
     }
 
     /// Immutable access to the active obligation book, when projection is on.
-    #[cfg(test)]
     pub(crate) fn book(&self) -> Option<&announcement::Book> {
         self.history.as_deref()
     }
@@ -1599,10 +1650,12 @@ impl SessionRefusals {
         // claims; subscription `baselines` are activation-import exclusions only,
         // never live discharge.
         let baseline = None;
+        let row_has_ignore_floor = history.records.iter().any(|record| record.ignored);
         let selection = announcement::fixed_selection(
             &history,
             receipts.as_ref(),
             baseline,
+            row_has_ignore_floor,
             |record| {
                 let ordinal = record.ordinal;
                 match surface {
@@ -1752,6 +1805,15 @@ impl SessionRefusals {
         surface: announcement::Surface,
         id: &str,
     ) -> Option<announcement::RowChange> {
+        self.materialize_active_surface_with_min(surface, id, None)
+    }
+
+    fn materialize_active_surface_with_min(
+        &mut self,
+        surface: announcement::Surface,
+        id: &str,
+        min_view_gen: Option<announcement::ViewGen>,
+    ) -> Option<announcement::RowChange> {
         let id = id.to_owned();
         let raw = self.raw_entry_by_id(&id)?.clone();
         if !self.active_row_affected(surface, &id) {
@@ -1762,10 +1824,28 @@ impl SessionRefusals {
         let epoch = self.epoch();
         let now = tokio::time::Instant::now().into_std();
         let backstop = crate::notify::coalesce::CUT_BACKSTOP;
-        let (selected, cut_excluded_row, settled) = {
+        let (selected, cut_excluded_row, ignored_row, settled) = {
             let book = self.history.as_ref()?;
             let selected = book.selected_owed(surface, &id, now, backstop);
             let cut_excluded_row = book.cut_floors.contains_key(&(surface, id.clone()));
+            let ignored_row = book.has_ignore_floor(surface, &id)
+                || history
+                    .as_ref()
+                    .is_some_and(|history| history.records.iter().any(|r| r.ignored))
+                || book.states.iter().any(|((s, r, _), state)| {
+                    *s == surface
+                        && r == &id
+                        && matches!(
+                            state,
+                            announcement::AttemptState::Excluded {
+                                reason: announcement::ExcludeReason::Ignore
+                            }
+                        )
+                })
+                || book
+                    .ignore_pending
+                    .iter()
+                    .any(|(s, r, _)| *s == surface && r == &id);
             let settled = book.states.iter().any(|((s, r, _), state)| {
                 *s == surface
                     && r == &id
@@ -1776,7 +1856,7 @@ impl SessionRefusals {
                             | announcement::AttemptState::Delivered { .. }
                     )
             });
-            (selected, cut_excluded_row, settled)
+            (selected, cut_excluded_row, ignored_row, settled)
         };
         let overflow = history.as_ref().is_some_and(|row| row.overflow);
         let presentation = if overflow {
@@ -1786,13 +1866,7 @@ impl SessionRefusals {
                 reason: announcement::IncompleteReason::AttemptHistoryOverflow,
             }
         } else if selected.is_empty() {
-            let reason = if cut_excluded_row {
-                announcement::QuietReason::Cut
-            } else if settled {
-                announcement::QuietReason::Settled
-            } else {
-                announcement::QuietReason::AllExcluded
-            };
+            let reason = announcement::quiet_reason(cut_excluded_row, ignored_row, settled);
             announcement::RowPresentation::Quiet {
                 id: id.clone(),
                 revision,
@@ -1857,8 +1931,9 @@ impl SessionRefusals {
             }))
         };
         let snapshot = &mut self.surfaces[surface.index()];
-        snapshot.view_gen = announcement::ViewGen(snapshot.view_gen.get() + 1);
-        let view_gen = snapshot.view_gen;
+        let next = announcement::ViewGen(snapshot.view_gen.get().saturating_add(1));
+        let view_gen = min_view_gen.map_or(next, |min| min.max(next));
+        snapshot.view_gen = view_gen;
         let coverage = match &presentation {
             announcement::RowPresentation::Presented(p) => p.lanes.clone(),
             _ => announcement::LaneSet::default(),
@@ -1982,6 +2057,7 @@ impl SessionRefusals {
         }
         self.history.as_ref().is_some_and(|book| {
             book.cut_floors.contains_key(&(surface, id.to_owned()))
+                || book.has_ignore_floor(surface, &id.to_owned())
                 || book.states.iter().any(|((s, r, _), state)| {
                     *s == surface
                         && r == id
@@ -2237,6 +2313,194 @@ impl SessionRefusals {
         self.ignores.page(&self.snapshot.info.id, after)
     }
 
+    /// One v5 page: tool sources plus active session marks.
+    pub(crate) fn ignore_page_v5(
+        &self,
+        after: Option<&crate::ignores::IgnoredName>,
+    ) -> crate::ignores::IgnorePage {
+        self.session_ignores
+            .page(&self.snapshot.info.id, &self.ignores, after)
+    }
+
+    pub(crate) fn declared_ignore(
+        &self,
+        name: &crate::ignores::IgnoredName,
+    ) -> Option<crate::ignores::DeclaredIgnore> {
+        self.ignores.get(name).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_ignores(&self) -> &crate::ignores::SessionIgnoreTable {
+        &self.session_ignores
+    }
+
+    /// Server-authoritative row eligibility: accepts any retained Name-lane
+    /// attempt (avoiding a plain-HTTP-only row), applies the overflow policy
+    /// when the 65th attempt was dropped, and falls back to row facts only for a
+    /// row with no retained attempt history.
+    pub(crate) fn ignorable_name_for_row(
+        &self,
+        row_id: &str,
+        requested: &crate::ignores::IgnoredName,
+    ) -> Result<crate::ignores::IgnoredName, crate::ignores::CannotIgnore> {
+        let Some(row) = self.raw_entry_by_id(row_id) else {
+            return Err(crate::ignores::CannotIgnore::new(
+                "no refusal row with that ID exists in this session",
+            ));
+        };
+        if let Some(history) = self.attempts.get(&row_id.to_owned()) {
+            let matches_attempt = history.records.iter().any(|record| {
+                matches!(
+                    record.lane_key(),
+                    announcement::LaneKey::Name(canonical)
+                        if canonical.as_str() == requested.as_str()
+                )
+            });
+            if matches_attempt {
+                return Ok(requested.clone());
+            }
+            if history.overflow {
+                let destination_name = match &row.key.destination {
+                    Destination::Host { name, .. } | Destination::DnsName { name } => {
+                        Some(name.as_str())
+                    }
+                    Destination::Address { .. } => None,
+                };
+                if destination_name
+                    .and_then(|name| crate::ignores::IgnoredName::parse(name).ok())
+                    .is_some_and(|name| name.as_str() == requested.as_str())
+                {
+                    return Ok(requested.clone());
+                }
+            }
+            return Err(crate::ignores::CannotIgnore::new(
+                "this refusal has no eligible hostname attempt that a session ignore can cover",
+            ));
+        }
+        match crate::allowances::grantable_destination(row) {
+            Ok(crate::egress_policy::Allowance::Hostname(host)) => {
+                let canonical = host.into_request_parts().0;
+                if canonical.as_str() == requested.as_str() {
+                    Ok(requested.clone())
+                } else {
+                    Err(crate::ignores::CannotIgnore::new(
+                        "the refusal's destination does not match that hostname",
+                    ))
+                }
+            }
+            _ => Err(crate::ignores::CannotIgnore::new(
+                "this refusal has no eligible hostname attempt that a session ignore can cover",
+            )),
+        }
+    }
+
+    /// Apply one session ignore mark under the caller's live lock. Returns the
+    /// typed table result and, only for an actual `Applied`, the one raw-less
+    /// `IgnoreBatch` event spanning every surface.
+    pub(crate) fn apply_session_ignore(
+        &mut self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+        row_id: Option<&str>,
+    ) -> (
+        crate::ignores::SessionIgnoreResult,
+        Option<announcement::EventPayload>,
+    ) {
+        if let Some(declared) = self.ignores.get(name) {
+            return (
+                crate::ignores::SessionIgnoreResult::Declared {
+                    destination: name.as_str().to_owned(),
+                    tool: declared.tool.clone(),
+                    source: declared.source.label(),
+                },
+                None,
+            );
+        }
+        if let Some(project) = self.ignores.project_record(name) {
+            return (
+                crate::ignores::SessionIgnoreResult::Project {
+                    destination: name.as_str().to_owned(),
+                    record_id: project.record_id.as_str().to_owned(),
+                },
+                None,
+            );
+        }
+        if let Some(row_id) = row_id
+            && let Err(reason) = self.ignorable_name_for_row(row_id, name)
+        {
+            return (
+                crate::ignores::SessionIgnoreResult::NotIgnorable {
+                    destination: name.as_str().to_owned(),
+                    reason: reason.reason().to_owned(),
+                },
+                None,
+            );
+        }
+        let result = self.session_ignores.apply(name, record_id, &self.ignores);
+        if !matches!(result, crate::ignores::SessionIgnoreResult::Applied { .. }) {
+            return (result, None);
+        }
+        self.activate_projection();
+        self.seed_retained_encoded_bytes();
+        self.epoch = self.epoch.saturating_add(1);
+        let epoch = self.epoch();
+        let rev = self.revision();
+        let mut floors: std::collections::HashMap<announcement::RowId, announcement::Ordinal> =
+            std::collections::HashMap::new();
+        for (id, row) in self.attempts.rows.iter() {
+            let mut matched: Option<announcement::Ordinal> = None;
+            for record in &row.records {
+                if matches!(
+                    record.lane_key(),
+                    announcement::LaneKey::Name(canonical)
+                        if canonical.as_str() == name.as_str()
+                ) {
+                    matched = Some(matched.map_or(record.ordinal, |m| m.max(record.ordinal)));
+                }
+            }
+            if let Some(floor) = matched {
+                floors.insert(id.clone(), floor);
+            }
+        }
+        let mut changes_by_surface = Vec::new();
+        if let Some(mut book) = self.history.take() {
+            for surface in announcement::Surface::ALL {
+                let changes = book.apply_ignore_floors(surface, &floors, name.canonical());
+                for change in changes {
+                    changes_by_surface.push((surface, change));
+                }
+            }
+            self.history = Some(book);
+        }
+        let mut changes = Vec::new();
+        for (surface, change) in changes_by_surface {
+            if let Some(row_change) =
+                self.materialize_active_surface_with_min(surface, &change.id, Some(change.view_gen))
+            {
+                changes.push(row_change);
+            }
+        }
+        self.sync_incomplete_notice();
+        let event = announcement::EventPayload::IgnoreBatch {
+            rev,
+            epoch,
+            record_id: record_id.as_str().to_owned(),
+            changes,
+            notice: None,
+        };
+        (result, Some(event))
+    }
+
+    /// Remove one session ignore mark. Floors and excluded Book state stay
+    /// permanent for this session; no event is published.
+    pub(crate) fn remove_session_ignore(
+        &mut self,
+        name: &crate::ignores::IgnoredName,
+        record_id: &crate::ignores::RecordId,
+    ) -> crate::ignores::SessionUnignoreResult {
+        self.session_ignores.remove(name, record_id, &self.ignores)
+    }
+
     /// Fold one runtime record in: the update to publish, plus whether this
     /// attempt is *announced*, which is what the once-per-session hint needs.
     ///
@@ -2314,17 +2578,36 @@ impl SessionRefusals {
             .filter(|name| !name.is_empty())
             .map(|name| GuestName::new(name, wire(refusal.name_source)));
         let site = wire(refusal.site);
+        let declared = !self.ignores.is_empty();
+        let mutable = self.session_ignores.ever_entered();
+        let path = if declared {
+            AdmissionPath::Declared
+        } else if mutable {
+            AdmissionPath::Mutable
+        } else {
+            AdmissionPath::Fast
+        };
         // Asked of this one record, never of the aggregate row: a row keeps its
         // first `name`, and an SNI attempt and an HTTP `Host` attempt can share one
         // `Host` row, so a row-level answer would mark attempts it never saw.
-        let ignored_by =
-            crate::ignores::ignored_by(&self.ignores, &key, &layer, &site, name.as_ref());
+        let ignored_by = if declared {
+            crate::ignores::ignored_by(&self.ignores, &key, &layer, &site, name.as_ref())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let session_ignored = if mutable {
+            self.session_ignores
+                .ignores_attempt(&key, &layer, &site, name.as_ref())
+        } else {
+            false
+        };
         // The hint's exact target, taken from the record either way: a lost
         // attempt still happened, and 512 ignored rows must not swallow the first
         // announcement that is not ignored. Built from the closed facts only
         //; `row_id`/`row_ordinal` are filled at the commit sites and
         // left `None` for a lost attempt with no admitted row.
-        let announced = ignored_by.is_none();
+        let announced = ignored_by.is_none() && !session_ignored;
         let evidence = announcement::AttemptEvidence {
             name: name.clone(),
             site: site.clone(),
@@ -2370,7 +2653,12 @@ impl SessionRefusals {
             // The candidate is built whole and the guard runs before anything is
             // committed, so a refused update leaves the row exactly as a reader
             // already sees it.
-            let mut candidate = self.snapshot.entries[position].clone();
+            let old = &self.snapshot.entries[position];
+            let old_encoded_len = match path {
+                AdmissionPath::Mutable => Some(guarded_encoded_len(old)),
+                AdmissionPath::Declared | AdmissionPath::Fast => None,
+            };
+            let mut candidate = old.clone();
             candidate.count = candidate.count.saturating_add(1);
             candidate.last_ms = at_ms;
             candidate.last_ip = refusal.dst_ip;
@@ -2388,7 +2676,7 @@ impl SessionRefusals {
             // A non-matching attempt leaves the mark alone, so a mixed row's mark
             // counts exactly the ignored attempts and `count - ignored.count`
             // counts exactly the announced ones.
-            if let Some(tool) = ignored_by {
+            if let Some(tool) = ignored_by.as_deref() {
                 candidate.ignored = Some(match candidate.ignored.take() {
                     Some(mut mark) => {
                         mark.count = mark.count.saturating_add(1);
@@ -2397,7 +2685,20 @@ impl SessionRefusals {
                     None => crate::ignores::Ignored::first(tool),
                 });
             }
-            if self.over_encoded_bound(&candidate) {
+            let refused = match path {
+                AdmissionPath::Fast => false,
+                AdmissionPath::Declared => declared_over_bound(&candidate),
+                AdmissionPath::Mutable => {
+                    let marked = self.session_ignore_marked(
+                        session_ignored,
+                        canonical.as_ref(),
+                        Some(candidate.id.as_str()),
+                    );
+                    let candidate_len = guarded_encoded_len(&candidate);
+                    self.mutable_admission_over_bound(old_encoded_len, candidate_len, marked)
+                }
+            };
+            if refused {
                 self.snapshot.lost = self.snapshot.lost.saturating_add(1);
                 return (
                     self.bump(None),
@@ -2411,7 +2712,7 @@ impl SessionRefusals {
                 name.as_ref(),
                 refusal,
                 at_ms,
-                ignored_by.is_some(),
+                ignored_by.is_some() || session_ignored,
             );
             let candidate_id = candidate.id.clone();
             let candidate_count = candidate.count;
@@ -2456,11 +2757,20 @@ impl SessionRefusals {
             last_reason,
             last_revision: refusal.revision,
             count: 1,
-            ignored: ignored_by.map(crate::ignores::Ignored::first),
+            ignored: ignored_by.as_deref().map(crate::ignores::Ignored::first),
             first_ms: at_ms,
             last_ms: at_ms,
         };
-        if self.over_encoded_bound(&entry) {
+        let refused = match path {
+            AdmissionPath::Fast => false,
+            AdmissionPath::Declared => declared_over_bound(&entry),
+            AdmissionPath::Mutable => {
+                let marked = self.session_ignore_marked(session_ignored, canonical.as_ref(), None);
+                let candidate_len = guarded_encoded_len(&entry);
+                self.mutable_admission_over_bound(None, candidate_len, marked)
+            }
+        };
+        if refused {
             // A forged full name can make one row cost more than the reply it must
             // fit in. Count what was not kept, rather than evicting a row a reader
             // is already looking at.
@@ -2482,7 +2792,7 @@ impl SessionRefusals {
             entry.name.as_ref(),
             refusal,
             at_ms,
-            ignored_by.is_some(),
+            ignored_by.is_some() || session_ignored,
         );
         let entry_id = entry.id.clone();
         let entry_count = entry.count;
@@ -2559,27 +2869,80 @@ impl SessionRefusals {
         }
     }
 
-    /// B4's mixed-input guard: with declarations in this session, a row that is
-    /// already this large would overflow the socket reply or the session log once
-    /// a mark (at most 179 encoded bytes) is added to it, so the attempt is
-    /// counted as lost instead of kept.
-    ///
-    /// The bound is the encoded entry, mark included: 512 of them plus framing fit
-    /// the 1 MiB reply bound, and every row this build could already write is far
-    /// below it. The guard's cost is exactly the case it refuses — a *forged* full
-    /// name in the key, which is not clipped and not a name any allow could cover.
-    /// The bound applies to an unmarked proposal too, because then the proposal is
-    /// its own including-mark encoding.
-    ///
-    /// A session with no ignores keeps the pre-#895 behaviour exactly: no new
-    /// restriction on a launch that declared nothing, and none on reading a
-    /// historical log.
-    fn over_encoded_bound(&self, entry: &RefusalEntry) -> bool {
-        if self.ignores.is_empty() {
-            return false;
+    fn session_ignore_marked(
+        &self,
+        session_ignored: bool,
+        canonical: Option<&crate::egress_hostname::CanonicalHostname>,
+        row_id: Option<&str>,
+    ) -> bool {
+        announcement::counters::ADMISSION_MUTABLE_PROBES.bump();
+        session_ignored
+            || canonical
+                .and_then(|canonical| crate::ignores::IgnoredName::parse(canonical.as_str()).ok())
+                .is_some_and(|name| self.session_ignores.has_entry_for(&name))
+            || row_id.is_some_and(|id| self.row_has_ignore_floor(id))
+    }
+
+    /// Path-3 aggregate budget accounting: seed once from every retained row,
+    /// check marked proposals against the per-entry bound, and account updates
+    /// as `retained - encoded(old) + encoded(candidate)` with saturating math.
+    fn mutable_admission_over_bound(
+        &mut self,
+        old_len: Option<Result<u64, ()>>,
+        candidate_len: Result<u64, ()>,
+        marked: bool,
+    ) -> bool {
+        self.seed_retained_encoded_bytes();
+        let Ok(candidate_len) = candidate_len else {
+            return true;
+        };
+        let old_len = match old_len {
+            Some(Ok(len)) => Some(len),
+            Some(Err(())) => return true,
+            None => None,
+        };
+        if marked && candidate_len > MAX_ENCODED_ENTRY_BYTES as u64 {
+            return true;
         }
-        announcement::counters::ENCODER_GUARD_CALLS.bump();
-        serde_json::to_vec(entry).is_ok_and(|encoded| encoded.len() > MAX_ENCODED_ENTRY_BYTES)
+        let retained = self.retained_encoded_bytes.unwrap_or(0);
+        let proposed = match old_len {
+            Some(old_len) => retained
+                .saturating_sub(old_len)
+                .saturating_add(candidate_len),
+            None => retained.saturating_add(candidate_len),
+        };
+        if proposed > MAX_RETAINED_ENTRY_BYTES as u64 {
+            return true;
+        }
+        self.retained_encoded_bytes = Some(proposed);
+        false
+    }
+
+    fn seed_retained_encoded_bytes(&mut self) {
+        if self.retained_encoded_bytes.is_some() {
+            return;
+        }
+        let mut total = 0u64;
+        for entry in &self.snapshot.entries {
+            match serde_json::to_vec(entry) {
+                Ok(encoded) => total = total.saturating_add(encoded.len() as u64),
+                Err(_) => {
+                    // An unencodable retained row leaves the budget exhausted so
+                    // only shrinking updates can pass; the row stays readable.
+                    total = MAX_RETAINED_ENTRY_BYTES as u64;
+                    break;
+                }
+            }
+        }
+        self.retained_encoded_bytes = Some(total);
+    }
+
+    fn row_has_ignore_floor(&self, id: &str) -> bool {
+        self.history.as_ref().is_some_and(|book| {
+            announcement::Surface::ALL
+                .iter()
+                .any(|surface| book.has_ignore_floor(*surface, &id.to_owned()))
+        })
     }
 
     /// The smallest `u8` that gives an ID this session has not used.

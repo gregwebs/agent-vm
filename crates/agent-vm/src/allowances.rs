@@ -447,10 +447,7 @@ fn view(
             None => (StoreHandle::home_unset(), None),
             Some(error) => (
                 StoreHandle::invalid_home(&error),
-                Some(format!(
-                    "project allowances not read: {}",
-                    crate::one_line::text(&format!("{error:#}"))
-                )),
+                Some(store::host_notice(&error)),
             ),
         };
         return ProjectView {

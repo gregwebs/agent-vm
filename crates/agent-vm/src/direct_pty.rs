@@ -424,6 +424,23 @@ async fn poll_pending(pending: &mut Option<PendingSend>) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a held output delivery reached the writer or was discarded before
+/// handoff (a stale takeover frame or hint).
+enum DeliveryOutcome {
+    Sent,
+    Skipped,
+}
+
+type OutputPendingSend =
+    Pin<Box<dyn Future<Output = anyhow::Result<DeliveryOutcome>> + Send + 'static>>;
+
+async fn poll_output(pending: &mut Option<OutputPendingSend>) -> anyhow::Result<DeliveryOutcome> {
+    match pending {
+        Some(sending) => sending.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A local credit-window closure awaiting the SDK's EPIPE/terminal event.
 /// Bounded so an SDK contract breach cannot leave the terminal raw forever.
 struct PendingStdinClosure {
@@ -520,27 +537,37 @@ where
             biased;
             // Work already accepted first, so a full peer delays the branches
             // below without ever hiding the ones after them.
-            sent = poll_pending(&mut slots.sending_output), if slots.sending_output.is_some() => {
+            sent = poll_output(&mut slots.sending_output), if slots.sending_output.is_some() => {
                 slots.sending_output = None;
-               let accepted = slots.pending_takeover.take();
-               if sent.is_ok()
-               && let Some(frame) = accepted
-               && let Some(prompt) = prompt.as_mut()
-                              {
-               prompt.frame_accepted(frame.generation, frame.step);
-                  #[cfg(test)]
-               match frame.step {
-               access_prompt::relay::Step::Enter {.. } => {
-               test_gate(test_gates::Point::AfterEnterQueued).await;
-                  }
-               access_prompt::relay::Step::Leave => {
-               test_gate(test_gates::Point::AfterLeaveQueued).await;
-                  }
-               _ => {}
-                  }
-                  }
-                if let Err(symptom) = sent {
-                    return Err(writer_error(&mut failure, symptom));
+                let accepted = slots.pending_takeover.take();
+                match sent {
+                    Ok(DeliveryOutcome::Sent) => {
+                        if let Some(frame) = accepted
+                            && let Some(prompt) = prompt.as_mut()
+                        {
+                            prompt.frame_accepted(frame.generation, frame.step);
+                            #[cfg(test)]
+                            match frame.step {
+                                access_prompt::relay::Step::Enter { .. } => {
+                                    test_gate(test_gates::Point::AfterEnterQueued).await;
+                                }
+                                access_prompt::relay::Step::Leave => {
+                                    test_gate(test_gates::Point::AfterLeaveQueued).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(DeliveryOutcome::Skipped) => {
+                        // A discarded takeover frame never reached the writer, so
+                        // no writer ack can arrive for it.
+                        if accepted.is_some() {
+                            slots.takeover_ack = None;
+                        }
+                    }
+                    Err(symptom) => {
+                        return Err(writer_error(&mut failure, symptom));
+                    }
                 }
             }
             // The one outstanding `Enter`/`Leave` frame's confirmation. A dropped
@@ -800,7 +827,7 @@ where
 /// The held slots a session loop keeps. One value so the pump and the `select!`
 /// name the same set.
 struct Slots {
-    sending_output: Option<PendingSend>,
+    sending_output: Option<OutputPendingSend>,
     /// The one outstanding `Enter`/`Leave` confirmation (I1).
     takeover_ack: Option<tokio::sync::oneshot::Receiver<u64>>,
     /// The takeover frame currently held in `sending_output`, if any, so a
@@ -891,10 +918,10 @@ fn pump<T: GuestTerminal>(
                     // Validate the ticket generation at writer handoff; a stale
                     // permit writes nothing and does not mark delivered.
                     let Some(_generation) = hint.take_generation(generation) else {
-                        return Ok(());
+                        return Ok(DeliveryOutcome::Skipped);
                     };
                     permit.send(OutputFrame::Data(hint.bytes()));
-                    Ok(())
+                    Ok(DeliveryOutcome::Sent)
                 }));
             }
             access_prompt::relay::Outbound::Frame(access_prompt::relay::OutputItem::Takeover {
@@ -905,7 +932,7 @@ fn pump<T: GuestTerminal>(
             }) => {
                 let (send, written) = output.takeover(generation, step, bytes, validity)?;
                 slots.pending_takeover = Some(PendingTakeover { generation, step });
-                slots.sending_output = Some(Box::pin(send.deliver()));
+                slots.sending_output = Some(Box::pin(async move { send.deliver().await }));
                 if matches!(step, access_prompt::relay::Step::Redraw) {
                     // The result frame's acceptance starts the 1.5 s it is read for
                     // (R20, M1/N2); no other frame touches the timer.
@@ -1833,7 +1860,7 @@ impl OutputFrameSend {
     /// slow consumer applies backpressure to the guest, exactly as a native
     /// terminal would. Only a writer that has stopped accepting output (failed,
     /// or aborted) is an error.
-    async fn deliver(mut self) -> anyhow::Result<()> {
+    async fn deliver(mut self) -> anyhow::Result<DeliveryOutcome> {
         if let SendKind::Takeover {
             generation,
             step,
@@ -1851,7 +1878,7 @@ impl OutputFrameSend {
             test_gate(test_gates::Point::AfterPermit).await;
             if !validity.valid() {
                 drop(permit);
-                return Ok(());
+                return Ok(DeliveryOutcome::Skipped);
             }
             permit.send(OutputFrame::Takeover {
                 generation,
@@ -1859,7 +1886,7 @@ impl OutputFrameSend {
                 bytes: std::mem::take(&mut self.bytes),
                 written,
             });
-            return Ok(());
+            return Ok(DeliveryOutcome::Sent);
         }
         while self.offset < self.bytes.len() {
             let end = (self.offset + OUTPUT_CHUNK_BYTES).min(self.bytes.len());
@@ -1871,7 +1898,7 @@ impl OutputFrameSend {
             }
             self.offset = end;
         }
-        Ok(())
+        Ok(DeliveryOutcome::Sent)
     }
 }
 
@@ -2993,7 +3020,7 @@ mod tests {
         // dropped oneshot is never mistaken for a writer refusal. A different
         // generation's pending frame is untouched.
         let (ack_tx5, ack_rx5) = tokio::sync::oneshot::channel::<u64>();
-        let pending: PendingSend = Box::pin(std::future::pending());
+        let pending: OutputPendingSend = Box::pin(std::future::pending());
         let mut slots = Slots {
             sending_output: Some(pending),
             takeover_ack: Some(ack_rx5),
