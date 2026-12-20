@@ -172,10 +172,10 @@ credentials:
     assert_eq!(delta.inject()[0].port(), DEFAULT_HTTPS_PORT);
 }
 
-/// The spec's own canonical block (`docs/specs/credential-shielding.md:57-71`)
-/// must parse. #162 makes a same-*named* entry a precedence-setting
-/// authorization at resolution time, which only works because parsing accepts
-/// it: a built-in provider name is a legal `service` like any other.
+/// The canonical `anthropic` override block must parse. #162 makes a
+/// same-*named* entry a precedence-setting authorization at resolution time,
+/// which only works because parsing accepts it: a built-in provider name is a
+/// legal `service` like any other.
 #[test]
 fn parent_spec_canonical_anthropic_block_parses_unchanged() {
     let home = Home::new();

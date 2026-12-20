@@ -646,7 +646,7 @@ impl ReadyCredential {
 /// guest-env ownership conflict, and a *built-in* provider's own
 /// missing-credential bail all stay hard errors under both variants: the
 /// override cannot relax configuration, destination or value-handling rules
-/// (docs/specs/credential-shielding.md, Availability and failure behavior).
+/// (see ADR-0025).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MissingCredentialPolicy {
     /// Default: a missing authorization, or an unavailable `required: true`

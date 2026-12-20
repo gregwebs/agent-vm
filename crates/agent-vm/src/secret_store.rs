@@ -11,7 +11,7 @@
 //! `doctor` and every diagnostic still cannot read a value: the only
 //! value-shaped things they can obtain are the two-valued [`Presence`] a probe
 //! returns and the index/label-only refusals. Storing a value does not
-//! authorize its use (`docs/specs/credential-shielding.md`, §Contract).
+//! authorize its use (see `docs/operations/credentials.md` and ADR-0024).
 //!
 //! # The awkward fact: the credential store is not enumerable
 //!
@@ -87,8 +87,7 @@
 //!
 //! There is **no** file-backed store, no plaintext path, no env-var degradation.
 //! If the platform credential store is unavailable the operation fails with a
-//! classified message; `docs/specs/credential-shielding.md` ("Keychain source",
-//! AC 10) requires that unavailability never creates plaintext storage.
+//! classified message and never creates plaintext storage (see ADR-0024).
 //! Docker falls back to a plaintext file on headless Linux; agent-vm does not.
 //!
 //! # A read that never returns is abandoned, not waited on (#251)
