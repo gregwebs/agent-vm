@@ -349,10 +349,7 @@ fn external_termination_signals_restore_the_terminal() {
             "expected termination by the delivered signal"
         );
         let after = pty.terminal_flags();
-        assert_eq!(
-            before, after,
-            "signal {signal} left the terminal raw (lflag {before} -> {after})"
-        );
+        assert_eq!(before, after, "signal {signal} left the terminal raw");
     }
 }
 
