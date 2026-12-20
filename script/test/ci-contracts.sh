@@ -195,32 +195,92 @@ if [[ "$guard_only" == false ]]; then
             -p msb-krun-compat-evidence --all-targets -- -D warnings
     fi
 
-    # #826: an anchor proves the find text is present, not that the replacement
-    # still compiles -- a row whose injection named a renamed API read as healthy
-    # for three commits. This build-checks a *sample* of the rows in every
-    # contracts run (a seeded ranking, so a different commit checks a different
-    # subset; it is not a bounded rotation and no row is guaranteed a turn), and
-    # `.github/workflows/mutation-ledger.yml` checks every row on a schedule plus
-    # `workflow_dispatch`. Each row is compiled, compiled rust-only (a proof row,
-    # whose verifier-side errors need the Verus gate) or shell-parsed (`bash -n`);
-    # the total names each. A successful build does not prove a row's filter still
+    # #826/#902: an anchor proves the find text is present, not that the
+    # replacement still compiles -- a row whose injection named a renamed API
+    # read as healthy for three commits. This build-checks a *sample* of the rows
+    # in every contracts run (a seeded ranking, so a different commit checks a
+    # different subset; it is not a bounded rotation and no row is guaranteed a
+    # turn), and `.github/workflows/mutation-ledger.yml` checks every row on a
+    # schedule plus `workflow_dispatch`. A commit's changed paths add every row
+    # anchored in them on top of that sample, so a stale row fails the commit that
+    # made it stale. Each row is compiled, compiled rust-only (a proof row, whose
+    # verifier-side errors need the Verus gate) or shell-parsed (`bash -n`); the
+    # total names each. A successful build does not prove a row's filter still
     # matches or its mutant still fails: the manual matrix answers that.
     # Measured on a loaded 8-core host for six rows: 275 s warm, 825 s with an
     # empty mutation target dir (the warm-ups are that run's cost, and the job's
     # cargo cache is what keeps them from recurring). Four rows keeps this off the
     # contracts leg's critical path; raise it with EGRESS_MUTATIONS_COMPILE_SAMPLE.
-    # It takes shard 2, which carries the fewest scripts, rather than joining the
-    # leg's longest shard.
-    if [[ -z "$shard_index" || "$shard_index" == 2 ]]; then
-        compile_sample="${EGRESS_MUTATIONS_COMPILE_SAMPLE:-4}"
-        compile_seed="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
-            fail 'cannot read HEAD; the mutation compile sample needs a seed'
-        # `+` keeps an empty array safe under `set -u` on bash 3.2, which is what
-        # `/bin/bash` is on a macOS host.
-        compile_evidence=()
-        if [[ -n "${EGRESS_MUTATIONS_EVIDENCE:-}" ]]; then
-            compile_evidence=(--evidence "$EGRESS_MUTATIONS_EVIDENCE")
+    # The sample alone takes shard 2, which carries the fewest scripts; when there
+    # are changed paths the combined selection is sharded across every job.
+    compile_sample="${EGRESS_MUTATIONS_COMPILE_SAMPLE:-4}"
+    compile_seed="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
+        fail 'cannot read HEAD; the mutation compile sample needs a seed'
+    # A shallow CI checkout has no base commit, so ask the event payload for it
+    # and fetch that one commit. EGRESS_MUTATIONS_CHANGED_SINCE overrides it for
+    # local probes; without either, compare the branch and working tree with
+    # origin/main when that ref exists.
+    changed_base="${EGRESS_MUTATIONS_CHANGED_SINCE:-}"
+    if [[ -z "$changed_base" && -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH:-}" ]]; then
+        case "${GITHUB_EVENT_NAME:-}" in
+            pull_request | pull_request_target)
+                changed_base="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")"
+                ;;
+            push)
+                changed_base="$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")"
+                ;;
+        esac
+    fi
+    changed_list="$(git -C "$REPO_ROOT" diff --name-only HEAD)" ||
+        fail 'cannot diff the working tree for the mutation compile sweep'
+    if [[ -n "$changed_base" && ! "$changed_base" =~ ^0+$ ]]; then
+        if ! git -C "$REPO_ROOT" cat-file -e "${changed_base}^{commit}" 2>/dev/null; then
+            git -C "$REPO_ROOT" fetch --no-tags --depth=1 origin "$changed_base" >/dev/null 2>&1 ||
+                fail "cannot fetch changed base $changed_base for the mutation compile sweep"
         fi
+        base_list="$(git -C "$REPO_ROOT" diff --name-only "$changed_base" HEAD)" ||
+            fail "cannot diff $changed_base against HEAD for the mutation compile sweep"
+        changed_list="$base_list"$'\n'"$changed_list"
+    elif [[ -z "${GITHUB_EVENT_PATH:-}" ]] &&
+        git -C "$REPO_ROOT" rev-parse --verify -q origin/main >/dev/null 2>&1; then
+        local_base="$(git -C "$REPO_ROOT" merge-base origin/main HEAD || true)"
+        if [[ -n "$local_base" ]]; then
+            local_list="$(git -C "$REPO_ROOT" diff --name-only "$local_base" HEAD)" ||
+                fail "cannot diff $local_base against HEAD for the mutation compile sweep"
+            changed_list="$local_list"$'\n'"$changed_list"
+        fi
+    fi
+    changed_paths=()
+    while IFS= read -r path; do
+        if [[ -n "$path" ]]; then
+            changed_paths+=("$path")
+        fi
+    done <<< "$changed_list"
+    # `+` keeps an empty array safe under `set -u` on bash 3.2, which is what
+    # `/bin/bash` is on a macOS host.
+    compile_evidence=()
+    if [[ -n "${EGRESS_MUTATIONS_EVIDENCE:-}" ]]; then
+        compile_evidence=(--evidence "$EGRESS_MUTATIONS_EVIDENCE")
+    fi
+    compile_changed=()
+    compile_shard=()
+    if ((${#changed_paths[@]} > 0)); then
+        for path in "${changed_paths[@]}"; do
+            compile_changed+=(--changed-path "$path")
+        done
+        if [[ -n "$shard_index" ]]; then
+            compile_shard=(--shard "$((shard_index - 1))/$contract_shard_count")
+        fi
+        compile_sample_args=()
+        if [[ -z "$shard_index" || "$shard_index" == 2 ]]; then
+            compile_sample_args=(--sample "$compile_sample" --sample-seed "$compile_seed")
+        fi
+        "$harness" egress-mutations --check-compiles \
+            ${compile_sample_args[@]+"${compile_sample_args[@]}"} \
+            ${compile_shard[@]+"${compile_shard[@]}"} \
+            "${compile_changed[@]}" \
+            ${compile_evidence[@]+"${compile_evidence[@]}"}
+    elif [[ -z "$shard_index" || "$shard_index" == 2 ]]; then
         "$harness" egress-mutations --check-compiles \
             --sample "$compile_sample" \
             --sample-seed "$compile_seed" \

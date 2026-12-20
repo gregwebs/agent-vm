@@ -117,11 +117,17 @@ Harness notes:
 
 - Use `bash -c`, never `bash -lc`, for in-guest test commands (`/etc/profile` resets `PATH` and drops `/opt/agent/.local/bin`).
 - Record manual native evidence in the PR body (commands, candidate/runtime hashes, host/platform, digests, results). Record blocked runs as `BLOCKED: <command> -> <error>`, never as a pass.
-- Mutation ledger: CI runs `--check-anchors` and a seeded `--check-compiles` sample on every PR, plus the full ledger nightly in `.github/workflows/mutation-ledger.yml`. Before merging an API refactor, run:
+- Mutation ledger: CI runs `--check-anchors` and `--check-compiles` on a seeded sample plus every row anchored in a changed path on every PR, plus the full ledger nightly in `.github/workflows/mutation-ledger.yml`. Before merging an API refactor, run:
 
   ```bash
   cargo build --locked -p agent-vm-harness --bins
   ./target/debug/harness egress-mutations --check-compiles --only <row>
+  ```
+
+  To sweep every row anchored in specific changed paths:
+
+  ```bash
+  ./target/debug/harness egress-mutations --check-compiles --changed-path <path>
   ```
 
 - Debug-only test seams (`AGENT_VM_TEST_CREDENTIAL`, `AGENT_VM_TEST_SECURITY`, `AGENT_VM_TEST_DEFAULT_IMAGE`, `AGENT_VM_TEST_SECRETSPEC_FAKE`, `AGENT_VM_TEST_ACQUIRE_GATE`, `AGENT_VM_TEST_PIN_GATE`) are compiled out of release builds.

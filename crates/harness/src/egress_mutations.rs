@@ -90,15 +90,16 @@
 //! crates compile once per run, then one `cargo clean -p` plus the crate rebuild
 //! per row. Six rows measured 275 s warm and 825 s with an empty mutation target
 //! directory on a loaded 8-core host. 433 rows is not a per-contracts-run price,
-//! so the mode is selectable three ways: `--only NAME`, `--sample N
+//! so the mode is selectable four ways: `--only NAME`, `--sample N
 //! --sample-seed SEED` (a seeded ranking, not a bounded rotation: a row is likely
-//! to come up within `rows/N` changed seeds, and nothing guarantees it), and
-//! `--shard I/N` to fan the ledger over jobs. CI runs a sample in the contracts
-//! gate and the whole ledger on a schedule
+//! to come up within `rows/N` changed seeds, and nothing guarantees it),
+//! `--changed-path PATH` (repeatable, adding every row anchored in a path a commit
+//! changed), and `--shard I/N` to fan the ledger over jobs. CI runs a sample plus
+//! the changed-path rows in the contracts gate, and the whole ledger on a schedule
 //! (`.github/workflows/mutation-ledger.yml`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write as _,
     os::unix::fs::PermissionsExt,
@@ -2662,8 +2663,12 @@ fn ledger() -> Vec<Row> {
             old: r#"        if !tool.mounts().is_empty() {
             lists.push(tool.mounts());
         }"#,
-            new: r#"        if tool.declaration_index == launcher.declaration_index
-            && tool.origin() == launcher.origin()
+            new: r#"        if roots
+            .first()
+            .is_some_and(|root| {
+                tool.declaration_index == definitions[root.0].declaration_index
+                    && tool.origin() == definitions[root.0].origin()
+            })
             && !tool.mounts().is_empty()
         {
             lists.push(tool.mounts());
@@ -4709,8 +4714,10 @@ fn ledger() -> Vec<Row> {
             path: r#"crates/agent-vm/src/config.rs"#,
             old: r#"    let (mut entries, defaults, direct) = resolve_provisioning(tools, work)?;
     let declared_len = entries.len();"#,
-            new: r#"    let (mut shipped, _, _) =
-        resolve_provisioning(ResolvedTools::from_defaults(default_tools()?), work)?;
+            new: r#"    let (mut shipped, _, _) = resolve_provisioning(
+        ResolvedTools::from_defaults(tools_from_builtin_text(DEFAULT_TOOLS_TOML)?),
+        work,
+    )?;
     let (mut entries, defaults, direct) = resolve_provisioning(tools, work)?;
     entries.extend(shipped);
     let declared_len = entries.len();"#,
@@ -7936,6 +7943,15 @@ pub fn run(args: EgressMutationsArgs) -> Result<crate::Outcome, String> {
     }
     if args.check_compiles {
         let selected = select(&rows, &args)?;
+        if selected.is_empty() {
+            if args.changed_path.is_empty() {
+                return Err("usage: no mutation was selected".to_owned());
+            }
+            // A changed-path shard legitimately owns no row when the changed
+            // files anchor none or the sample lands in another shard.
+            println!("PASS: 0 mutation rows selected");
+            return Ok(crate::Outcome::Exit(0));
+        }
         return check_compiles(&selected, args.evidence.as_deref()).map(crate::Outcome::Exit);
     }
     let Some(evidence) = args.evidence else {
@@ -7970,12 +7986,13 @@ pub fn run(args: EgressMutationsArgs) -> Result<crate::Outcome, String> {
     matrix(&selected, &absolute(&evidence)?).map(crate::Outcome::Exit)
 }
 
-/// The rows one run covers: `--only`, then `--shard`, then a rotating `--sample`.
+/// The rows one run covers: `--only`, a rotating `--sample`, and the rows
+/// anchored in `--changed-path`, with `--shard` fanning the result over jobs.
 ///
 /// Every step is deterministic from its arguments alone, so a CI run and a local
 /// rerun of the same commit select the same rows.
 fn select(rows: &[Row], args: &EgressMutationsArgs) -> Result<Vec<Row>, String> {
-    let mut selected: Vec<Row> = rows
+    let filtered: Vec<Row> = rows
         .iter()
         .filter(|row| {
             args.only
@@ -7984,42 +8001,74 @@ fn select(rows: &[Row], args: &EgressMutationsArgs) -> Result<Vec<Row>, String> 
         })
         .copied()
         .collect();
-    if selected.is_empty() {
+    if filtered.is_empty() {
         return Err(format!(
             "usage: --only {:?} matched no mutation",
             args.only.clone().unwrap_or_default()
         ));
     }
-    if let Some(shard) = &args.shard {
-        let (index, count) = parse_shard(shard)?;
-        selected = selected
-            .into_iter()
-            .enumerate()
-            .filter(|(position, _)| position % count == index)
-            .map(|(_, row)| row)
+    let shard = args.shard.as_deref().map(parse_shard).transpose()?;
+    if !args.changed_path.is_empty() {
+        let changed_paths: BTreeSet<&str> = args.changed_path.iter().map(String::as_str).collect();
+        let mut changed_rows: Vec<Row> = filtered
+            .iter()
+            .filter(|row| changed_paths.contains(row.path))
+            .copied()
             .collect();
+        if let Some(shard) = shard {
+            changed_rows = shard_rows(changed_rows, shard);
+        }
+        // The sample is a per-run choice, not a per-shard one: the caller asks
+        // one shard for it so it is still checked exactly N times per commit.
+        let mut picked = if let Some(sample) = args.sample {
+            sample_rows(filtered, sample, args.sample_seed.as_deref())?
+        } else {
+            Vec::new()
+        };
+        for row in changed_rows {
+            if !picked.iter().any(|picked| picked.name == row.name) {
+                picked.push(row);
+            }
+        }
+        return Ok(picked);
+    }
+    let mut selected = filtered;
+    if let Some(shard) = shard {
+        selected = shard_rows(selected, shard);
     }
     if let Some(sample) = args.sample {
-        let Some(seed) = args.sample_seed.as_deref() else {
-            return Err(
-                "usage: --sample needs --sample-seed (CI passes the commit sha)".to_owned(),
-            );
-        };
-        if sample == 0 {
-            return Err("usage: --sample 0 would check nothing".to_owned());
-        }
-        // A seeded ranking, not a prefix and not a bounded rotation: a different
-        // seed almost always picks a different subset, so the ledger's first N are
-        // not the only rows ever checked -- but nothing here guarantees a row a
-        // turn, and the docs say so. Reproduce one with `--only`.
-        selected.sort_by(|left, right| {
-            rotation_key(seed, left.name)
-                .cmp(&rotation_key(seed, right.name))
-                .then(left.name.cmp(right.name))
-        });
-        selected.truncate(sample);
+        selected = sample_rows(selected, sample, args.sample_seed.as_deref())?;
     }
     Ok(selected)
+}
+
+/// One shard of a selection, indexed by position in that selection.
+fn shard_rows(rows: Vec<Row>, (index, count): (usize, usize)) -> Vec<Row> {
+    rows.into_iter()
+        .enumerate()
+        .filter(|(position, _)| position % count == index)
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// A seeded ranking, not a prefix and not a bounded rotation: a different seed
+/// almost always picks a different subset, so the ledger's first N are not the
+/// only rows ever checked -- but nothing here guarantees a row a turn, and the
+/// docs say so. Reproduce one with `--only`.
+fn sample_rows(mut rows: Vec<Row>, sample: usize, seed: Option<&str>) -> Result<Vec<Row>, String> {
+    let Some(seed) = seed else {
+        return Err("usage: --sample needs --sample-seed (CI passes the commit sha)".to_owned());
+    };
+    if sample == 0 {
+        return Err("usage: --sample 0 would check nothing".to_owned());
+    }
+    rows.sort_by(|left, right| {
+        rotation_key(seed, left.name)
+            .cmp(&rotation_key(seed, right.name))
+            .then(left.name.cmp(right.name))
+    });
+    rows.truncate(sample);
+    Ok(rows)
 }
 
 /// `I/N`, as `--shard` spells it.
@@ -8117,6 +8166,10 @@ pub struct EgressMutationsArgs {
     /// ledger can be fanned over jobs.
     #[arg(long, value_name = "I/N")]
     shard: Option<String>,
+    /// `--check-compiles` on every row anchored in this repository path, on top
+    /// of any `--sample`. Repeat once per changed path (#902).
+    #[arg(long, value_name = "PATH")]
+    changed_path: Vec<String>,
 }
 
 /// The repository this binary was built in: the checkout whose sources the
@@ -9410,6 +9463,7 @@ mod tests {
             sample,
             sample_seed: seed.map(str::to_owned),
             shard: shard.map(str::to_owned),
+            changed_path: Vec::new(),
         }
     }
 
@@ -9474,6 +9528,85 @@ mod tests {
             observed.len(),
             rows.len(),
             "rotation never reached every row"
+        );
+    }
+
+    /// #902: a commit's changed paths add their rows to the seeded sample, and
+    /// `--shard` splits the changed rows across jobs while one shard keeps the
+    /// sample.
+    #[test]
+    fn changed_paths_add_rows_to_the_sample_and_shards_split_only_them() {
+        let rows: Vec<Row> = (0..8)
+            .map(|index| Row {
+                name: Box::leak(format!("row-{index}").into_boxed_str()),
+                path: Box::leak(format!("path-{index}.rs").into_boxed_str()),
+                old: "a",
+                new: "b",
+                run: Run::ReadAt(&[]),
+                markers: &[],
+                anchors: 1,
+            })
+            .collect();
+        let all_paths: Vec<String> = (0..8).map(|index| format!("path-{index}.rs")).collect();
+        let sample =
+            select(&rows, &args(None, Some(2), Some("commit-a"), None)).expect("a seeded sample");
+        let missing = (0..8)
+            .find(|index| {
+                let name = format!("row-{index}");
+                !sample.iter().any(|row| row.name == name)
+            })
+            .expect("two rows are outside a sample of two of eight");
+        let missing_name = format!("row-{missing}");
+        let mut one_changed = args(None, Some(2), Some("commit-a"), None);
+        one_changed.changed_path = vec![format!("path-{missing}.rs")];
+        let selected = select(&rows, &one_changed).expect("sample plus the changed row");
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().any(|row| row.name == missing_name));
+        for row in &sample {
+            assert!(selected.iter().any(|picked| picked.name == row.name));
+        }
+
+        let mut overlapping = args(None, Some(2), Some("commit-a"), None);
+        overlapping.changed_path = all_paths.clone();
+        assert_eq!(
+            select(&rows, &overlapping)
+                .expect("union without duplicates")
+                .len(),
+            rows.len(),
+            "a changed path already in the sample must not duplicate the row"
+        );
+
+        // Shards split the changed rows; one shard owns the sample.
+        let mut seen: Vec<String> = Vec::new();
+        for index in 0..4 {
+            let shard = format!("{index}/4");
+            let mut shard_args = args(None, None, None, Some(&shard));
+            shard_args.changed_path = all_paths.clone();
+            let part = select(&rows, &shard_args).expect("a valid shard");
+            for name in names(&part) {
+                assert!(!seen.contains(&name), "{name} ran in two shards");
+                seen.push(name);
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, names(&rows), "the shards dropped or duplicated a row");
+
+        let mut sampled_shard = args(None, Some(2), Some("commit-a"), Some("0/4"));
+        sampled_shard.changed_path = all_paths.clone();
+        let part = select(&rows, &sampled_shard).expect("sample on one shard");
+        for row in &sample {
+            assert!(
+                part.iter().any(|picked| picked.name == row.name),
+                "sharding must not drop the sample"
+            );
+        }
+
+        let mut unmatched = args(None, None, None, Some("0/2"));
+        unmatched.changed_path = vec!["no/such/path.rs".to_owned()];
+        assert!(
+            select(&rows, &unmatched)
+                .expect("a changed path with no rows selects nothing")
+                .is_empty()
         );
     }
 
