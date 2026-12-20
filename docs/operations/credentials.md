@@ -2,6 +2,8 @@
 
 `agent-vm` keeps real credentials on the host. The guest holds placeholders, and the host TLS-intercept proxy injects real credentials into outbound requests to authorized hosts.
 
+Host credential files are protected from live mounts and omitted from `:fork` copies; see [Protected host paths](mounts.md#protected-host-paths).
+
 **Sign in on the host, never inside the VM.** Run `claude login`, `codex login`, and `gh auth login` on your host. Run `agent-vm doctor` to see which host credentials are detected and when your Claude token expires.
 
 ## Built-in providers

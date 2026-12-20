@@ -4418,8 +4418,8 @@ pub(crate) struct MountContext {
     /// replace one: that would silently change HOME/project/state semantics.
     pub(crate) core_guest_mounts: Vec<PathBuf>,
     /// Host sources of agent-vm's own binds (guest HOME, project dir, state
-    /// dir) with the role each one plays. Checked for Pi-file and config-directory exposure
-    /// exactly like an explicit mount, because the project bind is the
+    /// dir) with the role each one plays. Checked for protected-host-file and
+    /// config-directory exposure exactly like an explicit mount, because the project bind is the
     /// canonicalized cwd and is writable (`session.rs:45`): `cd ~ && agent-vm
     /// shell` would hand the guest the whole host `$HOME`.
     pub(crate) core_host_sources: Vec<CoreHostSource>,
@@ -4668,8 +4668,8 @@ pub(crate) fn normalize_request(request: MountRequest) -> Result<MountRequest, C
 /// allowed to create fork state, or to touch a mount source in any way other than
 /// the read-only Git metadata discovery that runs before it
 /// ([`crate::git_metadata::discover`] reads `.git`, `commondir` and two `HEAD`s
-/// and writes nothing). The Pi-file, config-directory and persisted-guest-HOME
-/// guards all run before any fork/session mutation.
+/// and writes nothing). The protected-host-file, config-directory and
+/// persisted-guest-HOME guards all run before any fork/session mutation.
 ///
 /// Declarations arrive as [`MountRequests`] so every one names the source it
 /// came from, whichever route produced it; from here on a config mount and a
@@ -4755,6 +4755,22 @@ pub(crate) fn prepare(
         .collect();
     let mut unique: Vec<ExtraMount> = claimed.into_iter().map(|request| request.mount).collect();
 
+    // A fork seeded by an earlier identity may already contain a copy of a
+    // protected file, and a READY fork is reused *without* reading its source,
+    // so no source-side check catches it. Report each orphaned directory the
+    // v4 identity no longer reuses (v3 then v2); never delete it. Collect the
+    // notices before fork preflight because a dangling or unresolvable source
+    // fails there: the launch must still name the preserved paths.
+    let legacy_notices: Vec<String> = unique
+        .iter()
+        .filter(|mount| mount.is_fork())
+        .flat_map(|mount| {
+            legacy_fork_dirs(mount, &context.mount_store)
+                .into_iter()
+                .map(|orphan| legacy_fork_notice(&orphan))
+        })
+        .collect();
+
     // Every fork is validated READY-first here, before any live-bind
     // discovery or state mutation. A READY entry is reused from its
     // committed `data` without reading the original source; an
@@ -4762,7 +4778,11 @@ pub(crate) fn prepare(
     // rejected before discovery/transaction. A missing source is left for
     // the locked transaction, so a waiter can still reuse a fork another
     // initializer publishes while it waits.
-    let known_fork_kinds = preflight_forks(&mut unique, &context.mount_store, &origins)?;
+    let known_fork_kinds = match preflight_forks(&mut unique, &context.mount_store, &origins) {
+        Ok(kinds) => kinds,
+        Err(error) if legacy_notices.is_empty() => return Err(error),
+        Err(error) => return Err(error.context(legacy_notices.join("\n"))),
+    };
 
     // Live binds are the only sources that can contribute followed links, so
     // discovery runs after fork preflight and never over a fork.
@@ -4822,7 +4842,7 @@ pub(crate) fn prepare(
         });
     }
     // Refuse a live bind that would hand a protected host file to the guest,
-    // and collect the Pi advisories. Runs after `expand_follow_links` (so a
+    // and collect the advisories. Runs after `expand_follow_links` (so a
     // followed alias is an ordinary discovered bind) and before
     // `validate_plan`/`prepare_forks` (so a refusal has no side effects).
     enforce_protected_files(
@@ -4849,19 +4869,6 @@ pub(crate) fn prepare(
             &mount.host,
         )?;
     }
-    // A fork seeded by a pre-#90 build may already contain a copy of a
-    // protected file, and a READY fork is reused *without* reading its source,
-    // so no source-side check catches it. Report the orphaned directory that
-    // the v3 identity no longer reuses.
-    for mount in unique.iter().filter(|mount| mount.is_fork()) {
-        if let Some(orphan) = legacy_fork_dir(mount, &context.mount_store) {
-            notices.push(format!(
-                "==> A fork from an earlier agent-vm build is no longer used: {}. It may \
-                 contain a copy of a host credential file — remove it.",
-                crate::one_line::path(&orphan)
-            ));
-        }
-    }
     validate_plan(&mut volumes, &context.core_guest_mounts)?;
 
     // ADR-0046 Decision 6: a mount that shadows a declared persist path is
@@ -4878,13 +4885,19 @@ pub(crate) fn prepare(
     // Only a validated complete set of core, explicit, and followed claims
     // may publish any host-managed state. The first state mutation happens
     // inside `prepare_forks`; everything above is rejection or classification.
-    notices.extend(prepare_forks(
+    let fork_notices = match prepare_forks(
         &mut unique,
         &context.mount_store,
         &known_fork_kinds,
         &protected,
         &origins,
-    )?);
+    ) {
+        Ok(notices) => notices,
+        Err(error) if legacy_notices.is_empty() => return Err(error),
+        Err(error) => return Err(error.context(legacy_notices.join("\n"))),
+    };
+    notices.extend(legacy_notices);
+    notices.extend(fork_notices);
     sync_fork_representations(&unique, &mut expanded)?;
     notices.extend(skip_notices(warnings));
 
@@ -4942,9 +4955,9 @@ pub(crate) fn prepare(
 }
 
 /// Refuse any live bind that would hand a protected host file to the guest,
-/// and collect the Pi advisories. Forks are exempt from the refusal on
-/// purpose: their *content* is decided by the copy engine (`copy_opened`),
-/// not by this root-level check.
+/// and collect the advisories. Forks are exempt from the refusal on purpose:
+/// their *content* is decided by the copy engine (`copy_opened`), not by this
+/// root-level check.
 ///
 /// Precedence is honest, not "security first": `normalize_guest`, the core
 /// collision/dedup pass, `preflight_forks` and the per-mount `file`+`rw`
@@ -4993,8 +5006,8 @@ fn enforce_protected_files(
             );
             match exposure.severity {
                 // A live window onto host bytes cannot be made safe by any
-                // overlay: `pi auth login` on the host can create
-                // `auth.json` inside a bind that is already open.
+                // overlay: a host login can create a credential inside a bind
+                // that is already open.
                 Severity::Refuse => anyhow::bail!("{message}"),
                 Severity::Advise => push_notice(notices, &mut seen, message),
             }
@@ -5077,14 +5090,23 @@ fn push_notice(notices: &mut Vec<String>, seen: &mut Vec<String>, message: Strin
     notices.push(message);
 }
 
-/// A pre-#90 fork directory that the v3 identity no longer reuses, if one
-/// exists. Reported, never deleted: it may hold valuable guest state (and a
-/// copy of a protected file).
-fn legacy_fork_dir(mount: &ExtraMount, mount_store: &Path) -> Option<PathBuf> {
-    let path = mount_store
-        .join("forks")
-        .join(fork_id(mount, LEGACY_IDENTITY_VERSION_V2));
-    fs::symlink_metadata(&path).is_ok().then_some(path)
+/// Legacy fork directories that the v4 identity no longer reuses, if any
+/// exist, in deterministic v3-then-v2 order. Reported, never deleted: they may
+/// hold valuable guest state (and a copy of a protected file).
+fn legacy_fork_dirs(mount: &ExtraMount, mount_store: &Path) -> Vec<PathBuf> {
+    LEGACY_IDENTITY_VERSIONS
+        .iter()
+        .map(|version| mount_store.join("forks").join(fork_id(mount, version)))
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect()
+}
+
+fn legacy_fork_notice(orphan: &Path) -> String {
+    format!(
+        "==> A fork from an earlier agent-vm build is no longer used: {}. It may \
+         contain a copy of a host credential file — remove it.",
+        crate::one_line::path(orphan)
+    )
 }
 
 /// Validate every fork without creating its store or inspecting an
@@ -5297,16 +5319,20 @@ fn same_volume(a: &PreparedVolume, b: &PreparedVolume) -> bool {
 }
 
 const MANIFEST_VERSION: u32 = 2;
-/// v3 because a READY fork is reused *without* reading its source, so a fork
-/// seeded by a pre-#90 build may already contain a copied protected file and no
-/// source-side check could catch it. Bumping the identity makes every reusable
-/// fork one that was seeded *under* protection — a structural invariant instead
-/// of a runtime scan. Forks had never shipped in a release, so no released
-/// user has one to orphan (ADR-0020).
-const IDENTITY_VERSION: &[u8] = b"agent-vm-fork-identity-v3";
-/// Only to report the orphaned directory the v3 identity leaves behind
-/// ([`legacy_fork_dir`]); never used to reuse or validate a fork.
-const LEGACY_IDENTITY_VERSION_V2: &[u8] = b"agent-vm-fork-identity-v2";
+/// v4 because the protected host-file set expanded to every host credential
+/// store (ADR-0091). A READY fork is reused *without* reading its source, so a
+/// v3 fork seeded from `$HOME`, `~/.claude`, `~/.codex`,
+/// `~/.local/share/opencode`, `~/.config/gh`, `~/.cache/claude-vm`, or their
+/// ancestors may already hold a live credential and no source-side check could
+/// catch it. Every existing fork reseeds once under v4, including the starter
+/// catalog's `~/.pi:fork`, which v3 already protected. A targeted per-mount
+/// identity bump was rejected: fork identity would then depend on host state,
+/// and a READY fork's source may be gone.
+const IDENTITY_VERSION: &[u8] = b"agent-vm-fork-identity-v4";
+/// Legacy identities that may hold copies of newly protected credentials.
+/// Only reported (never reused or deleted), v3 before v2.
+const LEGACY_IDENTITY_VERSIONS: &[&[u8]] =
+    &[b"agent-vm-fork-identity-v3", b"agent-vm-fork-identity-v2"];
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const FORK_MAX_LINK_DEPTH: usize = 40;
 
@@ -5581,9 +5607,10 @@ pub(crate) fn prepare_forks(
         // snapshot is **unioned** with the original over identities, never a
         // replacement: an atomic credential replacement can make the fresh
         // snapshot forget an inode the original positively identified (a
-        // surviving hardlink still holds the old bytes). Routes and both
-        // Pi-home paths are the copy point's (R3.5). The measurement is a
-        // handful of stats, once per fork; `copy_root` takes it.
+        // surviving hardlink still holds the old bytes). Routes, static paths,
+        // credential directories and both Pi-home paths are the copy point's
+        // (R3.5). The measurement is a handful of stats, once per fork;
+        // `copy_root` takes it.
         let policy = CopyPolicy {
             exclusions: &mount.exclusions,
             follow: mount.follows_links(),
@@ -5598,8 +5625,8 @@ pub(crate) fn prepare_forks(
                 )
             })?;
         // Only the special nodes are capped: a seed can leave out one per node
-        // in the source tree, while the Pi credential lines beside them are a
-        // handful of deliberate decisions and must each stay named.
+        // in the source tree, while the protected credential lines beside them
+        // are a handful of deliberate decisions and must each stay named.
         for (relative, omitted) in &report.omitted {
             if matches!(omitted, OmittedNode::Special(_)) {
                 special_nodes += 1;
@@ -5992,9 +6019,10 @@ impl<'a> CopyPolicy<'a> {
     /// T2-T3 of R3.1. **One** copy-point measurement, taken immediately after
     /// the root resolve, unioned with the launch snapshot over **identities**
     /// (R1): an atomic credential replacement can make a fresh snapshot forget
-    /// an inode the launch positively identified. Routes and both Pi-home paths
-    /// come from the copy point (R3.5). There is deliberately no second
-    /// observation to reconcile — see R4.1.
+    /// an inode the launch positively identified. Routes, static paths,
+    /// credential directories and both Pi-home paths come from the copy point
+    /// (R3.5). There is deliberately no second observation to reconcile — see
+    /// R4.1.
     fn resolve(&'a self, root: &ResolvedRoot) -> Result<NodePolicy<'a>> {
         let protected = self.protected.refreshed()?;
         let protected_relative = protected.relatives_under(root);
@@ -6415,10 +6443,11 @@ mod prepare_tests {
     use super::*;
 
     /// A real, empty `$HOME` shared by every test in this binary. `measure`
-    /// needs a locatable home for `require_home`; with no `~/.pi` it yields
-    /// `Severity::Advise` and no exposure for a test source that is not an
-    /// ancestor of the home. Held in a `OnceLock` so the directory outlives
-    /// every `MountContext` without each call leaking its own.
+    /// needs a locatable home for `require_home`; with no protected credential
+    /// directory it yields `Severity::Advise` and no exposure for a test source
+    /// that is not an ancestor of the home. Held in a `OnceLock` so the
+    /// directory outlives every `MountContext` without each call leaking its
+    /// own.
     fn test_home() -> PathBuf {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         HOME.get_or_init(|| tempfile::tempdir().unwrap())
@@ -8891,6 +8920,373 @@ mod prepare_tests {
         assert!(canonical.join(".pi/agent/auth.json").is_file());
     }
 
+    /// The five non-Pi credential stores: `(file, home_relative,
+    /// credential_dir, description)`.
+    const NEW_CREDENTIAL_STORES: [(ProtectedFile, &str, &str, &str); 5] = [
+        (
+            ProtectedFile::ClaudeCredentials,
+            ".claude/.credentials.json",
+            ".claude",
+            "host Claude credential file",
+        ),
+        (
+            ProtectedFile::CodexAuth,
+            ".codex/auth.json",
+            ".codex",
+            "host Codex credential file",
+        ),
+        (
+            ProtectedFile::OpencodeAuth,
+            ".local/share/opencode/auth.json",
+            ".local/share/opencode",
+            "host OpenCode credential file",
+        ),
+        (
+            ProtectedFile::GhHosts,
+            ".config/gh/hosts.yml",
+            ".config/gh",
+            "host GitHub CLI credential file",
+        ),
+        (
+            ProtectedFile::CopilotToken,
+            ".cache/claude-vm/copilot-token.json",
+            ".cache/claude-vm",
+            "host Copilot token file",
+        ),
+    ];
+
+    fn fresh_home() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let canonical = home.path().canonicalize().unwrap();
+        (home, canonical)
+    }
+
+    fn seed_file(home: &Path, relative: &str, body: &str) {
+        let path = home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn fork_omits_every_credential_store_file_and_keeps_siblings() {
+        let (_home, home) = fresh_home();
+        let all = [
+            (
+                ".pi/agent/auth.json",
+                "host Pi credential file",
+                ".pi/settings.json",
+            ),
+            (
+                ".pi/agent/models.json",
+                "host Pi provider-configuration file",
+                ".pi/other.json",
+            ),
+            (
+                ".pi/agent/antigravity-accounts.json",
+                "host Pi Antigravity account store",
+                ".pi/extra.json",
+            ),
+            (
+                ".claude/.credentials.json",
+                "host Claude credential file",
+                ".claude/settings.json",
+            ),
+            (
+                ".codex/auth.json",
+                "host Codex credential file",
+                ".codex/config.toml",
+            ),
+            (
+                ".local/share/opencode/auth.json",
+                "host OpenCode credential file",
+                ".local/share/opencode/state",
+            ),
+            (
+                ".config/gh/hosts.yml",
+                "host GitHub CLI credential file",
+                ".config/gh/config.yml",
+            ),
+            (
+                ".cache/claude-vm/copilot-token.json",
+                "host Copilot token file",
+                ".cache/claude-vm/cache",
+            ),
+        ];
+        for (relative, _, sibling) in all {
+            seed_file(&home, relative, "secret");
+            seed_file(&home, sibling, "sibling");
+        }
+        let store = tempfile::tempdir().unwrap();
+        let plan = prepare(
+            parse_extra_mounts(&[format!("{}:/home:fork", home.display())]).unwrap(),
+            &context_with_home(store.path(), home.clone()),
+        )
+        .unwrap();
+        let data = fork_data(&plan);
+        for (relative, description, sibling) in all {
+            assert!(
+                data.join(sibling).is_file(),
+                "{sibling} sibling must be copied"
+            );
+            assert!(
+                !data.join(relative).exists(),
+                "{relative} must be omitted from the fork"
+            );
+            assert!(
+                home.join(relative).is_file(),
+                "the host credential must be untouched"
+            );
+            let notices = plan.notices.join("\n");
+            assert!(
+                notices.contains(&format!("Omitted {description} {relative}")),
+                "{notices}"
+            );
+        }
+    }
+
+    #[test]
+    fn fork_of_each_credential_directory_omits_its_file_and_keeps_siblings() {
+        for (_, relative, dir, description) in NEW_CREDENTIAL_STORES {
+            let (_home, home) = fresh_home();
+            seed_file(&home, relative, "secret");
+            seed_file(&home, &format!("{dir}/sibling.txt"), "sibling");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            let store = tempfile::tempdir().unwrap();
+            let plan = prepare(
+                parse_extra_mounts(&[format!("{}:/guest:fork", home.join(dir).display())]).unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            )
+            .unwrap();
+            let data = fork_data(&plan);
+            assert!(data.join("sibling.txt").is_file(), "{dir}");
+            assert!(!data.join(&inside).exists(), "{dir}: {inside:?}");
+            assert!(home.join(relative).is_file(), "{dir}");
+            assert!(
+                plan.notices
+                    .join("\n")
+                    .contains(&format!("Omitted {description} {}", inside.display())),
+                "{dir}: {:?}",
+                plan.notices
+            );
+        }
+    }
+
+    #[test]
+    fn fork_of_each_credential_directory_omits_a_file_created_after_measurement() {
+        for (_, relative, dir, description) in NEW_CREDENTIAL_STORES {
+            let _guard = COPY_CHECKPOINT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let (_home, home) = fresh_home();
+            let source = home.join(dir);
+            fs::create_dir_all(&source).unwrap();
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            let root = source.canonicalize().unwrap();
+            let target = root.clone();
+            let created = inside.clone();
+            set_copy_checkpoint(
+                &root,
+                Box::new(move |path| {
+                    if path == target {
+                        fs::create_dir_all(target.join(&created).parent().unwrap()).unwrap();
+                        fs::write(target.join(&created), "late-secret").unwrap();
+                    }
+                }),
+            );
+            let store = tempfile::tempdir().unwrap();
+            let result = prepare(
+                parse_extra_mounts(&[format!("{}:/guest:fork", source.display())]).unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            );
+            clear_copy_checkpoint();
+            let plan = result.unwrap();
+            let data = fork_data(&plan);
+            assert!(
+                !data.join(&inside).exists(),
+                "{dir}: late credential copied"
+            );
+            assert!(
+                plan.notices
+                    .join("\n")
+                    .contains(&format!("Omitted {description} {}", inside.display())),
+                "{dir}: {:?}",
+                plan.notices
+            );
+        }
+    }
+
+    #[test]
+    fn fork_of_each_symlinked_credential_directory_target_omits_its_file() {
+        use std::os::unix::fs::symlink;
+        for (_, relative, dir, description) in NEW_CREDENTIAL_STORES {
+            let (_home, home) = fresh_home();
+            let ext = tempfile::tempdir().unwrap();
+            let ext = ext.path().canonicalize().unwrap();
+            let target = ext.join("store");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            seed_file(&target, inside.to_str().unwrap(), "secret");
+            seed_file(&target, "sibling.txt", "sibling");
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            symlink(&target, home.join(dir)).unwrap();
+            let store = tempfile::tempdir().unwrap();
+            let plan = prepare(
+                parse_extra_mounts(&[format!("{}:/guest:fork", target.display())]).unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            )
+            .unwrap();
+            let data = fork_data(&plan);
+            assert!(data.join("sibling.txt").is_file(), "{dir}");
+            assert!(!data.join(&inside).exists(), "{dir}: {inside:?}");
+            assert!(
+                plan.notices
+                    .join("\n")
+                    .contains(&format!("Omitted {description} {}", inside.display())),
+                "{dir}: {:?}",
+                plan.notices
+            );
+        }
+    }
+
+    #[test]
+    fn fork_omits_hardlinks_and_followed_links_to_each_new_store_file() {
+        use std::os::unix::fs::symlink;
+        for (_, relative, dir, description) in NEW_CREDENTIAL_STORES {
+            let (_home, home) = fresh_home();
+            seed_file(&home, relative, "secret");
+            // Identity signal: a hardlink under an unrelated fork root.
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("keep"), "keep").unwrap();
+            fs::hard_link(home.join(relative), source.path().join("copy.json")).unwrap();
+            let store = tempfile::tempdir().unwrap();
+            let plan = prepare(
+                parse_extra_mounts(&[format!("{}:/guest:fork", source.path().display())]).unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            )
+            .unwrap();
+            let data = fork_data(&plan);
+            assert!(data.join("keep").is_file(), "{dir}");
+            assert!(!data.join("copy.json").exists(), "{dir}: hardlink copied");
+            assert!(
+                plan.notices
+                    .join("\n")
+                    .contains(&format!("Omitted {description} copy.json")),
+                "{dir}: {:?}",
+                plan.notices
+            );
+
+            // `:fork:follow-links`: a source symlink to the credential is not
+            // materialized.
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("keep"), "keep").unwrap();
+            symlink(home.join(relative), source.path().join("link")).unwrap();
+            let store = tempfile::tempdir().unwrap();
+            let plan = prepare(
+                parse_extra_mounts(&[format!(
+                    "{}:/guest:fork:follow-links",
+                    source.path().display()
+                )])
+                .unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            )
+            .unwrap();
+            let data = fork_data(&plan);
+            assert!(data.join("keep").is_file(), "{dir}");
+            assert!(!data.join("link").exists(), "{dir}: followed link copied");
+            assert!(
+                plan.notices
+                    .join("\n")
+                    .contains(&format!("Omitted {description} link")),
+                "{dir}: {:?}",
+                plan.notices
+            );
+        }
+    }
+
+    #[test]
+    fn new_store_symlinked_outside_home_is_protected_at_both_spellings() {
+        use std::os::unix::fs::symlink;
+        for (_, relative, dir, description) in NEW_CREDENTIAL_STORES {
+            let (_home, home) = fresh_home();
+            let ext = tempfile::tempdir().unwrap();
+            let ext = ext.path().canonicalize().unwrap();
+            let target = ext.join("store");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            seed_file(&target, inside.to_str().unwrap(), "secret");
+            seed_file(&target, "sibling.txt", "sibling");
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            symlink(&target, home.join(dir)).unwrap();
+            for root in [home.join(dir), target.clone()] {
+                for mode in ["ro", "rw"] {
+                    let store = tempfile::tempdir().unwrap();
+                    let error = prepare(
+                        parse_extra_mounts(&[format!("{}:{mode}", root.display())]).unwrap(),
+                        &context_with_home(store.path(), home.clone()),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                    assert!(
+                        error.contains(&format!("would expose the {description}")),
+                        "{dir} {mode}: {error}"
+                    );
+                    assert!(
+                        error.contains(&target.join(&inside).display().to_string()),
+                        "{dir} {mode}: {error}"
+                    );
+                    assert!(error.contains(":fork"), "{dir} {mode}: {error}");
+                    assert!(store_tree(store.path()).is_empty(), "{dir} {mode}");
+                }
+            }
+            let store = tempfile::tempdir().unwrap();
+            let plan = prepare(
+                parse_extra_mounts(&[format!("{}:/guest:fork", target.display())]).unwrap(),
+                &context_with_home(store.path(), home.clone()),
+            )
+            .unwrap();
+            let data = fork_data(&plan);
+            assert!(data.join("sibling.txt").is_file(), "{dir}");
+            assert!(
+                !data.join(&inside).exists(),
+                "{dir}: fork copied credential"
+            );
+        }
+    }
+
+    /// Anti-over-omission control for every new store: an unrelated fork root
+    /// keeps its own files with credential-looking names.
+    #[test]
+    fn unrelated_fork_keeps_same_named_files_for_every_store() {
+        let source = tempfile::tempdir().unwrap();
+        let source = source.path().canonicalize().unwrap();
+        let names = [
+            "agent/auth.json",
+            ".credentials.json",
+            "auth.json",
+            "hosts.yml",
+            "copilot-token.json",
+        ];
+        for name in names {
+            seed_file(&source, name, name);
+        }
+        let store = tempfile::tempdir().unwrap();
+        let plan = prepare(
+            parse_extra_mounts(&[format!("{}:/guest:fork", source.display())]).unwrap(),
+            &context(store.path()),
+        )
+        .unwrap();
+        let data = fork_data(&plan);
+        for name in names {
+            assert_eq!(
+                fs::read_to_string(data.join(name)).unwrap(),
+                name,
+                "{name} must survive an unrelated fork"
+            );
+        }
+    }
+
     #[test]
     fn protected_refusal_precedes_validate_plan_topology_errors() {
         let (_home, home) = pi_home();
@@ -9164,6 +9560,49 @@ mod prepare_tests {
             "the recreated credential was copied"
         );
         assert!(!data.join("agent/models.json").exists());
+    }
+
+    /// AC4 for every new store: a fork root recreated after measurement still
+    /// omits its credential and copies siblings.
+    #[test]
+    fn fork_omission_survives_each_new_store_root_recreated_after_measurement() {
+        for (_, relative, dir, _) in NEW_CREDENTIAL_STORES {
+            let (_home, home) = fresh_home();
+            let source = home.join(dir);
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("seed.txt"), "seed").unwrap();
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            let source_for_callback = source.clone();
+            let inside_for_callback = inside.clone();
+            let store = tempfile::tempdir().unwrap();
+            let data = fork_data_with_one_resolution_point(
+                &home,
+                &source,
+                || {},
+                || {
+                    fs::remove_dir_all(&source_for_callback).unwrap();
+                    fs::create_dir_all(
+                        source_for_callback
+                            .join(&inside_for_callback)
+                            .parent()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    fs::write(
+                        source_for_callback.join(&inside_for_callback),
+                        "synthetic-secret",
+                    )
+                    .unwrap();
+                    fs::write(source_for_callback.join("sibling.txt"), "sibling").unwrap();
+                },
+                store.path(),
+            );
+            assert!(data.join("sibling.txt").is_file(), "{dir}");
+            assert!(
+                !data.join(&inside).exists(),
+                "{dir}: recreated credential was copied"
+            );
+        }
     }
 
     /// R1: an ordinary atomic credential replacement must not make the copier
@@ -10413,34 +10852,154 @@ mod prepare_tests {
     }
 
     #[test]
-    fn identity_version_v3_reseeds_a_v2_fork_and_reports_the_orphan() {
+    fn identity_version_v4_reseeds_v3_and_v2_forks_and_reports_both_orphans() {
         let source = tempfile::tempdir().unwrap();
         fs::write(source.path().join("seed"), "seed").unwrap();
         let store = tempfile::tempdir().unwrap();
         let request =
             parse_extra_mounts(&[format!("{}:/guest:fork", source.path().display())]).unwrap();
-        let legacy = store
+        let v3 = store
             .path()
             .join("forks")
-            .join(fork_id(&request[0], LEGACY_IDENTITY_VERSION_V2));
-        fs::create_dir_all(legacy.join("data")).unwrap();
-        fs::write(legacy.join("data/agent-auth.json"), "old credential copy").unwrap();
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v3"));
+        let v2 = store
+            .path()
+            .join("forks")
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v2"));
+        for legacy in [&v3, &v2] {
+            fs::create_dir_all(legacy.join("data")).unwrap();
+            fs::write(legacy.join("data/agent-auth.json"), "old credential copy").unwrap();
+        }
 
         let plan = prepare(request, &context(store.path())).unwrap();
         let data = fork_data(&plan);
 
-        assert_ne!(data, legacy.join("data"), "a v2 fork must not be reused");
+        assert_ne!(data, v3.join("data"), "a v3 fork must not be reused");
+        assert_ne!(data, v2.join("data"), "a v2 fork must not be reused");
         assert_eq!(fs::read_to_string(data.join("seed")).unwrap(), "seed");
-        assert!(
-            legacy.join("data/agent-auth.json").is_file(),
-            "the orphan is reported, never deleted"
-        );
+        for legacy in [&v3, &v2] {
+            assert!(
+                legacy.join("data/agent-auth.json").is_file(),
+                "the orphan is reported, never deleted"
+            );
+        }
         let notices = plan.notices.join("\n");
         assert!(
             notices.contains("A fork from an earlier agent-vm build is no longer used"),
             "{notices}"
         );
-        assert!(notices.contains(&legacy.display().to_string()), "{notices}");
+        let v3_at = notices.find(&v3.display().to_string()).expect("v3 notice");
+        let v2_at = notices.find(&v2.display().to_string()).expect("v2 notice");
+        assert!(v3_at < v2_at, "v3 reported before v2: {notices}");
+    }
+
+    #[test]
+    fn missing_source_v4_fork_reports_legacy_v3_v2_orphans_and_preserves_them() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("gone");
+        let store = tempfile::tempdir().unwrap();
+        let request = parse_extra_mounts(&[format!("{}:/guest:fork", missing.display())]).unwrap();
+        let v3 = store
+            .path()
+            .join("forks")
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v3"));
+        let v2 = store
+            .path()
+            .join("forks")
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v2"));
+        let v4 = store
+            .path()
+            .join("forks")
+            .join(fork_id(&request[0], IDENTITY_VERSION));
+        for legacy in [&v3, &v2] {
+            fs::create_dir_all(legacy.join("data")).unwrap();
+            fs::write(legacy.join("data/agent-auth.json"), "old credential copy").unwrap();
+        }
+
+        let error = prepare(request, &context(store.path())).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("resolving fork root"), "{rendered}");
+        let v3_at = rendered
+            .find(&v3.display().to_string())
+            .unwrap_or_else(|| panic!("missing v3 orphan path: {rendered}"));
+        let v2_at = rendered
+            .find(&v2.display().to_string())
+            .unwrap_or_else(|| panic!("missing v2 orphan path: {rendered}"));
+        assert!(v3_at < v2_at, "v3 reported before v2: {rendered}");
+        assert!(!v4.exists(), "a missing source must not publish a v4 fork");
+        for legacy in [&v3, &v2] {
+            assert_eq!(
+                fs::read_to_string(legacy.join("data/agent-auth.json")).unwrap(),
+                "old credential copy",
+                "the orphan is reported, never modified or deleted"
+            );
+        }
+    }
+
+    fn assert_unresolvable_source_reports_legacy_orphans(
+        source: &Path,
+        store: &Path,
+        error_fragment: &str,
+    ) {
+        let request = parse_extra_mounts(&[format!("{}:/guest:fork", source.display())]).unwrap();
+        let v3 = store
+            .join("forks")
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v3"));
+        let v2 = store
+            .join("forks")
+            .join(fork_id(&request[0], b"agent-vm-fork-identity-v2"));
+        let v4 = store
+            .join("forks")
+            .join(fork_id(&request[0], IDENTITY_VERSION));
+        for legacy in [&v3, &v2] {
+            fs::create_dir_all(legacy.join("data")).unwrap();
+            fs::write(legacy.join("data/agent-auth.json"), "old credential copy").unwrap();
+        }
+
+        let error = prepare(request, &context(store)).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains(error_fragment), "{rendered}");
+        let v3_at = rendered
+            .find(&v3.display().to_string())
+            .unwrap_or_else(|| panic!("missing v3 orphan path: {rendered}"));
+        let v2_at = rendered
+            .find(&v2.display().to_string())
+            .unwrap_or_else(|| panic!("missing v2 orphan path: {rendered}"));
+        assert!(v3_at < v2_at, "v3 reported before v2: {rendered}");
+        assert!(
+            !v4.exists(),
+            "an unresolvable source must not publish a v4 fork"
+        );
+        for legacy in [&v3, &v2] {
+            assert_eq!(
+                fs::read_to_string(legacy.join("data/agent-auth.json")).unwrap(),
+                "old credential copy",
+                "the orphan is reported, never modified or deleted"
+            );
+        }
+    }
+
+    #[test]
+    fn dangling_source_symlink_v4_fork_reports_legacy_v3_v2_orphans_and_preserves_them() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("link");
+        std::os::unix::fs::symlink(root.path().join("gone"), &source).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        assert_unresolvable_source_reports_legacy_orphans(
+            &source,
+            store.path(),
+            "resolving fork root",
+        );
+    }
+
+    #[test]
+    fn regular_file_parent_source_v4_fork_reports_legacy_v3_v2_orphans_and_preserves_them() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("regular");
+        fs::write(&parent, "not a directory").unwrap();
+        let source = parent.join("child");
+        let store = tempfile::tempdir().unwrap();
+        assert_unresolvable_source_reports_legacy_orphans(&source, store.path(), "Not a directory");
     }
 
     #[test]

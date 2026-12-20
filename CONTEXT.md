@@ -246,7 +246,7 @@ _Avoid_: "read-only repository".
 
 ### Protected host file
 
-Host Pi credential files (`~/.pi/agent/auth.json` and `~/.pi/agent/models.json`) that must never enter a live guest bind and are omitted from `:fork` copies.
+Any of the eight host credential files agent-vm shields: `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.pi/agent/antigravity-accounts.json`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.local/share/opencode/auth.json`, `~/.config/gh/hosts.yml`, and `~/.cache/claude-vm/copilot-token.json`. Such a file must never enter a live guest bind and is omitted from `:fork` copies. Severity is snapshot-wide: any protected credential directory existing makes exposing live binds refused; with none present, a broad mount only advises. Consequence: `~/.config:ro`, `~/.cache:ro`, `~/.local:ro`, and `~/.local/share:ro` are refused whenever any protected credential directory exists (for example `~/.claude`), even when that mount's own credential directory is absent (ADR-0091).
 
 _Avoid_: "masked file", "excluded".
 

@@ -37,7 +37,7 @@ crates/agent-vm/src/
 ├── mount.rs                 # Mount grammar, claim/merge rules, fork staging and publication
 ├── config_mounts.rs         # Config `mounts` and `[mount_sets]` graph validation and closure compilation
 ├── protected_config_dir.rs  # Blocks writable live exposure of ~/.config/agent-vm and project stores
-├── protected_host_files.rs  # Blocks live exposure of host Pi credential files
+├── protected_host_files.rs  # Blocks live exposure of host credential files
 ├── credential_provider.rs   # Built-in provider metadata, placeholders, ProviderSet
 ├── launch_credentials.rs    # Per-launch credential transaction (provisioning + proxy injection overlay)
 ├── host_credential.rs       # Host Anthropic credential lookup (file + macOS keychain; freshest wins)
@@ -119,7 +119,7 @@ Configuration is host-managed under `$HOME/.config/agent-vm/`:
 - **Extra and forked mounts:** `mount_selection` combines adopted config mounts, tool mounts, CLI `--mount`, and linked Git worktree metadata (`git_metadata::discover`). Set graphs (`[mount_sets]`) are cycle-checked and expanded under a bounded leaf-visit budget at load time. `:fork` copies a host directory once under `<hash>.mounts/{locks,staging,forks}` using per-fork locks and atomic staging rename; sockets/FIFOs/devices are omitted.
 - **Host path guards:**
   - `protected_config_dir.rs` blocks writable live binds exposing `~/.config/agent-vm`, `projects/`, `MSB_HOME`, or `<hash>.sessions`, and rejects authority files with `nlink != 1`.
-  - `protected_host_files.rs` blocks live binds exposing `~/.pi/agent/auth.json` or `models.json` by canonical `(dev, ino)` and containment; `:fork` omits them from copies.
+  - `protected_host_files.rs` blocks live binds exposing any protected host credential file (canonical list and severity: [Protected host paths](docs/operations/mounts.md#protected-host-paths); ADR-0020, ADR-0091) by canonical `(dev, ino)` and containment; `:fork` omits them from copies.
 - **Direct commands and signals:** Streamed direct commands use a detached `std::thread` stdin reader (`direct_input.rs`) with a 1-chunk channel so `Runtime::drop` never hangs on an open FIFO. Guest bootstrap isolates setup/hooks in `{ ... } </dev/null` so the command owns stdin exclusively. Direct PTY sessions manage raw mode over a duplicated tty descriptor with bounded output draining. `host_signals.rs` installs self-pipe `SIGINT`/`SIGTERM` handlers with a 5-second grace window; guest exit signal identity (`WTERMSIG`) flows from `agentd` through the SDK and outranks host signals.
 - **Dynamic resources:** Sessions boot at 512 MiB / 1 vCPU and scale within `--memory` / `--cpus` ceilings via a 200 ms monitor (`resources.rs`) keeping `max(2 GiB, 25% used)` memory free and scaling vCPUs on sustained load. Guest `vm.overcommit_memory=1` allows large virtual mappings without physical backing.
 - **Liveness:** Heartbeat checks answer only idle vs active (active exec sessions are never idle; stale heartbeats never kill a session). Boot timeout (180 s) belongs to the agent relay. Streaming exec races events against `Sandbox::wait()` to catch VMM death.
@@ -181,7 +181,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | Tool-declared guest environment and precedence | [ADR-0016](docs/adr/0016-tool-declared-guest-env.md) |
 | Tool-declared credential and state provisioning | [ADR-0017](docs/adr/0017-tool-declared-provisioning.md) |
 | Machine-checked Verus boundary contracts | [ADR-0018](docs/adr/0018-machine-checked-boundary-contracts.md) |
-| Protect host Pi credential files from mounts | [ADR-0020](docs/adr/0020-protect-host-pi-credential-files.md) |
+| Protect host credential files from mounts | [ADR-0020](docs/adr/0020-protect-host-pi-credential-files.md), [ADR-0091](docs/adr/0091-protect-all-host-credential-mounts.md) |
 | Project-scoped Pi home and wrapper parity | [ADR-0021](docs/adr/0021-project-scoped-pi-home-and-wrapper-parity.md) |
 | Image-owned Pi extension packages | [ADR-0023](docs/adr/0023-image-owned-pi-extension-packages.md) |
 | Host-side secret inventory for `agent-vm secret` | [ADR-0024](docs/adr/0024-host-secret-inventory.md) |
