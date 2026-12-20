@@ -284,11 +284,11 @@ impl Server {
     /// `Drop` can set `stop` before the accept loop takes the parked connection,
     /// so the loop breaks without spawning the handler the test observes.
     pub fn wait_for_handler(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + FIRST_LINE_TIMEOUT;
         while self.shared.handlers_started.load(Ordering::SeqCst) == 0 {
             assert!(
                 Instant::now() < deadline,
-                "the fixture accepted no connection within 10s"
+                "the fixture accepted no connection within {FIRST_LINE_TIMEOUT:?}"
             );
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -603,14 +603,14 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
 
 /// Idle bound for a handler once the request line has arrived: header and body
 /// reads, and each deliberately stalled response, must complete within this.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bound for the first request line only. The client's kernel-side handshake
 /// completes before `connect` returns to its caller, so a thread stalled inside
 /// `connect` (observed: 17s on the first outbound connection of a freshly
 /// linked binary on this host) would otherwise be mistaken for a peer that
 /// connects and sends nothing.
-const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Serve exactly one request, then close. A bad request is answered with a
 /// protocol response (`416`/`404`) or a recorded diagnostic; a handler panic is
