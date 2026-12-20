@@ -167,6 +167,36 @@ fn spawn_stand_in(home: &Path, script: &str) -> io::Result<Pty> {
     command.args(["-c", script]);
     spawn_under_pty(home, &mut command, None)
 }
+
+/// Wait for the prompt (the child's observable receipt that the hidden reader
+/// is waiting), deliver `signal`, and return the exit status and transcript.
+///
+/// The post-signal bound is scaled by how long the prompt took under the
+/// current host load. The wait for the prompt itself is unbounded in wall-clock
+/// time: scheduling delay only delays the receipt, and a child that exits
+/// before giving it still returns an error.
+fn signal_after_prompt(pty: &mut Pty, signal: libc::c_int) -> (std::process::ExitStatus, Vec<u8>) {
+    let (mut output, prompt_latency) = pty
+        .wait_for_prompt_observed()
+        .unwrap_or_else(|error| panic!("signal {signal}: {error}"));
+    let pid = pty
+        .id()
+        .expect("the pty child is still running at the prompt") as libc::pid_t;
+    let rc = unsafe { libc::kill(pid, signal) };
+    assert_eq!(
+        rc,
+        0,
+        "signal {signal}: delivering: {}",
+        io::Error::last_os_error()
+    );
+    let bound = prompt_latency
+        .saturating_mul(4)
+        .saturating_add(Duration::from_secs(5));
+    let status = pty
+        .wait_for_exit(&mut output, bound)
+        .unwrap_or_else(|error| panic!("signal {signal}: {error}"));
+    (status, output)
+}
 /// Assert the hidden reader handles `len` bytes: completes, does not echo, and
 /// delivers exactly the supplied bytes (or rejects exactly the over-limit case).
 fn assert_boundary(len: usize, expect_length_error: bool) {
@@ -340,9 +370,7 @@ fn external_termination_signals_restore_the_terminal() {
         // The baseline was captured before the child could make the terminal raw
         // (review finding R6).
         let before = pty.baseline_flags();
-        let (status, _output) = pty
-            .drive(&Action::Signal(signal), Duration::from_secs(30))
-            .unwrap_or_else(|error| panic!("signal {signal}: {error}"));
+        let (status, _output) = signal_after_prompt(&mut pty, signal);
         assert_eq!(
             status.signal(),
             Some(signal),
@@ -368,9 +396,7 @@ fn external_signal_fixture_resets_inherited_sig_ign() {
         )
         .expect("spawn under a pty");
         let before = pty.baseline_flags();
-        let (status, _output) = pty
-            .drive(&Action::Signal(signal), Duration::from_secs(10))
-            .unwrap_or_else(|error| panic!("signal {signal}: {error}"));
+        let (status, _output) = signal_after_prompt(&mut pty, signal);
         assert_eq!(
             status.signal(),
             Some(signal),

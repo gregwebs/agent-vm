@@ -536,9 +536,34 @@ impl Pty {
 
     /// Poll until the prompt appears, returning everything read so far.
     pub fn wait_for_prompt(&mut self, deadline: Duration) -> io::Result<Vec<u8>> {
+        self.wait_for_prompt_core(Some(deadline))
+            .map(|(output, _)| output)
+    }
+
+    /// Wait until the prompt appears, using the prompt itself as the receipt
+    /// that the child reached the interactive read rather than an absolute
+    /// wall-clock bound. Returns the bytes read and how long the prompt took
+    /// under the current host load, so the caller can scale a bound for the
+    /// next step instead of failing on scheduling delay.
+    pub fn wait_for_prompt_observed(&mut self) -> io::Result<(Vec<u8>, Duration)> {
+        self.wait_for_prompt_core(None)
+    }
+
+    fn wait_for_prompt_core(
+        &mut self,
+        deadline: Option<Duration>,
+    ) -> io::Result<(Vec<u8>, Duration)> {
         let start = Instant::now();
         let mut output = Vec::new();
-        while start.elapsed() <= deadline {
+        loop {
+            if let Some(deadline) = deadline
+                && start.elapsed() > deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the expected prompt did not appear",
+                ));
+            }
             let Some(fd) = self.master_fd() else {
                 return Err(io::Error::other("the pty master was closed"));
             };
@@ -559,7 +584,7 @@ impl Pty {
                 let _ = read_some(fd, &mut output)?;
             }
             if output.windows(self.prompt.len()).any(|w| w == self.prompt) {
-                return Ok(output);
+                return Ok((output, start.elapsed()));
             }
             if self.reap_if_exited()? {
                 return Err(io::Error::other(format!(
@@ -568,10 +593,6 @@ impl Pty {
                 )));
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the expected prompt did not appear",
-        ))
     }
 
     /// Read everything the terminal delivers within `deadline`, stopping early

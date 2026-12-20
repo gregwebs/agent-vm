@@ -920,8 +920,10 @@ mod keychain {
         Malformed,
         /// Miss when `-a` is given, answer with this blob for the bare query.
         MissOnAccount(String),
-        /// Burn most of the one shared deadline on a miss, then hold the bare
-        /// query open past the remainder.
+        /// Burn most of the one shared deadline on a miss, then let the bare
+        /// query outlive the remainder. It writes `$HOME/bare-completed` only
+        /// if it is still alive after its sleep, so a fresh per-lookup deadline
+        /// leaves a receipt the shared-deadline assertion catches.
         SlowMissThenSlowHit,
     }
 
@@ -1056,7 +1058,7 @@ mod keychain {
                 format!("/bin/cat '{}'\n", path.display())
             }
             KeychainFake::SlowMissThenSlowHit => {
-                "case \"$form\" in\n  account) sleep 1.6; exit 44 ;;\nesac\nsleep 1.6\nexit 1\n"
+                "case \"$form\" in\n  account) sleep 1.2; exit 44 ;;\nesac\nsleep 1.5\nprintf 'completed\\n' > \"$HOME/bare-completed\"\nexit 1\n"
                     .to_string()
             }
         };
@@ -1548,7 +1550,6 @@ mod keychain {
         );
         assert_served(&warm, &warm_paths, "KC_WARM");
 
-        let start = std::time::Instant::now();
         let (output, paths) = run_anthropic_hook(
             Some(blob("FILE_CANARY", 9_999_999_999_000)),
             KeychainFake::SlowMissThenSlowHit,
@@ -1562,12 +1563,13 @@ mod keychain {
             [ACCOUNT_QUERY, BARE_QUERY],
             "the bare retry must actually run, in that order"
         );
-        // One deadline is 2 s; two of them would be at least 3.2 s here. Only
-        // this assertion is timing-based, and it has headroom for a busy host.
+        // The bare query sleeps past the remainder of the shared 2 s deadline
+        // and writes its completion receipt only if it ran on a fresh deadline.
+        // The receipt, not an elapsed-time ceiling, distinguishes the two.
+        let bare_completed = paths.home.join("bare-completed");
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(2_900),
-            "the retry must share the first attempt's deadline, took {:?}",
-            start.elapsed()
+            !bare_completed.exists(),
+            "the bare retry completed instead of being cut off by the first attempt's deadline"
         );
     }
 }
