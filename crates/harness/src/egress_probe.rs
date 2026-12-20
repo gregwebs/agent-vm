@@ -292,15 +292,122 @@ fn exit_status(status: &std::process::ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Kill a child and everything it started.
+/// Kill a child and everything it started, including descendants that moved to
+/// their own process group (`timeout` and the fixture's `set -m` fallback).
+///
+/// A single `kill(-pid, …)` reaches only the group this harness created, so a
+/// `_probe_timeout` worker survives the harness bound, holds the pipes open for
+/// the full `JOIN_BOUND`, and runs on the fixture clock.
 fn stop_group(child: &mut Child) {
-    let pid = child.id() as i32;
-    // SAFETY: `kill` on a group this process created; the return value is only
-    // ever informational, and the child is reaped by the caller either way.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    let root = child.id() as i32;
+    // SAFETY: `getpgrp` only reads this process's group id.
+    let own_group = unsafe { libc::getpgrp() };
+    let mut groups = vec![root];
+    for _ in 0..8 {
+        // Stop known groups before rescanning so a descendant cannot fork out of
+        // the snapshot.
+        for &group in &groups {
+            // SAFETY: signals target groups rooted beneath the child this
+            // harness spawned; errors are informational during teardown.
+            unsafe {
+                libc::kill(-group, libc::SIGSTOP);
+            }
+        }
+        let before = groups.len();
+        for group in descendant_groups(root) {
+            if group != own_group && !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        if groups.len() == before {
+            break;
+        }
+    }
+    for &group in &groups {
+        if group == own_group {
+            continue;
+        }
+        // SAFETY: as above; SIGKILL keeps each stopped group from forking or
+        // ignoring the bound.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
     }
     let _ = child.kill();
+}
+
+/// Process groups of every live descendant of `root`, including `root` itself.
+fn descendant_groups(root: i32) -> Vec<i32> {
+    let Some(table) = process_table() else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(pgid), Some(stat)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (pid.parse::<i32>(), ppid.parse::<i32>(), pgid.parse::<i32>())
+        else {
+            continue;
+        };
+        if matches!(stat.as_bytes().first(), Some(b'Z' | b'X' | b'x')) {
+            continue;
+        }
+        rows.push((pid, ppid, pgid));
+    }
+    let mut descendants = vec![root];
+    let mut index = 0;
+    while index < descendants.len() {
+        let parent = descendants[index];
+        index += 1;
+        for &(pid, ppid, _) in &rows {
+            if ppid == parent && !descendants.contains(&pid) {
+                descendants.push(pid);
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    for (pid, _, pgid) in rows {
+        if pgid > 0 && descendants.contains(&pid) && !groups.contains(&pgid) {
+            groups.push(pgid);
+        }
+    }
+    groups
+}
+
+/// `ps -e -o pid=,ppid=,pgid=,stat=`, bounded so a wedged `ps` cannot hang a
+/// teardown.
+fn process_table() -> Option<String> {
+    let mut child = Command::new("ps")
+        .args(["-e", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()
 }
 
 struct Drain {
@@ -785,10 +892,13 @@ pub fn http_public_keep_open_and_invalid_lines() -> Result<(), String> {
 }
 
 pub fn udp_one_socket_wrong_ack_no_ack_and_usage() -> Result<(), String> {
+    // Every reply is a datagram the wire refused, including an empty one. A peer
+    // that sends nothing is a deadline measurement, not a wire verdict, so it
+    // belongs to the default-deadline control instead of this wire row.
     for (reply, status) in [
-        (Some(b"ack wire".to_vec()), 0),
-        (Some(b"ack wrong".to_vec()), 1),
-        (None, 1),
+        (b"ack wire".to_vec(), 0),
+        (b"ack wrong".to_vec(), 1),
+        (Vec::new(), 1),
     ] {
         let acknowledgement = reply.clone();
         let peer = UdpPeer::start(move |socket, data, peer, _stop, log| {
@@ -796,14 +906,16 @@ pub fn udp_one_socket_wrong_ack_no_ack_and_usage() -> Result<(), String> {
                 log.error(format!("datagram from {peer}: {data:?}"));
                 return;
             }
-            if let Some(reply) = &acknowledgement {
-                let _ = socket.send_to(reply, peer);
-            }
+            let _ = socket.send_to(&acknowledgement, peer);
         })?;
         let port = peer.port;
         let (result, log) = finish_udp_probe(
             peer,
-            probe(&format!("udp_send 127.0.0.1 {port} wire"), "", &[]),
+            probe(
+                &format!("udp_send 127.0.0.1 {port} wire"),
+                "",
+                &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+            ),
         )?;
         let detail = format!("reply {reply:?}: {}", result.text());
         assert_eq!(result.status, status, "{detail}");
@@ -821,6 +933,25 @@ pub fn udp_one_socket_wrong_ack_no_ack_and_usage() -> Result<(), String> {
         let result = probe(command, "", &[])?;
         assert_eq!(result.status, 2, "{command}: {}", result.text());
     }
+    Ok(())
+}
+
+pub fn udp_no_reply_uses_the_shipped_case_deadline() -> Result<(), String> {
+    let peer = UdpPeer::start(|_socket, _data, _peer, _stop, _log| {})?;
+    let port = peer.port;
+    let (result, log) = finish_udp_probe(
+        peer,
+        probe(&format!("udp_send 127.0.0.1 {port} wire"), "", &[]),
+    )?;
+    let detail = format!("no reply: {}", result.text());
+    assert_eq!(result.status, 1, "{detail}");
+    assert_eq!(result.stdout.trim(), "UDP_NOACK wire", "{detail}");
+    let elapsed = result.elapsed.as_secs_f64();
+    assert!(
+        elapsed > 2.5 && elapsed < 4.5,
+        "{detail} took {elapsed:.2}s"
+    );
+    assert_eq!(log.peers().len(), 1, "{detail}");
     Ok(())
 }
 
@@ -884,7 +1015,10 @@ pub fn dns_fragmented_keep_open_nx_ok_and_invalid_frames() -> Result<(), String>
             probe(
                 "dns_status 127.0.0.1 example.com tcp",
                 "",
-                &[("EGRESS_PROBE_DNS_PORT", &port)],
+                &[
+                    ("EGRESS_PROBE_DNS_PORT", &port),
+                    ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
+                ],
             ),
         )?;
         let detail = format!("mode {mode}: {}", result.text());
@@ -981,6 +1115,7 @@ pub fn total_deadlines_withheld_prefix_body_connect_and_write() -> Result<(), St
             "kind {kind}: {elapsed:.2}s outside ({lower}s, {upper}s)"
         );
     }
+    udp_no_reply_uses_the_shipped_case_deadline()?;
     Ok(())
 }
 
@@ -2109,6 +2244,218 @@ mod tests {
         assert!(error.contains("peer state="), "{error}");
         assert!(error.contains("connections="), "{error}");
         assert!(error.contains("child status=137"), "{error}");
+    }
+
+    /// The two byte primitives that used to end a stall on their own 3 s clock:
+    /// with the case deadline above the harness bound, a swallowed datagram must
+    /// be killed by the harness and reported as its bound.
+    #[test]
+    fn stalled_byte_primitives_are_a_bound_from_the_harness_kill() {
+        let _serial = wall_clock();
+        let bound = Duration::from_secs(6);
+        for kind in ["udp", "dns-udp"] {
+            let peer = UdpPeer::start(|_socket, _data, _peer, stop, _log| {
+                wait_for(stop, Duration::from_secs(10));
+            })
+            .expect("the datagram-swallowing peer");
+            let port = peer.port;
+            let started = Instant::now();
+            let outcome = if kind == "udp" {
+                probe_within(
+                    &format!("udp_send 127.0.0.1 {port} wire"),
+                    "",
+                    &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+                    bound,
+                )
+            } else {
+                let dns_port = port.to_string();
+                probe_within(
+                    "dns_status 127.0.0.1 example.com udp",
+                    "",
+                    &[
+                        ("EGRESS_PROBE_DNS_PORT", dns_port.as_str()),
+                        ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
+                    ],
+                    bound,
+                )
+            };
+            let elapsed = started.elapsed();
+            let _ = peer.finish();
+            let error = match outcome {
+                Ok(output) => panic!(
+                    "{kind}: fixture ended the stall as a wire verdict: status={} text={:?}",
+                    output.status,
+                    output.text()
+                ),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("did not finish inside its 6s bound"),
+                "{kind}: {error}"
+            );
+            assert!(
+                elapsed < bound + Duration::from_secs(5),
+                "{kind}: kill and drain took {elapsed:?}"
+            );
+        }
+    }
+
+    /// The other direction of the same measurement: with the same long case
+    /// deadline and short harness bound, a refusal carried by wire bytes still
+    /// completes as a wire verdict.
+    #[test]
+    fn byte_wire_refusals_stay_wire_verdicts() {
+        let bound = Duration::from_secs(6);
+        let peer = UdpPeer::start(|socket, data, peer, _stop, log| {
+            if data != b"id=wire" {
+                log.error(format!("datagram from {peer}: {data:?}"));
+                return;
+            }
+            let _ = socket.send_to(b"ack wrong", peer);
+        })
+        .expect("the wrong-ack peer");
+        let port = peer.port;
+        let (result, log) = finish_udp_probe(
+            peer,
+            probe_within(
+                &format!("udp_send 127.0.0.1 {port} wire"),
+                "",
+                &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+                bound,
+            ),
+        )
+        .expect("a wire refusal is a verdict");
+        let detail = result.text();
+        assert_eq!(result.status, 1, "{detail}");
+        assert_eq!(result.stdout.trim(), "UDP_NOACK wire", "{detail}");
+        assert!(!result.timed_out, "{detail}");
+        assert_eq!(log.peers().len(), 1, "{detail}");
+
+        let peer = UdpPeer::start(|socket, data, peer, _stop, _log| {
+            let response = dns_reply(data, None);
+            let _ = socket.send_to(&response[..10], peer);
+        })
+        .expect("the short-datagram DNS peer");
+        let port = peer.port.to_string();
+        let (result, _) = finish_udp_probe(
+            peer,
+            probe_within(
+                "dns_status 127.0.0.1 example.com udp",
+                "",
+                &[
+                    ("EGRESS_PROBE_DNS_PORT", port.as_str()),
+                    ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
+                ],
+                bound,
+            ),
+        )
+        .expect("an invalid DNS frame is a verdict");
+        let detail = result.text();
+        assert_eq!(result.status, 1, "{detail}");
+        assert!(result.stdout.contains("INVALID"), "{detail}");
+        assert!(!result.timed_out, "{detail}");
+    }
+
+    fn process_alive(pid: i32) -> bool {
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let stat = text.trim();
+                !stat.is_empty() && !matches!(stat.as_bytes().first(), Some(b'Z' | b'X' | b'x'))
+            }
+            Err(_) => unsafe { libc::kill(pid, 0) == 0 },
+        }
+    }
+
+    fn wait_process_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !process_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        !process_alive(pid)
+    }
+
+    /// A `_probe_timeout` worker and its child live in their own process group.
+    /// The harness kill must reach both and close the pipes quickly, instead of
+    /// leaving them for the fixture's own deadline or the full drain bound.
+    #[test]
+    fn harness_kill_reaches_the_probe_timeout_worker() {
+        let _serial = wall_clock();
+        let work = scratch("probe-kill-tree").expect("scratch");
+        let helper = work.join("worker.sh");
+        write_executable(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$1\"\nsleep 600 &\nprintf '%s\\n' \"$!\" > \"$2\"\nwait\n",
+        )
+        .expect("helper script");
+        let fallback_bin = work.join("bin");
+        fs::create_dir_all(&fallback_bin).expect("fallback bin");
+        write_executable(
+            &fallback_bin.join("sleep"),
+            "#!/bin/sh\nexec /bin/sleep \"$@\"\n",
+        )
+        .expect("sleep shim");
+        let bash = Command::new("sh")
+            .args(["-c", "command -v bash"])
+            .output()
+            .expect("locate bash");
+        let bash = String::from_utf8_lossy(&bash.stdout).trim().to_owned();
+        assert!(!bash.is_empty(), "a bash on PATH");
+        std::os::unix::fs::symlink(&bash, fallback_bin.join("bash"))
+            .expect("bash symlink in fallback PATH");
+        for fallback in [false, true] {
+            let pidfile = work.join(format!("worker-{fallback}.pid"));
+            let childfile = work.join(format!("child-{fallback}.pid"));
+            let expression = format!(
+                "_probe_timeout 600 {} {} {}",
+                quote_path(&helper),
+                quote_path(&pidfile),
+                quote_path(&childfile)
+            );
+            let path = fallback_bin.to_string_lossy().into_owned();
+            let env = if fallback {
+                vec![("PATH", path.as_str())]
+            } else {
+                Vec::new()
+            };
+            let bound = Duration::from_secs(1);
+            let started = Instant::now();
+            let error = match probe_within(&expression, "", &env, bound) {
+                Ok(output) => panic!(
+                    "fallback={fallback}: worker completed instead of hitting the bound: {}",
+                    output.text()
+                ),
+                Err(error) => error,
+            };
+            let elapsed = started.elapsed();
+            assert!(
+                error.contains("did not finish inside its 1s bound"),
+                "fallback={fallback}: {error}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(8),
+                "fallback={fallback}: kill and drain took {elapsed:?}"
+            );
+            for file in [&pidfile, &childfile] {
+                let pid = fs::read_to_string(file)
+                    .map(|text| text.trim().parse::<i32>().expect("a pid"))
+                    .unwrap_or_else(|error| {
+                        panic!("fallback={fallback}: {}: {error}", file.display())
+                    });
+                assert!(
+                    wait_process_gone(pid),
+                    "fallback={fallback}: pid {pid} survived the harness kill"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&work);
     }
 
     /// The forging control: the fixture under test can print anything on stderr, so

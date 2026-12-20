@@ -1267,8 +1267,8 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"dns-eof"#,
             path: r#"script/test/fixtures/egress-probe.sh"#,
-            old: r#"timeout 3 dd bs=1 count="$frame""#,
-            new: r#"timeout 3 cat"#,
+            old: r#"_probe_timeout "$deadline" dd bs=1 count="$frame""#,
+            new: r#"_probe_timeout "$deadline" cat"#,
             run: Run::ReadAt(&[
                 r#"egress-probe"#,
                 r#"--self-test"#,

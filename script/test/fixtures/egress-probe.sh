@@ -121,6 +121,7 @@ _probe_case_deadline() { printf '%s' "${EGRESS_PROBE_CASE_DEADLINE:-$1}"; }
 
 http_get() { _probe_bounded "$(_probe_case_deadline 5)" _http_get "HTTP_FAIL ${3:-usage}" "$@"; }
 http_public() { _probe_bounded "$(_probe_case_deadline 5)" _http_public "HTTP_FAIL ${1:-usage}:${2:-}" "$@"; }
+udp_send() { _probe_bounded "$(_probe_case_deadline 3)" _udp_send "UDP_NOACK ${3:-usage}" "$@"; }
 dns_status() { _probe_bounded "$(_probe_case_deadline 3)" _dns_status "DNS ${3:-} ${1:-} ${2:-} TIMEOUT" "$@"; }
 
 # ---------------------------------------------------------------------------
@@ -223,8 +224,8 @@ _http_public() {
 
 # udp_send HOST PORT ID: send `id=ID` and read one reply datagram from the *same*
 # socket (never a second ephemeral socket). The reply must equal `ack ID`.
-udp_send() {
-    local host="${1:-}" port="${2:-}" id="${3:-}"
+_udp_send() {
+    local host="${1:-}" port="${2:-}" id="${3:-}" deadline
     if [[ -z "$host" || -z "$port" || -z "$id" ]]; then
         echo "UDP_NOACK usage"
         return "$PROBE_USAGE"
@@ -238,8 +239,9 @@ udp_send() {
         echo "UDP_NOACK $id"
         return "$PROBE_NET"
     }
+    deadline=$(_probe_case_deadline 3)
     local reply
-    reply=$(_probe_timeout 3 dd bs=512 count=1 <&4 2>/dev/null)
+    reply=$(_probe_timeout "$deadline" dd bs=512 count=1 <&4 2>/dev/null)
     exec 4<&- 4>&-
     if [[ "$reply" == "ack $id" ]]; then
         echo "UDP_ACK $id"
@@ -313,11 +315,11 @@ _dns_parse_name() {
 }
 
 # dns_status SERVER NAME udp|tcp: send one query with a random 16-bit ID and
-# decode the framed response under a 3 s whole-transaction deadline. Prints the
+# decode the framed response under the case deadline (3 s by default). Prints the
 # documented machine line in every non-usage case; the rcode is for the caller
 # to assert (NXDOMAIN is a valid, status-0 response).
 _dns_status() {
-    local server="${1:-}" name="${2:-}" proto="${3:-}"
+    local server="${1:-}" name="${2:-}" proto="${3:-}" deadline
     if [[ -z "$server" || -z "$name" || -z "$proto" ]]; then
         echo "DNS usage"
         return "$PROBE_USAGE"
@@ -325,6 +327,7 @@ _dns_status() {
     # The resolver port is 53 in production; the boot-free contract overrides it
     # so it can run the fake peer without binding a privileged port.
     local port="${EGRESS_PROBE_DNS_PORT:-53}"
+    deadline=$(_probe_case_deadline 3)
     local id=$(( (RANDOM << 1 | RANDOM) & 0xFFFF ))
     DNS_START_MS=$(_epoch_ms)
     local escapes qbytes
@@ -345,7 +348,7 @@ _dns_status() {
         printf '%b' "$escapes" >&5 || {
             exec 5<&- 5>&-; rm -f "$rfile"; echo "DNS udp $server $name TIMEOUT"; return "$PROBE_NET";
         }
-        _probe_timeout 3 dd bs=4096 count=1 <&5 2>/dev/null >"$rfile"
+        _probe_timeout "$deadline" dd bs=4096 count=1 <&5 2>/dev/null >"$rfile"
         exec 5<&- 5>&-
     elif [[ "$proto" == "tcp" ]]; then
         { exec 6<>"/dev/tcp/$server/$port"; } 2>/dev/null || {
@@ -357,7 +360,7 @@ _dns_status() {
         # bytes; never read until EOF, so a peer that keeps the socket open
         # still completes one frame.
         local prefix
-        prefix=$(_probe_timeout 3 dd bs=1 count=2 2>/dev/null <&6 | od -An -tu1 -v)
+        prefix=$(_probe_timeout "$deadline" dd bs=1 count=2 2>/dev/null <&6 | od -An -tu1 -v)
         local -a prefix_bytes
         read -r -a prefix_bytes <<<"$prefix"
         set -- "${prefix_bytes[@]}"
@@ -375,7 +378,7 @@ _dns_status() {
         # what keeps those two apart, and a peer that closes early still fails
         # as INVALID.
         local read_rc=0
-        _probe_timeout 3 dd bs=1 count="$frame" 2>/dev/null <&6 >"$rfile" || read_rc=$?
+        _probe_timeout "$deadline" dd bs=1 count="$frame" 2>/dev/null <&6 >"$rfile" || read_rc=$?
         exec 6<&- 6>&-
         if (( read_rc == 124 )); then
             rm -f "$rfile"
